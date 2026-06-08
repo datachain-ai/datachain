@@ -1652,7 +1652,7 @@ class Catalog:
         Clean up dataset versions that are no longer needed.
 
         Removes dataset versions that:
-        - Have status CREATED, FAILED, or STALE and belong to a finished job
+        - Have status CREATED or FAILED and belong to a finished job
         - Have status REMOVING with ``pending_metadata_drop=True``
           (interrupted wipe: GC drops the rows table and deletes the row)
         - Have status REMOVING with ``pending_metadata_drop=False``

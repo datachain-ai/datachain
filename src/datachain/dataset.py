@@ -268,10 +268,8 @@ class DatasetDependency:
 
 class DatasetStatus:
     CREATED = 1
-    PENDING = 2
     FAILED = 3
     COMPLETE = 4
-    STALE = 6
     REMOVING = 7
     REMOVED = 8
 

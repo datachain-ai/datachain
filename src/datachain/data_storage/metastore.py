@@ -364,7 +364,7 @@ class AbstractMetastore(ABC, Serializable):
         job (used during job failure cleanup).
 
         When job_id is None, returns all versions that need cleanup:
-        - Status CREATED, FAILED, STALE where either:
+        - Status CREATED, FAILED where either:
           - the associated job has finished, or
           - there is no associated job (job_id is NULL) and the version is
             older than STALE_CREATED_THRESHOLD_HOURS
@@ -2057,7 +2057,6 @@ class AbstractDBMetastore(AbstractMetastore):
                             [
                                 DatasetStatus.CREATED,
                                 DatasetStatus.FAILED,
-                                DatasetStatus.STALE,
                                 DatasetStatus.REMOVING,
                             ]
                         ),
