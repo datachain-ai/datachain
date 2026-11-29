@@ -15,7 +15,7 @@ import datachain as dc
 
 chain = (
     dc.read_storage("s3://bucket/images/", type="image")
-    .settings(parallel=8, prefetch=10)
+    .settings(parallel=8)
     .map(emb=compute_embedding)
     .save("image_embeddings")
 )
@@ -30,7 +30,7 @@ import datachain as dc
 
 (
     dc.read_storage("s3://bucket/images/", type="image")
-    .settings(parallel=8, workers=50, cache=True, prefetch=10)
+    .settings(parallel=8, workers=50, cache=True)
     .map(emb=compute_embedding)
     .save("image_embeddings")
 )
