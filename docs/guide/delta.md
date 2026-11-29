@@ -41,6 +41,7 @@ chain = (
 
 - **delta**: Boolean flag to enable delta processing
 - **delta_on**: Field(s) that uniquely identify rows in the source dataset. The default is `("file.path", "file.etag", "file.version")`.
+  On GCS the default skips the etag, so a metadata-only change is not reprocessed: the key is the generation (`file.version`) with versions, the content is compared by `file.md5` without.
 - **delta_result_on**: Field(s) in the resulting dataset that correspond to `delta_on` fields (if they have different names).
   The chain must keep the key values: changing them through `mutate`, `select` or `gen` raises an error unless `delta_unsafe=True`.
 - **delta_compare**: Field(s) used to check if a record has been modified
