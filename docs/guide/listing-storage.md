@@ -46,7 +46,7 @@ On a bucket with versioning enabled (S3, GCS, Azure), `list_storage()` and `read
 - `versions=False`: no version ids; a faster listing.
 - `versions="all"`: every retained version and rows for deleted objects, from the same saved listing as `True`.
 
-For rows for deleted objects, `file.is_deleted` is `True`; use `C("file.is_deleted")` to filter them in a query. On GCS, deletes are inferred from the next retained generation, so an overwrite whose replacing generation was pruned by a lifecycle rule shows as a delete.
+For rows for deleted objects, `file.is_deleted` is `True`; use `C("file.is_deleted")` to filter them in a query.
 
 ```python
 total = sum(

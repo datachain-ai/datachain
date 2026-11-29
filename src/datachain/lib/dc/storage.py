@@ -120,34 +120,16 @@ def read_storage(
         DataChain: A DataChain object containing the file information.
 
     Notes:
-        With ``versions="all"``, a row for a deleted object is a ``File`` whose
-        ``is_deleted`` is True: ``last_modified`` is the time of the delete,
-        ``version`` the id of the delete (the delete marker id on S3,
-        ``deleted:<deleted version>`` on GCS and Azure), ``size`` 0, ``etag`` empty and
-        ``is_latest`` False. Opening it raises an error.
-        ``C("file.is_deleted")`` selects them in queries. A key is deleted
-        now when none of its rows has ``is_latest`` True.
+        With ``versions="all"``:
 
-        - The history is what the storage still keeps: permanently deleted
-          versions and expired delete markers leave no row.
-        - Rows of one key can share ``last_modified`` (S3 keeps whole
-          seconds, and a multipart upload is stamped with its start time),
-          so ordering by time may not match the order of the writes.
-        - Azure keeps neither past deletes nor the time of a delete: a key
-          that is deleted now gets one row for a deleted object, with ``last_modified``
-          set to 1970-01-01 (epoch 0).
-        - S3 records a delete marker for every delete, also of a key that is
-          already deleted or never existed; GCS records only the delete of a
-          live object, inferred from the next retained generation (so an
-          overwrite whose replacing generation was later pruned shows as a
-          delete).
-        - A URI naming an existing object returns its current version only.
-          Without a current object or matching folder, it raises
-          ``FileNotFoundError``. List the parent prefix and filter ``file.path``
-          to retrieve one key's history.
+        - A row for a deleted object has ``is_deleted`` True, ``size`` 0, an
+          empty ``etag`` and ``is_latest`` False; ``version`` and
+          ``last_modified`` identify the delete. Opening it raises an error.
+        - Only the history the storage retains appears.
+        - Azure keeps no delete time: its rows for deleted objects carry
+          ``last_modified`` epoch 0.
+        - A URI naming a single object returns only its current version.
         - ``delta`` is not supported.
-        - A listing saved by an older release has no rows for deleted objects
-          until it is listed again (``update=True`` or after 4 hours).
 
     Examples:
         Simple call from s3:
