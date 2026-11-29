@@ -57,7 +57,7 @@ Never use: `from datachain import File, C, func`
 
 1. Annotate Python operation return values or pass output=; unannotated functions default to str
 2. Use a directory URI such as `"s3://bucket/path/"` or an explicit file glob such as `"s3://bucket/path/*.jpg"`
-3. Pass `anon=True` for public buckets
+3. Public buckets are detected; `anon=True` skips the detection
 4. Use `save()` before `filter()` on expensive Python operation output
 5. Use `settings(parallel=True)` for ML/LLM operations
 6. Use `batch_map(batch=N)` when the model takes a list of inputs per call

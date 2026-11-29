@@ -71,7 +71,8 @@ def read_storage(
         recursive: search recursively for the given path.
         update: list the storage again instead of reusing a saved listing.
             Default is False.
-        anon: If True, we will treat cloud bucket as public one.
+        anon: True reads without credentials; None (default) detects a public
+            bucket; False requires credentials.
         versions: The chain holds current files either way: old versions are
             not included. If True, the default, on a versioned bucket each file
             carries its version id, and the saved listing keeps old versions
