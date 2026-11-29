@@ -75,7 +75,7 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 ### Selecting and naming CSV, Parquet, and Lance columns
 
-When `columns` and `output` are omitted, DataChain keeps only the columns your chain actually uses. When you narrow columns with `select()`, `group_by()`, `count()`, or `gen()`, Parquet and Lance read only those columns from the file (Lance tables use range reads and are not cached; remote standalone `.lance` files are downloaded in full, or cached when `cache=True`); CSV parses the whole file but stores only those columns; `read_json()` reads all columns. You can place `filter()`, `order_by()`, and `mutate()` before `select()` in any order — DataChain keeps only the columns needed by those steps. After `map()`, `select_except()`, or a join, every column is read.
+When `columns` and `output` are omitted, DataChain keeps only the columns your chain actually uses. When you narrow columns with `select()`, `group_by()`, `count()`, or `gen()`, Parquet and Lance read only those columns from the file; CSV parses the whole file but stores only those columns; `read_json()` reads all columns. You can place `filter()`, `order_by()`, and `mutate()` before `select()` in any order — DataChain keeps only the columns needed by those steps. After `map()`, `select_except()`, or a join, every column is read.
 
 For Parquet and Lance, `filter()` conditions on `int`, `str`, `bool`, and `bytes` columns are applied while reading the file, so only matching rows are read; results are unchanged. This covers filters placed before any step other than `filter()`, `select()`, or `order_by()`.
 
@@ -128,7 +128,7 @@ With `header=False` and no `columns`, `output` is required and supplies names fo
 
 #### Parquet and Lance written by DataChain
 
-A Parquet or Lance file written by `to_parquet()` or `to_lance()` keeps its DataChain schema, so it reads back with the same signals and models. Automatic column projection and filter pushdown do not apply to files written by DataChain yet; use `columns=` to pick signals as `select()` does:
+A Parquet or Lance file written by `to_parquet()` or `to_lance()` keeps its DataChain schema, so it reads back with the same signals and models. Automatic column projection and filter pushdown do not apply to files written by DataChain; use `columns=` to pick signals as `select()` does:
 
 ```python
 class Point(dc.DataModel):
@@ -166,7 +166,7 @@ With `columns=` or `output=`, one read can't mix these files with ordinary Parqu
 
 #### Lance tables
 
-`dc.read_lance()` reads either versioned Lance tables (directories with `_versions/`) or standalone `.lance` v2 files:
+`dc.read_lance()` reads either versioned Lance tables (directories with `_versions/`) or standalone `.lance` v2 files. It requires `pip install 'datachain[lance]'`.
 
 ```python
 table = dc.read_lance("s3://bucket/events.lance", version=2)
@@ -174,7 +174,7 @@ tagged = dc.read_lance("s3://bucket/events.lance", version="v1_release")
 ```
 
 - Pass one path per table; glob patterns match standalone `.lance` files only. A single `read_lance()` call cannot mix tables and standalone files — read each and `union()` them.
-- Lance tables are always read directly via range reads and are never cached (`settings(cache=True)` applies only to standalone `.lance` files).
+- Lance tables are read via range reads and are never cached. Remote standalone `.lance` files are downloaded in full, or cached with `settings(cache=True)`.
 - For table rows, `source.index` is Lance's row id and `source.file` is the fragment file under `data/`.
 - `client_config` takes fsspec option names; `storage_options` takes Lance option names and overrides translated keys.
 

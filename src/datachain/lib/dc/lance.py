@@ -75,9 +75,7 @@ def read_lance(
     """Generate chain from Lance tables or standalone Lance v2 data files.
 
     Supports column projection and filter pushdown on external tables and
-    standalone files. Lance tables are always read via range reads and are never
-    cached; remote standalone `.lance` files are downloaded in full, or cached
-    when `settings(cache=True)`.
+    standalone files.
 
     Parameters:
         path: Local path or storage URI (`s3://`, `gs://`, `az://`, or

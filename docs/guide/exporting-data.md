@@ -30,7 +30,7 @@ chain.to_storage("s3://bucket/output/", signal="file")
 
 ### Lance tables
 
-`to_lance()` writes a versioned Lance table directory by default (`table=True`), storing `DataModel` signals as Arrow `struct` columns so nested fields such as `p.x` work natively in Lance, LanceDB, and DuckDB:
+`to_lance()` requires `pip install 'datachain[lance]'`. It writes a versioned Lance table directory by default (`table=True`), storing `DataModel` signals as Arrow `struct` columns so nested fields such as `p.x` work natively in Lance, LanceDB, and DuckDB:
 
 ```python
 chain.to_lance("s3://bucket/results.lance", mode="overwrite")
