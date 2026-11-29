@@ -2956,16 +2956,10 @@ class DataChain:
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
-            columns: Input columns to read, in order; all if omitted. Accepts original
-                or normalized names, e.g. "ZIP Code" or "zip_code". For Parquet or
-                Lance exported by DataChain, it picks signals as `select()` does,
-                e.g. "p.x". When omitted (along with `output` and `column`),
-                DataChain automatically reads only the columns used by `select()`,
-                `group_by()`, `count()`, or `gen()` (even after `filter()`,
-                `order_by()`, or `mutate()`), and on Parquet or Lance applies
-                `filter()` conditions while reading so only the needed rows and
-                columns are loaded (`filter()`, `select()`, and `order_by()` can
-                appear in any order).
+            columns: Input columns to read, in order. Accepts original or normalized
+                names, e.g. "ZIP Code" or "zip_code". For Parquet or Lance exported by
+                DataChain, it picks signals as `select()` does, e.g. "p.x". Omit to read
+                only the columns the chain uses, or all of them when `output` is given.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
