@@ -95,11 +95,10 @@ def read_storage(
             Default is False.
         delta_on: Field(s) that uniquely identify each record in the source data.
             Used to detect which records are new or changed.
-            Default is ("file.path", "file.etag", "file.version"); on GCS with
-            versions, ("file.path", "file.version") with `delta_compare`
-            "file.size", or "file.path" with ("file.size", "file.etag") without
-            versions: a GCS generation or MD5 changes with the content, not
-            with metadata.
+            Default is ("file.path", "file.etag", "file.version"). On GCS the
+            default skips the etag, so a metadata-only change is not
+            reprocessed: the key is the generation (`file.version`) with
+            versions, the content is compared by `file.md5` without.
         delta_result_on: Field(s) in the result dataset that match `delta_on` fields.
             Only needed if you rename the identifying fields during processing.
             Default is None.
