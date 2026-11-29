@@ -12,7 +12,7 @@ DataChain's type system is built on Pydantic. Every chain carries a schema, ever
 
 ### Storage Coordinates
 
-File tracks everything needed to locate and identify a blob: `source`, `path`, `version`, `etag`, `size`, `is_latest`, `last_modified`, and `md5` (set on GCS). This metadata is indexed by the Dataset DB and available for chain operations without touching the actual bytes.
+File tracks everything needed to locate and identify a blob: `source`, `path`, `version`, `etag`, `size`, `is_latest`, `last_modified`, `md5` (set on GCS), and `is_deleted`. This metadata is indexed by the Dataset DB and available for chain operations without touching the actual bytes.
 
 ### Content Access
 
