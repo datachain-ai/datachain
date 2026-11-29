@@ -1551,16 +1551,10 @@ class VideoFile(File):
         *,
         video_stream_index: int = 0,
     ) -> "Iterator[VideoFrame]":
-        """Yield frames sampled ``fps`` times per second.
+        """Yield frames sampled ``fps`` times per second from the video's start.
 
-        Sample times start at the beginning of the video and repeat every
-        ``1 / fps`` seconds. Each sample is the first frame at or after its
-        sample time, so frames repeat when ``fps`` exceeds the video's frame
-        rate. This selects the next observation, rather than the frame still
-        on screen during a gap. ``timestamp`` is the frame's own time,
-        including any stream offset, not the sample time. Videos without
-        timestamps use frame indices and the stream frame rate to estimate
-        frame times. Estimates may be inaccurate for variable-frame-rate video.
+        Each sample is the first frame at or after its sample time, so frames
+        repeat when ``fps`` exceeds the video's frame rate.
 
         Args:
             fps: Samples per second. Must be finite and positive.
@@ -1568,8 +1562,9 @@ class VideoFile(File):
                 Defaults to 0.
 
         Returns:
-            Iterator[VideoFrame]: Sampled frames with pixels already decoded;
-                call ``get_np()`` or ``save()`` in the same UDF to reuse them.
+            Iterator[VideoFrame]: Decoded frames; ``timestamp`` is the frame's own
+                time. Call ``get_np()`` or ``save()`` in the same UDF to reuse
+                the pixels.
         """
         from .video import sample_video_frames
 
