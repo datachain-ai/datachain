@@ -592,9 +592,9 @@ class DataChain:
             prefetch: Concurrent row downloads per process; inference batches in
                 `batch_map()`. Defaults to 16 for scalar files, or 2 batches.
                 Set to 0 for UDFs that read only part of a file, such as `get_info()`.
-            prefetch_bytes: Listed-byte read-ahead target per process, default
-                512 MiB. A minimum row count can exceed this target.
-                No default when `prefetch=N` is set.
+            prefetch_bytes: Max bytes, by listed file size, downloaded ahead per
+                process in `map()` and `gen()`. Defaults to 512 MiB (at least 5
+                rows ahead) unless `prefetch=N` is set.
             parallel: Number of processes to use for processing user-defined functions
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
