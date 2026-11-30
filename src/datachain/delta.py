@@ -380,12 +380,8 @@ def delta_retry_update(
 
     dependencies: list[DatasetDependency | None] = [
         d
-        for d in catalog.get_dataset_dependencies(
-            name,
-            latest_version,
-            namespace_name=namespace_name,
-            project_name=project_name,
-            indirect=False,
+        for d in catalog.metastore.get_direct_dataset_dependencies(
+            dataset, latest_version
         )
         if d is None or not d.removed
     ]
