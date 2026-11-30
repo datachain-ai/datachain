@@ -676,6 +676,14 @@ def test_read_parquet_filter_with_nested_column_preserves_source_index(
     assert res == [(1, 20, 2)]
 
 
+def test_read_parquet_filter_skips_empty_file(tmp_dir, test_session):
+    empty = pa.table({"id": pa.array([], pa.int64()), "x": pa.array([], pa.int64())})
+    pq.write_table(empty, tmp_dir / "a.parquet")
+    pq.write_table(pa.table({"id": [1, 2], "x": [7, 8]}), tmp_dir / "b.parquet")
+    chain = dc.read_parquet(tmp_dir.as_uri() + "/", session=test_session)
+    assert chain.filter(C("x") == 7).to_values("id") == [1]
+
+
 @pytest.mark.parametrize(
     "predicate,expected_a,expected_indices",
     [

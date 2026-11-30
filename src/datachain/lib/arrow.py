@@ -201,6 +201,8 @@ def _scan_groups(
         part.to_batches(schema=schema, columns=columns, batch_size=batch_size)
     ) as batches:
         for batch in batches:
+            if not batch.num_rows:
+                continue
             while left == 0:
                 rg = next(rgs)
                 start, left = int(starts[rg.id]), rg.num_rows
