@@ -42,7 +42,7 @@ DataChain's storage-native architecture means files live in cloud storage and ar
 
 ## Async Prefetch
 
-Scalar UDFs download up to 16 files at a time per process, about 512 MiB ahead. Set `prefetch=N` to change the count, `prefetch_bytes` to change the size, or `prefetch=0` to turn it off.
+`map()` and `gen()` download up to 16 files in parallel per process, up to 512 MiB ahead. Set `prefetch=N` to change the count, `prefetch_bytes` to change the size, or `prefetch=0` to turn it off.
 
 In `batch_map()`, `prefetch` counts batches; see [Batched Inference](batch-inference.md#prefetch).
 

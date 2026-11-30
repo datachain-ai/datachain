@@ -585,7 +585,7 @@ def test_prefetch_settings(test_session, method, settings, expected):
             y=lambda file: [f.path for f in file], output=str, batch=2
         )
     udf = chain._query.steps[-1].udf.inner
-    assert (udf.prefetch, udf.prefetch_bytes, udf._prefetch_min_rows) == expected
+    assert (udf.prefetch, udf.prefetch_bytes, udf.prefetch_min_rows) == expected
 
 
 def test_default_prefetch_without_files(test_session):

@@ -396,7 +396,7 @@ class UDFBase(AbstractUDF):
     udf_kind = "map"  # named in output errors: map, gen or agg
     prefetch: int = 0
     prefetch_bytes: int | None = None
-    _prefetch_min_rows: int = 1
+    prefetch_min_rows: int = 1
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
@@ -1006,7 +1006,7 @@ class Mapper(UDFBase):
             remove_prefetched=bool(prefetch) and not cache,
             batch_columns=batch_columns,
             max_bytes=self.prefetch_bytes,
-            min_rows=self._prefetch_min_rows,
+            min_rows=self.prefetch_min_rows,
         )
 
         def _results(progress) -> Iterator[tuple]:
@@ -1376,7 +1376,7 @@ class Generator(UDFBase):
             remove_prefetched=bool(prefetch) and not cache,
             max_size=self.prefetch_max_size,
             max_bytes=self.prefetch_bytes,
-            min_rows=self._prefetch_min_rows,
+            min_rows=self.prefetch_min_rows,
             prefetch_file=self._prefetch_file,
         )
 
