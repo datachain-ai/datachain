@@ -276,10 +276,14 @@ class ArrowGenerator(Generator):
             return None
         assert self.input_schema is not None
         assert self.output is not None
+        # SQLite resolves column names case-insensitively.
+        used = {n.lower() for n in names}
         kept = {
             name: anno
             for name, anno in self.output.values.items()
-            if not names.isdisjoint(SignalSchema({name: anno}).db_signals())
+            if not used.isdisjoint(
+                c.lower() for c in SignalSchema({name: anno}).db_signals()
+            )
         }
         data = {k: v for k, v in kept.items() if k in self.output_schema.model_fields}
         raw = normalize_col_names(self.input_schema.names)

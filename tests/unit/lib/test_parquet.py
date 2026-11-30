@@ -4,7 +4,7 @@ import pytest
 import sqlalchemy
 
 import datachain as dc
-from datachain import func
+from datachain import C, func
 from datachain.lib import arrow
 from datachain.lib.dc import C
 from datachain.lib.file import File
@@ -76,6 +76,13 @@ def test_read_parquet_select_reads_only_selected_columns(
     )
     assert prefetch.call_count == 1
     assert arrow_reads[-1] == ["unused", "length", "stats/x/max"]
+
+
+def test_read_parquet_filter_matches_column_name_in_any_case(tmp_dir, test_session):
+    path = tmp_dir / "case.parquet"
+    pq.write_table(pa.table({"id": [1, 2], "length": [7, 8]}), path)
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    assert chain.filter(C("LENGTH") == 7).to_values("id") == [1]
 
 
 def test_read_parquet_select_nested_reads_top_level_column(
