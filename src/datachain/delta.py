@@ -356,6 +356,7 @@ def delta_retry_update(
     Returns a tuple containing:
         (filtered chain for delta/retry processing, dependencies, found records flag)
     """
+    from datachain.lib.dc.datasets import read_dataset_record
 
     catalog = dc.session.catalog
     dc._query.resolve_all_listings()
@@ -385,13 +386,7 @@ def delta_retry_update(
         )
         if d is None or not d.removed
     ]
-    latest_dataset = datachain.read_dataset(
-        name,
-        namespace=namespace_name,
-        project=project_name,
-        version=latest_version,
-        session=dc.session,
-    )
+    latest_dataset = read_dataset_record(dataset, latest_version, dc.session)
     updated_versions: dict[tuple[str, str, str], str] = {}
     result_key = _get_shared_result_key(delta_sources)
 
