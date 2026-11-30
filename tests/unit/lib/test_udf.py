@@ -585,7 +585,7 @@ def test_prefetch_settings(test_session, method, settings, expected):
             y=lambda file: [f.path for f in file], output=str, batch=2
         )
     udf = chain._query.steps[-1].udf.inner
-    assert (udf.prefetch, udf.prefetch_bytes, udf.prefetch_min_rows) == expected
+    assert (udf._prefetch, udf._prefetch_bytes, udf._prefetch_min_rows) == expected
 
 
 def test_default_prefetch_without_files(test_session):
@@ -593,7 +593,7 @@ def test_default_prefetch_without_files(test_session):
         y=lambda x: x, output=int
     )
     udf = chain._query.steps[-1].udf.inner
-    assert (udf.prefetch, udf.prefetch_bytes) == (DEFAULT_PREFETCH, None)
+    assert (udf._prefetch, udf._prefetch_bytes) == (DEFAULT_PREFETCH, None)
 
 
 @pytest.mark.parametrize(
@@ -628,7 +628,7 @@ def test_union_file_parameters_prefetch_only_file_arm(
         output=str,
     )
     udf = chain._query.steps[-1].udf.inner
-    assert (udf.prefetch, udf.prefetch_bytes) == (AUTO_PREFETCH, AUTO_PREFETCH_BYTES)
+    assert (udf._prefetch, udf._prefetch_bytes) == (AUTO_PREFETCH, AUTO_PREFETCH_BYTES)
     assert chain.to_values("y") == expected
     assert sorted(fetched) == ["a", "b"]
 
@@ -645,7 +645,7 @@ def test_nested_data_model_file_parameters_do_not_enable_auto_prefetch(test_sess
         chain.map(prefetch_bytes=100)
     mapped = chain.map(y=lambda holder: holder.item.path, params="holder", output=str)
     udf = mapped._query.steps[-1].udf.inner
-    assert (udf.prefetch, udf.prefetch_bytes, udf._effective_prefetch) == (
+    assert (udf._prefetch, udf._prefetch_bytes, udf._effective_prefetch) == (
         DEFAULT_PREFETCH,
         None,
         0,

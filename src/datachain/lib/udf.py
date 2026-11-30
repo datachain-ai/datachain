@@ -27,7 +27,7 @@ from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
 from datachain.lib.data_model import union_arms
 from datachain.lib.file import File, FileError
-from datachain.lib.settings import DEFAULT_PREFETCH
+from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
 from datachain.query.batch import (
@@ -340,7 +340,7 @@ class UDFAdapter:
 
     @property
     def prefetch(self) -> int:
-        return self.inner.prefetch
+        return self.inner._prefetch
 
 
 class UDFBase(AbstractUDF):
@@ -394,9 +394,9 @@ class UDFBase(AbstractUDF):
     is_input_batched = False
     is_output_batched = False
     udf_kind = "map"  # named in output errors: map, gen or agg
-    prefetch: int = 0
-    prefetch_bytes: int | None = None
-    prefetch_min_rows: int = 1
+    _prefetch: int = 0
+    _prefetch_bytes: int | None = None
+    _prefetch_min_rows: int = 1
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
@@ -572,7 +572,21 @@ class UDFBase(AbstractUDF):
     @property
     def _effective_prefetch(self) -> int:
         """Prefetch only when an input can carry a file."""
-        return self.prefetch if self._has_file_inputs else 0
+        return self._prefetch if self._has_file_inputs else 0
+
+    def _configure_prefetch(self, settings: "Settings") -> None:
+        self._prefetch = settings.prefetch or 0
+        self._prefetch_bytes = None
+        self._prefetch_min_rows = 1
+        # Batches keep the plain count; rows without files have nothing to fetch.
+        if self.is_input_batched or not self._has_file_inputs:
+            return
+        self._prefetch_bytes = settings.prefetch_bytes
+        if settings.prefetch_auto:
+            self._prefetch = AUTO_PREFETCH
+            if settings.prefetch_bytes is None:
+                self._prefetch_bytes = AUTO_PREFETCH_BYTES
+                self._prefetch_min_rows = 2 * DEFAULT_PREFETCH + 1
 
     @internal
     def read_columns(self) -> list[str]:
@@ -1005,8 +1019,8 @@ class Mapper(UDFBase):
             download_cb=download_cb,
             remove_prefetched=bool(prefetch) and not cache,
             batch_columns=batch_columns,
-            max_bytes=self.prefetch_bytes,
-            min_rows=self.prefetch_min_rows,
+            max_bytes=self._prefetch_bytes,
+            min_rows=self._prefetch_min_rows,
         )
 
         def _results(progress) -> Iterator[tuple]:
@@ -1375,8 +1389,8 @@ class Generator(UDFBase):
             download_cb=download_cb,
             remove_prefetched=bool(prefetch) and not cache,
             max_size=self.prefetch_max_size,
-            max_bytes=self.prefetch_bytes,
-            min_rows=self.prefetch_min_rows,
+            max_bytes=self._prefetch_bytes,
+            min_rows=self._prefetch_min_rows,
             prefetch_file=self._prefetch_file,
         )
 
