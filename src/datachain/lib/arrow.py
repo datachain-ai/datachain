@@ -893,6 +893,8 @@ def _scan_groups(
         part.to_batches(schema=schema, columns=columns, batch_size=batch_size)
     ) as batches:
         for batch in batches:
+            if not batch.num_rows:
+                continue
             while left == 0:
                 rg = next(rgs)
                 start, left = int(starts[rg.id]), rg.num_rows
@@ -1126,11 +1128,15 @@ class ArrowGenerator(Generator):
             return None
         assert self.input_schema is not None
         assert self.output is not None
+        # SQLite resolves column names case-insensitively.
+        used = None if names is None else {n.lower() for n in names}
         kept = {
             name: anno
             for name, anno in self.output.values.items()
-            if names is None
-            or not names.isdisjoint(SignalSchema({name: anno}).db_signals())
+            if used is None
+            or not used.isdisjoint(
+                c.lower() for c in SignalSchema({name: anno}).db_signals()
+            )
         }
         data = {k: v for k, v in kept.items() if k in self.output_schema.model_fields}
         raw = normalize_col_names(self.input_schema.names)
