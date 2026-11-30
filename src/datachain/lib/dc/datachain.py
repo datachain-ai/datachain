@@ -589,12 +589,13 @@ class DataChain:
         Parameters:
             cache: Enable files caching to speed up subsequent accesses to the same
                 files from the same or different chains. Defaults to False.
-            prefetch: Concurrent row downloads per process; inference batches in
-                `batch_map()`. Defaults to 16 for scalar files, or 2 batches.
-                Set to 0 for UDFs that read only part of a file, such as `get_info()`.
-            prefetch_bytes: Max bytes, by listed file size, downloaded ahead per
-                process in `map()` and `gen()`. Defaults to 512 MiB (at least 5
-                rows ahead) unless `prefetch=N` is set.
+            prefetch: Number of files downloaded in parallel ahead of the UDF, per
+                process; in `batch_map()`, the number of batches. Defaults to 16
+                files, or 2 batches. Set to 0 for UDFs that read only part of a
+                file, such as `get_info()`.
+            prefetch_bytes: Total size of files downloaded ahead of `map()` and
+                `gen()`, per process. Defaults to 512 MiB unless `prefetch` is set,
+                while still letting 5 files download ahead, however large.
             parallel: Number of processes to use for processing user-defined functions
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
@@ -1682,7 +1683,7 @@ class DataChain:
         settings = self._settings
         udf_obj.prefetch = settings.prefetch or 0
         udf_obj.prefetch_bytes = None
-        udf_obj._prefetch_min_rows = 1
+        udf_obj.prefetch_min_rows = 1
         # Batches keep the plain count; rows without files have nothing to fetch.
         if udf_obj.is_input_batched or not udf_obj._has_file_inputs:
             return
@@ -1691,7 +1692,7 @@ class DataChain:
             udf_obj.prefetch = AUTO_PREFETCH
             if settings.prefetch_bytes is None:
                 udf_obj.prefetch_bytes = AUTO_PREFETCH_BYTES
-                udf_obj._prefetch_min_rows = 2 * DEFAULT_PREFETCH + 1
+                udf_obj.prefetch_min_rows = 2 * DEFAULT_PREFETCH + 1
 
     def _bind_udf_settings(self, func, target_class):
         """Resolve a `BoundSpec` (e.g. a `datachain.llm` operation) into a concrete

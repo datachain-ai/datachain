@@ -74,7 +74,7 @@ def test_prefetched_files_are_removed_after_yield(tmp_dir, mocker, catalog, cach
         assert file.get_local_path()
 
 
-def test_prefetch_keeps_archives_other_workers_may_read(
+def test_pytorch_dataset_keeps_prefetched_archive_in_cache(
     tmp_dir, mocker, catalog, small_tar_member_data
 ):
     data, raw = small_tar_member_data

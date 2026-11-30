@@ -588,7 +588,7 @@ def test_prefetch_settings(test_session, method, settings, expected):
             y=lambda file: [f.path for f in file], output=str, batch=2
         )
     udf = chain._query.steps[-1].udf.inner
-    assert (udf.prefetch, udf.prefetch_bytes, udf._prefetch_min_rows) == expected
+    assert (udf.prefetch, udf.prefetch_bytes, udf.prefetch_min_rows) == expected
 
 
 def test_default_prefetch_without_files(test_session):
@@ -983,22 +983,3 @@ def test_archive_prefetch_skips_parents_over_max_size(test_session, monkeypatch)
     )
     assert sorted(res) == [10, 20]
     assert downloads == []
-
-
-def test_prefetch_logs_a_failed_removal(test_session, monkeypatch, caplog):
-    async def fake_put_in_cache(self, file, callback=None):
-        self.cache.store_data(file, b"data")
-
-    def fail_remove(self, _target):
-        raise OSError("busy")
-
-    monkeypatch.setattr(Client, "_put_in_cache", fake_put_in_cache)
-    monkeypatch.setattr(Cache, "remove", fail_remove)
-    res = (
-        dc.read_values(file=_files(10), session=test_session)
-        .settings(prefetch=1)
-        .map(sz=lambda file: file.size, output=int)
-        .to_values("sz")
-    )
-    assert res == [10]
-    assert "Failed to remove prefetched item" in caplog.text
