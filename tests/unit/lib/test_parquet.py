@@ -116,7 +116,10 @@ def test_read_parquet_select_reads_only_selected_columns(
     assert arrow_reads[-1] == ["unused", "length", "stats/x/max"]
 
 
-def test_read_parquet_filter_matches_column_name_in_any_case(tmp_dir, test_session):
+@skip_if_not_sqlite
+def test_read_parquet_filter_keeps_sqlite_case_insensitive_column_names(
+    tmp_dir, test_session
+):
     path = tmp_dir / "case.parquet"
     pq.write_table(pa.table({"id": [1, 2], "length": [7, 8]}), path)
     chain = dc.read_parquet(path.as_uri(), session=test_session)
