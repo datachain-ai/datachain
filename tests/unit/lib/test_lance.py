@@ -145,7 +145,12 @@ def test_read_lance_table_versions_and_pushdown(
         with pytest.raises(DatasetPrepareError):
             rl(u, version=v)
     for col in ("", "a`b"):
-        lance.write_dataset(pa.table({col: [1]}), bad_col := tmp_dir / "bad_col.lance")
+        try:
+            lance.write_dataset(
+                pa.table({col: [1]}), bad_col := tmp_dir / "bad_col.lance"
+            )
+        except OSError:  # newer Lance refuses the name itself
+            continue
         with pytest.raises(DatasetPrepareError, match="not supported"):
             rl(bad_col)
         shutil.rmtree(bad_col)
