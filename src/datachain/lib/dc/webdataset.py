@@ -50,4 +50,4 @@ def read_webdataset(
 
     chain = read_storage(path, session=session, settings=settings, **kwargs)
     wds = process_webdataset(core_extensions, spec, encoding)
-    return chain.filter(C("file.path").glob("*.tar")).gen(wds, output={column: spec})
+    return chain.filter(C("file.path").glob("*.tar"))._gen(wds, output={column: spec})

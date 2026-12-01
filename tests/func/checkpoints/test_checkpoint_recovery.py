@@ -1466,3 +1466,63 @@ def test_threaded_map_resumes_from_saved_row_ids(
     assert sorted(
         dc.read_dataset("squares", session=test_session).to_list("num", "value")
     ) == [(n, n * n) for n in numbers]
+
+
+@pytest.mark.parametrize("parallel", [1, 2])
+@pytest.mark.parametrize("verb", ["batch_map", "gen", "agg"])
+def test_threaded_udf_resumes_only_uncommitted_inputs(
+    test_session_tmpfile, tmp_path, monkeypatch, verb, parallel
+):
+    test_session = test_session_tmpfile
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED", raising=False)
+    numbers = list(range(40))
+    source = dc.read_values(num=numbers, session=test_session).save("nums")
+    attempted = tmp_path / "resumed"
+    attempted.mkdir()
+    fail = True
+
+    def square(num: int) -> int:
+        if not fail:
+            (attempted / str(num)).touch(exist_ok=False)
+        if fail and num == numbers[-1]:
+            raise ValueError("interrupted udf")
+        return num * num
+
+    def squares(num: list[int]) -> list[int]:
+        return [square(n) for n in num]
+
+    def gen_square(num: int) -> Iterator[int]:
+        yield square(num)
+
+    def agg_square(num: list[int]) -> Iterator[int]:
+        yield square(num[0])
+
+    def save():
+        chain = source.order_by("num").settings(
+            parallel=parallel, threads=4, batch_size=1
+        )
+        if verb == "batch_map":
+            chain = chain.batch_map(value=squares, batch=2)
+        elif verb == "gen":
+            chain = chain.gen(value=gen_square)
+        else:
+            chain = chain.agg(value=agg_square, partition_by="num")
+        chain.save("squares")
+
+    reset_session_job_state()
+    with pytest.raises(
+        ValueError if parallel == 1 else RuntimeError,
+        match="interrupted udf" if parallel == 1 else "UDF Execution Failed",
+    ):
+        save()
+
+    reset_session_job_state()
+    fail = False
+    save()
+
+    resumed = {int(p.name) for p in attempted.iterdir()}
+    assert numbers[-1] in resumed
+    assert len(resumed) < len(numbers)
+    assert sorted(
+        dc.read_dataset("squares", session=test_session).to_values("value")
+    ) == [n * n for n in numbers]

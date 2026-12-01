@@ -100,4 +100,4 @@ def read_hf(
     generator = HFGenerator(
         dataset, model, limit, *args, split_name=split_name, **kwargs
     )
-    return chain.gen(generator, output=output)
+    return chain._gen(generator, output=output)

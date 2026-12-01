@@ -114,7 +114,7 @@ def read_values(
         settings=settings,
         in_memory=in_memory,
     )
-    return chain.gen(_func_fr, output=output)
+    return chain._gen(_func_fr, output=output)
 
 
 def _flat_row(values: tuple, output: dict[str, "DataType"]) -> tuple:

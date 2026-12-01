@@ -264,8 +264,8 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
    (bootstrap dominates), or per-worker memory × N would OOM.
    Use parallel=True for CPU-bound work, subject to per-worker memory limits.
    For network-bound work, tune the count to memory and service limits.
-   threads=N runs N scalar map() calls at once per process for I/O-bound UDFs
-   (range reads, API calls; prefetch=0); threads share setup() state.
+   threads=N runs N map/gen/batch_map/agg calls at once per process for I/O-bound
+   UDFs (range reads, API calls; prefetch=0); threads share setup() state.
    ✓ chain.settings(parallel=True).map(emb=model_fn)
    ✓ chain.map(label=classify)                       # lightweight → sequential
    `workers=N` is Studio-only distributed processing — guard with dc.is_studio():

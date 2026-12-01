@@ -711,9 +711,10 @@ def test_delta_update_from_storage(test_session, tmp_dir, tmp_path):
     ).to_values("file.etag")[0] > etags[6]
 
 
+@pytest.mark.parametrize("threads", [None, 4])
 @pytest.mark.parametrize("explicit_key", [False, True])
 def test_delta_update_from_storage_after_overwrite_delete_and_add(
-    test_session, tmp_path, explicit_key
+    test_session, tmp_path, explicit_key, threads
 ):
     data_dir = tmp_path / "refresh"
     data_dir.mkdir()
@@ -743,8 +744,10 @@ def test_delta_update_from_storage_after_overwrite_delete_and_add(
             session=test_session,
             **kwargs,
         )
-        return chain.gen(generate, output={"file": File, "value": int}).filter(
-            C.value < 4
+        return (
+            chain.settings(threads=threads)
+            .gen(generate, output={"file": File, "value": int})
+            .filter(C.value < 4)
         )
 
     def rows(chain):
@@ -1232,7 +1235,8 @@ def test_delta_rejects_chain_that_changes_the_key(test_session, operation):
     )
 
 
-def test_delta_gen_reports_the_key_column_that_changed(test_session):
+@pytest.mark.parametrize("threads", [None, 4])
+def test_delta_gen_reports_the_key_column_that_changed(test_session, threads):
     def generate(id, ts):
         yield id, ts + 1
 
@@ -1242,7 +1246,8 @@ def test_delta_gen_reports_the_key_column_that_changed(test_session):
         delta=True,
         delta_on=["id", "ts"],
         session=test_session,
-    ).gen(generate, output={"id": int, "ts": int})
+    )
+    chain = chain.settings(threads=threads).gen(generate, output={"id": int, "ts": int})
 
     with pytest.raises(DataChainParamsError, match="change delta key 'ts'"):
         chain.save("composite_key_result")

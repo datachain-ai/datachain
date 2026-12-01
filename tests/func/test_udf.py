@@ -1452,6 +1452,52 @@ def test_threaded_parallel_map_keeps_files_until_read(
     assert all(not file.get_local_path() for file, _ in rows)
 
 
+@pytest.mark.parametrize(
+    "verb,prefetch",
+    [("batch_map", 0), ("batch_map", 4), ("gen", 0), ("gen", 4), ("agg", 0)],
+)
+def test_threaded_parallel_udfs_read_files(
+    test_session_tmpfile, tmp_path, verb, prefetch
+):
+    source = tmp_path / "files"
+    source.mkdir()
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    for i in range(40):
+        (source / str(i)).write_bytes(bytes([i]))
+
+    def read(file: File) -> int:
+        (calls / f"{os.getpid()}-{threading.get_ident()}").touch()
+        time.sleep(0.02)
+        with file.open() as stream:
+            return stream.read(1)[0]
+
+    chain = dc.read_storage(source.as_uri(), session=test_session_tmpfile).settings(
+        cache=False, parallel=2, threads=4, prefetch=prefetch
+    )
+    output = {"file": File, "value": int}
+    if verb == "batch_map":
+        chain = chain.batch_map(
+            value=lambda file: [read(f) for f in file], output=int, batch=3
+        )
+    elif verb == "gen":
+        chain = chain.gen(lambda file: [(file, read(file))], output=output)
+    else:
+        chain = chain.agg(
+            lambda file: [(file[0], read(file[0]))],
+            partition_by="file.path",
+            output=output,
+        )
+    rows = chain.save("bytes").to_list("file", "value")
+    assert sorted((int(file.name), value) for file, value in rows) == [
+        (i, i) for i in range(40)
+    ]
+    assert all(not file.get_local_path() for file, _ in rows)
+    threads_per_pid = Counter(p.name.split("-")[0] for p in calls.iterdir())
+    assert os.getpid() not in map(int, threads_per_pid)
+    assert all(count > 1 for count in threads_per_pid.values())
+
+
 def test_threaded_prefetch_failure_keeps_active_files_until_teardown(
     test_session, tmp_path, monkeypatch, mocker
 ):

@@ -73,7 +73,7 @@ def read_mcap(
     output: dict[str, Any] = (
         {"mcap": McapSlice} if step else {"mcap": McapFile, "summary": McapSummary}
     )
-    return chain.gen(_SummaryOnly(rows, options=(topics, step)), output=output)
+    return chain._gen(_SummaryOnly(rows, options=(topics, step)), output=output)
 
 
 class _SummaryOnly(Generator):

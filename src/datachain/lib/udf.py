@@ -398,6 +398,7 @@ class UDFBase(AbstractUDF):
     _prefetch: int = 0
     _prefetch_bytes: int | None = None
     _prefetch_min_rows: int = 1
+    _threads: int = 1
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
@@ -591,6 +592,13 @@ class UDFBase(AbstractUDF):
             if settings.prefetch_bytes is None:
                 self._prefetch_bytes = AUTO_PREFETCH_BYTES
                 self._prefetch_min_rows = 2 * DEFAULT_PREFETCH + 1
+
+    def _threaded(self, call: Callable, inputs: Iterable, prefetch=0, **options):
+        rows = _prefetch_rows(inputs, prefetch, threads=self._threads, **options)
+        # Prefetched rows and collected gen/agg outputs stay within N calls.
+        doubled = not prefetch and not self.is_output_batched
+        window = 2 * self._threads if doubled else self._threads
+        return _threaded_map(call, rows, self._threads, window)
 
     @internal
     def read_columns(self) -> list[str]:
@@ -861,12 +869,12 @@ def _threaded_map(
     pending: dict[int, Future] = {}
     releases: dict[int, Callable] = {}
     failed: Future | None = None
+    stopping = False
     lock = threading.Lock()
 
     def run(row):
-        if failed is None:
-            row_id, *args = row
-            return row_id, process(*args)
+        if failed is None and not stopping:
+            return row[0], process(*row)
 
     def finished(index, future):
         nonlocal failed
@@ -874,30 +882,35 @@ def _threaded_map(
             with lock:
                 if failed is None:
                     failed = future
-                    logger.error("Threaded map failed", exc_info=error)
+                    logger.error("Threaded UDF call failed", exc_info=error)
         done.put(index)
 
     def result():
         index = done.get()
         value = (failed or pending.pop(index)).result()
-        releases.pop(index)()
-        return value
+        try:
+            yield value
+        finally:
+            releases.pop(index)()
 
     pool = ThreadPoolExecutor(max_workers=threads)
     try:
-        with closing(rows):
-            for index, (row, give_back) in enumerate(rows):
-                releases[index] = give_back
-                with lock:
-                    # Skipped rows inherit the failure and release when input closes.
-                    pending[index] = future = failed or pool.submit(run, row)
-                future.add_done_callback(partial(finished, index))
-                while len(pending) >= max_in_flight or not done.empty():
-                    yield result()
-            while pending:
-                yield result()
+        for index, (row, give_back) in enumerate(rows):
+            releases[index] = give_back
+            with lock:
+                # Skipped rows inherit the failure and release when input closes.
+                pending[index] = future = failed or pool.submit(run, row)
+            future.add_done_callback(partial(finished, index))
+            while len(pending) >= max_in_flight or not done.empty():
+                yield from result()
+        while pending:
+            yield from result()
     finally:
-        _shutdown_map(pool, pending, releases)
+        stopping = True
+        try:
+            rows.close()
+        finally:
+            _shutdown_map(pool, pending, releases)
 
 
 def _shutdown_map(
@@ -910,7 +923,7 @@ def _shutdown_map(
 
     original = sys.exc_info()[1]
     if isinstance(original, KeyboardInterrupt):
-        logger.warning("Map interrupted. Waiting for running UDF calls to finish.")
+        logger.warning("UDF interrupted. Waiting for running UDF calls to finish.")
     interrupt = None
     while True:
         try:
@@ -926,6 +939,17 @@ def _shutdown_map(
             interrupt = interrupt or exc
     if interrupt is not None and original is None:
         raise interrupt
+
+
+def _collect(process: Callable) -> Callable:
+    def call(_id, *args) -> list:
+        result = process(*args)
+        if result is None:
+            return []
+        with safe_closing(result) as objs:
+            return list(objs)
+
+    return call
 
 
 def _get_cache(
@@ -975,7 +999,6 @@ class Mapper(UDFBase):
     """
 
     prefetch: int = 2
-    _threads: int = 1
 
     def run(
         self,
@@ -1022,29 +1045,30 @@ class Mapper(UDFBase):
             "min_rows": self._prefetch_min_rows,
         }
 
+        def call(id_, *args):
+            if batch_columns is None:
+                return self.process(*args)
+            return _batch_results(self._process_batch(len(id_), *args), len(id_), label)
+
         inputs = _prepare_rows(udf_inputs)
-        threaded = self._threads > 1 and batch_columns is None
+        threaded = self._threads > 1
         if threaded:
-            rows = _prefetch_rows(inputs, prefetch, threads=self._threads, **options)
-            window = self._threads if prefetch else 2 * self._threads
-            inputs = _threaded_map(self.process, rows, self._threads, window)
+            inputs = self._threaded(call, inputs, prefetch, **options)
         elif prefetch:
             inputs = _prefetch_inputs(inputs, prefetch, **options)
 
         def _results(progress) -> Iterator[tuple]:
             for id_, *udf_args in inputs:
+                result = udf_args[0] if threaded else call(id_, *udf_args)
                 if batch_columns is None:
-                    result = udf_args[0] if threaded else self.process(*udf_args)
                     row = (*output_row(result), id_)
                     progress.add(1)
                     yield row
                     continue
-                self._batch_length = len(id_)
-                results = _batch_results(self.process(*udf_args), len(id_), label)
-                progress.add(len(results))
+                progress.add(len(result))
                 # lazy: rows encoded before an invalid one are still written
-                for row_id, result in zip(id_, results, strict=True):
-                    yield (*output_row(result), row_id)
+                for row_id, value in zip(id_, result, strict=True):
+                    yield (*output_row(value), row_id)
 
         with (
             self._teardown_on_exit(),
@@ -1052,6 +1076,9 @@ class Mapper(UDFBase):
             _Progress(processed_cb) as progress,
         ):
             yield _results(progress)
+
+    def _process_batch(self, size: int, *args):
+        return self.process(*args)
 
 
 class BatchMapper(Mapper):
@@ -1208,6 +1235,9 @@ class _MultiSignalMapper(Mapper):
                 fn.output = SignalSchema({name: output_values[name]})
 
     def process(self, *args):
+        return self._process_batch(None, *args)
+
+    def _process_batch(self, size, *args):
         row_by_name = dict(zip(self.combined_params, args, strict=True))
         results: dict[str, Any] = {}
         for name in self._exec_order:
@@ -1223,9 +1253,7 @@ class _MultiSignalMapper(Mapper):
                 }
             result = self._callers[name](**kw)
             if self.is_input_batched:
-                result = _batch_results(
-                    result, self._batch_length, f"batch_map() entry {name!r}"
-                )
+                result = _batch_results(result, size, f"batch_map() entry {name!r}")
             results[name] = result
         if self.is_input_batched:
             return list(zip(*(results[name] for name in self._signal_map), strict=True))
@@ -1384,23 +1412,27 @@ class Generator(UDFBase):
 
         def _process_row(row_id, row):
             key = input_keys.pop(row_id) if key_columns else None
-            result = self.process(*row)
+            result = row[0] if threaded else self.process(*row)
             if result is None:
                 result = iter(())
             with safe_closing(result) as result_objs:
                 yield from _stored_rows(result_objs, key)
 
+        options: dict[str, Any] = {
+            "download_cb": download_cb,
+            "remove_prefetched": not cache,
+            "max_size": self.prefetch_max_size,
+            "max_bytes": self._prefetch_bytes,
+            "min_rows": self._prefetch_min_rows,
+            "prefetch_file": self._prefetch_file,
+        }
         prepared_inputs = _prepare_rows(udf_inputs)
-        prepared_inputs = _prefetch_inputs(
-            prepared_inputs,
-            prefetch,
-            download_cb=download_cb,
-            remove_prefetched=bool(prefetch) and not cache,
-            max_size=self.prefetch_max_size,
-            max_bytes=self._prefetch_bytes,
-            min_rows=self._prefetch_min_rows,
-            prefetch_file=self._prefetch_file,
-        )
+        threaded = self._threads > 1
+        if threaded:
+            call = _collect(self.process)
+            prepared_inputs = self._threaded(call, prepared_inputs, prefetch, **options)
+        else:
+            prepared_inputs = _prefetch_inputs(prepared_inputs, prefetch, **options)
 
         with (
             self._teardown_on_exit(),
@@ -1451,7 +1483,7 @@ class Aggregator(UDFBase):
         if PARTITION_COLUMN_ID in udf_fields:
             partition_id_idx = list(udf_fields).index(PARTITION_COLUMN_ID)
 
-        with self._teardown_on_exit():
+        def _partitions():
             for batch in udf_inputs:
                 # Get partition_id from first row if available (all rows in batch
                 # share it). This is used to track which partition produced each
@@ -1467,6 +1499,19 @@ class Aggregator(UDFBase):
                 udf_args = [
                     list(arg) if isinstance(arg, tuple) else arg for arg in batched_args
                 ]
-                output = _output(self.process(*udf_args))
-                processed_cb.relative_update(len(batch))
+                yield (input_id, len(batch)), *udf_args
+
+        partitions = _partitions()
+        threaded = self._threads > 1
+        if threaded:
+            partitions = self._threaded(_collect(self.process), partitions)
+
+        with (
+            self._teardown_on_exit(),
+            safe_closing(udf_inputs),
+            closing(partitions),
+        ):
+            for (input_id, size), *udf_args in partitions:
+                output = _output(udf_args[0] if threaded else self.process(*udf_args))
+                processed_cb.relative_update(size)
                 yield input_id, output

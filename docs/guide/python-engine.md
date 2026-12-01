@@ -189,7 +189,7 @@ chain = (
 )
 ```
 
-For I/O-bound `map()` functions that read part of a file or call an API, `threads=N` runs N calls at once in each process; threads share the `setup()` state:
+For I/O-bound functions that read part of a file or call an API, `threads=N` runs N calls at once in each process, in `map()`, `gen()`, `batch_map()` and `agg()`; threads share the `setup()` state:
 
 ```python
 chain.settings(parallel=4, threads=16, prefetch=0).map(info=read_header)
