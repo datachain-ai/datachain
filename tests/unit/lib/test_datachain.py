@@ -2065,6 +2065,16 @@ def test_persist_restores_sys_signals_after_merge(test_session):
     assert sys_schema["sys.rand"] is int
 
 
+def test_persist_in_non_default_project(test_session):
+    persisted = (
+        dc.read_values(num=[1, 2], session=test_session)
+        .settings(project="numbers")
+        .persist()
+    )
+    assert persisted.dataset.project.name == "numbers"
+    assert sorted(persisted.to_values("num")) == [1, 2]
+
+
 def test_shuffle_after_merge(test_session):
     left = dc.read_values(ids=[1, 2], session=test_session)
     right = dc.read_values(ids=[1, 2], extra=["x", "y"], session=test_session)
