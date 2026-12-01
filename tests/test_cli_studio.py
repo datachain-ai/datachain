@@ -610,12 +610,29 @@ def test_studio_old_config_token_is_revoked_at_an_inherited_url(get_access_token
         (500, {"json": {"detail": "Oops"}}, "500 Server Error"),
     ],
 )
-def test_studio_login_http_error(capsys, status_code, body, expected):
+def test_studio_login_http_error(get_access_token, capsys, status_code, body, expected):
     with requests_mock.mock() as m:
         m.post(f"{STUDIO_URL}/api/device-login", status_code=status_code, **body)
+        get_access_token.side_effect = lambda **_: requests.post(
+            f"{STUDIO_URL}/api/device-login", timeout=1
+        ).raise_for_status()
         assert main(["auth", "login", "--no-open"]) == 1
 
     assert f"Failed to authenticate with Studio: {expected}" in capsys.readouterr().err
+
+
+def test_studio_login_sdk_error_detail(capsys):
+    with requests_mock.mock() as m:
+        m.post(
+            f"{STUDIO_URL}/api/device-login",
+            status_code=400,
+            json={"detail": "Invalid token scope"},
+        )
+        assert main(["auth", "login", "--no-open"]) == 1
+
+    assert "Failed to authenticate with Studio: Invalid token scope" in (
+        capsys.readouterr().err
+    )
 
 
 def test_studio_logout(capsys, global_config_dir):
