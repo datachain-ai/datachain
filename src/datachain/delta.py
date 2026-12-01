@@ -3,14 +3,12 @@ from copy import copy
 from functools import wraps
 from typing import TYPE_CHECKING, TypeVar
 
-import datachain
 from datachain.dataset import DatasetDependency, DatasetRecord
 from datachain.error import (
     DatasetNotFoundError,
     DatasetVersionNotFoundError,
     SchemaDriftError,
 )
-from datachain.project import Project
 from datachain.query.dataset import UnionSchemaMismatchError
 
 if TYPE_CHECKING:
@@ -129,22 +127,26 @@ def _safe_union(
 
 
 def _read_source(
-    name: str, project: Project, version: str, current_only: bool, session
+    source: DatasetRecord, version: str, current_only: bool, session
 ) -> "DataChain":
     from datachain.lib.dc import C
+    from datachain.lib.dc.datasets import read_dataset_record
 
-    chain = datachain.read_dataset(
-        name,
-        namespace=project.namespace.name,
-        project=project.name,
-        version=version,
-        session=session,
-    )
+    chain = read_dataset_record(source, version, session)
     if current_only:
         column = chain.signals_schema.get_file_signal()
         assert column is not None
         chain = chain.filter(C(f"{column}.is_latest"))
     return chain
+
+
+def _persisted_empty(chain: "DataChain") -> bool:
+    """Whether a chain returned by `persist()` has no rows, using the row count
+    its save stored instead of a count query."""
+    step = chain._query.starting_step
+    assert step is not None
+    num_objects = step.dataset.get_version(step.dataset_version).num_objects
+    return chain.empty if num_objects is None else num_objects == 0
 
 
 def _build_source_retry_chain(
@@ -175,17 +177,12 @@ def _get_source_info(
     source_ds: DatasetRecord,
     result_dependencies: list[DatasetDependency | None],
     catalog,
-) -> tuple[
-    str | None,
-    Project | None,
-    str | None,
-    str | None,
-]:
+) -> tuple[DatasetRecord, str] | None:
     """Get source dataset information using already-fetched result dependencies.
 
     Returns:
-        Tuple of (source_name, source_project, source_version, source_latest_version).
-        Returns (None, None, None, None) if source dataset was removed.
+        Tuple of (refreshed source dataset, source version the result used).
+        Returns None if source dataset was removed.
     """
     source_ds_dep = next(
         (
@@ -200,7 +197,7 @@ def _get_source_info(
     )
     if not source_ds_dep:
         # Starting dataset was removed, back off to normal dataset creation
-        return None, None, None, None
+        return None
 
     # Refresh starting dataset to have new versions if they are created
     source_ds = catalog.get_dataset(
@@ -211,12 +208,7 @@ def _get_source_info(
         include_incomplete=False,
     )
 
-    return (
-        source_ds.name,
-        source_ds.project,
-        source_ds_dep.version,
-        source_ds.latest_version,
-    )
+    return source_ds, source_ds_dep.version
 
 
 def _normalize_dependencies(
@@ -289,27 +281,22 @@ def _build_source_replay_input(
     Return None if the source was removed from the result's dependencies.
     """
     assert source_query.starting_step is not None
-    name, project, version, latest_version = _get_source_info(
+    source_info = _get_source_info(
         source_query.starting_step.dataset, result_dependencies, source_query.catalog
     )
-    if name is None:
+    if source_info is None:
         return None
-    assert project is not None
-    assert version is not None
-    assert latest_version is not None
+    source_ds, version = source_info
+    latest_version = source_ds.latest_version
 
     from datachain.diff import CompareStatus, _compare
     from datachain.lib.dc import C
 
     current_only = source_query.listing_fn is not None
-    source = _read_source(
-        name, project, latest_version, current_only, source_query.session
-    )
+    source = _read_source(source_ds, latest_version, current_only, source_query.session)
     changes = replay = None
     if version != latest_version:
-        previous = _read_source(
-            name, project, version, current_only, source_query.session
-        )
+        previous = _read_source(source_ds, version, current_only, source_query.session)
         status_col = "dc_delta_status"
         names = {name.casefold() for name in source.signals_schema.values}
         while status_col.casefold() in names:
@@ -331,11 +318,11 @@ def _build_source_replay_input(
         replay = changes.filter(C(status_col) != CompareStatus.DELETED).select_except(
             status_col
         )
-    changed = [changes] if changes is not None and not changes.empty else []
+    changed = [changes] if changes is not None and not _persisted_empty(changes) else []
     retry = _build_source_retry_chain(result_dataset, source, spec, changes)
     if retry is not None:
         retry = retry._persist(preserve_hash=True, hash_salt=retry_salt)
-        if not retry.empty:
+        if not _persisted_empty(retry):
             changed.append(retry)
             replay = retry if replay is None else replay.union(retry)
 
@@ -364,6 +351,7 @@ def delta_retry_update(
     Returns a tuple containing:
         (filtered chain for delta/retry processing, dependencies, found records flag)
     """
+    from datachain.lib.dc.datasets import read_dataset_record
 
     catalog = dc.session.catalog
     dc._query.resolve_all_listings()
@@ -388,22 +376,12 @@ def delta_retry_update(
 
     dependencies: list[DatasetDependency | None] = [
         d
-        for d in catalog.get_dataset_dependencies(
-            name,
-            latest_version,
-            namespace_name=namespace_name,
-            project_name=project_name,
-            indirect=False,
+        for d in catalog.metastore.get_direct_dataset_dependencies(
+            dataset, latest_version
         )
         if d is None or not d.removed
     ]
-    latest_dataset = datachain.read_dataset(
-        name,
-        namespace=namespace_name,
-        project=project_name,
-        version=latest_version,
-        session=dc.session,
-    )
+    latest_dataset = read_dataset_record(dataset, latest_version, dc.session)
     updated_versions: dict[tuple[str, str, str], str] = {}
     result_key = _get_shared_result_key(delta_sources)
 
@@ -445,7 +423,10 @@ def delta_retry_update(
     replayed_delta_chain = dc._evolve(
         query=dc._query.replace_sources(replacements)
     ).persist()
-    if replayed_delta_chain.empty and retained_chain.count() == latest_dataset.count():
+    if (
+        _persisted_empty(replayed_delta_chain)
+        and retained_chain.count() == latest_dataset.count()
+    ):
         return None, None, False
     normalized_dependencies = _normalize_dependencies(dependencies, updated_versions)
 
