@@ -36,6 +36,33 @@ def test_string_length(test_session):
     ]
 
 
+def test_get_element_of_string_split(test_session):
+    def element(index, limit=None):
+        return func.array.get_element(func.string.split("path", "/", limit), index)
+
+    ds = (
+        dc.read_values(
+            id=(1, 2),
+            path=("a/b/c.txt", "dir/sub dir/файл"),
+            session=test_session,
+        )
+        .mutate(
+            first=element(0),
+            first_limited=element(0, limit=1),
+            second=element(1),
+            rest=element(1, limit=1),
+            last=element(-1),
+        )
+        .order_by("id")
+        .to_list("first", "first_limited", "second", "rest", "last")
+    )
+
+    assert ds == [
+        ("a", "a", "b", "b/c.txt", "c.txt"),
+        ("dir", "dir", "sub dir", "sub dir/файл", "файл"),
+    ]
+
+
 def test_string_split(test_session):
     class Data(dc.DataModel):
         s1: str
