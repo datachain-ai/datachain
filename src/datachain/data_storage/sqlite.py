@@ -1084,4 +1084,5 @@ class SQLiteWarehouse(AbstractWarehouse):
         free = conn.execute("PRAGMA freelist_count").fetchone()[0]
         # One write transaction per batch lets other writers in between.
         for _ in range(0, free, RECLAIM_BATCH_PAGES):
-            conn.execute(f"PRAGMA incremental_vacuum({RECLAIM_BATCH_PAGES})").fetchall()
+            # execute() frees only one page per call on Python 3.11
+            conn.executescript(f"PRAGMA incremental_vacuum({RECLAIM_BATCH_PAGES})")
