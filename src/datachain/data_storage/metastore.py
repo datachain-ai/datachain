@@ -1,6 +1,7 @@
 import copy
 import logging
 import os
+import sqlite3
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -29,6 +30,7 @@ from sqlalchemy import (
     or_,
     select,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import func as f
 from sqlalchemy.sql.selectable import Join
 
@@ -43,6 +45,7 @@ from datachain.checkpoint_event import (
 from datachain.data_storage import JobQueryType, JobStatus
 from datachain.data_storage.serializer import Serializable
 from datachain.dataset import (
+    DEFAULT_DATASET_VERSION,
     SESSION_DATASET_PREFIX,
     DatasetDependency,
     DatasetListRecord,
@@ -57,6 +60,7 @@ from datachain.error import (
     CheckpointNotFoundError,
     ConcurrentDatasetModificationError,
     DataChainError,
+    DatasetInvalidVersionError,
     DatasetNotFoundError,
     NamespaceDeleteNotAllowedError,
     NamespaceNotFoundError,
@@ -87,6 +91,7 @@ DatasetDependencyNode = dependency.DatasetDependencyNode
 logger = logging.getLogger("datachain")
 DEPTH_LIMIT_DEFAULT = 100
 JOB_ANCESTRY_MAX_DEPTH = 100
+_MAX_VERSION_CLAIM_RETRIES = 20
 
 
 class AbstractMetastore(ABC, Serializable):
@@ -469,6 +474,220 @@ class AbstractMetastore(ABC, Serializable):
         When ``expected_status`` or ``expected_job_id`` is given the
         version-level UPDATE is guarded accordingly; if no version row matches,
         raises :class:`DataChainError` before touching the dataset-level row."""
+
+    def start_dataset_save(
+        self,
+        name: str,
+        project: Project | None = None,
+        version: str | None = None,
+        *,
+        schema: dict[str, Any],
+        feature_schema: dict | None = None,
+        query_script: str = "",
+        sources: str = "",
+        validate_version: bool | None = True,
+        uuid: str | None = None,
+        description: str | None = None,
+        attrs: list[str] | None = None,
+        update_version: str | None = "patch",
+        job_id: str | None = None,
+        content_hash: str | None = None,
+    ) -> DatasetRecord:
+        """Create the dataset if it's missing and claim a version in CREATED.
+
+        An explicit ``version`` must be unused. Without it the next version by
+        ``update_version`` is claimed, retrying on conflict with other writers.
+        Returns the dataset with only the claimed version.
+        """
+        try:
+            dataset = self.get_dataset(
+                name,
+                namespace_name=project.namespace.name if project else None,
+                project_name=project.name if project else None,
+                versions=None,
+            )
+
+            if (description or attrs) and (
+                dataset.description != description or dataset.attrs != attrs
+            ):
+                description = description or dataset.description
+                attrs = attrs or dataset.attrs
+
+                self.update_dataset(
+                    dataset,
+                    description=description,
+                    attrs=attrs,
+                )
+
+        except DatasetNotFoundError:
+            dataset = self.create_dataset(
+                name,
+                project.id if project else None,
+                feature_schema=feature_schema,
+                query_script=query_script,
+                schema=schema,
+                ignore_if_exists=True,
+                description=description,
+                attrs=attrs,
+            )
+
+        return self._claim_dataset_version(
+            dataset=dataset,
+            name=name,
+            version=version,
+            project=project,
+            schema=schema,
+            feature_schema=feature_schema,
+            query_script=query_script,
+            sources=sources,
+            uuid=uuid,
+            job_id=job_id,
+            validate_version=validate_version,
+            update_version=update_version,
+            content_hash=content_hash,
+        )
+
+    def _recreate_dataset(
+        self,
+        dataset: DatasetRecord,
+        name: str,
+        project: Project | None,
+        schema: dict[str, Any],
+        feature_schema: dict | None,
+        query_script: str,
+    ) -> DatasetRecord:
+        return self.create_dataset(
+            name,
+            project.id if project else None,
+            feature_schema=feature_schema,
+            query_script=query_script,
+            schema=schema,
+            ignore_if_exists=True,
+            description=dataset.description,
+            attrs=dataset.attrs,
+        )
+
+    @staticmethod
+    def _next_auto_version(dataset: DatasetRecord, update_version: str | None) -> str:
+        """Compute the next version for a dataset based on the update strategy."""
+        if not dataset.all_versions:
+            return DEFAULT_DATASET_VERSION
+        if update_version == "major":
+            return dataset.next_version_major
+        if update_version == "minor":
+            return dataset.next_version_minor
+        return dataset.next_version_patch
+
+    def _claim_dataset_version(
+        self,
+        dataset: DatasetRecord,
+        name: str,
+        version: str | None,
+        project: Project | None,
+        schema: dict[str, Any],
+        feature_schema: dict | None,
+        query_script: str,
+        sources: str,
+        uuid: str | None,
+        job_id: str | None,
+        validate_version: bool | None,
+        update_version: str | None,
+        content_hash: str | None = None,
+    ) -> DatasetRecord:
+        """
+        Try to claim a dataset version, retrying on conflict.
+
+        When *version* is explicit (not None), a single attempt is made and
+        a conflict raises immediately.  When *version* is None the target is
+        auto-computed from the dataset and retried up to
+        ``_MAX_VERSION_CLAIM_RETRIES`` times on conflict.
+        """
+        max_retries = _MAX_VERSION_CLAIM_RETRIES
+        target_version = version or self._next_auto_version(dataset, update_version)
+
+        for attempt in range(1 + max_retries):
+            if dataset.has_version(target_version):
+                if dataset.get_version(target_version).is_removed:
+                    raise DatasetInvalidVersionError(
+                        f"Version {target_version} of dataset {name} was "
+                        "removed. Pick a different version."
+                    )
+                raise DatasetInvalidVersionError(
+                    f"Dataset {name} already has version {target_version}"
+                )
+
+            if validate_version and not dataset.is_valid_next_version(target_version):
+                raise DatasetInvalidVersionError(
+                    f"Version {target_version} must be higher than"
+                    f" the current latest one"
+                )
+
+            try:
+                dataset, version_created = self.create_dataset_version(
+                    dataset,
+                    target_version,
+                    status=DatasetStatus.CREATED,
+                    sources=sources,
+                    feature_schema=feature_schema,
+                    query_script=query_script,
+                    schema=schema,
+                    ignore_if_exists=True,
+                    job_id=job_id,
+                    uuid=uuid,
+                    content_hash=content_hash,
+                )
+            except (
+                DatasetNotFoundError,
+                IntegrityError,
+                sqlite3.IntegrityError,
+            ):
+                dataset = self._recreate_dataset(
+                    dataset, name, project, schema, feature_schema, query_script
+                )
+                target_version = version or self._next_auto_version(
+                    dataset, update_version
+                )
+                continue
+
+            if version_created:
+                assert len(dataset.versions) == 1
+                assert dataset.versions[0].version == target_version
+                return dataset
+
+            # Another writer claimed this version between our check and insert.
+            if version or attempt >= max_retries:
+                break
+
+            logger.debug(
+                "Version %s of dataset %s was claimed by another writer "
+                "(attempt %d/%d), retrying with next version",
+                target_version,
+                name,
+                attempt + 1,
+                1 + max_retries,
+            )
+            try:
+                dataset = self.get_dataset(
+                    name,
+                    namespace_name=project.namespace.name if project else None,
+                    project_name=project.name if project else None,
+                    versions=None,
+                )
+            except DatasetNotFoundError:
+                dataset = self._recreate_dataset(
+                    dataset, name, project, schema, feature_schema, query_script
+                )
+            target_version = self._next_auto_version(dataset, update_version)
+
+        if version:
+            raise DatasetInvalidVersionError(
+                f"Version {target_version} of dataset {name} was claimed by"
+                " another writer"
+            )
+        raise DatasetInvalidVersionError(
+            f"Failed to claim a version for dataset {name} after"
+            f" {1 + max_retries} attempts due to concurrent writers"
+        )
 
     def finish_dataset_save(
         self,

@@ -3261,7 +3261,7 @@ class DatasetQuery:
                     temp_table, warehouse.dataset_table_name(dataset, version)
                 )
                 self.temp_table_names.remove(temp_table_name)
-                self.catalog.complete_dataset_version(
+                completed = self.catalog.complete_dataset_version(
                     dataset,
                     version,
                     expected_job_id=job_id,
@@ -3282,6 +3282,7 @@ class DatasetQuery:
             project_name=project.name,
             version=version,
             session=self.session,
+            dataset=completed,
         )
 
     def _check_explicit_version(

@@ -1,5 +1,6 @@
 import posixpath
 import uuid
+from collections import Counter
 from unittest.mock import ANY
 
 import pytest
@@ -1061,3 +1062,77 @@ def test_saved_dataset_catalog_keeps_dataset_and_version_uuids(test_session):
 
     assert info.dataset_uuid == record.uuid
     assert info.uuid == record.get_version(source.version).uuid
+
+
+SAVE_CALLS = (
+    "get_dataset",
+    "create_dataset",
+    "create_dataset_version",
+    "link_dataset_version_to_job",
+    "add_dataset_dependency",
+    "update_dataset_version",
+    "update_dataset_status",
+    "start_dataset_save",
+    "finish_dataset_save",
+)
+
+
+def _outer_metastore_calls(monkeypatch, metastore) -> Counter:
+    calls: Counter = Counter()
+    depth = [0]
+
+    def counted(name, method):
+        def wrapper(*args, **kwargs):
+            if not depth[0]:
+                calls[name] += 1
+            depth[0] += 1
+            try:
+                return method(*args, **kwargs)
+            finally:
+                depth[0] -= 1
+
+        return wrapper
+
+    for name in SAVE_CALLS:
+        monkeypatch.setattr(metastore, name, counted(name, getattr(metastore, name)))
+    return calls
+
+
+@pytest.mark.parametrize("delta", [False, True], ids=["plain_save", "delta_update"])
+def test_save_metastore_calls(test_session, monkeypatch, delta):
+    def save():
+        return (
+            dc.read_dataset(
+                "calls_source", session=test_session, delta=delta, delta_on="id"
+            )
+            .map(double=lambda id: id * 2, output=int)
+            .save("calls_output")
+        )
+
+    dc.read_values(id=list(range(10)), session=test_session).save("calls_source")
+    save()
+    dc.read_values(id=list(range(15)), session=test_session).save("calls_source")
+    calls = _outer_metastore_calls(monkeypatch, test_session.catalog.metastore)
+
+    result = save()
+
+    saves = 3 if delta else 1
+    assert dict(calls) == {
+        "get_dataset": 7 if delta else 1,
+        "start_dataset_save": saves,
+        "finish_dataset_save": saves,
+    }
+    assert result.version == "1.0.1"
+    assert sorted(result.to_values("double")) == [i * 2 for i in range(15)]
+
+
+def test_save_records_dependencies_of_session_dataset_once(test_session):
+    source = dc.read_values(id=[1, 2, 3], session=test_session).save("deps_source")
+    persisted = source.filter(dc.C("id") > 1).persist()
+
+    persisted.union(source).save("deps_output")
+
+    assert [
+        (d.name, d.version)
+        for d in test_session.catalog.get_dataset_dependencies("deps_output", "1.0.0")
+    ] == [("deps_source", "1.0.0")]

@@ -1589,6 +1589,8 @@ def test_running_ancestor_version_is_not_reclaimed_and_completion_is_owner_fence
 
     with pytest.raises(ConcurrentDatasetModificationError):
         catalog.complete_dataset_version(ds1, "1.0.0", expected_job_id=job1)
+    taken = catalog.get_dataset("concurrent_save", versions=["1.0.0"])
+    assert taken.get_version("1.0.0").job_id == job2
 
 
 def test_delayed_reservation_release_does_not_delete_replacement(
@@ -1706,18 +1708,18 @@ def test_removing_claim_recovers_after_error_or_dead_owner(test_session, monkeyp
 def test_claim_version_recreates_dataset_deleted_by_failed_first_save(
     test_session, monkeypatch
 ):
-    catalog = test_session.catalog
-    create_ver = catalog.create_dataset_version
+    metastore = test_session.catalog.metastore
+    create_ver = metastore.create_dataset_version
     deleted_once = False
 
     def delete_parent_then_create(dataset, version, **kwargs):
         nonlocal deleted_once
         if dataset.name == "first_race" and not deleted_once:
             deleted_once = True
-            catalog.metastore.remove_dataset(dataset)
+            metastore.remove_dataset(dataset)
         return create_ver(dataset, version, **kwargs)
 
-    monkeypatch.setattr(catalog, "create_dataset_version", delete_parent_then_create)
+    monkeypatch.setattr(metastore, "create_dataset_version", delete_parent_then_create)
     saved = dc.read_values(v=[1], session=test_session).save("first_race")
     assert deleted_once
     assert saved.version == "1.0.0"
