@@ -575,7 +575,9 @@ class UDFBase(AbstractUDF):
         setup = any(name in self.params.setup_func for name in self.params.values)
         return self._prefetch if setup or self._has_file_inputs else 0
 
-    def _configure_prefetch(self, settings: "Settings") -> None:
+    @internal
+    def configure_prefetch(self, settings: "Settings") -> None:
+        """Set the prefetch count and byte budget from the chain settings."""
         self._prefetch = settings.prefetch or 0
         self._prefetch_bytes = None
         self._prefetch_min_rows = 1

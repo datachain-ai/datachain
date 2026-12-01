@@ -1307,7 +1307,7 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
-        udf_obj._configure_prefetch(self._settings)
+        udf_obj.configure_prefetch(self._settings)
 
         sys_schema = SignalSchema({"sys": Sys})
         return self._evolve(
@@ -1453,7 +1453,7 @@ class DataChain:
             ```
         """
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
-        udf_obj._configure_prefetch(self._settings)
+        udf_obj.configure_prefetch(self._settings)
         udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
             udf_obj.output
         )
