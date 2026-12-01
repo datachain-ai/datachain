@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from contextlib import aclosing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from email.utils import formatdate
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from huggingface_hub import HfApi, hf_file_system
 from huggingface_hub.hf_api import RepoFile
 from huggingface_hub.hf_file_system import HfFileSystemFile, HfFileSystemStreamFile
 from huggingface_hub.utils import (
+    EntryNotFoundError,
     GatedRepoError,
     HfHubHTTPError,
     HFValidationError,
@@ -326,6 +328,26 @@ def test_paths_info_bad_reply(catalog, hf_repositories, hub, sub, reply, match):
     c = _serve_pinned(hub, catalog, sha, tree, lambda h, _: h.Response(200, json=reply))
     with pytest.raises(RuntimeError, match=rf"{sha}.*{match}"):
         _list_hf(c, f"org/repo@{sha}{sub}")
+
+
+def test_listing_without_a_root_tree_or_a_commit_raises(
+    catalog, monkeypatch, hf_repositories, hub
+):
+    def serve(req):
+        if "/tree/" in req.url.path:
+            return http.Response(404, headers={"X-Error-Code": "EntryNotFound"})
+        return None
+
+    http = hub(serve)
+    fs = HfClient("datasets", {"token": False}, catalog.cache).fs.sync_fs
+    pinned = fs.resolve_path(f"datasets/org/repo@{'d' * 40}")
+    with pytest.raises(EntryNotFoundError):
+        fs.list_repo_files(pinned)
+    monkeypatch.setattr(
+        fs._api, "repo_info", Mock(return_value=SimpleNamespace(sha=None))
+    )
+    with pytest.raises(RuntimeError, match="No sha"):
+        fs.list_repo_files(replace(pinned, revision="main"))
 
 
 @pytest.mark.parametrize(
