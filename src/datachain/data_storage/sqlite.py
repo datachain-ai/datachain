@@ -1,6 +1,7 @@
 import logging
 import os
 import sqlite3
+import sys
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from functools import cached_property, partial, wraps
@@ -184,6 +185,12 @@ class SQLiteDatabaseEngine(DatabaseEngine):
             else:
                 db_file = db_file or DataChainDir.find().db
                 db = sqlite3.connect(db_file, detect_types=DETECT_TYPES)
+            # An unknown double-quoted name is an error, not a string literal.
+            if sys.version_info >= (3, 12) and hasattr(
+                sqlite3, "SQLITE_DBCONFIG_DQS_DML"
+            ):
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DDL, False)
             create_user_defined_sql_functions(db)
             engine = sqlalchemy.create_engine(
                 "sqlite+pysqlite:///", creator=lambda: db, future=True
@@ -220,8 +227,6 @@ class SQLiteDatabaseEngine(DatabaseEngine):
                     max_variable_number = int(option.split("=")[1])
 
             if os.environ.get("DEBUG_SHOW_SQL_QUERIES"):
-                import sys
-
                 db.set_trace_callback(lambda stmt: print(stmt, file=sys.stderr))
 
             load_usearch_extension(db)
