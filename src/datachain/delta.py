@@ -3,7 +3,6 @@ from copy import copy
 from functools import wraps
 from typing import TYPE_CHECKING, TypeVar
 
-import datachain
 from datachain.dataset import DatasetDependency, DatasetRecord
 from datachain.error import (
     DatasetNotFoundError,
@@ -133,17 +132,7 @@ def _read_source(
     from datachain.lib.dc import C
     from datachain.lib.dc.datasets import read_dataset_record
 
-    if source.has_version(version):
-        chain = read_dataset_record(source, version, session)
-    else:
-        # A version missing locally may still be pulled from Studio.
-        chain = datachain.read_dataset(
-            source.name,
-            namespace=source.project.namespace.name,
-            project=source.project.name,
-            version=version,
-            session=session,
-        )
+    chain = read_dataset_record(source, version, session)
     if current_only:
         column = chain.signals_schema.get_file_signal()
         assert column is not None
