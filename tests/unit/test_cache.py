@@ -2,6 +2,7 @@ import asyncio
 import errno
 import os
 import stat
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -322,6 +323,10 @@ def test_download_snapshots_identity_before_await(cache):
     assert not cache.contains(file)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="two writers of one object can't remove a read-only hardlink on Windows",
+)
 def test_concurrent_download_separate_event_loops_safe(cache):
     file = File(source="s3://bucket", path="loop.bin", etag="e1", size=4)
     barrier = threading.Barrier(2)
