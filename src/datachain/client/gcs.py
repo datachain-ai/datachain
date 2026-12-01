@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from datetime import datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from urllib.parse import quote
 
@@ -222,20 +223,26 @@ class GCSClient(RangeListedClient):
             raise FileNotFoundError(file.get_fs_path())
         return int(size)
 
-    async def _is_zonal(self, bucket: str) -> bool:
+    async def _uses_grpc_data_path(self, bucket: str) -> bool:
         fs = self.fs
+        if hasattr(fs, "_uses_grpc_data_path"):
+            return await fs._uses_grpc_data_path(bucket)
         if not hasattr(fs, "_lookup_bucket_type"):
             return False
         if (bucket_type := fs._storage_layout_cache.get(bucket)) is None:
-            # gcsfs asks again for a type it could not learn, as that of a public
-            # bucket read anonymously: the filesystem keeps the type of each bucket,
-            # and the lookup of one while it runs
+            # Older gcsfs retries UNKNOWN on every read. Keep that fallback for
+            # five minutes; newer gcsfs manages expiry and invalidation itself.
             types = vars(fs).setdefault("_datachain_bucket_types", {})
-            if bucket not in types:
-                types[bucket] = asyncio.ensure_future(fs._lookup_bucket_type(bucket))
-            if asyncio.isfuture(types[bucket]):
-                types[bucket] = await types[bucket]
-            bucket_type = types[bucket]
+            if bucket not in types or monotonic() >= types[bucket][0]:
+                types[bucket] = (
+                    monotonic() + 300,
+                    asyncio.ensure_future(fs._lookup_bucket_type(bucket)),
+                )
+            try:
+                bucket_type = await types[bucket][1]
+            except BaseException:
+                types.pop(bucket, None)
+                raise
         return bucket_type.name == "ZONAL_HIERARCHICAL"
 
     async def _checked_fetch(self, file: File, sized: bool):
@@ -250,8 +257,8 @@ class GCSClient(RangeListedClient):
         url = fs.url(path)
         if pinned and not url.endswith(f"&generation={file.version}"):
             return None  # gcsfs takes it for a part of the name
-        if await self._is_zonal(fs.split_path(path)[0]):
-            return None  # gcsfs reads a zonal bucket over gRPC
+        if await self._uses_grpc_data_path(fs.split_path(path)[0]):
+            return None  # gcsfs reads zonal and Rapid Cache Ultra buckets over gRPC
 
         async def fetch(start: int, end: int | None) -> bytes | None:
             headers = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}

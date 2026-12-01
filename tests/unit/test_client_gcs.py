@@ -5,6 +5,7 @@ import io
 import threading
 from datetime import timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -13,8 +14,9 @@ from aiohttp import web
 from dateutil.parser import isoparse
 from fsspec.asyn import sync
 from fsspec.callbacks import DEFAULT_CALLBACK
+from gcsfs import extended_gcsfs
 from gcsfs.core import GCSFile
-from gcsfs.extended_gcsfs import BucketType, ExtendedGcsFileSystem
+from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
@@ -367,10 +369,12 @@ def gcs_stub_url():
 
 @pytest.fixture
 def stub_client(request, gcs_stub_url, tmp_path, mocker):
-    mocker.patch(
-        "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_type",
-        AsyncMock(return_value=BucketType.UNKNOWN),
-    )
+    if hasattr(ExtendedGcsFileSystem, "_get_bucket_type"):
+        mocker.patch.object(
+            ExtendedGcsFileSystem,
+            "_get_bucket_type",
+            AsyncMock(return_value=extended_gcsfs.BucketType.UNKNOWN),
+        )
     client = GCSClient(
         "b",
         {
@@ -519,19 +523,22 @@ def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(stub_client):
 
 
 @pytest.mark.parametrize(
-    "bucket_type,learned,checked",
+    "kind,learned,checked",
     [
-        (BucketType.NON_HIERARCHICAL, False, True),
-        (BucketType.HIERARCHICAL, False, True),
-        (BucketType.UNKNOWN, False, True),
-        (BucketType.ZONAL_HIERARCHICAL, False, False),
-        (BucketType.NON_HIERARCHICAL, True, True),
-        (BucketType.ZONAL_HIERARCHICAL, True, False),
+        ("NON_HIERARCHICAL", False, True),
+        ("HIERARCHICAL", False, True),
+        ("UNKNOWN", False, True),
+        ("ZONAL_HIERARCHICAL", False, False),
+        ("NON_HIERARCHICAL", True, True),
+        ("ZONAL_HIERARCHICAL", True, False),
     ],
 )
 def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
-    monkeypatch, mocker, gcs_stub_url, tmp_path, bucket_type, learned, checked
+    monkeypatch, mocker, gcs_stub_url, tmp_path, kind, learned, checked
 ):
+    if not hasattr(extended_gcsfs, "BucketType"):
+        pytest.skip("Legacy bucket-type cache")
+    bucket_type = extended_gcsfs.BucketType[kind]
     lookups = []
 
     async def get_bucket_type(self, bucket):
@@ -562,8 +569,113 @@ def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
     assert data == [_GZIPPED if checked else None] * 5
     assert lookups == ([] if learned else ["b"])
     kept = vars(fs).get("_datachain_bucket_types", {})
-    assert kept == ({} if learned else {"b": bucket_type})
+    assert set(kept) == (set() if learned else {"b"})
     assert requests.call_count == (5 if checked else 0)
+
+
+@pytest.mark.skipif(
+    not hasattr(extended_gcsfs, "BucketType"), reason="Legacy bucket-type cache"
+)
+def test_unknown_bucket_type_is_rechecked_after_five_minutes(stub_client, monkeypatch):
+    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    now = [0]
+    monkeypatch.setattr("datachain.client.gcs.monotonic", lambda: now[0])
+    fs = stub_client.fs
+
+    assert not sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert not sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    fs._get_bucket_type.assert_awaited_once()
+
+    fs._get_bucket_type.return_value = extended_gcsfs.BucketType.ZONAL_HIERARCHICAL
+    now[0] = 301
+    assert sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert fs._get_bucket_type.await_count == 2
+
+
+@pytest.mark.skipif(
+    not hasattr(extended_gcsfs, "BucketType"), reason="Legacy bucket-type cache"
+)
+def test_failed_bucket_type_lookup_can_be_retried(stub_client, monkeypatch):
+    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    fs = stub_client.fs
+    fs._get_bucket_type.side_effect = [
+        RuntimeError("lookup failed"),
+        extended_gcsfs.BucketType.UNKNOWN,
+    ]
+
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert not sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert fs._get_bucket_type.await_count == 2
+
+
+@pytest.mark.skipif(
+    not hasattr(extended_gcsfs, "BucketLayout"), reason="New bucket-layout API"
+)
+@pytest.mark.parametrize("kind", ["standard", "unknown", "zonal", "rcu"])
+def test_checked_reads_preserve_gcsfs_grpc_routing(stub_client, monkeypatch, kind):
+    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    fs = stub_client.fs
+    layout = extended_gcsfs.BucketLayout(
+        extended_gcsfs.StorageClass.RAPID
+        if kind == "zonal"
+        else extended_gcsfs.StorageClass.STANDARD,
+        extended_gcsfs.CachingTier.RAPID_CACHE_ULTRA
+        if kind == "rcu"
+        else extended_gcsfs.CachingTier.NONE,
+        extended_gcsfs.NamespaceLayout.NON_HIERARCHICAL,
+    )
+    if kind == "unknown":
+        layout = extended_gcsfs.BucketLayout.UNKNOWN
+    monkeypatch.setattr(fs, "_lookup_bucket_layout", AsyncMock(return_value=layout))
+
+    data = stub_client.read_checked(_STUB_FILE)
+
+    assert data == (None if kind in {"zonal", "rcu"} else _GZIPPED)
+    fs._lookup_bucket_layout.assert_awaited_once_with("b")
+    assert "_datachain_bucket_types" not in vars(fs)
+
+
+@pytest.mark.skipif(
+    not hasattr(extended_gcsfs, "BucketLayout"), reason="New bucket-layout API"
+)
+def test_native_layout_cache_expiry_and_invalidation_are_respected(
+    stub_client, monkeypatch
+):
+    from google.api_core.exceptions import PermissionDenied
+
+    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    now = [0]
+    monkeypatch.setattr(
+        extended_gcsfs, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    fs = stub_client.fs
+    monkeypatch.setattr(fs, "_serves_control_api", lambda: True)
+    lookup = AsyncMock(
+        side_effect=[
+            PermissionDenied("no layout permission"),
+            SimpleNamespace(location_type="zone", hierarchical_namespace=None),
+            SimpleNamespace(location_type="region", hierarchical_namespace=None),
+        ]
+    )
+    monkeypatch.setattr(
+        fs,
+        "_get_control_plane_client",
+        AsyncMock(return_value=SimpleNamespace(get_storage_layout=lookup)),
+    )
+
+    assert not sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert not sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert lookup.await_count == 1
+
+    now[0] = 301
+    assert sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert lookup.await_count == 2
+
+    fs.invalidate_storage_layout_cache("b")
+    assert not sync(fs.loop, stub_client._uses_grpc_data_path, "b")
+    assert lookup.await_count == 3
+    assert "_datachain_bucket_types" not in vars(fs)
 
 
 @pytest.mark.parametrize("version_aware", [False, True])
