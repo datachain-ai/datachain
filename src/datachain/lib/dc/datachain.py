@@ -734,11 +734,13 @@ class DataChain:
                 (content_hash + hash_salt).encode()
             ).hexdigest()
         schema = self.signals_schema.clone_without_sys_signals().serialize()
-        project = self.session.catalog.metastore.get_project(
-            self.project_name,
-            self.namespace_name,
-            create=True,
-        )
+        metastore = self.session.catalog.metastore
+        if metastore.is_default_project(self.project_name, self.namespace_name):
+            project = metastore.default_project
+        else:
+            project = metastore.get_project(
+                self.project_name, self.namespace_name, create=True
+            )
         return self._evolve(
             query=self._query.save(
                 project=project,
