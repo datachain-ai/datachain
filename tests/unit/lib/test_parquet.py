@@ -962,6 +962,61 @@ def test_read_parquet_filter_skips_nullable_field_with_non_optional_output():
     )
     assert to_arrow_filter([C("x") == 0], non_null_schema, {"x": int}) is not None
     assert to_arrow_filter([C("x") < 2**64], non_null_schema, {"x": int}) is None
+    assert to_arrow_filter([C("x") < 2**40], non_null_schema, {"x": int}) is not None
+
+
+_UUID = "12345678-1234-5678-1234-567812345678"
+
+
+@pytest.mark.parametrize(
+    "rows,bind",
+    [
+        ([2**53, 1], sqlalchemy.literal(2**53 + 1, sqlalchemy.Float())),
+        ([2**53, 1], sqlalchemy.literal(2**53 + 1, sqlalchemy.Numeric())),
+        (
+            [_UUID.replace("-", ""), "x"],
+            sqlalchemy.literal(
+                _UUID, sqlalchemy.Uuid(as_uuid=False), literal_execute=True
+            ),
+        ),
+        (
+            [_UUID.replace("-", ""), _UUID],
+            sqlalchemy.literal(
+                _UUID,
+                sqlalchemy.String().with_variant(
+                    sqlalchemy.Uuid(as_uuid=False), "sqlite"
+                ),
+                literal_execute=True,
+            ),
+        ),
+        (
+            [b"a", b"b"],
+            sqlalchemy.literal(b"a", sqlalchemy.LargeBinary(), literal_execute=True),
+        ),
+    ],
+)
+def test_read_parquet_filter_skips_bind_whose_type_converts_value(
+    rows, bind, tmp_dir, test_session, monkeypatch
+):
+    pq.write_table(pa.table({"q": rows}), path := tmp_dir / "q.parquet")
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    in_bind = sqlalchemy.bindparam(
+        None,
+        [bind.value],
+        type_=bind.type,
+        expanding=True,
+        literal_execute=bind.literal_execute,
+    )
+    exprs = (
+        C("q") == bind,
+        C("q") != bind,
+        C("q").in_(in_bind),
+        C("q").not_in(in_bind),
+        C("q").between(bind, bind),
+    )
+    pushed = [chain.filter(e).to_values("q") for e in exprs]
+    monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
+    assert pushed == [chain.filter(e).to_values("q") for e in exprs]
 
 
 @skip_if_not_sqlite

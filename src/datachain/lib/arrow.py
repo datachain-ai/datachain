@@ -787,7 +787,8 @@ class _LanceDataset:
         if not cols:
             for start in range(0, self.num_rows, step):
                 n = min(step, self.num_rows - start)
-                yield _align_lance(None, self.schema, columns, self._dc, n)
+                empty = pa.RecordBatch.from_arrays([pa.nulls(n)], names=["_"])
+                yield _align_lance(empty.select([]), self.schema, columns, self._dc)
             return
         if "" in cols or cols == self._physical_schema.names:
             reader = self._base_reader
@@ -1354,12 +1355,14 @@ class ArrowGenerator(Generator):
         if isinstance(ds, _LanceTableDataset):
             return ds.scan_batches(self.filter, self.filter_columns, **kw)
         if self.filter is not None:
-            if isinstance(ds, _LanceDataset):
+            if not isinstance(ds, _LanceDataset):
+                return filter_batches(ds, self.filter, self.filter_columns, **kw)
+            # an absent column reads as NULL, which the warehouse may store as a default
+            if set(self.filter_columns) <= set(ds._physical_schema.names):
                 columns = kw.get("columns") or ds.schema.names
                 return ds.filtered_batches(
                     self.filter, self.filter_columns, columns, kw["batch_size"]
                 )
-            return filter_batches(ds, self.filter, self.filter_columns, **kw)
         return read_batches(ds, self.nrows, **kw)
 
     def _source_kwargs(self) -> dict[str, Any]:

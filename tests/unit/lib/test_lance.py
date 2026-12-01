@@ -271,6 +271,48 @@ def test_read_lance_directory_schema_drift(tmp_dir, test_session):
     assert drift.filter(C("a") == 4).select("extra").to_values("extra") == [None]
 
 
+def test_read_lance_table_pushed_not_in_keeps_null_rows(tmp_dir):
+    from datachain.lib.arrow_filter import to_arrow_filter
+
+    ds = lance.write_dataset(pa.table({"x": [1, None, 3]}), tmp_dir / "t.lance")
+    output = {"x": int | None}
+    rows = ds.to_table()["x"].to_pylist()
+    for expr, keep in (
+        (C("x").not_in([1, 2]), lambda x: x not in (1, 2)),  # ClickHouse keeps NULL
+        (C("x").in_([1, 2]), lambda x: x in (1, 2)),
+    ):
+        pushed, _, _ = to_arrow_filter([expr], ds.schema, output)
+        hits = ds.scanner(filter=pushed).to_table()["x"].to_pylist()
+        assert hits == [x for x in rows if keep(x)]
+
+
+def test_read_lance_filter_on_dictionary_bool(tmp_dir, test_session, monkeypatch):
+    b = pa.array([True, False, None]).dictionary_encode()
+    _write_lance(path := tmp_dir / "b.lance", pa.table({"i": [0, 1, 2], "b": b}))
+    chain = dc.read_lance(path.as_uri(), session=test_session)
+    exprs = (C("b"), ~(C("b") | (C("i") == 2)))
+    pushed = [chain.filter(e).to_values("i") for e in exprs]
+    monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
+    assert pushed == [chain.filter(e).to_values("i") for e in exprs] == [[0], [1]]
+
+
+def test_read_lance_filter_on_file_missing_every_read_column(
+    tmp_dir, test_session, monkeypatch, mocker
+):
+    (d := tmp_dir / "drift").mkdir()
+    schema = pa.schema([("x", pa.int64(), False), ("day", pa.int32())])
+    _write_lance(d / "a.lance", {"x": [1, 2], "day": [1, 2]}, schema=schema)
+    _write_lance(d / "b.lance", {"z": [7, 8]})
+    chain = dc.read_lance(f"{d.as_uri()}/", session=test_session)
+    exprs = (C("x") == 1, C("x").is_(None), C("x") == 0)
+    filtered = mocker.spy(arrow._LanceDataset, "filtered_batches")
+    pushed = [chain.filter(e).order_by("x").to_list("x", "day") for e in exprs]
+    assert filtered.call_count == len(exprs)  # file b is read unfiltered
+    monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
+    assert pushed == [chain.filter(e).order_by("x").to_list("x", "day") for e in exprs]
+    assert pushed[0] == [(1, 1)]
+
+
 def test_read_lance_special_column_names_and_null_boolean_predicates(
     tmp_dir, test_session
 ):
