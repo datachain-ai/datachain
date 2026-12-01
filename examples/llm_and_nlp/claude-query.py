@@ -8,7 +8,7 @@ import datachain as dc
 from datachain import C, File
 
 DATA = "gs://datachain-demo/chatbot-KiT"
-MODEL = "claude-sonnet-4-5"
+MODEL = "claude-sonnet-5-5"
 DEFAULT_OUTPUT_TOKENS = 1024
 
 PROMPT = """Consider the dialogue between the 'user' and the 'bot'. The 'user' is a
@@ -45,6 +45,7 @@ def rate(client: anthropic.Anthropic, file: File) -> Rating:
             {"role": "user", "content": f"{content}"},
         ],
         output_format=Rating,
+        output_config={"effort": "low"},
     )
     return response.parsed_output
 
