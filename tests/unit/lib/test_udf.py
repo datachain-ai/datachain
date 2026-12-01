@@ -527,9 +527,6 @@ class DistributorCalledError(Exception):
 
 class RaisingDistributor:
     def __init__(self, **kwargs):
-        pass
-
-    def __call__(self):
         raise DistributorCalledError
 
 
@@ -542,11 +539,12 @@ def raising_distributor(monkeypatch):
     monkeypatch.delenv("DATACHAIN_SETTINGS_WORKERS", raising=False)
 
 
-@pytest.mark.parametrize("env_workers", ["", "4"])
+@pytest.mark.parametrize("env_workers", [None, "4"])
 def test_read_values_skips_distributor(
     raising_distributor, monkeypatch, test_session, env_workers
 ):
-    monkeypatch.setenv("DATACHAIN_SETTINGS_WORKERS", env_workers)
+    if env_workers:
+        monkeypatch.setenv("DATACHAIN_SETTINGS_WORKERS", env_workers)
 
     chain = dc.read_values(x=[1, 2, 3], session=test_session)
 
@@ -571,15 +569,16 @@ def test_one_row_gen_with_workers_setting_skips_distributor(
 @pytest.mark.parametrize(
     "env_workers,workers",
     [
-        pytest.param("", None, id="no-workers"),
+        pytest.param(None, None, id="no-workers"),
         pytest.param("4", None, id="job-workers"),
-        pytest.param("", 2, id="step-workers"),
+        pytest.param(None, 2, id="step-workers"),
     ],
 )
 def test_multi_row_map_uses_distributor(
     raising_distributor, monkeypatch, test_session, env_workers, workers
 ):
-    monkeypatch.setenv("DATACHAIN_SETTINGS_WORKERS", env_workers)
+    if env_workers:
+        monkeypatch.setenv("DATACHAIN_SETTINGS_WORKERS", env_workers)
 
     chain = (
         dc.read_values(x=[1, 2, 3], session=test_session)
