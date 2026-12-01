@@ -1,9 +1,11 @@
 import gc
+import io
 import os
 import tarfile
 
 import pytest
 
+import datachain as dc
 from datachain.cache import Cache
 from datachain.lib.file import File
 from datachain.lib.pytorch import PytorchDataset
@@ -74,27 +76,28 @@ def test_prefetched_files_are_removed_after_yield(tmp_dir, mocker, catalog, cach
         assert file.get_local_path()
 
 
-def test_pytorch_dataset_keeps_prefetched_archive_in_cache(
-    tmp_dir, mocker, catalog, small_tar_member_data
+def test_pytorch_dataset_keeps_prefetched_archives(
+    tmp_path, test_session_tmpfile, small_tar_member_data
 ):
     data, raw = small_tar_member_data
-    (tmp_dir / "shard.tar").write_bytes(raw)
-    parent = File(path="shard.tar", source=f"file://{tmp_dir}", size=len(raw))
-    with tarfile.open(tmp_dir / "shard.tar") as archive:
-        rows = [
-            (build_tar_member(parent, archive.getmember(name)),)
-            for name in ("prefix.bin", "member.bin")
-        ]
-    for (file,) in rows:
-        file._set_stream(catalog)
-    ds = PytorchDataset(
-        "fake", 1, catalog, dc_settings=Settings(prefetch=10), remove_prefetched=True
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        info = archive.getmember("member.bin")
+    shards = []
+    for name in ("a.tar", "b.tar", "c.tar", "d.tar"):
+        (tmp_path / name).write_bytes(raw)
+        shards.append(File(source=tmp_path.as_uri(), path=name, size=len(raw)))
+    # each shard comes back after the read-ahead of prefetch=1 has left it
+    members = [build_tar_member(shard, info) for shard in shards * 2]
+    rows = iter(
+        dc.read_values(file=members, session=test_session_tmpfile)
+        .settings(prefetch=1)
+        .to_pytorch(remove_prefetched=True)
     )
-    mocker.patch.object(ds, "_row_iter", return_value=iter(rows))
 
-    assert [f.read() for (f,) in ds._iter_with_prefetch()] == [b"prefix", data]
-    # DataLoader workers share the cache, and another may still read the archive
-    assert catalog.cache.contains(parent)
+    for member in members:
+        assert next(rows) == [data]
+        # a second download of this shard would fail
+        (tmp_path / member.path.split("/")[0]).unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("cache", [True, False])

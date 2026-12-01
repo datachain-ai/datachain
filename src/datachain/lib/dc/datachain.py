@@ -750,11 +750,13 @@ class DataChain:
                 (content_hash + hash_salt).encode()
             ).hexdigest()
         schema = self.signals_schema.clone_without_sys_signals().serialize()
-        project = self.session.catalog.metastore.get_project(
-            self.project_name,
-            self.namespace_name,
-            create=True,
-        )
+        metastore = self.session.catalog.metastore
+        if metastore.is_default_project(self.project_name, self.namespace_name):
+            project = metastore.default_project
+        else:
+            project = metastore.get_project(
+                self.project_name, self.namespace_name, create=True
+            )
         return self._evolve(
             query=self._query.save(
                 project=project,
@@ -1326,7 +1328,7 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
-        udf_obj._configure_prefetch(self._settings)
+        udf_obj.configure_prefetch(self._settings)
         udf_obj._threads = threads or 1
 
         sys_schema = SignalSchema({"sys": Sys})
@@ -1483,7 +1485,7 @@ class DataChain:
         threads: int | None = None,
     ) -> "Self":
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map or {})
-        udf_obj._configure_prefetch(self._settings)
+        udf_obj.configure_prefetch(self._settings)
         udf_obj._threads = threads or 1
         udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
             udf_obj.output
