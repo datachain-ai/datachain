@@ -143,17 +143,23 @@ class HfClient(Client):
         path = resolved.unresolve()
         under = f"{path}/"
         base = f"{prefix}/" if prefix else ""
-        expand = {"expand_info": True} if repository else {}
         # fresh: the SDK caches trees, and a branch or a bucket changes
         fs.forget_tree(path)
-        found = fs.find(path, detail=True, refresh=True, **expand)
+        found = (
+            fs.list_repo_files(resolved)
+            if repository
+            else fs.find(path, detail=True, refresh=True)
+        )
+        if repository and resolved.path_in_repo.strip("/"):
+            fs.dircache.pop(fs._parent(path), None)
         page: list[FileRow] = []
         matched = False
         for name, info in found.items():
             if stop.is_set():
                 return
             if name == path:
-                info = fs.info(name, refresh=True, **expand)
+                if not repository:
+                    info = fs.info(name, refresh=True)
                 relative = prefix
             elif name.startswith(under):
                 relative = base + name[len(under) :]
@@ -179,10 +185,9 @@ class HfClient(Client):
             if len(page) >= self.LIST_PAGE_SIZE:
                 emit(page)
                 page = []
-        if not matched:
+        if not matched and not repository:
             fs.info(path, refresh=True)
-            return
-        if page:
+        elif page:
             emit(page)
 
     def _open_remote(self, file: "File", block_size: int | None = None):

@@ -1,18 +1,45 @@
 """Hugging Face filesystem support, imported only for HF clients."""
 
-from contextlib import contextmanager
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from itertools import repeat
 from typing import Any
 from urllib.parse import quote
 
 from huggingface_hub import HfFileSystem, hf_file_system
 from huggingface_hub.constants import REPO_TYPES_URL_PREFIXES
+from huggingface_hub.hf_api import RepoFile
 from huggingface_hub.hf_file_system import (
     SPECIAL_REFS_REVISION_REGEX,
     HfFileSystemFile,
     HfFileSystemStreamFile,
 )
-from huggingface_hub.utils import HfHubHTTPError
+from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError
+
+from .hf import COMMIT
+
+_RATELIMIT_RESET = re.compile(r'"[^"]+"\s*;\s*r\s*=\s*0\s*;\s*t\s*=\s*(\d+)')
+_FILE_ATTRS = ("size", "blob_id", "lfs", "last_commit", "security", "xet_hash")
+
+
+def _retry_delay(response: Any, attempt: int) -> float:
+    hdrs = {k.lower(): v for k, v in (getattr(response, "headers", None) or {}).items()}
+    if (rl := hdrs.get("ratelimit")) and (m := _RATELIMIT_RESET.search(rl)):
+        return float(m.group(1))
+    if (raw := hdrs.get("retry-after")) is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            with suppress(TypeError, ValueError):
+                dt = parsedate_to_datetime(raw)
+                dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+                return max(0.0, (dt - datetime.now(UTC)).total_seconds())
+    return float(2**attempt)
 
 
 class HfPermissionError(PermissionError, FileNotFoundError):
@@ -208,3 +235,71 @@ class PinnedHfFileSystem(HfFileSystem):
     def find(self, path, *args, **kwargs):
         with _translate_auth_error():
             return super().find(path, *args, **kwargs)
+
+    def _fetch_paths_info(self, repo_id: str, kw: dict[str, Any], batch: list[str]):
+        budget = 60.0
+        for attempt in range(4):
+            try:
+                return self._api.get_paths_info(repo_id, batch, expand=True, **kw)
+            except HfHubHTTPError as err:
+                if getattr(err.response, "status_code", None) != 429 or attempt == 3:
+                    raise
+                if (delay := _retry_delay(err.response, attempt)) > budget:
+                    raise
+                budget -= delay
+                time.sleep(delay)
+        raise AssertionError
+
+    def list_repo_files(self, resolved: Any) -> dict[str, dict[str, Any]]:
+        prefix = f"{replace(resolved, path_in_repo='').unresolve()}/"
+        path_in_repo = resolved.path_in_repo.strip("/")
+        repo_id, rtype = resolved.repo_id, resolved.repo_type
+        with _translate_auth_error(), ExitStack() as stack:
+            sha = resolved.revision
+            if not (sha and COMMIT.fullmatch(sha)):
+                sha = self._api.repo_info(repo_id, revision=sha, repo_type=rtype).sha
+                if not sha:
+                    raise RuntimeError(f"No sha for {repo_id}@{resolved.revision}")
+            kw = {"revision": sha, "repo_type": rtype}
+            single_file = False
+            try:
+                tree = self._api.list_repo_tree(
+                    repo_id, path_in_repo or None, recursive=True, expand=False, **kw
+                )
+                paths = list(
+                    dict.fromkeys(e.path for e in tree if isinstance(e, RepoFile))
+                )
+            except EntryNotFoundError:
+                if not path_in_repo:
+                    raise
+                paths, single_file = [path_in_repo], True
+            if not paths:
+                return {}
+            batches = [paths[i : i + 50] for i in range(0, len(paths), 50)]
+            raw = getattr(self, "max_workers", None)
+            w = self.storage_options.get("max_workers") if raw is None else raw
+            workers = min(len(batches), max(1, min(16, int(16 if w is None else w))))
+            mapper: Any = map
+            if workers > 1:
+                pool = ThreadPoolExecutor(max_workers=workers)
+                stack.callback(pool.shutdown, wait=True, cancel_futures=True)
+                mapper = pool.map
+            expanded: dict[str, dict[str, Any]] = {}
+            args = (self._fetch_paths_info, repeat(repo_id), repeat(kw), batches)
+            for batch, entries in zip(batches, mapper(*args), strict=True):
+                if single_file and not entries:
+                    raise FileNotFoundError(resolved.unresolve())
+                returned = [e.path for e in entries if isinstance(e, RepoFile)]
+                if len(returned) != len(entries) or sorted(returned) != sorted(batch):
+                    other = {
+                        getattr(e, "path", repr(e))
+                        for e in entries
+                        if not isinstance(e, RepoFile) or returned.count(e.path) > 1
+                    }
+                    bad = sorted((set(batch) ^ set(returned)) | other)
+                    raise RuntimeError(f"Bad paths-info {repo_id}@{sha}: {bad}")
+                for e in entries:
+                    name = f"{prefix}{e.path}"
+                    info = {k: getattr(e, k) for k in _FILE_ATTRS if hasattr(e, k)}
+                    expanded[name] = {**info, "name": name, "type": "file"}
+        return {name: expanded[name] for name in sorted(expanded)}

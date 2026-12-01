@@ -2,11 +2,13 @@ import asyncio
 import pickle
 import sys
 import threading
+import time
 from contextlib import aclosing, contextmanager
 from datetime import UTC, datetime
+from email.utils import formatdate
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 import httpx
 import pytest
@@ -83,6 +85,32 @@ def _tree_entry(path, blob, commit="c1", size=4):
     }
 
 
+def _plain(entry):
+    return {k: v for k, v in entry.items() if k != "lastCommit"}
+
+
+def _dir_entry(path, **extra):
+    return {"type": "directory", "path": path, "oid": "tree", "size": 0, **extra}
+
+
+def _list_hf(client, prefix):
+    return sync(get_loop(), lambda: _collect_hf_listing(client, prefix))
+
+
+def _serve_pinned(hub, catalog, sha, entries, on_post):
+    def serve(req):
+        if req.url.path.endswith(f"/tree/{sha}"):
+            return http.Response(200, json=[_plain(e) for e in entries])
+        if f"/tree/{sha}/" in req.url.path:
+            return http.Response(404, headers={"X-Error-Code": "EntryNotFound"})
+        if req.method == "POST":
+            return on_post(http, parse_qs(req.content.decode()).get("paths", []))
+        return None
+
+    http = hub(serve)
+    return HfClient("datasets", {"token": False}, catalog.cache)
+
+
 def test_info_to_file_uses_last_commit_metadata_when_present():
     cache = Mock(spec=Cache)
     client = HfClient("datasets/org/repo", {}, cache)
@@ -140,7 +168,7 @@ def test_recursive_listing_preserves_versions_without_walking_directories(
     date = datetime(2024, 10, 12, tzinfo=UTC)
     monkeypatch.setattr(
         fs,
-        "find",
+        "list_repo_files",
         Mock(
             return_value={
                 "datasets/org/repo@main/data/a.json": {
@@ -163,9 +191,6 @@ def test_recursive_listing_preserves_versions_without_walking_directories(
         ("org/repo@main/data/a.json", 3, "blob-a", "old-commit", date),
         ("org/repo@main/data/nested/b.json", 4, "blob-b", "other-commit", date),
     ]
-    fs.find.assert_called_once_with(
-        "datasets/org/repo@main/data", detail=True, refresh=True, expand_info=True
-    )
     ls_spy.assert_not_called()
 
 
@@ -173,28 +198,7 @@ async def _collect_hf_listing(client, prefix):
     return [file async for page in client.scandir(prefix) for file in page]
 
 
-def test_recursive_listing_of_a_single_file(catalog, monkeypatch, hf_repositories):
-    client = HfClient("datasets", {"token": False}, catalog.cache)
-    fs = client.fs.sync_fs
-    date = datetime(2024, 10, 12, tzinfo=UTC)
-    monkeypatch.setattr(
-        fs, "find", lambda *a, **kw: {"datasets/org/repo@main/file": {}}
-    )
-    info = Mock(
-        return_value={
-            "size": 4,
-            "blob_id": "blob",
-            "last_commit": SimpleNamespace(oid="c1", date=date),
-        }
-    )
-    monkeypatch.setattr(fs, "info", info)
-    rows = sync(get_loop(), lambda: _collect_hf_listing(client, "org/repo@main/file"))
-    assert [(r.path, r.version) for r in rows] == [("org/repo@main/file", "c1")]
-    info.assert_called_with(
-        "datasets/org/repo@main/file", refresh=True, expand_info=True
-    )
-
-
+@pytest.mark.skipif(not hasattr(HfApi, "list_bucket_tree"), reason="no buckets")
 @pytest.mark.parametrize(
     "info,error",
     [({"type": "directory"}, None), (FileNotFoundError("missing"), FileNotFoundError)],
@@ -203,78 +207,178 @@ def test_recursive_listing_of_a_single_file(catalog, monkeypatch, hf_repositorie
 def test_recursive_listing_with_nothing_found(
     catalog, monkeypatch, hf_repositories, info, error
 ):
-    client = HfClient("datasets", {"token": False}, catalog.cache)
+    client = HfClient("buckets", {"token": False}, catalog.cache)
     fs = client.fs.sync_fs
+    monkeypatch.setattr(fs, "_bucket_exists", lambda _: (True, None), raising=False)
     monkeypatch.setattr(fs, "find", lambda *a, **kw: {})
     check = Mock(side_effect=[info])
     monkeypatch.setattr(fs, "info", check)
 
     def listing():
-        return sync(
-            get_loop(), lambda: _collect_hf_listing(client, "org/repo@main/dir")
-        )
+        return sync(get_loop(), lambda: _collect_hf_listing(client, "org/bucket/dir"))
 
     if error:
         with pytest.raises(error):
             listing()
     else:
         assert listing() == []
-    check.assert_called_once_with("datasets/org/repo@main/dir", refresh=True)
+    check.assert_called_once_with("buckets/org/bucket/dir", refresh=True)
 
 
 def test_recursive_listing_follows_the_hubs_pages(catalog, hf_repositories, hub):
-    next_url = "https://huggingface.co/api/datasets/org/repo/tree/main?cursor=page2"
-    asked = []
+    sha_a, sha_b = "1" * 40, "2" * 40
+    ks = [f"d{i % 3}/f{i}" for i in range(120)]
+    entries = {k: _tree_entry(k, f"b{i}", f"{i:040x}", i) for i, k in enumerate(ks)}
+    plain, head, batches = [_plain(e) for e in entries.values()], [sha_a], []
 
-    def serve(request):
-        if "/tree/" not in request.url.path:
-            return None
-        asked.append(str(request.url))
-        if request.url.params.get("cursor") == "page2":
-            return http.Response(
-                200, json=[_tree_entry("data/deep/b.txt", "b2", "c2", 7)]
-            )
-        folder = {"type": "directory", "path": "data", "oid": "tree", "size": 0}
-        return http.Response(
-            200,
-            headers={"Link": f'<{next_url}>; rel="next"'},
-            json=[folder, _tree_entry("data/a.txt", "b1", "c1")],
-        )
+    def serve(req):
+        p = req.url.path
+        if p.endswith("/revision/refs/pr/1"):
+            return http.Response(200, json={"id": "org/repo", "sha": head[-1]})
+        if req.method == "POST" and p.endswith(f"/paths-info/{sha_a}"):
+            assert b"expand=true" in req.content
+            paths = parse_qs(req.content.decode())["paths"]
+            batches.append(paths)
+            return http.Response(200, json=[entries[x] for x in reversed(paths)])
+        if p.endswith(f"/tree/{sha_a}"):
+            if req.url.params.get("cursor") == "p2":
+                return http.Response(200, json=plain[60:])
+            head.append(sha_b)
+            hdrs = {"Link": f'<https://huggingface.co{p}?cursor=p2>; rel="next"'}
+            page1 = [_dir_entry("d0"), *plain[:60]]
+            return http.Response(200, headers=hdrs, json=page1)
+        if "/tree/refs" in p and req.url.params.get("expand", "").lower() == "true":
+            return http.Response(200, json=list(entries.values()))
+        return None
 
     http = hub(serve)
     client = HfClient("datasets", {"token": False}, catalog.cache)
-    rows = sync(get_loop(), lambda: _collect_hf_listing(client, "org/repo@main"))
-    assert [(r.path, r.version, r.size, r.etag) for r in rows] == [
-        ("org/repo@main/data/a.txt", "c1", 4, "b1"),
-        ("org/repo@main/data/deep/b.txt", "c2", 7, "b2"),
-    ]
-    assert len(asked) == 2
-    assert asked[1] == next_url
+    ref = "org/repo@refs/pr/1"
+    base = client.fs.sync_fs.find(f"datasets/{ref}", detail=True, expand_info=True)
+    meta = client._entry_metadata
+    want = [(k[9:], *meta(v, repository=True)) for k, v in base.items()]
+    rows = _list_hf(client, ref)
+    assert [(r.path, r.size, r.etag, r.version, r.last_modified) for r in rows] == want
+    assert sorted(len(b) for b in batches) == [20, 50, 50]
 
 
 def test_each_listing_reads_the_hubs_current_tree(catalog, hf_repositories, hub):
-    blobs = ["old"]
+    sha_a, sha_b = "1" * 40, "2" * 40
+    state = [("old", sha_a, False)]
 
-    def serve(request):
-        if "/tree/" not in request.url.path:
+    def serve(req):
+        blob, sha, moved = state[-1]
+        a, sub = _tree_entry("a.txt", blob, blob), _tree_entry("d/a.txt", blob, blob)
+        folder = _dir_entry("d", lastCommit=sub["lastCommit"])
+        p = req.url.path
+        if p.endswith("/revision/main"):
+            return http.Response(200, json={"id": "org/repo", "sha": sha})
+        if req.method == "POST" and "/paths-info/" in p:
+            by_p = {"a.txt": a, **({"d": folder, "d/a.txt": sub} if moved else {})}
+            paths = parse_qs(req.content.decode()).get("paths", [])
+            return http.Response(200, json=[by_p[x] for x in paths if x in by_p])
+        if "/tree/" not in p:
             return None
-        return http.Response(200, json=[_tree_entry("a.txt", blobs[-1], blobs[-1])])
+        sub_t = p.split("/tree/", 1)[1]
+        if sub_t == f"{sha_a}/empty":
+            state.append(("new", sha_b, True))
+            return http.Response(200, json=[])
+        trees = {"main": [folder] if moved else [], sha: [_plain(a)]}
+        trees[f"{sha}/d"] = [_plain(sub)]
+        if sub_t in trees:
+            return http.Response(200, json=trees[sub_t])
+        return http.Response(404, headers={"X-Error-Code": "EntryNotFound"})
 
     http = hub(serve)
     client = HfClient("datasets", {"token": False}, catalog.cache)
+    fs = client.fs.sync_fs
 
     def etags():
         rows = sync(get_loop(), lambda: _collect_hf_listing(client, "org/repo"))
         return [row.etag for row in rows]
 
     assert etags() == ["old"]
-    blobs.append("new")
+    assert fs.ls("datasets/org/repo@main") == []
+    assert _list_hf(client, "org/repo@main/a.txt")[0].path == "org/repo@main/a.txt"
+    with pytest.raises(FileNotFoundError):
+        _list_hf(client, "org/repo@main/missing.txt")
+    assert _list_hf(client, "org/repo@main/empty") == []
     assert etags() == ["new"]
     assert etags() == ["new"]
-    # a lookup after the scans reads the last one, cached once
     file = client.get_file_info("org/repo/a.txt")
     assert (file.etag, file.version) == ("new", "new")
-    assert len(client.fs.sync_fs.dircache["datasets/org/repo"]) == 1
+    assert _list_hf(client, "org/repo@main/d")[0].path == "org/repo@main/d/a.txt"
+    assert fs.info("datasets/org/repo@main/d", expand_info=True)["type"] == "directory"
+
+
+@pytest.mark.parametrize(
+    "sub,reply,match",
+    [
+        ("", [_tree_entry("a.txt", "b1")], r"b\.txt"),
+        ("", [_tree_entry("a.txt", "b1"), _dir_entry("b.txt")], r"b\.txt"),
+        ("/f.txt", [_tree_entry("f.txt", "b1")] * 2, r"f\.txt"),
+        ("/f.txt", [_tree_entry("f.txt/ghost", "b1")], r"f\.txt/ghost"),
+        ("/f.txt", [_dir_entry("f.txt")], r"f\.txt"),
+    ],
+)
+def test_paths_info_bad_reply(catalog, hf_repositories, hub, sub, reply, match):
+    sha, tree = "c" * 40, [_tree_entry("a.txt", "b"), _tree_entry("b.txt", "b")]
+    c = _serve_pinned(hub, catalog, sha, tree, lambda h, _: h.Response(200, json=reply))
+    with pytest.raises(RuntimeError, match=rf"{sha}.*{match}"):
+        _list_hf(c, f"org/repo@{sha}{sub}")
+
+
+@pytest.mark.parametrize(
+    "hdrs,always,want",
+    [
+        ({"RateLimit": '"api";r=0;t=55'}, False, (2, 55.0, 55.0)),
+        ("date", False, (2, 15, 32)),
+        ({"Retry-After": "300"}, True, (1, 0.0, 0.0)),
+        ({"Retry-After": "2"}, True, (4, 2.0, 2.0)),
+    ],
+)
+def test_paths_info_429(catalog, monkeypatch, hf_repositories, hub, hdrs, always, want):
+    sha, sleeps, entry = "e" * 40, [], _tree_entry("a.txt", "b1", "e" * 40)
+    if hdrs == "date":
+        hdrs = {"Retry-After": formatdate(time.time() + 30, usegmt=True)}
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    res = iter([429] * 4 if always else [429, 200, 0, 0])
+
+    def reply(h, _):
+        code = next(res)
+        return h.Response(code, headers=hdrs, json=None if code == 429 else [entry])
+
+    c = _serve_pinned(hub, catalog, sha, [entry], reply)
+    if always:
+        with pytest.raises(HfHubHTTPError):
+            _list_hf(c, f"org/repo@{sha}")
+    else:
+        assert len(_list_hf(c, f"org/repo@{sha}")) == 1
+    assert 4 - len(list(res)) == want[0] and len(sleeps) == want[0] - 1
+    assert all(want[1] <= s <= want[2] for s in sleeps)
+
+
+def test_paths_info_workers_and_auth(catalog, monkeypatch, hf_repositories, hub):
+    sha, deny, sem = "f" * 40, False, threading.Semaphore(1)
+    entries = {f"f{i:02d}": _tree_entry(f"f{i:02d}", f"b{i}", sha) for i in range(60)}
+
+    def on_post(h, paths):
+        if deny:
+            return h.Response(403, headers={"X-Error-Code": "GatedRepo"})
+        assert sem.acquire(blocking=False)
+        time.sleep(0.02)
+        sem.release()
+        return h.Response(200, json=[entries[p] for p in paths])
+
+    c = _serve_pinned(hub, catalog, sha, entries.values(), on_post)
+    fs = c.fs.sync_fs
+    fs.storage_options["max_workers"] = 1
+    monkeypatch.delattr(fs, "max_workers", raising=False)
+    assert len(_list_hf(c, f"org/repo@{sha}")) == 60
+    deny, fs.storage_options["max_workers"] = True, 4
+    with pytest.raises(PermissionError) as exc:
+        _list_hf(c, f"org/repo@{sha}")
+    assert isinstance(exc.value, HfHubHTTPError)
 
 
 def test_a_cancelled_listing_frees_its_thread(catalog, monkeypatch, hf_repositories):
@@ -353,7 +457,7 @@ def test_recursive_listing_streams_pages_and_stops_on_cancel(
     commit = SimpleNamespace(oid="c1", date=date)
     monkeypatch.setattr(
         fs,
-        "find",
+        "list_repo_files",
         lambda *a, **kw: {
             "datasets/org/repo/a.txt": {
                 "size": 1,
@@ -397,7 +501,7 @@ def test_recursive_listing_requires_last_commit(catalog, monkeypatch, hf_reposit
     repo_client = HfClient("datasets", {"token": False}, catalog.cache)
     monkeypatch.setattr(
         repo_client.fs.sync_fs,
-        "find",
+        "list_repo_files",
         lambda *args, **kwargs: {
             "datasets/org/repo/a.txt": {"size": 4, "last_commit": None}
         },
