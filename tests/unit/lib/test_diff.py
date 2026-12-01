@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import UTC
 
 import pytest
@@ -6,6 +7,7 @@ from pydantic import BaseModel
 import datachain as dc
 from datachain.diff import CompareStatus, compare_and_split
 from datachain.lib.file import File
+from datachain.query.dataset import SQLJoin
 from tests.utils import sorted_dicts
 
 
@@ -44,16 +46,20 @@ def model_leaf_str_default():
 @pytest.mark.parametrize("deleted", (True, False))
 @pytest.mark.parametrize("modified", (True, False))
 @pytest.mark.parametrize("same", (True, False))
-def test_diff(test_session, added, deleted, modified, same):
+def test_diff_flags_preserve_duplicate_and_null_keys(
+    test_session, added, deleted, modified, same
+):
     ds1 = dc.read_values(
-        id=[1, 2, 4],
-        name=["John1", "Doe", "Andy"],
+        id=[1, 1, 2, 4, None],
+        name=["John1", "John1", "Doe", "Andy", "left"],
+        output={"id": int | None, "name": str},
         session=test_session,
     )
 
     ds2 = dc.read_values(
-        id=[1, 3, 4],
-        name=["John", "Mark", "Andy"],
+        id=[1, 1, 3, 4, None],
+        name=["John", "John1", "Mark", "Andy", "right"],
+        output={"id": int | None, "name": str},
         session=test_session,
     )
 
@@ -83,6 +89,10 @@ def test_diff(test_session, added, deleted, modified, same):
         status_col="diff",
     )
 
+    join = diff._query.steps[0]
+    assert isinstance(join, SQLJoin)
+    assert (join.inner, join.full) == (not added and not deleted, deleted)
+
     chains = compare_and_split(
         ds1,
         ds2,
@@ -94,21 +104,26 @@ def test_diff(test_session, added, deleted, modified, same):
 
     if modified:
         assert "diff" not in chains[CompareStatus.MODIFIED].signals_schema.db_signals()
-        expected.append((CompareStatus.MODIFIED, 1, "John1"))
+        expected.extend([(CompareStatus.MODIFIED, 1, "John1")] * 2)
 
     if added:
         assert "diff" not in chains[CompareStatus.ADDED].signals_schema.db_signals()
-        expected.append((CompareStatus.ADDED, 2, "Doe"))
+        expected.extend(
+            [(CompareStatus.ADDED, 2, "Doe"), (CompareStatus.ADDED, None, "left")]
+        )
 
     if deleted:
         assert "diff" not in chains[CompareStatus.DELETED].signals_schema.db_signals()
-        expected.append((CompareStatus.DELETED, 3, None))
+        expected.extend(
+            [(CompareStatus.DELETED, 3, None), (CompareStatus.DELETED, None, None)]
+        )
 
     if same:
         assert "diff" not in chains[CompareStatus.SAME].signals_schema.db_signals()
+        expected.extend([(CompareStatus.SAME, 1, "John1")] * 2)
         expected.append((CompareStatus.SAME, 4, "Andy"))
 
-    assert diff.order_by("id").to_list("diff", "id", "name") == expected
+    assert Counter(diff.to_list("diff", "id", "name")) == Counter(expected)
 
 
 def test_diff_no_status_col(test_session):
@@ -622,14 +637,14 @@ def test_multiple_diffs(test_session):
 
 def test_diff_compare_optional_detects_null_changes(test_session):
     base = dc.read_values(
-        id=[1, 2, 3],
-        x=[1, None, 3],
+        id=[1, 2, 3, 4],
+        x=[1, None, 3, None],
         output={"id": int, "x": int | None},
         session=test_session,
     ).save("diff_null_base")
     new = dc.read_values(
-        id=[1, 2, 3],
-        x=[1, 5, None],
+        id=[1, 2, 3, 4],
+        x=[1, 5, None, None],
         output={"id": int, "x": int | None},
         session=test_session,
     ).save("diff_null_new")
@@ -663,3 +678,44 @@ def test_diff_model_signal_composes_with_union_and_merge(test_session):
         (1, DiffKey(a=1, b="x"), None),
         (2, DiffKey(a=2, b="y"), DiffKey(a=2, b="y")),
     ]
+
+
+def test_diff_renamed_composite_key_and_compare_column_collide_on_left(test_session):
+    values = {name: ["a", "b"] for name in ("value", "old_value", "right_old_value")}
+    left = dc.read_values(
+        group=[1, 2], key=[10, 20], old_key=[0, 0], **values, session=test_session
+    )
+    right = dc.read_values(
+        group=[1, 2, 3],
+        old_key=[10, 20, 30],
+        old_value=["a", "c", "d"],
+        session=test_session,
+    )
+    diff = left.diff(
+        right,
+        on=["group", "key"],
+        right_on=["group", "old_key"],
+        compare="value",
+        right_compare="old_value",
+        status_col="change",
+    )
+    assert diff.order_by("group").to_list("group", "key", "value", "change") == [
+        (2, 20, "b", "M"),
+        (3, 30, None, "D"),
+    ]
+
+
+def test_diff_of_merge_with_all_null_row(test_session):
+    base = dc.read_values(
+        key=[None, 1], output={"key": int | None}, session=test_session
+    )
+    merged = base.merge(base.filter(dc.C("key") == 1), on="key").select("key")
+    empty = merged.limit(0)
+    assert Counter(merged.diff(empty, on="key", status_col="change").to_list()) == {
+        ("A", None): 1,
+        ("A", 1): 1,
+    }
+    assert Counter(empty.diff(merged, on="key", status_col="change").to_list()) == {
+        ("D", None): 1,
+        ("D", 1): 1,
+    }

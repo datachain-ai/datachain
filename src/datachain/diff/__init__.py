@@ -1,10 +1,14 @@
 from collections.abc import Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from datachain.func import case, ifelse, isnone, or_
-from datachain.lib.signal_schema import SignalSchema
-from datachain.query.schema import Column
+import sqlalchemy as sa
+
+from datachain.func import ifelse
+from datachain.lib.signal_schema import SignalSchema, generate_merge_root_mapping
+from datachain.lib.utils import unique_name
+from datachain.query.schema import DEFAULT_DELIMITER, Column
+from datachain.sql.types import String
 
 if TYPE_CHECKING:
     from datachain.lib.dc import DataChain
@@ -24,6 +28,14 @@ class CompareStatus(StrEnum):
     SAME = "S"
 
 
+def _root(name: str) -> str:
+    return name.partition(DEFAULT_DELIMITER)[0]
+
+
+def _differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
+    return sa.func.coalesce(left != right, left.is_(None) != right.is_(None))
+
+
 def _compare(  # noqa: C901
     left: "DataChain",
     right: "DataChain",
@@ -40,7 +52,7 @@ def _compare(  # noqa: C901
     """Comparing two chains by identifying rows that are added, deleted, modified
     or same"""
     rname = "right_"
-    schema = left.signals_schema  # final chain must have schema from left chain
+    schema = left.signals_schema.clone_without_sys_signals()
 
     def _to_list(obj: str | Sequence[str] | None) -> list[str] | None:
         if obj is None:
@@ -65,107 +77,91 @@ def _compare(  # noqa: C901
     if compare and right_compare and len(compare) != len(right_compare):
         raise ValueError("'compare' and 'right_compare' must have the same length")
 
-    # all left and right columns
-    cols = left.signals_schema.clone_without_sys_signals().db_signals()
-    right_cols = right.signals_schema.clone_without_sys_signals().db_signals()
+    cols = cast("list[str]", schema.db_signals())
+    right_cols = cast(
+        "list[str]", right.signals_schema.clone_without_sys_signals().db_signals()
+    )
 
     left.signals_schema.reject_union_keys("diff", *on)
     right.signals_schema.reject_union_keys("diff", *(right_on or on))
 
-    # getting correct on and right_on column names
-    on_ = on
+    right_on = right.signals_schema.resolve(*(right_on or on)).db_signals()  # type: ignore[assignment]
     on = left.signals_schema.resolve(*on).db_signals()  # type: ignore[assignment]
-    right_on = right.signals_schema.resolve(*(right_on or on_)).db_signals()  # type: ignore[assignment]
 
-    # getting correct compare and right_compare column names if they are defined
     if compare:
-        compare_ = compare
-        compare = left.signals_schema.resolve(*compare).db_signals()  # type: ignore[assignment]
         right_compare = right.signals_schema.resolve(
-            *(right_compare or compare_)
+            *(right_compare or compare)
         ).db_signals()  # type: ignore[assignment]
-    elif not compare and len(cols) != len(right_cols):
-        # here we will mark all rows that are not added or deleted as modified since
-        # there was no explicit list of compare columns provided (meaning we need
-        # to check all columns to determine if row is modified or same), but
-        # the number of columns on left and right is not the same (one of the chains
-        # have additional column)
-        compare = None
-        right_compare = None
+        compare = left.signals_schema.resolve(*compare).db_signals()  # type: ignore[assignment]
+    elif len(cols) != len(right_cols):
+        # Different schema widths make every matched row modified.
+        compare = right_compare = None
     else:
-        # we are checking all columns as explicit compare is not defined
-        compare = right_compare = [c for c in cols if c in right_cols and c not in on]  # type: ignore[misc]
+        compare = right_compare = [c for c in cols if c in right_cols and c not in on]
 
-    # get diff column names
-    diff_col = status_col or STATUS_COL_NAME
-    ldiff_col = LEFT_DIFF_COL_NAME
-    rdiff_col = RIGHT_DIFF_COL_NAME
+    names = {_root(c) for c in (*cols, *right_cols)}
+    inner = not added and not deleted
+    branches = []
+    # A merge can drop sys__id, and a present row can have all NULL keys.
+    if deleted:
+        left_presence = unique_name(LEFT_DIFF_COL_NAME, names)
+        left = left.mutate(**{left_presence: 1})
+        branches.append((C(left_presence).is_(None), CompareStatus.DELETED))
+    if not inner:
+        right_presence = unique_name(RIGHT_DIFF_COL_NAME, names)
+        right = right.mutate(**{right_presence: 1})
+        branches.append((C(right_presence).is_(None), CompareStatus.ADDED))
+    dc_diff = left.merge(right, on, right_on, inner=inner, full=deleted, rname=rname)
+    right_roots = generate_merge_root_mapping(
+        cols, right_cols, extract_root=_root, prefix=rname
+    )
 
-    # adding helper diff columns, which will be removed after
-    left = left.mutate(**{ldiff_col: 1})
-    right = right.mutate(**{rdiff_col: 1})
+    def right_column(name: str) -> Column:
+        root, delimiter, tail = name.partition(DEFAULT_DELIMITER)
+        return C(right_roots[root] + delimiter + tail)
 
-    if compare is None:
-        modified_cond = True
-    elif len(compare) == 0:
-        modified_cond = False
-    else:
-
-        def _differs(lc, rc):
-            right_col = C(f"{rname}{rc}") if lc == rc else C(rc)
-            # null-aware: ``a != b`` is NULL (not true) when either side is NULL
-            return or_(C(lc) != right_col, isnone(C(lc)) != isnone(right_col))
-
-        modified_cond = or_(  # type: ignore[assignment]
-            *[
-                _differs(c, rc)
-                for c, rc in zip(compare, right_compare, strict=False)  # type: ignore[arg-type]
-            ]
-        )
-
-    dc_diff = left.merge(
-        right, on=on, right_on=right_on, rname=rname, full=True
-    ).mutate(
-        **{
-            diff_col: case(
-                (isnone(ldiff_col), CompareStatus.DELETED),
-                (isnone(rdiff_col), CompareStatus.ADDED),
-                (modified_cond, CompareStatus.MODIFIED),
-                else_=CompareStatus.SAME,
+    modified_cond = (
+        sa.or_(
+            *(
+                _differs(C(lc), right_column(rc))
+                for lc, rc in zip(compare, right_compare or (), strict=False)
             )
+        )
+        if compare
+        else sa.literal(compare is None)
+    )
+
+    query = dc_diff._query.select()
+    missing = [condition for condition, _ in branches]
+    if same != modified:
+        keep_matched = modified_cond if modified else ~modified_cond
+        query = query.filter(sa.or_(keep_matched, *missing))
+    elif not same:
+        query = query.filter(sa.or_(*missing))
+    if deleted and not added:
+        query = query.filter(C(right_presence).is_not(None))
+
+    projection: dict[str, sa.ColumnElement] = {}
+    if deleted:
+        # Restore deleted keys with their model field types.
+        projection = {
+            lc: ifelse(C(left_presence).is_(None), right_column(rc), C(lc))
+            .get_column(dc_diff.signals_schema)
+            .label(lc)
+            for lc, rc in zip(on, right_on, strict=False)  # type: ignore[arg-type]
         }
-    )
-    # Restore deleted keys without changing the models' logical field types.
-    restored_keys = {
-        l_on: ifelse(
-            C(diff_col) == CompareStatus.DELETED,
-            C(f"{rname + l_on if on == right_on else r_on}"),
-            C(l_on),
-        ).get_column(dc_diff.signals_schema)
-        for l_on, r_on in zip(on, right_on, strict=False)  # type: ignore[arg-type]
-    }
-    dc_diff = dc_diff._evolve(
-        query=dc_diff._query.mutate(new_schema=dc_diff.signals_schema, **restored_keys)
-    ).select_except(ldiff_col, rdiff_col)
+    if status_col:
+        status = sa.case(
+            *branches, (modified_cond, CompareStatus.MODIFIED), else_=CompareStatus.SAME
+        )
+        projection[status_col] = sa.type_coerce(status, String()).label(status_col)
+        schema = SignalSchema({status_col: str}) | schema
 
-    if not added:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.ADDED)
-    if not modified:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.MODIFIED)
-    if not same:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.SAME)
-    if not deleted:
-        dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.DELETED)
-
-    # final schema is schema from the left chain with status column added if needed
-    final_schema = (
-        schema if not status_col else SignalSchema({status_col: str}) | schema
-    )
     return dc_diff._evolve(
-        query=dc_diff._query.select(
-            *final_schema.clone_without_sys_signals().db_signals()
+        query=query.select(
+            *(projection.get(c, c) for c in cast("list[str]", schema.db_signals()))
         ),
-        signal_schema=final_schema,
+        signal_schema=schema,
     )
 
 
@@ -225,10 +221,11 @@ def compare_and_split(
         )
         ```
     """
-    status_col = STATUS_COL_NAME
-
-    res = _compare(
-        left,
+    status_col = unique_name(
+        STATUS_COL_NAME,
+        left.signals_schema.values.keys() | right.signals_schema.values.keys(),
+    )
+    res = left.diff(
         right,
         on,
         right_on=right_on,
