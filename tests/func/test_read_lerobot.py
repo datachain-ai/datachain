@@ -27,7 +27,7 @@ def _write_video(path, n_frames):
         container.mux(stream.encode())
 
 
-def _write_info(root, version="v3.0"):
+def _write_info(root, version="v3.0", video_path=VIDEO_PATH):
     (root / "meta" / "episodes" / "chunk-000").mkdir(parents=True)
     info = {
         "codebase_version": version,
@@ -38,7 +38,7 @@ def _write_info(root, version="v3.0"):
             "action": {"dtype": "float32", "shape": [2]},
         },
         "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
-        "video_path": VIDEO_PATH,
+        "video_path": video_path,
     }
     (root / "meta" / "info.json").write_text(json.dumps(info))
 
@@ -179,6 +179,21 @@ def test_read_lerobot_rejects_non_v3(tmp_dir, test_session):
 
     with pytest.raises(ValueError, match=r"LeRobot v2\.1, only v3 is supported"):
         dc.read_lerobot((tmp_dir / "old").as_uri(), session=test_session)
+
+
+@pytest.mark.parametrize(
+    "video_path",
+    [
+        "videos/{video_key}/chunk-{chunk_index:0999999999d}/file-{file_index:03d}.mp4",
+        "videos/{video_key}/chunk-{chunk_index:{file_index}d}.mp4",
+        "videos/{video_key.__class__}/file-{file_index:03d}.mp4",
+    ],
+)
+def test_read_lerobot_rejects_unsupported_video_path(tmp_dir, test_session, video_path):
+    _write_info(tmp_dir / "bad", video_path=video_path)
+
+    with pytest.raises(ValueError, match="unsupported video_path"):
+        dc.read_lerobot((tmp_dir / "bad").as_uri(), session=test_session)
 
 
 def test_read_lerobot_requires_info_json(tmp_dir, test_session):

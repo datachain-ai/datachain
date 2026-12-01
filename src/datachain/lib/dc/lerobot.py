@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from typing import TYPE_CHECKING, Any, cast
 
 from datachain.query import Session
@@ -17,6 +18,9 @@ logger = logging.getLogger("datachain")
 
 INFO = "meta/info.json"
 EPISODES = "meta/episodes/"
+# video_path comes from the dataset, so format() gets only these fields, padded
+# to 99 digits at most.
+VIDEO_PATH_FIELD = re.compile(r"\{(?:video_key|chunk_index|file_index)(?::\d{0,2}d)?\}")
 
 
 def read_lerobot(
@@ -93,6 +97,14 @@ def _read_info(files: dict[str, "VideoFile"], path) -> tuple[str, dict]:
     version = info.get("codebase_version")
     if not str(version).startswith("v3."):
         raise ValueError(f"'{path}' is LeRobot {version}, only v3 is supported")
+    video_path = info.get("video_path") or ""
+    rest = VIDEO_PATH_FIELD.sub("", video_path)
+    if "{" in rest or "}" in rest:
+        raise ValueError(
+            f"'{path}' has an unsupported video_path '{video_path}': only "
+            "{video_key}, {chunk_index} and {file_index} can be used, padded like "
+            "{chunk_index:03d}"
+        )
     return infos[0].removesuffix(INFO), info
 
 
