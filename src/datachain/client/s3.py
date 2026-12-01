@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from datetime import datetime
 from time import monotonic
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from urllib.parse import unquote_plus
 from xml.etree.ElementTree import Element, ParseError, fromstring
 
@@ -21,6 +21,7 @@ from botocore.utils import parse_timestamp
 from fsspec.asyn import sync_wrapper
 from fsspec.utils import tokenize
 from s3fs import S3FileSystem
+from s3fs.core import _coalesce_version_id, _error_wrapper, version_id_kw
 
 from datachain.lib.file import File, FileRow, as_file_row
 
@@ -410,6 +411,15 @@ class _S3FileSystem(S3FileSystem):
     connect = sync_wrapper(set_session)
 
 
+_CONDITIONS = {
+    "IfMatch",
+    "IfNoneMatch",
+    "IfModifiedSince",
+    "IfUnmodifiedSince",
+    "Range",
+}
+
+
 class ClientS3(RangeListedClient):
     FS_CLASS = _S3FileSystem
     PREFIX = "s3://"
@@ -432,6 +442,7 @@ class ClientS3(RangeListedClient):
     # objects written while versioning is off or suspended, and another write in
     # that state replaces them, so those files are checked by etag.
     PINNED_VERSION_IS_IMMUTABLE = True
+    READS_CHECKED = True
     _declined_pages = 0  # pages in a row the patterns declined before reading one
 
     @staticmethod
@@ -556,6 +567,72 @@ class ClientS3(RangeListedClient):
             kwargs["VersionId"] = version_id
 
         return self.fs.sign(self.get_uri(path), expiration=expires, **kwargs)
+
+    def _open_remote(self, file: File, block_size: int | None = None) -> BinaryIO:
+        kwargs = self._block_size_kwargs(block_size)
+        kwargs.setdefault("cache_type", self.fs.default_cache_type)
+        return self._checked_file(file, **kwargs) or super()._open_remote(
+            file, block_size
+        )
+
+    async def _checked_fetch(self, file: File, sized: bool):
+        fs = self.fs
+        pinned = self._is_pinned(file)
+        # the listed etag is sent as ``IfMatch``: not one that is missing or weak,
+        # and not to a store that s3fs is told to keep the header from
+        if not pinned and (not file.etag or '"' in file.etag or fs.local_expiry_check):
+            return None
+        # a condition or range of the caller's is for the requests of s3fs
+        conditions = _CONDITIONS & {*fs.s3_additional_kwargs, *fs.req_kw}
+        if conditions or (file.version and not fs.version_aware):
+            return None
+        bucket, key, version = fs.split_path(file.get_fs_path())
+        version = _coalesce_version_id(file.version or None, version)
+        kwargs = {**fs.req_kw, **version_id_kw(version)}  # requester_pays
+        if not pinned:
+            kwargs["IfMatch"] = f'"{file.etag}"'
+
+        async def fetch(start: int, end: int | None) -> bytes | None:
+            span = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}
+
+            async def get() -> bytes | None:
+                resp = await fs._call_s3(
+                    "get_object", Bucket=bucket, Key=key, **kwargs, **span
+                )
+                try:
+                    data = await self._checked_body(
+                        file,
+                        sized,
+                        start,
+                        end,
+                        resp["Body"].read,
+                        resp["ResponseMetadata"]["HTTPStatusCode"],
+                        resp.get("ContentRange"),
+                        resp.get("ContentLength"),
+                        resp.get("ETag", "").strip('"'),
+                        resp.get("VersionId"),
+                    )
+                finally:
+                    resp["Body"].close()
+                found = self.clean_s3_version(resp.get("VersionId"))
+                if sized and data and found and fs.version_aware and not file.version:
+                    # a stream reads on from the version its first range found
+                    file.version = kwargs["VersionId"] = found
+                return data
+
+            try:
+                return await _error_wrapper(get, retries=fs.retries)
+            except OSError as e:
+                response = getattr(e.__cause__, "response", None) or {}
+                status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if status == 412 and not pinned:
+                    etag = self.format_etag(file.etag)
+                    raise self._changed(file, f"etag was {etag}, now another") from e
+                if status == 416:
+                    raise self._past_the_end(file, start) from e
+                raise
+
+        return fetch
 
     def _lists_in_key_order(self) -> bool:
         # directory buckets and R2 don't list keys in code point order

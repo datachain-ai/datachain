@@ -11,6 +11,7 @@ import shutil
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncIterator,
+    Awaitable,
     Callable,
     Iterator,
     Sequence,
@@ -24,6 +25,7 @@ from dvc_objects.fs.system import reflink
 from fsspec import Callback
 from fsspec.asyn import get_loop, sync
 from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.spec import AbstractBufferedFile
 
 from datachain.cache import Cache
 from datachain.client.fileslice import FileWrapper
@@ -49,6 +51,9 @@ DELIMITER = "/"  # Path delimiter.
 
 DATA_SOURCE_URI_PATTERN = re.compile(r"^[\w]+:\/\/.*$")
 CLOUD_STORAGE_PROTOCOLS = {"s3", "gs", "az", "hf"}
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+# the fsspec caches that keep no bytes of a fetch that failed
+_CHECKED_CACHES = {"none", "readahead", "adaptive"}
 
 ResultQueue = asyncio.Queue[Sequence[Any] | None]
 
@@ -81,6 +86,33 @@ _CLIENTS = {
 }
 
 
+class _CheckedFile(AbstractBufferedFile):
+    """A listed file, read in ranges that ``Client._checked_fetch`` checks."""
+
+    _checked = False  # whether a response has been checked
+
+    def __init__(self, client: "Client", file: "File", fetch, loc: int, **kwargs):
+        self._client, self._file, self._fetch = client, file, fetch
+        super().__init__(client.fs, file.get_fs_path(), size=file.size, **kwargs)
+        self.loc = loc
+
+    def __reduce__(self):
+        reopen = self._client._checked_file
+        return reopen, (self._file, self.cache.name, self.blocksize, self.loc)
+
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        data = sync(self.fs.loop, self._fetch, start, end)
+        self._checked = True
+        return data
+
+    def read(self, length=-1):
+        data = super().read(length)
+        # the listed size is the end of the file once a response agrees with it
+        if not data and length != 0 and not self._checked:
+            self._fetch_range(self.size - 1, self.size)
+        return data
+
+
 class Client(ABC):
     MAX_THREADS = multiprocessing.cpu_count()
     FS_CLASS: ClassVar[type["AbstractFileSystem"]]
@@ -92,6 +124,7 @@ class Client(ABC):
     # True when the bytes at a version id are never replaced, only appended to.
     # Then a changed size means the file changed, and a changed etag alone doesn't.
     PINNED_VERSION_IS_IMMUTABLE: ClassVar[bool] = False
+    READS_CHECKED: ClassVar[bool] = False  # whether it has ``_checked_fetch``
     # Set by a listing writer: what a listing child makes of a page's rows before
     # sending them, a picklable function. The parent's own pages stay rows.
     encode_page: Callable[[list], Any] | None = None
@@ -503,6 +536,108 @@ class Client(ABC):
             raise
         return stream
 
+    def _checked_file(
+        self,
+        file: "File",
+        cache_type: str,
+        block_size: int | None = None,
+        loc: int = 0,
+    ) -> BinaryIO | None:
+        """A stream of the file at ``loc`` that sends nothing until it is read, and
+        checks each response as ``check_unchanged`` checks the file. None for a
+        file to open with ``fs.open``."""
+        file = file.model_copy()  # the caller's file can change while it is read
+        if file.size <= 0 or cache_type not in _CHECKED_CACHES:
+            return None
+        fetch = sync(self.fs.loop, self._checked_fetch, file, True)
+        return fetch and _CheckedFile(
+            self,
+            file,
+            fetch,
+            loc,
+            block_size=block_size or self.fs.default_block_size,
+            cache_type=cache_type,
+        )
+
+    def read_checked(self, file: "File", length: int = -1) -> bytes | None:
+        """The first ``length`` bytes of the file, or all of it, read in one
+        request whose response is checked as ``check_unchanged`` checks the file.
+        None for a file to read with ``open_object``. The file must not change
+        during the call."""
+        checked = self.READS_CHECKED and not file.location and file.size > 0 and length
+        if not checked or self.cache.get_path(file):
+            return None
+        return sync(self.fs.loop, self._read_checked, file, length)
+
+    async def _read_checked(self, file: "File", length: int) -> bytes | None:
+        fetch = await self._checked_fetch(file, self._is_pinned(file))
+        return fetch and await fetch(0, length if length > 0 else None)
+
+    async def _checked_fetch(
+        self, file: "File", sized: bool
+    ) -> Callable[[int, int | None], Awaitable[bytes | None]] | None:
+        """What reads the bytes from ``start`` to ``end``, or to the last one, in
+        one checked request. ``sized`` is whether the file must be of the size
+        listed. None for a file whose requests cannot be checked."""
+        raise NotImplementedError
+
+    async def _checked_body(
+        self,
+        file: "File",
+        sized: bool,
+        start: int,
+        end: int | None,
+        read: Callable[[], Awaitable[bytes]],
+        status: int,
+        content_range: str | None = None,
+        content_length: str | int | None = None,
+        etag: str = "",
+        version: str | None = None,
+    ) -> bytes | None:
+        """What a checked fetch returns, out of the response to its request.
+        ``read`` gives the body, and is awaited only for a response whose status
+        and headers are those of the file as listed. None for a body of no
+        known size."""
+        declared = None if content_length is None else int(content_length)
+        span = _CONTENT_RANGE.fullmatch(content_range or "")
+        if status == 206 and span and end is not None:
+            first, last, size = map(int, span.groups())
+            expected = last + 1 - first
+            valid = (
+                first == start
+                and last + 1 == min(end, size)
+                and declared in (None, expected)
+            )
+        else:
+            # the body of a 200 is complete only against a size it doesn't set
+            size = expected = (
+                declared if declared is not None else file.size if sized else -1
+            )
+            valid = status == 200 and content_range is None
+            if valid and size < 0:
+                return None
+        if not valid or (version and file.version and version != file.version):
+            asked = "all" if end is None else f"bytes {start}-{end - 1}"
+            raise OSError(
+                f"{file.source}/{file.path}: unexpected response to a read of "
+                f"{asked} (status {status}, Content-Range {content_range!r}, "
+                f"Content-Length {content_length!r}, version {version!r})"
+            )
+        if not self._is_pinned(file) and etag != file.etag:
+            raise self._changed(
+                file,
+                f"etag was {self.format_etag(file.etag)}, now {self.format_etag(etag)}",
+            )
+        if sized and size != file.size:
+            raise self._changed(file, f"size was {file.size}, now {size}")
+        data = await read()
+        if len(data) != expected:
+            raise OSError(
+                f"{file.source}/{file.path}: incomplete response, {len(data)} of "
+                f"{expected} bytes"
+            )
+        return data if status == 206 else data[start:end]
+
     def upload(
         self,
         data: bytes | bytearray | memoryview | BinaryIO,
@@ -640,9 +775,7 @@ class Client(ABC):
         # Metadata updates can change a pinned file's etag without changing its
         # bytes, so compare its size instead, which still catches appends. A negative
         # size means it's unknown, so nothing is compared.
-        pinned = (
-            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
-        )
+        pinned = self._is_pinned(file)
 
         change = ""
         if pinned and file.size >= 0:
@@ -662,11 +795,25 @@ class Client(ABC):
                 )
 
         if change:
-            raise FileNotFoundError(
-                f"{file.source}/{file.path} changed on the source since it was listed "
-                f"({change}). Re-run the original dc.read_storage(...) call "
-                "with update=True to refresh the listing."
-            )
+            raise self._changed(file, change)
+
+    def _is_pinned(self, file: "File") -> bool:
+        return bool(
+            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
+        )
+
+    def _past_the_end(self, file: "File", start: int) -> FileNotFoundError:
+        """The error for a file that has no byte at ``start``."""
+        now = start and f"at most {start}"
+        return self._changed(file, f"size was {file.size}, now {now}")
+
+    @staticmethod
+    def _changed(file: "File", change: str) -> FileNotFoundError:
+        return FileNotFoundError(
+            f"{file.source}/{file.path} changed on the source since it was listed "
+            f"({change}). Re-run the original dc.read_storage(...) call "
+            "with update=True to refresh the listing."
+        )
 
 
 class RangeListedClient(Client):

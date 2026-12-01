@@ -1138,13 +1138,13 @@ def test_open_object_rejects_inconsistent_pinned_size(client, mocker, size):
     file.size = size
     opened = mocker.spy(client.fs, "open")
     with pytest.raises(FileNotFoundError, match=f"size was {size}, now 4"):
-        client.open_object(file, use_cache=False)
-    assert opened.spy_return.closed
+        client.open_object(file, use_cache=False).read()
+    assert not opened.call_count or opened.spy_return.closed
 
 
 @pytest.mark.parametrize(
     "cloud_type,metadata_calls",
-    [("s3", 1), ("gs", 1), ("azure", 2)],
+    [("s3", 0), ("gs", 1), ("azure", 2)],
     indirect=["cloud_type"],
 )
 @pytest.mark.parametrize("version_aware", [False, True], indirect=True)

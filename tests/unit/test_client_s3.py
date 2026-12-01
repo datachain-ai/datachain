@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import pickle
 import threading
@@ -11,6 +12,7 @@ from botocore.exceptions import ClientError
 from botocore.utils import parse_timestamp
 from fsspec.asyn import get_loop, sync
 
+from datachain.cache import Cache
 from datachain.client import s3 as s3_mod
 from datachain.client.s3 import (
     _FIELDS,
@@ -21,6 +23,7 @@ from datachain.client.s3 import (
     _rows_page,
 )
 from datachain.client.writeconfig import WriteConfig
+from datachain.lib.file import File
 from datachain.node import DirType, Node
 from datachain.nodes_thread_pool import NodeChunk
 
@@ -818,3 +821,121 @@ def test_s3_version_listing_retries_slowdown(mocker, monkeypatch):
     assert [row.path for row in page.rows] == ["a"]
     assert send.call_count == 6
     assert client.fs.s3.meta.config.retries["mode"] == "adaptive"
+
+
+def test_checked_read_runs_on_the_loop_of_its_filesystem(tmp_path, monkeypatch):
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    ran_on = []
+
+    async def read(self, file, length):
+        ran_on.append(asyncio.get_running_loop())
+        return b"meow"
+
+    monkeypatch.setattr(ClientS3, "_read_checked", read)
+    cache = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    config = {"anon": True, "loop": loop, "skip_instance_cache": True}
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+    try:
+        assert ClientS3("bucket", config, cache).read_checked(file) == b"meow"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+    assert ran_on == [loop]
+
+
+_UNEXPECTED, _INCOMPLETE, _CHANGED = "unexpected response", "incomplete", "changed on"
+_SIZED = {"sized": True}
+
+
+@pytest.mark.parametrize(
+    "versions,asked,status,content_range,content_length,body,headers,result",
+    [
+        (("v1", ""), (0, None), 200, None, 4, b"meow", {}, b"meow"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", 2, b"me", {}, b"me"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", None, b"me", {}, b"me"),
+        (("v1", ""), (0, 16), 206, "bytes 0-3/4", 4, b"meow", {}, b"meow"),
+        (("v1", ""), (0, 2), 200, None, 4, b"meow", {}, b"me"),
+        (("v1",), (0, None), 200, None, None, b"meow", {}, b"meow"),
+        (("v1", ""), (0, None), 200, None, 4, b"meow", {"version": "v1"}, b"meow"),
+        (("",), (0, None), 200, None, None, b"meow", {}, None),
+        (("",), (0, 2), 200, None, None, b"meow", {"etag": "other"}, None),
+        (("v1", ""), (2, 4), 206, "bytes 2-3/4", 2, b"ow", _SIZED, b"ow"),
+        (("v1", ""), (2, 9), 206, "bytes 2-3/4", 2, b"ow", _SIZED, b"ow"),
+        (("v1", ""), (2, 4), 200, None, 4, b"meow", _SIZED, b"ow"),
+        (("",), (2, 4), 200, None, None, b"meow", _SIZED, b"ow"),
+        (("",), (0, 2), 206, "bytes 0-1/7", 2, b"me", {}, b"me"),
+        (("v1", ""), (2, 4), 206, "bytes 0-1/4", 2, b"me", _SIZED, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-2/4", 1, b"o", _SIZED, _UNEXPECTED),
+        (("",), (0, 2), 206, "bytes 0-1/7", 2, b"me", _SIZED, _CHANGED),
+        (("",), (0, 2), 200, None, 7, b"meowing", _SIZED, _CHANGED),
+        (("v1", ""), (0, None), 200, "bytes 0-1/4", 2, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 200, "bytes 2-3/4", 2, b"ow", {}, _UNEXPECTED),
+        (("v1", ""), (0, None), 206, "bytes 0-3/4", 4, b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, None), 203, None, 4, b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, None, 2, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes */4", 2, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 1-2/4", 2, b"eo", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-0/4", 1, b"m", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", 3, b"me", {}, _UNEXPECTED),
+        (("v1",), (0, None), 200, None, 4, b"meow", {"version": "v2"}, _UNEXPECTED),
+        (("v1",), (0, 1), 200, None, 1 << 38, b"", {}, _CHANGED),
+        (("v1",), (0, 2), 206, "bytes 0-1/7", 2, b"me", {}, _CHANGED),
+        (("",), (0, None), 200, None, 4, b"meow", {"etag": "other"}, _CHANGED),
+        (("",), (0, 2), 206, "bytes 0-1/4", 2, b"me", {"etag": "other"}, _CHANGED),
+        (("v1", ""), (0, None), 200, None, 4, b"meo", {}, _INCOMPLETE),
+        (("v1", ""), (0, None), 200, None, 4, b"meow!", {}, _INCOMPLETE),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", 2, b"m", {}, _INCOMPLETE),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", None, b"meo", {}, _INCOMPLETE),
+        (("v1",), (0, None), 200, None, None, b"me", {}, _INCOMPLETE),
+    ],
+)
+def test_checked_body_is_the_bytes_asked_for_or_an_error_before_a_wrong_body_is_read(
+    tmp_path,
+    versions,
+    asked,
+    status,
+    content_range,
+    content_length,
+    body,
+    headers,
+    result,
+):
+    client = ClientS3("bucket", {"anon": True}, Cache(str(tmp_path), str(tmp_path)))
+    for version in versions:
+        file = File(source="s3://bucket", path="cat", size=4, etag="e", version=version)
+        read = AsyncMock(return_value=body)
+        kwargs = {"etag": "e", "sized": bool(version), **headers}
+        checked = client._checked_body(
+            file,
+            kwargs.pop("sized"),
+            *asked,
+            read,
+            status,
+            content_range,
+            content_length,
+            **kwargs,
+        )
+        if not isinstance(result, str):
+            assert asyncio.run(checked) == result
+            assert read.await_count == (result is not None)
+            continue
+        with pytest.raises(OSError, match=f"bucket/cat.* {result}") as error:
+            asyncio.run(checked)
+        assert isinstance(error.value, FileNotFoundError) == (result == _CHANGED)
+        assert read.await_count == (result == _INCOMPLETE)
+
+
+@pytest.mark.parametrize("kwargs", ["s3_additional_kwargs", "req_kw"])
+def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(
+    tmp_path, monkeypatch, kwargs
+):
+    cache = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    client = ClientS3("bucket", {"anon": True, "skip_instance_cache": True}, cache)
+    monkeypatch.setattr(client.fs, kwargs, {"Range": "bytes=0-1"})
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file, 3) is None
