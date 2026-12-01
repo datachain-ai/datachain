@@ -20,7 +20,9 @@ INFO = "meta/info.json"
 EPISODES = "meta/episodes/"
 # video_path comes from the dataset, so format() gets only these fields, padded
 # to 99 digits at most.
-VIDEO_PATH_FIELD = re.compile(r"\{(?:video_key|chunk_index|file_index)(?::\d{0,2}d)?\}")
+VIDEO_PATH_FIELD = re.compile(
+    r"\{(?:video_key|chunk_index|file_index)(?::0?\d{0,2}d)?\}"
+)
 
 
 def read_lerobot(
