@@ -151,6 +151,15 @@ def _read_source(
     return chain
 
 
+def _persisted_empty(chain: "DataChain") -> bool:
+    """Whether a chain returned by `persist()` has no rows, using the row count
+    its save stored instead of a count query."""
+    step = chain._query.starting_step
+    assert step is not None
+    num_objects = step.dataset.get_version(step.dataset_version).num_objects
+    return chain.empty if num_objects is None else num_objects == 0
+
+
 def _build_source_retry_chain(
     result_dataset: "DataChain",
     source: "DataChain",
@@ -312,11 +321,11 @@ def _build_source_replay_input(
         replay = changes.filter(C(status_col) != CompareStatus.DELETED).select_except(
             status_col
         )
-    changed = [changes] if changes is not None and not changes.empty else []
+    changed = [changes] if changes is not None and not _persisted_empty(changes) else []
     retry = _build_source_retry_chain(result_dataset, source, spec, changes)
     if retry is not None:
         retry = retry._persist(preserve_hash=True, hash_salt=retry_salt)
-        if not retry.empty:
+        if not _persisted_empty(retry):
             changed.append(retry)
             replay = retry if replay is None else replay.union(retry)
 
@@ -417,7 +426,10 @@ def delta_retry_update(
     replayed_delta_chain = dc._evolve(
         query=dc._query.replace_sources(replacements)
     ).persist()
-    if replayed_delta_chain.empty and retained_chain.count() == latest_dataset.count():
+    if (
+        _persisted_empty(replayed_delta_chain)
+        and retained_chain.count() == latest_dataset.count()
+    ):
         return None, None, False
     normalized_dependencies = _normalize_dependencies(dependencies, updated_versions)
 
