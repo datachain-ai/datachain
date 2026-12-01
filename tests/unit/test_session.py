@@ -1,4 +1,5 @@
 import gc
+import os
 import re
 from weakref import ref
 
@@ -437,3 +438,50 @@ def test_session_stack_after_failed_cleanup_drops_the_session(catalog, monkeypat
             monkeypatch.setattr(session.catalog, "remove_dataset", fail)
 
     assert session not in Session.SESSION_CONTEXTS
+
+
+@skip_if_not_sqlite
+def test_sqlite_session_cleanup_reclaims_temp_dataset_pages(tmp_path):
+    import sqlite3
+
+    from datachain.data_storage.sqlite import SQLiteMetastore, SQLiteWarehouse
+
+    def _p(cat, q):
+        return cat.warehouse.db.execute_str(f"PRAGMA {q}").fetchone()[0]
+
+    fresh = str(tmp_path / "fresh.db")
+    with Catalog(SQLiteMetastore(db_file=fresh), SQLiteWarehouse(db_file=fresh)) as cat:
+        assert _p(cat, "auto_vacuum") == 2
+        with Session("reclaim", catalog=cat) as s:
+            rows = [{"id": i, "s": "x" * 1000} for i in range(2000)]
+            dc.read_records(rows, schema={"id": int, "s": str}, session=s)
+            before = _p(cat, "page_count")
+            _p(cat, "wal_checkpoint(TRUNCATE)")
+            before_bytes = os.path.getsize(fresh)
+        assert _p(cat, "freelist_count") == 0 and _p(cat, "page_count") < before
+    assert os.path.getsize(fresh) < before_bytes / 2
+    ddl = "CREATE TABLE meta(id INT PRIMARY KEY,schema_version INT)"
+    for mode in (0, 1):
+        p = str(tmp_path / f"m{mode}.db")
+        c = sqlite3.connect(p)
+        c.executescript(f"PRAGMA auto_vacuum={mode};{ddl}")
+        c.close()
+        with Catalog(SQLiteMetastore(db_file=p), SQLiteWarehouse(db_file=p)) as cat:
+            assert _p(cat, "auto_vacuum") == mode
+            with Session("existing", catalog=cat) as s:
+                dc.read_records([{"id": 1}], schema={"id": int}, session=s)
+
+
+def test_session_cleanup_survives_failed_space_reclaim(catalog, monkeypatch):
+    def fail():
+        raise RuntimeError("reclaim failed")
+
+    monkeypatch.setattr(catalog.warehouse, "reclaim_space", fail)
+    with pytest.raises(ValueError, match="inside"):
+        with Session("reclaimfails", catalog=catalog) as session:
+            dc.read_values(x=[1], session=session).persist()
+            raise ValueError("inside")
+    prefix = session.get_temp_prefix()
+    assert not list(
+        catalog.metastore.list_datasets_by_prefix(prefix, include_incomplete=True)
+    )

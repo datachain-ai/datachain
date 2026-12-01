@@ -74,6 +74,7 @@ logger = logging.getLogger("datachain")
 RETRY_START_SEC = 0.01
 RETRY_MAX_TIMES = 10
 RETRY_FACTOR = 2
+RECLAIM_BATCH_PAGES = 1024
 
 DETECT_TYPES = sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
 
@@ -198,6 +199,11 @@ class SQLiteDatabaseEngine(DatabaseEngine):
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("PRAGMA page_size = 16384")  # takes effect on a new database
             db.execute("PRAGMA cache_size = -102400")  # 100 MiB
+            if (
+                db_file != ":memory:"
+                and db.execute("PRAGMA page_count").fetchone()[0] == 0
+            ):
+                db.execute("PRAGMA auto_vacuum = INCREMENTAL")
             # Switching to WAL requires an exclusive lock, so retry briefly
             # in case another process is initializing the same DB file.
             for _ in range(5):
@@ -1068,3 +1074,14 @@ class SQLiteWarehouse(AbstractWarehouse):
                 create_fn=lambda n: self.create_udf_table(columns, name=n),
                 progress_cb=pbar.update,
             )
+
+    def reclaim_space(self) -> None:
+        if self.db.is_closed or self.db.db_file == ":memory:":
+            return
+        conn = self.db.db
+        if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+            return
+        free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        # One write transaction per batch lets other writers in between.
+        for _ in range(0, free, RECLAIM_BATCH_PAGES):
+            conn.execute(f"PRAGMA incremental_vacuum({RECLAIM_BATCH_PAGES})").fetchall()
