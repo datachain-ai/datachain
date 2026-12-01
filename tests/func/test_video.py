@@ -26,7 +26,12 @@ from datachain.lib.file import (
     VideoFile,
 )
 from datachain.lib.tar import process_tar
-from datachain.lib.video import save_video_fragment, video_frame_np
+from datachain.lib.video import (
+    save_video_fragment,
+    validate_frame_range,
+    video_frame_np,
+    video_info,
+)
 
 requires_ffmpeg = pytest.mark.skipif(
     not shutil.which("ffmpeg"), reason="ffmpeg not installed"
@@ -400,6 +405,16 @@ def make_tar_member_file(tmp_path, test_session):
 
 
 @requires_ffmpeg
+def test_video_info_and_open_frame_range_match_get_info(video_file):
+    video = video_file.as_video_file()
+    assert video_info(video) == video.get_info()
+    assert validate_frame_range(video, 10) == (10, 300, 1)
+
+
+def test_get_frames_of_empty_window_is_empty(video_file):
+    assert list(video_file.as_video_file().get_frames(5, 5)) == []
+
+
 def test_get_info(video_file):
     info = video_file.as_video_file().get_info()
     assert info.model_dump() == {

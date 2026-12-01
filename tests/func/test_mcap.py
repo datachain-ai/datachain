@@ -1,11 +1,12 @@
 import io
 
 import pytest
+from mcap.exceptions import McapError
 from mcap.writer import Writer as McapWriter
 
 import datachain as dc
 from datachain.lib.file import FileError
-from datachain.lib.mcap import McapFile, McapSlice
+from datachain.lib.mcap import McapFile, McapSlice, _read_summary
 from datachain.lib.tar import process_tar
 from tests.utils import make_tar
 
@@ -372,3 +373,25 @@ def test_mcap_summary_reads_exact_magic_footer_and_summary_ranges(
     assert ranges[1] == (len(raw) - (FOOTER_SIZE + MAGIC_SIZE), len(raw))
     assert 32768 < ranges[2][0] < ranges[2][1] == ranges[1][0]
     assert sum(end - start for start, end in ranges) < 2048
+
+
+class _Unseekable(io.BytesIO):
+    def seekable(self):
+        return False
+
+
+def test_read_summary_of_unseekable_stream_matches_seekable():
+    data = mcap_bytes()
+    seekable = _read_summary(io.BytesIO(data))
+    unseekable = _read_summary(_Unseekable(data))
+    assert unseekable.statistics == seekable.statistics
+
+
+def test_read_summary_without_summary_section_or_footer():
+    data = bytearray(mcap_bytes())
+    footer = len(data) - 8 - 29
+    data[footer + 9 : footer + 17] = bytes(8)
+    assert _read_summary(io.BytesIO(bytes(data))) is None
+    data[footer] = 0x05
+    with pytest.raises(McapError):
+        _read_summary(io.BytesIO(bytes(data)))
