@@ -1,3 +1,4 @@
+import itertools
 import logging
 import os
 import sqlite3
@@ -27,8 +28,11 @@ from sqlalchemy.sql.elements import (
     BinaryExpression,
     BooleanClauseList,
     Cast,
+    CollationClause,
     ColumnClause,
+    ColumnElement,
     Label,
+    Tuple,
     TypeCoerce,
 )
 from sqlalchemy.sql.expression import cast
@@ -73,7 +77,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.base import Engine
     from sqlalchemy.schema import SchemaItem
     from sqlalchemy.sql._typing import _FromClauseArgument, _OnClauseArgument
-    from sqlalchemy.sql.elements import ClauseElement, ColumnElement
+    from sqlalchemy.sql.elements import ClauseElement
     from sqlalchemy.sql.selectable import FromClause
     from sqlalchemy.types import TypeEngine
 
@@ -169,22 +173,26 @@ def _has_affinity(expression: "ColumnElement") -> bool:
     return all(isinstance(p, (ColumnClause, Label, Cast)) for p in expression.proxy_set)
 
 
+def _python_types(expression: "ColumnElement") -> set[type]:
+    # Compound select columns proxy every arm, and each arm keeps its own affinity.
+    types = set()
+    for proxy in expression.proxy_set:
+        try:
+            types.add(proxy.type.python_type)
+        except NotImplementedError:
+            pass
+    return types
+
+
 def _key_affinity(key: "ColumnElement", other: "ColumnElement") -> "TypeEngine | None":
     if not _has_affinity(other):
         return None
-    try:
-        other_type = other.type.python_type
-    except NotImplementedError:
-        return None
-    if other_type in (int, float, bool, Decimal):
+    other_types = _python_types(other)
+    if other_types and other_types <= {int, float, bool, Decimal}:
         return sqlalchemy.Numeric()
-    try:
-        key_type = key.type.python_type
-    except NotImplementedError:
-        return None
     if (
-        other_type is str
-        and key_type is str
+        other_types == {str}
+        and _python_types(key) == {str}
         and not any(isinstance(proxy, TypeCoerce) for proxy in key.proxy_set)
     ):
         return sqlalchemy.String()
@@ -203,54 +211,53 @@ def _probe_side(
 ]:
     selected = [column for column in side.c if column in needed]
     used_names = {column.name.lower() for column in side.c}
-    raw_labels: list = []
-    raw_keys: list[tuple[ColumnElement, str]] = []
+    raw_columns: list[ColumnElement] = list(selected)
+    raw_keys: list[tuple[ColumnElement, int]] = []
     cast_specs: list = []
 
-    def next_name(idx: int) -> str:
-        name = f"__dc_join_key_{idx}"
+    counter = itertools.count()
+
+    def next_name() -> str:
+        name = f"__dc_join_key_{next(counter)}"
         while name in used_names:
             name += "_"
         used_names.add(name)
         return name
 
+    # Columns are addressed by position: a column's key may differ from its name.
     for key, (term, other) in side_keys.items():
         affinity = _key_affinity(key, other)
         if isinstance(key, ColumnClause):
-            raw_name = key.name
+            position = next(i for i, column in enumerate(selected) if column is key)
         else:
-            raw_name = next_name(len(raw_labels) + len(cast_specs))
-            raw_labels.append(key.label(raw_name))
-            raw_keys.append((key, raw_name))
+            position = len(raw_columns)
+            raw_columns.append(key.label(next_name()))
+            raw_keys.append((key, position))
         if affinity is not None:
-            idx_name = next_name(len(raw_labels) + len(cast_specs))
-            cast_specs.append((raw_name, term, key, other, affinity, idx_name))
+            cast_specs.append((position, term, key, other, affinity))
 
+    query = select(*raw_columns).offset(0)
     if cast_specs:
-        raw = select(*selected, *raw_labels).offset(0).subquery()
-        values = (
-            select(
-                *raw.c,
-                *(
-                    cast(raw.c[raw_name], affinity).label(idx_name)
-                    for raw_name, _, _, _, affinity, idx_name in cast_specs
-                ),
-            )
-            .offset(0)
-            .cte()
-        )
-    else:
-        values = select(*selected, *raw_labels).offset(0).cte()
+        raw = list(query.subquery().c)
+        query = select(
+            *raw,
+            *(
+                cast(raw[position], affinity).label(next_name())
+                for position, _, _, _, affinity in cast_specs
+            ),
+        ).offset(0)
+    values = query.cte()
+    columns = list(values.c)
 
-    replacements: dict[ClauseElement, ClauseElement] = {
-        column: values.c[column.name] for column in selected
-    }
+    replacements: dict[ClauseElement, ClauseElement] = dict(
+        zip(selected, columns, strict=False)
+    )
     key_replacements: dict[ClauseElement, ClauseElement] = {
-        key: values.c[raw_name] for key, raw_name in raw_keys
+        key: columns[position] for key, position in raw_keys
     }
     index_terms: list[ColumnElement] = []
-    for _, term, key, other, affinity, idx_name in cast_specs:
-        column = values.c[idx_name]
+    for i, (_, term, key, other, affinity) in enumerate(cast_specs):
+        column = columns[len(raw_columns) + i]
         cast_other = other if isinstance(other, Cast) else cast(other, affinity)
         operands = (column, cast_other) if key is term.left else (cast_other, column)
         index_terms.append(term.operator(*operands))
@@ -263,10 +270,15 @@ def _probe_computed_keys(
     # Fence only probed computed keys. Affinity-cast copies make them indexable;
     # the original comparisons preserve SQLite's runtime comparison semantics.
     assert join.onclause is not None
+    if not all(isinstance(element, ColumnElement) for element in required):
+        return join, {}
     # Materialized keys must not erase SQLite's collation precedence.
     if any(
-        isinstance(node, (ColumnClause, Label, BinaryExpression))
-        and getattr(node.type, "collation", None)
+        isinstance(node, CollationClause)
+        or (
+            isinstance(node, (ColumnClause, Label, BinaryExpression))
+            and getattr(node.type, "collation", None)
+        )
         for node in iterate(join.onclause)
     ):
         return join, {}
@@ -278,11 +290,20 @@ def _probe_computed_keys(
     ):
         terms = list(join.onclause.clauses)
     for term in terms:
-        if isinstance(term, BinaryExpression) and term.operator in _EQUALITY:
+        if (
+            isinstance(term, BinaryExpression)
+            and term.operator in _EQUALITY
+            and not isinstance(term.left, Tuple)
+            and not isinstance(term.right, Tuple)
+        ):
             for key, other in ((term.left, term.right), (term.right, term.left)):
                 tables = {c.table for c in iterate(key) if isinstance(c, ColumnClause)}
                 for side, side_keys in keys.items():
-                    if tables == {side} and _is_computed(key):
+                    if (
+                        tables == {side}
+                        and _is_computed(key)
+                        and len(_python_types(key)) <= 1
+                    ):
                         side_keys[key] = (term, other)
     if full:
         probed = [side for side in (join.left, join.right) if keys[side]]

@@ -813,6 +813,94 @@ def test_computed_join_avoids_case_insensitive_key_label_collision(sqlite_db):
     assert list(sqlite_db.execute(query)) == [(1, 999)]
 
 
+def _table(sqlite_db, name, values, *columns):
+    columns = columns or (sa.Column("key", sa.Integer),)
+    table = sa.Table(name, sqlite_db.metadata, *columns)
+    sqlite_db.create_table(table)
+    sqlite_db.execute(sa.insert(table).values(values))
+    return table
+
+
+def _assert_matches_plain_join(sqlite_db, left, right, on, columns, inner):
+    query = SQLiteWarehouse(sqlite_db).join(
+        left, right, on, inner=inner, columns=columns
+    )
+    plain = sa.select(*columns).select_from(sa.join(left, right, on, isouter=not inner))
+    expected = sorted(sqlite_db.execute(plain), key=repr)
+    assert expected
+    assert sorted(sqlite_db.execute(query), key=repr) == expected
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+def test_computed_join_keeps_matches_across_union_arm_affinities(sqlite_db, inner):
+    left = _table(sqlite_db, "arm_left", [{"key": "01"}], sa.Column("key", sa.String))
+    arms = _table(
+        sqlite_db,
+        "arms",
+        [{"s": "1", "i": 1}],
+        sa.Column("s", sa.String),
+        sa.Column("i", sa.Integer),
+    )
+    right = sa.union_all(
+        sa.select(arms.c.s.op("+", return_type=sa.String)(0).label("key")),
+        sa.select(arms.c.i),
+    ).subquery()
+    on = left.c.key == right.c.key
+    columns = [left.c.key, right.c.key.label("right_key")]
+    _assert_matches_plain_join(sqlite_db, left, right, on, columns, inner)
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+def test_computed_join_keeps_explicit_collation_on_untyped_key(sqlite_db, inner):
+    left = _table(
+        sqlite_db, "collate_left", [{"key": "A"}], sa.Column("key", sa.String)
+    )
+    right = _table(
+        sqlite_db, "collate_right", [{"key": "a"}], sa.Column("key", sa.String)
+    )
+    on = left.c.key == sa.func.lower(right.c.key).collate("NOCASE")
+    columns = [left.c.key, right.c.key.label("right_key")]
+    _assert_matches_plain_join(sqlite_db, left, right, on, columns, inner)
+
+
+@skip_if_not_sqlite
+def test_computed_join_projecting_whole_table(sqlite_db):
+    left = _table(sqlite_db, "whole_left", [{"key": 1}])
+    right = _table(sqlite_db, "whole_right", [{"key": 1}, {"key": 2}])
+    on = left.c.key == right.c.key + 0
+    _assert_matches_plain_join(sqlite_db, left, right, on, [right], True)
+
+
+@skip_if_not_sqlite
+def test_computed_join_on_row_values(sqlite_db):
+    left, right = (
+        _table(
+            sqlite_db,
+            name,
+            [{"a": 1, "b": 2}],
+            sa.Column("a", sa.Integer),
+            sa.Column("b", sa.Integer),
+        )
+        for name in ("row_left", "row_right")
+    )
+    on = sa.tuple_(left.c.a, left.c.b) == sa.tuple_(right.c.a + 0, right.c.b)
+    _assert_matches_plain_join(sqlite_db, left, right, on, [left.c.a, right.c.b], True)
+
+
+@skip_if_not_sqlite
+def test_computed_join_on_column_with_key_other_than_name(sqlite_db):
+    left = _table(sqlite_db, "named_left", [{"key": 1}])
+    right = _table(
+        sqlite_db, "keyed_right", [{"k": 1}], sa.Column("value", sa.Integer, key="k")
+    )
+    on = left.c.key == right.c.k + 0
+    _assert_matches_plain_join(
+        sqlite_db, left, right, on, [left.c.key, right.c.k], True
+    )
+
+
 @skip_if_not_sqlite
 @pytest.mark.parametrize("full", [False, True])
 def test_computed_outer_join_evaluates_projected_expression_after_null_extension(
