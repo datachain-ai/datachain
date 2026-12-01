@@ -22,7 +22,7 @@ class Analysis(BaseModel):
     topics: list[str]
 
 def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-20250514", ...)
+    resp = client.messages.create(model="claude-sonnet-4-6", ...)
     return Analysis.model_validate_json(resp.content[0].text)
 ```
 
@@ -345,7 +345,7 @@ class Analysis(BaseModel):
     topics: list[str]
 
 def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-20250514", ...)
+    resp = client.messages.create(model="claude-sonnet-4-6", ...)
     return Analysis.model_validate_json(resp.content[0].text)
 
 chain = (
