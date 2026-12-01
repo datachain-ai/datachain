@@ -1233,7 +1233,7 @@ def test_read_of_a_tar_member_resolves_no_client_of_its_own_source(catalog):
     data = b"tar member"
     raw = make_tar({"member.bin": data})
     parent = File(
-        source="s3://bucket", path="archive.tar", size=len(raw), etag="cached"
+        source="s3://bucket", path="member-archive.tar", size=len(raw), etag="m1"
     )
     catalog.cache.store_data(parent, raw)
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
