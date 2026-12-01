@@ -2273,12 +2273,13 @@ def test_parse_tabular_nrows(tmp_dir, test_session):
     assert df_equal(df1, df[:2])
 
 
-def test_parse_tabular_nrows_invalid(tmp_dir, test_session):
+@pytest.mark.parametrize("nrows", [0, 2])
+def test_parse_tabular_nrows_invalid(tmp_dir, test_session, nrows):
     df = pd.DataFrame(DF_DATA)
     path = tmp_dir / "test.parquet"
     df.to_parquet(path)
     with pytest.raises(DataChainParamsError):
-        dc.read_storage(path.as_uri(), session=test_session).parse_tabular(nrows=2)
+        dc.read_storage(path.as_uri(), session=test_session).parse_tabular(nrows=nrows)
 
 
 def test_read_csv(tmp_dir, test_session):

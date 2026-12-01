@@ -2554,7 +2554,7 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
         if not bounded and isinstance(step, UDFSignal):
             return None
         cols = step.used_columns()
-        if cols is None or "sys__rand" in cols:
+        if cols is None or any(c.lower() == "sys__rand" for c in cols):
             return None
         if not bounded or isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
             # Clauses without a subquery boundary still see columns the select dropped.
@@ -2624,11 +2624,10 @@ def _project_step(
         )
         narrow = attrs.evolve(step, udf=udf)
         # Keep the read this chain already ran on, so the steps after it stay cached.
-        if (
-            checkpoints_enabled
-            and not _has_udf_checkpoint(narrow, hasher)
-            and _has_udf_checkpoint(step, hasher)
-        ):
+        if checkpoints_enabled and _has_udf_checkpoint(narrow, hasher):
+            return narrow
+        # A join on sys columns reads in full, the read its other side shares.
+        if uses_sys or (checkpoints_enabled and _has_udf_checkpoint(step, hasher)):
             return step
         return narrow
     return step

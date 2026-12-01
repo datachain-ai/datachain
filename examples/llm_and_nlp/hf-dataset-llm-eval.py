@@ -33,7 +33,7 @@ def eval_dialog(
 ) -> DialogEval:
     try:
         completion = client.chat_completion(
-            model="openai/gpt-oss-20b:groq",
+            model="openai/gpt-oss-20b",
             max_tokens=512,
             messages=[
                 {
