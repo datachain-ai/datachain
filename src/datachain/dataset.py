@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import (
     Any,
+    NamedTuple,
     NewType,
     TypeVar,
 )
@@ -171,6 +172,15 @@ def parse_schema(ct: dict[str, Any]) -> dict[str, SQLType | type[SQLType]]:
 class DatasetDependencyType:
     DATASET = "dataset"
     STORAGE = "storage"
+
+
+class DatasetVersionRef(NamedTuple):
+    """A dataset version given by name."""
+
+    namespace: str
+    project: str
+    name: str
+    version: str
 
 
 @dataclass

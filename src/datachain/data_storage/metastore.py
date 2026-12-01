@@ -50,6 +50,7 @@ from datachain.dataset import (
     DatasetRecord,
     DatasetStatus,
     DatasetVersion,
+    DatasetVersionRef,
     parse_schema,
 )
 from datachain.error import (
@@ -468,6 +469,86 @@ class AbstractMetastore(ABC, Serializable):
         When ``expected_status`` or ``expected_job_id`` is given the
         version-level UPDATE is guarded accordingly; if no version row matches,
         raises :class:`DataChainError` before touching the dataset-level row."""
+
+    def finish_dataset_save(
+        self,
+        dataset: DatasetRecord,
+        version: str,
+        *,
+        job_id: str | None = None,
+        dependencies: Sequence[DatasetVersionRef] = (),
+        error_message: str = "",
+        error_stack: str = "",
+        script_output: str = "",
+        **values,
+    ) -> DatasetRecord:
+        """Finish saving a CREATED dataset version and mark it COMPLETE.
+
+        Links the version to ``job_id`` as its creator, adds ``dependencies``
+        (a session dataset is replaced by its own direct dependencies) and
+        writes ``values`` such as stats and preview. Writes only apply while the
+        version is CREATED and, with ``job_id``, still owned by that job.
+        """
+        # Guarded write first: linking sets the version owner to job_id.
+        if values and (
+            self.update_dataset_version(
+                dataset,
+                version,
+                expected_status=DatasetStatus.CREATED,
+                expected_job_id=job_id,
+                **values,
+            )
+            is None
+        ):
+            raise ConcurrentDatasetModificationError(
+                f"Could not update status of {dataset.name}@{version}: "
+                f"current owner is not {job_id}"
+            )
+        if job_id:
+            self.link_dataset_version_to_job(
+                dataset.get_version(version).id, job_id, is_creator=True
+            )
+        for dep_dataset, dep_version in self._dependency_records(dependencies):
+            self.add_dataset_dependency(dataset, version, dep_dataset, dep_version)
+        return self.update_dataset_status(
+            dataset,
+            DatasetStatus.COMPLETE,
+            version=version,
+            error_message=error_message,
+            error_stack=error_stack,
+            script_output=script_output,
+            expected_status=DatasetStatus.CREATED,
+            expected_job_id=job_id,
+        )
+
+    def _dependency_records(
+        self, dependencies: Sequence[DatasetVersionRef]
+    ) -> list[tuple[DatasetRecord, str]]:
+        records: dict[tuple[int, str], tuple[DatasetRecord, str]] = {}
+        for ref in dependencies:
+            dep = self.get_dataset(
+                ref.name,
+                ref.namespace,
+                ref.project,
+                versions=[ref.version],
+                include_removed=True,
+            )
+            if not dep.name.startswith(SESSION_DATASET_PREFIX):
+                records[dep.id, ref.version] = (dep, ref.version)
+                continue
+            # Session datasets are removed with their session, so the version
+            # depends on what they were built from.
+            for direct in self.get_direct_dataset_dependencies(dep, ref.version):
+                if direct:
+                    record = self.get_dataset(
+                        direct.name,
+                        direct.namespace,
+                        direct.project,
+                        versions=[direct.version],
+                        include_incomplete=False,
+                    )
+                    records[record.id, direct.version] = (record, direct.version)
+        return list(records.values())
 
     @abstractmethod
     def mark_job_dataset_versions_as_failed(self, job_id: str) -> None:

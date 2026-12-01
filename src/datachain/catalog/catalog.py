@@ -32,6 +32,7 @@ from datachain.dataset import (
     DatasetListRecord,
     DatasetRecord,
     DatasetStatus,
+    DatasetVersionRef,
     StorageURI,
     create_dataset_uri,
     parse_dataset_name,
@@ -1160,17 +1161,18 @@ class Catalog:
 
         return dataset, version_created
 
-    def update_dataset_version_with_warehouse_info(
-        self, dataset: DatasetRecord, version: str, **kwargs
-    ) -> None:
+    def dataset_version_warehouse_info(
+        self, dataset: DatasetRecord, version: str
+    ) -> dict[str, Any]:
+        """Stats and preview of a dataset version, read from its rows table."""
         dataset_version = dataset.get_version(version)
         if dataset_version._preview_loaded:
             raise RuntimeError(
-                "update_dataset_version_with_warehouse_info expects preview to be "
+                "dataset_version_warehouse_info expects preview to be "
                 "unloaded and regenerates it from warehouse rows"
             )
 
-        values = {**kwargs}
+        values: dict[str, Any] = {}
 
         stats_num_objects = None
         stats_size = None
@@ -1209,22 +1211,7 @@ class Catalog:
                 preview_rows,
             )
 
-        if not values:
-            return
-
-        expected_job_id = values.pop("expected_job_id", None)
-        updated = self.metastore.update_dataset_version(
-            dataset,
-            version,
-            expected_status=DatasetStatus.CREATED,
-            expected_job_id=expected_job_id,
-            **values,
-        )
-        if updated is None:
-            raise ConcurrentDatasetModificationError(
-                f"Could not update status of {dataset.name}@{version}: "
-                f"current owner is not {expected_job_id}"
-            )
+        return values
 
     def complete_dataset_version(
         self,
@@ -1235,11 +1222,13 @@ class Catalog:
         error_stack: str = "",
         script_output: str = "",
         expected_job_id: str | None = None,
+        dependencies: Sequence[DatasetVersionRef] = (),
         **kwargs,
     ) -> DatasetRecord:
         """Finalize a dataset version after its rows table has been populated.
 
-        This refreshes warehouse-derived metadata first, then marks the version
+        This refreshes warehouse-derived metadata, links the version to
+        ``expected_job_id`` and adds ``dependencies``, then marks the version
         as COMPLETE.
         """
         # Guard against a concurrent remove_dataset_version (usually GC, but
@@ -1248,21 +1237,16 @@ class Catalog:
         # finalize) and ConcurrentDatasetModificationError (expected_status
         # guard lost to a concurrent state change). Anything else propagates.
         try:
-            self.update_dataset_version_with_warehouse_info(
+            values = {**kwargs, **self.dataset_version_warehouse_info(dataset, version)}
+            return self.metastore.finish_dataset_save(
                 dataset,
                 version,
-                expected_job_id=expected_job_id,
-                **kwargs,
-            )
-            return self.metastore.update_dataset_status(
-                dataset,
-                DatasetStatus.COMPLETE,
-                version=version,
+                job_id=expected_job_id,
+                dependencies=dependencies,
                 error_message=error_message,
                 error_stack=error_stack,
                 script_output=script_output,
-                expected_status=DatasetStatus.CREATED,
-                expected_job_id=expected_job_id,
+                **values,
             )
         except (TableMissingError, ConcurrentDatasetModificationError) as e:
             raise ConcurrentDatasetModificationError(
