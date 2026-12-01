@@ -614,15 +614,18 @@ class Client(ABC):
     def download(self, file: "File", *, callback: Callback = DEFAULT_CALLBACK) -> None:
         sync(get_loop(), functools.partial(self._download, file, callback=callback))
 
-    async def _download(self, file: "File", *, callback: "Callback" = None) -> None:
+    async def _download(self, file: "File", *, callback: "Callback" = None) -> bool:
+        file = file.model_copy()
         async with self.cache._download_lock(file):
             if self.cache.contains(file):
-                # Already in cache, so there's nothing to do.
-                return
+                return False
             await self._put_in_cache(file, callback=callback)
+            return True
 
-    def put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
-        sync(get_loop(), functools.partial(self._put_in_cache, file, callback=callback))
+    def put_in_cache(self, file: "File", *, callback: "Callback" = None) -> bool:
+        return sync(
+            get_loop(), functools.partial(self._download, file, callback=callback)
+        )
 
     async def _put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
         assert not file.location

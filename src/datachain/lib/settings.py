@@ -22,6 +22,7 @@ class Settings:
     _cache: bool | None
     _prefetch: int | None
     _prefetch_bytes: int | None
+    _threads: int | None
     _parallel: bool | int | None
     _workers: int | None
     _namespace: str | None
@@ -46,6 +47,7 @@ class Settings:
         llm: str | None = None,
         llm_params: LLMParams | None = None,
         prefetch_bytes: int | None = None,
+        threads: int | None = None,
     ) -> None:
         if cache is None:
             self._cache = None
@@ -81,6 +83,10 @@ class Settings:
                 f"'prefetch_bytes' must be positive int: {prefetch_bytes!r}"
             )
         self._prefetch_bytes = prefetch_bytes
+
+        if threads is not None and (type(threads) is not int or threads <= 0):
+            raise SettingsError(f"'threads' must be positive int: {threads!r}")
+        self._threads = threads
 
         if parallel is None or parallel is False:
             self._parallel = None
@@ -213,6 +219,10 @@ class Settings:
         return self._prefetch_bytes
 
     @property
+    def threads(self) -> int | None:
+        return self._threads
+
+    @property
     def parallel(self) -> bool | int | None:
         return self._parallel if self._parallel is not None else None
 
@@ -268,8 +278,7 @@ class Settings:
             res["batch_size"] = self.batch_size
         if self._ephemeral is not None:
             res["ephemeral"] = self.ephemeral
-        # `llm`/`llm_params` are intentionally omitted: they are read at bind time
-        # (LLMSpec.bind), not round-tripped through this dict. So is `prefetch_bytes`.
+        # llm, llm_params, prefetch_bytes and threads are bound on the UDF.
         return res
 
     def add(self, settings: "Settings") -> None:
@@ -279,6 +288,8 @@ class Settings:
             self._prefetch = settings._prefetch
         if settings._prefetch_bytes is not None:
             self._prefetch_bytes = settings._prefetch_bytes
+        if settings._threads is not None:
+            self._threads = settings._threads
         if settings._parallel is not None:
             self._parallel = settings._parallel
         if settings._workers is not None:

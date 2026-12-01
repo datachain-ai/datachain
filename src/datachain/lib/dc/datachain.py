@@ -576,6 +576,7 @@ class DataChain:
         llm: str | None = None,
         llm_params: "LLMParams | None" = None,
         prefetch_bytes: int | None = None,
+        threads: int | None = None,
     ) -> "Self":
         """Set chain execution parameters. Returns the chain itself, allowing method
         chaining for subsequent operations. To restore all settings to their default
@@ -595,6 +596,11 @@ class DataChain:
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
                 If True, all available CPUs are used. Defaults to 1.
+            threads: Concurrent scalar `map()` calls per process. Defaults to 1.
+                Threads share the UDF and its `setup()` state, which must be
+                thread-safe. On a failure, running calls finish before the error
+                is raised; give blocking calls a timeout. Ignored by `batch_map()`,
+                `gen()` and `agg()`.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
             min_task_size: Minimum number of rows per worker/process for parallel
@@ -632,6 +638,7 @@ class DataChain:
                 cache=cache,
                 prefetch=prefetch,
                 prefetch_bytes=prefetch_bytes,
+                threads=threads,
                 parallel=parallel,
                 workers=workers,
                 namespace=namespace,
@@ -1280,7 +1287,14 @@ class DataChain:
                     "Use batch_map(..., batch=N) for UDF batching; "
                     "settings(batch_size=N) controls database insert buffering."
                 )
-            elif name in {"parallel", "prefetch", "prefetch_bytes", "cache", "workers"}:
+            elif name in {
+                "parallel",
+                "prefetch",
+                "prefetch_bytes",
+                "cache",
+                "workers",
+                "threads",
+            }:
                 hint = f"Use settings({name}=...) before {method}()."
             else:
                 hint = "Named outputs must be functions or UDF instances."
@@ -1306,6 +1320,7 @@ class DataChain:
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
         udf_obj._configure_prefetch(self._settings)
+        udf_obj._threads = self._settings.threads or 1
 
         sys_schema = SignalSchema({"sys": Sys})
         return self._evolve(

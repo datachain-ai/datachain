@@ -8,12 +8,14 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from itertools import islice
 from operator import itemgetter
+from queue import SimpleQueue
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import attrs
@@ -43,6 +45,7 @@ logger = logging.getLogger("datachain")
 
 if TYPE_CHECKING:
     from collections import abc
+    from concurrent.futures import Future
     from contextlib import AbstractContextManager
     from typing import Self
 
@@ -773,6 +776,20 @@ async def _prefetch_input(
 
 
 def _prefetch_inputs(
+    prepared_inputs: Iterable[T], prefetch: int = 0, **options: Any
+) -> "abc.Generator[T, None, None]":
+    if not prefetch:
+        yield from prepared_inputs
+        return
+    with closing(_prefetch_rows(prepared_inputs, prefetch, **options)) as rows:
+        for row, release in rows:
+            try:
+                yield row
+            finally:
+                release()
+
+
+def _prefetch_rows(
     prepared_inputs: "Iterable[T]",
     prefetch: int = 0,
     download_cb: Callback | None = None,
@@ -782,12 +799,15 @@ def _prefetch_inputs(
     max_size: int | None = None,
     max_bytes: int | None = None,
     min_rows: int = 2 * DEFAULT_PREFETCH + 1,
+    threads: int = 1,
     prefetch_file: "Callable[[File, Callback | None], abc.Awaitable[bool]] | None" = (
         None
     ),
-) -> "abc.Generator[T, None, None]":
+) -> "abc.Generator[tuple[T, Callable[[], None]], None, None]":
     if not prefetch:
-        yield from prepared_inputs
+        with safe_closing(prepared_inputs):
+            for row in prepared_inputs:
+                yield row, noop
         return
 
     if after_prefetch is None:
@@ -802,8 +822,8 @@ def _prefetch_inputs(
         after_prefetch=after_prefetch,
         prefetch_file=prefetch_file,
     )
-    # prefetch=N holds N rows downloading, N downloaded and one in the UDF.
-    budget = _PrefetchBudget(2 * prefetch + 1, max_bytes, min_rows)
+    # Downloading, queued and processing rows share the same budget.
+    budget = _PrefetchBudget(2 * prefetch + threads, max_bytes, max(min_rows, threads))
     custom_prefetch = prefetch_file is not None
 
     async def fetch(
@@ -828,10 +848,84 @@ def _prefetch_inputs(
     mapper = AsyncMapper(fetch, admitted(), workers=prefetch, on_shutdown=budget.stop)
     with closing(mapper.iterate()) as row_iter:
         for row, targets in row_iter:
-            try:
-                yield row  # type: ignore[misc]
-            finally:
-                budget.give_back(targets, remove=remove_prefetched)
+            yield row, partial(budget.give_back, targets, remove=remove_prefetched)
+
+
+def _threaded_map(
+    process: Callable,
+    rows: "abc.Generator[tuple[Sequence[Any], Callable[[], None]], None, None]",
+    threads: int,
+    max_in_flight: int,
+) -> "abc.Generator[tuple[Any, Any], None, None]":
+    done: SimpleQueue[int] = SimpleQueue()
+    pending: dict[int, Future] = {}
+    releases: dict[int, Callable] = {}
+    failed: Future | None = None
+    lock = threading.Lock()
+
+    def run(row):
+        if failed is None:
+            row_id, *args = row
+            return row_id, process(*args)
+
+    def finished(index, future):
+        nonlocal failed
+        if not future.cancelled() and (error := future.exception()) is not None:
+            with lock:
+                if failed is None:
+                    failed = future
+                    logger.error("Threaded map failed", exc_info=error)
+        done.put(index)
+
+    def result():
+        index = done.get()
+        value = (failed or pending.pop(index)).result()
+        releases.pop(index)()
+        return value
+
+    pool = ThreadPoolExecutor(max_workers=threads)
+    try:
+        with closing(rows):
+            for index, (row, give_back) in enumerate(rows):
+                releases[index] = give_back
+                with lock:
+                    # Skipped rows inherit the failure and release when input closes.
+                    pending[index] = future = failed or pool.submit(run, row)
+                future.add_done_callback(partial(finished, index))
+                while len(pending) >= max_in_flight or not done.empty():
+                    yield result()
+            while pending:
+                yield result()
+    finally:
+        _shutdown_map(pool, pending, releases)
+
+
+def _shutdown_map(
+    pool: ThreadPoolExecutor,
+    pending: dict[int, "Future"],
+    releases: dict[int, Callable],
+) -> None:
+    def release(index, _future):
+        releases.pop(index, noop)()
+
+    original = sys.exc_info()[1]
+    if isinstance(original, KeyboardInterrupt):
+        logger.warning("Map interrupted. Waiting for running UDF calls to finish.")
+    interrupt = None
+    while True:
+        try:
+            for index, future in pending.items():
+                future.add_done_callback(partial(release, index))
+            pool.shutdown(wait=True, cancel_futures=True)
+            # An interrupted submit can leave a running call without a future.
+            while releases:
+                _, give_back = releases.popitem()
+                give_back()
+            break
+        except KeyboardInterrupt as exc:
+            interrupt = interrupt or exc
+    if interrupt is not None and original is None:
+        raise interrupt
 
 
 def _get_cache(
@@ -881,6 +975,7 @@ class Mapper(UDFBase):
     """
 
     prefetch: int = 2
+    _threads: int = 1
 
     def run(
         self,
@@ -919,21 +1014,28 @@ class Mapper(UDFBase):
                         for i, col in enumerate(zip(*map(prepare, row), strict=True))
                     ]
 
-        prepared_inputs = _prepare_rows(udf_inputs)
-        prepared_inputs = _prefetch_inputs(
-            prepared_inputs,
-            prefetch,
-            download_cb=download_cb,
-            remove_prefetched=bool(prefetch) and not cache,
-            batch_columns=batch_columns,
-            max_bytes=self._prefetch_bytes,
-            min_rows=self._prefetch_min_rows,
-        )
+        options: dict[str, Any] = {
+            "download_cb": download_cb,
+            "remove_prefetched": not cache,
+            "batch_columns": batch_columns,
+            "max_bytes": self._prefetch_bytes,
+            "min_rows": self._prefetch_min_rows,
+        }
+
+        inputs = _prepare_rows(udf_inputs)
+        threaded = self._threads > 1 and batch_columns is None
+        if threaded:
+            rows = _prefetch_rows(inputs, prefetch, threads=self._threads, **options)
+            window = self._threads if prefetch else 2 * self._threads
+            inputs = _threaded_map(self.process, rows, self._threads, window)
+        elif prefetch:
+            inputs = _prefetch_inputs(inputs, prefetch, **options)
 
         def _results(progress) -> Iterator[tuple]:
-            for id_, *udf_args in prepared_inputs:
+            for id_, *udf_args in inputs:
                 if batch_columns is None:
-                    row = (*output_row(self.process(*udf_args)), id_)
+                    result = udf_args[0] if threaded else self.process(*udf_args)
+                    row = (*output_row(result), id_)
                     progress.add(1)
                     yield row
                     continue
@@ -946,10 +1048,9 @@ class Mapper(UDFBase):
 
         with (
             self._teardown_on_exit(),
-            closing(prepared_inputs),
+            closing(inputs),
             _Progress(processed_cb) as progress,
         ):
-            # one lazy result for all rows: no per-row hand-off to the writer
             yield _results(progress)
 
 

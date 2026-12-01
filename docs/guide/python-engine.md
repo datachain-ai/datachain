@@ -189,6 +189,12 @@ chain = (
 )
 ```
 
+For I/O-bound `map()` functions that read part of a file or call an API, `threads=N` runs N calls at once in each process; threads share the `setup()` state:
+
+```python
+chain.settings(parallel=4, threads=16, prefetch=0).map(info=read_header)
+```
+
 ## Multiple Signals Per `map()`
 
 `map()` accepts multiple keyword-function pairs, each producing one output signal. All functions run in one pass over the rows, so this is faster than chaining separate `.map()` calls:

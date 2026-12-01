@@ -554,7 +554,10 @@ def test_delta_retry_update_after_source_schema_change_raises_schema_drift(
     assert "new columns detected: extra" in msg
 
 
-def test_storage_delta_replay_regenerates_system_columns(test_session, tmp_dir):
+@pytest.mark.parametrize("threads", [None, 4])
+def test_storage_delta_replay_regenerates_system_columns(
+    test_session, tmp_dir, threads
+):
     data_dir = tmp_dir / f"regen_storage_{uuid.uuid4().hex[:8]}"
     data_dir.mkdir()
     storage_uri = data_dir.as_uri()
@@ -585,7 +588,8 @@ def test_storage_delta_replay_regenerates_system_columns(test_session, tmp_dir):
 
         chain = dc.read_storage(storage_uri, **read_kwargs)
         return (
-            chain.mutate(num=1)
+            chain.settings(threads=threads)
+            .mutate(num=1)
             .select_except("num")
             .map(measurement_id=get_measurement_id)
             .map(err=lambda file: "")
@@ -602,9 +606,11 @@ def test_storage_delta_replay_regenerates_system_columns(test_session, tmp_dir):
 
     build_chain(delta=True).save(result_name)
 
-    assert set(
-        dc.read_dataset(result_name, session=test_session).to_values("measurement_id")
-    ) == {1, 2, 3}
+    assert sorted(
+        dc.read_dataset(result_name, session=test_session).to_list(
+            "measurement_id", "double"
+        )
+    ) == [(1, 2), (2, 4), (3, 6)]
 
 
 def test_delta_update_from_storage(test_session, tmp_dir, tmp_path):

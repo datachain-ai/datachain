@@ -50,9 +50,9 @@ def temporary_cache(
 
 
 class Cache:  # noqa: PLW1641
-    _download_locks: ClassVar[WeakValueDictionary[tuple[str, str], asyncio.Lock]] = (
-        WeakValueDictionary()
-    )
+    _download_locks: ClassVar[
+        WeakValueDictionary[tuple[int, str, str], asyncio.Lock]
+    ] = WeakValueDictionary()
 
     def __init__(
         self,
@@ -69,7 +69,7 @@ class Cache:  # noqa: PLW1641
         self._fallback = fallback
 
     def _download_lock(self, file: "File") -> asyncio.Lock:
-        key = (self.cache_dir, file.get_hash())
+        key = (id(asyncio.get_running_loop()), self.cache_dir, file.get_hash())
         lock = self._download_locks.get(key)
         if lock is None:
             self._download_locks[key] = lock = asyncio.Lock()
