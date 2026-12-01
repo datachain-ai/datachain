@@ -574,7 +574,9 @@ class UDFBase(AbstractUDF):
         """Prefetch only when an input can carry a file."""
         return self._prefetch if self._has_file_inputs else 0
 
-    def _configure_prefetch(self, settings: "Settings") -> None:
+    @internal
+    def configure_prefetch(self, settings: "Settings") -> None:
+        """Set the prefetch count and byte budget from the chain settings."""
         self._prefetch = settings.prefetch or 0
         self._prefetch_bytes = None
         self._prefetch_min_rows = 1
