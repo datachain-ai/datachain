@@ -1,6 +1,8 @@
 import base64
 import json
 import os
+import sqlite3
+from contextlib import ExitStack
 
 import pytest
 import sqlalchemy as sa
@@ -103,6 +105,10 @@ def test_table_in_transaction(sqlite_db):
     assert not sqlite_db.has_table("test_table_2")
 
     with sqlite_db.transaction():
+        with pytest.raises(sqlite3.OperationalError), sqlite_db.transaction():
+            pass
+        assert sqlite_db.db.in_transaction
+
         table.create(sqlite_db.engine)
         assert sqlite_db.has_table("test_table")
         assert not sqlite_db.has_table("test_table_2")
@@ -114,6 +120,35 @@ def test_table_in_transaction(sqlite_db):
         sqlite_db.drop_table(Table("test_table_2", sqlite_db.metadata))
         assert not sqlite_db.has_table("test_table")
         assert not sqlite_db.has_table("test_table_2")
+
+
+@skip_if_not_sqlite
+def test_read_then_write_transaction_waits_for_a_concurrent_writer(
+    tmp_dir, monkeypatch
+):
+    count = "SELECT count(*) FROM t"
+    with (
+        SQLiteDatabaseEngine.from_db_file(os.fspath(tmp_dir / "two.db")) as first,
+        first.clone() as second,
+        ExitStack() as first_transaction,
+    ):
+        first.execute_str("CREATE TABLE t (x INTEGER)")
+        second.execute_str("PRAGMA busy_timeout = 0")
+
+        def finish_first(*_):
+            if first.db.in_transaction:
+                first.execute_str("INSERT INTO t VALUES (1)")
+                first_transaction.close()
+
+        monkeypatch.setattr("datachain.data_storage.sqlite.sleep", finish_first)
+        first_transaction.enter_context(first.transaction())
+        assert first.execute_str(count).fetchone() == (0,)
+        with second.transaction():
+            seen = second.execute_str(count).fetchone()
+            finish_first()
+            second.execute_str("INSERT INTO t VALUES (2)")
+        assert seen == (1,)
+        assert first.execute_str(count).fetchone() == (2,)
 
 
 def test_reflect_table_temp_table_and_view(sqlite_db):
