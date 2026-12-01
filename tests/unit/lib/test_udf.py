@@ -519,3 +519,73 @@ def test_gen_reports_generated_rows_once_per_interval(
     generated = callbacks.spy_return
     reported = [c.args[1] for c in updates.call_args_list if c.args[0] is generated]
     assert (len(reported), sum(reported)) == (4, 7)
+
+
+class DistributorCalledError(Exception):
+    pass
+
+
+class RaisingDistributor:
+    def __init__(self, **kwargs):
+        pass
+
+    def __call__(self):
+        raise DistributorCalledError
+
+
+@pytest.fixture
+def raising_distributor(monkeypatch):
+    monkeypatch.setenv(
+        "DATACHAIN_DISTRIBUTED", f"{__name__}.{RaisingDistributor.__name__}"
+    )
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED_DISABLED", raising=False)
+    monkeypatch.delenv("DATACHAIN_SETTINGS_WORKERS", raising=False)
+
+
+@pytest.mark.parametrize("env_workers", ["", "4"])
+def test_read_values_skips_distributor(
+    raising_distributor, monkeypatch, test_session, env_workers
+):
+    monkeypatch.setenv("DATACHAIN_SETTINGS_WORKERS", env_workers)
+
+    chain = dc.read_values(x=[1, 2, 3], session=test_session)
+
+    assert sorted(chain.to_values("x")) == [1, 2, 3]
+
+
+def test_one_row_gen_with_workers_setting_skips_distributor(
+    raising_distributor, test_session
+):
+    def expand(n: int) -> Iterator[int]:
+        yield from range(n)
+
+    chain = (
+        dc.read_values(n=[3], session=test_session)
+        .settings(workers=8)
+        .gen(x=expand, output=int)
+    )
+
+    assert sorted(chain.to_values("x")) == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "env_workers,workers",
+    [
+        pytest.param("", None, id="no-workers"),
+        pytest.param("4", None, id="job-workers"),
+        pytest.param("", 2, id="step-workers"),
+    ],
+)
+def test_multi_row_map_uses_distributor(
+    raising_distributor, monkeypatch, test_session, env_workers, workers
+):
+    monkeypatch.setenv("DATACHAIN_SETTINGS_WORKERS", env_workers)
+
+    chain = (
+        dc.read_values(x=[1, 2, 3], session=test_session)
+        .settings(workers=workers)
+        .map(y=lambda x: x + 1, output=int)
+    )
+
+    with pytest.raises(DistributorCalledError):
+        chain.to_values("y")

@@ -703,7 +703,11 @@ class UDFStep(Step, ABC):
             catalog = _catalog.clone_catalog_with_cache(catalog, _cache)
 
             try:
-                if udf_distributor_class and not catalog.in_memory:
+                if (
+                    udf_distributor_class
+                    and rows_to_process > 1
+                    and not catalog.in_memory
+                ):
                     # Use the UDF distributor if available (running in SaaS)
                     udf_distributor = udf_distributor_class(
                         catalog=catalog,
