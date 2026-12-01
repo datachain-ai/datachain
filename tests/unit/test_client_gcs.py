@@ -13,7 +13,7 @@ from dateutil.parser import isoparse
 from fsspec.asyn import sync
 from fsspec.callbacks import DEFAULT_CALLBACK
 from gcsfs.core import GCSFile, GCSFileSystem
-from gcsfs.extended_gcsfs import BucketType, ExtendedGcsFileSystem
+from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from google.auth.credentials import AnonymousCredentials
 from google.auth.exceptions import DefaultCredentialsError
 from google.oauth2.credentials import Credentials
@@ -559,10 +559,14 @@ def gcs_stub_url():
 
 @pytest.fixture
 def stub_client(request, gcs_stub_url, tmp_path, mocker):
-    mocker.patch(
-        "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_type",
-        AsyncMock(return_value=BucketType.UNKNOWN),
-    )
+    if hasattr(ExtendedGcsFileSystem, "_get_bucket_type"):
+        from gcsfs.extended_gcsfs import BucketType
+
+        mocker.patch.object(
+            ExtendedGcsFileSystem,
+            "_get_bucket_type",
+            AsyncMock(return_value=BucketType.UNKNOWN),
+        )
     client = GCSClient(
         "b",
         {
