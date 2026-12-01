@@ -14,6 +14,8 @@ from types import MappingProxyType
 import sqlalchemy as sa
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.elements import BindParameter, ColumnClause, Label, literal
+from sqlalchemy.sql.expression import case
 from sqlalchemy.sql.functions import func
 
 from datachain import json
@@ -54,6 +56,9 @@ sqlite_dialect = sqlite.dialect(paramstyle="named")
 
 setup_is_complete: bool = False
 
+slash = literal("/")
+empty_str = literal("")
+dot = literal(".")
 
 MAX_INT64 = 2**64 - 1
 
@@ -215,28 +220,30 @@ def sqlite_string_split(string: str, sep: str, maxsplit: int = -1) -> str:
     return json.dumps(string.split(sep, maxsplit), ensure_ascii=False)
 
 
-def sqlite_path_parent(path: str | None) -> str | None:
-    return None if path is None else parent_path(path)
-
-
-def sqlite_path_name(path: str | None) -> str | None:
-    return None if path is None else path.rpartition("/")[2]
-
-
-def sqlite_path_file_stem(path: str | None) -> str | None:
-    name = sqlite_path_name(path)
-    if name is None:
+def sqlite_split_element(string, sep, maxsplit, idx):
+    """`json_array_get_element(split(string, sep, maxsplit), idx)` in one call."""
+    if string is None or sep is None or maxsplit is None:
         return None
-    stem, dot, _ = name.rpartition(".")
-    return stem.rstrip(".") if dot else name
-
-
-def sqlite_path_file_ext(path: str | None) -> str | None:
-    name = sqlite_path_name(path)
-    if name is None:
+    parts = str.split(string, sep, maxsplit)
+    try:
+        return None if idx is None else parts[idx]
+    except IndexError:
         return None
-    _, dot, ext = name.rpartition(".")
-    return ext if dot else ""
+
+
+def sqlite_path_name(path: str) -> str:
+    return path.rpartition("/")[2]
+
+
+def sqlite_path_file_stem(path: str) -> str:
+    name = sqlite_path_name(path)
+    stem, sep, _ = name.rpartition(".")
+    return (stem if sep else name).rstrip(".")
+
+
+def sqlite_path_file_ext(path: str) -> str:
+    _, sep, ext = sqlite_path_name(path).rpartition(".")
+    return ext if sep else ""
 
 
 def sqlite_int_hash_64(x: int) -> int:
@@ -396,13 +403,17 @@ def register_user_defined_sql_functions() -> None:
     def create_string_functions(conn):
         _create_function(conn, "split", 2, sqlite_string_split, deterministic=True)
         _create_function(conn, "split", 3, sqlite_string_split, deterministic=True)
-        for name, fn in (
-            ("dc_path_parent", sqlite_path_parent),
-            ("dc_path_name", sqlite_path_name),
-            ("dc_path_file_stem", sqlite_path_file_stem),
-            ("dc_path_file_ext", sqlite_path_file_ext),
-        ):
-            _create_function(conn, name, 1, fn, deterministic=True)
+        conn.create_function(
+            "dc_split_element", 4, sqlite_split_element, deterministic=True
+        )
+        _create_function(conn, "dc_path_parent", 1, parent_path, deterministic=True)
+        _create_function(conn, "dc_path_name", 1, sqlite_path_name, deterministic=True)
+        _create_function(
+            conn, "dc_path_file_stem", 1, sqlite_path_file_stem, deterministic=True
+        )
+        _create_function(
+            conn, "dc_path_file_ext", 1, sqlite_path_file_ext, deterministic=True
+        )
         _create_function(
             conn, "regexp_replace", 3, sqlite_regexp_replace, deterministic=True
         )
@@ -470,20 +481,66 @@ def convert_datetime(val: bytes) -> datetime:
     return _normalize_datetime_for_read(parsed)
 
 
+def path_parent(path):
+    return func.dc_path_parent(path)
+
+
+def path_name(path):
+    return func.dc_path_name(path)
+
+
+def name_file_ext_length(name):
+    expr = func.length(name) - func.length(
+        func.rtrim(name, func.replace(name, dot, empty_str))
+    )
+    return case((func.instr(name, dot) == 0, 0), else_=expr)
+
+
+def is_plain_column(expr) -> bool:
+    return isinstance(expr, ColumnClause) and not expr.is_literal
+
+
+def path_file_stem(path):
+    no_slash = func.instr(path, slash) == 0
+    sqlite_stem = func.rtrim(
+        func.substr(path, 1, func.length(path) - name_file_ext_length(path)), dot
+    )
+    if is_plain_column(path):
+        # The callback cannot take invalid UTF-8; SQLite's functions stop at a NUL.
+        in_sqlite = (func.typeof(path) != "text") | (
+            func.instr(path, func.char(0)) == 0
+        )
+        return case(
+            (no_slash & in_sqlite, sqlite_stem), else_=func.dc_path_file_stem(path)
+        )
+    # A volatile operand may change between typeof() and the callback.
+    parent_length = func.length(path_parent(path))
+    name = func.ltrim(func.substr(path, parent_length + 1), slash)
+    stem_length = func.length(path) - parent_length - name_file_ext_length(name)
+    sqlite_path_stem = func.ltrim(
+        func.rtrim(func.substr(path, parent_length + 1, stem_length), dot), slash
+    )
+    return case((no_slash, sqlite_stem), else_=sqlite_path_stem)
+
+
+def path_file_ext(path):
+    return func.dc_path_file_ext(path)
+
+
 def compile_path_parent(element, compiler, **kwargs):
-    return compiler.process(func.dc_path_parent(*element.clauses.clauses), **kwargs)
+    return compiler.process(path_parent(*element.clauses.clauses), **kwargs)
 
 
 def compile_path_name(element, compiler, **kwargs):
-    return compiler.process(func.dc_path_name(*element.clauses.clauses), **kwargs)
+    return compiler.process(path_name(*element.clauses.clauses), **kwargs)
 
 
 def compile_path_file_stem(element, compiler, **kwargs):
-    return compiler.process(func.dc_path_file_stem(*element.clauses.clauses), **kwargs)
+    return compiler.process(path_file_stem(*element.clauses.clauses), **kwargs)
 
 
 def compile_path_file_ext(element, compiler, **kwargs):
-    return compiler.process(func.dc_path_file_ext(*element.clauses.clauses), **kwargs)
+    return compiler.process(path_file_ext(*element.clauses.clauses), **kwargs)
 
 
 def compile_cast(element, compiler, **kwargs):
@@ -600,9 +657,21 @@ def py_json_array_join(val, sep: str):
 
 
 def compile_array_get_element(element, compiler, **kwargs):
-    return compiler.process(
-        func.json_array_get_element(*element.clauses.clauses), **kwargs
-    )
+    clauses = element.clauses.clauses
+    if len(clauses) == 2:
+        arr, idx = clauses
+        split = arr.element if isinstance(arr, Label) else arr
+        if (
+            isinstance(split, string.split)
+            and len(split.clauses.clauses) in (2, 3)
+            and (isinstance(idx, BindParameter) or is_plain_column(idx))
+        ):
+            source, sep, *maxsplit = split.clauses.clauses
+            fused = func.dc_split_element(
+                source, sep, *maxsplit or [sa.literal_column("-1")], idx
+            )
+            return compiler.process(fused, **kwargs)
+    return compiler.process(func.json_array_get_element(*clauses), **kwargs)
 
 
 def compile_array_length(element, compiler, **kwargs):
