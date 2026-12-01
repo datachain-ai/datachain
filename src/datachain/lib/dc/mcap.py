@@ -77,14 +77,13 @@ def read_mcap(
 
 
 class _SummaryOnly(Generator):
-    """Reads only each file's summary section, so large files aren't prefetched."""
+    """Reads only each file's summary section, so files aren't prefetched."""
+
+    prefetch_max_size = 0
 
     def __init__(self, rows, options: tuple):
-        from datachain.lib.arrow import PARTIAL_READ_PREFETCH_MAX_SIZE
-
         super().__init__()
         self.process = rows  # type: ignore[method-assign]
-        self.prefetch_max_size = PARTIAL_READ_PREFETCH_MAX_SIZE
         self.options = repr(options)
 
     def hash(self, include_body: bool = True) -> str:

@@ -1,3 +1,4 @@
+import io
 from collections.abc import Iterator, Sequence
 from typing import Any
 
@@ -74,14 +75,47 @@ def _reader(stream, decoder_factories=()):
     return make_reader(stream, decoder_factories=decoder_factories)
 
 
+def _read_summary(stream):
+    from mcap.data_stream import ReadDataStream
+    from mcap.exceptions import McapError
+    from mcap.reader import (
+        FOOTER_SIZE,
+        MAGIC_SIZE,
+        NonSeekingReader,
+        StreamReader,
+        read_magic,
+    )
+    from mcap.records import Footer
+
+    if not stream.seekable():
+        return _reader(stream).get_summary()
+
+    magic = stream.read(MAGIC_SIZE)
+    read_magic(ReadDataStream(io.BytesIO(magic), calculate_crc=False))
+
+    tail_size = FOOTER_SIZE + MAGIC_SIZE
+    stream.seek(-tail_size, io.SEEK_END)
+    footer_pos = stream.tell()
+    tail = stream.read(tail_size)
+    footer = next(StreamReader(io.BytesIO(tail), skip_magic=True).records, None)
+    if not isinstance(footer, Footer):
+        raise McapError(f"expected footer at end of MCAP file, found {type(footer)}")
+    if footer.summary_start == 0:
+        return None
+
+    stream.seek(footer.summary_start, io.SEEK_SET)
+    summary_bytes = stream.read(footer_pos - footer.summary_start)
+    return NonSeekingReader(io.BytesIO(magic + summary_bytes + tail)).get_summary()
+
+
 class McapFile(File):
     """`File` holding an MCAP robotics log (ROS 2, Foxglove)."""
 
     def summary(self, topics: str | Sequence[str] | None = None) -> McapSummary:
         """Read the summary section only, optionally counting just `topics`."""
         topics = _topic_list(topics)
-        with self._open_read(block_size=PARTIAL_READ_BLOCK_SIZE, cache=False) as f:
-            s = _reader(f).get_summary()
+        with self._open_read(block_size=0, cache=False) as f:
+            s = _read_summary(f)
         st = s and s.statistics
         if st is None or (st.channel_count, st.schema_count) != (
             len(s.channels),
@@ -129,9 +163,10 @@ class McapFile(File):
             rows = (
                 reader.iter_decoded_messages(**args)
                 if decoder_factories
-                else ((*row, None) for row in reader.iter_messages(**args))
+                else reader.iter_messages(**args)
             )
-            for schema, channel, msg, decoded in rows:
+            for row in rows:
+                schema, channel, msg = row[0], row[1], row[2]
                 message = McapMessage(
                     topic=channel.topic,
                     log_time=msg.log_time,
@@ -140,7 +175,8 @@ class McapFile(File):
                     message_encoding=channel.message_encoding,
                     **_schema_fields(schema),
                 )
-                message._decoded = decoded
+                if decoder_factories and row[3] is not None:
+                    message._decoded = row[3]
                 yield message
 
 

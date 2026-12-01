@@ -267,7 +267,7 @@ def test_summary_and_windows_read_small_blocks(mcap_file, test_session, mocker):
     list(mcap_file.messages())
 
     sizes = [call.kwargs.get("block_size") for call in spy.call_args_list]
-    assert sizes == [PARTIAL_READ_BLOCK_SIZE, PARTIAL_READ_BLOCK_SIZE, None]
+    assert sizes == [0, PARTIAL_READ_BLOCK_SIZE, None]
 
 
 @pytest.mark.parametrize(
@@ -312,19 +312,63 @@ def test_messages_decoded_by_factories(mcap_file):
 @pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
 @pytest.mark.parametrize("cache", [False, True])
 def test_read_mcap_summary_does_not_populate_cache(
-    cloud_test_catalog, cloud_prefix, cache
+    cloud_test_catalog, cloud_prefix, cache, mocker
 ):
     ctc = cloud_test_catalog
     (ctc.src / cloud_prefix / "ep.mcap").write_bytes(mcap_bytes())
+    download_spy = mocker.spy(ctc.session.catalog.cache, "download")
     chain = dc.read_mcap(
         f"{ctc.src_uri}/{cloud_prefix}",
         session=ctc.session,
-        settings={"cache": cache, "prefetch": 0},
+        settings={"cache": cache, "prefetch": 2},
     )
+    assert chain._settings.prefetch == 2
 
     [(mcap, summary)] = chain.to_list("mcap", "summary")
 
     assert summary.messages == 14
+    assert download_spy.call_count == 0
     assert mcap.get_local_path() is None
     assert len(list(mcap.messages())) == 14
     assert (mcap.get_local_path() is not None) == cache
+
+
+def test_mcap_summary_reads_exact_magic_footer_and_summary_ranges(
+    tmp_dir, test_session, mocker
+):
+    from fsspec.spec import AbstractBufferedFile
+    from mcap.reader import FOOTER_SIZE, MAGIC_SIZE
+    from mcap.writer import CompressionType
+
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=64 * 1024, compression=CompressionType.NONE)
+    w.start()
+    ch = w.register_channel("/a", "raw", w.register_schema("A", "raw", b""))
+    w.add_message(ch, log_time=T0, data=b"p" * 32768, publish_time=T0)
+    w.finish()
+    raw = buf.getvalue()
+
+    path = tmp_dir / "payload.mcap"
+    path.write_bytes(raw)
+    (file,) = dc.read_storage(path.as_uri(), session=test_session).to_values("file")
+    ranges: list[tuple[int, int]] = []
+
+    class _RangeFile(AbstractBufferedFile):
+        def _fetch_range(self, start: int, end: int) -> bytes:
+            end = min(end, len(raw))
+            ranges.append((start, end))
+            return raw[start:end]
+
+    def fake_open_read(self, *, client=None, block_size=None, cache=None):
+        assert block_size == 0
+        return _RangeFile(None, "ep.mcap", mode="rb", size=len(raw), cache_type="none")
+
+    mocker.patch.object(McapFile, "_open_read", fake_open_read)
+    summary = as_mcap(file).summary()
+
+    assert summary.messages == 1
+    assert len(ranges) == 3
+    assert ranges[0] == (0, MAGIC_SIZE)
+    assert ranges[1] == (len(raw) - (FOOTER_SIZE + MAGIC_SIZE), len(raw))
+    assert 32768 < ranges[2][0] < ranges[2][1] == ranges[1][0]
+    assert sum(end - start for start, end in ranges) < 2048
