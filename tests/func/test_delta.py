@@ -1650,6 +1650,93 @@ class NullableEtagFile(File):
     etag: str | None = None  # type: ignore[assignment]
 
 
+class NullablePathFile(File):
+    path: str | None = None  # type: ignore[assignment]
+
+
+class LegacyFileHolder(DataModel):
+    file: NullablePathFile | None
+
+
+class Md5Info(DataModel):
+    hex: str
+
+
+class NestedMd5Document(DataModel):
+    path: str
+    md5: Md5Info
+
+
+class CollidingFileHolder(DataModel):
+    my: Md5Info | None = None
+    my__file: NullablePathFile
+
+
+class My__File(NullablePathFile):  # noqa: N801
+    pass
+
+
+def test_old_file_defaults_preserve_literal_names_and_nested_models(test_session):
+    dc.read_values(
+        holder=[CollidingFileHolder(my__file=NullablePathFile(path=None))],
+        variant=[My__File(path=None)],
+        doc=[NestedMd5Document(path="a", md5=Md5Info(hex="abc"))],
+        output={
+            "holder": CollidingFileHolder,
+            "variant": My__File | int | None,
+            "doc": NestedMd5Document,
+        },
+        session=test_session,
+    ).save("literal_names")
+    _strip_file_md5_from_stored_dataset(test_session, "literal_names")
+    chain = dc.read_dataset("literal_names", session=test_session)
+    assert chain.to_values("holder")[0].my__file.md5 == ""
+    assert chain.to_values("variant")[0].md5 == ""
+    result = chain.save("literal_names_copy")
+    warehouse = test_session.catalog.warehouse
+    name = warehouse.dataset_table_name(result.dataset, result.version)
+    assert "doc__md5" not in warehouse.db.get_table(name).c
+
+
+def test_old_nested_and_union_files_use_discriminators_for_defaults(test_session):
+    present = NullablePathFile(path=None)
+    dc.read_values(
+        holder=[LegacyFileHolder(file=present), LegacyFileHolder(file=None), None],
+        variant=[present, 7, None],
+        output={
+            "holder": LegacyFileHolder | None,
+            "variant": NullablePathFile | int | None,
+        },
+        session=test_session,
+    ).save("nullable_nested")
+    _strip_file_md5_from_stored_dataset(test_session, "nullable_nested")
+    chain = dc.read_dataset("nullable_nested", session=test_session)
+    holders = chain.to_values("holder")
+    assert holders[0].file.md5 == ""
+    assert holders[1].file is None and holders[2] is None
+    variants = chain.to_values("variant")
+    assert variants[0].md5 == ""
+    assert variants[1:] == [7, None]
+    assert chain.to_values("holder.file.md5") == ["", None, None]
+
+
+@pytest.mark.parametrize("optional", [False, True])
+def test_old_file_with_nullable_path_keeps_md5_default(test_session, optional):
+    dc.read_values(
+        file=[NullablePathFile(source="s3://b", path=None), None]
+        if optional
+        else [NullablePathFile(source="s3://b", path=None)],
+        output={"file": NullablePathFile | None if optional else NullablePathFile},
+        session=test_session,
+    ).save("nullable_path")
+    _strip_file_md5_from_stored_dataset(test_session, "nullable_path")
+    rows = dc.read_dataset("nullable_path", session=test_session).to_values("file")
+    assert rows[0].path is None
+    assert rows[0].md5 == ""
+    if optional:
+        assert rows[1] is None
+
+
 def test_old_file_subclass_with_nullable_etag_reads_md5_default(test_session):
     dc.read_values(
         file=[NullableEtagFile(source="s3://b", path="a")], session=test_session

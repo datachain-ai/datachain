@@ -12,12 +12,76 @@ from datachain.error import (
     JobNotFoundError,
 )
 from datachain.lib.dc.datachain import DataChain
+from datachain.lib.file import File
 from tests.utils import reset_session_job_state
 
 
 def _count_rows(metastore, table) -> int:
     query = sa.select(sa.func.count()).select_from(table)
     return next(iter(metastore.db.execute(query)))[0]
+
+
+@pytest.mark.parametrize("mode", ["map", "projected", "agg"])
+@pytest.mark.parametrize("optional", [False, True])
+def test_resume_input_checkpoint_without_added_file_column(
+    test_session, monkeypatch, optional, mode
+):
+    catalog = test_session.catalog
+    dc.read_values(
+        file=[None, File(path="a", size=3), File(path="b", size=4)]
+        if optional
+        else [File(path="a", size=3), File(path="b", size=4)],
+        output={"file": File | None if optional else File},
+        session=test_session,
+    ).save("file_source")
+    fail = True
+
+    def size(file) -> int:
+        if file is None:
+            return 0
+        if fail and file.size == 4:
+            raise CustomMapperError("first attempt")
+        return file.size
+
+    def chain(resume=False):
+        source = dc.read_dataset("file_source", session=test_session).settings(
+            prefetch=0
+        )
+        if mode == "projected":
+            source = source.select_except("file.path")
+        if mode == "agg" and resume:
+            return source.agg(
+                n=lambda file: [sum(size(f) for f in file)],
+                output=int,
+                partition_by="file",
+            )
+        return source.map(n=size)
+
+    reset_session_job_state()
+    first_id = catalog.metastore.create_job("file-upgrade", "")
+    monkeypatch.setenv("DATACHAIN_JOB_ID", first_id)
+    with pytest.raises(CustomMapperError):
+        chain().save("first_result")
+    first = catalog.metastore.get_job(first_id)
+    tables = catalog.warehouse.db.list_tables(f"udf_{first.run_group_id}%")
+    inputs = [name for name in tables if name.endswith("_input")]
+    assert inputs
+    for name in inputs:
+        catalog.warehouse.db.execute_str(
+            f'ALTER TABLE "{name}" DROP COLUMN "file__md5"'
+        )
+        if name in catalog.warehouse.db.metadata.tables:
+            catalog.warehouse.db.metadata.remove(
+                catalog.warehouse.db.metadata.tables[name]
+            )
+    fail = False
+    reset_session_job_state()
+    second_id = catalog.metastore.create_job(
+        "file-upgrade", "", rerun_from_job_id=first_id, run_group_id=first.run_group_id
+    )
+    monkeypatch.setenv("DATACHAIN_JOB_ID", second_id)
+    result = chain(resume=True).save("resumed_result")
+    assert sorted(result.to_values("n")) == ([0, 3, 4] if optional else [3, 4])
 
 
 class CustomMapperError(Exception):
