@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import shutil
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -19,6 +20,8 @@ from azure.core.exceptions import (
     HttpResponseError,
     ResourceExistsError,
     ResourceNotFoundError,
+    ServiceRequestError,
+    ServiceResponseError,
 )
 from azure.storage.blob import BlobServiceClient
 from fsspec.asyn import get_loop, sync
@@ -43,6 +46,7 @@ _COPY_BUFFER_SIZE = 8 * 1024 * 1024
 _SCOPE = "https://storage.azure.com/.default"
 _AUTH_RETRY_TTL = 60.0  # seconds: an az login or an identity may come later
 _CREDENTIAL_CHECKS: dict[tuple, tuple[float, bool]] = {}
+_CREDENTIAL_LOCK = threading.Lock()
 _IDENTITY_PROBE: ContextVar[bool] = ContextVar("azure_identity_probe", default=False)
 # A failed automatic probe is expected; explicit authentication keeps SDK warnings.
 logging.getLogger("azure.identity._credentials.chained").addFilter(
@@ -77,7 +81,8 @@ def _cannot_authenticate(credential: Any) -> bool:
     probe = _IDENTITY_PROBE.set(True)
     try:
         credential.get_token(_SCOPE)
-    except ClientAuthenticationError:
+    except (ClientAuthenticationError, ServiceRequestError, ServiceResponseError):
+        # A cached SDK credential can raise transport errors without wrapping them.
         return True
     finally:
         _IDENTITY_PROBE.reset(probe)
@@ -85,22 +90,22 @@ def _cannot_authenticate(credential: Any) -> bool:
 
 
 def _credentials_unavailable(fs: AzureBlobFileSystem) -> bool:
-    now = time.monotonic()
     # adlfs forwards its extra kwargs to DefaultAzureCredential. Filesystem
     # options such as account_name and version_aware do not change that chain.
     key = (
         _identity_environment(),
         frozenset((name, repr(value)) for name, value in fs.kwargs.items()),
     )
-    if cached := _CREDENTIAL_CHECKS.get(key):
-        checked, unavailable = cached
-        if now - checked < _AUTH_RETRY_TTL:
-            return unavailable
-    unavailable = _cannot_authenticate(fs.sync_credential)
-    if key not in _CREDENTIAL_CHECKS and len(_CREDENTIAL_CHECKS) >= 16:
-        _CREDENTIAL_CHECKS.pop(next(iter(_CREDENTIAL_CHECKS), ()), None)
-    _CREDENTIAL_CHECKS[key] = time.monotonic(), unavailable
-    return unavailable
+    with _CREDENTIAL_LOCK:
+        if cached := _CREDENTIAL_CHECKS.get(key):
+            checked, unavailable = cached
+            if time.monotonic() - checked < _AUTH_RETRY_TTL:
+                return unavailable
+        unavailable = _cannot_authenticate(fs.sync_credential)
+        if key not in _CREDENTIAL_CHECKS and len(_CREDENTIAL_CHECKS) >= 16:
+            _CREDENTIAL_CHECKS.pop(next(iter(_CREDENTIAL_CHECKS), ()), None)
+        _CREDENTIAL_CHECKS[key] = time.monotonic(), unavailable
+        return unavailable
 
 
 class _AzureWriteBuffer(SpooledTemporaryFile):

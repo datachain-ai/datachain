@@ -3,6 +3,8 @@ import logging
 import os
 import subprocess
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,11 +12,16 @@ from xml.etree.ElementTree import fromstring
 
 import pytest
 from adlfs import AzureBlobFileSystem
-from azure.core.exceptions import ClientAuthenticationError
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
 from azure.identity import (
     AzureCliCredential,
     ChainedTokenCredential,
     CredentialUnavailableError,
+    DefaultAzureCredential,
 )
 from fsspec.asyn import sync
 from fsspec.callbacks import DEFAULT_CALLBACK
@@ -409,6 +416,46 @@ def test_default_credentials_unavailable_after_authentication_failure(
 ):
     chain = _chain(*map(_Credential, credentials))
     assert _cannot_authenticate(chain) is not found
+
+
+@pytest.mark.parametrize("error", [ServiceRequestError, ServiceResponseError])
+def test_default_credentials_transport_failure_after_success(
+    no_azure_env, monkeypatch, error
+):
+    from azure.core.credentials import AccessToken
+
+    for name, value in {
+        "AZURE_CLIENT_ID": "client",
+        "AZURE_TENANT_ID": "tenant",
+        "AZURE_CLIENT_SECRET": "secret",
+    }.items():
+        monkeypatch.setenv(name, value)
+    with patch(
+        "azure.identity.ClientSecretCredential.get_token",
+        side_effect=[AccessToken("token", 9999999999), error("token endpoint timeout")],
+    ):
+        credential = DefaultAzureCredential()
+        assert not _cannot_authenticate(credential)
+        assert _cannot_authenticate(credential)
+
+
+def test_concurrent_first_reads_share_identity_probe(no_azure_env, mocker):
+    start = threading.Barrier(4)
+
+    def get_token(*args, **kwargs):
+        time.sleep(0.1)
+        raise ClientAuthenticationError("no credentials")
+
+    def create(_):
+        start.wait(timeout=5)
+        return AzureClient.create_fs(account_name="parallel")
+
+    probe = mocker.patch(
+        "azure.identity.DefaultAzureCredential.get_token", side_effect=get_token
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(fs.anon for fs in pool.map(create, range(4)))
+    probe.assert_called_once()
 
 
 def test_cli_timeout_allows_automatic_anonymous_access(mocker):
