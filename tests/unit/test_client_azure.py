@@ -418,7 +418,15 @@ def test_default_credentials_unavailable_after_authentication_failure(
     assert _cannot_authenticate(chain) is not found
 
 
-@pytest.mark.parametrize("error", [ServiceRequestError, ServiceResponseError])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ServiceRequestError("token endpoint timeout"),
+        ServiceResponseError("token endpoint timeout"),
+        subprocess.TimeoutExpired("az", 1),
+    ],
+    ids=["request", "response", "cli-timeout"],
+)
 def test_default_credentials_transport_failure_after_success(
     no_azure_env, monkeypatch, error
 ):
@@ -432,7 +440,7 @@ def test_default_credentials_transport_failure_after_success(
         monkeypatch.setenv(name, value)
     with patch(
         "azure.identity.ClientSecretCredential.get_token",
-        side_effect=[AccessToken("token", 9999999999), error("token endpoint timeout")],
+        side_effect=[AccessToken("token", 9999999999), error],
     ):
         credential = DefaultAzureCredential()
         assert not _cannot_authenticate(credential)
@@ -459,14 +467,13 @@ def test_concurrent_first_reads_share_identity_probe(no_azure_env, mocker):
 
 
 def test_cli_timeout_allows_automatic_anonymous_access(mocker):
-    mocker.patch(
-        "azure.identity._credentials.azure_cli.shutil.which", return_value="az"
-    )
-    mocker.patch(
-        "azure.identity._credentials.azure_cli.subprocess.check_output",
+    mocker.patch("shutil.which", return_value="az")
+    process = mocker.patch(
+        "subprocess.check_output",
         side_effect=subprocess.TimeoutExpired("az", 1),
     )
     assert _cannot_authenticate(AzureCliCredential())
+    process.assert_called_once()
 
 
 @pytest.mark.parametrize("anon", [None, False])

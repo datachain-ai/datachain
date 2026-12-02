@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from functools import cached_property
+from subprocess import TimeoutExpired
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote
@@ -81,7 +82,12 @@ def _cannot_authenticate(credential: Any) -> bool:
     probe = _IDENTITY_PROBE.set(True)
     try:
         credential.get_token(_SCOPE)
-    except (ClientAuthenticationError, ServiceRequestError, ServiceResponseError):
+    except (
+        ClientAuthenticationError,
+        ServiceRequestError,
+        ServiceResponseError,
+        TimeoutExpired,
+    ):
         # A cached SDK credential can raise transport errors without wrapping them.
         return True
     finally:
