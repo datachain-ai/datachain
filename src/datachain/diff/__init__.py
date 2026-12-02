@@ -3,7 +3,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from datachain.func import and_, case, ifelse, isnone, or_
-from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.query.schema import Column
 
 if TYPE_CHECKING:
@@ -272,8 +272,11 @@ def _by_md5(differs: list, compare, left, right, md5, rname: str) -> list:
     signals ``md5`` where both rows have one."""
     if not md5:
         return differs
-    lm = left.signals_schema.resolve(md5[0]).db_signals()[0]
-    rm = right.signals_schema.resolve(md5[1]).db_signals()[0]
+    try:
+        lm = left.signals_schema.resolve(md5[0]).db_signals()[0]
+        rm = right.signals_schema.resolve(md5[1]).db_signals()[0]
+    except SignalResolvingError:
+        return differs
     right_md5 = C(f"{rname}{rm}") if lm == rm else C(rm)
     both = and_(C(lm) != "", right_md5 != "")
     return [*differs[:-1], ifelse(both, compare(lm, rm), differs[-1])]

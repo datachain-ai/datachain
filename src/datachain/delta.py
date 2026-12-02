@@ -301,11 +301,7 @@ def _build_source_replay_input(
         names = {name.casefold() for name in source.signals_schema.values}
         while status_col.casefold() in names:
             status_col = "_" + status_col
-        md5 = (
-            ("file.md5", "file.md5")
-            if current_only and spec.compare == ("file.size", "file.etag")
-            else None
-        )
+        md5 = ("file.md5", "file.md5") if spec.compare_md5 else None
         changes = _compare(
             source,
             previous,

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from functools import reduce
 from typing import TYPE_CHECKING
 
+from attrs import evolve
+
 import datachain.lib.listing as listing_lib
 from datachain.client import Client
 from datachain.lib.dc.storage_pattern import (
@@ -17,7 +19,14 @@ from datachain.lib.file import File, FileRow, FileType, get_file_type
 from datachain.lib.storage_config import client_configs, session_for
 from datachain.query import Session
 
-DEFAULT_DELTA_ON = ("file.path", "file.etag", "file.version")
+
+class _DefaultDeltaOn(tuple[str, ...]):
+    """Keep the documented default while distinguishing explicit field tuples."""
+
+    __slots__ = ()
+
+
+DEFAULT_DELTA_ON = _DefaultDeltaOn(("file.path", "file.etag", "file.version"))
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -153,7 +162,9 @@ def read_storage(
     session_config, client_config = client_configs(
         uris, session, anon, client_config, versions, in_memory
     )
-    delta_on, delta_compare = _delta_keys(uris, client_config, delta_on, delta_compare)
+    delta_on, delta_compare, compare_md5 = _delta_keys(
+        uris, client_config, delta_on, delta_compare, delta_result_on
+    )
     session = session_for(session, session_config, in_memory)
     return _read_storage(
         uris,
@@ -169,21 +180,25 @@ def read_storage(
         delta_on=delta_on,
         delta_result_on=delta_result_on,
         delta_compare=delta_compare,
+        compare_md5=compare_md5,
         delta_retry=delta_retry,
         delta_unsafe=delta_unsafe,
     )
 
 
-def _delta_keys(uris, client_config, on, compare):
+def _delta_keys(uris, client_config, on, compare, right_on=None):
     """The default delta key on GCS: a generation, or MD5 without versions,
     changes with the content, not with metadata, which changes the etag.
     """
     gcs = all(os.fspath(u).startswith(("gs://", "gcs://")) for u in uris)
-    if gcs and on == DEFAULT_DELTA_ON and compare is None:
+    default = on is DEFAULT_DELTA_ON
+    if default:
+        on = tuple(on)
+    if gcs and default and compare is None and right_on is None:
         if client_config.get("version_aware") is False:
-            return "file.path", ("file.size", "file.etag")
-        return ("file.path", "file.version"), "file.size"
-    return on, compare
+            return "file.path", ("file.size", "file.etag"), True
+        return ("file.path", "file.version"), "file.size", False
+    return on, compare, False
 
 
 def _read_storage(
@@ -201,6 +216,7 @@ def _read_storage(
     delta_on: str | Sequence[str] | None = None,
     delta_result_on: str | Sequence[str] | None = None,
     delta_compare: str | Sequence[str] | None = None,
+    compare_md5: bool = False,
     delta_retry: bool | str | None = None,
     delta_unsafe: bool = False,
 ) -> "DataChain":
@@ -226,6 +242,7 @@ def _read_storage(
             delta_on=delta_on,
             delta_result_on=delta_result_on,
             delta_compare=delta_compare,
+            compare_md5=compare_md5,
             delta_retry=delta_retry,
             delta_unsafe=delta_unsafe,
         )
@@ -585,6 +602,7 @@ def _prepare_listing(
     delta_on: str | Sequence[str] | None = None,
     delta_result_on: str | Sequence[str] | None = None,
     delta_compare: str | Sequence[str] | None = None,
+    compare_md5: bool = False,
     delta_retry: bool | str | None = None,
     delta_unsafe: bool = False,
 ) -> tuple["DataChain | None", str, str]:
@@ -617,6 +635,8 @@ def _prepare_listing(
         delta_unsafe=delta_unsafe,
     )
     # A snapshot shared by several URIs is prepared once per operation.
+    if compare_md5 and chain._query.delta_spec is not None:
+        chain._query.delta_spec = evolve(chain._query.delta_spec, compare_md5=True)
     prepared.add(name)
     chain.signals_schema = chain.signals_schema.mutate({"file": file_type})
     # A reused snapshot can cover a parent: always refresh its whole prefix.

@@ -14,6 +14,23 @@ class DiffKey(BaseModel):
     b: str
 
 
+@pytest.mark.parametrize(
+    "drop_left,drop_right", [(True, False), (False, True), (True, True)]
+)
+def test_file_diff_without_md5_signal_uses_etag(test_session, drop_left, drop_right):
+    def chain(etag, drop):
+        result = dc.read_values(
+            file=[File(source="gs://b", path="a", version="1", etag=etag, md5="same")],
+            session=test_session,
+        )
+        return result.select_except("file.md5") if drop else result
+
+    result = chain("new", drop_left).file_diff(
+        chain("old", drop_right), status_col="status"
+    )
+    assert result.to_values("status") == [CompareStatus.MODIFIED]
+
+
 def test_diff_on_optional_model_key_returns_deleted_key(test_session):
     def chain(ids):
         return dc.read_values(

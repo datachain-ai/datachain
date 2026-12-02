@@ -1419,11 +1419,31 @@ def test_delta_keys_on_gcs_follow_generation(
     uris, client_config, on, compare, expected
 ):
     keys = {
-        "gcs": (("file.path", "file.version"), "file.size"),
-        "gcs_unversioned": ("file.path", ("file.size", "file.etag")),
-        "default": (on, compare),
+        "gcs": (("file.path", "file.version"), "file.size", False),
+        "gcs_unversioned": ("file.path", ("file.size", "file.etag"), True),
+        "default": (on, compare, False),
     }
     assert _delta_keys(uris, client_config, on, compare) == keys[expected]
+
+
+def test_explicit_gcs_delta_key_is_not_rewritten():
+    explicit = tuple(DEFAULT_DELTA_ON)
+    assert _delta_keys(["gs://b/"], {}, explicit, None)[0] == explicit
+
+
+def test_gcs_delta_result_mapping_preserves_default_key():
+    right_on = ("renamed.path", "renamed.etag", "renamed.version")
+    assert _delta_keys(["gs://b/"], {}, DEFAULT_DELTA_ON, None, right_on) == (
+        tuple(DEFAULT_DELTA_ON),
+        None,
+        False,
+    )
+
+
+def test_explicit_gcs_delta_comparison_does_not_enable_md5():
+    assert _delta_keys(
+        ["gs://b/"], {"version_aware": False}, "file.path", ("file.size", "file.etag")
+    ) == ("file.path", ("file.size", "file.etag"), False)
 
 
 @pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)
@@ -1484,12 +1504,67 @@ def test_delta_from_gcs_without_versions_uses_md5(
     run()
     assert sorted(processed) == ["a.txt", "b.txt"]
     processed.clear()
-    # Re-uploading a.txt with identical bytes gives it a new etag with the same MD5;
-    # same-size overwrite of b.txt changes its MD5: only b.txt is reprocessed.
+    # Re-uploading a.txt preserves its MD5; same-size overwrite of b.txt changes it.
     File.upload(b"1", uri + "a.txt", ctc.catalog)
     File.upload(b"3", uri + "b.txt", ctc.catalog)
     assert sorted(run().to_values("t")) == ["1", "3"]
     assert processed == ["b.txt"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"delta_on": "file.path", "delta_compare": ("file.size", "file.etag")},
+        {"delta_on": ("file.path", "file.etag", "file.version")},
+        {"delta_result_on": ("renamed.path", "renamed.etag", "renamed.version")},
+    ],
+)
+@pytest.mark.parametrize("content_changed", [False, True])
+def test_gcs_delta_preserves_explicit_etag_options(
+    test_session, monkeypatch, options, content_changed
+):
+    from datachain.client.gcs import GCSClient
+    from datachain.lib.listing import file_row
+
+    files = [
+        File(source="gs://delta-options", path=name, size=1, etag="old", md5="same")
+        for name in ["a.txt", "b.txt"]
+    ]
+
+    async def scan(self, *args, **kwargs):
+        yield [file_row(file) for file in files]
+
+    monkeypatch.setattr(GCSClient, "scandir", scan)
+    processed = []
+
+    def measure(file: File) -> int:
+        processed.append(file.path)
+        return file.size
+
+    def run():
+        chain = dc.read_storage(
+            "gs://delta-options/",
+            versions=False,
+            anon=True,
+            delta=True,
+            update=True,
+            session=test_session,
+            **options,
+        ).settings(prefetch=0)
+        signal = "renamed" if "delta_result_on" in options else "file"
+        if signal == "renamed":
+            chain = chain.mutate(renamed=C.file)
+        return chain.map(n=measure, params=signal).save("etag_options")
+
+    run()
+    processed.clear()
+    files[0] = files[0].model_copy(update={"etag": "metadata-update"})
+    if content_changed:
+        files[1] = files[1].model_copy(update={"etag": "new", "md5": "new-content"})
+    assert run().count() == 2
+    expected = (["a.txt"] if options else []) + (["b.txt"] if content_changed else [])
+    assert sorted(processed) == expected
 
 
 def _strip_file_md5_from_stored_dataset(
@@ -1745,6 +1820,15 @@ def test_backward_compat_dataset_without_file_md5(
     ).settings(namespace=ns, project=proj).save(lst_name, listing=True)
     _strip_file_md5_from_stored_dataset(
         test_session, lst_name, namespace=ns, project=proj
+    )
+    lst_chain, _ = read_listing_dataset(lst_name, session=test_session)
+    assert lst_chain.to_values("file.md5") == [""]
+
+    dataset = test_session.catalog.get_dataset(
+        lst_name, namespace_name=ns, project_name=proj, versions=None
+    )
+    test_session.catalog.metastore.update_dataset_version(
+        dataset, dataset.latest_version, feature_schema={}
     )
     lst_chain, _ = read_listing_dataset(lst_name, session=test_session)
     assert lst_chain.to_values("file.md5") == [""]
