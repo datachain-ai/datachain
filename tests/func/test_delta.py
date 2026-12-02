@@ -1,10 +1,11 @@
 import os
 import uuid
-from typing import Any
+from typing import Any, Self
 
 import pytest
 import regex as re
 from PIL import Image
+from pydantic import model_validator
 
 import datachain as dc
 from datachain import DataModel, func
@@ -1658,6 +1659,10 @@ class NullableEtagFile(File):
 
 class NullablePathFile(File):
     path: str | None = None  # type: ignore[assignment]
+
+    @model_validator(mode="after")
+    def _normalize_path(self) -> Self:
+        return self if self.path is None else super()._normalize_path()  # type: ignore[operator]
 
 
 class LegacyFileHolder(DataModel):
