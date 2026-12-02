@@ -540,7 +540,10 @@ class UDFBase(AbstractUDF):
         self,
         batch_size: int | None = None,
         batch: int | None = None,
+        settings: "Settings | None" = None,
     ) -> UDFAdapter:
+        if settings is not None:
+            self._configure_prefetch(settings)
         return UDFAdapter(
             self,
             self.output.to_udf_spec(),
@@ -579,8 +582,7 @@ class UDFBase(AbstractUDF):
         setup = any(name in self.params.setup_func for name in self.params.values)
         return self._prefetch if setup or self._has_file_inputs else 0
 
-    @internal
-    def configure_prefetch(self, settings: "Settings") -> None:
+    def _configure_prefetch(self, settings: "Settings") -> None:
         """Set the prefetch count and byte budget from the chain settings."""
         self._prefetch = settings.prefetch or 0
         self._prefetch_bytes = None
@@ -660,8 +662,8 @@ def _row_prefetch_targets(
     custom_prefetch: bool = False,
 ) -> tuple[list[File], list[tuple[File, bool]]]:
     """Files to fetch for ``row``, and the cache targets to budget, each with
-    whether to evict it after the row. An archive stays: a later row may read
-    another of its members, and evicting it would download it again."""
+    whether to evict it after the row. A parent file stays: a later row may read
+    another of its virtual files, and evicting it would download it again."""
     to_fetch: list[File] = []
     targets: list[tuple[File, bool]] = []
     for obj in _row_files(row, batch_columns):

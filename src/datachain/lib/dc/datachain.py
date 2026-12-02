@@ -1328,13 +1328,14 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
-        udf_obj.configure_prefetch(self._settings)
         udf_obj._threads = threads or 1
 
         sys_schema = SignalSchema({"sys": Sys})
         return self._evolve(
             query=self._query.add_signals(
-                udf_obj.to_udf_wrapper(self._settings.batch_size, batch=batch),
+                udf_obj.to_udf_wrapper(
+                    self._settings.batch_size, batch=batch, settings=self._settings
+                ),
                 **self._settings.to_dict(),
             ),
             signal_schema=sys_schema | self.signals_schema | udf_obj.output,
@@ -1485,14 +1486,15 @@ class DataChain:
         threads: int | None = None,
     ) -> "Self":
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map or {})
-        udf_obj.configure_prefetch(self._settings)
         udf_obj._threads = threads or 1
         udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
             udf_obj.output
         )
         return self._evolve(
             query=self._query.generate(
-                udf_obj.to_udf_wrapper(self._settings.batch_size),
+                udf_obj.to_udf_wrapper(
+                    self._settings.batch_size, settings=self._settings
+                ),
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
