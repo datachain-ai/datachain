@@ -280,6 +280,12 @@ class GCSClient(RangeListedClient):
                     etag = resp.headers.get("ETag", "W/")
                     if not pinned and etag.startswith("W/"):
                         return None  # no etag to compare with the listed one
+                    if (
+                        not pinned
+                        and getattr(file, "md5", "")
+                        and etag.strip('"') != file.etag
+                    ):
+                        return None  # metadata can change the etag without the MD5
                     stored = resp.headers.get("x-goog-stored-content-encoding", "")
                     served = resp.headers.get("Content-Encoding", "identity")
                     decoded = stored.lower() not in ("", served.lower())

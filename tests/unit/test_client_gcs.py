@@ -481,6 +481,19 @@ def test_read_of_no_generation_is_left_to_gcsfs_without_the_etag_of_the_response
     assert stub_client.read_checked(file) == (_GZIPPED if checked else None)
 
 
+@pytest.mark.parametrize("etag,checked", [("e1", True), ("metadata-change", False)])
+def test_unpinned_md5_file_uses_native_check_when_etag_changes(
+    stub_client, monkeypatch, etag, checked
+):
+    class MD5File(File):
+        md5: str = "stored-content-digest"
+
+    file = MD5File(**_STUB_FILE.model_dump(exclude={"version"}))
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", etag)
+
+    assert stub_client.read_checked(file) == (_GZIPPED if checked else None)
+
+
 _STORED_GZIP = {"x-goog-stored-content-encoding": "GZIP"}
 _DECODED = {**_STORED_GZIP, "Content-Encoding": None, "Accept-Ranges": "none"}
 
