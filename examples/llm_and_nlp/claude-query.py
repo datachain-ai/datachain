@@ -45,6 +45,7 @@ def rate(client: anthropic.Anthropic, file: File) -> Rating:
             {"role": "user", "content": f"{content}"},
         ],
         output_format=Rating,
+        output_config={"effort": "low"},
     )
     return response.parsed_output
 
