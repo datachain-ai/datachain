@@ -20,7 +20,10 @@ from huggingface_hub.utils import HfHubHTTPError
 from datachain.asyn import get_loop
 from datachain.cache import Cache
 from datachain.client.hf import HfClient
-from datachain.client.hf_file_system import PinnedHfFileSystem
+from datachain.client.hf_file_system import (
+    PinnedHfFileSystem,
+    PinnedHfFileSystemFile,
+)
 from datachain.lib.file import File
 
 if TYPE_CHECKING:
@@ -45,6 +48,12 @@ class FakeHub:
         self.page_size: int | None = None  # of a tree listing
         self.last_commits = True  # whether expanded entries name their commit
         self.serve_file: Callable | None = None  # (request, body) -> Response
+        # where the Hub redirects a file's read, formatted with its sha, path and
+        # the redirect count; cdn.hf.co serves the sha's file, failing with the
+        # next of cdn_errors (a status, or an exception to raise) if any
+        self.redirect: str | None = None
+        self.cdn_errors: list = []
+        self.seen: list[tuple[str, str | None, str | None]] = []
         self.requests: list[str] = []
         self.closed: list[str] = []
 
@@ -170,9 +179,32 @@ class FakeHub:
             return self._file(request, self.bucket.get(m[1]), {})
         return None
 
+    def _cdn(self, request, path: str):
+        sha, _, file = path.lstrip("/").partition("/")
+        if self.cdn_errors and (error := self.cdn_errors.pop(0)) is not None:
+            if isinstance(error, Exception):
+                raise error
+            if error != 200:
+                return self.http.Response(error)
+            return self.response([self.commits[sha][file]], 200)
+        return self._file(request, self.commits.get(sha, {}).get(file), {})
+
     def __call__(self, request):
         path = unquote(request.url.path)
+        headers = request.headers
+        self.seen.append(
+            (str(request.url), headers.get("range"), headers.get("authorization"))
+        )
+        if request.url.host == "cdn.hf.co":
+            return self._cdn(request, path)
         self.requests.append(path)
+        resolve = re.fullmatch(r"/datasets/org/repo/resolve/([^/]+)/(.+)", path)
+        if self.redirect and resolve and not request.url.query:
+            self.redirects = getattr(self, "redirects", 0) + 1
+            location = self.redirect.format(
+                sha=self._sha(resolve[1]), path=resolve[2], n=self.redirects
+            )
+            return self.http.Response(302, headers={"Location": location})
         for prefix, (status, code) in self.denied.items():
             if path.startswith(prefix):
                 return self._error(status, code)
@@ -196,7 +228,14 @@ def hub():
     def respond(request):
         return fake(request) or http.Response(404)
 
-    set_client_factory(lambda: http.Client(transport=http.MockTransport(respond)))
+    fake.client_options = {}
+    set_client_factory(
+        lambda: http.Client(
+            transport=http.MockTransport(respond),
+            follow_redirects=True,
+            **fake.client_options,
+        )
+    )
     yield fake
     set_client_factory(_http.default_client_factory)
     PinnedHfFileSystem.clear_instance_cache()  # instances cache listings
@@ -337,7 +376,7 @@ def test_tar_member_huggingface_read_ahead(
 ):
     data, _ = small_tar_member_data
     member = small_tar_member(hf_archive_client)
-    requests = tar_member_range_requests(HfFileSystemFile)
+    requests = tar_member_range_requests(PinnedHfFileSystemFile)
 
     with member.open() as stream:
         assert stream.read() == data
@@ -352,7 +391,7 @@ def test_open_object_huggingface_block_size_zero_reads_only_asked_bytes(
     hf_archive_client, small_tar_member_data, tar_member_range_requests
 ):
     _, raw = small_tar_member_data
-    requests = tar_member_range_requests(HfFileSystemFile)
+    requests = tar_member_range_requests(PinnedHfFileSystemFile)
     file = File(source=hf_archive_client.uri, path="archive.tar", size=len(raw))
 
     with hf_archive_client.open_object(file, use_cache=False, block_size=0) as f:
@@ -709,6 +748,125 @@ async def test_cancelled_download_waits_for_stream_cleanup(
             await task
     assert hub.closed
     assert dst.read_bytes() == b"chunk1"
+
+
+RESOLVE_URL = f"https://huggingface.co/datasets/org/repo/resolve/{OLD}/a.parquet"
+CDN = "https://cdn.hf.co/{sha}/{path}?n={n}"
+
+
+@pytest.fixture
+def ranged(catalog, hub):
+    """A 16-byte file at OLD on a Hub that redirects reads to the CDN, and a
+    client with a token to read it."""
+    hub.commit(OLD, {"a.parquet": b"0123456789abcdef"})
+    hub.redirect = CDN
+    client = HfClient("datasets", {"token": "hf_secret"}, catalog.cache)
+    file = File(source=client.uri, path="org/repo@main/a.parquet", size=16, version=OLD)
+    return client, file
+
+
+def _reads(hub):
+    """The ranged requests sent: URL, range and authorization."""
+    return [seen for seen in hub.seen if seen[1]]
+
+
+def _read(client, file, count):
+    # block_size=0: each read fetches only its bytes
+    with client.open_object(file, use_cache=False, block_size=0) as stream:
+        return [stream.read(4) for _ in range(count)]
+
+
+AUTH = "Bearer hf_secret"
+
+
+def test_range_reads_reuse_the_cdn_url_without_credentials(ranged, hub):
+    client, file = ranged
+    assert _read(client, file, 2) == [b"0123", b"4567"]
+    cdn = f"https://cdn.hf.co/{OLD}/a.parquet?n=1"
+    assert _reads(hub) == [
+        (RESOLVE_URL, "bytes=0-3", AUTH),
+        (cdn, "bytes=0-3", None),
+        (cdn, "bytes=4-7", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "redirect",
+    [
+        None,
+        "https://huggingface.co/datasets/org/repo/resolve/{sha}/{path}?n={n}",
+        "https://cdn.hf.co/{sha}/{path}?X-Xet-Signed-Range=bytes%3D0-3",
+    ],
+    ids=["none", "same-origin", "signed-range"],
+)
+def test_range_reads_go_to_the_hub_unless_the_url_can_be_reused(ranged, hub, redirect):
+    client, file = ranged
+    hub.redirect = redirect
+    assert _read(client, file, 2) == [b"0123", b"4567"]
+    assert [s for s in hub.seen if s[0] == RESOLVE_URL] == [
+        (RESOLVE_URL, "bytes=0-3", AUTH),
+        (RESOLVE_URL, "bytes=4-7", AUTH),
+    ]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"auth": ("user", "pass")}, {"headers": {"Authorization": "Bearer custom"}}],
+    ids=["auth", "header"],
+)
+def test_range_reads_never_reuse_a_url_when_the_session_has_credentials(
+    ranged, hub, options
+):
+    from huggingface_hub.utils import close_session
+
+    client, file = ranged
+    hub.client_options.update(options)
+    close_session()
+    assert _read(client, file, 2) == [b"0123", b"4567"]
+    assert len([s for s in hub.seen if s[0] == RESOLVE_URL]) == 2
+
+
+def test_each_open_file_asks_the_hub_for_its_own_url(ranged, hub):
+    client, file = ranged
+    for _ in range(2):
+        assert _read(client, file, 2) == [b"0123", b"4567"]
+    cdn = [url[-1] for url, _, _ in _reads(hub) if "cdn" in url]
+    assert cdn == ["1", "1", "2", "2"]
+
+
+@pytest.mark.parametrize("error", [403, 200, 416, 503, "connect"], ids=str)
+def test_a_cdn_url_failing_on_first_reuse_is_never_cached_again(ranged, hub, error):
+    client, file = ranged
+    if error == "connect":
+        error = hub.http.ConnectError("the CDN is unreachable")
+    hub.cdn_errors = [None, error]
+    assert _read(client, file, 3) == [b"0123", b"4567", b"89ab"]
+    assert [s for s in hub.seen if s[0] == RESOLVE_URL] == [
+        (RESOLVE_URL, "bytes=0-3", AUTH),
+        (RESOLVE_URL, "bytes=4-7", AUTH),
+        (RESOLVE_URL, "bytes=8-11", AUTH),
+    ]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 410, 503])
+def test_an_expired_cdn_url_is_refreshed_once(ranged, hub, status):
+    client, file = ranged
+    hub.cdn_errors = [None, None, status]
+    assert _read(client, file, 4) == [b"0123", b"4567", b"89ab", b"cdef"]
+    hub_reads = [s[1] for s in hub.seen if s[0] == RESOLVE_URL]
+    assert hub_reads == ["bytes=0-3", "bytes=8-11"]
+    assert _reads(hub)[-1] == (
+        f"https://cdn.hf.co/{OLD}/a.parquet?n=2",
+        "bytes=12-15",
+        None,
+    )
+
+
+def test_bucket_range_reads_go_through_the_sdk(catalog, hub):
+    hub.bucket["file"] = b"0123456789"
+    fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
+    with fs.open("buckets/org/bucket/file", "rb", block_size=4) as stream:
+        assert stream.read(8) == b"01234567"
 
 
 def test_hf_filesystem_is_pickleable(catalog):
