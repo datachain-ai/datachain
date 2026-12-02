@@ -2065,6 +2065,16 @@ def test_persist_restores_sys_signals_after_merge(test_session):
     assert sys_schema["sys.rand"] is int
 
 
+def test_persist_in_non_default_project(test_session):
+    persisted = (
+        dc.read_values(num=[1, 2], session=test_session)
+        .settings(project="numbers")
+        .persist()
+    )
+    assert persisted.dataset.project.name == "numbers"
+    assert sorted(persisted.to_values("num")) == [1, 2]
+
+
 def test_shuffle_after_merge(test_session):
     left = dc.read_values(ids=[1, 2], session=test_session)
     right = dc.read_values(ids=[1, 2], extra=["x", "y"], session=test_session)
@@ -8335,3 +8345,14 @@ def test_save_refuses_colliding_dict_keys_inside_a_collection(
 
     with pytest.raises(UdfError, match="would be lost"):
         chain.save("nested_keys")
+
+
+def test_query_select_named_expression_may_be_called_implicit_sys(test_session):
+    from datachain.query.dataset import DatasetQuery
+
+    dc.read_values(a=[1, 2], session=test_session).save("named_select")
+    query = DatasetQuery("named_select", catalog=test_session.catalog)
+
+    rows = query.select(implicit_sys=C("a")).order_by("implicit_sys").to_db_records()
+
+    assert rows == [{"implicit_sys": 1}, {"implicit_sys": 2}]

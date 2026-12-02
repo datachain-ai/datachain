@@ -43,8 +43,8 @@ def _write_info(root, version="v3.0", video_path=VIDEO_PATH):
     (root / "meta" / "info.json").write_text(json.dumps(info))
 
 
-def _make_dataset(root):
-    _write_info(root)
+def _make_dataset(root, video_path=VIDEO_PATH):
+    _write_info(root, video_path=video_path)
     # Episodes of 5, 3 and 4 frames: TOP holds all in one file, WRIST splits 0-1 | 2.
     episodes = {
         "episode_index": [0, 1, 2],
@@ -72,13 +72,13 @@ def _make_dataset(root):
         table.slice(2).select(table.column_names[::-1]), shards / "file-001.parquet"
     )
     _write_video(
-        root / VIDEO_PATH.format(video_key=TOP, chunk_index=0, file_index=0), 12
+        root / video_path.format(video_key=TOP, chunk_index=0, file_index=0), 12
     )
     _write_video(
-        root / VIDEO_PATH.format(video_key=WRIST, chunk_index=0, file_index=0), 8
+        root / video_path.format(video_key=WRIST, chunk_index=0, file_index=0), 8
     )
     _write_video(
-        root / VIDEO_PATH.format(video_key=WRIST, chunk_index=0, file_index=1), 4
+        root / video_path.format(video_key=WRIST, chunk_index=0, file_index=1), 4
     )
 
 
@@ -185,6 +185,7 @@ def test_read_lerobot_rejects_non_v3(tmp_dir, test_session):
     "video_path",
     [
         "videos/{video_key}/chunk-{chunk_index:0999999999d}/file-{file_index:03d}.mp4",
+        "videos/{video_key}/chunk-{chunk_index:0100d}/file-{file_index:03d}.mp4",
         "videos/{video_key}/chunk-{chunk_index:{file_index}d}.mp4",
         "videos/{video_key.__class__}/file-{file_index:03d}.mp4",
     ],
@@ -194,6 +195,18 @@ def test_read_lerobot_rejects_unsupported_video_path(tmp_dir, test_session, vide
 
     with pytest.raises(ValueError, match="unsupported video_path"):
         dc.read_lerobot((tmp_dir / "bad").as_uri(), session=test_session)
+
+
+def test_read_lerobot_accepts_two_digit_zero_padded_width(tmp_dir, test_session):
+    video_path = "videos/{video_key}/chunk-{chunk_index:010d}/file-{file_index:03d}.mp4"
+    _make_dataset(tmp_dir / "ds", video_path=video_path)
+
+    chain = dc.read_lerobot((tmp_dir / "ds").as_uri(), session=test_session)
+
+    tops = chain.order_by("episode_index").to_values("videos.observation_images_top")
+    assert [top.video.path for top in tops] == [
+        "videos/observation.images.top/chunk-0000000000/file-000.mp4"
+    ] * 3
 
 
 def test_read_lerobot_requires_info_json(tmp_dir, test_session):

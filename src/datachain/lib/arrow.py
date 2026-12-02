@@ -935,6 +935,31 @@ def _scan_groups(
                 yield hits.column(index), hits.drop_columns([index])
 
 
+def _probe_group(
+    part: Any,
+    schema: pa.Schema,
+    keys: list[str],
+    filter: pc.Expression,
+    batch_size: int,
+    index: str,
+) -> pa.Table:
+    """The filter columns of the rows in a row group that `filter` keeps, with
+    their positions in the group, read a batch at a time."""
+    hits, offset = [], 0
+    with safe_closing(
+        part.to_batches(schema=schema, columns=keys, batch_size=batch_size)
+    ) as batches:
+        for batch in batches:
+            n = batch.num_rows
+            hits.append(
+                batch.append_column(index, pa.arange(offset, offset + n)).filter(filter)
+            )
+            offset += n
+    return pa.Table.from_batches(
+        hits, schema=pa.schema([*(schema.field(c) for c in keys), (index, pa.int64())])
+    )
+
+
 def _scan_group_rest(
     part: Any,
     hits: pa.Table,
@@ -1026,11 +1051,7 @@ def filter_batches(
             rg = groups[i]
             i += 1
             part = frag.subset(row_group_ids=[rg.id])
-            hits = (
-                part.to_table(schema=schema, columns=keys)
-                .append_column(index, pa.arange(0, rg.num_rows))
-                .filter(filter)
-            )
+            hits = _probe_group(part, schema, keys, filter, batch_size, index)
             pbar.update(rg.num_rows)
             if not hits.num_rows:
                 continue

@@ -2,7 +2,12 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, get_origin, get_type_hints
 
 from datachain.catalog import is_namespace_local
-from datachain.dataset import parse_dataset_with_version
+from datachain.dataset import (
+    LISTING_PREFIX,
+    SESSION_DATASET_PREFIX,
+    DatasetRecord,
+    parse_dataset_with_version,
+)
 from datachain.error import (
     DatasetNotFoundError,
     DatasetVersionNotFoundError,
@@ -45,6 +50,41 @@ def _reject_legacy_tags(
             f"in {', '.join(legacy)}; re-create the dataset with this version to "
             "read it"
         )
+
+
+def _read_query(
+    query: DatasetQuery, settings: Settings | None = None, delta: bool = False
+) -> "DataChain":
+    from .datachain import DataChain
+
+    assert query.name is not None
+    signals_schema = SignalSchema({"sys": Sys})
+    if query.feature_schema:
+        signals_schema |= SignalSchema.deserialize(query.feature_schema)
+    else:
+        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
+
+    if delta:
+        signals_schema = signals_schema.clone_without_sys_signals()
+
+    _reject_legacy_tags(query.name, signals_schema, query.column_types or {})
+
+    return DataChain(query, settings or Settings(), signals_schema)
+
+
+def read_dataset_record(
+    dataset: DatasetRecord, version: str, session: Session
+) -> "DataChain":
+    """Read a version of a dataset whose record is already loaded."""
+    query = DatasetQuery(
+        name=dataset.name,
+        project_name=dataset.project.name,
+        namespace_name=dataset.project.namespace.name,
+        version=version,
+        session=session,
+        dataset=dataset,
+    )
+    return _read_query(query)
 
 
 def read_dataset(
@@ -164,13 +204,9 @@ def read_dataset(
     """
     from datachain.telemetry import telemetry
 
-    from .datachain import DataChain
-
     name, name_version = parse_dataset_with_version(name)
     if version is None:
         version = name_version
-
-    telemetry.send_event_once("class", "datachain_init", name=name, version=version)
 
     session = Session.get(session, in_memory=in_memory)
     catalog = session.catalog
@@ -180,6 +216,15 @@ def read_dataset(
         project_name=project,
         namespace_name=namespace,
     )
+
+    # Telemetry records what kind of dataset was read, never its name or path.
+    if name.startswith(LISTING_PREFIX):
+        source = "listing"
+    elif name.startswith(SESSION_DATASET_PREFIX):
+        source = "temp"
+    else:
+        source = "dataset"
+    telemetry.send_event_once("class", "datachain_init", source=source)
 
     resolved_dataset = None
     if version is not None:
@@ -242,19 +287,7 @@ def read_dataset(
         update=update,
         dataset=resolved_dataset,
     )
-
-    signals_schema = SignalSchema({"sys": Sys})
-    if query.feature_schema:
-        signals_schema |= SignalSchema.deserialize(query.feature_schema)
-    else:
-        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
-
-    if delta:
-        signals_schema = signals_schema.clone_without_sys_signals()
-
-    _reject_legacy_tags(name, signals_schema, query.column_types or {})
-
-    chain = DataChain(query, _settings, signals_schema)
+    chain = _read_query(query, _settings, delta=bool(delta))
 
     if delta:
         if delta_on is None:
