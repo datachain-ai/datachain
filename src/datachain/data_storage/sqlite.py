@@ -32,11 +32,11 @@ from sqlalchemy.sql.elements import (
     ColumnClause,
     ColumnElement,
     Label,
-    Tuple,
     TypeCoerce,
 )
 from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Join, Select
+from sqlalchemy.sql.sqltypes import TupleType
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 import datachain.sql.sqlite
@@ -276,10 +276,12 @@ def _probe_computed_keys(
     if any(
         isinstance(node, CollationClause)
         or (
-            isinstance(node, (ColumnClause, Label, BinaryExpression))
+            isinstance(node, (ColumnClause, Label, BinaryExpression, Cast))
             and getattr(node.type, "collation", None)
         )
-        for node in iterate(join.onclause)
+        for element in iterate(join.onclause)
+        for proxy in getattr(element, "proxy_set", (element,))
+        for node in iterate(proxy)
     ):
         return join, {}
     keys: dict[FromClause, dict] = {join.left: {}, join.right: {}}
@@ -293,8 +295,8 @@ def _probe_computed_keys(
         if (
             isinstance(term, BinaryExpression)
             and term.operator in _EQUALITY
-            and not isinstance(term.left, Tuple)
-            and not isinstance(term.right, Tuple)
+            and not isinstance(term.left.type, TupleType)
+            and not isinstance(term.right.type, TupleType)
         ):
             for key, other in ((term.left, term.right), (term.right, term.left)):
                 tables = {c.table for c in iterate(key) if isinstance(c, ColumnClause)}

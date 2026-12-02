@@ -858,14 +858,39 @@ def test_computed_join_keeps_matches_across_union_arm_affinities(sqlite_db, inne
 
 @skip_if_not_sqlite
 @pytest.mark.parametrize("inner", [False, True])
-def test_computed_join_keeps_explicit_collation_on_untyped_key(sqlite_db, inner):
+@pytest.mark.parametrize("cast_key", [False, True])
+def test_computed_join_keeps_explicit_collation_on_untyped_key(
+    sqlite_db, inner, cast_key
+):
     left = _table(
         sqlite_db, "collate_left", [{"key": "A"}], sa.Column("key", sa.String)
     )
     right = _table(
         sqlite_db, "collate_right", [{"key": "a"}], sa.Column("key", sa.String)
     )
-    on = left.c.key == sa.func.lower(right.c.key).collate("NOCASE")
+    key = sa.func.lower(right.c.key)
+    if cast_key:
+        key = sa.cast(key, sa.String(collation="NOCASE"))
+    else:
+        key = key.collate("NOCASE")
+    on = left.c.key == key
+    columns = [left.c.key, right.c.key.label("right_key")]
+    _assert_matches_plain_join(sqlite_db, left, right, on, columns, inner)
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+def test_computed_join_keeps_collation_hidden_in_subquery(sqlite_db, inner):
+    table = _table(
+        sqlite_db, "hidden_left", [{"key": "A"}], sa.Column("key", sa.String)
+    )
+    left = sa.select(
+        sa.func.upper(table.c.key).collate("NOCASE").label("key")
+    ).subquery()
+    right = _table(
+        sqlite_db, "hidden_right", [{"key": "a"}], sa.Column("key", sa.String)
+    )
+    on = sa.func.lower(right.c.key) == left.c.key
     columns = [left.c.key, right.c.key.label("right_key")]
     _assert_matches_plain_join(sqlite_db, left, right, on, columns, inner)
 
@@ -879,7 +904,8 @@ def test_computed_join_projecting_whole_table(sqlite_db):
 
 
 @skip_if_not_sqlite
-def test_computed_join_on_row_values(sqlite_db):
+@pytest.mark.parametrize("labeled", [False, True])
+def test_computed_join_on_row_values(sqlite_db, labeled):
     left, right = (
         _table(
             sqlite_db,
@@ -890,7 +916,11 @@ def test_computed_join_on_row_values(sqlite_db):
         )
         for name in ("row_left", "row_right")
     )
-    on = sa.tuple_(left.c.a, left.c.b) == sa.tuple_(right.c.a + 0, right.c.b)
+    left_key = sa.tuple_(left.c.a, left.c.b)
+    right_key = sa.tuple_(right.c.a + 0, right.c.b)
+    if labeled:
+        left_key, right_key = left_key.label("lk"), right_key.label("rk")
+    on = left_key == right_key
     _assert_matches_plain_join(sqlite_db, left, right, on, [left.c.a, right.c.b], True)
 
 
