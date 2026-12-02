@@ -1458,12 +1458,14 @@ def test_get_frames_uses_default_blocks_without_frame_count(
     if metadata_error:
         mocker.patch.object(
             VideoFile,
-            "get_info",
+            "_get_stream_info",
             side_effect=FileError("metadata unavailable", video.source, video.path),
         )
     else:
         mocker.patch.object(
-            VideoFile, "get_info", return_value=info.model_copy(update={"frames": 0})
+            VideoFile,
+            "_get_stream_info",
+            return_value=info.model_copy(update={"frames": 0}),
         )
     open_spy = mocker.spy(VideoFile, "open")
 
@@ -1489,6 +1491,17 @@ def test_get_frames_uncached_long_window_reopens_with_default_blocks(
         PARTIAL_READ_BLOCK_SIZE,
         None,
     ]
+
+
+def test_get_frames_long_window_after_get_frame_opens_once(video_file, av_open_spy):
+    video = video_file.as_video_file().model_copy(update={"size": 10**12})
+    video.get_frame(100)
+    av_open_spy.opens = 0
+
+    frames = list(video.get_frames(100, 102))
+
+    assert [frame.frame for frame in frames] == [100, 101]
+    assert av_open_spy.opens == 1
 
 
 @pytest.fixture

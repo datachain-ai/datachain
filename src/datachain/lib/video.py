@@ -434,10 +434,14 @@ def _frames_block_size(
     """Small blocks for a short window from mid-file, where read-ahead is wasted."""
     if start == 0 or video.size <= 0:
         return None
-    if (video.get_hash(), video_stream_index, True) not in video._video_info_cache:
+    file_id = video.get_hash()
+    if not any(
+        (file_id, video_stream_index, r) in video._video_info_cache
+        for r in (True, False)
+    ):
         return PARTIAL_READ_BLOCK_SIZE
     try:
-        frames = video.get_info(video_stream_index=video_stream_index).frames
+        frames = video._get_stream_info(video_stream_index=video_stream_index).frames
     except FileError:
         return None
     if _needs_default_blocks(video, start, frames if end is None else end, frames):
