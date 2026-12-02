@@ -1,7 +1,9 @@
+import asyncio
 import json
 import pickle
 import re
 import sys
+import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -10,6 +12,7 @@ from urllib.parse import parse_qs, unquote
 
 import pytest
 from fsspec.asyn import sync
+from fsspec.callbacks import DEFAULT_CALLBACK
 from huggingface_hub import hf_file_system
 from huggingface_hub.hf_file_system import HfFileSystemFile
 from huggingface_hub.utils import HfHubHTTPError
@@ -201,6 +204,7 @@ def hub():
 
 @pytest.fixture
 def client(catalog, hub):
+    catalog.cache.clear()  # it outlives a test
     return HfClient("datasets", {"token": False}, catalog.cache)
 
 
@@ -371,13 +375,17 @@ def test_open_reads_the_listed_commit(client, hub, block_size, path):
 
 
 @pytest.mark.parametrize("version,data", [(OLD, b"old!"), ("", b"newer!")])
-def test_cache_fill_downloads_the_file_at_its_version(client, hub, version, data):
+def test_cache_fill_downloads_the_file_at_one_commit(client, hub, version, data):
     file = File(source=client.uri, path="org/repo@main/a.txt", version=version)
 
     client.put_in_cache(file)
 
     with client.open_object(file) as stream:
         assert stream.read() == data
+    # a branch is read at the commit it points to
+    assert {r.split("/")[5] for r in hub.requests if "/resolve/" in r} == {
+        version or NEW
+    }
 
 
 @pytest.mark.parametrize("version", [OLD, "main"])
@@ -562,6 +570,145 @@ def test_reading_a_gated_file_raises_permission_error(client, hub, block_size):
         client.open_object(file, use_cache=False, block_size=block_size) as stream,
     ):
         stream.read(2)
+
+
+@pytest.mark.parametrize("block_size", [None, 0])
+@pytest.mark.parametrize(
+    "path", ["org/repo@main/a.txt", "org/repo@v1/a.txt", "org/repo/a.txt"]
+)
+def test_open_file_url_uses_explicit_commit_without_folder_metadata(
+    client, hub, path, block_size
+):
+    hub.requests.clear()
+    with client.fs.sync_fs.open(
+        f"datasets/{path}", "rb", block_size=block_size, revision=OLD, size=4
+    ) as stream:
+        assert stream.url() == (
+            f"https://huggingface.co/datasets/org/repo/resolve/{OLD}/a.txt"
+        )
+    assert not [r for r in hub.requests if "/tree/" in r or "/paths-info/" in r]
+
+
+def test_bucket_stream_url_is_the_sdks(catalog, hub):
+    hub.bucket["file"] = b"data"
+    fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
+    with fs.open("buckets/org/bucket/file", "rb", block_size=0) as stream:
+        assert stream.url() == fs.url("buckets/org/bucket/file")
+
+
+def test_download_missing_file_raises_file_not_found(client, hub):
+    file = File(source=client.uri, path="org/repo/missing.txt", size=4, version=OLD)
+    with pytest.raises(FileNotFoundError):
+        client.put_in_cache(file)
+
+
+# an unknown size, and no Content-Length: nothing to compare
+@pytest.mark.parametrize("length,size", [("8", 8), ("8", -1), (None, 8)])
+def test_download_truncated_stream_raises_and_does_not_cache(client, hub, length, size):
+    hub.commit(OLD, {"a.txt": b"01234567"})
+    headers = {"Content-Length": length} if length else {}
+    hub.serve_file = lambda request, body: hub.response([body[:4]], headers=headers)
+    file = File(source=client.uri, path="org/repo/a.txt", size=size, version=OLD)
+
+    with pytest.raises(OSError, match="Expected 8 bytes"):
+        client.put_in_cache(file)
+    assert not client.cache.contains(file)
+
+
+def _interrupted(first: bytes):
+    def chunks():
+        yield first
+        raise RuntimeError("stream interrupted")
+
+    return chunks
+
+
+@pytest.mark.parametrize(
+    "status,retry",
+    [(200, b"01234567"), (206, b"4567"), (200, b"01")],
+    ids=["full", "partial", "full-but-short"],
+)
+def test_download_retry_handles_full_200_and_partial_206(client, hub, status, retry):
+    hub.commit(OLD, {"a.txt": b"01234567"})
+    client.CHUNK_SIZE = 4
+    ranges = []
+
+    def serve(request, body):
+        ranges.append(request.headers.get("range"))
+        if len(ranges) == 1:
+            return hub.response(_interrupted(b"0123"), headers={"Content-Length": "8"})
+        return hub.response([retry], status, {"Content-Length": str(len(retry))})
+
+    hub.serve_file = serve
+    file = File(source=client.uri, path="org/repo/a.txt", size=8, version=OLD)
+    if retry == b"01":
+        with pytest.raises(OSError, match="ended before byte 4"):
+            client.put_in_cache(file)
+        assert not client.cache.contains(file)
+        return
+    client.put_in_cache(file)
+    with client.open_object(file) as f:
+        assert f.read() == b"01234567"
+    assert ranges == [None, "bytes=4-"]
+
+
+def test_download_of_a_branch_file_resumes_on_one_commit(client, hub):
+    hub.commit(OLD, {"a.txt": b"old!1111"}, "main")
+    client.CHUNK_SIZE = 4
+    served = []
+
+    def serve(request, body):
+        served.append(request.url.path)
+        if len(served) == 1:  # main moves on while the commit is read
+            hub.commit(NEW, {"a.txt": b"new!2222"}, "main")
+            return hub.response(_interrupted(body[:4]), headers={"Content-Length": "8"})
+        return None
+
+    hub.serve_file = serve
+    file = File(source=client.uri, path="org/repo/a.txt", size=8)
+
+    client.put_in_cache(file)
+
+    with client.open_object(file) as f:
+        assert f.read() == b"old!1111"
+    assert len(served) == 2
+    assert all(f"/resolve/{OLD}/" in path for path in served)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancellations", [1, 2])
+async def test_cancelled_download_waits_for_stream_cleanup(
+    client, hub, tmp_path, cancellations
+):
+    hub.commit(OLD, {"a.txt": b"chunk1chunk2"})
+    client.CHUNK_SIZE = 6
+    started, release = threading.Event(), threading.Event()
+
+    def chunks():
+        started.set()
+        assert release.wait(2)
+        yield b"chunk1"
+        yield b"chunk2"
+
+    hub.serve_file = lambda request, body: hub.response(
+        chunks, headers={"Content-Length": "12"}
+    )
+    dst = tmp_path / "out"
+    task = asyncio.create_task(
+        client.get_file("hf://datasets/org/repo/a.txt", str(dst), DEFAULT_CALLBACK, OLD)
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        for _ in range(cancellations):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert hub.closed
+    assert dst.read_bytes() == b"chunk1"
 
 
 def test_hf_filesystem_is_pickleable(catalog):
