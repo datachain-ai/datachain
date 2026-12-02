@@ -838,6 +838,17 @@ async def _prefetch_input(
     return row
 
 
+def _pin_archives(
+    pairs: Iterable[tuple[File, File]], pinned: dict[str, tuple["Cache", str]]
+) -> None:
+    """Keep archives until the run ends: a later row may read another member."""
+    for obj, target in pairs:
+        oid = target.get_hash()
+        if target is not obj and obj._catalog and oid not in pinned:
+            cache = obj._catalog.cache
+            pinned[oid] = (cache, cache._retain_prefetched(target))
+
+
 def _prefetch_inputs(
     prepared_inputs: "Iterable[T]",
     prefetch: int = 0,
@@ -876,6 +887,7 @@ def _prefetch_inputs(
         budget = _PrefetchBudget(2 * prefetch + 1, max_bytes, min_rows)
 
     pending: dict[int, _PrefetchedRow] = {}
+    pinned: dict[str, tuple[Cache, str]] = {}
 
     def admitted():
         with safe_closing(prepared_inputs):
@@ -899,9 +911,8 @@ def _prefetch_inputs(
                 item = _PrefetchedRow(row, sizes, [], pairs=pairs)
                 pending[id(item)] = item
                 if remove_prefetched:
-                    # An archive stays until the run ends: a later row may read
-                    # another of its members, and evicting it would download it again.
                     item.retain(targets=[t for obj, t in kept if t is obj])
+                    _pin_archives(kept, pinned)
                 yield item
 
     async def prefetch_row(item: _PrefetchedRow):
@@ -929,6 +940,8 @@ def _prefetch_inputs(
     finally:
         for item in list(pending.values()):
             release(item)
+        for cache, oid in pinned.values():
+            cache._release_prefetched(oid, remove=False)
 
 
 def _get_cache(

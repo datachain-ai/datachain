@@ -1,5 +1,7 @@
 import asyncio
+import io
 import pickle
+import tarfile
 import threading
 import time
 from collections.abc import Iterator
@@ -19,6 +21,7 @@ from datachain.lib.data_model import DataModel
 from datachain.lib.file import File, FileError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.tar import build_tar_member
 from datachain.lib.udf import (
     PREFETCH_FILE_WORKERS,
     JsonSerializationError,
@@ -945,6 +948,33 @@ def test_archive_prefetch_max_size_and_remove_error_in_udf(
     assert res == [10]
     assert downloads == 1
     assert "Failed to remove prefetched item" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "settings", [{}, {"prefetch": 1}], ids=["default", "prefetch-1"]
+)
+def test_archive_read_as_a_file_stays_for_its_members(
+    test_session, tmp_path, small_tar_member_data, settings
+):
+    data, raw = small_tar_member_data
+    (tmp_path / "shard.tar").write_bytes(raw)
+    shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        member = build_tar_member(shard, tar.getmember("member.bin"))
+
+    def read(file: File) -> int:
+        size = len(file.read())
+        # a second download of the shard would fail
+        (tmp_path / "shard.tar").unlink(missing_ok=True)
+        return size
+
+    res = (
+        dc.read_values(file=[member, shard, member], session=test_session)
+        .settings(**settings)
+        .map(size=read, output=int)
+        .to_values("size")
+    )
+    assert res == [len(data), len(raw), len(data)]
 
 
 @pytest.mark.parametrize("prefetch,batch_size", [(4, 1), (16, 32), (2, 4)])

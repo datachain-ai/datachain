@@ -102,17 +102,22 @@ class Cache:  # noqa: PLW1641
             self._prefetch_refs[oid] = self._prefetch_refs.get(oid, 0) + 1
         return oid
 
-    def _release_prefetched(self, oid: str, file: "File | None" = None) -> None:
+    def _release_prefetched(
+        self, oid: str, file: "File | None" = None, remove: bool = True
+    ) -> None:
+        # Delete under the lock, so a new owner can't retain a file being deleted.
         with self._prefetch_lock:
             users = self._prefetch_refs[oid]
             if users > 1:
                 self._prefetch_refs[oid] = users - 1
                 return
             del self._prefetch_refs[oid]
-        if file is not None:
-            self.remove(file)
-        else:
-            self._remove(oid)
+            if not remove:
+                return
+            if file is not None:
+                self.remove(file)
+            else:
+                self._remove(oid)
 
     def __eq__(self, other) -> bool:
         return self.odb == other.odb
