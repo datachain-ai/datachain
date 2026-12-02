@@ -59,7 +59,7 @@ from datachain.error import (
 from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
-from datachain.lib.data_model import NULLABLE_SCALARS
+from datachain.lib.data_model import NULLABLE_SCALARS, TYPE_TAG_FIELD, union_layout
 from datachain.lib.file import File
 from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
@@ -339,6 +339,42 @@ class DeltaSpec:
         return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
 
 
+def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
+    """Defaults for new File fields, preserving optional/union presence."""
+    cols = []
+
+    def walk(tree: dict[str, Any], prefix: list[str], presence: KeyPresence) -> None:
+        for field, (type_, subtree) in tree.items():
+            path = [*prefix, *field.split(".")]
+            name = DEFAULT_DELIMITER.join(path)
+            if subtree is not None:
+                layout = union_layout(type_)
+                tag = f"{name}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+                if layout is not None and layout.use_slots:
+                    for arm, (_, arm_tree) in subtree.items():
+                        if arm_tree is not None:
+                            walk(arm_tree, [*path, arm], (tag, arm))
+                else:
+                    walk(subtree, path, (tag, None) if layout else presence)
+                continue
+            if len(path) < 2 or field not in File._ADDED_COLUMNS or name in table.c:
+                continue
+            parent = DEFAULT_DELIMITER.join(path[:-1]) + DEFAULT_DELIMITER
+            if not any(column.name.startswith(parent) for column in table.c):
+                continue
+            sql_type = File._datachain_column_types[field]()
+            value: Any = sa.literal(File._ADDED_COLUMNS[field])
+            if presence is not None:
+                value = sa.case(
+                    (_key_present(table.c, presence), value), else_=sa.null()
+                )
+                sql_type = SQLType.as_nullable(sql_type)
+            cols.append(sa.type_coerce(value, sql_type).label(name))
+
+    walk(signals.tree, [], None)
+    return cols
+
+
 @frozen
 class QueryStep:
     """A query that returns all rows from specific dataset version"""
@@ -359,21 +395,9 @@ class QueryStep:
         schema = self.dataset.get_version(self.dataset_version).feature_schema
         if not schema and is_listing_dataset(self.dataset.name):
             schema = SignalSchema({"file": File}).serialize()
-        cols = []
-        signals = SignalSchema.deserialize(schema).db_signals() if schema else []
-        for name in signals:
-            assert isinstance(name, str)
-            prefix, _, field = name.rpartition("__")
-            path = table.c.get(f"{prefix}__path")
-            if name in table.c or field not in File._ADDED_COLUMNS or path is None:
-                continue
-            sql_type = File._datachain_column_types[field]()
-            value: Any = sa.literal(File._ADDED_COLUMNS[field])
-            if getattr(path.type, "dc_nullable", False):
-                value = sa.case((path.is_(None), sa.null()), else_=value)
-                sql_type = SQLType.as_nullable(sql_type)
-            cols.append(sa.type_coerce(value, sql_type).label(name))
-        return cols
+        return _added_file_columns(
+            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
+        )
 
     def _step_result(
         self, table: "Table", alias_name: str | None = None
@@ -607,6 +631,7 @@ class UDFStep(Step, ABC):
     workers: bool | int = False
     min_task_size: int | None = None
     batch_size: int | None = None
+    input_schema: SignalSchema | None = attrs.field(default=None, kw_only=True)
 
     @property
     def is_single_partition_aggregator(self) -> bool:
@@ -669,6 +694,19 @@ class UDFStep(Step, ABC):
                     f"Unexpected column '{table_col.name}' in input table"
                 )
 
+        if self.input_schema is not None and any(
+            name not in table.c for name in orig_col_types
+        ):
+            added = [
+                col
+                for col in _added_file_columns(table, self.input_schema)
+                if col.name in orig_col_types
+            ]
+            if added:
+                projected = (
+                    sa.select(*select_columns, *added).select_from(table).subquery()
+                )
+                return sqlalchemy.select(*projected.c)
         return sqlalchemy.select(*select_columns).select_from(table)
 
     @abstractmethod
@@ -3137,6 +3175,7 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
     ) -> "Self":
         """
         Adds one or more signals based on the results from the provided UDF.
@@ -3163,6 +3202,7 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query
@@ -3196,6 +3236,7 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
     ) -> "Self":
         query = self.clone()
         steps = query.steps
@@ -3210,6 +3251,7 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query
