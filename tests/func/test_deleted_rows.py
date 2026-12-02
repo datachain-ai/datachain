@@ -178,9 +178,7 @@ def _write_history(root, phases):
         time.sleep(1.1)
 
 
-@pytest.mark.parametrize(
-    "cloud_type,version_aware", [("s3", True), ("gs", True)], indirect=True
-)
+@pytest.mark.parametrize("cloud_type,version_aware", [("s3", True)], indirect=True)
 def test_changes_since_a_cutoff(cloud_test_catalog, cloud_prefix):
     ctc = cloud_test_catalog
     prefix = cloud_prefix
@@ -315,11 +313,61 @@ def test_all_versions_read_a_noncurrent_null_version(cloud_test_catalog, cloud_p
 
 
 @skip_if_not_sqlite
-def test_copy_dataset_refuses_rows_for_deleted_objects(history, tmp_path):
+@pytest.mark.parametrize("use_symlinks", [False, True])
+def test_copy_dataset_refuses_rows_for_deleted_objects(history, tmp_path, use_symlinks):
     saved = history.filter(dc.C("file.is_deleted")).save("deleted")
+    (tmp_path / "b.txt").write_text("recreated")
 
     with pytest.raises(FileError, match="object was deleted"):
-        history.session.catalog.cp([f"ds://{saved.name}"], str(tmp_path / "out"))
+        history.session.catalog.cp(
+            [f"ds://{saved.name}"],
+            str(tmp_path / "out"),
+            client_config={"use_symlinks": use_symlinks},
+        )
+
+
+@pytest.mark.parametrize("operation", ["open", "download", "save"])
+def test_deleted_object_cannot_use_cached_bytes(history, tmp_path, operation):
+    (row,) = history.filter(dc.C("file.is_deleted")).to_values("file")
+    catalog = history.session.catalog
+    catalog.cache.store_data(row, b"cached")
+    client = catalog.get_client(row.source)
+    with pytest.raises(FileError, match="object was deleted"):
+        if operation == "open":
+            client.open_object(row)
+        elif operation == "download":
+            client.download(row)
+        else:
+            row.save(str(tmp_path / "out.bin"))
+
+
+def test_local_video_input_refuses_deleted_file(source):
+    from datachain.lib.file import VideoFile
+    from datachain.lib.video import _local_video_input
+
+    video = VideoFile(source=source, path="a.txt", is_deleted=True)
+    with (
+        pytest.raises(FileError, match="object was deleted"),
+        _local_video_input(video),
+    ):
+        pytest.fail("a deleted file has no local video input")
+
+
+@pytest.mark.parametrize("prefetch", [0, 2])
+def test_partial_parquet_read_rejects_deleted_file_without_remote_io(
+    test_session, mocker, prefetch
+):
+    row = File(source="s3://bucket", path="deleted.parquet", is_deleted=True)
+    chain = dc.read_values(file=[row], session=test_session).settings(prefetch=prefetch)
+    client = mocker.Mock()
+    client.open_object.side_effect = AssertionError(
+        "deleted objects must not perform I/O"
+    )
+    mocker.patch.object(test_session.catalog, "get_client", return_value=client)
+    with pytest.raises(FileError, match="object was deleted"):
+        chain.parse_tabular(
+            format="parquet", columns=["x"], output={"x": int}
+        ).to_list()
 
 
 @pytest.mark.parametrize(

@@ -133,10 +133,11 @@ def read_storage(
 
         - A row for a deleted object has ``is_deleted`` True, ``size`` 0, an
           empty ``etag`` and ``is_latest`` False; ``version`` and
-          ``last_modified`` identify the delete. Opening it raises an error.
+          ``last_modified`` describe the delete. Opening it raises an error.
         - Only the history the storage retains appears.
-        - Azure keeps no delete time: its rows for deleted objects carry
-          ``last_modified`` epoch 0.
+        - GCS and Azure report one deleted row only while no current version
+          remains. GCS uses the latest retained version's archive time; it can
+          precede the final deletion if versions were removed. Azure uses epoch 0.
         - A URI naming a single object returns only its current version.
         - ``delta`` is not supported.
 

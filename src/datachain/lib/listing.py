@@ -611,7 +611,8 @@ def rows_digest(rows: Iterable[tuple], with_etag: bool) -> int:
     for row in rows:
         source, path, size, version, etag, is_latest, modified, _, md5, deleted = row
         if version in ("", "null"):
-            version = str(modified) if deleted else etag
+            identity = str(modified) if deleted else etag
+            version = f"null\0{identity}" if version == "null" else identity
         key = f"{source}\0{path}\0{version}\0{size}\0{is_latest:d}"
         if md5:
             key += f"\0{md5}"

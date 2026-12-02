@@ -527,14 +527,14 @@ def _gen(name, generation, created, deleted=None, updated=None):
     return item
 
 
-def test_file_row_dates_a_noncurrent_generation_by_its_creation():
+def test_file_row_preserves_noncurrent_metadata_update_time():
     client = _make_client()
     client._fs.version_aware = True
 
     live = client._file_row(_gen("a", 2, 2, updated=9))
     noncurrent = client._file_row(_gen("a", 1, 1, deleted=2, updated=9))
 
-    assert (live.last_modified.second, noncurrent.last_modified.second) == (9, 1)
+    assert (live.last_modified.second, noncurrent.last_modified.second) == (9, 9)
 
 
 def test_rows_for_deleted_objects_from_generations_across_pages():
@@ -562,18 +562,17 @@ def test_rows_for_deleted_objects_from_generations_across_pages():
     ]
 
     assert [page.last for page in pages] == ["a", "b"]
-    assert [len(page.rows) for page in pages] == [0, 6]  # a's last generation waits
+    assert [len(page.rows) for page in pages] == [1, 4]
     assert rows == [
         ("a", "1", False, 1),
-        ("a", "2", False, 2),
-        ("a", "deleted:2", True, 3),
+        ("a", "2", False, 9),
         ("a", "3", False, 4),
         ("a", "deleted:3", True, 5),
         ("b", "9", False, 1),
     ]
 
 
-def test_held_generation_is_the_oldest_of_its_page():
+def test_live_generation_prevents_deleted_row_across_pages():
     client = _make_client()
     client._fs.version_aware = True
     client._fs._call = AsyncMock(
@@ -587,7 +586,44 @@ def test_held_generation_is_the_oldest_of_its_page():
     pages = sync(get_loop(), listing_pages, client)
 
     rows = [(r.path, r.version, r.is_deleted) for page in pages for r in page.rows]
-    assert rows == [("a", "1", False), ("a", "2", False), ("b", "3", False)]
+    assert sorted(rows) == [("a", "1", False), ("a", "2", False), ("b", "3", False)]
+
+
+@pytest.mark.parametrize(
+    "items,expected",
+    [
+        ([_gen("a", 1, 1, 2), _gen("a", 3, 3)], []),
+        ([_gen("a", 10, 2, 3), _gen("a", 20, 3), _gen("a", 30, 1, 2)], []),
+        ([_gen("a", 10, 4, 5), _gen("a", 30, 1, 2)], [("deleted:10", 5)]),
+    ],
+)
+def test_deleted_fact_does_not_assume_complete_or_chronological_generations(
+    items, expected
+):
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(return_value={"items": items})
+    pages = sync(get_loop(), listing_pages, client)
+    assert [
+        (row.version, row.last_modified.second)
+        for page in pages
+        for row in page.rows
+        if row.is_deleted
+    ] == expected
+
+
+def test_live_generation_after_empty_page_prevents_deleted_row():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        side_effect=[
+            {"items": [_gen("a", 1, 1, 2)], "nextPageToken": "one"},
+            {"items": [], "nextPageToken": "two"},
+            {"items": [_gen("a", 3, 3)]},
+        ]
+    )
+    pages = sync(get_loop(), listing_pages, client)
+    assert not any(row.is_deleted for page in pages for row in page.rows)
 
 
 def test_page_past_hi_holds_no_generation():
@@ -639,9 +675,10 @@ def _random_generations(rng):
                 deleted = rng.random() < 0.5 or i == count - 1
                 item["timeDeleted"] = (t0 + timedelta(seconds=t)).isoformat()
                 if deleted:
-                    deletes.append((name, f"deleted:{generation}"))
                     t += 1  # the next generation comes later
             items.append(item)
+        if items[-1].get("timeDeleted"):
+            deletes.append((name, f"deleted:{generation}"))
     return items, deletes
 
 

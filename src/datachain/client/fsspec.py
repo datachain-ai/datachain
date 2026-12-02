@@ -460,6 +460,7 @@ class Client(ABC):
         progress_bar: tqdm,
         force: bool = False,
     ) -> None:
+        file._raise_if_deleted()
         if os.path.exists(dst):
             if force:
                 os.remove(dst)
@@ -492,6 +493,7 @@ class Client(ABC):
         fetches only the bytes asked for, for callers like pyarrow that read a
         few ranges.
         """
+        file._raise_if_deleted()
         if use_cache and (cache_path := self.cache.get_path(file)):
             return open(cache_path, mode="rb")
         assert not file.location
@@ -626,6 +628,7 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._download, file, callback=callback))
 
     async def _download(self, file: "File", *, callback: "Callback" = None) -> None:
+        file._raise_if_deleted()
         if self.cache.contains(file):
             # Already in cache, so there's nothing to do.
             return

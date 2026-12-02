@@ -10,6 +10,7 @@ from gcsfs import GCSFileSystem
 from gcsfs.retry import HttpError
 
 from datachain.lib.file import File, FileRow
+from datachain.utils import TIME_ZERO
 
 from .fsspec import BucketStatus, RangeListedClient
 from .ranges import Keep, Page
@@ -36,7 +37,7 @@ class GCSClient(RangeListedClient):
     PINNED_VERSION_IS_IMMUTABLE = True
     # the fields a listing asks for: GCS sends every field otherwise
     LIST_FIELDS = (
-        "items(name,size,generation,etag,md5Hash,timeCreated,timeDeleted,updated),"
+        "items(name,size,generation,etag,md5Hash,timeDeleted,updated),"
         "nextPageToken,prefixes"
     )
 
@@ -251,7 +252,7 @@ class GCSClient(RangeListedClient):
         delimiter: str = "",
     ) -> Page:
         versions = self._is_version_aware()
-        page_token, held = token if versions and token is not None else (token, None)
+        page_token, key = token if versions and token is not None else (token, None)
         page = await self.fs._call(
             "GET",
             "b/{}/o",
@@ -272,22 +273,12 @@ class GCSClient(RangeListedClient):
         # folders past a delimiter: listed past, though they make no rows
         keys = [d["name"] for d in items] + page.get("prefixes", [])
         last = max(keys, default=None)
-        next_token = page.get("nextPageToken")
+        next_token = page.get("nextPageToken") or None
         kept = [d for d in items if keep(d["name"])]
         if versions:
-            # fake-gcs-server lists the current generation before older ones
-            kept = sorted(
-                ([held] if held else []) + kept,
-                key=lambda d: (d["name"], int(d["generation"])),
-            )
-            # a generation's delete time depends on the next generation of its
-            # key: hold the last one for the range's next page, if it reads one
-            more = next_token is not None and (
-                last is None or hi is None or keep.order(last) <= keep.hi_key
-            )
-            held = kept[-1] if more and kept else None
-            rows = self._rows(kept, held)
-            next_token = None if next_token is None else (next_token, held)
+            open_key = (last or (key[0] if key else None)) if next_token else None
+            rows, key = self._with_deleted(kept, key, open_key)
+            next_token = None if next_token is None else (next_token, key)
         else:
             rows = [self._file_row(d) for d in kept]
         return Page(
@@ -300,44 +291,41 @@ class GCSClient(RangeListedClient):
             keep.in_order,
         )
 
-    def _rows(
-        self, items: list[dict[str, Any]], held: dict[str, Any] | None
-    ) -> list[tuple]:
-        """Rows of ``items`` with rows for deleted objects; ``held`` waits for
-        the next page."""
+    def _with_deleted(
+        self, items: list[dict[str, Any]], key: tuple | None, last: str | None
+    ) -> tuple[list[Any], tuple | None]:
+        """Carry live-version presence and the latest retained archive time
+        across pages. Emit one deleted row only if no live version remains."""
         rows = []
-        for i, d in enumerate(items):
-            if d is held:
-                continue
-            rows.append(self._file_row(d))
-            after = items[i + 1] if i + 1 < len(items) else None
-            if deleted_at := self._deleted_at(d, after):
-                version = f"deleted:{d['generation']}"
-                rows.append(self._deleted_row(d["name"], version, deleted_at))
-        return rows
+        for item in items:
+            if key is not None and key[0] != item["name"]:
+                rows.extend(self._deleted_row_of(key))
+                key = None
+            row = self._file_row(item)
+            archived = (
+                self.parse_timestamp(item["timeDeleted"])
+                if item.get("timeDeleted")
+                else TIME_ZERO
+            )
+            path, current, newest = key or (row.path, False, (TIME_ZERO, ""))
+            key = (path, current or row.is_latest, max(newest, (archived, row.version)))
+            rows.append(row)
+        if key is not None and key[0] != last:
+            rows.extend(self._deleted_row_of(key))
+            key = None
+        return rows, key
 
-    def _deleted_at(
-        self, d: dict[str, Any], after: dict[str, Any] | None
-    ) -> datetime | None:
-        """When generation ``d`` was deleted; None while it is live or after the
-        next generation replaced it (an overwrite)."""
-        if not (deleted := d.get("timeDeleted")):
-            return None
-        deleted_at = self.parse_timestamp(deleted)
-        replaced = (
-            after is not None
-            and after["name"] == d["name"]
-            and self.parse_timestamp(after["timeCreated"]) <= deleted_at
+    def _deleted_row_of(self, key: tuple) -> list[Any]:
+        path, current, (archived, version) = key
+        return (
+            [] if current else [self._deleted_row(path, f"deleted:{version}", archived)]
         )
-        return None if replaced else deleted_at
 
     @staticmethod
     def _decode_md5(md5_hash: str | None) -> str:
         return base64.b64decode(md5_hash).hex() if md5_hash else ""
 
-    def _file_row(self, d: dict[str, Any]) -> tuple:
-        # ``updated`` of a noncurrent generation can come after its delete
-        modified = d["timeCreated"] if d.get("timeDeleted") else d["updated"]
+    def _file_row(self, d: dict[str, Any]) -> FileRow:
         return FileRow(
             self.uri,
             d["name"],
@@ -345,7 +333,7 @@ class GCSClient(RangeListedClient):
             d.get("generation", "") if self._is_version_aware() else "",
             d.get("etag", ""),
             not d.get("timeDeleted"),
-            self.parse_timestamp(modified),
+            self.parse_timestamp(d["updated"]),
             md5=self._decode_md5(d.get("md5Hash")),
         )
 

@@ -800,6 +800,7 @@ class File(DataModel):
         """
         if self._catalog is None:
             raise RuntimeError("Cannot save file: catalog is not set")
+        self._raise_if_deleted()
 
         destination = stringify_path(destination)
         client, rel_path = self._resolve_destination(destination, client_config)

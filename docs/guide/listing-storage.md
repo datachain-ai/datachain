@@ -48,6 +48,8 @@ On a bucket with versioning enabled (S3, GCS, Azure), `list_storage()` and `read
 
 For rows for deleted objects, `file.is_deleted` is `True`; use `C("file.is_deleted")` to filter them in a query.
 
+S3 returns retained delete markers. GCS and Azure report a deleted object only while no current version remains. GCS uses the latest available archive time, which can precede the final deletion if versions were removed; Azure uses epoch 0.
+
 ```python
 total = sum(
     f.size for f in dc.list_storage("s3://versioned-bucket/data/", versions=False)
