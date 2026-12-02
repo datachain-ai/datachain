@@ -15,7 +15,7 @@ from datachain.lib.file import File, FileRow
 from datachain.lib.listing import get_listing
 from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema
-from datachain.query.dataset import DatasetQuery
+from datachain.query.dataset import DatasetQuery, QueryStep
 from datachain.query.session import Session
 
 
@@ -26,6 +26,124 @@ def _read_listing(session, uri, versions):
     query.resolve_listing()
     schema = SignalSchema({"sys": dc.Sys, "file": File})
     return DataChain(query, Settings(), schema).to_values("file")
+
+
+@pytest.fixture
+def mocked_history_listing(monkeypatch):
+    from datachain.client.s3 import ClientS3
+
+    state = {"complete": False, "scans": 0}
+
+    async def scan(self, *args, **kwargs):
+        state["scans"] += 1
+        self._versions_complete = state["complete"]
+        if self.fs_kwargs.get(self._REQUIRE_VERSIONS) and not state["complete"]:
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectVersions")
+        yield [FileRow(self.uri, state.get("path", "key"), 1, "", "etag")]
+
+    monkeypatch.setattr(ClientS3, "scandir", scan)
+    return state
+
+
+def test_all_reuses_only_verified_history_without_changing_data_identity(
+    test_session, mocked_history_listing
+):
+    uri = "s3://history/"
+
+    def read(versions=True, update=False):
+        return dc.read_storage(
+            uri, versions=versions, update=update, anon=True, session=test_session
+        )
+
+    before = read(update=True)
+    assert before.to_values("file.path") == ["key"]
+    name, _, _, _ = get_listing(uri, test_session)
+    ns = test_session.catalog.metastore.system_namespace_name
+    project = test_session.catalog.metastore.listing_project_name
+
+    def version():
+        ds = test_session.catalog.get_dataset(
+            name, namespace_name=ns, project_name=project, versions=None
+        )
+        return ds, ds.get_version(ds.latest_version)
+
+    old_ds, old_ver = version()
+    before_hash = QueryStep(test_session.catalog, old_ds, old_ver.version).hash()
+    scans = mocked_history_listing["scans"]
+    with pytest.raises(ValueError, match="update=True"):
+        read("all").to_values("file.path")
+    assert mocked_history_listing["scans"] == scans
+
+    mocked_history_listing["complete"] = True
+    verified = read("all", update=True)
+    assert verified.to_values("file.path") == ["key"]
+    new_ds, new_ver = version()
+    assert new_ds.latest_version == old_ds.latest_version
+    assert new_ver.uuid == old_ver.uuid
+    assert (
+        QueryStep(test_session.catalog, new_ds, new_ver.version).hash() == before_hash
+    )
+    assert new_ver.content_hash.endswith(listing_lib.VERSIONS_COMPLETE)
+    scans = mocked_history_listing["scans"]
+    assert read("all").to_values("file.path") == ["key"]
+    assert mocked_history_listing["scans"] == scans
+
+    mocked_history_listing["complete"] = False
+    assert read(update=True).to_values("file.path") == ["key"]
+    with pytest.raises(ValueError, match="update=True"):
+        read("all").to_values("file.path")
+
+
+def test_all_failure_does_not_mutate_config_or_disable_normal_fallback(
+    test_session, mocked_history_listing
+):
+    config = {"anon": True}
+    test_session.catalog.client_config = config
+    with pytest.raises(ClientError, match="AccessDenied"):
+        dc.list_storage(
+            "s3://history/", versions="all", session=test_session, anon=True
+        ).to_list()
+    assert config == {"anon": True}
+    assert test_session.catalog.client_config is config
+    assert [
+        row.path
+        for row in dc.list_storage("s3://history/", session=test_session, anon=True)
+    ] == ["key"]
+
+
+def test_refreshed_verified_prefix_wins_over_newer_unverified_parent(
+    test_session, mocked_history_listing
+):
+    state = mocked_history_listing
+    state.update(complete=True, path="sub/key")
+
+    def read(uri, versions=True, update=False):
+        return dc.read_storage(
+            uri, versions=versions, update=update, session=test_session, anon=True
+        ).to_values("file.path")
+
+    assert read("s3://history/sub/", update=True) == ["sub/key"]
+    state["complete"] = False
+    assert read("s3://history/", update=True) == ["sub/key"]
+    with pytest.raises(ValueError, match="update=True"):
+        read("s3://history/sub/", "all")
+    state["complete"] = True
+    assert read("s3://history/sub/", "all", update=True) == ["sub/key"]
+    scans = state["scans"]
+    assert read("s3://history/sub/", "all") == ["sub/key"]
+    assert state["scans"] == scans
+
+
+@pytest.mark.parametrize("uri", ["s3://history/", "gs://history/", "az://history/"])
+def test_all_rejects_disabled_version_listing(uri, test_session):
+    with pytest.raises(ValueError, match="version_aware=True"):
+        dc.read_storage(
+            uri,
+            versions="all",
+            anon=True,
+            session=test_session,
+            client_config={"version_aware": False},
+        )
 
 
 @pytest.mark.parametrize("versions", [False, True])
@@ -42,6 +160,35 @@ def test_listing_rows_match_saved_listing(cloud_test_catalog, versions):
     assert sorted(flatten(f) for f in chain.to_values("file")) == [
         r for r in rows if r.is_latest
     ]
+
+
+@pytest.mark.parametrize(
+    "cloud_type,version_aware", [("s3", True), ("gs", True)], indirect=True
+)
+@pytest.mark.parametrize(
+    "suffix,recursive", [("/", True), ("/", False), ("/*", True), ("/sub/", True)]
+)
+def test_listing_all_versions_matches_read_and_save(
+    cloud_test_catalog, cloud_prefix, suffix, recursive
+):
+    ctc = cloud_test_catalog
+    for folder in ("", "sub/"):
+        live = ctc.src / cloud_prefix / f"{folder}a"
+        live.write_text("before")
+        live.write_text("after")
+        deleted = ctc.src / cloud_prefix / f"{folder}b"
+        deleted.write_text("deleted")
+        deleted.unlink()
+    uri = f"{ctc.src_uri}/{cloud_prefix}{suffix}"
+    kwargs = {"versions": "all", "recursive": recursive, "session": ctc.session}
+    files = dc.read_storage(uri, **kwargs).to_values("file")
+    expected = sorted(flatten(file) for file in files)
+    listing = dc.list_storage(uri, **kwargs)
+
+    assert any(file.is_deleted for file in files)
+    assert len(files) > len({file.path for file in files})
+    assert sorted(listing.to_list()) == expected
+    assert sorted(flatten(f) for f in listing.save().to_values("file")) == expected
 
 
 @pytest.mark.parametrize("versions", [False, True])
@@ -284,8 +431,8 @@ def test_listing_save_stores_every_version(cloud_test_catalog_upload):
     File.upload(b"v1", f"{uri}a.txt", ctc.catalog)
     File.upload(b"v2", f"{uri}a.txt", ctc.catalog)
 
-    rows = sorted(dc.list_storage(uri, versions=True, session=ctc.session))
-    saved = dc.list_storage(uri, versions=True, session=ctc.session).save()
+    rows = sorted(dc.list_storage(uri, session=ctc.session))
+    saved = dc.list_storage(uri, session=ctc.session).save()
     snapshot = sorted(
         FileRow(*flatten(f)) for f in _read_listing(ctc.session, uri, True)
     )

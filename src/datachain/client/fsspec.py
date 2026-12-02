@@ -82,6 +82,7 @@ _CLIENTS = {
 
 
 class Client(ABC):
+    _REQUIRE_VERSIONS = "_datachain_require_versions"
     MAX_THREADS = multiprocessing.cpu_count()
     FS_CLASS: ClassVar[type["AbstractFileSystem"]]
     PREFIX: ClassVar[str]
@@ -248,7 +249,9 @@ class Client(ABC):
     @property
     def fs(self) -> "AbstractFileSystem":
         if not self._fs:
-            self._fs = self.create_fs(**self.fs_kwargs)
+            kwargs = self.fs_kwargs.copy()
+            kwargs.pop(self._REQUIRE_VERSIONS, None)
+            self._fs = self.create_fs(**kwargs)
         return self._fs
 
     def url(
@@ -403,6 +406,14 @@ class Client(ABC):
     def _is_version_aware(self) -> bool:
         return getattr(self.fs, "version_aware", False)
 
+    def _deleted_row(self, path: str, version: str, last_modified: datetime) -> tuple:
+        """A row for a deleted object: ``path`` was deleted at ``last_modified``."""
+        from datachain.lib.file import FileRow
+
+        return FileRow(
+            self.uri, path, 0, version, "", False, last_modified, is_deleted=True
+        )
+
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         if version_id:
             return {"version_id": version_id}
@@ -452,6 +463,7 @@ class Client(ABC):
         progress_bar: tqdm,
         force: bool = False,
     ) -> None:
+        file._raise_if_deleted()
         if os.path.exists(dst):
             if force:
                 os.remove(dst)
@@ -484,6 +496,7 @@ class Client(ABC):
         fetches only the bytes asked for, for callers like pyarrow that read a
         few ranges.
         """
+        file._raise_if_deleted()
         if use_cache and (cache_path := self.cache.get_path(file)):
             return open(cache_path, mode="rb")
         assert not file.location
@@ -618,6 +631,7 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._download, file, callback=callback))
 
     async def _download(self, file: "File", *, callback: "Callback" = None) -> None:
+        file._raise_if_deleted()
         if self.cache.contains(file):
             # Already in cache, so there's nothing to do.
             return
@@ -627,6 +641,7 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._put_in_cache, file, callback=callback))
 
     async def _put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
+        file._raise_if_deleted()
         assert not file.location
         await self._check_unchanged(file)
         await self.cache.download(file, self, callback=callback)

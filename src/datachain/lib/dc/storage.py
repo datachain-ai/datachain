@@ -16,6 +16,7 @@ from datachain.lib.dc.storage_pattern import (
     storage_sources,
 )
 from datachain.lib.file import File, FileRow, FileType, get_file_type
+from datachain.lib.listing import Versions
 from datachain.lib.storage_config import client_configs, session_for
 from datachain.query import Session
 
@@ -38,6 +39,16 @@ if TYPE_CHECKING:
     from .datachain import DataChain
 
 
+def _normalize_versions(versions: object) -> Versions:
+    if versions is None:
+        return False
+    if isinstance(versions, bool):
+        return versions
+    if versions == "all":
+        return "all"
+    raise ValueError(f"versions must be True, False, None or 'all', got {versions!r}")
+
+
 def read_storage(
     uri: str | os.PathLike[str] | list[str] | list[os.PathLike[str]],
     *,
@@ -48,7 +59,7 @@ def read_storage(
     recursive: bool | None = True,
     update: bool = False,
     anon: bool | None = None,
-    versions: bool = True,
+    versions: Versions | None = True,
     delta: bool | None = False,
     delta_on: str | Sequence[str] | None = DEFAULT_DELTA_ON,
     delta_result_on: str | Sequence[str] | None = None,
@@ -61,8 +72,9 @@ def read_storage(
 
     A saved listing of the URI, or of a prefix above it, younger than 4 hours
     is reused; otherwise the storage is listed and saved, as
-    `dc.list_storage(uri).save()` does. The chain holds current objects. To list a
-    storage without saving it, use `dc.list_storage()`.
+    `dc.list_storage(uri).save()` does. By default the chain holds current objects;
+    `versions="all"` includes retained versions and rows for deleted objects.
+    To list storage without saving it, use `dc.list_storage()`.
 
     Parameters:
         uri: Storage path(s) or URI(s). Can be a local path or start with a
@@ -79,10 +91,10 @@ def read_storage(
         update: list the storage again instead of reusing a saved listing.
             Default is False.
         anon: If True, we will treat cloud bucket as public one.
-        versions: The chain holds current files either way: old versions are
-            not included. If True, the default, on a versioned bucket each file
-            carries its version id, and the saved listing keeps old versions
-            too. If False, no version ids, and the listing is faster.
+        versions: If False, list only current objects, without versions.
+            If True, list every version and return the latest ones. If "all",
+            return retained versions and rows for deleted objects (see Notes),
+            from the same saved listing as True. None is equivalent to False.
         client_config: Optional client configuration for the storage client.
             Replaces the session's.
         delta: If True, only process new or changed files instead of reprocessing
@@ -116,6 +128,21 @@ def read_storage(
     Returns:
         DataChain: A DataChain object containing the file information.
 
+    Notes:
+        With ``versions="all"``:
+
+        - A row for a deleted object has ``is_deleted`` True, ``size`` 0, an
+          empty ``etag`` and ``is_latest`` False; ``version`` and
+          ``last_modified`` describe the delete. Opening it raises an error.
+        - Only the history the storage retains appears.
+        - S3 requires access to version history. Refresh an older or unverified
+          cached listing with ``update=True`` before using ``versions="all"``.
+        - GCS and Azure report one deleted row only while no current version
+          remains. GCS uses the latest retained version's archive time; it can
+          precede the final deletion if versions were removed. Azure uses epoch 0.
+        - A URI naming a single object returns only its current version.
+        - ``delta`` is not supported.
+
     Examples:
         Simple call from s3:
         ```python
@@ -148,6 +175,12 @@ def read_storage(
         dc.read_storage("s3://my-bucket/my-dir", versions=False)
         ```
 
+        Every version and every delete of a versioned bucket:
+        ```python
+        history = dc.read_storage("s3://my-bucket/my-dir", versions="all")
+        deleted = history.filter(dc.C("file.is_deleted"))
+        ```
+
         With AWS S3-compatible storage:
         ```python
         dc.read_storage(
@@ -159,8 +192,11 @@ def read_storage(
     uris = uri if isinstance(uri, (list, tuple)) else [uri]
     if not uris:
         raise ValueError("No URIs provided")
+    versions = _normalize_versions(versions)
+    if versions == "all" and delta:
+        raise ValueError("delta is not supported with versions='all'")
     session_config, client_config = client_configs(
-        uris, session, anon, client_config, versions, in_memory
+        uris, session, anon, client_config, bool(versions), in_memory
     )
     delta_on, delta_compare, compare_md5 = _delta_keys(
         uris, client_config, delta_on, delta_compare, delta_result_on
@@ -211,7 +247,7 @@ def _read_storage(
     in_memory: bool = False,
     recursive: bool | None = True,
     update: bool = False,
-    versions: bool = True,
+    versions: Versions = True,
     delta: bool | None = False,
     delta_on: str | Sequence[str] | None = None,
     delta_result_on: str | Sequence[str] | None = None,
@@ -222,6 +258,7 @@ def _read_storage(
 ) -> "DataChain":
     from .records import read_records
 
+    client_config = _listing_config(uris, client_config, versions)
     file_type = get_file_type(type)
     cache = session.catalog.cache
     chains = []
@@ -256,7 +293,11 @@ def _read_storage(
             continue
 
         chains.append(
-            listing_lib.select_paths(dc, path_filter(list_path, patterns, recursive))
+            listing_lib.select_paths(
+                dc,
+                path_filter(list_path, patterns, recursive),
+                latest=versions != "all",
+            )
         )
 
     storage_chain = None if not chains else reduce(lambda x, y: x.union(y), chains)
@@ -284,7 +325,7 @@ def list_storage(
     uri: str | os.PathLike[str] | list[str] | list[os.PathLike[str]],
     *,
     recursive: bool | None = True,
-    versions: bool = True,
+    versions: Versions | None = True,
     anon: bool | None = None,
     client_config: dict | None = None,
     session: Session | None = None,
@@ -305,9 +346,10 @@ def list_storage(
         uri: Storage URI(s), as in `read_storage`: buckets, folders or files,
             with glob patterns (`*`, `**`, `?`, `{a,b}`, `{1..9}`).
         recursive: If False, list only the files directly in the folder.
-        versions: As in `read_storage`, the rows are current files. If True,
-            the default, on a versioned bucket they carry their version id. If
-            False, they don't, and the listing is faster.
+        versions: True, the default, returns current files with version ids.
+            False omits version ids for a faster listing. "all" includes every
+            retained version and rows for deleted objects, as in `read_storage`.
+            None is equivalent to False.
         anon: If True, read the bucket as public, without credentials. If
             None, the default, a public bucket is detected.
         client_config: Client configuration, such as credentials or an
@@ -331,11 +373,12 @@ def list_storage(
         table = dc.list_storage(uri).to_arrow()
         ```
     """
+    versions = _normalize_versions(versions)
     uris = [os.fspath(u) for u in (uri if isinstance(uri, (list, tuple)) else [uri])]
     if not uris:
         raise ValueError("No URIs provided")
     session_config, config = client_configs(
-        uris, session, anon, client_config, versions, in_memory
+        uris, session, anon, client_config, bool(versions), in_memory
     )
     return Listing(
         uris,
@@ -379,7 +422,7 @@ class Listing:
         uris: list[str],
         *,
         recursive: bool | None = True,
-        versions: bool,
+        versions: Versions,
         client_config: dict,
         session_config: dict,
         session: Session | None = None,
@@ -405,7 +448,7 @@ class Listing:
         return self._save_session
 
     def __repr__(self) -> str:  # noqa: D105
-        return f"Listing({self.uris!r}, versions={self.versions})"
+        return f"Listing({self.uris!r}, versions={self.versions!r})"
 
     def __iter__(self) -> Iterator[FileRow]:
         """List the storage, yielding `dc.FileRow` rows."""
@@ -414,20 +457,21 @@ class Listing:
     def _pages(self) -> Iterator[Sequence[tuple]]:
         session = self._session or Session.active()
         cache = session.catalog.cache if session else None
+        config = _listing_config(self.uris, self.client_config, self.versions)
         for source in self._sources(cache):
             if isinstance(source, _Object):
                 info = listing_lib.get_file_info(source.uri, cache, self.client_config)
                 yield [listing_lib.file_row(info)]
                 continue
             if source.scope is None:
-                pages = listing_lib.list_pages(source.uri, cache, self.client_config)
+                pages = listing_lib.list_pages(source.uri, cache, config)
             else:
                 pages = listing_lib.list_scope_pages(
-                    source.uri, source.scope, cache, self.client_config
+                    source.uri, source.scope, cache, config
                 )
             # current objects, as read_storage's chain: a listing with versions
             # holds old ones too, listed for the version ids of current ones
-            latest = self.versions
+            latest = self.versions is True
             if source.filters == (listing_lib.PathFilter(),) and not latest:
                 yield from pages
                 continue
@@ -455,7 +499,7 @@ class Listing:
             client = Client.get_client(uri, cache, **self.client_config)  # type: ignore[arg-type]
             if uri not in described:  # URIs and braces can share a base
                 described[uri] = listing_lib.describe_listing(
-                    client, uri, self.versions
+                    client, uri, bool(self.versions)
                 )
             if (listing := described[uri]) is None:
                 objects.append(_Object(uri))
@@ -555,6 +599,17 @@ class Listing:
         return chain
 
 
+def _listing_config(uris: Sequence, config: dict, versions: Versions) -> dict:
+    if versions != "all":
+        return config
+    if config.get("version_aware") is False and any(
+        Client.get_implementation(uri).PREFIX in {"s3://", "gs://", "az://"}
+        for uri in uris
+    ):
+        raise ValueError("versions='all' requires version_aware=True")
+    return config | {Client._REQUIRE_VERSIONS: True}
+
+
 _PATH = FileRow._fields.index("path")
 _IS_LATEST = FileRow._fields.index("is_latest")
 
@@ -572,6 +627,7 @@ def _arrow_schema() -> "pa.Schema":
         "last_modified": pa.timestamp("us", tz="UTC"),
         "location": pa.string(),
         "md5": pa.string(),
+        "is_deleted": pa.bool_(),
     }
     return pa.schema([(name, types[name]) for name in FileRow._fields])
 
@@ -596,7 +652,7 @@ def _prepare_listing(
     *,
     file_type: type[File] = File,
     update: bool = False,
-    versions: bool = True,
+    versions: Versions = True,
     settings: dict | None = None,
     delta: bool | None = False,
     delta_on: str | Sequence[str] | None = None,
@@ -614,7 +670,7 @@ def _prepare_listing(
     from .datasets import read_dataset
 
     name, list_uri, list_path, _ = listing_lib.get_listing(
-        uri, session, update=update, versions=versions
+        uri, session, update=update, versions=bool(versions)
     )
     if name is None:
         return None, list_uri, list_path
@@ -648,5 +704,8 @@ def _prepare_listing(
             session,
             client_config,
         )
+    )
+    chain._query.require_complete_listing = (
+        versions == "all" and Client.get_implementation(list_uri).PREFIX == "s3://"
     )
     return chain, snapshot_uri, list_path
