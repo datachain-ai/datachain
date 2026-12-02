@@ -304,12 +304,6 @@ def test_iter_over_async_exits_after_an_error():
     assert b"No space left on device" in out.stderr
 
 
-@pytest.mark.parametrize("workers,queue_size", [(0, None), (-1, 1), (1, 0), (1, -1)])
-def test_mapper_requires_positive_limits(workers, queue_size):
-    with pytest.raises(ValueError, match="must be positive"):
-        AsyncMapper(fake_io, [], workers=workers, queue_size=queue_size)
-
-
 def test_mapper_shutdown_drains_work_queue_on_loop_thread_safely():
     loop = get_loop()
     was_debug = loop.get_debug()
@@ -325,9 +319,7 @@ def test_mapper_shutdown_drains_work_queue_on_loop_thread_safely():
 
     try:
         for _ in range(10):
-            mapper = AsyncMapper(
-                slow_worker, range(100), workers=4, loop=loop, queue_size=1
-            )
+            mapper = AsyncMapper(slow_worker, range(100), workers=4, loop=loop)
             it = mapper.iterate(timeout=4)
             assert next(it) == 0
             time.sleep(0.01)

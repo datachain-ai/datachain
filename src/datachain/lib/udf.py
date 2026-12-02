@@ -575,7 +575,10 @@ class UDFBase(AbstractUDF):
     @property
     def _effective_prefetch(self) -> int:
         """Prefetch only when an input can carry a file."""
-        return self._prefetch if self._has_file_inputs else 0
+        assert self.params is not None
+        # a setup value's type is known only at run time
+        setup = any(name in self.params.setup_func for name in self.params.values)
+        return self._prefetch if setup or self._has_file_inputs else 0
 
     def _configure_prefetch(self, settings: "Settings") -> None:
         """Set the prefetch count and byte budget from the chain settings."""
@@ -643,30 +646,46 @@ def _row_files(row: Iterable, batch_columns: set[int] | None) -> Iterator[File]:
             yield from (item for item in obj if isinstance(item, File))
 
 
-_EMPTY_ETAGS = frozenset(
-    {
-        "d41d8cd98f00b204e9800998ecf8427e",  # MD5(b"")
-        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",  # Git blob SHA-1(b"")
-    }
-)
-
-
-def _prefetch_targets(
-    row: Iterable, batch_columns: set[int] | None, max_size: int | None
-) -> Iterator[tuple[File, File]]:
+def _row_prefetch_targets(
+    row: Iterable,
+    batch_columns: set[int] | None,
+    max_size: int | None = None,
+    custom_prefetch: bool = False,
+) -> tuple[list[File], list[tuple[File, bool]]]:
+    """Files to fetch for ``row``, and the cache targets to budget, each with
+    whether to evict it after the row. A parent file stays: a later row may read
+    another of its virtual files, and evicting it would download it again."""
+    to_fetch: list[File] = []
+    targets: list[tuple[File, bool]] = []
     for obj in _row_files(row, batch_columns):
         if not obj.path:
             continue
         target = obj._prefetch_target()
-        if target.path and (max_size is None or 0 < target.size <= max_size):
-            yield obj, target
+        if not target.path:
+            continue
+        member = target is not obj
+        if not member:  # a snapshot to evict, as the UDF may change its file
+            target = obj.model_copy()
+        if max_size is None or 0 < target.size <= max_size:
+            targets.append((target, not member))
+            # the row's own file, so the UDF reads it as cached
+            to_fetch.append(target if member and not custom_prefetch else obj)
+        elif custom_prefetch:
+            to_fetch.append(obj)
+    return to_fetch, targets
 
 
-def _files_to_prefetch(
-    row: Iterable, batch_columns: set[int] | None, max_size: int | None
-) -> Iterator[File]:
-    for obj, _ in _prefetch_targets(row, batch_columns, max_size):
-        yield obj
+def _remove_target(target: File) -> None:
+    catalog = target._catalog
+    assert catalog is not None
+    try:
+        catalog.cache.remove(target)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Failed to remove prefetched item %r: %s", target.name, e)
+
+
+# a cache target, its budgeted bytes, and whether to evict it after its rows
+_Target = tuple[File, int, bool]
 
 
 class _PrefetchBudget:
@@ -678,140 +697,93 @@ class _PrefetchBudget:
         self.rows = self.bytes = 0
         self.targets: Counter[str] = Counter()
         self.target_sizes: dict[str, int] = {}
+        # parent files stay for the run: a later row may read another virtual file
+        self.parents: set[str] = set()
         self.stopped = False
         self.changed = threading.Condition()
 
     def _target_size(self, target: File) -> int:
         if target.size > 0:
             return target.size
-        if target.size == 0 and (
-            target.last_modified != TIME_ZERO or target.etag in _EMPTY_ETAGS
-        ):
+        if target.size == 0 and target.last_modified != TIME_ZERO:  # listed empty
             return 0
         return self.max_bytes or 0
 
-    def targets_for(self, files: Iterable[File]) -> dict[str, int]:
-        targets: dict[str, int] = {}
-        for file in files:
-            target = file._prefetch_target()
+    def targets_for(self, targets: Iterable[tuple[File, bool]]) -> dict[str, _Target]:
+        by_oid: dict[str, _Target] = {}
+        for target, evict in targets:
             oid = target.get_hash()
-            targets[oid] = max(targets.get(oid, 0), self._target_size(target))
-        return targets
+            size = self._target_size(target)
+            prev = by_oid.get(oid)
+            if prev is None or size > prev[1]:
+                by_oid[oid] = (target, size, evict)
+        return by_oid
 
-    def size(self, files: Iterable[File]) -> int:
-        return sum(self.targets_for(files).values())
-
-    def _added_bytes(self, item: int | Mapping[str, int]) -> int:
-        if isinstance(item, int):
-            return item
-        return sum(size for oid, size in item.items() if not self.targets[oid])
+    def _added_bytes(self, item: Mapping[str, _Target]) -> int:
+        return sum(size for oid, (_, size, _) in item.items() if not self.targets[oid])
 
     def stop(self) -> None:
         with self.changed:
             self.stopped = True
             self.changed.notify_all()
 
-    def take(
-        self,
-        item: int | Mapping[str, int],
-        stop: threading.Event | None = None,
-    ) -> None:
+    def take(self, item: Mapping[str, _Target]) -> None:
         with self.changed:
-            while (
-                not self.stopped
-                and not (stop and stop.is_set())
-                and (
-                    self.rows >= self.max_rows
-                    or (
-                        self.rows >= self.min_rows
-                        and self.max_bytes is not None
-                        and (added := self._added_bytes(item)) > 0
-                        and self.bytes + added > self.max_bytes
-                    )
+            while not self.stopped and (
+                self.rows >= self.max_rows
+                or (
+                    self.rows >= self.min_rows
+                    and self.max_bytes is not None
+                    and (added := self._added_bytes(item)) > 0
+                    and self.bytes + added > self.max_bytes
                 )
             ):
-                if stop is None:
-                    self.changed.wait()
-                else:
-                    self.changed.wait(0.1)  # `stop` doesn't notify
+                self.changed.wait()
             self.rows += 1
-            if isinstance(item, int):
-                self.bytes += item
-            else:
-                for oid, size in item.items():
-                    if not self.targets[oid]:
-                        self.bytes += size
-                        self.target_sizes[oid] = size
-                    self.targets[oid] += 1
+            for oid, (_, size, evict) in item.items():
+                if not self.targets[oid]:
+                    self.bytes += size
+                    self.target_sizes[oid] = size
+                self.targets[oid] += 1
+                if not evict:
+                    self.parents.add(oid)
 
-    def give_back(self, item: int | Mapping[str, int]) -> None:
+    def give_back(self, item: Mapping[str, _Target], remove: bool = False) -> None:
         with self.changed:
             self.rows -= 1
-            if isinstance(item, int):
-                self.bytes -= item
-            else:
-                for oid in item:
-                    self.targets[oid] -= 1
-                    if not self.targets[oid]:
-                        del self.targets[oid]
-                        self.bytes -= self.target_sizes.pop(oid)
+            for oid, (target, _, evict) in item.items():
+                self.targets[oid] -= 1
+                if not self.targets[oid]:
+                    del self.targets[oid]
+                    self.bytes -= self.target_sizes.pop(oid)
+                    if remove and evict and oid not in self.parents:
+                        _remove_target(target)
             self.changed.notify_all()
 
 
-@dataclass
-class _PrefetchedRow:
-    value: Any
-    size: int | dict[str, int]
-    leases: list[tuple["Cache", str, File]]
-    pairs: list[tuple[File, File]] | None = None
-
-    def retain(self, targets: Iterable[File]) -> None:
-        for target in targets:
-            if target._catalog is not None:
-                cache = target._catalog.cache
-                leased = target.model_copy()
-                self.leases.append((cache, cache._retain_prefetched(leased), leased))
-
-    def release(self, budget: _PrefetchBudget | None) -> None:
-        for cache, oid, target in self.leases:
-            try:
-                cache._release_prefetched(oid, target)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    "Failed to remove prefetched item %r: %s", target.name, e
-                )
-        if budget:
-            budget.give_back(self.size)
-
-
 async def _prefetch_input(
-    row: T,
+    files: Iterable[File],
     download_cb: Callback | None = None,
     after_prefetch: "Callable[[], None]" = noop,
-    batch_columns: set[int] | None = None,
-    max_size: int | None = None,
-    pairs: Iterable[tuple[File, File]] | None = None,
     prefetch_file: "Callable[[File, Callback | None], abc.Awaitable[bool]] | None" = (
         None
     ),
-) -> T:
-    if pairs is None:
-        pairs = _prefetch_targets(
-            row, batch_columns, max_size if prefetch_file is None else None
-        )
-    targets: dict[str, list[File]] = {}
-    for obj, target in pairs:
-        targets.setdefault(target.get_hash(), []).append(obj)
-    pending = iter(targets.values())
+) -> None:
+    # Up to PREFETCH_FILE_WORKERS distinct files download at once; copies of
+    # one file wait in the same queue, so they don't take a worker each.
+    groups: dict[str, list[File]] = {}
+    for obj in files:
+        groups.setdefault(obj.get_hash(), []).append(obj)
+    pending = iter(groups.values())
 
     async def download() -> None:
         for group in pending:
             for obj in group:
                 try:
                     prefetched = (
-                        await obj._prefetch(download_cb)
-                        if prefetch_file is None
-                        else await prefetch_file(obj, download_cb)
+                        await prefetch_file(obj, download_cb)
+                        if prefetch_file is not None
+                        else await obj._prefetch(download_cb)
                     )
                     if prefetched:
                         after_prefetch()
@@ -820,33 +792,18 @@ async def _prefetch_input(
                         "Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e
                     )
 
-    if len(targets) < 2:
+    workers = min(len(groups), PREFETCH_FILE_WORKERS)
+    if workers < 2:
         await download()
-        return row
-    tasks = [
-        asyncio.create_task(download())
-        for _ in range(min(len(targets), PREFETCH_FILE_WORKERS))
-    ]
+        return
+    tasks = [asyncio.create_task(download()) for _ in range(workers)]
     try:
         await asyncio.gather(*tasks)
     except BaseException:
         for task in tasks:
-            if not task.done() and not task.cancelling():
-                task.cancel()
+            task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
-    return row
-
-
-def _pin_archives(
-    pairs: Iterable[tuple[File, File]], pinned: dict[str, tuple["Cache", str]]
-) -> None:
-    """Keep archives until the run ends: a later row may read another member."""
-    for obj, target in pairs:
-        oid = target.get_hash()
-        if target is not obj and obj._catalog and oid not in pinned:
-            cache = obj._catalog.cache
-            pinned[oid] = (cache, cache._retain_prefetched(target))
 
 
 def _prefetch_inputs(
@@ -877,71 +834,38 @@ def _prefetch_inputs(
         _prefetch_input,
         download_cb=download_cb,
         after_prefetch=after_prefetch,
-        batch_columns=batch_columns,
-        max_size=max_size,
         prefetch_file=prefetch_file,
     )
-    budget = None
-    if max_bytes is not None:
-        # prefetch=N holds N rows downloading, N downloaded and one in the UDF.
-        budget = _PrefetchBudget(2 * prefetch + 1, max_bytes, min_rows)
+    # prefetch=N holds N rows downloading, N downloaded and one in the UDF.
+    budget = _PrefetchBudget(2 * prefetch + 1, max_bytes, min_rows)
+    custom_prefetch = prefetch_file is not None
 
-    pending: dict[int, _PrefetchedRow] = {}
-    pinned: dict[str, tuple[Cache, str]] = {}
+    async def fetch(
+        item: tuple[T, list[File], dict[str, _Target]],
+    ) -> tuple[T, dict[str, _Target]]:
+        row, files, targets = item
+        await f(files)
+        return row, targets
 
-    def admitted():
+    def admitted() -> Iterator[tuple[T, list[File], dict[str, _Target]]]:
+        # Waiting here, before the read-ahead takes a row, leaves the rest of
+        # the input to `parallel` peers.
         with safe_closing(prepared_inputs):
             for row in prepared_inputs:
-                pairs = list(
-                    _prefetch_targets(
-                        row,
-                        batch_columns,
-                        max_size if prefetch_file is None else None,
-                    )
+                files, raw_targets = _row_prefetch_targets(
+                    row, batch_columns, max_size, custom_prefetch
                 )
-                kept = [
-                    (obj, target)
-                    for obj, target in pairs
-                    if max_size is None or 0 < target.size <= max_size
-                ]
-                targets = [target for _, target in kept]
-                sizes = budget.targets_for(targets) if budget and targets else {}
-                if budget:
-                    budget.take(sizes)
-                item = _PrefetchedRow(row, sizes, [], pairs=pairs)
-                pending[id(item)] = item
-                if remove_prefetched:
-                    item.retain(targets=[t for obj, t in kept if t is obj])
-                    _pin_archives(kept, pinned)
-                yield item
+                targets = budget.targets_for(raw_targets)
+                budget.take(targets)
+                yield row, files, targets
 
-    async def prefetch_row(item: _PrefetchedRow):
-        await f(item.value, pairs=item.pairs)
-        return item
-
-    def release(item: _PrefetchedRow):
-        pending.pop(id(item), None)
-        item.release(budget)
-
-    mapper = AsyncMapper(
-        prefetch_row,
-        admitted(),
-        workers=prefetch,
-        queue_size=1,
-        on_shutdown=budget.stop if budget else None,
-    )
-    try:
-        with closing(mapper.iterate()) as row_iter:
-            for item in row_iter:
-                try:
-                    yield item.value
-                finally:
-                    release(item)
-    finally:
-        for item in list(pending.values()):
-            release(item)
-        for cache, oid in pinned.values():
-            cache._release_prefetched(oid, remove=False)
+    mapper = AsyncMapper(fetch, admitted(), workers=prefetch, on_shutdown=budget.stop)
+    with closing(mapper.iterate()) as row_iter:
+        for row, targets in row_iter:
+            try:
+                yield row  # type: ignore[misc]
+            finally:
+                budget.give_back(targets, remove=remove_prefetched)
 
 
 def _get_cache(
@@ -1316,7 +1240,7 @@ class Generator(UDFBase):
             and not 0 < target.size <= self.prefetch_max_size
         ):
             return False
-        return await file._prefetch(download_cb)
+        return await target._prefetch(download_cb)
 
     def run(  # noqa: C901
         self,

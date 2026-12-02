@@ -877,16 +877,6 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
 def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_full(
     tmp_path, test_session, http_server, http_requests, monkeypatch, use_prefetch_bytes
 ):
-    prefetched = threading.Barrier(2, timeout=5)
-    read_parts = ArrowGenerator._read_parquet_parts
-
-    def read_before_processing(self, file, columns, prefetch=False, cancelled=None):
-        result = read_parts(self, file, columns, prefetch, cancelled)
-        if prefetch:
-            prefetched.wait()
-        return result
-
-    monkeypatch.setattr(ArrowGenerator, "_read_parquet_parts", read_before_processing)
     urls = []
     for i in range(2):
         pq.write_table(

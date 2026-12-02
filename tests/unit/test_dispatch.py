@@ -185,34 +185,26 @@ def test_udf_entrypoint_restores_only_injected_safe_path(monkeypatch, mocker, in
     ],
     ids=["in-process", "dispatcher-single"],
 )
-def test_prefetch_writes_to_a_temporary_cache(
-    test_session_tmpfile, monkeypatch, parallel
+def test_prefetch_downloads_to_a_temporary_cache(
+    test_session_tmpfile, tmp_path, monkeypatch, parallel
 ):
     # One usable CPU sends parallel=True to UDFDispatcher.run_udf_single().
     monkeypatch.setenv("PYTHON_CPU_COUNT", "1")
+    files = []
+    for name in ("a", "b"):  # one row would run in process
+        (tmp_path / name).write_bytes(b"data")
+        files.append(File(source=tmp_path.as_uri(), path=name, size=4))
     cache = test_session_tmpfile.catalog.cache
-    original = File(source="s3://bucket", path="warm", size=3)
-    new = File(source="s3://bucket", path="new", size=3)
-    cache.store_data(original, b"old")
 
-    def check_cache(file: File) -> str:
-        run_cache = file._catalog.cache
-        assert run_cache.contains(original)
-        run_cache.remove(original)
-        run_cache.store_data(new, b"new")
-        assert run_cache._fallback is not None
-        return f"{run_cache.cache_dir}|{run_cache._fallback.cache_dir}"
-
-    res = (
-        dc.read_values(file=[File(path="")] * 2, session=test_session_tmpfile)
+    paths = (
+        dc.read_values(file=files, session=test_session_tmpfile)
         .settings(prefetch=1, cache=False, parallel=parallel)
-        .map(dirs=check_cache, output=str)
-        .to_values("dirs")
+        .map(path=lambda file: file.get_local_path() or "", output=str)
+        .to_values("path")
     )
-    assert len(set(res)) == 1
-    run_dir, fallback_dir = res[0].split("|")
-    assert run_dir != cache.cache_dir
-    assert fallback_dir == cache.cache_dir
-    assert cache.contains(original)
-    assert not cache.contains(new)
-    assert not os.path.exists(run_dir)
+
+    for path, file in zip(paths, files, strict=True):
+        assert path
+        assert not path.startswith(cache.cache_dir)
+        assert not os.path.exists(path)
+        assert not cache.contains(file)

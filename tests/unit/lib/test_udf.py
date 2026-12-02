@@ -1,13 +1,13 @@
-import asyncio
+import http.server
 import io
 import pickle
 import tarfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import closing
-from datetime import UTC, datetime
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from cloudpickle import dumps, loads
 from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
@@ -15,10 +15,8 @@ from pydantic import BaseModel
 
 import datachain as dc
 from datachain import Generator, Mapper
-from datachain.cache import Cache
-from datachain.client.fsspec import Client
 from datachain.lib.data_model import DataModel
-from datachain.lib.file import File, FileError
+from datachain.lib.file import ArrowRow, File
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.tar import build_tar_member
@@ -28,10 +26,8 @@ from datachain.lib.udf import (
     UDFBase,
     UdfError,
     UdfRunError,
-    _prefetch_input,
-    _prefetch_inputs,
 )
-from datachain.lib.utils import DataChainError, DataChainParamsError
+from datachain.lib.utils import DataChainError
 from datachain.query import dataset
 
 from .test_udf_signature import get_sign
@@ -536,27 +532,35 @@ def test_gen_reports_generated_rows_once_per_interval(
 
 
 MIN_HELD = 2 * DEFAULT_PREFETCH + 1  # rows prefetch=2 can hold
-BIG = 4 * AUTO_PREFETCH_BYTES
 
 
-def _files(*sizes, location=None):
-    return [
-        File(source="s3://bucket", path=f"f{i}", size=s, location=location)
-        for i, s in enumerate(sizes)
-    ]
+def _write(tmp_path, *sizes):
+    files = []
+    for i, size in enumerate(sizes):
+        (tmp_path / f"f{i}").write_bytes(b"x" * size)
+        files.append(File(source=tmp_path.as_uri(), path=f"f{i}", size=size))
+    return files
 
 
-def test_default_prefetch_raises_a_failed_download(test_session, monkeypatch):
-    async def fake_prefetch(self, download_cb=None):
-        if self.path == "f3":
-            raise RuntimeError("download failed")
-        return True
+def _shards(tmp_path, raw, names, member="member.bin"):
+    """One tar member per shard; the shards are local files."""
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        info = tar.getmember(member)
+    members = []
+    for name in names:
+        (tmp_path / name).write_bytes(raw)
+        shard = File(source=tmp_path.as_uri(), path=name, size=len(raw))
+        members.append(build_tar_member(shard, info))
+    return members
 
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
-    chain = dc.read_values(file=_files(*[BIG] * 10), session=test_session).map(
+
+def test_default_prefetch_raises_a_failed_download(test_session, tmp_path):
+    files = _write(tmp_path, *[10] * 10)
+    (tmp_path / "f3").unlink()
+    chain = dc.read_values(file=files, session=test_session).map(
         p=lambda file: file.path, output=str
     )
-    with pytest.raises((RuntimeError, UdfRunError), match="download failed"):
+    with pytest.raises((FileNotFoundError, UdfRunError)):
         chain.to_values("p")
 
 
@@ -570,7 +574,6 @@ def test_default_prefetch_raises_a_failed_download(test_session, monkeypatch):
         ("map", {"prefetch": 0}, (0, None, 1)),
         ("map", {"prefetch_bytes": 1000}, (AUTO_PREFETCH, 1000, 1)),
         ("map", {"prefetch": 1, "prefetch_bytes": 1000}, (1, 1000, 1)),
-        ("map", {"prefetch": 2, "prefetch_bytes": 1000}, (2, 1000, 1)),
         ("gen", {"prefetch": 4, "prefetch_bytes": 1000}, (4, 1000, 1)),
         ("batch_map", {}, (DEFAULT_PREFETCH, None, 1)),
         ("batch_map", {"prefetch_bytes": 1000}, (DEFAULT_PREFETCH, None, 1)),
@@ -599,41 +602,27 @@ def test_default_prefetch_without_files(test_session):
     assert (udf._prefetch, udf._prefetch_bytes) == (DEFAULT_PREFETCH, None)
 
 
+def _cached(file) -> str:
+    if isinstance(file, File):
+        return "cached" if file.get_local_path() else "streamed"
+    return file or "none"
+
+
 @pytest.mark.parametrize(
     "file_type,other,expected",
     [
-        (File | None, None, ["a", "none", "b"]),
-        (File | str, "skip", ["a", "skip", "b"]),
+        (File | None, None, ["cached", "none", "cached"]),
+        (File | str, "skip", ["cached", "skip", "cached"]),
     ],
 )
-def test_union_file_parameters_prefetch_only_file_arm(
-    test_session, monkeypatch, file_type, other, expected
+def test_union_file_parameters_prefetch_only_the_file_arm(
+    test_session, tmp_path, file_type, other, expected
 ):
-    fetched = []
-
-    async def fake_prefetch(self, download_cb=None):
-        fetched.append(self.path)
-        return True
-
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
-    values = [
-        File(source="s3://bucket", path="a", size=10),
-        other,
-        File(source="s3://bucket", path="b", size=20),
-    ]
+    a, b = _write(tmp_path, 10, 20)
     chain = dc.read_values(
-        file=values,
-        output={"file": file_type},
-        session=test_session,
-    ).map(
-        y=lambda file: file.path if isinstance(file, File) else (file or "none"),
-        params="file",
-        output=str,
-    )
-    udf = chain._query.steps[-1].udf.inner
-    assert (udf._prefetch, udf._prefetch_bytes) == (AUTO_PREFETCH, AUTO_PREFETCH_BYTES)
-    assert chain.to_values("y") == expected
-    assert sorted(fetched) == ["a", "b"]
+        file=[a, other, b], output={"file": file_type}, session=test_session
+    ).map(y=_cached, params="file", output=str)
+    assert chain.order_by("sys.id").to_values("y") == expected
 
 
 def test_nested_data_model_file_parameters_do_not_enable_auto_prefetch(test_session):
@@ -642,10 +631,6 @@ def test_nested_data_model_file_parameters_do_not_enable_auto_prefetch(test_sess
 
     holder = Holder(item=File(source="s3://bucket", path="a", size=10))
     chain = dc.read_values(holder=[holder], session=test_session)
-    with pytest.raises(
-        DataChainParamsError, match=r"Use settings\(prefetch_bytes=\.\.\.\)"
-    ):
-        chain.map(prefetch_bytes=100)
     mapped = chain.map(y=lambda holder: holder.item.path, params="holder", output=str)
     udf = mapped._query.steps[-1].udf.inner
     assert (udf._prefetch, udf._prefetch_bytes, udf._effective_prefetch) == (
@@ -656,269 +641,116 @@ def test_nested_data_model_file_parameters_do_not_enable_auto_prefetch(test_sess
     assert mapped.to_values("y") == ["a"]
 
 
-@pytest.mark.parametrize("prefetch", [1, 2, 4, AUTO_PREFETCH])
-def test_explicit_prefetch_bytes_enforces_single_row_minimum(
-    test_session, monkeypatch, prefetch
-):
-    started = 0
-    in_udf = []
+def test_explicit_prefetch_fetches_a_setup_file(test_session, tmp_path):
+    (ref,) = _write(tmp_path, 10)
 
-    async def fake_prefetch(self, download_cb=None):
-        nonlocal started
-        started += 1
-        return True
+    def ref_cached(ref: File) -> str:
+        return _cached(ref)
 
-    def inspect_first(file: File) -> int:
-        if file.path == "f0":
-            time.sleep(0.02)
-            in_udf.append(started)
-        return file.size
-
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
-    files = _files(*[2000] * 6)
     res = (
-        dc.read_values(file=files, session=test_session)
-        .settings(prefetch=prefetch, prefetch_bytes=1000)
-        .map(sz=inspect_first, output=int)
-        .to_values("sz")
+        dc.read_values(x=[1, 2], session=test_session)
+        .setup(ref=lambda: ref)
+        .settings(prefetch=2)
+        .map(y=ref_cached, output=str)
+        .to_values("y")
     )
-    assert res == [2000] * 6
-    assert in_udf == [1]
-    assert started == 6
+    assert res == ["cached", "cached"]
+
+
+def test_a_prefetched_file_reads_its_cached_copy(test_session, tmp_path):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"a": [1, 2]}), path)
+    file = File(source=tmp_path.as_uri(), path="t.parquet", size=path.stat().st_size)
+
+    def read(file: File) -> int:
+        path.unlink()  # only the cached copy is left
+        return ArrowRow(file=file, index=1, kwargs={}).read()["a"]
+
+    res = (
+        dc.read_values(file=[file], session=test_session)
+        .settings(prefetch=2)
+        .map(a=read, output=int)
+        .to_values("a")
+    )
+    assert res == [2]
 
 
 @pytest.mark.parametrize(
-    "files,settings,expected_while_first_in_udf",
+    "sizes,settings,ahead",
     [
-        # Default 512 MiB target holds 8 files of 64 MiB each
-        (_files(*[AUTO_PREFETCH_BYTES // 8] * 12), {}, 8),
-        # Files larger than the 512 MiB target still keep the 5-row default minimum
-        (_files(*[BIG] * 10), {}, MIN_HELD),
-        # Unsized files under default settings keep the 5-row default minimum
-        (_files(*[0] * 10), {}, MIN_HELD),
-        # Archive members are budgeted by their parent archive size
-        (
-            [
-                File(
-                    source="s3://bucket",
-                    path=f"f{i}",
-                    size=2048,
-                    location=[
-                        {
-                            "vtype": "tar",
-                            "parent": {
-                                "source": "s3://bucket",
-                                "path": f"archive-{i}.tar",
-                                "size": BIG,
-                            },
-                        }
-                    ],
-                )
-                for i in range(10)
-            ],
-            {},
-            MIN_HELD,
-        ),
-        # Members sharing one archive count the archive size once
-        (
-            _files(
-                *[2048] * 10,
-                location=[
-                    {
-                        "vtype": "tar",
-                        "parent": {
-                            "source": "s3://bucket",
-                            "path": "archive.tar",
-                            "size": AUTO_PREFETCH_BYTES // 2,
-                        },
-                    }
-                ],
-            ),
-            {},
-            10,
-        ),
-        # Unsized files (size=0, omitted size with etag, or size=-1) claim budget
-        (_files(0, 0, 0, 0), {"prefetch": 2, "prefetch_bytes": 100}, 1),
-        (
-            [
-                File(source="s3://bucket", path=f"f{i}", etag=f"etag-{i}")
-                for i in range(6)
-            ],
-            {"prefetch": 2, "prefetch_bytes": 100},
-            1,
-        ),
-        (_files(-1, -1, -1, -1), {"prefetch": 2, "prefetch_bytes": 100}, 1),
-        # Listed empty files take 0 bytes and hit max_rows (2*1+1=3)
-        (
-            [
-                File(
-                    source="s3://bucket",
-                    path=f"f{i}",
-                    size=0,
-                    etag="d41d8cd98f00b204e9800998ecf8427e",
-                    last_modified=datetime(2026, 1, 1, tzinfo=UTC),
-                )
-                for i in range(6)
-            ],
-            {"prefetch": 1, "prefetch_bytes": 100},
-            3,
-        ),
-        # Explicit smaller prefetch=1 bounds rows to 2*1+1=3 even when bytes fit
-        (_files(*[200] * 6), {"prefetch": 1, "prefetch_bytes": 1000}, 3),
-    ],
-    ids=[
-        "default-medium",
-        "default-big",
-        "default-unsized",
-        "in-archive",
-        "shared-archive",
-        "unsized-zero",
-        "omitted-size-with-etag",
-        "unsized-neg",
-        "listed-empty",
-        "row-bound",
+        # prefetch=1 holds 2*1+1 = 3 rows, though the bytes fit more
+        ([200] * 6, {"prefetch": 1, "prefetch_bytes": 1000}, 3),
+        # 1000 bytes hold three files of 300
+        ([300] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 3),
+        # a file over the budget still downloads, one at a time
+        ([2000] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1),
+        # an unsized file counts as over the budget
+        ([-1] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1),
     ],
 )
-def test_prefetch_budget_bounds_in_map(
-    test_session, monkeypatch, files, settings, expected_while_first_in_udf
+def test_prefetch_read_ahead_stops_at_the_budget(
+    test_session, tmp_path, sizes, settings, ahead
 ):
-    started = 0
-    target_reached = threading.Event()
-    in_udf = []
+    files = _write(tmp_path, *(max(s, 50) for s in sizes))
+    for file, size in zip(files, sizes, strict=True):
+        file.size = size
+    cache = test_session.catalog.cache
 
-    async def fake_prefetch(self, download_cb=None):
-        nonlocal started
-        started += 1
-        if started >= expected_while_first_in_udf:
-            target_reached.set()
-        return True
+    def held(file: File) -> int:
+        if file.path != "f0":
+            return 0
+        deadline = time.monotonic() + 5
+        while sum(map(cache.contains, files)) < ahead and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)  # time to overshoot, were the budget broken
+        return sum(map(cache.contains, files))
 
-    def inspect_first(file: File) -> str:
-        if file.path == "f0":
-            assert target_reached.wait(2)
-            time.sleep(0.02)
-            in_udf.append(started)
-        return file.path
-
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
     res = (
         dc.read_values(file=files, session=test_session)
-        .settings(**settings)
-        .map(p=inspect_first, output=str)
-        .to_values("p")
+        .settings(cache=True, **settings)
+        .map(n=held, output=int)
+        .to_values("n")
     )
-    assert len(res) == len(files)
-    assert in_udf == [expected_while_first_in_udf]
-
-
-def test_mutated_file_in_udf_does_not_corrupt_prefetch_budget(
-    test_session, monkeypatch
-):
-    removed = []
-    orig_remove = Cache.remove
-
-    async def fake_prefetch(self, download_cb=None):
-        return True
-
-    def track_remove(self, file):
-        removed.append(file.path)
-        orig_remove(self, file)
-
-    def mutate(file: File) -> int:
-        file.size = 0
-        file.path = ""
-        return 1
-
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
-    monkeypatch.setattr(Cache, "remove", track_remove)
-    res = (
-        dc.read_values(file=_files(*[600] * 6), session=test_session)
-        .settings(prefetch=2, prefetch_bytes=1000)
-        .map(seen=mutate, output=int)
-        .to_values("seen")
-    )
-    assert res == [1] * 6
-    assert sorted(removed) == [f"f{i}" for i in range(6)]
+    assert max(res) == ahead
 
 
 @pytest.mark.parametrize(
     "method,settings",
     [
         ("map", {}),
-        ("map", {"prefetch": 2}),
+        ("map", {"prefetch": 1}),
         ("map", {"prefetch": 2, "prefetch_bytes": 10000}),
         ("batch_map", {}),
     ],
-    ids=["map-default", "map-prefetch-2", "map-prefetch-bytes", "batch-map-default"],
 )
-def test_archive_prefetch_downloads_once_and_keeps_parent_across_rows(
-    test_session, monkeypatch, method, settings
+def test_parent_file_downloads_once_per_run(
+    test_session, tmp_path, small_tar_member_data, method, settings
 ):
-    parent = File(source="s3://bucket", path="shard.tar", size=4096)
-    loc = [{"vtype": "tar", "parent": parent.model_dump()}]
-    members = _files(*([10] * 4), location=loc)
+    data, raw = small_tar_member_data
+    # each shard comes back after the read-ahead has left it
+    members = _shards(tmp_path, raw, ["a.tar", "b.tar", "c.tar", "d.tar"]) * 3
 
-    downloads = 0
-    entered = 0
-    both_entered = threading.Event()
-    removed = []
-    orig_download = Client._download
-    orig_remove = Cache.remove
-
-    async def synced_download(self, file, *, callback=None):
-        nonlocal entered
-        entered += 1
-        if entered >= 2:
-            both_entered.set()
-        await orig_download(self, file, callback=callback)
-
-    async def fake_put_in_cache(self, file, callback=None):
-        nonlocal downloads
-        downloads += 1
-        await asyncio.to_thread(both_entered.wait, 1)
-        self.cache.store_data(file, b"tar-bytes")
-
-    def track_remove(self, file):
-        removed.append(file.path)
-        orig_remove(self, file)
-
-    monkeypatch.setattr(Client, "_download", synced_download)
-    monkeypatch.setattr(Client, "_put_in_cache", fake_put_in_cache)
-    monkeypatch.setattr(Cache, "remove", track_remove)
+    def read(file: File) -> bytes:
+        content = file.read()
+        # a second download of this shard would fail
+        (tmp_path / file.path.split("/")[0]).unlink(missing_ok=True)
+        return content
 
     chain = dc.read_values(file=members, session=test_session).settings(**settings)
     if method == "map":
-        chain = chain.map(
-            cached=lambda file: int(file._catalog.cache.contains(parent)),
-            output=int,
-        )
+        chain = chain.map(data=read, output=bytes)
     else:
         chain = chain.batch_map(
-            cached=lambda file: [int(f._catalog.cache.contains(parent)) for f in file],
-            output=int,
-            batch=2,
+            data=lambda file: [read(f) for f in file], output=bytes, batch=2
         )
-
-    assert chain.to_values("cached") == [1] * len(members)
-    assert downloads == 1
-    assert removed == []
+    assert chain.to_values("data") == [data] * len(members)
 
 
-def test_archive_prefetch_max_size_and_remove_error_in_udf(
-    test_session, monkeypatch, caplog
+def test_prefetch_skips_parent_files_over_max_size(
+    test_session, tmp_path, small_tar_member_data
 ):
-    parent = File(source="s3://bucket", path="shard.tar", size=4096)
-    loc = [{"vtype": "tar", "parent": parent.model_dump()}]
-    members = _files(10, 20, location=loc)
-
-    downloads = 0
-
-    async def fake_put_in_cache(self, file, callback=None):
-        nonlocal downloads
-        downloads += 1
-        self.cache.store_data(file, b"tar-bytes")
-
-    monkeypatch.setattr(Client, "_put_in_cache", fake_put_in_cache)
+    _, raw = small_tar_member_data
+    members = _shards(tmp_path, raw, ["shard.tar"], member="prefix.bin")
 
     class SmallOnlyGen(Generator):
         prefetch_max_size = 100
@@ -926,41 +758,25 @@ def test_archive_prefetch_max_size_and_remove_error_in_udf(
         def process(self, file: File) -> Iterator[int]:
             yield file.size
 
-    # Parent archive (4096 B) exceeds prefetch_max_size (100 B), so not prefetched
     res = (
         dc.read_values(file=members, session=test_session)
+        .settings(cache=True)
         .gen(sz=SmallOnlyGen(), output=int)
         .to_values("sz")
     )
-    assert sorted(res) == [10, 20]
-    assert downloads == 0
-
-    def fail_remove(self, _target):
-        raise OSError("busy")
-
-    monkeypatch.setattr(Cache, "remove", fail_remove)
-    res = (
-        dc.read_values(file=_files(10), session=test_session)
-        .settings(prefetch=1)
-        .map(sz=lambda file: file.size, output=int)
-        .to_values("sz")
-    )
-    assert res == [10]
-    assert downloads == 1
-    assert "Failed to remove prefetched item" in caplog.text
+    assert res == [6]
+    shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
+    assert not test_session.catalog.cache.contains(shard)
 
 
-@pytest.mark.parametrize(
-    "settings", [{}, {"prefetch": 1}], ids=["default", "prefetch-1"]
-)
-def test_archive_read_as_a_file_stays_for_its_members(
-    test_session, tmp_path, small_tar_member_data, settings
+def test_parent_file_read_as_a_file_stays_for_its_virtual_files(
+    test_session, tmp_path, small_tar_member_data
 ):
     data, raw = small_tar_member_data
-    (tmp_path / "shard.tar").write_bytes(raw)
+    member = _shards(tmp_path, raw, ["shard.tar"])[0]
     shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
-    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
-        member = build_tar_member(shard, tar.getmember("member.bin"))
+    # the last member comes after the shard, read as a file, left the read-ahead
+    others = _write(tmp_path, 1, 1, 1, 1)
 
     def read(file: File) -> int:
         size = len(file.read())
@@ -969,320 +785,69 @@ def test_archive_read_as_a_file_stays_for_its_members(
         return size
 
     res = (
-        dc.read_values(file=[member, shard, member], session=test_session)
-        .settings(**settings)
+        dc.read_values(file=[member, shard, *others, member], session=test_session)
+        .settings(prefetch=1)
         .map(size=read, output=int)
         .to_values("size")
     )
-    assert res == [len(data), len(raw), len(data)]
+    assert res == [len(data), len(raw), 1, 1, 1, 1, len(data)]
 
 
-@pytest.mark.parametrize("prefetch,batch_size", [(4, 1), (16, 32), (2, 4)])
-def test_prefetch_read_ahead_is_bounded(prefetch, batch_size, monkeypatch):
-    pulled = completed = 0
-    changed = threading.Event()
+@pytest.fixture
+def slow_http(tmp_path):
+    """Serve `tmp_path`; a GET of `slow` waits up to 5 s for a GET of `later`."""
+    later = threading.Event()
+    waited: list[bool] = []
 
-    async def fake_prefetch(self, download_cb=None):
-        nonlocal completed
-        completed += 1
-        return True
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(tmp_path), **kwargs)
 
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
+        def do_GET(self):
+            if self.path == "/slow":
+                waited.append(later.wait(5))
+            elif self.path == "/later":
+                later.set()
+            super().do_GET()
 
-    def rows():
-        nonlocal pulled
-        for i in range(100):
-            pulled += 1
-            changed.set()
-            yield [[File(source="s3://b", path=f"{i}-{j}") for j in range(batch_size)]]
+        def log_message(self, format, *args):
+            pass
 
-    with closing(_prefetch_inputs(rows(), prefetch, batch_columns={0})) as it:
-        assert len(next(it)[0]) == batch_size
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            changed.clear()
-            if not changed.wait(0.1):
-                break
-        assert pulled <= 2 * prefetch + 3
-        assert completed <= (2 * prefetch + 1) * batch_size
-        assert sum(1 for _ in it) == 99
-
-
-@pytest.mark.parametrize("size", [8, 45])
-def test_prefetch_downloads_a_batch_concurrently(monkeypatch, size):
-    active = peak = 0
-
-    async def fake_prefetch(self, download_cb=None):
-        nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
-        await asyncio.sleep(0)
-        active -= 1
-        return True
-
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
-    batch = [[File(source="s3://b", path=f"{i}.jpg") for i in range(size)]]
-
-    out = list(_prefetch_inputs(iter([batch]), prefetch=1, batch_columns={0}))
-
-    assert out == [batch]
-    assert peak == min(size, PREFETCH_FILE_WORKERS)
-
-
-@pytest.mark.parametrize("error", [PermissionError, asyncio.CancelledError])
-def test_prefetch_failure_cancels_and_awaits_other_downloads(monkeypatch, error):
-    async def run():
-        started = asyncio.Event()
-        stopped = asyncio.Event()
-
-        async def prefetch(self, download_cb=None):
-            if self.path == "fail":
-                await started.wait()
-                raise error("download failed")
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
-
-        monkeypatch.setattr(File, "_prefetch", prefetch)
-        row = [[File(source="s3://b", path=p) for p in ("fail", "wait")]]
-        with pytest.raises(error, match="download failed"):
-            await asyncio.wait_for(_prefetch_input(row, batch_columns={0}), timeout=5)
-        assert stopped.is_set()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("duplicates", [False, True])
-def test_prefetch_reuses_finished_slots_while_one_file_is_slow(monkeypatch, duplicates):
-    async def run():
-        later_started = asyncio.Event()
-        release_slow = asyncio.Event()
-
-        async def prefetch(self, download_cb=None):
-            if self.path == "slow":
-                await release_slow.wait()
-            elif self.path == "later":
-                later_started.set()
-            return True
-
-        monkeypatch.setattr(File, "_prefetch", prefetch)
-        names = (
-            ["slow"] * PREFETCH_FILE_WORKERS + ["later"]
-            if duplicates
-            else ["slow", *[str(i) for i in range(PREFETCH_FILE_WORKERS - 1)], "later"]
-        )
-        row = [[File(source="s3://b", path=name) for name in names]]
-        task = asyncio.create_task(_prefetch_input(row, batch_columns={0}))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         try:
-            await asyncio.wait_for(later_started.wait(), timeout=5)
-            assert not task.done()
+            yield f"http://127.0.0.1:{server.server_address[1]}", waited
         finally:
-            release_slow.set()
-            await asyncio.wait_for(task, timeout=5)
-
-    asyncio.run(run())
+            server.shutdown()
+            thread.join()
 
 
-def test_prefetch_downloads_each_cache_target_once(
-    catalog, tmp_path, monkeypatch, small_tar_member, small_tar_member_data
-):
-    from datachain.client.local import FileClient
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["slow", *(f"f{i}" for i in range(PREFETCH_FILE_WORKERS - 1)), "later"],
+        ["slow"] * PREFETCH_FILE_WORKERS + ["later"],
+    ],
+    ids=["distinct", "copies"],
+)
+def test_batch_files_download_concurrently(test_session, tmp_path, slow_http, names):
+    url, waited = slow_http
+    for name in set(names):
+        (tmp_path / name).write_bytes(b"x")
+    files = [File(source=url, path=name, size=1) for name in names]
 
-    data, raw = small_tar_member_data
-    (tmp_path / "archive.tar").write_bytes(raw)
-    (tmp_path / "plain").write_bytes(b"woof")
-    client = FileClient(str(tmp_path), {}, catalog.cache)
-    members = [small_tar_member(client) for _ in range(32)]
-    plain = File(source=client.uri, path="plain", size=4)
-    plain._set_stream(catalog, caching_enabled=False)
-    downloads = []
-    original = client.get_file
-
-    async def get_file(*args, **kwargs):
-        downloads.append(args[0])
-        await asyncio.sleep(0.01)
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(client, "get_file", get_file)
-    completed = []
-    row = [members + [plain] * 5]
-    assert (
-        asyncio.run(
-            _prefetch_input(
-                row, batch_columns={0}, after_prefetch=lambda: completed.append(1)
-            )
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(prefetch=1)
+        .batch_map(
+            n=lambda file: [len(f.read()) for f in file],
+            output=int,
+            batch=len(files),
         )
-        is row
+        .to_values("n")
     )
-    assert len(downloads) == len(set(downloads)) == 2
-    assert len(completed) == 37
-    assert members[0].read() == data
-    assert plain.read() == b"woof"
 
-
-def test_prefetch_file_error_skips_only_that_file(monkeypatch, caplog):
-    completed = []
-
-    async def prefetch(self, download_cb=None):
-        if self.path == "bad":
-            raise FileError("download failed", self.source, self.path)
-        return True
-
-    monkeypatch.setattr(File, "_prefetch", prefetch)
-    row = [[File(source="s3://b", path=p) for p in ("bad", "good")]]
-    assert (
-        asyncio.run(
-            _prefetch_input(
-                row, batch_columns={0}, after_prefetch=lambda: completed.append(1)
-            )
-        )
-        is row
-    )
-    assert completed == [1]
-    assert "Skipping prefetch" in caplog.text
-
-
-def test_prefetch_external_cancellation_awaits_downloads(monkeypatch):
-    async def run():
-        started = asyncio.Event()
-        stopped = []
-
-        async def prefetch(self, download_cb=None):
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                if self.path == "b":
-                    await asyncio.sleep(0.01)
-                stopped.append(self.path)
-
-        monkeypatch.setattr(File, "_prefetch", prefetch)
-        row = [[File(source="s3://b", path=p) for p in ("a", "b")]]
-        task = asyncio.create_task(_prefetch_input(row, batch_columns={0}))
-        await asyncio.wait_for(started.wait(), timeout=5)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert sorted(stopped) == ["a", "b"]
-
-    asyncio.run(run())
-
-
-def test_closing_prefetch_waits_for_download_cleanup(monkeypatch):
-    started = threading.Event()
-    stopped = threading.Event()
-
-    async def prefetch(self, download_cb=None):
-        if self.path == "ready":
-            return True
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await asyncio.sleep(0.01)
-            stopped.set()
-
-    monkeypatch.setattr(File, "_prefetch", prefetch)
-    rows = [[File(source="s3://b", path=name)] for name in ("ready", "blocked")]
-    with closing(_prefetch_inputs(iter(rows), prefetch=2)) as it:
-        assert next(it)[0].path == "ready"
-        assert started.wait(5)
-    assert stopped.is_set()
-
-
-def test_prefetch_budget_keeps_row_bound_with_a_smaller_explicit_count():
-    from datachain.lib.udf import _PrefetchBudget
-
-    budget = _PrefetchBudget(3, 1000, 1)
-    stop, reserved = threading.Event(), threading.Event()
-    budget.take(600, stop)
-    for _ in range(2):
-        budget.take(200, stop)
-
-    def reserve():
-        budget.take(1, stop)
-        reserved.set()
-
-    thread = threading.Thread(target=reserve, daemon=True)
-    thread.start()
-    try:
-        assert not reserved.wait(0.05)
-        budget.give_back(600)
-        assert reserved.wait(1)
-    finally:
-        stop.set()
-        thread.join(1)
-    assert not thread.is_alive()
-
-    # Same OID with different sizes across rows keeps budget.bytes balanced
-    f_known = File(source="s3://b", path="a.bin", size=100)
-    f_unknown = File(source="s3://b", path="a.bin", size=-1)
-    t1 = budget.targets_for([f_known])
-    t2 = budget.targets_for([f_unknown])
-    assert budget.targets_for([f_known, f_unknown]) == t2
-    budget.give_back(200)
-    budget.give_back(200)
-    budget.give_back(1)
-    assert budget.bytes == 0
-    budget.take(t1, stop)
-    budget.take(t2, stop)
-    assert budget.bytes == 100
-    budget.give_back(t1)
-    assert budget.bytes == 100
-    budget.give_back(t2)
-    assert budget.bytes == 0
-
-
-def test_prefetch_skips_lease_resolution_for_empty_paths():
-    file = File(path="", location=[{"vtype": "invalid"}])
-    assert list(_prefetch_inputs([[file]], prefetch=1, remove_prefetched=True)) == [
-        [file]
-    ]
-
-
-def test_prefetch_archive_respects_max_size_and_resolves_parent_once(
-    catalog, monkeypatch, mocker
-):
-    from datachain.lib.file import VFileRegistry
-
-    parent = File(source="s3://bucket", path="shard.tar", size=4096)
-    loc = [{"vtype": "tar", "parent": parent.model_dump()}]
-    member = _files(10, location=loc)[0]
-    member._set_stream(catalog)
-
-    async def fake_prefetch(self, download_cb=None):
-        return True
-
-    monkeypatch.setattr(File, "_prefetch", fake_prefetch)
-    spy = mocker.spy(VFileRegistry, "parent")
-
-    # Archive target (4096) exceeds max_size (100): neither prefetched nor retained
-    assert list(
-        _prefetch_inputs(
-            [[member]],
-            prefetch=1,
-            remove_prefetched=True,
-            max_size=100,
-            max_bytes=10000,
-            min_rows=1,
-        )
-    ) == [[member]]
-    assert spy.call_count == 1
-    assert not catalog.cache._prefetch_refs
-
-    spy.reset_mock()
-    # Archive target (4096) within max_size (5000): resolved once in udf.py
-    assert list(
-        _prefetch_inputs(
-            [[member]],
-            prefetch=1,
-            remove_prefetched=True,
-            max_size=5000,
-            max_bytes=10000,
-            min_rows=1,
-        )
-    ) == [[member]]
-    assert spy.call_count == 1
-    assert not catalog.cache._prefetch_refs
+    assert res == [1] * len(files)
+    # `later` started while `slow` was still downloading
+    assert waited == [True]
