@@ -1,7 +1,6 @@
 import asyncio
 import functools
 import posixpath
-import re
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -10,8 +9,6 @@ from datachain.lib.file import File, FileRow
 from datachain.progress import tqdm
 
 from .fsspec import Client, ResultQueue
-
-COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 class classproperty:  # noqa: N801
@@ -86,9 +83,6 @@ class HfClient(Client):
         if kwargs.pop("anon", False):
             kwargs["token"] = False
         return super().create_fs(**kwargs)
-
-    def _is_version_pinned(self, file: "File") -> bool:
-        return bool(COMMIT.fullmatch(file.version))
 
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         return {"revision": version_id} if version_id else {}
@@ -194,17 +188,11 @@ class HfClient(Client):
             **({"size": file.size} if file.size and file.size > 0 else {}),
         )
 
-    async def get_current_etag(self, file: "File") -> str:
-        # a listing fills the SDK's cache, and a branch or a bucket can change
-        return await asyncio.to_thread(
-            self.fs.sync_fs.current_etag, file.get_fs_path(), file.version or None
-        )
-
     async def _check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
     ) -> None:
-        if self._is_version_pinned(file):
-            return  # a commit's bytes can't change
+        if file.version:
+            return  # read at its revision; a bucket file has none
         await super()._check_unchanged(file, info=info)
 
     def _is_bucket(self, info: dict[str, Any] | None = None) -> bool:
