@@ -1,11 +1,11 @@
 """Hugging Face filesystem support, imported only for HF clients."""
 
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlparse
 
-import httpx
 from huggingface_hub import HfFileSystem, hf_file_system, hf_hub_url
 from huggingface_hub.constants import (
     HF_HUB_DOWNLOAD_TIMEOUT,
@@ -134,6 +134,12 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
                 exit_stack.close()
 
 
+def _http_errors() -> tuple[type[Exception], ...]:
+    """Errors of the SDK's HTTP library: requests' are OSErrors, httpx's not."""
+    module = sys.modules[type(get_session()).__module__.partition(".")[0]]
+    return (OSError, getattr(module, "HTTPError", OSError))
+
+
 class PinnedHfFileSystemFile(HfFileSystemFile):
     """Reuse a cross-origin redirect URL across range reads on an open file."""
 
@@ -160,6 +166,7 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
             url,
             headers=headers,
             timeout=HF_HUB_DOWNLOAD_TIMEOUT,
+            max_retries=5 if auth else 0,  # a failed reuse falls back to the Hub
         )
 
     def _fetch_range(self, start: int, end: int) -> bytes:
@@ -169,7 +176,7 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
             if resolved_url := self._resolved_url:
                 try:
                     r = self._request_range(resolved_url, start, end, auth=False)
-                except (httpx.HTTPError, HfHubHTTPError):
+                except _http_errors():
                     r = None
                 if r is not None and r.status_code == 206:
                     self._resolved_url_reused = True
