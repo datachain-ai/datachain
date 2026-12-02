@@ -836,6 +836,8 @@ def test_worker_thread_limits_handle_unknown_and_duplicate_native_pools(monkeypa
 def test_worker_thread_env_uses_cpu_share_for_nonpositive_native_limits(
     monkeypatch, name, value
 ):
+    for env_name in utils._THREAD_ENVS:
+        monkeypatch.delenv(env_name, raising=False)
     monkeypatch.setattr(utils, "usable_cpu_count", lambda: 8)
     monkeypatch.setenv(name, value)
     assert utils.worker_thread_env(2)[name] == "4"
