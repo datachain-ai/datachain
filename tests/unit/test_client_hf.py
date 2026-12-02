@@ -1,8 +1,10 @@
+import json
 import pickle
 import re
 import sys
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, unquote
 
@@ -18,6 +20,9 @@ from datachain.client.hf import HfClient
 from datachain.client.hf_file_system import PinnedHfFileSystem
 from datachain.lib.file import File
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 OLD, NEW = "a" * 40, "b" * 40
 DATE = "2024-10-12T00:00:00.000Z"
 
@@ -25,13 +30,18 @@ DATE = "2024-10-12T00:00:00.000Z"
 class FakeHub:
     """The Hugging Face Hub behind the SDK's HTTP client. The repository
     org/repo, as a dataset or a model, holds files per commit, and its branches
-    and tags name commits; org/bucket is a bucket. Other requests get a 404."""
+    and tags name commits; the bucket org/bucket holds files. Other requests get
+    a 404."""
 
     def __init__(self, http):
         self.http = http
         self.commits: dict[str, dict[str, bytes]] = {}
         self.refs: dict[str, str] = {}
+        self.bucket: dict[str, bytes] = {}
         self.denied: dict[str, tuple[int, str]] = {}  # path prefix -> error
+        self.page_size: int | None = None  # of a tree listing
+        self.last_commits = True  # whether expanded entries name their commit
+        self.serve_file: Callable | None = None  # (request, body) -> Response
         self.requests: list[str] = []
         self.closed: list[str] = []
 
@@ -42,6 +52,20 @@ class FakeHub:
     def deny(self, prefix: str, status: int, code: str = "") -> None:
         self.denied[prefix] = (status, code)
 
+    def response(self, chunks, status: int = 200, headers: dict | None = None):
+        """A response streaming ``chunks``, an iterable or a function returning
+        one, that records its closing."""
+        hub, base = self, self.http.SyncByteStream
+
+        class Stream(base):  # type: ignore[valid-type,misc]
+            def __iter__(self):
+                yield from chunks() if callable(chunks) else chunks
+
+            def close(self):
+                hub.closed.append(status)
+
+        return self.http.Response(status, headers=headers or {}, stream=Stream())
+
     def _sha(self, revision: str | None) -> str | None:
         revision = unquote(revision or "main")
         return revision if revision in self.commits else self.refs.get(revision)
@@ -49,77 +73,108 @@ class FakeHub:
     def _error(self, status: int, code: str = ""):
         return self.http.Response(status, headers={"X-Error-Code": code})
 
-    def _entries(self, sha: str, paths) -> list[dict]:
-        files, out = self.commits[sha], []
+    def _last_commit(self, sha: str, path: str) -> str:
+        last, previous = sha, None
+        for commit, files in self.commits.items():
+            if files.get(path) != previous:
+                last, previous = commit, files.get(path)
+            if commit == sha:
+                break
+        return last
+
+    def _entries(self, files: dict[str, bytes], paths, sha: str = "") -> list[dict]:
+        out = []
         for path in paths:
             if path in files:
-                last = {"id": sha, "title": "", "date": DATE}
-                size, blob = len(files[path]), f"blob-{sha[:4]}-{path}"
-                out.append(
-                    {"type": "file", "path": path, "size": size, "oid": blob}
-                    | {"lastCommit": last}
-                )
+                entry = {"type": "file", "path": path, "size": len(files[path])}
+                if not sha:
+                    out.append(entry | {"xetHash": f"xet-{path}", "uploadedAt": DATE})
+                    continue
+                commit = self._last_commit(sha, path)
+                entry["oid"] = f"blob-{commit[:4]}-{path}"
+                if self.last_commits:
+                    entry["lastCommit"] = {"id": commit, "title": "", "date": DATE}
+                out.append(entry)
             elif any(f.startswith(f"{path}/") for f in files):
                 out.append({"type": "directory", "path": path, "oid": "tree"})
         return out
 
-    def _tree(self, sha: str, folder: str, recursive: bool) -> list[str]:
+    def _tree(self, request, files: dict[str, bytes], folder: str, sha: str = ""):
+        recursive = request.url.params.get("recursive") in ("true", "True")
         prefix, names = f"{folder}/" if folder else "", set[str]()
-        for f in self.commits[sha]:
+        for f in files:
             if f.startswith(prefix):
                 parts = f[len(prefix) :].split("/")
                 depth = len(parts) if recursive else 1
                 names.update(prefix + "/".join(parts[: i + 1]) for i in range(depth))
-        return sorted(names)
+        entries = self._entries(files, sorted(names), sha)
+        start = int(request.url.params.get("cursor", 0))
+        end = start + self.page_size if self.page_size else len(entries)
+        headers = {}
+        if end < len(entries):
+            next_url = request.url.copy_merge_params({"cursor": end})
+            headers["Link"] = f'<{next_url}>; rel="next"'
+        return self.http.Response(200, json=entries[start:end], headers=headers)
 
-    def _file(self, request, sha: str | None, path: str):
-        body = self.commits.get(sha or "", {}).get(path)
-        if sha is None or body is None:
+    def _file(self, request, body: bytes | None, headers: dict):
+        if body is None:
             return self._error(404, "EntryNotFound")
-        headers = {"X-Repo-Commit": sha, "ETag": f'"blob-{sha[:4]}-{path}"'}
+        if self.serve_file and (response := self.serve_file(request, body)):
+            return response
         status = 200
         if ranged := request.headers.get("range"):
             start, _, end = ranged.removeprefix("bytes=").partition("-")
             body, status = body[int(start) : int(end) + 1 if end else None], 206
-        hub, base = self, self.http.SyncByteStream
+        headers["Content-Length"] = str(len(body))
+        return self.response([body], status, headers)
 
-        class Stream(base):  # type: ignore[valid-type,misc]
-            def __iter__(self):
-                yield body
+    def _repo(self, request, path: str):  # noqa: PLR0911
+        if m := re.fullmatch(
+            r"/api/(?:datasets|models)/org/repo(?:/revision/(.+))?", path
+        ):
+            if (sha := self._sha(m[1])) is None:
+                return self._error(404, "RevisionNotFound")
+            return self.http.Response(200, json={"id": "org/repo", "sha": sha})
+        api = r"/api/(?:datasets|models)/org/repo/(paths-info|tree)/([^/]+)/?(.*)"
+        if m := re.fullmatch(api, path):
+            if (sha := self._sha(m[2])) is None:
+                return self._error(404, "RevisionNotFound")
+            if m[1] == "tree":
+                return self._tree(request, self.commits[sha], m[3], sha)
+            paths = parse_qs(request.content.decode()).get("paths", [])
+            return self.http.Response(
+                200, json=self._entries(self.commits[sha], paths, sha)
+            )
+        if m := re.fullmatch(r"/(?:datasets/)?org/repo/resolve/([^/]+)/(.+)", path):
+            sha = self._sha(m[1]) or ""
+            etag = f'"blob-{self._last_commit(sha, m[2])[:4]}-{m[2]}"' if sha else ""
+            headers = {"X-Repo-Commit": sha, "ETag": etag}
+            return self._file(request, self.commits.get(sha, {}).get(m[2]), headers)
+        return None
 
-            def close(self):
-                hub.closed.append(path)
+    def _bucket(self, request, path: str):
+        if path == "/api/buckets/org/bucket":
+            info = {"id": "org/bucket", "private": False, "createdAt": DATE}
+            return self.http.Response(200, json=info | {"size": 0, "totalFiles": 0})
+        if m := re.fullmatch(r"/api/buckets/org/bucket/tree/?(.*)", path):
+            return self._tree(request, self.bucket, m[1])
+        if path == "/api/buckets/org/bucket/paths-info":
+            paths = json.loads(request.content or b"{}").get("paths", [])
+            return self.http.Response(200, json=self._entries(self.bucket, paths))
+        if m := re.fullmatch(r"/buckets/org/bucket/resolve/(.+)", path):
+            return self._file(request, self.bucket.get(m[1]), {})
+        return None
 
-        return self.http.Response(status, headers=headers, stream=Stream())
-
-    def __call__(self, request):  # noqa: PLR0911
+    def __call__(self, request):
         path = unquote(request.url.path)
         self.requests.append(path)
         for prefix, (status, code) in self.denied.items():
             if path.startswith(prefix):
                 return self._error(status, code)
-        if path == "/api/buckets/org/bucket":
-            info = {"id": "org/bucket", "private": False, "createdAt": DATE}
-            return self.http.Response(200, json=info | {"size": 0, "totalFiles": 0})
-        repo = r"(?:datasets|models)/org/repo"
-        if m := re.fullmatch(rf"/api/{repo}(?:/revision/(.+))?", path):
-            if (sha := self._sha(m[1])) is None:
-                return self._error(404, "RevisionNotFound")
-            return self.http.Response(200, json={"id": "org/repo", "sha": sha})
-        if m := re.fullmatch(rf"/api/{repo}/(paths-info|tree)/([^/]+)/?(.*)", path):
-            if (sha := self._sha(m[2])) is None:
-                return self._error(404, "RevisionNotFound")
-            if m[1] == "tree":
-                recursive = request.url.params.get("recursive") == "true"
-                paths = self._tree(sha, m[3], recursive)
-            else:
-                paths = parse_qs(request.content.decode()).get("paths", [])
-            return self.http.Response(200, json=self._entries(sha, paths))
-        if m := re.fullmatch(r"/(?:datasets/)?org/repo/resolve/([^/]+)/(.+)", path):
-            return self._file(request, self._sha(m[1]), m[2])
-        if re.match(r"/(api/)?(datasets|models|spaces)/", path):
+        response = self._repo(request, path) or self._bucket(request, path)
+        if response is None and re.match(r"/(api/)?(datasets|models|spaces)/", path):
             return self._error(404, "RepoNotFound")
-        return None
+        return response
 
 
 @pytest.fixture
@@ -350,13 +405,23 @@ def test_a_file_with_a_version_is_read_without_an_unchanged_check(client, hub, v
     assert hub.requests == []
 
 
-def test_a_file_without_a_version_is_checked_against_its_etag(client, hub):
-    file = File(source=client.uri, path="org/repo/a.txt", etag="blob-aaaa-a.txt")
+@pytest.mark.parametrize(
+    "client_name,path,etag",
+    [
+        ("datasets", "org/repo/a.txt", "blob-bbbb-a.txt"),
+        ("buckets", "org/bucket/a.txt", "xet-a.txt"),
+    ],
+    ids=["repo", "bucket"],
+)
+def test_a_file_without_a_version_is_checked_against_its_etag(
+    catalog, hub, client_name, path, etag
+):
+    hub.bucket["a.txt"] = b"new!"
+    client = HfClient(client_name, {"token": False}, catalog.cache)
 
-    with pytest.raises(
-        FileNotFoundError, match=re.escape("etag was blob-aaaa-a.txt, now blob-bbbb")
-    ):
-        client.check_unchanged(file)
+    client.check_unchanged(File(source=client.uri, path=path, etag=etag))
+    with pytest.raises(FileNotFoundError, match=re.escape(f"etag was old, now {etag}")):
+        client.check_unchanged(File(source=client.uri, path=path, etag="old"))
 
 
 @pytest.mark.parametrize("prefix", ["datasets/org/", "org/"])
@@ -463,7 +528,7 @@ def test_stream_file_close_releases_the_response(client, hub):
         "datasets/org/repo@main/a.txt", "rb", block_size=0
     ) as f:
         assert f.read() == b"newer!"
-    assert hub.closed == ["a.txt"]
+    assert hub.closed == [200]
 
 
 @pytest.mark.parametrize(
