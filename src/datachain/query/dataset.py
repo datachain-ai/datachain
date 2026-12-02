@@ -2965,7 +2965,7 @@ class DatasetQuery:
         return cast("Self", rewritten)
 
     @detach
-    def select(self, *args, implicit_sys: bool = False, **kwargs) -> "Self":
+    def select(self, *args, **kwargs) -> "Self":
         """
         Select the given columns or expressions using a subquery.
 
@@ -2981,8 +2981,14 @@ class DatasetQuery:
             >>> ds.select(C.name, size10x=C.size * 10).order_by(C.size10x).results()
         """
         named_args = [v.label(k) for k, v in kwargs.items()]
+        return self.select_columns((*args, *named_args))
+
+    @detach
+    def select_columns(self, columns: Sequence, implicit_sys: bool = False) -> "Self":
+        """Select `columns`; with `implicit_sys`, the sys columns are kept only
+        for internal use and are not part of the selected signals."""
         query = self.clone()
-        query.steps.append(SQLSelect((*args, *named_args), implicit_sys=implicit_sys))
+        query.steps.append(SQLSelect(tuple(columns), implicit_sys=implicit_sys))
         return query
 
     @detach

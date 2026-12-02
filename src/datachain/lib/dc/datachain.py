@@ -1805,7 +1805,7 @@ class DataChain:
 
         columns = new_schema.db_signals()
         return self._evolve(
-            query=self._query.select(*columns, implicit_sys=implicit_sys),
+            query=self._query.select_columns(columns, implicit_sys=implicit_sys),
             signal_schema=new_schema,
         )
 
