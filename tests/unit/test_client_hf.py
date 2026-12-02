@@ -1,7 +1,8 @@
+import base64
+import importlib
 import json
 import pickle
 import re
-import sys
 from contextlib import aclosing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -25,6 +26,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 OLD, NEW = "a" * 40, "b" * 40
+needs_buckets = pytest.mark.skipif(
+    not hasattr(hf_file_system, "HfFileSystemResolvedBucketPath"),
+    reason="huggingface_hub 0.x has no buckets",
+)
 DATE = "2024-10-12T00:00:00.000Z"
 
 
@@ -138,6 +143,15 @@ class FakeHub:
             if (sha := self._sha(m[1])) is None:
                 return self._error(404, "RevisionNotFound")
             return self.http.Response(200, json={"id": "org/repo", "sha": sha})
+        if m := re.fullmatch(r"/api/(?:datasets|models)/org/repo/preupload/(.+)", path):
+            files = json.loads(request.content)["files"]
+            modes = [
+                {"path": f["path"], "uploadMode": "regular", "shouldIgnore": False}
+                for f in files
+            ]
+            return self.http.Response(200, json={"files": modes})
+        if m := re.fullmatch(r"/api/(?:datasets|models)/org/repo/commit/(.+)", path):
+            return self._commit(request, unquote(m[1]))
         api = r"/api/(?:datasets|models)/org/repo/(paths-info|tree)/([^/]+)/?(.*)"
         if m := re.fullmatch(api, path):
             if (sha := self._sha(m[2])) is None:
@@ -154,6 +168,18 @@ class FakeHub:
             headers = {"X-Repo-Commit": sha, "ETag": etag}
             return self._file(request, self.commits.get(sha, {}).get(m[2]), headers)
         return None
+
+    def _commit(self, request, branch: str):
+        """A commit of regular (base64) files on top of ``branch``."""
+        files = dict(self.commits.get(self._sha(branch) or "", {}))
+        for line in request.content.splitlines():
+            op = json.loads(line)
+            if op["key"] == "file":
+                files[op["value"]["path"]] = base64.b64decode(op["value"]["content"])
+        sha = f"{len(self.commits):040x}"
+        self.commit(sha, files, branch)
+        url = f"https://huggingface.co/datasets/org/repo/commit/{sha}"
+        return self.http.Response(200, json={"commitUrl": url, "commitOid": sha})
 
     def _bucket(self, request, path: str):
         if path == "/api/buckets/org/bucket":
@@ -180,13 +206,78 @@ class FakeHub:
         return response
 
 
+def _requests_session(respond, http):
+    """A requests session, as huggingface_hub 0.x uses, served by ``respond``."""
+    import io
+
+    import requests
+    from requests.adapters import BaseAdapter
+    from requests.structures import CaseInsensitiveDict
+
+    class Raw(io.RawIOBase):
+        def __init__(self, reply):
+            self.reply, self.chunks, self.rest = reply, reply.iter_bytes(), b""
+
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            while not self.rest:
+                self.rest = next(self.chunks, None)
+                if self.rest is None:
+                    self.rest = b""
+                    return 0
+            n = min(len(buffer), len(self.rest))
+            buffer[:n], self.rest = self.rest[:n], self.rest[n:]
+            return n
+
+        def close(self):
+            if not self.closed:
+                self.reply.close()
+            super().close()
+
+    class Adapter(BaseAdapter):
+        def send(self, request, stream=False, **kwargs):
+            body = request.body or b""
+            reply = respond(
+                http.Request(
+                    request.method,
+                    request.url,
+                    headers=dict(request.headers),
+                    content=body.encode() if isinstance(body, str) else body,
+                )
+            )
+            response = requests.Response()
+            response.status_code = reply.status_code
+            response.reason = http.codes.get_reason_phrase(reply.status_code)
+            response.headers = CaseInsensitiveDict(reply.headers)
+            response.raw, response.url, response.request = (
+                Raw(reply),
+                request.url,
+                request,
+            )
+            if not stream:
+                _ = response.content
+            return response
+
+        def close(self):
+            pass
+
+    session = requests.Session()
+    session.mount("http://", Adapter())
+    session.mount("https://", Adapter())
+    return session
+
+
 @pytest.fixture
 def hub():
     """A FakeHub whose org/repo has a.txt at OLD and a newer a.txt at NEW,
-    the head of main."""
-    from huggingface_hub.utils import _http, get_session, set_client_factory
+    the head of main. It serves huggingface_hub 1.x and later through their
+    client factory, and 0.x through its requests session."""
+    from huggingface_hub.utils import _http, get_session
 
-    http = sys.modules[type(get_session()).__module__.partition(".")[0]]
+    module = type(get_session()).__module__.partition(".")[0]
+    http = importlib.import_module("httpx" if module == "requests" else module)
     fake = FakeHub(http)
     fake.commit(OLD, {"a.txt": b"old!"})
     fake.commit(NEW, {"a.txt": b"newer!"}, "main")
@@ -194,9 +285,18 @@ def hub():
     def respond(request):
         return fake(request) or http.Response(404)
 
-    set_client_factory(lambda: http.Client(transport=http.MockTransport(respond)))
-    yield fake
-    set_client_factory(_http.default_client_factory)
+    if module == "requests":
+        from huggingface_hub import configure_http_backend
+
+        configure_http_backend(lambda: _requests_session(respond, http))
+        yield fake
+        configure_http_backend()
+    else:
+        _http.set_client_factory(
+            lambda: http.Client(transport=http.MockTransport(respond))
+        )
+        yield fake
+        _http.set_client_factory(_http.default_client_factory)
     PinnedHfFileSystem.clear_instance_cache()  # instances cache listings
 
 
@@ -412,7 +512,7 @@ def test_a_file_with_a_version_is_read_without_an_unchanged_check(client, hub, v
     "client_name,path,etag",
     [
         ("datasets", "org/repo/a.txt", "blob-bbbb-a.txt"),
-        ("buckets", "org/bucket/a.txt", "xet-a.txt"),
+        pytest.param("buckets", "org/bucket/a.txt", "xet-a.txt", marks=needs_buckets),
     ],
     ids=["repo", "bucket"],
 )
@@ -484,7 +584,8 @@ def test_unpinned_paths_use_sdk_repo_type(catalog, hub, path):
 
 
 def test_special_ref_path_matches_sdk_parsing(client, hub):
-    hub.refs["refs/convert/parquet-v2"] = NEW
+    # huggingface_hub 0.x reads the ref as refs/convert/parquet
+    hub.refs["refs/convert/parquet-v2"] = hub.refs["refs/convert/parquet"] = NEW
     path = "datasets/org/repo@refs/convert/parquet-v2/a.parquet"
     expected = hf_file_system.HfFileSystem(token=False).resolve_path(path)
     resolved = client.fs.sync_fs.resolve_path(path, revision=OLD)
@@ -601,13 +702,11 @@ def test_bucket_file_metadata(catalog):
     )
 
 
+@needs_buckets
 def test_bucket_paths_resolve_without_a_revision(catalog, hub):
     fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
     resolved = fs.resolve_path("buckets/org/bucket/file.bin", revision=OLD)
-    assert getattr(resolved, "bucket_id", getattr(resolved, "repo_id", None)) in {
-        "org/bucket",
-        "buckets/org",
-    }
+    assert resolved.bucket_id == "org/bucket"
 
 
 def test_anon_translates_to_token_false_and_credentials_detected():
@@ -643,6 +742,26 @@ def test_an_auth_error_is_also_a_permission_error(client, hub, status, code, den
     assert isinstance(restored, PermissionError) is denied
     if status != 401 and not code:
         assert isinstance(restored, HfHubHTTPError)
+
+
+@pytest.mark.parametrize("method", ["info", "ls", "find"])
+def test_listing_a_gated_repo_raises_permission_error(client, hub, method):
+    hub.deny("/api/datasets/org/repo/tree/", 403, "GatedRepo")
+    hub.deny("/api/datasets/org/repo/paths-info/", 403, "GatedRepo")
+
+    with pytest.raises(PermissionError):
+        getattr(client.fs.sync_fs, method)(
+            f"datasets/org/repo@{OLD}/a.txt", expand_info=True
+        )
+
+
+def test_writing_a_file_commits_it(client, hub):
+    with client.fs.sync_fs.open("datasets/org/repo/b.txt", "wb") as f:
+        f.write(b"written")
+
+    assert hub.commits[hub.refs["main"]] == {"a.txt": b"newer!", "b.txt": b"written"}
+    with pytest.raises(NotImplementedError):  # the SDK's own modes stay
+        client.fs.sync_fs.open("datasets/org/repo/b.txt", "ab")
 
 
 @pytest.mark.parametrize("block_size", [None, 0])
