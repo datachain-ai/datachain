@@ -282,7 +282,7 @@ class GCSClient(RangeListedClient):
                         return None  # no etag to compare with the listed one
                     if (
                         not pinned
-                        and getattr(file, "md5", "")
+                        and getattr(file, "md5", False)
                         and etag.strip('"') != file.etag
                     ):
                         return None  # metadata can change the etag without the MD5
