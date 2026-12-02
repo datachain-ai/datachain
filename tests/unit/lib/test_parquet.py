@@ -1022,3 +1022,39 @@ def test_read_parquet_filter_on_column_missing_in_one_file(tmp_dir, test_session
     assert drift.filter(C("extra").is_(None) & (C("a") == 2)).to_list(
         "source.index", "a", "extra"
     ) == [(2, 2, None)]
+
+
+@pytest.mark.parametrize(
+    "join",
+    [
+        pytest.param(
+            lambda c: c.select("id", "payload").merge(
+                c.select("id", "name"), on="sys.rand", inner=True
+            ),
+            id="two_selections",
+        ),
+        pytest.param(
+            lambda c: (
+                (left := c.select("id", "payload")).to_list(),
+                left.merge(c.select("id", "name"), on="sys.rand", inner=True),
+            )[1],
+            id="after_one_selection_ran",
+        ),
+        pytest.param(
+            lambda c: (
+                (names := c.select("id", "name"))
+                .save("names")
+                .merge(names, on="sys.rand", inner=True)
+            ),
+            id="saved_selection_and_its_chain",
+        ),
+    ],
+)
+def test_read_parquet_self_join_on_sys_rand(tmp_dir, test_session, join):
+    path = tmp_dir / "rand_join.parquet"
+    pq.write_table(
+        pa.table({"id": [1, 2, 3], "payload": list("xyz"), "name": list("abc")}),
+        path,
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    assert sorted(join(chain).to_list("id", "right_id")) == [(1, 1), (2, 2), (3, 3)]
