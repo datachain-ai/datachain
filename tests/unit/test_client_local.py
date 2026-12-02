@@ -60,6 +60,16 @@ def test_put_in_cache_stale_etag_raises_when_client_ignores_versions(tmp_path, c
         client.put_in_cache(file)
 
 
+def test_local_md5_check_reports_mismatch_instead_of_missing_async_api(
+    tmp_path, catalog
+):
+    client = FileClient.from_source(str(tmp_path), catalog.cache)
+    (tmp_path / "file.bin").write_bytes(b"hello")
+    file = File(source=client.uri, path="file.bin", md5="stored-md5")
+    with pytest.raises(FileNotFoundError, match="md5 was stored-md5"):
+        client.check_unchanged(file)
+
+
 def test_put_in_cache_stale_local_etag_reports_raw_value_and_mtime(tmp_path, catalog):
     client = FileClient.from_source(str(tmp_path), catalog.cache)
 

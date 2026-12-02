@@ -604,15 +604,17 @@ def ensure_listing(
 
 def rows_digest(rows: Iterable[tuple], with_etag: bool) -> int:
     """The sum of a 128-bit hash of each ``FileRow`` row's identity: its source,
-    path, version id (or, without one, its delete time, md5 or etag), size, whether
-    it is the latest version, and its etag when ``with_etag``. A sum, not XOR, so
-    that a file listed twice counts twice; the order of rows does not matter."""
+    path, version id (or, without one, its delete time or etag), size, whether
+    it is the latest version, MD5 when available, and its etag when ``with_etag``.
+    A sum, not XOR, so a file listed twice counts twice; row order does not matter."""
     total = 0
     for row in rows:
         source, path, size, version, etag, is_latest, modified, _, md5, deleted = row
         if version in ("", "null"):
-            version = str(modified) if deleted else md5 or etag
+            version = str(modified) if deleted else etag
         key = f"{source}\0{path}\0{version}\0{size}\0{is_latest:d}"
+        if md5:
+            key += f"\0{md5}"
         if with_etag:
             key += f"\0{etag}"
         digest = blake2b(key.encode(errors="surrogatepass"), digest_size=16)

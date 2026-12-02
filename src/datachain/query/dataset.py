@@ -317,6 +317,7 @@ class DeltaSpec:
     compare: str | Sequence[str] | None = None
     delta_retry: bool | str | None = None
     delta_unsafe: bool = False
+    compare_md5: bool = False
 
     @staticmethod
     def _normalize_hash_value(
@@ -334,7 +335,8 @@ class DeltaSpec:
             self.delta_retry,
             self.delta_unsafe,
         )
-        return hashlib.sha256(repr(normalized).encode("utf-8")).hexdigest()
+        signature = (normalized, "md5") if self.compare_md5 else normalized
+        return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
 
 
 @frozen
@@ -355,6 +357,8 @@ class QueryStep:
         """Defaults of the ``File`` columns the stored table lacks, for the
         signals of this version's schema: NULL under a NULL ``Optional[File]``."""
         schema = self.dataset.get_version(self.dataset_version).feature_schema
+        if not schema and is_listing_dataset(self.dataset.name):
+            schema = SignalSchema({"file": File}).serialize()
         cols = []
         signals = SignalSchema.deserialize(schema).db_signals() if schema else []
         for name in signals:

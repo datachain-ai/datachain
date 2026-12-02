@@ -401,6 +401,35 @@ def test_delta_no_change_records_reused_output_access(test_session, monkeypatch)
     assert (output_name, "1.0.0") in accessed
 
 
+def test_delta_update_metastore_calls(test_session, mocker):
+    catalog = test_session.catalog
+
+    def delta_update():
+        return (
+            dc.read_dataset(
+                "calls_source", session=test_session, delta=True, delta_on="id"
+            )
+            .map(double=lambda id: id * 2, output=int)
+            .save("calls_output")
+        )
+
+    dc.read_values(id=list(range(10)), session=test_session).save("calls_source")
+    delta_update()
+    dc.read_values(id=list(range(15)), session=test_session).save("calls_source")
+
+    get_dataset = mocker.spy(catalog, "get_dataset")
+    get_project = mocker.spy(catalog.metastore, "get_project")
+    record_access = mocker.spy(catalog.metastore, "record_dataset_version_access")
+
+    result = delta_update()
+
+    assert get_dataset.call_count == 13
+    assert get_project.call_count == 0
+    assert record_access.call_count == 7
+    assert result.version == "1.0.1"
+    assert sorted(result.to_values("double")) == [i * 2 for i in range(15)]
+
+
 def test_delta_replay_regenerates_system_columns(test_session):
     source_name = f"regen_source_{uuid.uuid4().hex[:8]}"
     result_name = f"regen_result_{uuid.uuid4().hex[:8]}"
@@ -1390,11 +1419,31 @@ def test_delta_keys_on_gcs_follow_generation(
     uris, client_config, on, compare, expected
 ):
     keys = {
-        "gcs": (("file.path", "file.version"), "file.size"),
-        "gcs_unversioned": ("file.path", ("file.size", "file.etag")),
-        "default": (on, compare),
+        "gcs": (("file.path", "file.version"), "file.size", False),
+        "gcs_unversioned": ("file.path", ("file.size", "file.etag"), True),
+        "default": (on, compare, False),
     }
     assert _delta_keys(uris, client_config, on, compare) == keys[expected]
+
+
+def test_explicit_gcs_delta_key_is_not_rewritten():
+    explicit = tuple(DEFAULT_DELTA_ON)
+    assert _delta_keys(["gs://b/"], {}, explicit, None)[0] == explicit
+
+
+def test_gcs_delta_result_mapping_preserves_default_key():
+    right_on = ("renamed.path", "renamed.etag", "renamed.version")
+    assert _delta_keys(["gs://b/"], {}, DEFAULT_DELTA_ON, None, right_on) == (
+        tuple(DEFAULT_DELTA_ON),
+        None,
+        False,
+    )
+
+
+def test_explicit_gcs_delta_comparison_does_not_enable_md5():
+    assert _delta_keys(
+        ["gs://b/"], {"version_aware": False}, "file.path", ("file.size", "file.etag")
+    ) == ("file.path", ("file.size", "file.etag"), False)
 
 
 @pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)
@@ -1455,12 +1504,67 @@ def test_delta_from_gcs_without_versions_uses_md5(
     run()
     assert sorted(processed) == ["a.txt", "b.txt"]
     processed.clear()
-    # Re-uploading a.txt with identical bytes gives it a new etag with the same MD5;
-    # same-size overwrite of b.txt changes its MD5: only b.txt is reprocessed.
+    # Re-uploading a.txt preserves its MD5; same-size overwrite of b.txt changes it.
     File.upload(b"1", uri + "a.txt", ctc.catalog)
     File.upload(b"3", uri + "b.txt", ctc.catalog)
     assert sorted(run().to_values("t")) == ["1", "3"]
     assert processed == ["b.txt"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"delta_on": "file.path", "delta_compare": ("file.size", "file.etag")},
+        {"delta_on": ("file.path", "file.etag", "file.version")},
+        {"delta_result_on": ("renamed.path", "renamed.etag", "renamed.version")},
+    ],
+)
+@pytest.mark.parametrize("content_changed", [False, True])
+def test_gcs_delta_preserves_explicit_etag_options(
+    test_session, monkeypatch, options, content_changed
+):
+    from datachain.client.gcs import GCSClient
+    from datachain.lib.listing import file_row
+
+    files = [
+        File(source="gs://delta-options", path=name, size=1, etag="old", md5="same")
+        for name in ["a.txt", "b.txt"]
+    ]
+
+    async def scan(self, *args, **kwargs):
+        yield [file_row(file) for file in files]
+
+    monkeypatch.setattr(GCSClient, "scandir", scan)
+    processed = []
+
+    def measure(file: File) -> int:
+        processed.append(file.path)
+        return file.size
+
+    def run():
+        chain = dc.read_storage(
+            "gs://delta-options/",
+            versions=False,
+            anon=True,
+            delta=True,
+            update=True,
+            session=test_session,
+            **options,
+        ).settings(prefetch=0)
+        signal = "renamed" if "delta_result_on" in options else "file"
+        if signal == "renamed":
+            chain = chain.mutate(renamed=C.file)
+        return chain.map(n=measure, params=signal).save("etag_options")
+
+    run()
+    processed.clear()
+    files[0] = files[0].model_copy(update={"etag": "metadata-update"})
+    if content_changed:
+        files[1] = files[1].model_copy(update={"etag": "new", "md5": "new-content"})
+    assert run().count() == 2
+    expected = (["a.txt"] if options else []) + (["b.txt"] if content_changed else [])
+    assert sorted(processed) == expected
 
 
 def _strip_file_md5_from_stored_dataset(
@@ -1731,6 +1835,15 @@ def test_backward_compat_dataset_without_file_md5(
     lst_chain, _ = read_listing_dataset(lst_name, session=test_session)
     assert lst_chain.to_values("file.md5") == [""]
     assert lst_chain.to_values("file.is_deleted") == [False]
+
+    dataset = test_session.catalog.get_dataset(
+        lst_name, namespace_name=ns, project_name=proj, versions=None
+    )
+    test_session.catalog.metastore.update_dataset_version(
+        dataset, dataset.latest_version, feature_schema={}
+    )
+    lst_chain, _ = read_listing_dataset(lst_name, session=test_session)
+    assert lst_chain.to_values("file.md5") == [""]
 
 
 def test_delta_gen_without_delta_on_column_in_udf_params(test_session):
