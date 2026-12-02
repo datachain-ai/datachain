@@ -1,8 +1,11 @@
+import asyncio
 import base64
 import importlib
 import json
 import pickle
 import re
+import sys
+import time
 from contextlib import aclosing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -678,6 +681,49 @@ def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub):
                 return [row.path for row in page]
 
     assert sync(get_loop(), cancel_after_first_page) == ["org/repo/a.txt"]
+
+
+def test_a_cancelled_listing_frees_its_thread(client, hub):
+    hub.commit(NEW, {f"{i:02}.txt": b"x" for i in range(50)}, "main")
+    client.LIST_PAGE_SIZE = 1  # more pages than the listing queue holds
+
+    async def first_page():
+        async with aclosing(client.scandir("org/repo")) as pages:
+            async for page in pages:
+                await asyncio.sleep(0.3)  # the listing fills the queue meanwhile
+                return [row.path for row in page]
+
+    def listing_threads():
+        frames = sys._current_frames().values()
+        return [f for f in frames if any(c.co_name == "_list" for c in _codes(f))]
+
+    assert sync(get_loop(), first_page) == ["org/repo/00.txt"]
+    deadline = time.monotonic() + 5
+    while listing_threads() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not listing_threads()
+
+
+def _codes(frame):
+    while frame is not None:
+        yield frame.f_code
+        frame = frame.f_back
+
+
+def test_listing_an_empty_repository(client, hub):
+    hub.commit(NEW, {}, "main")
+    assert _listing(client, "org/repo") == []
+
+
+@pytest.mark.skipif(
+    not hasattr(hf_file_system, "parse_hf_uri"),
+    reason="huggingface_hub 0.x reads the @ as a revision",
+)
+def test_listing_a_file_with_an_at_sign_in_its_name(client, hub):
+    hub.commit(NEW, {"a@b.txt": b"x"}, "main")
+    assert _listing(client, "org/repo/a@b.txt") == [
+        [("org/repo/a@b.txt", 1, "blob-bbbb-a@b.txt", NEW)]
+    ]
 
 
 def test_recursive_listing_requires_last_commit(client, hub):

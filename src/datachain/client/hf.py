@@ -104,8 +104,6 @@ class HfClient(Client):
         with tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False) as pbar:
 
             def emit(page: list[FileRow]) -> None:
-                if stop.is_set():
-                    return
                 pbar.update(len(page))
                 put = asyncio.run_coroutine_threadsafe(result_queue.put(page), loop)
                 while not stop.is_set():  # a stopped reader leaves the queue full
@@ -132,8 +130,6 @@ class HfClient(Client):
         fs = self.fs.sync_fs
         resolved = fs.resolve_path(path)
         repository = bool(getattr(resolved, "repo_id", None))
-        if repository and "@" in path and not getattr(resolved, "_raw_revision", None):
-            resolved = fs.resolve_path(path, revision=resolved.revision)
         path = resolved.unresolve()
         under = f"{path}/"
         base = f"{prefix}/" if prefix else ""
