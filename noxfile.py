@@ -66,6 +66,29 @@ def tests(session: nox.Session) -> None:
     )
 
 
+@nox.session(python="3.11")
+def hf_legacy(session: nox.Session) -> None:
+    """HF tests on huggingface_hub 0.x, which transformers 4.x still pins."""
+    session.install(".[tests]")
+    session.install(
+        "huggingface_hub==0.36.0",
+        "datasets==4.0.0",
+        "transformers==4.57.1",
+        "tokenizers==0.22.1",
+    )
+    log_installed_packages(session)
+    session.run(
+        "pytest",
+        "--cov",
+        "--cov-config=pyproject.toml",
+        "--cov-report=xml:coverage-hf-legacy.xml",
+        "tests/unit/test_client_hf.py",
+        "tests/func/test_hf.py",
+        *session.posargs,
+        env={"COVERAGE_FILE": ".coverage.hf_legacy"},
+    )
+
+
 @nox.session(python=python_versions)
 def e2e(session: nox.Session) -> None:
     session.install(".[tests]")
