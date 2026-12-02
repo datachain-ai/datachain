@@ -593,8 +593,9 @@ class DataChain:
                 If True, all available CPUs are used. Defaults to 1.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
-            min_task_size: Minimum number of rows per worker/process for parallel
-                processing by UDFs. Defaults to 1.
+            min_task_size: Minimum number of rows per task when Studio splits a UDF
+                across `workers`. Each worker can run several tasks. Has no effect on
+                local `parallel` processes. Defaults to 1.
             batch_size: Number of rows per insert by UDF to fine tune and balance speed
                 and memory usage. This might be useful when processing large rows
                 or when running into memory issues. Defaults to 10,000. It does not
