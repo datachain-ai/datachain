@@ -104,6 +104,36 @@ def test_file_stem_of_slash_free_invalid_utf8_or_nul_text(sqlite_db, path, file_
     assert tuple(sqlite_db.execute(query)) == ((file_stem,),)
 
 
+@pytest.mark.parametrize(
+    "path,name,file_stem,file_ext",
+    [
+        ("ab\0c.txt", "ab\0c.txt", "ab\0c", "txt"),
+        ("dir/ab\0c.txt", "ab\0c.txt", "ab\0c", "txt"),
+        ("a\0/b.txt", "b.txt", "b", "txt"),
+        ("x.t\0t", "x.t\0t", "x", "t\0t"),
+        ("dir/é\0...txt", "é\0...txt", "é\0", "txt"),
+        ("\0", "\0", "\0", ""),
+    ],
+)
+@pytest.mark.parametrize(
+    "operand",
+    [
+        lambda column: column,
+        lambda column: column.op("||")(sa.literal("")),
+        lambda column: sa.func.coalesce(column, ""),
+    ],
+    ids=["column", "concat", "coalesce"],
+)
+def test_path_functions_treat_nul_as_ordinary_character(
+    sqlite_db, operand, path, name, file_stem, file_ext
+):
+    arg = operand(sa.column("path"))
+    query = select(
+        pathfunc.name(arg), pathfunc.file_stem(arg), pathfunc.file_ext(arg)
+    ).select_from(values([(path,)], ["path"]))
+    assert tuple(sqlite_db.execute(query)) == ((name, file_stem, file_ext),)
+
+
 def test_file_stem_of_operand_changing_type_between_evaluations(sqlite_db):
     operands = itertools.cycle(["9", 9])
     sqlite_db.db.create_function("volatile", 0, lambda: next(operands))

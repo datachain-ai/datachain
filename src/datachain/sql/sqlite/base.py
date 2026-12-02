@@ -505,22 +505,22 @@ def path_file_stem(path):
     sqlite_stem = func.rtrim(
         func.substr(path, 1, func.length(path) - name_file_ext_length(path)), dot
     )
+    callback = func.dc_path_file_stem(path)
     if is_plain_column(path):
         # The callback cannot take invalid UTF-8; SQLite's functions stop at a NUL.
         in_sqlite = (func.typeof(path) != "text") | (
             func.instr(path, func.char(0)) == 0
         )
-        return case(
-            (no_slash & in_sqlite, sqlite_stem), else_=func.dc_path_file_stem(path)
-        )
-    # A volatile operand may change between typeof() and the callback.
+        return case((no_slash & in_sqlite, sqlite_stem), else_=callback)
+    # SQLite length() stops at NUL. A volatile path can change after this check.
+    has_nul = (func.typeof(path) == "text") & (func.instr(path, func.char(0)) > 0)
     parent_length = func.length(path_parent(path))
     name = func.ltrim(func.substr(path, parent_length + 1), slash)
     stem_length = func.length(path) - parent_length - name_file_ext_length(name)
     sqlite_path_stem = func.ltrim(
         func.rtrim(func.substr(path, parent_length + 1, stem_length), dot), slash
     )
-    return case((no_slash, sqlite_stem), else_=sqlite_path_stem)
+    return case((has_nul, callback), (no_slash, sqlite_stem), else_=sqlite_path_stem)
 
 
 def path_file_ext(path):
