@@ -240,8 +240,9 @@ class FakeHub:
         return response
 
 
-def _requests_session(respond, http):
-    """A requests session, as huggingface_hub 0.x uses, served by ``respond``."""
+def _requests_session(respond, http, options):
+    """A requests session, as huggingface_hub 0.x uses, served by ``respond``,
+    with the ``auth`` and ``headers`` of ``options``."""
     import io
 
     import requests
@@ -273,14 +274,17 @@ def _requests_session(respond, http):
     class Adapter(BaseAdapter):
         def send(self, request, stream=False, **kwargs):
             body = request.body or b""
-            reply = respond(
-                http.Request(
-                    request.method,
-                    request.url,
-                    headers=dict(request.headers),
-                    content=body.encode() if isinstance(body, str) else body,
+            try:
+                reply = respond(
+                    http.Request(
+                        request.method,
+                        request.url,
+                        headers=dict(request.headers),
+                        content=body.encode() if isinstance(body, str) else body,
+                    )
                 )
-            )
+            except http.TransportError as e:
+                raise requests.ConnectionError(str(e)) from e
             response = requests.Response()
             response.status_code = reply.status_code
             response.reason = http.codes.get_reason_phrase(reply.status_code)
@@ -298,6 +302,8 @@ def _requests_session(respond, http):
             pass
 
     session = requests.Session()
+    session.auth = options.get("auth")
+    session.headers.update(options.get("headers", {}))
     session.mount("http://", Adapter())
     session.mount("https://", Adapter())
     return session
@@ -323,7 +329,9 @@ def hub():
     if module == "requests":
         from huggingface_hub import configure_http_backend
 
-        configure_http_backend(lambda: _requests_session(respond, http))
+        configure_http_backend(
+            lambda: _requests_session(respond, http, fake.client_options)
+        )
         yield fake
         configure_http_backend()
     else:
@@ -943,11 +951,11 @@ def test_range_reads_go_to_the_hub_unless_the_url_can_be_reused(ranged, hub, red
 def test_range_reads_never_reuse_a_url_when_the_session_has_credentials(
     ranged, hub, options
 ):
-    from huggingface_hub.utils import close_session
+    from huggingface_hub import utils
 
     client, file = ranged
     hub.client_options.update(options)
-    close_session()
+    getattr(utils, "close_session", getattr(utils, "reset_sessions", None))()
     assert _read(client, file, 2) == [b"0123", b"4567"]
     assert len([s for s in hub.seen if s[0] == RESOLVE_URL]) == 2
 
@@ -988,6 +996,7 @@ def test_an_expired_cdn_url_is_refreshed_once(ranged, hub, status):
     )
 
 
+@needs_buckets
 def test_bucket_range_reads_go_through_the_sdk(catalog, hub):
     hub.bucket["file"] = b"0123456789"
     fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
