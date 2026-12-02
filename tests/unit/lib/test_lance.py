@@ -643,6 +643,8 @@ def test_lance_s3_and_storage_options(
     s.catalog.source_client_configs[ctc.src_uri] = bad
     rl_opts = partial(dc.read_lance, uri, session=s, storage_options=lance_opts)
     assert sorted(rl_opts(anon=False).to_values("v")) == [10, 20, 30]
+    ((src, val),) = rl_opts(anon=False).filter(C("id") == 3).to_list("source", "v")
+    assert (val, src.read()["v"]) == (30, 30)
     dc.read_values(id=[4], v=[40], session=s).to_lance(
         uri, mode="overwrite", storage_options=lance_opts
     )
@@ -735,3 +737,44 @@ def test_lance_commit_time_is_timezone_independent(tmp_dir, monkeypatch):
     monkeypatch.undo()
     time.tzset()
     assert stamps[0] == stamps[1]
+
+
+def test_to_lance_writes_a_file_when_the_buffer_fills(
+    tmp_dir, test_session, monkeypatch
+):
+    monkeypatch.setattr(arrow, "LANCE_WRITE_BUFFER_BYTES", 1)
+    path = tmp_dir / "buffered.lance"
+    dc.read_values(x=list(range(6)), session=test_session).to_lance(path, chunk_size=2)
+
+    assert len(lance.dataset(str(path)).get_fragments()) == 3
+    assert sorted(dc.read_lance(path, session=test_session).to_values("x")) == list(
+        range(6)
+    )
+
+
+def test_read_lance_file_filter_reads_kept_rows_of_other_columns(
+    tmp_dir, test_session, monkeypatch
+):
+    class Point(dc.DataModel):
+        x: int
+        y: str
+
+    path = tmp_dir / "points.lance"
+    dc.read_values(
+        id=list(range(10)),
+        p=[Point(x=i % 3, y=f"y{i}") for i in range(10)],
+        session=test_session,
+    ).to_lance(path, table=False)
+    monkeypatch.setattr(arrow.ArrowGenerator, "DEFAULT_BATCH_SIZE", 4)
+    chain = dc.read_lance(path.as_uri(), session=test_session)
+
+    def read():
+        return (
+            chain.filter(C("p.x") == 1)
+            .order_by("id")
+            .to_list("id", "p.y", "source.index")
+        )
+
+    pushed = read()
+    monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
+    assert pushed == read() == [(1, "y1", 1), (4, "y4", 4), (7, "y7", 7)]

@@ -577,6 +577,9 @@ class Catalog:
         self.client_config = client_config if client_config is not None else {}
         # Client configs of the storage sources (File.source) its chains listed.
         self.source_client_configs = dict(source_client_configs or {})
+        # Lance storage options of the tables read, by (source, path); kept out of
+        # rows, as they can hold secrets.
+        self.lance_storage_options: dict[tuple[str, str], dict[str, Any]] = {}
         self._init_params = {
             "cache_dir": cache_dir,
             "tmp_dir": tmp_dir,

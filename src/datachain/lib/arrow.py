@@ -113,6 +113,9 @@ _CSV_PARSE_OPTIONS = (
 )
 
 
+# Rows buffered for one Lance data file, at most; Lance reads a stream on its own
+# thread, where the warehouse connection can't be used.
+LANCE_WRITE_BUFFER_BYTES = 256 * 2**20
 # A partial read prefetches files up to this size and reads larger ones in parts.
 PARTIAL_READ_PREFETCH_MAX_SIZE = 8 * 1024 * 1024
 # Row groups smaller than this on average are scanned in one pass rather than
@@ -362,7 +365,10 @@ def _open_lance_dataset(file: File, table: dict[str, Any]) -> Any:
         raise ValueError("Cannot open Lance table without a catalog")
     lance, src = _require_lance(), table.get("source") or file.source
     cfg = catalog.client_config_for(src)
-    opts = _lance_storage_options(src, cfg, table.get("storage_options"))
+    so = table.get("storage_options") or catalog.lance_storage_options.get(
+        (src, table["path"])
+    )
+    opts = _lance_storage_options(src, cfg, so)
     fs_path = File(source=src, path=table["path"]).get_fs_path()
     ver = table.get("version")
     try:
@@ -623,7 +629,7 @@ def write_lance(
         limit = kwargs.get("max_rows_per_file") or 1024 * 1024
         fragments: list[Any] = []
         buf: list[pa.RecordBatch] = []
-        rows = 0
+        rows = size = 0
         write_frags = partial(
             lance.fragment.write_fragments,
             dataset_uri=dst_path,
@@ -636,9 +642,10 @@ def write_lance(
             for batch in map(_batch, column_chunks):
                 buf.append(batch)
                 rows += batch.num_rows
-                if rows >= limit:
+                size += batch.nbytes
+                if rows >= limit or size >= LANCE_WRITE_BUFFER_BYTES:
                     fragments.extend(write_frags(buf))
-                    buf, rows = [], 0
+                    buf, rows, size = [], 0, 0
             if buf:
                 fragments.extend(write_frags(buf))
             lance.LanceDataset.commit(
@@ -790,19 +797,31 @@ class _LanceDataset:
                 empty = pa.RecordBatch.from_arrays([pa.nulls(n)], names=["_"])
                 yield _align_lance(empty.select([]), self.schema, columns, self._dc)
             return
-        if "" in cols or cols == self._physical_schema.names:
-            reader = self._base_reader
-        else:
-            escaped = [
-                ".".join(
-                    f"`{p.replace('`', '``')}`"
-                    for p in (c.split(".") if self._dc else (c,))
-                )
-                for c in cols
-            ]
-            reader = _lance_file_reader()(self._path, columns=escaped)
+        reader = self._reader(cols)
         for b in reader.read_all(batch_size=step).to_batches():
             yield _align_lance(b, self.schema, columns, self._dc)
+
+    def _reader(self, cols: list[str]) -> Any:
+        """A reader of the physical columns `cols`."""
+        if "" in cols or cols == self._physical_schema.names:
+            return self._base_reader
+        escaped = [
+            ".".join(
+                f"`{p.replace('`', '``')}`"
+                for p in (c.split(".") if self._dc else (c,))
+            )
+            for c in cols
+        ]
+        return _lance_file_reader()(self._path, columns=escaped)
+
+    def _take_columns(self, columns: list[str], rows: list[int]) -> pa.Table:
+        cols = [c for c in columns if c in self._physical_schema.names]
+        raw = (
+            self._reader(cols).take_rows(rows, batch_size=len(rows)).to_table()
+            if cols
+            else None
+        )
+        return _align_lance(raw, self.schema, columns, self._dc, len(rows))
 
     def to_batches(self, **kw: Any) -> Iterator[pa.RecordBatch]:
         columns = list(self.schema.names if (c := kw.get("columns")) is None else c)
@@ -816,15 +835,13 @@ class _LanceDataset:
         columns: Sequence[str],
         batch_size: int,
     ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
-        cols = list(
-            dict.fromkeys(
-                [*columns, *(c for c in filter_columns if c in self.schema.names)]
-            )
-        )
-        index = unique_name("index", cols)
+        """Read the filter columns first, then the rest of the rows they keep."""
+        keys = [c for c in filter_columns if c in self.schema.names]
+        rest = [c for c in columns if c not in keys]
+        index = unique_name("index", [*columns, *keys])
         start = 0
         with tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar:
-            for b in self._read_batches(cols, batch_size):
+            for b in self._read_batches(keys, batch_size):
                 n = b.num_rows
                 hits = (
                     pa.Table.from_batches([b])
@@ -833,7 +850,17 @@ class _LanceDataset:
                 )
                 start += n
                 pbar.update(n)
-                for batch in hits.to_batches(batch_size):
+                if not hits.num_rows:
+                    continue
+                data = self._take_columns(rest, hits.column(index).to_pylist())
+                table = pa.Table.from_arrays(
+                    [
+                        *(hits[c] if c in keys else data[c] for c in columns),
+                        hits[index],
+                    ],
+                    names=[*columns, index],
+                )
+                for batch in table.to_batches(batch_size):
                     yield batch.column(index), batch.select(columns)
 
     def take(self, indices: Sequence[int]) -> pa.Table:

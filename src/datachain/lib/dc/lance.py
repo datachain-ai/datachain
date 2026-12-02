@@ -143,6 +143,9 @@ def read_lance(
             u, target, version, tbl_session, storage_options
         ):
             tables.append(opened)
+            if storage_options:
+                key = (src, target.path)
+                tbl_session.catalog.lance_storage_options[key] = storage_options
 
     if not tables:
         if storage_options:
