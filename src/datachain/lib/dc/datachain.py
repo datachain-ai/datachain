@@ -3580,7 +3580,10 @@ class DataChain:
             ```
         """
         if signal not in self.signals_schema.values:
-            signal = signal.replace(DEFAULT_DELIMITER, ".")
+            try:
+                self.signals_schema.resolve(signal)
+            except SignalResolvingError:
+                signal = signal.replace(DEFAULT_DELIMITER, ".")
         signal = self.signals_schema.resolve_arm_path(signal) or signal
         self._validate_file_signal(signal)
 
@@ -3604,14 +3607,14 @@ class DataChain:
                 parent = f"{s}.path"
                 path_col: ColumnExpr = C(schema.to_db_col(parent))
                 while (tagged := schema.tagged_parent(parent)) is not None:
-                    parent, _, arm = tagged
-                    path_col = sqlalchemy.case(
-                        (
-                            C(schema.to_db_col(f"{parent}.{TYPE_TAG_FIELD}"))
-                            == arm_selector(arm),
-                            path_col,
-                        )
+                    parent, parent_layout, arm = tagged
+                    tag = C(schema.to_db_col(f"{parent}.{TYPE_TAG_FIELD}"))
+                    present = (
+                        tag == arm_selector(arm)
+                        if parent_layout.use_slots
+                        else sqlalchemy.and_(tag.isnot(None), tag != "")
                     )
+                    path_col = sqlalchemy.case((present, path_col))
                 paths.append(path_col)
             path_col = sqlalchemy.func.coalesce(*paths) if len(paths) > 1 else paths[0]
             named = chain._query.filter(path_col.isnot(None))

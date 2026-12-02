@@ -613,6 +613,10 @@ class FilePair(DataModel):
     n: int
 
 
+class LiteralFileHolder(DataModel):
+    my__file: File
+
+
 class MediaHolder(DataModel):
     media: File | str
 
@@ -753,6 +757,32 @@ def test_to_storage_filename_ignores_absent_file_path(test_session, tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("projection", ["select", "select_except"])
+def test_to_storage_filename_checks_optional_model_after_projection(
+    test_session, tmp_path, projection
+):
+    for name in ("left", "right"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "a.txt").write_text(name)
+    chain = dc.read_values(
+        item=[
+            FilePair(file=File(source=tmp_path.as_uri(), path=f"{name}/a.txt"), n=1)
+            for name in ("left", "right")
+        ],
+        output={"item": FilePair | None},
+        session=test_session,
+    )
+    chain = (
+        chain.select("item.file")
+        if projection == "select"
+        else chain.select_except("item.n")
+    )
+    output = tmp_path / "out"
+    with pytest.raises(ValueError, match="Files with the same name found"):
+        chain.to_storage(output, signal="item.file", placement="filename")
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("placement", ["filename", "filepath"])
 def test_to_storage_preserves_literal_signal_name(test_session, tmp_path, placement):
     (tmp_path / "a.txt").write_text("content")
@@ -763,6 +793,52 @@ def test_to_storage_preserves_literal_signal_name(test_session, tmp_path, placem
     chain.to_storage(tmp_path / "out", signal="my__f", placement=placement)
 
     assert (tmp_path / "out" / "a.txt").read_text() == "content"
+
+
+@pytest.mark.parametrize("placement", ["filename", "filepath"])
+@pytest.mark.parametrize(
+    "name,field",
+    [("my__pair", "file"), ("holder", "my__file"), ("my__holder", "my__file")],
+)
+def test_to_storage_preserves_literal_names_in_nested_signal(
+    test_session, tmp_path, placement, name, field
+):
+    (tmp_path / "a.txt").write_text("content")
+    file = File(source=tmp_path.as_uri(), path="a.txt")
+    value = (
+        FilePair(file=file, n=1)
+        if field == "file"
+        else LiteralFileHolder(my__file=file)
+    )
+    chain = dc.read_values(**{name: [value]}, session=test_session)
+
+    chain.to_storage(tmp_path / "out", signal=f"{name}.{field}", placement=placement)
+
+    assert (tmp_path / "out" / "a.txt").read_text() == "content"
+
+
+@pytest.mark.parametrize(
+    "signal", ["my__holder.frag.video", "my__holder.FragmentHolder.frag.video"]
+)
+def test_to_storage_preserves_literal_union_root(test_session, tmp_path, signal):
+    (tmp_path / "v.mp4").write_bytes(b"video")
+    chain = dc.read_values(
+        my__holder=[
+            FragmentHolder(
+                frag=VideoFragment(
+                    video=VideoFile(source=tmp_path.as_uri(), path="v.mp4"),
+                    start=0,
+                    end=1,
+                )
+            )
+        ],
+        output={"my__holder": FragmentHolder | int},
+        session=test_session,
+    )
+
+    chain.to_storage(tmp_path / "out", signal=signal, placement="filename")
+
+    assert (tmp_path / "out" / "v.mp4").read_bytes() == b"video"
 
 
 def test_to_storage_hint_includes_all_fragment_union_arms(test_session, tmp_path):
