@@ -1843,6 +1843,7 @@ class RegenerateSystemColumns(Step):
 
 
 _SYS = frozenset({"sys__id", "sys__rand"})
+_SYS_NAMES = _SYS | {"rowid", "_rowid_", "oid"}  # SQLite's names of sys__id
 
 
 @frozen
@@ -2209,7 +2210,12 @@ class SQLJoin(Step):
         tags: tuple[tuple[str, str], ...] = (),
     ) -> sa.Subquery:
         temp_tables_before = len(dq.temp_table_names)
-        query = dq.apply_steps().select()
+        cols = _expr_columns(
+            p
+            for p in ensure_sequence(self.predicates)
+            if isinstance(p, (str, ColumnElement))
+        )
+        query = dq.apply_steps(uses_sys=_names_sys(cols)).select()
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2556,6 +2562,11 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
+def _names_sys(cols: set[str] | None) -> bool:
+    # in any case: SQLite resolves column names case-insensitively
+    return cols is None or any(c.lower() in _SYS_NAMES for c in cols)
+
+
 def _has_udf_checkpoint(step: RowGenerator, hasher: Any) -> bool:
     h = hasher.copy()
     h.update(step.hash().encode("utf-8"))
@@ -2569,6 +2580,7 @@ def _project_step(
     later_steps: Sequence[Step],
     hasher: Any,
     checkpoints_enabled: bool,
+    uses_sys: bool = False,
 ) -> Step:
     if (
         isinstance(step, RowGenerator)
@@ -2581,6 +2593,9 @@ def _project_step(
             step.udf, inner=projected, output=projected.output.to_udf_spec()
         )
         narrow = attrs.evolve(step, udf=udf)
+        # A join on sys columns reads in full, the read its other side shares.
+        if uses_sys:
+            return step
         # Keep the read this chain already ran on, so the steps after it stay cached.
         if (
             checkpoints_enabled
@@ -2787,7 +2802,7 @@ class DatasetQuery:
             for sub_query in step.sub_queries:
                 sub_query.resolve_all_listings()
 
-    def apply_steps(self) -> QueryGenerator:
+    def apply_steps(self, uses_sys: bool = False) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
         sqlalchemy.SelectBase.
@@ -2836,7 +2851,11 @@ class DatasetQuery:
         for i, step in enumerate(query.steps):
             hash_input = _hash
             step = _project_step(
-                step, query.steps[i + 1 :], hasher, self.checkpoints_enabled
+                step,
+                query.steps[i + 1 :],
+                hasher,
+                self.checkpoints_enabled,
+                uses_sys=uses_sys,
             )
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()

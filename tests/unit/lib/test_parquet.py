@@ -521,3 +521,21 @@ def test_read_parquet_zero_column_count(tmp_dir, test_session):
     path = tmp_dir / "empty_cols.parquet"
     pq.write_table(pa.table({}), path)
     assert dc.read_parquet(path.as_uri(), session=test_session).count() == 0
+
+
+@pytest.mark.parametrize("ran_before", [False, True])
+def test_read_parquet_self_join_on_sys_rand(tmp_dir, test_session, ran_before):
+    path = tmp_dir / "rand_join.parquet"
+    pq.write_table(
+        pa.table({"id": [1, 2, 3], "payload": list("xyz"), "name": list("abc")}),
+        path,
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    left = chain.select("id", "payload")
+    if ran_before:
+        assert len(left.to_list()) == 3
+    right = chain.select("id", "name")
+
+    joined = left.merge(right, on="sys.rand", rname="r_").order_by("id")
+
+    assert joined.to_list("id", "r_id") == [(1, 1), (2, 2), (3, 3)]
