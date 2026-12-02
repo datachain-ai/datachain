@@ -258,18 +258,20 @@ def login(args: "Namespace"):
             client_name="DataChain",
             post_login_message=POST_LOGIN_MESSAGE,
         )
-    except StudioAuthError as exc:
-        raise DataChainError(f"Failed to authenticate with Studio: {exc}") from exc
     except requests.HTTPError as exc:
         message = str(exc)
         response = exc.response
         # A 4xx response is falsy.
         if response is not None and response.status_code == 400:
+            # dvc-studio-client 0.24 puts the raw body in str(exc).
+            message = f"400 Client Error: {response.reason} for url: {response.url}"
             with contextlib.suppress(ValueError):  # Not JSON, e.g. a proxy's page.
                 body = response.json()
                 if isinstance(body, dict):
                     message = body.get("detail") or message
         raise DataChainError(f"Failed to authenticate with Studio: {message}") from exc
+    except StudioAuthError as exc:
+        raise DataChainError(f"Failed to authenticate with Studio: {exc}") from exc
 
     expires = datetime.now(UTC) + timedelta(days=expires_in_days)
     new = Login(
