@@ -531,6 +531,58 @@ def test_identity_probe_rechecks_authenticated_identity_after_ttl(no_azure_env, 
     assert probe.call_count == 2
 
 
+def test_identity_provider_switch_recovers_after_negative_ttl(no_azure_env, mocker):
+    from azure.core.credentials import AccessToken
+    from azure.identity.aio import DefaultAzureCredential as AsyncDefaultAzureCredential
+
+    cli_available = True
+    cli_access = AccessToken("cli", 9999999999)
+    azd_access = AccessToken("azd", 9999999999)
+    now = mocker.patch("datachain.client.azure.time.monotonic", return_value=0.0)
+
+    def cli_token(*args, **kwargs):
+        if not cli_available:
+            raise CredentialUnavailableError("az logout")
+        return cli_access
+
+    def credentials(**kwargs):
+        credential = DefaultAzureCredential()
+        credential.credentials = (
+            MagicMock(get_token=MagicMock(side_effect=cli_token)),
+            MagicMock(get_token=MagicMock(return_value=azd_access)),
+        )
+        async_credential = AsyncDefaultAzureCredential()
+        async_credential.credentials = (
+            AsyncMock(get_token=AsyncMock(side_effect=cli_token)),
+            AsyncMock(get_token=AsyncMock(return_value=azd_access)),
+        )
+        return async_credential, credential
+
+    mocker.patch.object(
+        AzureClient.FS_CLASS, "_get_default_azure_credential", side_effect=credentials
+    )
+    scope = "https://storage.azure.com/.default"
+    first = AzureClient.create_fs(account_name="first")
+    assert not first.anon
+    assert sync(first.loop, first.credential.get_token, scope) == cli_access
+
+    cli_available = False
+    now.return_value = 61.0
+    assert AzureClient.create_fs(account_name="first").anon
+    assert AzureClient.create_fs(account_name="second").anon
+
+    for timestamp in (122.0, 183.0):
+        now.return_value = timestamp
+        for account in ("first", "second"):
+            refreshed = AzureClient.create_fs(account_name=account)
+            assert refreshed is not first
+            assert not refreshed.anon
+            assert (
+                sync(refreshed.loop, refreshed.credential.get_token, scope)
+                == azd_access
+            )
+
+
 def test_async_metadata_keeps_loop_live_during_identity_probe(no_azure_env, mocker):
     started, release = threading.Event(), threading.Event()
 
