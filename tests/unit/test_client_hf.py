@@ -107,6 +107,8 @@ class FakeHub:
                 parts = f[len(prefix) :].split("/")
                 depth = len(parts) if recursive else 1
                 names.update(prefix + "/".join(parts[: i + 1]) for i in range(depth))
+        if folder and not names:  # a file, or nothing
+            return self._error(404, "EntryNotFound")
         entries = self._entries(files, sorted(names), sha)
         start = int(request.url.params.get("cursor", 0))
         end = start + self.page_size if self.page_size else len(entries)
