@@ -508,6 +508,8 @@ def worker_thread_env(n_workers: int) -> dict[str, str]:
         raise ValueError("n_workers must be positive")
     share = max(1, usable_cpu_count() // n_workers)
     env = {}
+    # An unset library variable falls back to OMP_NUM_THREADS in these libraries.
+    native_default = share
     for name in (WORKER_THREADS_ENV, *_THREAD_ENVS):
         try:
             if name == "OMP_NUM_THREADS":
@@ -515,12 +517,17 @@ def worker_thread_env(n_workers: int) -> dict[str, str]:
                 if any(value < 1 for value in levels):
                     raise ValueError("nonpositive OpenMP thread count")
                 env[name] = ",".join(str(max(1, min(value, share))) for value in levels)
+                native_default = int(env[name].split(",")[0])
                 continue
             current = int(os.environ[name])
             if name != WORKER_THREADS_ENV and current < 1:
                 raise ValueError("nonpositive native thread count")
         except (KeyError, ValueError):
-            current = share
+            current = (
+                share
+                if name in (WORKER_THREADS_ENV, "OMP_NUM_THREADS")
+                else native_default
+            )
         env[name] = str(max(1, min(current, share)))
     return env
 
