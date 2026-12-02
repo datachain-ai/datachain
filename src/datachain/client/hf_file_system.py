@@ -29,17 +29,18 @@ _FILE_ATTRS = ("size", "blob_id", "lfs", "last_commit", "security", "xet_hash")
 
 def _retry_delay(response: Any, attempt: int) -> float:
     hdrs = {k.lower(): v for k, v in (getattr(response, "headers", None) or {}).items()}
+    delays = []
     if (rl := hdrs.get("ratelimit")) and (m := _RATELIMIT_RESET.search(rl)):
-        return float(m.group(1))
+        delays.append(float(m.group(1)))
     if (raw := hdrs.get("retry-after")) is not None:
         try:
-            return max(0.0, float(raw))
+            delays.append(max(0.0, float(raw)))
         except ValueError:
-            with suppress(TypeError, ValueError):
+            with suppress(TypeError, ValueError, OverflowError):
                 dt = parsedate_to_datetime(raw)
                 dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-                return max(0.0, (dt - datetime.now(UTC)).total_seconds())
-    return float(2**attempt)
+                delays.append(max(0.0, (dt - datetime.now(UTC)).total_seconds()))
+    return max(delays, default=float(2**attempt))
 
 
 class HfPermissionError(PermissionError, FileNotFoundError):
@@ -237,16 +238,16 @@ class PinnedHfFileSystem(HfFileSystem):
             return super().find(path, *args, **kwargs)
 
     def _fetch_paths_info(self, repo_id: str, kw: dict[str, Any], batch: list[str]):
-        budget = 60.0
+        deadline = time.monotonic() + 60.0
         for attempt in range(4):
             try:
                 return self._api.get_paths_info(repo_id, batch, expand=True, **kw)
             except HfHubHTTPError as err:
                 if getattr(err.response, "status_code", None) != 429 or attempt == 3:
                     raise
-                if (delay := _retry_delay(err.response, attempt)) > budget:
+                delay = _retry_delay(err.response, attempt)
+                if time.monotonic() + delay > deadline:
                     raise
-                budget -= delay
                 time.sleep(delay)
         raise AssertionError
 

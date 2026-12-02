@@ -356,6 +356,8 @@ def test_listing_without_a_root_tree_or_a_commit_raises(
         ({"RateLimit": '"api";r=0;t=55'}, False, (2, 55.0, 55.0)),
         ("date", False, (2, 15, 32)),
         ({"Retry-After": "300"}, True, (1, 0.0, 0.0)),
+        ({"RateLimit": '"api";r=0;t=5', "Retry-After": "120"}, True, (1, 0.0, 0.0)),
+        ({"RateLimit": '"api";r=0;t=120', "Retry-After": "5"}, True, (1, 0.0, 0.0)),
         ({"Retry-After": "2"}, True, (4, 2.0, 2.0)),
     ],
 )
@@ -378,6 +380,25 @@ def test_paths_info_429(catalog, monkeypatch, hf_repositories, hub, hdrs, always
         assert len(_list_hf(c, f"org/repo@{sha}")) == 1
     assert 4 - len(list(res)) == want[0] and len(sleeps) == want[0] - 1
     assert all(want[1] <= s <= want[2] for s in sleeps)
+
+
+def test_paths_info_429_budget_counts_request_time(
+    catalog, monkeypatch, hf_repositories, hub
+):
+    sha, clock, starts = "e" * 40, [0.0], []
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    def reply(h, _):
+        starts.append(clock[0])
+        clock[0] += 10
+        return h.Response(429, headers={"Retry-After": "20"})
+
+    entry = _tree_entry("a.txt", "b1", sha)
+    c = _serve_pinned(hub, catalog, sha, [entry], reply)
+    with pytest.raises(HfHubHTTPError):
+        _list_hf(c, f"org/repo@{sha}")
+    assert starts == [0.0, 30.0, 60.0]
 
 
 def test_paths_info_workers_and_auth(catalog, monkeypatch, hf_repositories, hub):
