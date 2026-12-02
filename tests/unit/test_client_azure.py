@@ -531,7 +531,10 @@ def test_identity_probe_rechecks_authenticated_identity_after_ttl(no_azure_env, 
     assert probe.call_count == 2
 
 
-def test_identity_provider_switch_recovers_after_negative_ttl(no_azure_env, mocker):
+@pytest.mark.parametrize("evict_probe", [False, True])
+def test_identity_provider_switch_recovers_after_negative_ttl(
+    no_azure_env, mocker, evict_probe
+):
     from azure.core.credentials import AccessToken
     from azure.identity.aio import DefaultAzureCredential as AsyncDefaultAzureCredential
 
@@ -566,8 +569,14 @@ def test_identity_provider_switch_recovers_after_negative_ttl(no_azure_env, mock
     assert not first.anon
     assert sync(first.loop, first.credential.get_token, scope) == cli_access
 
+    if evict_probe:
+        for timeout in range(1, 17):
+            assert not AzureClient.create_fs(
+                account_name="first", process_timeout=timeout
+            ).anon
+
     cli_available = False
-    now.return_value = 61.0
+    now.return_value = 1.0 if evict_probe else 61.0
     assert AzureClient.create_fs(account_name="first").anon
     assert AzureClient.create_fs(account_name="second").anon
 

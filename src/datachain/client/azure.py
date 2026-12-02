@@ -108,8 +108,9 @@ def _credentials_unavailable(fs: AzureBlobFileSystem) -> bool:
             if time.monotonic() - checked < _AUTH_RETRY_TTL:
                 return unavailable
         unavailable = _cannot_authenticate(fs.sync_credential)
-        if unavailable and cached and not cached[1]:
-            # SDKs pin a successful provider; rebuild their chains after identity loss.
+        if unavailable and (not cached or not cached[1]):
+            # SDKs pin providers even after their successful probe has been evicted.
+            # Rebuild their chains after identity loss without extending negative TTLs.
             type(fs).clear_instance_cache()
         if key not in _CREDENTIAL_CHECKS and len(_CREDENTIAL_CHECKS) >= 16:
             _CREDENTIAL_CHECKS.pop(next(iter(_CREDENTIAL_CHECKS), ()), None)
