@@ -2215,7 +2215,8 @@ class SQLJoin(Step):
             for p in ensure_sequence(self.predicates)
             if isinstance(p, (str, ColumnElement))
         )
-        query = dq.apply_steps(uses_sys=_names_sys(cols)).select()
+        shared = _projectable_reads(self.query1) & _projectable_reads(self.query2)
+        query = dq.apply_steps(uses_sys=_names_sys(cols), shared_reads=shared).select()
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2567,6 +2568,15 @@ def _names_sys(cols: set[str] | None) -> bool:
     return cols is None or any(c.lower() in _SYS_NAMES for c in cols)
 
 
+def _projectable_reads(dq: "DatasetQuery") -> frozenset[str]:
+    return frozenset(
+        step.hash()
+        for step in dq.steps
+        if isinstance(step, RowGenerator)
+        and getattr(step.udf.inner, "projectable", False)
+    )
+
+
 def _has_udf_checkpoint(step: RowGenerator, hasher: Any) -> bool:
     h = hasher.copy()
     h.update(step.hash().encode("utf-8"))
@@ -2581,6 +2591,7 @@ def _project_step(
     hasher: Any,
     checkpoints_enabled: bool,
     uses_sys: bool = False,
+    shared_reads: frozenset[str] = frozenset(),
 ) -> Step:
     if (
         isinstance(step, RowGenerator)
@@ -2593,8 +2604,15 @@ def _project_step(
             step.udf, inner=projected, output=projected.output.to_udf_spec()
         )
         narrow = attrs.evolve(step, udf=udf)
-        # A join on sys columns reads in full, the read its other side shares.
         if uses_sys:
+            # A join on sys columns needs one read on both sides: the full read
+            # when both sides read this source, else the one a saved side came from.
+            if (
+                step.hash() not in shared_reads
+                and checkpoints_enabled
+                and _has_udf_checkpoint(narrow, hasher)
+            ):
+                return narrow
             return step
         # Keep the read this chain already ran on, so the steps after it stay cached.
         if (
@@ -2802,7 +2820,9 @@ class DatasetQuery:
             for sub_query in step.sub_queries:
                 sub_query.resolve_all_listings()
 
-    def apply_steps(self, uses_sys: bool = False) -> QueryGenerator:
+    def apply_steps(
+        self, uses_sys: bool = False, shared_reads: frozenset[str] = frozenset()
+    ) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
         sqlalchemy.SelectBase.
@@ -2856,6 +2876,7 @@ class DatasetQuery:
                 hasher,
                 self.checkpoints_enabled,
                 uses_sys=uses_sys,
+                shared_reads=shared_reads,
             )
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
