@@ -651,8 +651,8 @@ def _row_prefetch_targets(
     custom_prefetch: bool = False,
 ) -> tuple[list[File], list[tuple[File, bool]]]:
     """Files to fetch for ``row``, and the cache targets to budget, each with
-    whether to evict it after the row. An archive stays: a later row may read
-    another of its members, and evicting it would download it again."""
+    whether to evict it after the row. A parent file stays: a later row may read
+    another of its virtual files, and evicting it would download it again."""
     to_fetch: list[File] = []
     targets: list[tuple[File, bool]] = []
     for obj in _row_files(row, batch_columns):

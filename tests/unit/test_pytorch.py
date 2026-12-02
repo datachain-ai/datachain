@@ -76,12 +76,12 @@ def test_prefetched_files_are_removed_after_yield(tmp_dir, mocker, catalog, cach
         assert file.get_local_path()
 
 
-def test_pytorch_dataset_keeps_prefetched_archives(
+def test_pytorch_dataset_keeps_prefetched_parent_files(
     tmp_path, test_session_tmpfile, small_tar_member_data
 ):
     data, raw = small_tar_member_data
-    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
-        info = archive.getmember("member.bin")
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        info = tar.getmember("member.bin")
     shards = []
     for name in ("a.tar", "b.tar", "c.tar", "d.tar"):
         (tmp_path / name).write_bytes(raw)

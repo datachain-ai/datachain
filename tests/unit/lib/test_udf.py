@@ -541,8 +541,8 @@ def _write(tmp_path, *sizes):
 
 def _shards(tmp_path, raw, names, member="member.bin"):
     """One tar member per shard; the shards are local files."""
-    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
-        info = archive.getmember(member)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        info = tar.getmember(member)
     members = []
     for name in names:
         (tmp_path / name).write_bytes(raw)
@@ -720,7 +720,7 @@ def test_prefetch_read_ahead_stops_at_the_budget(
         ("batch_map", {}),
     ],
 )
-def test_archive_downloads_once_per_run(
+def test_parent_file_downloads_once_per_run(
     test_session, tmp_path, small_tar_member_data, method, settings
 ):
     data, raw = small_tar_member_data
@@ -743,7 +743,7 @@ def test_archive_downloads_once_per_run(
     assert chain.to_values("data") == [data] * len(members)
 
 
-def test_archive_prefetch_skips_parents_over_max_size(
+def test_prefetch_skips_parent_files_over_max_size(
     test_session, tmp_path, small_tar_member_data
 ):
     _, raw = small_tar_member_data
