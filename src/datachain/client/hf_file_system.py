@@ -21,8 +21,7 @@ from huggingface_hub.hf_file_system import (
 )
 from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError
 
-from .hf import COMMIT
-
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _RATELIMIT_RESET = re.compile(r'"[^"]+"\s*;\s*r\s*=\s*0\s*;\s*t\s*=\s*(\d+)')
 _FILE_ATTRS = ("size", "blob_id", "lfs", "last_commit", "security", "xet_hash")
 
@@ -100,16 +99,16 @@ def _translate_auth_error():
 
 
 class _PinnedFile(HfFileSystemFile):
+    @_translate_auth_error()
     def _fetch_range(self, start, end):
-        with _translate_auth_error():
-            return super()._fetch_range(start, end)
+        return super()._fetch_range(start, end)
 
 
 class _PinnedStreamFile(HfFileSystemStreamFile):
+    @_translate_auth_error()
     def read(self, length=-1):
         # huggingface_hub 0.x opens the stream here, without _open_connection()
-        with _translate_auth_error():
-            return super().read(length)
+        return super().read(length)
 
     def close(self):
         try:
@@ -122,34 +121,28 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
 class PinnedHfFileSystem(HfFileSystem):
     """Use the listed commit even when a URI names a branch or tag."""
 
+    @_translate_auth_error()
     def resolve_path(self, path, revision=None):
         path = self._strip_protocol(path)
-        with _translate_auth_error():
-            if revision is None or path.startswith("buckets/"):
-                return super().resolve_path(path)
+        if revision is None or path.startswith("buckets/"):
+            return super().resolve_path(path)
 
-            if parse_uri := getattr(hf_file_system, "parse_hf_uri", None):
-                parsed = parse_uri(f"hf://{path}")
-                uri = replace(parsed, revision=revision).to_uri()
-                return super().resolve_path(uri, revision=revision)
+        if parse_uri := getattr(hf_file_system, "parse_hf_uri", None):
+            parsed = parse_uri(f"hf://{path}")
+            uri = replace(parsed, revision=revision).to_uri()
+            return super().resolve_path(uri, revision=revision)
 
-            path, separator, rest = path.partition("@")
-            prefix = next(
-                (
-                    p
-                    for p in REPO_TYPES_URL_PREFIXES.values()
-                    if p and path.startswith(p)
-                ),
-                "",
-            )
-            root = path[len(prefix) :]
-            has_uri_revision = separator and "/" in rest and root.count("/") < 2
-            resolve_path = (
-                f"{path}@{quote(revision, safe='')}/{rest}"
-                if has_uri_revision
-                else path
-            )
-            resolved = super().resolve_path(resolve_path, revision=revision)
+        path, separator, rest = path.partition("@")
+        prefix = next(
+            (p for p in REPO_TYPES_URL_PREFIXES.values() if p and path.startswith(p)),
+            "",
+        )
+        root = path[len(prefix) :]
+        has_uri_revision = separator and "/" in rest and root.count("/") < 2
+        resolve_path = (
+            f"{path}@{quote(revision, safe='')}/{rest}" if has_uri_revision else path
+        )
+        resolved = super().resolve_path(resolve_path, revision=revision)
         if not separator:
             return resolved
         if (resolved.path_in_repo and not has_uri_revision) or path.endswith("/"):
@@ -163,6 +156,7 @@ class PinnedHfFileSystem(HfFileSystem):
             resolved, path_in_repo=path_in_repo, _raw_revision=quote(revision, safe="")
         )
 
+    @_translate_auth_error()
     def _open(
         self,
         path: str,
@@ -171,31 +165,26 @@ class PinnedHfFileSystem(HfFileSystem):
         revision: str | None = None,
         **kwargs,
     ):
-        with _translate_auth_error():
-            effective_block_size = (
-                block_size
-                if block_size is not None
-                else getattr(self, "block_size", None)
-            )
-            if effective_block_size == 0 and "a" not in mode:
-                kwargs["block_size"] = 0
-                return _PinnedStreamFile(
-                    self, path, mode=mode, revision=revision, **kwargs
-                )
-            if mode == "rb":  # a gated file is denied on its first read
-                if effective_block_size is not None:
-                    kwargs["block_size"] = effective_block_size
-                return _PinnedFile(self, path, mode=mode, revision=revision, **kwargs)
-            return super()._open(
-                path, mode=mode, block_size=block_size, revision=revision, **kwargs
-            )
+        effective_block_size = (
+            block_size if block_size is not None else getattr(self, "block_size", None)
+        )
+        if effective_block_size == 0 and "a" not in mode:
+            kwargs["block_size"] = 0
+            return _PinnedStreamFile(self, path, mode=mode, revision=revision, **kwargs)
+        if mode == "rb":  # a gated file is denied on its first read
+            if effective_block_size is not None:
+                kwargs["block_size"] = effective_block_size
+            return _PinnedFile(self, path, mode=mode, revision=revision, **kwargs)
+        return super()._open(
+            path, mode=mode, block_size=block_size, revision=revision, **kwargs
+        )
 
+    @_translate_auth_error()
     def get_file(self, rpath, *args, **kwargs):
         revision = kwargs.get("revision")
         if revision is not None:
             rpath = self.resolve_path(rpath, revision=revision).unresolve()
-        with _translate_auth_error():
-            return super().get_file(rpath, *args, **kwargs)
+        return super().get_file(rpath, *args, **kwargs)
 
     def forget_tree(self, path: str) -> None:
         """Drop the cached listings of ``path`` and below: huggingface_hub 0.x
@@ -204,38 +193,18 @@ class PinnedHfFileSystem(HfFileSystem):
         for cached in [p for p in self.dircache if p == path or p.startswith(under)]:
             self.dircache.pop(cached, None)
 
-    def current_etag(self, path: str, revision: str | None = None) -> str:
-        """The path's blob ID, or Xet hash in a bucket, asked of the Hub, not of
-        a listing the SDK cached."""
-        found: list[Any]
-        with _translate_auth_error():
-            resolved = self.resolve_path(path, revision=revision)
-            if bucket_id := getattr(resolved, "bucket_id", None):
-                found = [*self._api.get_bucket_paths_info(bucket_id, [resolved.path])]
-            else:
-                found = self._api.get_paths_info(
-                    resolved.repo_id,
-                    resolved.path_in_repo,
-                    revision=resolved.revision,
-                    repo_type=resolved.repo_type,
-                )
-        if not found:
-            raise FileNotFoundError(path)
-        info = found[0]
-        return getattr(info, "blob_id", None) or getattr(info, "xet_hash", None) or ""
-
+    @_translate_auth_error()
     def info(self, path, *args, **kwargs):
         kwargs.setdefault("expand_info", bool(getattr(self, "expand_info", False)))
-        with _translate_auth_error():
-            return super().info(path, *args, **kwargs)
+        return super().info(path, *args, **kwargs)
 
+    @_translate_auth_error()
     def ls(self, path, *args, **kwargs):
-        with _translate_auth_error():
-            return super().ls(path, *args, **kwargs)
+        return super().ls(path, *args, **kwargs)
 
+    @_translate_auth_error()
     def find(self, path, *args, **kwargs):
-        with _translate_auth_error():
-            return super().find(path, *args, **kwargs)
+        return super().find(path, *args, **kwargs)
 
     def _fetch_paths_info(self, repo_id: str, kw: dict[str, Any], batch: list[str]):
         deadline = time.monotonic() + 60.0
@@ -251,13 +220,14 @@ class PinnedHfFileSystem(HfFileSystem):
                 time.sleep(delay)
         raise AssertionError
 
+    @_translate_auth_error()
     def list_repo_files(self, resolved: Any) -> dict[str, dict[str, Any]]:
         prefix = f"{replace(resolved, path_in_repo='').unresolve()}/"
         path_in_repo = resolved.path_in_repo.strip("/")
         repo_id, rtype = resolved.repo_id, resolved.repo_type
-        with _translate_auth_error(), ExitStack() as stack:
+        with ExitStack() as stack:
             sha = resolved.revision
-            if not (sha and COMMIT.fullmatch(sha)):
+            if not (sha and _COMMIT.fullmatch(sha)):
                 sha = self._api.repo_info(repo_id, revision=sha, repo_type=rtype).sha
                 if not sha:
                     raise RuntimeError(f"No sha for {repo_id}@{resolved.revision}")
