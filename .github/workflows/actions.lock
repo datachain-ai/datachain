@@ -7,11 +7,6 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
         - 'astral-sh/setup-uv@v10.3.3'
-    '.github/workflows/codspeed.yml':
-        - 'actions/checkout@v7.0.1'
-        - 'actions/setup-python@v7.1.0'
-        - 'astral-sh/setup-uv@v10.3.3'
-        - 'codspeedhq/action@v5.6.3'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
@@ -35,11 +30,6 @@ workflows:
         - 'iterative/py-template@main'
     '.github/workflows/update-website-docs.yml': []
 dependencies:
-    'actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7':
-        ref: 'v5.0.4'
-        commit: 'sha1-668228422ae6a00e4ad889ee87cd7109ec5666a7'
-        owner_id: 44036562
-        repo_id: 215566462
     'actions/cache@v6.1.0':
         ref: 'v6.1.0'
         commit: 'sha1-55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
@@ -81,14 +71,6 @@ dependencies:
         owner_id: 8226205
         repo_id: 200299178
         uses:
-            - 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd'
-    'codspeedhq/action@v5.6.3':
-        ref: 'v5.6.3'
-        commit: 'sha1-af75f77f17a054769abefaa42fe8dc2975469b5f'
-        owner_id: 116658140
-        repo_id: 561699778
-        uses:
-            - 'actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7'
             - 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd'
     'ikalnytskyi/action-setup-postgres@v9':
         ref: 'v9'
