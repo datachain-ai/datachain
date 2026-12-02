@@ -208,9 +208,8 @@ class PinnedHfFileSystem(HfFileSystem):
         )
 
     @_translate_auth_error()
-    def get_file(
-        self, rpath, *args, **kwargs
-    ):  # a bucket file; HfClient streams others
+    def get_file(self, rpath, *args, **kwargs):
+        """Download a bucket file; HfClient streams repository files itself."""
         return super().get_file(rpath, *args, **kwargs)
 
     @_translate_auth_error()
