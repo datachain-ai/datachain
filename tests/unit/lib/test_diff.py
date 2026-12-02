@@ -719,3 +719,25 @@ def test_diff_of_merge_with_all_null_row(test_session):
         ("D", None): 1,
         ("D", 1): 1,
     }
+
+
+@pytest.mark.parametrize("status_col", ("change", None))
+def test_diff_ops_see_restored_deleted_keys(test_session, status_col):
+    left = dc.read_values(id=[1], name=["a"], session=test_session)
+    right = dc.read_values(id=[1, 2, 3], name=["a", "b", "c"], session=test_session)
+    diff = left.diff(right, on="id", status_col=status_col, same=True)
+
+    assert diff.filter(dc.C("id") == 2).to_list("id", "name") == [(2, None)]
+    assert sorted(diff.distinct("id").to_values("id")) == [1, 2, 3]
+    assert sorted(
+        diff.group_by(n=dc.func.count(), partition_by="id").to_list("id", "n")
+    ) == [(1, 1), (2, 1), (3, 1)]
+    assert diff.order_by("id").to_values("id") == [1, 2, 3]
+    assert sorted(diff.mutate(x=dc.C("id") * 10).to_values("x")) == [10, 20, 30]
+
+    deleted = left.diff(right, on="id", added=False, modified=False, same=False)
+    assert deleted.filter(dc.C("id") == 3).to_values("id") == [3]
+
+    split = compare_and_split(left, right, on="id")["D"]
+    assert split.filter(dc.C("id") == 2).to_values("id") == [2]
+    assert sorted(split.distinct("id").to_values("id")) == [2, 3]

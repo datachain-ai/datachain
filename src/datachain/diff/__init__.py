@@ -160,7 +160,7 @@ def _compare(  # noqa: C901
     return dc_diff._evolve(
         query=query.select(
             *(projection.get(c, c) for c in cast("list[str]", schema.db_signals()))
-        ),
+        ).select(),  # later clauses see restored keys, not the sources they shadow
         signal_schema=schema,
     )
 
