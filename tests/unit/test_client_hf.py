@@ -708,6 +708,7 @@ def test_open_file_url_uses_explicit_commit_without_folder_metadata(
     assert not [r for r in hub.requests if "/tree/" in r or "/paths-info/" in r]
 
 
+@needs_buckets
 def test_bucket_stream_url_is_the_sdks(catalog, hub):
     hub.bucket["file"] = b"data"
     fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
@@ -760,6 +761,14 @@ def test_download_retry_handles_full_200_and_partial_206(client, hub, status, re
 
     hub.serve_file = serve
     file = File(source=client.uri, path="org/repo/a.txt", size=8, version=OLD)
+    if status == 200 and not hasattr(
+        hf_file_system.HfFileSystemStreamFile, "_open_connection"
+    ):
+        # huggingface_hub 0.x has read the restarted body before it is seen
+        with pytest.raises(OSError, match="restarted instead of resuming at 4"):
+            client.put_in_cache(file)
+        assert not client.cache.contains(file)
+        return
     if retry == b"01":
         with pytest.raises(OSError, match="ended before byte 4"):
             client.put_in_cache(file)

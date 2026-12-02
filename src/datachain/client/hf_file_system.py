@@ -106,30 +106,37 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
         # _open_connection(), and a resumed full body would repeat bytes
         response, loc = self.response, self.loc
         out = super().read(length)
-        resumed = loc and self.response is not response
-        if not _RESUMES_IN_HOOK and resumed and self.response.status_code != 206:
-            raise OSError(f"{self.path} restarted instead of resuming at {loc}")
+        if not _RESUMES_IN_HOOK and self.response is not response:
+            if loc and self.response.status_code != 206:
+                raise OSError(f"{self.path} restarted instead of resuming at {loc}")
+            self._take_size()
         return out
+
+    def _take_size(self):
+        """The size a full, unencoded response announces."""
+        if getattr(self.response, "status_code", None) != 200:
+            return
+        headers = getattr(self.response, "headers", None) or {}
+        if (
+            headers.get("Content-Encoding", "identity").lower() == "identity"
+            and (length := headers.get("Content-Length"))
+            and str(length).isdigit()
+        ):
+            self.size = int(length)
 
     def _open_connection(self):
         super()._open_connection()
-        if getattr(self.response, "status_code", None) == 200:
-            headers = getattr(self.response, "headers", None) or {}
-            if (
-                headers.get("Content-Encoding", "identity").lower() == "identity"
-                and (length := headers.get("Content-Length"))
-                and str(length).isdigit()
-            ):
-                self.size = int(length)
-            if self.loc > 0:  # a full body on resume: skip what was read
-                resume_loc, self.loc = self.loc, 0
-                while self.loc < resume_loc:
-                    skipped = self._read_from_stream(
-                        self._stream_iterator, min(resume_loc - self.loc, 1 << 23)
-                    )
-                    if not skipped:
-                        raise OSError(f"{self.path} ended before byte {resume_loc}")
-                    self.loc += len(skipped)
+        self._take_size()
+        if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
+            # a full body on resume: skip what was read
+            resume_loc, self.loc = self.loc, 0
+            while self.loc < resume_loc:
+                skipped = self._read_from_stream(
+                    self._stream_iterator, min(resume_loc - self.loc, 1 << 23)
+                )
+                if not skipped:
+                    raise OSError(f"{self.path} ended before byte {resume_loc}")
+                self.loc += len(skipped)
 
     def close(self):
         try:
@@ -201,10 +208,9 @@ class PinnedHfFileSystem(HfFileSystem):
         )
 
     @_translate_auth_error()
-    def get_file(self, rpath, *args, **kwargs):
-        revision = kwargs.get("revision")
-        if revision is not None:
-            rpath = self.resolve_path(rpath, revision=revision).unresolve()
+    def get_file(
+        self, rpath, *args, **kwargs
+    ):  # a bucket file; HfClient streams others
         return super().get_file(rpath, *args, **kwargs)
 
     @_translate_auth_error()
