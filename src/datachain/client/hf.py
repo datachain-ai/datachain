@@ -2,7 +2,6 @@ import asyncio
 import functools
 import posixpath
 import re
-from dataclasses import replace
 from threading import Event
 from typing import Any
 
@@ -88,9 +87,6 @@ class HfClient(Client):
             kwargs["token"] = False
         return super().create_fs(**kwargs)
 
-    def _is_version_pinned(self, file: "File") -> bool:
-        return bool(COMMIT.fullmatch(file.version))
-
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         return {"revision": version_id} if version_id else {}
 
@@ -112,11 +108,12 @@ class HfClient(Client):
             **({"size": file.size} if file.size and file.size > 0 else {}),
         )
 
-    async def get_current_etag(self, file: "File") -> str:
-        # a listing fills the SDK's cache, and a branch or a bucket can change
-        return await asyncio.to_thread(
-            self.fs.sync_fs.current_etag, file.get_fs_path(), file.version or None
-        )
+    async def _check_unchanged(
+        self, file: "File", *, info: dict[str, Any] | None = None
+    ) -> None:
+        if file.version:
+            return  # read at its revision; a bucket file has none
+        await super()._check_unchanged(file, info=info)
 
     def _is_bucket(self, info: dict[str, Any] | None = None) -> bool:
         return (
@@ -222,37 +219,6 @@ class HfClient(Client):
                             )
         except EntryNotFoundError as e:
             raise FileNotFoundError(path) from e
-
-    async def _put_in_cache(self, file: "File", *, callback=None) -> None:
-        assert not file.location
-        fs = self.fs.sync_fs
-        p = await asyncio.to_thread(
-            fs.resolve_path, file.get_fs_path(), **self._version_kwargs(file.version)
-        )
-        if not getattr(p, "repo_id", None) or COMMIT.fullmatch(p.revision or ""):
-            return await super()._put_in_cache(file, callback=callback)
-        # a branch can move: check and download the one commit it points to now
-        commit = await asyncio.to_thread(fs.commit_of, p)
-        at_commit = replace(p, revision=commit, _raw_revision=None).unresolve()
-        if file.etag or (self._has_version(file) and file.size > 0):
-            info = await asyncio.to_thread(fs.info, at_commit, expand_info=True)
-            await self._check_unchanged(file, info=info)
-        await self.cache.download(file, self, callback=callback, from_path=at_commit)
-
-    async def _check_unchanged(
-        self, file: "File", *, info: dict[str, Any] | None = None
-    ) -> None:
-        if self._is_version_pinned(file):
-            return
-        fs_path = file.get_fs_path()
-        if not self._has_version(file) and "@" in fs_path:
-            p = await asyncio.to_thread(
-                self.fs.sync_fs.resolve_path,
-                fs_path,
-            )
-            if COMMIT.fullmatch(getattr(p, "revision", None) or ""):
-                return
-        await super()._check_unchanged(file, info=info)
 
     def rel_path(self, path):
         return posixpath.relpath(path, self.name)
