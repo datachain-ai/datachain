@@ -795,7 +795,8 @@ def test_parent_file_read_as_a_file_stays_for_its_virtual_files(
 
 @pytest.fixture
 def slow_http(tmp_path):
-    """Serve `tmp_path`; a GET of `slow` waits up to 5 s for a GET of `later`."""
+    """Serve `tmp_path`; a GET of `slow` waits up to 5 s for a GET of `later`
+    or for the test to set the returned event."""
     later = threading.Event()
     waited: list[bool] = []
 
@@ -817,7 +818,7 @@ def slow_http(tmp_path):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_address[1]}", waited
+            yield f"http://127.0.0.1:{server.server_address[1]}", waited, later
         finally:
             server.shutdown()
             thread.join()
@@ -832,7 +833,7 @@ def slow_http(tmp_path):
     ids=["distinct", "copies"],
 )
 def test_batch_files_download_concurrently(test_session, tmp_path, slow_http, names):
-    url, waited = slow_http
+    url, waited, _ = slow_http
     for name in set(names):
         (tmp_path / name).write_bytes(b"x")
     files = [File(source=url, path=name, size=1) for name in names]
@@ -851,3 +852,28 @@ def test_batch_files_download_concurrently(test_session, tmp_path, slow_http, na
     assert res == [1] * len(files)
     # `later` started while `slow` was still downloading
     assert waited == [True]
+
+
+def test_batch_download_failure_cancels_the_other_downloads(
+    test_session, tmp_path, slow_http
+):
+    url, _, release = slow_http
+    (tmp_path / "slow").write_bytes(b"x")
+    slow = File(source=url, path="slow", size=1)
+    missing = File(source=url, path="missing", size=1)
+    chain = (
+        dc.read_values(file=[slow, missing], session=test_session)
+        .settings(prefetch=1, cache=True)
+        .batch_map(n=lambda file: [len(f.read()) for f in file], output=int, batch=2)
+    )
+
+    with pytest.raises((FileNotFoundError, UdfRunError)):
+        chain.to_values("n")
+
+    release.set()
+    cache = test_session.catalog.cache
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline and not cache.contains(slow):
+        time.sleep(0.05)
+    # a download left running would finish into the cache
+    assert not cache.contains(slow)

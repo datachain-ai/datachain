@@ -91,9 +91,7 @@ class AsyncMapper(Generic[InputT, ResultT]):
         await self.to_thread(self._produce)
 
     def _drain_work_queue(self) -> None:
-        q = getattr(self, "work_queue", None)
-        if q is None:
-            return
+        q = self.work_queue
         while not q.empty():
             with suppress(asyncio.QueueEmpty):
                 q.get_nowait()
@@ -112,10 +110,7 @@ class AsyncMapper(Generic[InputT, ResultT]):
         self._shutdown_producer.set()
         if self._on_shutdown is not None:
             self._on_shutdown()
-        if self.loop.is_running():
-            self.loop.call_soon_threadsafe(self._drain_work_queue)
-        else:
-            self._drain_work_queue()
+        self.loop.call_soon_threadsafe(self._drain_work_queue)
 
     async def worker(self) -> None:
         while (item := await self.work_queue.get()) is not None:
