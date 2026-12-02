@@ -135,6 +135,8 @@ def read_storage(
           empty ``etag`` and ``is_latest`` False; ``version`` and
           ``last_modified`` describe the delete. Opening it raises an error.
         - Only the history the storage retains appears.
+        - S3 requires access to version history. Refresh an older or unverified
+          cached listing with ``update=True`` before using ``versions="all"``.
         - GCS and Azure report one deleted row only while no current version
           remains. GCS uses the latest retained version's archive time; it can
           precede the final deletion if versions were removed. Azure uses epoch 0.
@@ -256,6 +258,7 @@ def _read_storage(
 ) -> "DataChain":
     from .records import read_records
 
+    client_config = _listing_config(uris, client_config, versions)
     file_type = get_file_type(type)
     cache = session.catalog.cache
     chains = []
@@ -454,16 +457,17 @@ class Listing:
     def _pages(self) -> Iterator[Sequence[tuple]]:
         session = self._session or Session.active()
         cache = session.catalog.cache if session else None
+        config = _listing_config(self.uris, self.client_config, self.versions)
         for source in self._sources(cache):
             if isinstance(source, _Object):
                 info = listing_lib.get_file_info(source.uri, cache, self.client_config)
                 yield [listing_lib.file_row(info)]
                 continue
             if source.scope is None:
-                pages = listing_lib.list_pages(source.uri, cache, self.client_config)
+                pages = listing_lib.list_pages(source.uri, cache, config)
             else:
                 pages = listing_lib.list_scope_pages(
-                    source.uri, source.scope, cache, self.client_config
+                    source.uri, source.scope, cache, config
                 )
             # current objects, as read_storage's chain: a listing with versions
             # holds old ones too, listed for the version ids of current ones
@@ -595,6 +599,17 @@ class Listing:
         return chain
 
 
+def _listing_config(uris: Sequence, config: dict, versions: Versions) -> dict:
+    if versions != "all":
+        return config
+    if config.get("version_aware") is False and any(
+        Client.get_implementation(uri).PREFIX in {"s3://", "gs://", "az://"}
+        for uri in uris
+    ):
+        raise ValueError("versions='all' requires version_aware=True")
+    return config | {Client._REQUIRE_VERSIONS: True}
+
+
 _PATH = FileRow._fields.index("path")
 _IS_LATEST = FileRow._fields.index("is_latest")
 
@@ -689,5 +704,8 @@ def _prepare_listing(
             session,
             client_config,
         )
+    )
+    chain._query.require_complete_listing = (
+        versions == "all" and Client.get_implementation(list_uri).PREFIX == "s3://"
     )
     return chain, snapshot_uri, list_path

@@ -82,6 +82,7 @@ _CLIENTS = {
 
 
 class Client(ABC):
+    _REQUIRE_VERSIONS = "_datachain_require_versions"
     MAX_THREADS = multiprocessing.cpu_count()
     FS_CLASS: ClassVar[type["AbstractFileSystem"]]
     PREFIX: ClassVar[str]
@@ -248,7 +249,9 @@ class Client(ABC):
     @property
     def fs(self) -> "AbstractFileSystem":
         if not self._fs:
-            self._fs = self.create_fs(**self.fs_kwargs)
+            kwargs = self.fs_kwargs.copy()
+            kwargs.pop(self._REQUIRE_VERSIONS, None)
+            self._fs = self.create_fs(**kwargs)
         return self._fs
 
     def url(

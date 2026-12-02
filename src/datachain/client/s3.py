@@ -421,6 +421,7 @@ class _S3FileSystem(S3FileSystem):
 
 
 class ClientS3(RangeListedClient):
+    _versions_complete = False
     FS_CLASS = _S3FileSystem
     PREFIX = "s3://"
     LISTS_LEVELS = True
@@ -577,8 +578,12 @@ class ClientS3(RangeListedClient):
         # a bucket that never had versioning on holds no old versions, and
         # ListObjectsV2 lists the same rows as ListObjectVersions, for less
         if not self._is_version_aware():
+            if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
+                raise ValueError("versions='all' requires version_aware=True")
             self._unversioned = True
+            self._versions_complete = False
             return
+        complete = True
         await self.fs.set_session()
         s3 = await self.fs.get_s3(self.name)
         try:  # R2 and directory buckets keep no versions
@@ -596,10 +601,14 @@ class ClientS3(RangeListedClient):
             except ClientError as err:
                 if not _denied_or_unsupported(err):
                     raise
+                if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
+                    raise
+                complete = False
                 # stores without version support hold only current objects; a
                 # caller denied listing versions can list only those
                 unversioned = True
         self._unversioned = unversioned
+        self._versions_complete = complete
 
     async def _list_page(
         self,
