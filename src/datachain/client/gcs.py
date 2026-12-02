@@ -26,6 +26,11 @@ GCSFileSystem.set_session = GCSFileSystem._set_session
 _ADC_FAILURES: dict[str, float] = {}
 
 
+def _evict_fs(fs: GCSFileSystem) -> None:
+    if fs._cache.get(fs._fs_token_) is fs:
+        fs._cache.pop(fs._fs_token_, None)
+
+
 class GCSClient(RangeListedClient):
     FS_CLASS = GCSFileSystem
     PREFIX = "gs://"
@@ -108,11 +113,13 @@ class GCSClient(RangeListedClient):
                     if method == "google_default":
                         _ADC_FAILURES.pop(key, None)
                     return cast("GCSFileSystem", fs)
+                _evict_fs(fs)
             if anon is False:
                 raise error or DefaultCredentialsError("No GCS credentials found")
             kwargs["token"] = "anon"  # noqa: S105
         fs = super().create_fs(**kwargs)
         if anon is False and fs.credentials.credentials is None:
+            _evict_fs(fs)
             raise DefaultCredentialsError("No GCS credentials found")
         if credential == "google_default":
             _ADC_FAILURES.pop(key, None)

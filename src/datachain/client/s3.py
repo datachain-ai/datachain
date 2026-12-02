@@ -464,8 +464,13 @@ class ClientS3(RangeListedClient):
         return kwargs
 
     @classmethod
+    def _apply_s3_config(cls, kwargs: dict) -> dict:
+        defaults = cls._normalize_s3_kwargs(apply_config(cls.FS_CLASS, {}))
+        return defaults | cls._normalize_s3_kwargs(kwargs)
+
+    @classmethod
     def create_fs(cls, **kwargs) -> S3FileSystem:
-        kwargs = cls._normalize_s3_kwargs(apply_config(cls.FS_CLASS, kwargs))
+        kwargs = cls._apply_s3_config(kwargs)
 
         # We want to use newer v4 signature version since regions added after
         # 2014 are not going to support v2 which is the older one.
@@ -488,7 +493,7 @@ class ClientS3(RangeListedClient):
 
     @classmethod
     def bucket_status(cls, name: str, **kwargs) -> BucketStatus:
-        kwargs = apply_config(cls.FS_CLASS, kwargs)
+        kwargs = cls._apply_s3_config(kwargs)
         # HeadBucket returns the region; do not discover it with another probe.
         kwargs["cache_regions"] = False
         kwargs["skip_instance_cache"] = True

@@ -442,6 +442,30 @@ def test_cached_credentials_remain_available_after_failed_defaults(mocker, monke
 
 
 @pytest.mark.usefixtures("no_gcp_credentials")
+@pytest.mark.parametrize("fs_class", [GCSFileSystem, ExtendedGcsFileSystem])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_unmatched_cached_credentials_do_not_prevent_recovery(
+    mocker, monkeypatch, fs_class, explicit
+):
+    monkeypatch.setattr(GCSClient, "FS_CLASS", fs_class)
+    monkeypatch.setattr(fs_class, "_cache", {})
+    tokens = {("other", "full_control"): Credentials("other")}
+    monkeypatch.setattr("gcsfs.credentials.GoogleCredentials.tokens", tokens)
+    mocker.patch("google.auth.default", side_effect=DefaultCredentialsError("No ADC"))
+    kwargs = {"project": "project"}
+    if explicit:
+        kwargs |= {"anon": False, "token": "cache"}
+        with pytest.raises(DefaultCredentialsError):
+            GCSClient.create_fs(**kwargs)
+    else:
+        assert GCSClient.create_fs(**kwargs).credentials.token == "anon"  # noqa: S105
+
+    token = Credentials("matching")
+    tokens[("project", "full_control")] = token
+    assert GCSClient.create_fs(**kwargs).credentials.credentials is token
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
 def test_empty_application_credentials_allow_anonymous(monkeypatch):
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
     fs = GCSClient.create_fs(skip_instance_cache=True)
