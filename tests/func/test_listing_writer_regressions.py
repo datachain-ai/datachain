@@ -188,9 +188,11 @@ def test_read_storage_after_insert_failure_stops_listing(
     insert = test_session.catalog.warehouse.insert_block
     events = []
 
-    def pages(uri, cache, client_config=None, encode=None):
+    def pages(uri, cache, client_config=None, encode=None, *, client=None):
         rows = [
-            row for page in original_pages(uri, cache, client_config) for row in page
+            row
+            for page in original_pages(uri, cache, client_config, client=client)
+            for row in page
         ]
         events.append("open")
         try:

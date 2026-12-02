@@ -219,7 +219,7 @@ def _save_listing(session, uri: str, file: File):
     """Save ``file`` as a listing of ``uri``; return the listing dataset."""
     name, _, _ = parse_listing_uri(uri)
 
-    def pages(uri, cache, client_config, encode):
+    def pages(uri, cache, client_config, encode, *, client=None):
         return [encode([listing.file_row(file)])]
 
     with patch.object(listing, "list_pages", side_effect=pages):
@@ -293,7 +293,7 @@ def test_gc_keeps_a_jobless_listing_that_runs_for_hours(test_session):
     catalog = test_session.catalog
     clock = [0.0]
 
-    def pages(uri, cache, client_config, encode):
+    def pages(uri, cache, client_config, encode, *, client=None):
         yield encode([listing.file_row(File(path="a.jpg", etag="e1"))])
         ds = catalog.get_dataset(name, versions=None)
         catalog.metastore.update_dataset_version(
@@ -329,7 +329,7 @@ def test_unchanged_refresh_leaves_a_version_saved_meanwhile(test_session):
     old, new = File(path="x.jpg", etag="e1"), File(path="y.jpg", etag="e2")
     first = _save_listing(test_session, uri, old).get_version("1.0.0")
 
-    def racing(uri, cache, client_config, encode):
+    def racing(uri, cache, client_config, encode, *, client=None):
         yield encode([listing.file_row(old)])
         _save_listing(test_session, uri, new)
 
@@ -349,7 +349,7 @@ def test_overlapping_unchanged_refreshes_reuse_version(test_session):
     _save_listing(test_session, uri, entry)
     nested = True
 
-    def overlapping(uri, cache, client_config, encode):
+    def overlapping(uri, cache, client_config, encode, *, client=None):
         nonlocal nested
         yield encode([listing.file_row(entry)])
         if nested:
@@ -508,7 +508,7 @@ def test_overlapping_first_listings_reuse_version(test_session):
     entry = File(path="x.jpg", etag="e1")
     nested = True
 
-    def overlapping(uri, cache, client_config, encode):
+    def overlapping(uri, cache, client_config, encode, *, client=None):
         nonlocal nested
         yield encode([listing.file_row(entry)])
         if nested:
@@ -532,7 +532,7 @@ def test_removed_and_rereserved_listing_does_not_clobber_replacement(test_sessio
 
     replacement_ds = None
 
-    def stale_scan(uri, cache, client_config, encode):
+    def stale_scan(uri, cache, client_config, encode, *, client=None):
         nonlocal replacement_ds
         yield encode([listing.file_row(old_file), listing.file_row(new_file)])
         # Remove the in-flight 2.0.0 reservation and re-reserve 2.0.0 before A finishes
