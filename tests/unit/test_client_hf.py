@@ -2,6 +2,7 @@ import json
 import pickle
 import re
 import sys
+from contextlib import aclosing
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -10,7 +11,7 @@ from urllib.parse import parse_qs, unquote
 
 import pytest
 from fsspec.asyn import sync
-from huggingface_hub import hf_file_system
+from huggingface_hub import HfApi, hf_file_system
 from huggingface_hub.hf_file_system import HfFileSystemFile
 from huggingface_hub.utils import HfHubHTTPError
 
@@ -489,6 +490,99 @@ def test_special_ref_path_matches_sdk_parsing(client, hub):
     resolved = client.fs.sync_fs.resolve_path(path, revision=OLD)
     assert resolved.path_in_repo == expected.path_in_repo
     assert resolved.revision == OLD
+
+
+def _listing(client, prefix, page_size=None):
+    if page_size:
+        client.LIST_PAGE_SIZE = page_size
+
+    async def pages():
+        return [
+            [(r.path, r.size, r.etag, r.version) for r in page]
+            async for page in client.scandir(prefix)
+        ]
+
+    return sync(get_loop(), pages)
+
+
+def test_recursive_listing_keeps_each_files_last_commit(client, hub):
+    hub.commit(OLD, {"data/a.json": b"a", "data/deep/b.json": b"b"})
+    hub.commit(NEW, {"data/a.json": b"a", "data/deep/b.json": b"new b"}, "main")
+
+    assert _listing(client, "org/repo@main/data") == [
+        [
+            ("org/repo@main/data/a.json", 1, "blob-aaaa-data/a.json", OLD),
+            ("org/repo@main/data/deep/b.json", 5, "blob-bbbb-data/deep/b.json", NEW),
+        ]
+    ]
+    # one recursive request, not one per directory
+    assert len([r for r in hub.requests if "/tree/" in r]) == 1
+
+
+def test_recursive_listing_of_a_single_file(client, hub):
+    assert _listing(client, "org/repo@main/a.txt") == [
+        [("org/repo@main/a.txt", 6, "blob-bbbb-a.txt", NEW)]
+    ]
+
+
+def test_recursive_listing_of_a_missing_path(client, hub):
+    with pytest.raises(FileNotFoundError):
+        _listing(client, "org/repo@main/missing")
+
+
+def test_recursive_listing_follows_the_hubs_pages(client, hub):
+    hub.commit(NEW, {"a.txt": b"a", "d/b.txt": b"b", "d/e/c.txt": b"c"}, "main")
+    hub.page_size = 2
+
+    rows = [row[0] for page in _listing(client, "org/repo") for row in page]
+
+    assert rows == ["org/repo/a.txt", "org/repo/d/b.txt", "org/repo/d/e/c.txt"]
+    assert len([r for r in hub.requests if "/tree/" in r]) > 1
+
+
+def test_each_listing_reads_the_hubs_current_tree(client, hub):
+    def etags():
+        return [row[2] for page in _listing(client, "org/repo") for row in page]
+
+    assert etags() == ["blob-bbbb-a.txt"]
+    hub.commit("c" * 40, {"a.txt": b"newest"}, "main")
+    assert etags() == ["blob-cccc-a.txt"]
+    assert etags() == ["blob-cccc-a.txt"]
+    # a lookup after the scans reads the last one, cached once
+    file = client.get_file_info("org/repo/a.txt")
+    assert (file.etag, file.version) == ("blob-cccc-a.txt", "c" * 40)
+    assert len(client.fs.sync_fs.dircache["datasets/org/repo"]) == 1
+
+
+@pytest.mark.skipif(
+    not hasattr(HfApi, "list_bucket_tree"), reason="the SDK has no buckets"
+)
+def test_recursive_listing_of_a_bucket_skips_siblings(catalog, hub):
+    hub.bucket.update({"logs/a.parquet": b"a" * 100, "logs_old/b.parquet": b"b"})
+    client = HfClient("buckets", {"token": False}, catalog.cache)
+
+    assert _listing(client, "org/bucket/logs") == [
+        [("org/bucket/logs/a.parquet", 100, "xet-logs/a.parquet", "")]
+    ]
+
+
+def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub):
+    hub.commit(NEW, {"a.txt": b"a", "b.txt": b"b", "c.txt": b"c"}, "main")
+    paths = [[row[0] for row in page] for page in _listing(client, "org/repo", 1)]
+    assert paths == [["org/repo/a.txt"], ["org/repo/b.txt"], ["org/repo/c.txt"]]
+
+    async def cancel_after_first_page():
+        async with aclosing(client.scandir("org/repo")) as pages:
+            async for page in pages:
+                return [row.path for row in page]
+
+    assert sync(get_loop(), cancel_after_first_page) == ["org/repo/a.txt"]
+
+
+def test_recursive_listing_requires_last_commit(client, hub):
+    hub.last_commits = False
+    with pytest.raises(RuntimeError, match="without last_commit"):
+        _listing(client, "org/repo")
 
 
 def test_bucket_file_metadata(catalog):
