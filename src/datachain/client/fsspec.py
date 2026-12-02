@@ -631,6 +631,12 @@ class Client(ABC):
             else:
                 self.check_unchanged(file)
                 sync(get_loop(), self._download_stream, file, tmp, callback)
+                if (
+                    self.PINNED_VERSION_IS_IMMUTABLE
+                    and file.version not in ("", "null")
+                    and file.size >= 0
+                ):
+                    self.check_unchanged(file, info={"size": os.path.getsize(tmp)})
             os.replace(tmp, lpath)
         except BaseException:
             with contextlib.suppress(OSError):

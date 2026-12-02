@@ -57,13 +57,14 @@ def test_write_kwargs_empty_config_maps_nothing():
 
 
 @pytest.mark.parametrize("version", ["", "null"])
+@pytest.mark.parametrize("etag", ["", "listed"])
 def test_resumed_s3_export_preserves_identity_and_existing_destination(
-    tmp_path, monkeypatch, version
+    tmp_path, monkeypatch, version, etag
 ):
     client = ClientS3(
         "bucket", {"anon": True}, Cache(tmp_path / "cache", tmp_path / "tmp")
     )
-    file = File(source="s3://bucket", path="a", etag="listed", size=6, version=version)
+    file = File(source="s3://bucket", path="a", etag=etag, size=6, version=version)
     body = MagicMock()
     body.read = AsyncMock(side_effect=[b"old", TimeoutError()])
     requests = []
@@ -72,8 +73,12 @@ def test_resumed_s3_export_preserves_identity_and_existing_destination(
         assert method == "get_object"
         requests.append(kwargs)
         if "Range" in kwargs:
-            raise OSError("PreconditionFailed")
-        return {"Body": body, "ContentLength": 6}
+            if kwargs.get("IfMatch") == '"listed"':
+                raise OSError("PreconditionFailed")
+            changed = MagicMock()
+            changed.read = AsyncMock(side_effect=[b"new", b""])
+            return {"Body": changed, "ContentLength": 3, "ETag": '"changed"'}
+        return {"Body": body, "ContentLength": 6, "ETag": '"listed"'}
 
     monkeypatch.setattr(S3FileSystem, "_call_s3", request)
     monkeypatch.setattr(client, "check_unchanged", lambda file: None)
@@ -81,14 +86,20 @@ def test_resumed_s3_export_preserves_identity_and_existing_destination(
     destination.write_bytes(b"existing")
     with pytest.raises(OSError, match="PreconditionFailed"):
         client.download_to(file, str(destination))
-    assert [r["IfMatch"] for r in requests] == ['"listed"', '"listed"']
+    assert [r.get("IfMatch") for r in requests] == [
+        '"listed"' if etag else None,
+        '"listed"',
+    ]
     assert requests[1]["Range"] == "bytes=3-"
     assert [r.get("VersionId", "") for r in requests] == [version, version]
     assert destination.read_bytes() == b"existing"
     assert not list(tmp_path.glob("*.tmp"))
 
 
-def test_concurrent_s3_exports_keep_separate_read_conditions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("listed", [False, True])
+def test_concurrent_s3_exports_keep_separate_read_conditions(
+    tmp_path, monkeypatch, listed
+):
     client = ClientS3(
         "bucket", {"anon": True}, Cache(tmp_path / "cache", tmp_path / "tmp")
     )
@@ -97,10 +108,14 @@ def test_concurrent_s3_exports_keep_separate_read_conditions(tmp_path, monkeypat
     async def request(self, method, *args, **kwargs):
         await asyncio.sleep(0)
         key = kwargs["Key"]
-        requests[key] = kwargs.get("IfMatch")
+        requests.setdefault(key, []).append(kwargs.get("IfMatch"))
         body = MagicMock()
-        body.read = AsyncMock(side_effect=[key.encode(), b""])
-        return {"Body": body, "ContentLength": 1}
+        body.read = AsyncMock(
+            side_effect=[key.encode(), b""]
+            if "Range" in kwargs
+            else [key.encode(), TimeoutError()]
+        )
+        return {"Body": body, "ContentLength": 2, "ETag": f'"{key}"'}
 
     async def download():
         async def outside():
@@ -111,7 +126,12 @@ def test_concurrent_s3_exports_keep_separate_read_conditions(tmp_path, monkeypat
             outside(),
             *(
                 client._download_stream(
-                    File(source="s3://bucket", path=key, etag=key, version=version),
+                    File(
+                        source="s3://bucket",
+                        path=key,
+                        etag=key if listed else "",
+                        version=version,
+                    ),
                     str(tmp_path / key),
                     DEFAULT_CALLBACK,
                 )
@@ -121,9 +141,14 @@ def test_concurrent_s3_exports_keep_separate_read_conditions(tmp_path, monkeypat
 
     monkeypatch.setattr(S3FileSystem, "_call_s3", request)
     sync(get_loop(), download)
-    assert requests == {"a": '"a"', "b": '"b"', "c": None, "outside": None}
+    assert requests == {
+        "a": ['"a"' if listed else None, '"a"'],
+        "b": ['"b"' if listed else None, '"b"'],
+        "c": [None, None],
+        "outside": [None],
+    }
     for key in "abc":
-        assert (tmp_path / key).read_bytes() == key.encode()
+        assert (tmp_path / key).read_bytes() == key.encode() * 2
 
 
 @pytest.fixture

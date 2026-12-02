@@ -5,6 +5,7 @@ import logging
 import os
 import posixpath
 import re
+import stat
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -799,13 +800,22 @@ class File(DataModel):
             metadata=metadata,
             write_options=write_options,
         )
-        source_client = self._catalog.get_client(self.source)
-        downloads = (
-            not self.location
+        source_client = (
+            self._catalog.get_client(self.source)
+            if not self.location
             and client.PREFIX == "file://"
+            and type(self).open in (File.open, TextFile.open)
+            else None
+        )
+        downloads = (
+            source_client is not None
             and source_client.PREFIX != "file://"
+            and self._can_replace_destination(
+                client.fs._strip_protocol(client.get_uri(rel_path))
+            )
         )
         if downloads:
+            assert source_client is not None
             client.validate_file_path(rel_path)
             lpath = client.fs._strip_protocol(client.get_uri(rel_path))
             os.makedirs(os.path.dirname(lpath), exist_ok=True)
@@ -865,6 +875,15 @@ class File(DataModel):
         if (self.source and not self.source.startswith("file://")) or self.location:
             return False
         return self._same_file(self.get_fs_path(), destination)
+
+    @staticmethod
+    def _can_replace_destination(destination: str) -> bool:
+        """Keep links and special files on the existing streaming write path."""
+        try:
+            info = os.lstat(destination)
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
     @staticmethod
     def _same_file(source: str, destination: str) -> bool:

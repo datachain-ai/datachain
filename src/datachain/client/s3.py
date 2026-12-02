@@ -30,7 +30,9 @@ from .ranges import PROCESS_LIST_WORKERS, Keep, Page
 if TYPE_CHECKING:
     from datachain.client.writeconfig import WriteConfig
 
-_DOWNLOAD_ETAG: ContextVar[str | None] = ContextVar("s3_download_etag", default=None)
+_DOWNLOAD_ETAG: ContextVar[list[str | None] | None] = ContextVar(
+    "s3_download_etag", default=None
+)
 logger = logging.getLogger("datachain")
 
 _CREDENTIAL_CHECKS: dict[tuple, tuple[float, bool]] = {}
@@ -412,9 +414,14 @@ class _S3FileSystem(S3FileSystem):
 
     async def _call_s3(self, method, *akwarglist, **kwargs):
         # s3fs does not forward _get_file kwargs to its initial or resumed GET.
-        if method == "get_object" and (etag := _DOWNLOAD_ETAG.get()):
-            kwargs["IfMatch"] = etag
-        return await super()._call_s3(method, *akwarglist, **kwargs)
+        etag = _DOWNLOAD_ETAG.get() if method == "get_object" else None
+        if etag is not None and etag[0] is not None:
+            kwargs["IfMatch"] = etag[0]
+        response = await super()._call_s3(method, *akwarglist, **kwargs)
+        # Unlisted files learn the condition from their first response.
+        if etag is not None and etag[0] is None:
+            etag[0] = response.get("ETag")
+        return response
 
 
 class ClientS3(RangeListedClient):
@@ -443,8 +450,12 @@ class ClientS3(RangeListedClient):
 
     async def _download_stream(self, file: File, lpath: str, callback) -> None:
         # one sequential stream: flat memory, and a failed read resumes from its offset
-        etag = file.etag if not file.version or file.version == "null" else None
-        token = _DOWNLOAD_ETAG.set(f'"{etag}"' if etag else None)
+        etag = (
+            [f'"{file.etag}"' if file.etag else None]
+            if not file.version or file.version == "null"
+            else None
+        )
+        token = _DOWNLOAD_ETAG.set(etag)
         try:
             await self.fs._get_file(
                 file.get_fs_path(),

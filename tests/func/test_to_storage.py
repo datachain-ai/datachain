@@ -2,9 +2,11 @@ import asyncio
 import os
 import posixpath
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -34,6 +36,64 @@ from tests.utils import (
 )
 
 python_exc = sys.executable or "python3"
+
+
+@pytest.mark.parametrize("source", ["http://127.0.0.1:1", "custom://source"])
+def test_file_save_preserves_custom_open(test_session, tmp_path, source):
+    class TransformedFile(File):
+        @contextmanager
+        def open(self, *args, **kwargs):
+            yield BytesIO(b"transformed")
+
+    file = TransformedFile(source=source, path="a.bin")
+    file._set_stream(test_session.catalog)
+    destination = tmp_path / "out.bin"
+
+    file.save(destination)
+
+    assert destination.read_bytes() == b"transformed"
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_remote_file_save_preserves_destination_links(
+    test_session, http_server, tmp_path, alias, cached
+):
+    if alias == "symlink" and os.name == "nt":
+        pytest.skip("Creating symlinks needs privileges on Windows")
+    (tmp_path / "source.bin").write_bytes(b"original")
+    file = File.at(f"{http_server}/source.bin", session=test_session)
+    if cached:
+        file.ensure_cached()
+    target = tmp_path / "target.bin"
+    target.write_bytes(b"previous")
+    destination = tmp_path / "alias.bin"
+    if alias == "symlink":
+        destination.symlink_to(target)
+    else:
+        destination.hardlink_to(target)
+
+    file.save(destination)
+
+    assert destination.is_symlink() == (alias == "symlink")
+    assert os.path.samefile(destination, target)
+    assert target.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX FIFO")
+def test_remote_file_save_preserves_fifo(test_session, http_server, tmp_path):
+    (tmp_path / "source.bin").write_bytes(b"original")
+    file = File.at(f"{http_server}/source.bin", session=test_session)
+    destination = tmp_path / "fifo"
+    os.mkfifo(destination)
+    reader = os.open(destination, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        file.save(destination)
+
+        assert stat.S_ISFIFO(destination.stat().st_mode)
+        assert os.read(reader, 1024) == b"original"
+    finally:
+        os.close(reader)
 
 
 @pytest.mark.parametrize(
