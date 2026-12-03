@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
@@ -10,8 +10,6 @@ from datachain.sql.functions import aggregate
 from .func import ColT, Func, _TagAwareFunc
 
 if TYPE_CHECKING:
-    from sqlalchemy import TableClause
-
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
 
@@ -29,16 +27,9 @@ class _CountFunc(_TagAwareFunc):
     ) -> bool:
         return False
 
-    def _tag_column(
-        self,
-        tag_path: str,
-        label: str | None,
-        table: "TableClause | None",
-    ) -> Column:
-        tag = Column(tag_path)
-        tag.table = table
+    def _present_column(self, present: Any, label: str | None) -> Column:
         # COALESCE keeps count()'s 0-for-empty contract (SUM over zero rows is NULL).
-        func_col = sa_func.coalesce(sa_func.sum(sa_cast(tag.isnot(None), Integer)), 0)
+        func_col = sa_func.coalesce(sa_func.sum(sa_cast(present, Integer)), 0)
         return self._finalize_column(func_col, Integer, label)
 
 

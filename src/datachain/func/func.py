@@ -617,8 +617,8 @@ class Func(Function):  # noqa: PLW1641
 
 
 class _TagAwareFunc(Func):
-    """A ``Func`` whose first argument may be a tagged union (no single real column);
-    it then resolves to that node's ``_type_tag``, else the plain column."""
+    """A ``Func`` whose first argument may be a union or Optional model, which has no
+    single column; it then works on whether the row holds a value."""
 
     def get_column(
         self,
@@ -628,17 +628,19 @@ class _TagAwareFunc(Func):
     ) -> Column:
         col = self._db_cols[0] if self._db_cols else None
         if signals_schema is not None and isinstance(col, str):
-            tag_path = signals_schema.type_tag_column(col)
-            if tag_path is not None:
-                return self._tag_column(tag_path, label, table)
+            tags = signals_schema.tags(col)
+            if tags and tags[-1].node == col:
+
+                def column(name: str) -> Column:
+                    c = Column(name)
+                    c.table = table
+                    return c
+
+                present = signals_schema.present(col, column)
+                return self._present_column(present, label)
         return super().get_column(signals_schema, label, table)
 
-    def _tag_column(
-        self,
-        tag_path: str,
-        label: str | None,
-        table: "TableClause | None",
-    ) -> Column:
+    def _present_column(self, present: Any, label: str | None) -> Column:
         raise NotImplementedError
 
 

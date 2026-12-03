@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_ as sql_and
 from sqlalchemy import case as sql_case
@@ -15,8 +15,6 @@ from datachain.sql.functions import conditional
 from .func import Func, _source_is_nullable, _TagAwareFunc
 
 if TYPE_CHECKING:
-    from sqlalchemy import TableClause
-
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
 
@@ -35,15 +33,8 @@ class _IsNoneFunc(_TagAwareFunc):
         # isnone is always True/False, never NULL.
         return False
 
-    def _tag_column(
-        self,
-        tag_path: str,
-        label: str | None,
-        table: "TableClause | None",
-    ) -> Column:
-        tag = Column(tag_path)
-        tag.table = table
-        func_col = sql_case((tag.is_(None), True), else_=False)
+    def _present_column(self, present: Any, label: str | None) -> Column:
+        func_col = sql_case((present, False), else_=True)
         return self._finalize_column(func_col, python_to_sql(bool), label)
 
 
