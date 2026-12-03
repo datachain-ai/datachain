@@ -1066,6 +1066,8 @@ def test_saved_dataset_catalog_keeps_dataset_and_version_uuids(test_session):
 
 SAVE_CALLS = (
     "get_dataset",
+    "get_project",
+    "record_dataset_version_access",
     "create_dataset",
     "create_dataset_version",
     "link_dataset_version_to_job",
@@ -1118,7 +1120,8 @@ def test_save_metastore_calls(test_session, monkeypatch, delta):
 
     saves = 3 if delta else 1
     assert dict(calls) == {
-        "get_dataset": 7 if delta else 1,
+        "get_dataset": 3 if delta else 1,
+        "record_dataset_version_access": 7 if delta else 1,
         "start_dataset_save": saves,
         "finish_dataset_save": saves,
     }
