@@ -19,10 +19,6 @@ ModelReader = Callable[[type[BaseModel], Sequence[Any], int], tuple[Any, int]]
 ABSENT: Any = object()
 
 
-def unflatten_to_json(model: type[BaseModel], row: Sequence[Any], pos: int = 0) -> dict:
-    return unflatten_to_json_pos(model, row, pos)[0]
-
-
 def _arm_width(arm: Any) -> int:
     if (fr := ModelStore.to_pydantic(arm)) is not None:
         return _leaf_count(fr)

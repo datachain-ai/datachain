@@ -4,8 +4,8 @@ import pytest
 from pydantic import BaseModel, Field, ValidationError
 
 from datachain import DataModel
-from datachain.lib.convert.flatten import flatten, flatten_list
-from datachain.lib.convert.unflatten import unflatten, unflatten_to_json
+from datachain.lib.convert.flatten import flatten
+from datachain.lib.convert.unflatten import unflatten, unflatten_to_json_pos
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
@@ -64,14 +64,6 @@ def test_flatten_nested():
     t1 = FileInfoEx(f_info=t0, type_id=1849)
 
     assert flatten(t1) == ("sfo", "sf", 567, {"42": 999}, 1849)
-
-
-def test_flatten_list():
-    t1 = FileInfo(parent="p1", name="n4", size=3, location={"a": "b"})
-    t2 = FileInfo(parent="p2", name="n5", size=2, location={"c": "d"})
-
-    vals = flatten_list([t1, t2])
-    assert vals == ("p1", "n4", 3, {"a": "b"}, "p2", "n5", 2, {"c": "d"})
 
 
 def test_registry():
@@ -198,7 +190,7 @@ def test_unflatten_to_json():
     p = _Parent(name="parent1", child=_Child(type=12, name="child1"))
 
     flt = flatten(p)
-    assert unflatten_to_json(_Parent, flt) == {
+    assert unflatten_to_json_pos(_Parent, flt)[0] == {
         "name": "parent1",
         "child": {"type": 12, "name": "child1"},
     }
@@ -219,7 +211,7 @@ def test_unflatten_to_json_list():
     )
 
     flt = flatten(p)
-    json = unflatten_to_json(_Parent, flt)
+    json = unflatten_to_json_pos(_Parent, flt)[0]
     assert json == {
         "name": "parent1",
         "children": p.children,
@@ -244,7 +236,7 @@ def test_unflatten_to_json_dict():
     )
 
     flt = flatten(p)
-    json = unflatten_to_json(_Parent, flt)
+    json = unflatten_to_json_pos(_Parent, flt)[0]
     assert json == {
         "name": "parent1",
         "children": p.children,
@@ -257,13 +249,13 @@ def test_unflatten_to_json_list_of_int():
         name: str = Field(default="test1")
 
     child1 = _Child(name="n1", types=[14])
-    assert unflatten_to_json(_Child, flatten(child1)) == {
+    assert unflatten_to_json_pos(_Child, flatten(child1))[0] == {
         "name": "n1",
         "types": [14],
     }
 
     child2 = _Child(name="qwe", types=[1, 2, 3, 5])
-    assert unflatten_to_json(_Child, flatten(child2)) == {
+    assert unflatten_to_json_pos(_Child, flatten(child2))[0] == {
         "name": "qwe",
         "types": [1, 2, 3, 5],
     }
@@ -287,7 +279,7 @@ def test_unflatten_to_json_list_of_lists():
         parents=[_Parent(name="parent1", children=[_Child(type=12, name="child1")])],
     )
 
-    assert unflatten_to_json(_Company, flatten(p)) == {
+    assert unflatten_to_json_pos(_Company, flatten(p))[0] == {
         "name": "Co",
         "parents": p.parents,
     }

@@ -205,13 +205,6 @@ def _arm_matches(value, arm) -> bool:
     return isinstance(value, arm)
 
 
-def flatten_list(obj_list: list[BaseModel]) -> tuple:
-    out: list = []
-    for obj in obj_list:
-        _flatten_model(type(obj), obj, out)
-    return tuple(out)
-
-
 @lru_cache(maxsize=4096)
 def _leaf_count(model: type[BaseModel]) -> int:
     """Count of flat columns ``model`` emits (sentinels included)."""

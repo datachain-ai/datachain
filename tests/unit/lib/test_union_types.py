@@ -15,12 +15,10 @@ import pyarrow.parquet as pq
 import pytest
 
 import datachain as dc
-from datachain.error import OutdatedDatasetFormatError
 from datachain.lib.convert.flatten import flatten, flatten_value
 from datachain.lib.convert.unflatten import unflatten_to_json_pos
 from datachain.lib.data_model import (
     DataModel,
-    _warn_index_tag,
     arm_selector,
     is_chain_type,
     union_arms,
@@ -30,7 +28,6 @@ from datachain.lib.data_model import (
 from datachain.lib.dc import DatasetPrepareError
 from datachain.lib.signal_schema import SignalSchema, SignalSchemaWarning
 from datachain.lib.utils import DataChainParamsError
-from datachain.sql.types import Int64, String
 
 pytestmark = pytest.mark.usefixtures("empty_model_store")
 
@@ -476,15 +473,6 @@ def test_parameterized_model_arm_rejected():
         validate_chain_type(Box[int] | str)
 
 
-def test_legacy_tag_dataset_rejected():
-    from datachain.lib.dc.datasets import _reject_legacy_tags
-
-    schema = SignalSchema({"m": Foo | None})
-    assert _reject_legacy_tags("new_ds", schema, {"m___type_tag": String()}) is None
-    with pytest.raises(OutdatedDatasetFormatError, match="re-create the dataset"):
-        _reject_legacy_tags("old_ds", schema, {"m___type_tag": Int64()})
-
-
 def test_binary_tag_reads_as_its_name():
     # parquet written by Spark holds string columns as binary
     schema = SignalSchema({"v": int | str})
@@ -498,28 +486,13 @@ def test_multi_arm_unknown_tag_errors():
     assert schema.row_reader(list(schema.to_udf_spec()))((None, None, None)) == [None]
 
 
-@pytest.fixture
-def unwarned_index_tag():
-    _warn_index_tag.cache_clear()
-    yield
-    _warn_index_tag.cache_clear()
-
-
-def test_index_tag_reads_optional_model(unwarned_index_tag):
-    schema = SignalSchema({"m": Foo | None})
-    with pytest.warns(FutureWarning, match="numeric Optional"):
-        assert schema.row_reader(list(schema.to_udf_spec()))((0, 7, "z")) == [
-            Foo(a=7, b="z")
-        ]
-    # any other index is the absent arm
-    assert schema.row_reader(list(schema.to_udf_spec()))((1, 7, "z")) == [None]
-
-
-def test_index_tag_rejected_multi_arm(unwarned_index_tag):
-    # only the single-arm layout is ever stored with an index
-    schema = SignalSchema({"value": int | str})
-    with pytest.raises(OutdatedDatasetFormatError, match="unknown _type_tag 0"):
-        schema.row_reader(list(schema.to_udf_spec()))((0, 42, None))
+@pytest.mark.parametrize(
+    "anno, row", [(Foo | None, (0, 7, "z")), (int | str, (0, 42, None))]
+)
+def test_numeric_tag_errors(anno, row):
+    schema = SignalSchema({"v": anno})
+    with pytest.raises(DataChainParamsError, match="stored type 0 is not one of"):
+        schema.row_reader(list(schema.to_udf_spec()))(row)
 
 
 def test_order_by_column_none_for_unknown_signal():

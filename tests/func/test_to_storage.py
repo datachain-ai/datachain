@@ -1,5 +1,6 @@
 import os
 import posixpath
+import re
 import signal
 import subprocess
 import sys
@@ -13,16 +14,19 @@ import pytest
 from PIL import Image
 
 import datachain as dc
-from datachain import Session
+from datachain import DataModel, Session
 from datachain.lib.file import (
     AudioFile,
+    AudioFragment,
     File,
     FileError,
     ImageFile,
     TextFile,
     VideoFile,
+    VideoFragment,
 )
 from datachain.lib.tar import process_tar
+from datachain.lib.utils import DataChainParamsError
 from tests.conftest import get_cloud_test_catalog, make_cloud_server
 from tests.utils import images_equal, make_tar, skip_if_not_sqlite, tree_from_path
 
@@ -602,3 +606,93 @@ def test_to_storage_empty_segments_with_flat_placement(cloud_test_catalog, place
     finally:
         client.fs.rm(f"{client.name}/{key}")
         client.fs.invalidate_cache()
+
+
+class FilePair(DataModel):
+    file: File
+    n: int
+
+
+@pytest.mark.parametrize(
+    "signal,msg",
+    [
+        ("frag", "'frag' is VideoFragment, not a file; use signal='frag.video'"),
+        (
+            "frags",
+            (
+                "'frags' is AudioFragment | VideoFragment, not a file; use signal="
+                "'frags.AudioFragment.audio' or signal='frags.VideoFragment.video'"
+            ),
+        ),
+        ("pair", "'pair' is FilePair, not a file; use signal='pair.file'"),
+        ("files", "'files' is list, not a file"),
+        ("mixed", "'mixed' is int | str, not a file"),
+    ],
+)
+def test_to_storage_rejects_a_signal_without_files(test_session, tmp_path, signal, msg):
+    file = VideoFile(source=tmp_path.as_uri(), path="v.mp4")
+    fragment = VideoFragment(video=file, start=0, end=1)
+    output = {"frag": VideoFragment, "frags": VideoFragment | AudioFragment}
+    output |= {"pair": FilePair, "files": list[File], "mixed": int | str}
+    values = [fragment, fragment, FilePair(file=file, n=1), [file], 1]
+    chain = dc.read_values(
+        **{k: [v] for k, v in zip(output, values, strict=True)},
+        output=output,
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match=re.escape(msg) + "$"):
+        chain.to_storage(tmp_path / "out", signal=signal)
+
+
+@pytest.mark.parametrize(
+    "values,exported",
+    [([], []), ([None], []), (["a", None], None), (["a", "file", None], ["content"])],
+)
+def test_to_storage_skips_union_values_that_are_not_files(
+    test_session, tmp_path, values, exported
+):
+    (tmp_path / "a.txt").write_text("content")
+    file = File(source=tmp_path.as_uri(), path="a.txt")
+    values = [file if v == "file" else v for v in values]
+    chain = dc.read_values(
+        value=values, output={"value": File | str | None}, session=test_session
+    )
+    output = tmp_path / "out"
+    if exported is None:
+        with pytest.raises(DataChainParamsError, match="'value' contains no files"):
+            chain.to_storage(output, signal="value")
+        assert not output.exists()
+    else:
+        chain.to_storage(output, signal="value")
+        assert [p.read_text() for p in output.rglob("*.txt")] == exported
+
+
+@pytest.mark.parametrize(
+    "signal,second,exported",
+    [
+        ("value", "b.bin", {"a.bin": b"image", "b.bin": b"video"}),
+        ("value", "a.bin", None),
+        ("value.ImageFile", "a.bin", {"a.bin": b"image"}),
+    ],
+)
+def test_to_storage_filename_checks_the_files_a_union_holds(
+    test_session, tmp_path, signal, second, exported
+):
+    for path, data in (("left/a.bin", b"image"), (f"right/{second}", b"video")):
+        (tmp_path / path).parent.mkdir()
+        (tmp_path / path).write_bytes(data)
+    chain = dc.read_values(
+        value=[
+            ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
+            VideoFile(source=tmp_path.as_uri(), path=f"right/{second}"),
+        ],
+        output={"value": ImageFile | VideoFile},
+        session=test_session,
+    )
+    output = tmp_path / "out"
+    if exported is None:
+        with pytest.raises(ValueError, match="Files with the same name found"):
+            chain.to_storage(output, signal=signal, placement="filename")
+    else:
+        chain.to_storage(output, signal=signal, placement="filename")
+        assert {p.name: p.read_bytes() for p in output.iterdir()} == exported

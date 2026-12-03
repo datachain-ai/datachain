@@ -15,7 +15,7 @@ import pytest
 from pydantic import BaseModel
 
 from datachain.lib.convert.flatten import FieldKind, classify_field, flatten
-from datachain.lib.convert.unflatten import unflatten_to_json
+from datachain.lib.convert.unflatten import unflatten_to_json_pos
 from datachain.lib.convert.values_to_tuples import infer_type_from_sequence
 from datachain.lib.data_model import (
     DataModel,
@@ -208,7 +208,7 @@ def test_flatten_optional_datamodel_absent():
 
 def test_unflatten_optional_datamodel_present():
     row = ("Alice", arm_selector(_Addr), "Berlin", "10115")
-    j = unflatten_to_json(_Outer, row)
+    j = unflatten_to_json_pos(_Outer, row)[0]
     assert j == {
         "name": "Alice",
         "addr": {"city": "Berlin", "zip": "10115"},
@@ -219,7 +219,7 @@ def test_unflatten_optional_datamodel_present():
 
 def test_unflatten_optional_datamodel_absent():
     row = ("Bob", None, None, None)
-    j = unflatten_to_json(_Outer, row)
+    j = unflatten_to_json_pos(_Outer, row)[0]
     assert j == {"name": "Bob", "addr": None}
     assert _Outer(**j).addr is None
 
@@ -227,7 +227,7 @@ def test_unflatten_optional_datamodel_absent():
 def test_unflatten_ignores_leaf_garbage_when_sentinel_absent():
     # NULL tag (None arm) hydrates the parent as None even when leaves hold values.
     row = ("Bob", None, "garbage-city", "garbage-zip")
-    j = unflatten_to_json(_Outer, row)
+    j = unflatten_to_json_pos(_Outer, row)[0]
     assert j == {"name": "Bob", "addr": None}
 
 
@@ -374,7 +374,7 @@ def test_nested_optional_datamodel_roundtrip():
     flat = flatten(obj)
     # tags: mid present (Mid selector), addr NULL (None); then city/zip None, tag="x"
     assert flat == (arm_selector(Mid), None, None, None, "x")
-    rec = unflatten_to_json(Top, flat)
+    rec = unflatten_to_json_pos(Top, flat)[0]
     assert rec == {"mid": {"addr": None, "tag": "x"}}
 
     # Both absent
@@ -385,7 +385,7 @@ def test_nested_optional_datamodel_roundtrip():
     assert (
         len(flat2) == 5
     )  # sentinel + (inner sentinel + 2 addr leaves + tag) placeholders
-    rec2 = unflatten_to_json(Top, flat2)
+    rec2 = unflatten_to_json_pos(Top, flat2)[0]
     assert rec2 == {"mid": None}
 
 

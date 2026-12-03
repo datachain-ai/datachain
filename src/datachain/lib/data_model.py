@@ -2,7 +2,6 @@ import hashlib
 import inspect
 import types
 import uuid
-import warnings
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,7 +14,6 @@ from pydantic import AliasChoices, BaseModel, Field, create_model
 from pydantic.fields import FieldInfo
 
 from datachain import json
-from datachain.error import OutdatedDatasetFormatError
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import (
     DataChainParamsError,
@@ -339,63 +337,23 @@ def arm_selector(arm: Any) -> str:
 
 
 def arm_for_tag(layout: "UnionLayout", tag: Any) -> Any:
-    """Union arm a stored ``_type_tag`` selects; None when the value is absent. An
-    unknown tag of a multi-arm union is a schema mismatch, not an absence."""
+    """Union arm a stored ``_type_tag`` selects; None when the value is absent. A tag
+    that is not an arm name of a multi-arm union is a schema mismatch, not an
+    absence; so is a numeric tag, the layout before arm names (#1949)."""
     if isinstance(tag, bytes):
         tag = tag.decode()  # parquet written by Spark holds strings as binary
+    if tag is None or tag == "":  # '' is a NULL tag on ClickHouse
+        return None
     for arm in layout.arms:
         if arm_selector(arm) == tag:
             return arm
-    if tag is None:
-        return None
-    if not isinstance(tag, str):
-        return _arm_for_index_tag(layout, tag)
-    if layout.use_slots:
-        raise _arm_mismatch_error(layout, tag)
-    # a single arm needs no name match; '' is a NULL tag on ClickHouse
-    return layout.arms[0] if tag else None
-
-
-def _arm_names(layout: "UnionLayout") -> str:
-    return ", ".join(arm_selector(arm) for arm in layout.arms)
-
-
-def _arm_mismatch_error(layout: "UnionLayout", tag: Any) -> DataChainParamsError:
-    """A stored name that is not one of the declared arms: the data holds a type the
-    declared Union does not list, so nothing can be read into it."""
-    return DataChainParamsError(
-        f"stored type {tag!r} is not one of the declared Union arms "
-        f"({_arm_names(layout)}); the declared type does not match the data"
-    )
-
-
-def _unknown_tag_error(layout: "UnionLayout", tag: Any) -> OutdatedDatasetFormatError:
-    return OutdatedDatasetFormatError(
-        f"unknown _type_tag {tag!r}: expected {_arm_names(layout)}"
-    )
-
-
-# Index layout, read-only and deprecated (removal: #1949): only ever stored
-# `Optional[DataModel]`, 0 for its single arm and anything else for None.
-LEGACY_PRESENT_TAG = 0
-
-
-def _arm_for_index_tag(layout: "UnionLayout", tag: Any) -> Any:
-    if layout.use_slots:
-        raise _unknown_tag_error(layout, tag)
-    _warn_index_tag()
-    return layout.arms[0] if tag == LEGACY_PRESENT_TAG else None
-
-
-@lru_cache(maxsize=1)  # once per process: the read paths hit this per row
-def _warn_index_tag() -> None:
-    # FutureWarning: a DeprecationWarning is hidden by default outside __main__
-    warnings.warn(
-        "A numeric Optional[DataModel] _type_tag is deprecated; re-create this data"
-        " with the current version.",
-        FutureWarning,
-        stacklevel=2,
-    )
+    if layout.use_slots or not isinstance(tag, str):
+        raise DataChainParamsError(
+            f"stored type {tag!r} is not one of the declared Union arms "
+            f"({', '.join(arm_selector(arm) for arm in layout.arms)}); the declared "
+            "type does not match the data"
+        )
+    return layout.arms[0]  # a single arm needs no name match
 
 
 def promote_default_none(model: type[BaseModel]) -> None:

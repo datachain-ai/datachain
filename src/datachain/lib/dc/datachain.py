@@ -53,6 +53,7 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
+    union_arms,
     union_layout,
     unwrap_optional,
 )
@@ -97,7 +98,6 @@ from datachain.query.dataset import (
     UnionSchemaMismatchError,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
-from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import (
     batched,
@@ -284,6 +284,18 @@ def _common_key_columns(
         signals = [(a, b) for a, b in signals if a not in columns] + paired[0]
         presence.extend(paired[1])
     return signals, presence
+
+
+def _signal_values(chain: "DataChain", signal: str) -> IteratorGenerator[Any]:
+    """Values of ``signal``; raises when it holds values but none of them is a file."""
+    has_value = has_file = False
+    with closing(chain.to_iter(signal)) as rows:
+        for (value,) in rows:
+            has_value |= value is not None
+            has_file |= isinstance(value, File)
+            yield value
+    if has_value and not has_file:
+        raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
 
 
 class DataChain:
@@ -3555,13 +3567,15 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
+        self._check_file_signal(signal)
         chain = self.persist()
         count = chain.count()
 
         if placement == "filename":
-            path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-            named = chain._query.filter(C(path_col).isnot(None))
-            if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
+            names = [
+                v.name for v in _signal_values(chain, signal) if isinstance(v, File)
+            ]
+            if len(set(names)) != len(names):
                 raise ValueError("Files with the same name found")
 
         if anon is not None:
@@ -3583,11 +3597,24 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(chain.to_iter(signal)) as rows_iter:
-            file_exporter.run(
-                (rows[0] for rows in rows_iter),
-                progress_bar,
-            )
+        with closing(_signal_values(chain, signal)) as values:
+            file_exporter.run(values, progress_bar)
+
+    def _check_file_signal(self, signal: str) -> None:
+        (anno,) = self.signals_schema.resolve(signal).values.values()
+        arms, _ = union_arms(anno)
+        if any(inspect.isclass(a) and issubclass(a, File) for a in arms):
+            return
+        name = " | ".join(getattr(a, "__name__", str(a)) for a in arms)
+        inner = [
+            s
+            for s in self.signals_schema.get_signals(File)
+            if s.startswith(f"{signal}.")
+        ]
+        hint = "; use " + " or ".join(f"signal='{s}'" for s in inner) if inner else ""
+        raise DataChainParamsError(
+            f"to_storage(): '{signal}' is {name}, not a file{hint}"
+        )
 
     def shuffle(self) -> "Self":
         """Shuffle rows with a best-effort deterministic ordering.

@@ -85,7 +85,7 @@ from datachain.lib.utils import (
     type_to_str,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, C, Column, ColumnExpr, ColumnMeta
-from datachain.sql.types import SQLType, String
+from datachain.sql.types import SQLType
 
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
@@ -1356,19 +1356,6 @@ class SignalSchema:
         if db_col in self._tagged_db_cols:
             return _tag_col(db_col)
         return None
-
-    def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
-        """Discriminator columns stored as a number: the layout written before arm
-        names, which queries over this schema cannot read."""
-        legacy = []
-        for prefix in self._tagged_db_cols:
-            tag = _tag_col(prefix)
-            stored = column_types.get(tag)
-            if stored is None:
-                continue
-            if not issubclass(stored if isclass(stored) else type(stored), String):
-                legacy.append(tag)
-        return legacy
 
     @cached_property
     def _tagged_arm_cols(self) -> list[tuple[str, list[tuple[str, str]]]]:
