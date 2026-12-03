@@ -399,10 +399,7 @@ class Session:
                             keep_metadata=False,
                         )
                     if datasets:
-                        try:
-                            catalog.warehouse.reclaim_space()
-                        except Exception as e:  # noqa: BLE001
-                            logger.debug("Skipping space reclaim: %s", e)
+                        catalog.warehouse.reclaim_space()
             # suppress error when metastore has been reset during testing
             except TableMissingError:
                 pass

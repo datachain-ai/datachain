@@ -25,9 +25,7 @@ if TYPE_CHECKING:
 
 
 def _flatten_record(
-    record: dict,
-    signal_schema: SignalSchema,
-    plan: dict[str, tuple[Any, list[str]] | None],
+    record: dict, plan: dict[str, tuple[Any, list[str]]], signal_schema: SignalSchema
 ) -> dict:
     """Flatten model and union field values into their DB columns, e.g.
     {"person": Person(...)} -> {"person__name": "Alice", ...}. Plain scalars and
@@ -36,17 +34,7 @@ def _flatten_record(
     flattened: dict[str, Any] = {}
 
     for key, value in record.items():
-        if key not in plan:
-            anno = signal_schema.values.get(key)
-            needs_flatten = anno is not None and (
-                union_layout(anno) is not None or classify_field(anno).is_model
-            )
-            plan[key] = (
-                (anno, cast("list[str]", signal_schema.db_signals(name=key)))
-                if needs_flatten
-                else None
-            )
-        if (entry := plan[key]) is not None:
+        if (entry := plan.get(key)) is not None:
             anno, db_columns = entry
             flattened.update(zip(db_columns, flatten_value(value, anno), strict=True))
         else:
@@ -54,6 +42,15 @@ def _flatten_record(
 
     signal_schema.infer_type_tags(flattened)
     return flattened
+
+
+def _flatten_plan(signal_schema: SignalSchema) -> dict[str, tuple[Any, list[str]]]:
+    """Model and union signals with their DB columns."""
+    return {
+        key: (anno, cast("list[str]", signal_schema.db_signals(name=key)))
+        for key, anno in signal_schema.values.items()
+        if union_layout(anno) is not None or classify_field(anno).is_model
+    }
 
 
 def _content_hash(
@@ -248,10 +245,9 @@ def read_records(
         [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
         DEFAULT_DELIMITER,
     )
-    plan: dict[str, tuple[Any, list[str]] | None] = {}
-    flat: Iterable[dict] = (
-        _flatten_record(rec, signal_schema, plan) for rec in to_insert
-    )
+    flat: Iterable[dict] = to_insert
+    if plan := _flatten_plan(signal_schema):
+        flat = (_flatten_record(rec, plan, signal_schema) for rec in to_insert)
     content_hash: str | None = None
     if isinstance(to_insert, (list, tuple)):
         flat = list(flat)
