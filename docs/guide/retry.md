@@ -40,9 +40,7 @@ chain = (
         # - False/None: no retry processing
         delta_retry="error",
     )
-    .map(
-        process_function, output={"result": str, "error": str}
-    )  # Your processing function
+    .map(process_function, output={"result": str, "error": str})
     .save(name="processed_data")  # Save results
 )
 ```
