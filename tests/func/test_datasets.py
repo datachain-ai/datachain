@@ -220,21 +220,80 @@ def test_create_dataset_already_exist(test_session, saved_dataset):
     assert dataset_version.num_objects is None
 
 
-def test_create_dataset_already_exist_wrong_version(test_session, saved_dataset):
+@pytest.mark.parametrize(
+    "version,error",
+    [
+        ("1.0.0", "Dataset {name} already has version 1.0.0"),
+        ("0.0.1", "Version 0.0.1 must be higher than the current latest one"),
+    ],
+    ids=["taken", "lower_than_latest"],
+)
+def test_create_dataset_already_exist_wrong_version(
+    test_session, saved_dataset, version, error
+):
     catalog = test_session.catalog
 
     with pytest.raises(DatasetInvalidVersionError) as exc_info:
         catalog.create_dataset(
             saved_dataset.name,
             saved_dataset.project,
-            version="1.0.0",
+            version=version,
             columns=[
                 sa.Column(name, typ) for name, typ in saved_dataset.schema.items()
             ],
         )
-    assert str(exc_info.value) == (
-        f"Dataset {saved_dataset.name} already has version 1.0.0"
+    assert str(exc_info.value) == error.format(name=saved_dataset.name)
+
+
+def _claimed_by_other_writer(monkeypatch, metastore, times):
+    create = metastore.create_dataset_version
+    claimed = []
+
+    def create_after_other_writer(dataset, version, **kwargs):
+        if len(claimed) < times:
+            claimed.append(version)
+            create(dataset, version, status=DatasetStatus.CREATED)
+        return create(dataset, version, **kwargs)
+
+    monkeypatch.setattr(metastore, "create_dataset_version", create_after_other_writer)
+    return claimed
+
+
+def test_create_dataset_retries_version_claimed_by_other_writer(
+    test_session, saved_dataset, monkeypatch
+):
+    catalog = test_session.catalog
+    claimed = _claimed_by_other_writer(monkeypatch, catalog.metastore, times=1)
+
+    dataset = catalog.create_dataset(
+        saved_dataset.name, saved_dataset.project, columns=[sa.Column("val", Int)]
     )
+
+    assert claimed == ["1.0.1"]
+    assert [v.version for v in dataset.versions] == ["1.0.2"]
+
+
+@pytest.mark.parametrize(
+    "version,times,error",
+    [
+        ("2.0.0", 1, "Version 2.0.0 of dataset .* was claimed by another writer"),
+        (None, 100, "Failed to claim a version .* due to concurrent writers"),
+    ],
+    ids=["explicit_version", "retries_run_out"],
+)
+def test_create_dataset_version_claimed_by_other_writer(
+    test_session, saved_dataset, monkeypatch, version, times, error
+):
+    catalog = test_session.catalog
+    _claimed_by_other_writer(monkeypatch, catalog.metastore, times=times)
+
+    with pytest.raises(DatasetInvalidVersionError, match=error):
+        catalog.create_dataset(
+            saved_dataset.name,
+            saved_dataset.project,
+            version=version,
+            columns=[sa.Column("val", Int)],
+        )
 
 
 def test_get_dataset(test_session, saved_dataset):
