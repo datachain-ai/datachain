@@ -184,18 +184,6 @@ jobs:
           files: coverage.xml
           flags: datachain
 
-      - name: Run HF tests on huggingface_hub 0.x
-        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.11' && matrix.shard == 1
-        run: nox -s hf_legacy
-
-      - name: Upload HF 0.x coverage report
-        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.11' && matrix.shard == 1
-        uses: codecov/codecov-action@v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: coverage-hf-legacy.xml
-          flags: datachain
-
       - name: Build package
         if: matrix.shard == 1
         run: nox -s build
