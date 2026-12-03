@@ -908,6 +908,22 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
         session=test_session,
     )
     http_requests.clear()
+    # a column chunk waits for both footers: the first file holds its bytes
+    # while the second reserves
+    footers: list[str] = []
+    seen = threading.Condition()
+    fetch = HTTPFile._fetch_range
+
+    def fetch_range(self, start, end):
+        with seen:
+            if end - start == 65536:
+                footers.append(self.url)
+                seen.notify_all()
+            else:
+                seen.wait_for(lambda: len(footers) >= 2, timeout=5)
+        return fetch(self, start, end)
+
+    monkeypatch.setattr(HTTPFile, "_fetch_range", fetch_range)
 
     rows = chain.order_by("a").to_values("a")
 
