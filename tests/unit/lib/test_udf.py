@@ -6,6 +6,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import UTC, datetime
 from functools import partial
 
 import pyarrow as pa
@@ -730,29 +731,38 @@ def test_prefetch_feeds_all_threads_within_the_byte_budget(
 
 
 @pytest.mark.parametrize(
-    "sizes,settings,ahead",
+    "sizes,settings,ahead,listed",
     [
         # prefetch=1 holds 2*1+1 = 3 rows, though the bytes fit more
-        ([200] * 6, {"prefetch": 1, "prefetch_bytes": 1000}, 3),
+        ([200] * 6, {"prefetch": 1, "prefetch_bytes": 1000}, 3, True),
         # 1000 bytes hold three files of 300
-        ([300] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 3),
+        ([300] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 3, True),
         # a file over the budget still downloads, one at a time
-        ([2000] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1),
+        ([2000] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1, True),
         # an unsized file counts as over the budget
-        ([-1] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1),
+        ([-1] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1, True),
+        # so does a size of 0 that was never listed
+        ([0] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1, False),
+        # a listed empty file costs nothing; only the row count stops it
+        ([0] * 6, {"prefetch": 1, "prefetch_bytes": 1000}, 3, True),
     ],
 )
 def test_prefetch_read_ahead_stops_at_the_budget(
-    test_session, tmp_path, sizes, settings, ahead
+    test_session, tmp_path, sizes, settings, ahead, listed
 ):
     files = _write(tmp_path, *(max(s, 50) for s in sizes))
     for file, size in zip(files, sizes, strict=True):
         file.size = size
+        if listed:
+            file.last_modified = datetime(2024, 1, 1, tzinfo=UTC)
     cache = test_session.catalog.cache
+    counted: list[File] = []
 
     def held(file: File) -> int:
-        if file.path != "f0":
+        # rows arrive in download order: count on the first, before any give-back
+        if counted:
             return 0
+        counted.append(file)
         deadline = time.monotonic() + 5
         while sum(map(cache.contains, files)) < ahead and time.monotonic() < deadline:
             time.sleep(0.01)

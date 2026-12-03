@@ -88,13 +88,16 @@ class AsyncMapper(Generic[InputT, ResultT]):
 
         This method sets an internal event, `_shutdown_producer`, which tells the
         producer that it should stop adding items to the queue. To ensure that the
-        producer notices this signal promptly, we also attempt to drain any items
-        currently in the queue, clearing it so that the event can be checked without
-        delay.
+        producer notices this signal promptly, we also drain the items currently in
+        the queue, so that a blocked put returns and the event is checked without
+        delay. The drain runs on the loop thread: asyncio.Queue is not thread-safe.
         """
         self._shutdown_producer.set()
         if self._on_shutdown is not None:
             self._on_shutdown()
+        self.loop.call_soon_threadsafe(self._drain_work_queue)
+
+    def _drain_work_queue(self) -> None:
         q = self.work_queue
         while not q.empty():
             q.get_nowait()
