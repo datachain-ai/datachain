@@ -1120,7 +1120,7 @@ def test_save_metastore_calls(test_session, monkeypatch, delta):
 
     saves = 3 if delta else 1
     assert dict(calls) == {
-        "get_dataset": 3 if delta else 1,
+        "get_dataset": 4 if delta else 1,
         "record_dataset_version_access": 7 if delta else 1,
         "start_dataset_save": saves,
         "finish_dataset_save": saves,
@@ -1139,3 +1139,31 @@ def test_save_records_dependencies_of_session_dataset_once(test_session):
         (d.name, d.version)
         for d in test_session.catalog.get_dataset_dependencies("deps_output", "1.0.0")
     ] == [("deps_source", "1.0.0")]
+
+
+@pytest.mark.parametrize(
+    "replace_source", [False, True], ids=["moved", "moved_and_replaced"]
+)
+def test_save_dependencies_of_source_moved_during_save(test_session, replace_source):
+    dc.read_values(id=[1, 2, 3], session=test_session).save("moved_source")
+    moved = []
+
+    def double(id: int) -> int:
+        if not moved:
+            moved.append(True)
+            dc.move_dataset("moved_source", "moved_archive", session=test_session)
+            if replace_source:
+                dc.read_values(id=[100], session=test_session).save("moved_source")
+        return id * 2
+
+    result = (
+        dc.read_dataset("moved_source", session=test_session)
+        .map(double=double)
+        .save("moved_output")
+    )
+
+    assert sorted(result.to_values("double")) == [2, 4, 6]
+    assert [
+        (d.name, d.version)
+        for d in test_session.catalog.get_dataset_dependencies("moved_output", "1.0.0")
+    ] == [("moved_archive", "1.0.0")]

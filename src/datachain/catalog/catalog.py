@@ -30,7 +30,6 @@ from datachain.dataset import (
     DatasetListRecord,
     DatasetRecord,
     DatasetStatus,
-    DatasetVersionRef,
     StorageURI,
     create_dataset_uri,
     parse_dataset_name,
@@ -1043,7 +1042,7 @@ class Catalog:
         error_stack: str = "",
         script_output: str = "",
         expected_job_id: str | None = None,
-        dependencies: Sequence[DatasetVersionRef] = (),
+        dependencies: Sequence[tuple[DatasetRecord, str]] = (),
         **kwargs,
     ) -> DatasetRecord:
         """Finalize a dataset version after its rows table has been populated.

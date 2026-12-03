@@ -53,7 +53,6 @@ from datachain.dataset import (
     DatasetRecord,
     DatasetStatus,
     DatasetVersion,
-    DatasetVersionRef,
     parse_schema,
 )
 from datachain.error import (
@@ -695,7 +694,7 @@ class AbstractMetastore(ABC, Serializable):
         version: str,
         *,
         job_id: str | None = None,
-        dependencies: Sequence[DatasetVersionRef] = (),
+        dependencies: Sequence[tuple[DatasetRecord, str]] = (),
         error_message: str = "",
         error_stack: str = "",
         script_output: str = "",
@@ -741,23 +740,16 @@ class AbstractMetastore(ABC, Serializable):
         )
 
     def _dependency_records(
-        self, dependencies: Sequence[DatasetVersionRef]
+        self, dependencies: Sequence[tuple[DatasetRecord, str]]
     ) -> list[tuple[DatasetRecord, str]]:
         records: dict[tuple[int, str], tuple[DatasetRecord, str]] = {}
-        for ref in dependencies:
-            dep = self.get_dataset(
-                ref.name,
-                ref.namespace,
-                ref.project,
-                versions=[ref.version],
-                include_removed=True,
-            )
+        for dep, dep_version in dependencies:
             if not dep.name.startswith(SESSION_DATASET_PREFIX):
-                records[dep.id, ref.version] = (dep, ref.version)
+                records[dep.id, dep_version] = (dep, dep_version)
                 continue
             # Session datasets are removed with their session, so the version
             # depends on what they were built from.
-            for direct in self.get_direct_dataset_dependencies(dep, ref.version):
+            for direct in self.get_direct_dataset_dependencies(dep, dep_version):
                 if direct:
                     record = self.get_dataset(
                         direct.name,

@@ -47,7 +47,7 @@ from datachain.data_storage.schema import (
     partition_columns,
     parts_table_name,
 )
-from datachain.dataset import DatasetDependency, DatasetVersionRef
+from datachain.dataset import DatasetDependency
 from datachain.error import (
     DataChainError,
     DatasetInvalidVersionError,
@@ -3163,21 +3163,25 @@ class DatasetQuery:
         )
         return query
 
-    def _dependency_refs(
+    def _dependency_records(
         self, dependencies: list[DatasetDependency] | None
-    ) -> list[DatasetVersionRef]:
+    ) -> list[DatasetDependencyType]:
         """Dependencies to record for a saved version: the given ones, or the
         versions the query reads."""
-        if dependencies:
-            return [
-                DatasetVersionRef(d.namespace, d.project, d.name, d.version)
-                for d in dependencies
-            ]
+        if not dependencies:
+            return list(self.dependencies)
         return [
-            DatasetVersionRef(
-                ds.project.namespace.name, ds.project.name, ds.name, version
+            (
+                self.catalog.get_dataset(
+                    dep.name,
+                    namespace_name=dep.namespace,
+                    project_name=dep.project,
+                    versions=[dep.version],
+                    include_incomplete=False,
+                ),
+                dep.version,
             )
-            for ds, version in self.dependencies
+            for dep in dependencies
         ]
 
     def exec(self) -> "Self":
@@ -3265,7 +3269,7 @@ class DatasetQuery:
                     dataset,
                     version,
                     expected_job_id=job_id,
-                    dependencies=self._dependency_refs(dependencies),
+                    dependencies=self._dependency_records(dependencies),
                 )
             except BaseException:
                 # Give back the reservation, as if it was never made. It is
