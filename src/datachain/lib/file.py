@@ -1459,7 +1459,24 @@ class VideoFile(File):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._video_info_cache: dict[int, Any] = {}
+        self._video_info_cache: dict[tuple[str, int, bool], Any] = {}
+
+    def _get_stream_info(
+        self, video_stream_index: int = 0, *, rotation: bool = False
+    ) -> "Video":
+        from .video import _video_info
+
+        file_id = self.get_hash()
+        if not rotation:
+            full = self._video_info_cache.get((file_id, video_stream_index, True))
+            if full is not None:
+                return full
+        key = (file_id, video_stream_index, rotation)
+        if key not in self._video_info_cache:
+            self._video_info_cache[key] = _video_info(
+                self, video_stream_index=video_stream_index, include_rotation=rotation
+            )
+        return self._video_info_cache[key]
 
     def get_info(self, video_stream_index: int = 0) -> "Video":
         """
@@ -1477,13 +1494,7 @@ class VideoFile(File):
             Video: A Model containing video metadata such as duration,
                    resolution, frame rate, and codec details.
         """
-        from .video import video_info
-
-        if video_stream_index not in self._video_info_cache:
-            self._video_info_cache[video_stream_index] = video_info(
-                self, video_stream_index=video_stream_index
-            )
-        return self._video_info_cache[video_stream_index]
+        return self._get_stream_info(video_stream_index, rotation=True)
 
     def get_frame(self, frame: int, video_stream_index: int = 0) -> "VideoFrame":
         """
@@ -1535,11 +1546,7 @@ class VideoFile(File):
             If end is not specified, number of frames will be taken from the video file,
             this means video metadata needs to be read.
         """
-        from .video import validate_frame_range, video_frames
-
-        start, end, step = validate_frame_range(
-            self, start, end, step, video_stream_index=video_stream_index
-        )
+        from .video import video_frames
 
         yield from video_frames(
             self, start, end, step, video_stream_index=video_stream_index
@@ -1592,7 +1599,7 @@ class VideoFile(File):
             raise ValueError("start must be a non-negative float")
 
         if end is None:
-            end = self.get_info().duration
+            end = self._get_stream_info().duration
 
         if end < 0:
             raise ValueError("end must be a non-negative float")
