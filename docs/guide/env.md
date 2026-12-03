@@ -32,12 +32,12 @@ To choose a different directory, set `DATACHAIN_DIR` or `DATACHAIN_ROOT_DIR` (se
 
 - `DATACHAIN_SETTINGS_PARALLEL` – Number of processes for Python operations that do not set `parallel` (default: 1).
 - `DATACHAIN_JOB_WORKERS` – Number of workers a Studio job starts with, from 1 to 10,000 (default: 1).
-- `DATACHAIN_UDF_TASKS_PER_WORKER` – Number of tasks a Python operation is split into for each worker in a Studio job (default: 4).
+- `DATACHAIN_UDF_TASKS_PER_WORKER` – Most tasks a Python operation is split into for each worker it asks for in a Studio job (default: 4).
 
 See [Scaling and Performance](scaling.md) for how processes, workers and tasks work together.
 
 ### Checkpoints
 
-- `DATACHAIN_IGNORE_CHECKPOINTS` – When set to `1` or `true`, ignores all existing checkpoints and runs the script from scratch, forcing DataChain to recreate all datasets.
+- `DATACHAIN_IGNORE_CHECKPOINTS` – Set to `1` or `true` to ignore saved checkpoints for that run.
 
 Note: Some environment variables are used internally and may not be documented here. For the most up-to-date list, refer to the source code.

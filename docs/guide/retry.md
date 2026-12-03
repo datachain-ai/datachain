@@ -25,11 +25,11 @@ The retry functionality allows you to:
 
 ```python
 import datachain as dc
-from datachain import C
 
 chain = (
     dc.read_storage(
         "path/to/data/",
+        update=True,  # List the storage again to find new files
         # Enable delta processing to handle only new files (and retries in this case)
         delta=True,
         # Field(s) that uniquely identify records in the source dataset
@@ -63,15 +63,15 @@ def process_file(file) -> tuple[str, str, str]:
         return content, result, ""  # No error
     except Exception as e:
         # Log the error and return it in the result
-        return "", "", str(e)  # Store the error message
+        return "", "", repr(e)  # Store the error, never empty
 
 
-# Process files with with retry functionality
+# Process files with retry functionality
 chain = (
     dc.read_storage(
         "data/",
         update=True,  # List the storage again to find new files
-        delta=True,  # Process only new files
+        delta=True,  # Process only new and changed files
         delta_on="file.path",  # Files are identified by their paths
         delta_retry="error",  # Retry records with errors in "error" field
     )

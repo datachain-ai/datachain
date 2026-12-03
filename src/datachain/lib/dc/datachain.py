@@ -591,11 +591,13 @@ class DataChain:
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
                 If True, all available CPUs are used. Defaults to 1.
+            workers: Number of workers (machines) a UDF asks for in a Studio job.
+                Defaults to the number of workers the job starts with.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
             min_task_size: Minimum number of rows per task when Studio splits a UDF
-                across `workers`. Each worker can run several tasks. Has no effect on
-                local `parallel` processes. Defaults to 1.
+                across `workers`. Each worker can run several tasks. Applies to
+                distributed runs in Studio only. Defaults to 1.
             batch_size: Number of rows per insert by UDF to fine tune and balance speed
                 and memory usage. This might be useful when processing large rows
                 or when running into memory issues. Defaults to 10,000 (8,192 in
