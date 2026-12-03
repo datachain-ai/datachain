@@ -1,4 +1,6 @@
+import fnmatch
 import math
+from collections import Counter
 
 import pandas as pd
 import pytest
@@ -10,6 +12,7 @@ import datachain as dc
 from datachain import DataModel
 from datachain.lib.dc import C, DatasetMergeError
 from datachain.lib.signal_schema import SignalResolvingError
+from tests.utils import skip_if_not_sqlite
 
 
 class User(BaseModel):
@@ -672,3 +675,56 @@ def test_sql_join_hash_includes_model_tags(test_session):
         .hash()
     )
     assert len({base, with_left, with_right}) == 3
+
+
+@skip_if_not_sqlite
+def test_sqlite_full_join_with_null_safe_predicate(test_session):
+    warehouse = test_session.catalog.warehouse
+    left = sa.union_all(
+        *(sa.select(sa.literal(k).label("__DC_PRESENT")) for k in [None, None, 1])
+    ).subquery()
+    right = sa.union_all(
+        *(sa.select(sa.literal(k).label("k")) for k in [None, 2, 2])
+    ).subquery()
+    key = left.c["__DC_PRESENT"]
+    query = warehouse.join(
+        left,
+        right,
+        key.is_not_distinct_from(right.c.k),
+        full=True,
+        columns=[key.label("l"), right.c.k.label("r")],
+    )
+    assert Counter(warehouse.db.execute(query)) == {
+        (None, None): 2,
+        (1, None): 1,
+        (None, 2): 2,
+    }
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize(
+    "operation,lookups",
+    [
+        (lambda left, right: left.merge(right, "file.path", full=True), 2),
+        (lambda left, right: left.diff(right, "file.path", deleted=True), 2),
+        (lambda left, right: left.file_diff(right), 1),
+    ],
+    ids=["merge", "diff", "file_diff"],
+)
+def test_sqlite_unindexed_join_uses_index_for_each_lookup(
+    test_session, operation, lookups
+):
+    def snapshot(name):
+        files = [dc.File(path=name)]
+        return dc.read_values(file=files, session=test_session).save(name)
+
+    chain = operation(snapshot("lhs"), snapshot("rhs"))
+    db = test_session.catalog.warehouse.db
+    sql, params = db.compile_to_args(chain._query.apply_steps().select())
+    plan = [row[-1] for row in db.execute_str("EXPLAIN QUERY PLAN " + sql, params)]
+    assert not fnmatch.filter(plan, "*TEMP B-TREE*")
+    assert not fnmatch.filter(plan, "*MATERIALIZE*")
+    assert not fnmatch.filter(plan, "*RIGHT-JOIN*")
+    assert not fnmatch.filter(plan, "SCAN * LEFT-JOIN")
+    indexed = fnmatch.filter(plan, "SEARCH * USING AUTOMATIC *INDEX (*file__path=*)*")
+    assert len(indexed) == lookups, plan
