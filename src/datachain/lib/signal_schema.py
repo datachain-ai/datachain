@@ -32,7 +32,8 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import and_, asc, cast, desc, nulls_last, or_, true
+from sqlalchemy import and_, asc, case, cast, desc, nulls_last, or_, true
+from sqlalchemy import func as sa_func
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -1374,6 +1375,28 @@ class SignalSchema:
         DB name, to test a query other than the dataset's own."""
         tags = self.tags(self.to_db_col(path))
         return and_(true(), *(tag_holds(column(t.column), t.arm) for t in tags))
+
+    def column(self, path: str, column: Callable[[str], Any] = Column) -> Any:
+        """SQL value of field ``path``, NULL where the row doesn't hold it. On a union,
+        a field its arms share (``f.path`` on ``ImageFile | VideoFile``) reads from the
+        arm the row holds."""
+        db = ColumnMeta.to_db_name(path)
+        root = path.split(".", maxsplit=1)[0]
+        leaves: list[str] = self.db_signals(name=root)  # type: ignore[assignment]
+        cols = [db] if db in leaves else [c for c in leaves if self._unarmed(c) == db]
+        if not cols:
+            raise SignalResolvingError([path], "is not found")
+        values = [
+            case((self.present(c, column), column(c))) if self.tags(c) else column(c)
+            for c in cols
+        ]
+        return values[0] if len(values) == 1 else sa_func.coalesce(*values)
+
+    def _unarmed(self, db_col: str) -> str:
+        """``db_col`` without the arm names of the unions above it."""
+        arms = {t.node.count(DEFAULT_DELIMITER) + 1 for t in self.tags(db_col) if t.arm}
+        parts = db_col.split(DEFAULT_DELIMITER)
+        return DEFAULT_DELIMITER.join(p for i, p in enumerate(parts) if i not in arms)
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
         """Discriminator columns stored as a number: the layout written before arm
