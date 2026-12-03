@@ -604,8 +604,7 @@ def test_studio_old_config_token_is_revoked_at_an_inherited_url(get_access_token
         (400, {"json": {"detail": "Invalid token scope"}}, "Invalid token scope"),
         # Not JSON, e.g. a proxy's error page.
         (400, {"text": "<html>Bad Request</html>"}, "400 Client Error"),
-        # JSON, but not an object, or without a detail.
-        (400, {"json": ["Bad Request"]}, "400 Client Error"),
+        # JSON without a detail.
         (400, {"json": {"detail": None}}, "400 Client Error"),
         (500, {"json": {"detail": "Oops"}}, "500 Server Error"),
     ],
@@ -616,6 +615,21 @@ def test_studio_login_http_error(capsys, status_code, body, expected):
         assert main(["auth", "login", "--no-open"]) == 1
 
     assert f"Failed to authenticate with Studio: {expected}" in capsys.readouterr().err
+
+
+def test_studio_login_http_error_json_not_an_object(get_access_token, capsys):
+    response = requests.Response()
+    response.status_code = 400
+    response._content = b'["Bad Request"]'
+    get_access_token.side_effect = requests.HTTPError(
+        "400 Client Error: Bad Request", response=response
+    )
+
+    assert main(["auth", "login", "--no-open"]) == 1
+    assert (
+        "Failed to authenticate with Studio: 400 Client Error"
+        in capsys.readouterr().err
+    )
 
 
 def test_studio_logout(capsys, global_config_dir):

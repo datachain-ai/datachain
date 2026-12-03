@@ -734,11 +734,13 @@ class DataChain:
                 (content_hash + hash_salt).encode()
             ).hexdigest()
         schema = self.signals_schema.clone_without_sys_signals().serialize()
-        project = self.session.catalog.metastore.get_project(
-            self.project_name,
-            self.namespace_name,
-            create=True,
-        )
+        metastore = self.session.catalog.metastore
+        if metastore.is_default_project(self.project_name, self.namespace_name):
+            project = metastore.default_project
+        else:
+            project = metastore.get_project(
+                self.project_name, self.namespace_name, create=True
+            )
         return self._evolve(
             query=self._query.save(
                 project=project,
@@ -1122,9 +1124,15 @@ class DataChain:
             )
             starting_step = result._query.starting_step
             if starting_step is not None:
-                self.session.catalog.metastore.record_dataset_version_access(
+                metastore = self.session.catalog.metastore
+                metastore.record_dataset_version_access(
                     starting_step.dataset,
                     starting_step.dataset_version,
+                )
+                metastore.link_dataset_version_to_job(
+                    starting_step.dataset.get_version(starting_step.dataset_version).id,
+                    self.job.id,
+                    is_creator=False,
                 )
             return result
 
