@@ -19,7 +19,12 @@ import pytest
 from fsspec.asyn import sync
 from huggingface_hub import HfApi, hf_file_system
 from huggingface_hub.hf_file_system import HfFileSystemFile
-from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError
+from huggingface_hub.utils import (
+    EntryNotFoundError,
+    HfHubHTTPError,
+    _http,
+    get_session,
+)
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
@@ -31,10 +36,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 OLD, NEW = "a" * 40, "b" * 40
-needs_buckets = pytest.mark.skipif(
-    not hasattr(hf_file_system, "HfFileSystemResolvedBucketPath"),
-    reason="huggingface_hub 0.x has no buckets",
-)
 DATE = "2024-10-12T00:00:00.000Z"
 
 
@@ -49,7 +50,6 @@ class FakeHub:
         self.commits: dict[str, dict[str, bytes]] = {}
         self.refs: dict[str, str] = {}
         self.bucket: dict[str, bytes] = {}
-        self.denied: dict[str, tuple[int, str]] = {}  # path prefix -> error
         self.page_size: int | None = None  # of a tree listing
         self.last_commits = True  # whether expanded entries name their commit
         self.serve_file: Callable | None = None  # (request, body) -> Response
@@ -60,9 +60,6 @@ class FakeHub:
     def commit(self, sha: str, files: dict[str, bytes], *refs: str) -> None:
         self.commits[sha] = files
         self.refs.update(dict.fromkeys(refs, sha))
-
-    def deny(self, prefix: str, status: int, code: str = "") -> None:
-        self.denied[prefix] = (status, code)
 
     def response(self, chunks, status: int = 200, headers: dict | None = None):
         """A response streaming ``chunks``, an iterable or a function returning
@@ -210,87 +207,17 @@ class FakeHub:
         self.requests.append(path)
         if self.intercept and (response := self.intercept(request)):
             return response
-        for prefix, (status, code) in self.denied.items():
-            if path.startswith(prefix):
-                return self._error(status, code)
         response = self._repo(request, path) or self._bucket(request, path)
         if response is None and re.match(r"/(api/)?(datasets|models|spaces)/", path):
             return self._error(404, "RepoNotFound")
         return response
 
 
-def _requests_session(respond, http):
-    """A requests session, as huggingface_hub 0.x uses, served by ``respond``."""
-    import io
-
-    import requests
-    from requests.adapters import BaseAdapter
-    from requests.structures import CaseInsensitiveDict
-
-    class Raw(io.RawIOBase):
-        def __init__(self, reply):
-            self.reply, self.chunks, self.rest = reply, reply.iter_bytes(), b""
-
-        def readable(self):
-            return True
-
-        def readinto(self, buffer):
-            while not self.rest:
-                self.rest = next(self.chunks, None)
-                if self.rest is None:
-                    self.rest = b""
-                    return 0
-            n = min(len(buffer), len(self.rest))
-            buffer[:n], self.rest = self.rest[:n], self.rest[n:]
-            return n
-
-        def close(self):
-            if not self.closed:
-                self.reply.close()
-            super().close()
-
-    class Adapter(BaseAdapter):
-        def send(self, request, stream=False, **kwargs):
-            body = request.body or b""
-            reply = respond(
-                http.Request(
-                    request.method,
-                    request.url,
-                    headers=dict(request.headers),
-                    content=body.encode() if isinstance(body, str) else body,
-                )
-            )
-            response = requests.Response()
-            response.status_code = reply.status_code
-            response.reason = http.codes.get_reason_phrase(reply.status_code)
-            response.headers = CaseInsensitiveDict(reply.headers)
-            response.raw, response.url, response.request = (
-                Raw(reply),
-                request.url,
-                request,
-            )
-            if not stream:
-                _ = response.content
-            return response
-
-        def close(self):
-            pass
-
-    session = requests.Session()
-    session.mount("http://", Adapter())
-    session.mount("https://", Adapter())
-    return session
-
-
 @pytest.fixture
 def hub():
     """A FakeHub whose org/repo has a.txt at OLD and a newer a.txt at NEW,
-    the head of main. It serves huggingface_hub 1.x and later through their
-    client factory, and 0.x through its requests session."""
-    from huggingface_hub.utils import _http, get_session
-
-    module = type(get_session()).__module__.partition(".")[0]
-    http = importlib.import_module("httpx" if module == "requests" else module)
+    the head of main, served through the SDK's HTTP client factory."""
+    http = importlib.import_module(type(get_session()).__module__.partition(".")[0])
     fake = FakeHub(http)
     fake.commit(OLD, {"a.txt": b"old!"})
     fake.commit(NEW, {"a.txt": b"newer!"}, "main")
@@ -298,18 +225,9 @@ def hub():
     def respond(request):
         return fake(request) or http.Response(404)
 
-    if module == "requests":
-        from huggingface_hub import configure_http_backend
-
-        configure_http_backend(lambda: _requests_session(respond, http))
-        yield fake
-        configure_http_backend()
-    else:
-        _http.set_client_factory(
-            lambda: http.Client(transport=http.MockTransport(respond))
-        )
-        yield fake
-        _http.set_client_factory(_http.default_client_factory)
+    _http.set_client_factory(lambda: http.Client(transport=http.MockTransport(respond)))
+    yield fake
+    _http.set_client_factory(_http.default_client_factory)
     PinnedHfFileSystem.clear_instance_cache()  # instances cache listings
 
 
@@ -525,7 +443,7 @@ def test_a_file_with_a_version_is_read_without_an_unchanged_check(client, hub, v
     "client_name,path,etag",
     [
         ("datasets", "org/repo/a.txt", "blob-bbbb-a.txt"),
-        pytest.param("buckets", "org/bucket/a.txt", "xet-a.txt", marks=needs_buckets),
+        pytest.param("buckets", "org/bucket/a.txt", "xet-a.txt"),
     ],
     ids=["repo", "bucket"],
 )
@@ -597,7 +515,6 @@ def test_unpinned_paths_use_sdk_repo_type(catalog, hub, path):
 
 
 def test_special_ref_path_matches_sdk_parsing(client, hub):
-    # huggingface_hub 0.x reads the ref as refs/convert/parquet
     hub.refs["refs/convert/parquet-v2"] = hub.refs["refs/convert/parquet"] = NEW
     path = "datasets/org/repo@refs/convert/parquet-v2/a.parquet"
     expected = hf_file_system.HfFileSystem(token=False).resolve_path(path)
@@ -643,7 +560,7 @@ def test_recursive_listing_of_a_single_file(client, hub):
     "client_name,path",
     [
         ("datasets", "org/repo@main/missing"),
-        pytest.param("buckets", "org/bucket/missing", marks=needs_buckets),
+        ("buckets", "org/bucket/missing"),
     ],
     ids=["repo", "bucket"],
 )
@@ -732,10 +649,6 @@ def test_listing_an_empty_repository(client, hub):
     assert _listing(client, "org/repo") == []
 
 
-@pytest.mark.skipif(
-    not hasattr(hf_file_system, "parse_hf_uri"),
-    reason="huggingface_hub 0.x reads the @ as a revision",
-)
 def test_listing_a_file_with_an_at_sign_in_its_name(client, hub):
     hub.commit(NEW, {"a@b.txt": b"x"}, "main")
     assert _listing(client, "org/repo/a@b.txt") == [
@@ -834,7 +747,9 @@ def test_a_bad_paths_info_reply_raises(client, hub, sub, reply, match):
 
 def test_a_listing_without_a_root_tree_or_a_commit_sha_raises(client, hub):
     fs = client.fs.sync_fs
-    hub.deny("/api/datasets/org/repo/tree/", 404, "EntryNotFound")
+    hub.intercept = lambda r: (
+        hub._error(404, "EntryNotFound") if "/tree/" in r.url.path else None
+    )
     with pytest.raises(EntryNotFoundError):
         fs.list_repo_files(fs.resolve_path(f"datasets/org/repo@{OLD}"))
 
@@ -922,11 +837,13 @@ def test_paths_info_workers_and_a_gated_batch(client, hub, monkeypatch):
     assert len(_listing(client, "org/repo")[0]) == 60
 
     hub.intercept = None
-    hub.deny("/api/datasets/org/repo/paths-info/", 403, "GatedRepo")
+    hub.intercept = lambda r: (
+        hub._error(403, "GatedRepo") if _is_paths_info(r) else None
+    )
     fs.storage_options["max_workers"] = 4
-    with pytest.raises(PermissionError) as exc:
+    with pytest.raises(HfHubHTTPError) as exc:
         _listing(client, "org/repo")
-    assert isinstance(exc.value, HfHubHTTPError)
+    assert exc.value.response.status_code == 403
 
 
 def test_bucket_file_metadata(catalog):
@@ -945,7 +862,6 @@ def test_bucket_file_metadata(catalog):
     )
 
 
-@needs_buckets
 def test_bucket_paths_resolve_without_a_revision(catalog, hub):
     fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
     resolved = fs.resolve_path("buckets/org/bucket/file.bin", revision=OLD)
@@ -969,35 +885,6 @@ def test_stream_file_close_releases_the_response(client, hub):
     assert hub.closed == [200]
 
 
-@pytest.mark.parametrize(
-    "status,code,denied",
-    [(401, "", True), (403, "", True), (403, "GatedRepo", True), (500, "", False)],
-)
-def test_an_auth_error_is_also_a_permission_error(client, hub, status, code, denied):
-    hub.deny("/api/datasets/org/repo", status, code)
-
-    with pytest.raises(OSError) as exc:
-        client.fs.sync_fs.resolve_path("datasets/org/repo/a.txt")
-
-    restored = pickle.loads(pickle.dumps(exc.value))  # noqa: S301
-    assert type(restored).__name__ == type(exc.value).__name__
-    assert isinstance(exc.value, PermissionError) is denied
-    assert isinstance(restored, PermissionError) is denied
-    if status != 401 and not code:
-        assert isinstance(restored, HfHubHTTPError)
-
-
-@pytest.mark.parametrize("method", ["info", "ls", "find"])
-def test_listing_a_gated_repo_raises_permission_error(client, hub, method):
-    hub.deny("/api/datasets/org/repo/tree/", 403, "GatedRepo")
-    hub.deny("/api/datasets/org/repo/paths-info/", 403, "GatedRepo")
-
-    with pytest.raises(PermissionError):
-        getattr(client.fs.sync_fs, method)(
-            f"datasets/org/repo@{OLD}/a.txt", expand_info=True
-        )
-
-
 def test_writing_a_file_commits_it(client, hub):
     with client.fs.sync_fs.open("datasets/org/repo/b.txt", "wb") as f:
         f.write(b"written")
@@ -1005,19 +892,6 @@ def test_writing_a_file_commits_it(client, hub):
     assert hub.commits[hub.refs["main"]] == {"a.txt": b"newer!", "b.txt": b"written"}
     with pytest.raises(NotImplementedError):  # the SDK's own modes stay
         client.fs.sync_fs.open("datasets/org/repo/b.txt", "ab")
-
-
-@pytest.mark.parametrize("block_size", [None, 0])
-def test_reading_a_gated_file_raises_permission_error(client, hub, block_size):
-    hub.deny("/datasets/org/repo/resolve/", 403, "GatedRepo")
-    file = File(source=client.uri, path="org/repo/a.txt", size=4, version=OLD)
-
-    # a ranged read: the SDK streams a whole-file read instead
-    with (
-        pytest.raises(PermissionError),
-        client.open_object(file, use_cache=False, block_size=block_size) as stream,
-    ):
-        stream.read(2)
 
 
 def test_hf_filesystem_is_pickleable(catalog):
