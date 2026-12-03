@@ -598,8 +598,8 @@ class DataChain:
                 local `parallel` processes. Defaults to 1.
             batch_size: Number of rows per insert by UDF to fine tune and balance speed
                 and memory usage. This might be useful when processing large rows
-                or when running into memory issues. Defaults to 10,000. It does not
-                set the number of rows per `batch_map()` call.
+                or when running into memory issues. Defaults to 10,000 (8,192 in
+                Studio). It does not set the number of rows per `batch_map()` call.
             ephemeral: If True, no persistent objects are created in the metastore
                 (no jobs, checkpoints, or datasets). UDF execution still uses
                 temporary tables. Calling .save() in ephemeral mode will raise

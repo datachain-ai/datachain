@@ -183,7 +183,7 @@ import datachain as dc
 
 chain = (
     dc.read_storage("s3://mybucket/dir1")
-    .settings(parallel=8, workers=60)  # 8 threads on 60 machines
+    .settings(parallel=8, workers=60)  # ask for 60 workers, up to 8 processes each
     .map(emb=image_to_embedding)
     .save("img_emb")
 )

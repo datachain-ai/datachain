@@ -65,12 +65,15 @@ Select the Python version for your job environment:
 - Python 3.12
 - Python 3.11
 
-### Workers
+### Max workers
 
-Set the number of parallel workers for data processing:
-- **1 worker**: Sequential processing (default)
-- **2-10 workers**: Parallel processing for larger datasets
-- More workers increase throughput but consume more resources
+The most workers (machines) the job may grow to while it runs.
+
+A job starts on one worker, unless its script header or the `DATACHAIN_JOB_WORKERS` environment variable sets a different start count. When a Python operation asks for more with `settings(workers=...)`, the job adds workers up to this number, as far as the cluster has room.
+
+Leave the field empty and the job never grows. The value cannot be higher than the worker limit of the compute cluster.
+
+See [Distributed Execution](../../../guide/scaling.md#distributed-execution) for how workers, tasks and `parallel` work together.
 
 ### Priority
 
