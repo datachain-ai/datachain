@@ -590,7 +590,8 @@ class DataChain:
                 file, such as `get_info()`.
             prefetch_bytes: Total size of files downloaded ahead of `map()` and
                 `gen()`, per process. Defaults to 512 MiB unless `prefetch` is set,
-                while still letting 5 files download ahead, however large.
+                while still keeping 4 files ahead, however large. Parent files,
+                such as tar shards, stay downloaded until the UDF ends.
             parallel: Number of processes to use for processing user-defined functions
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.

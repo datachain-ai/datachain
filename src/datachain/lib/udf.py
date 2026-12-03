@@ -884,8 +884,6 @@ class Mapper(UDFBase):
     For lists of rows per call, use `BatchMapper` with `DataChain.batch_map()`.
     """
 
-    prefetch: int = 2
-
     def run(
         self,
         udf_fields: "Sequence[str]",
@@ -1191,7 +1189,6 @@ class Generator(UDFBase):
 
     is_output_batched = True
     udf_kind = "gen"
-    prefetch: int = 2
     prefetch_max_size: int | None = None
     # (input, output) columns of a delta key each output row must keep
     delta_key: "Sequence[tuple[str, str]]" = ()
