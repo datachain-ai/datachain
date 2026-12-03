@@ -1089,7 +1089,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             for _ in range(0, free, RECLAIM_BATCH_PAGES):
                 # execute() frees only one page per call on Python 3.11
                 conn.executescript(f"PRAGMA incremental_vacuum({RECLAIM_BATCH_PAGES})")
-                if monotonic() > deadline:
+                if monotonic() >= deadline:
                     break  # later writes reuse the remaining free pages
         except sqlite3.OperationalError as e:
             logger.debug("Skipping space reclaim: %s", e)
