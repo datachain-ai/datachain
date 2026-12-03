@@ -1,16 +1,18 @@
 import os
 import uuid
-from typing import Any
+from typing import Any, Self
 
 import pytest
 import regex as re
 import sqlalchemy as sa
 from PIL import Image
+from pydantic import model_validator
 
 import datachain as dc
 from datachain import DataModel, func
 from datachain.error import DatasetNotFoundError, SchemaDriftError
 from datachain.lib.dc import C
+from datachain.lib.dc.storage import DEFAULT_DELTA_ON, _delta_keys
 from datachain.lib.file import File, FileRow, ImageFile
 from datachain.lib.utils import DataChainParamsError
 from datachain.toolkit import train_test_split
@@ -1396,6 +1398,534 @@ def test_delta_gen_keeps_keys_in_file_rows(test_session, changed):
             chain.save("file_row_result")
     else:
         assert chain.save("file_row_result").to_values("file.path") == ["a"]
+
+
+@pytest.mark.parametrize(
+    "uris,client_config,on,compare,expected",
+    [
+        (["gs://b/d/"], {}, DEFAULT_DELTA_ON, None, "gcs"),
+        (["gs://b/d/"], {"version_aware": True}, DEFAULT_DELTA_ON, None, "gcs"),
+        (
+            ["gs://b/d/"],
+            {"version_aware": False},
+            DEFAULT_DELTA_ON,
+            None,
+            "gcs_unversioned",
+        ),
+        (["gs://b/d/", "s3://b/d/"], {}, DEFAULT_DELTA_ON, None, "default"),
+        (["s3://b/d/"], {}, DEFAULT_DELTA_ON, None, "default"),
+        (["gs://b/d/"], {}, "file.path", None, "default"),
+        (["gs://b/d/"], {}, DEFAULT_DELTA_ON, "file.etag", "default"),
+    ],
+)
+def test_delta_keys_on_gcs_follow_generation(
+    uris, client_config, on, compare, expected
+):
+    keys = {
+        "gcs": (("file.path", "file.version"), "file.size", False),
+        "gcs_unversioned": ("file.path", ("file.size", "file.etag"), True),
+        "default": (on, compare, False),
+    }
+    assert _delta_keys(uris, client_config, on, compare) == keys[expected]
+
+
+def test_explicit_gcs_delta_key_is_not_rewritten():
+    explicit = tuple(DEFAULT_DELTA_ON)
+    assert _delta_keys(["gs://b/"], {}, explicit, None)[0] == explicit
+
+
+def test_gcs_delta_result_mapping_preserves_default_key():
+    right_on = ("renamed.path", "renamed.etag", "renamed.version")
+    assert _delta_keys(["gs://b/"], {}, DEFAULT_DELTA_ON, None, right_on) == (
+        tuple(DEFAULT_DELTA_ON),
+        None,
+        False,
+    )
+
+
+def test_explicit_gcs_delta_comparison_does_not_enable_md5():
+    assert _delta_keys(
+        ["gs://b/"], {"version_aware": False}, "file.path", ("file.size", "file.etag")
+    ) == ("file.path", ("file.size", "file.etag"), False)
+
+
+@pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)
+@pytest.mark.parametrize("version_aware", [True], indirect=True)
+def test_delta_from_gcs_reprocesses_new_generations(cloud_test_catalog_upload):
+    ctc = cloud_test_catalog_upload
+    uri = f"{ctc.src_uri}/delta-{uuid.uuid4().hex[:8]}/"
+    File.upload(b"1", uri + "a.txt", ctc.catalog)
+    File.upload(b"2", uri + "b.txt", ctc.catalog)
+    processed = []
+
+    def size(file: File) -> int:
+        processed.append(file.name)
+        return file.size
+
+    def run():
+        chain = dc.read_storage(uri, update=True, delta=True, session=ctc.session)
+        return chain.map(n=size).save("gcs_delta")
+
+    run()
+    assert sorted(processed) == ["a.txt", "b.txt"]
+    processed.clear()
+    run()
+    assert processed == []
+    File.upload(b"22", uri + "b.txt", ctc.catalog)
+    processed.clear()
+    assert sorted(run().to_values("n")) == [1, 2]
+    assert processed == ["b.txt"]
+
+
+@pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize("explicit_client_config", [False, True])
+def test_delta_from_gcs_without_versions_uses_md5(
+    cloud_test_catalog_upload, explicit_client_config
+):
+    ctc = cloud_test_catalog_upload
+    uri = f"{ctc.src_uri}/delta-unver-{uuid.uuid4().hex[:8]}/"
+    File.upload(b"1", uri + "a.txt", ctc.catalog)
+    File.upload(b"2", uri + "b.txt", ctc.catalog)
+    processed = []
+    read_kwargs: dict[str, Any] = (
+        {"client_config": {**ctc.catalog.client_config, "version_aware": False}}
+        if explicit_client_config
+        else {"versions": False}
+    )
+
+    def text(file: File) -> str:
+        processed.append(file.name)
+        return file.read_text()
+
+    def run():
+        chain = dc.read_storage(
+            uri, update=True, delta=True, session=ctc.session, **read_kwargs
+        )
+        return chain.map(t=text).save("gcs_delta_unver")
+
+    run()
+    assert sorted(processed) == ["a.txt", "b.txt"]
+    processed.clear()
+    # Re-uploading a.txt preserves its MD5; same-size overwrite of b.txt changes it.
+    File.upload(b"1", uri + "a.txt", ctc.catalog)
+    File.upload(b"3", uri + "b.txt", ctc.catalog)
+    assert sorted(run().to_values("t")) == ["1", "3"]
+    assert processed == ["b.txt"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"delta_on": "file.path", "delta_compare": ("file.size", "file.etag")},
+        {"delta_on": ("file.path", "file.etag", "file.version")},
+        {"delta_result_on": ("renamed.path", "renamed.etag", "renamed.version")},
+    ],
+)
+@pytest.mark.parametrize("content_changed", [False, True])
+def test_gcs_delta_preserves_explicit_etag_options(
+    test_session, monkeypatch, options, content_changed
+):
+    from datachain.client.gcs import GCSClient
+    from datachain.lib.listing import file_row
+
+    files = [
+        File(source="gs://delta-options", path=name, size=1, etag="old", md5="same")
+        for name in ["a.txt", "b.txt"]
+    ]
+
+    async def scan(self, *args, **kwargs):
+        yield [file_row(file) for file in files]
+
+    monkeypatch.setattr(GCSClient, "scandir", scan)
+    processed = []
+
+    def measure(file: File) -> int:
+        processed.append(file.path)
+        return file.size
+
+    def run():
+        chain = dc.read_storage(
+            "gs://delta-options/",
+            versions=False,
+            anon=True,
+            delta=True,
+            update=True,
+            session=test_session,
+            **options,
+        ).settings(prefetch=0)
+        signal = "renamed" if "delta_result_on" in options else "file"
+        if signal == "renamed":
+            chain = chain.mutate(renamed=C.file)
+        return chain.map(n=measure, params=signal).save("etag_options")
+
+    run()
+    processed.clear()
+    files[0] = files[0].model_copy(update={"etag": "metadata-update"})
+    if content_changed:
+        files[1] = files[1].model_copy(update={"etag": "new", "md5": "new-content"})
+    assert run().count() == 2
+    expected = (["a.txt"] if options else []) + (["b.txt"] if content_changed else [])
+    assert sorted(processed) == expected
+
+
+def _strip_file_md5_from_stored_dataset(
+    session,
+    name: str,
+    *,
+    namespace: str | None = None,
+    project: str | None = None,
+    legacy_schema_v1: bool = False,
+) -> None:
+    """Simulate a dataset saved before File.md5 existed by dropping *__md5 columns
+    from the warehouse table and removing them from metastore schema metadata."""
+    import json
+
+    import sqlalchemy as sa
+
+    catalog = session.catalog
+    ds = catalog.get_dataset(
+        name,
+        namespace_name=namespace,
+        project_name=project,
+        versions=None,
+        include_incomplete=False,
+    )
+    ver = ds.get_version(ds.latest_version)
+    table_name = catalog.warehouse.dataset_table_name(ds, ds.latest_version)
+    db = catalog.warehouse.db
+
+    for col in [c.name for c in db.get_table(table_name).columns]:
+        if col.endswith("__md5"):
+            db.execute_str(f'ALTER TABLE "{table_name}" DROP COLUMN "{col}"')
+
+    if table_name in db.metadata.tables:
+        db.metadata.remove(db.metadata.tables[table_name])
+
+    mt_db = catalog.metastore.db
+    dv_t = catalog.metastore._datasets_versions
+    d_t = catalog.metastore._datasets
+    (raw_schema,) = mt_db.execute(
+        sa.select(dv_t.c.schema).where(dv_t.c.id == ver.id)
+    ).fetchone()
+    new_schema = {
+        k: v for k, v in json.loads(raw_schema).items() if not k.endswith("__md5")
+    }
+    new_feature_schema = dict(ver.feature_schema)
+    if "_custom_types" in new_feature_schema:
+        cts = dict(new_feature_schema["_custom_types"])
+        for ct_name, ct_val in list(cts.items()):
+            if ct_name.startswith("File@"):
+                ct_copy = dict(ct_val)
+                ct_copy["fields"] = {
+                    k: v for k, v in ct_copy.get("fields", {}).items() if k != "md5"
+                }
+                if "hidden_fields" in ct_copy:
+                    ct_copy["hidden_fields"] = [
+                        f for f in ct_copy["hidden_fields"] if f != "md5"
+                    ]
+                if legacy_schema_v1:
+                    cts[ct_name] = ct_copy["fields"]
+                else:
+                    cts[ct_name] = ct_copy
+        new_feature_schema["_custom_types"] = cts
+
+    mt_db.execute(
+        sa.update(dv_t)
+        .where(dv_t.c.id == ver.id)
+        .values(
+            schema=json.dumps(new_schema),
+            feature_schema=json.dumps(new_feature_schema),
+        )
+    )
+    mt_db.execute(
+        sa.update(d_t)
+        .where(d_t.c.id == ds.id)
+        .values(
+            schema=json.dumps(new_schema),
+            feature_schema=json.dumps(new_feature_schema),
+        )
+    )
+
+
+class NullableEtagFile(File):
+    etag: str | None = None  # type: ignore[assignment]
+
+
+class NullablePathFile(File):
+    path: str | None = None  # type: ignore[assignment]
+
+    @model_validator(mode="after")
+    def _normalize_path(self) -> Self:
+        return self if self.path is None else super()._normalize_path()  # type: ignore[operator]
+
+
+class LegacyFileHolder(DataModel):
+    file: NullablePathFile | None
+
+
+class Md5Info(DataModel):
+    hex: str
+
+
+class NestedMd5Document(DataModel):
+    path: str
+    md5: Md5Info
+
+
+class CollidingFileHolder(DataModel):
+    my: Md5Info | None = None
+    my__file: NullablePathFile
+
+
+class My__File(NullablePathFile):  # noqa: N801
+    pass
+
+
+def test_old_file_defaults_preserve_literal_names_and_nested_models(test_session):
+    dc.read_values(
+        holder=[CollidingFileHolder(my__file=NullablePathFile(path=None))],
+        variant=[My__File(path=None)],
+        doc=[NestedMd5Document(path="a", md5=Md5Info(hex="abc"))],
+        output={
+            "holder": CollidingFileHolder,
+            "variant": My__File | int | None,
+            "doc": NestedMd5Document,
+        },
+        session=test_session,
+    ).save("literal_names")
+    _strip_file_md5_from_stored_dataset(test_session, "literal_names")
+    chain = dc.read_dataset("literal_names", session=test_session)
+    assert chain.to_values("holder")[0].my__file.md5 == ""
+    assert chain.to_values("variant")[0].md5 == ""
+    result = chain.save("literal_names_copy")
+    warehouse = test_session.catalog.warehouse
+    name = warehouse.dataset_table_name(result.dataset, result.version)
+    assert "doc__md5" not in warehouse.db.get_table(name).c
+
+
+def test_old_nested_and_union_files_use_discriminators_for_defaults(test_session):
+    present = NullablePathFile(path=None)
+    dc.read_values(
+        holder=[LegacyFileHolder(file=present), LegacyFileHolder(file=None), None],
+        variant=[present, 7, None],
+        output={
+            "holder": LegacyFileHolder | None,
+            "variant": NullablePathFile | int | None,
+        },
+        session=test_session,
+    ).save("nullable_nested")
+    _strip_file_md5_from_stored_dataset(test_session, "nullable_nested")
+    chain = dc.read_dataset("nullable_nested", session=test_session)
+    holders = chain.to_values("holder")
+    assert holders[0].file.md5 == ""
+    assert holders[1].file is None and holders[2] is None
+    variants = chain.to_values("variant")
+    assert variants[0].md5 == ""
+    assert variants[1:] == [7, None]
+    assert chain.to_values("holder.file.md5") == ["", None, None]
+
+
+@pytest.mark.parametrize("optional", [False, True])
+def test_old_file_with_nullable_path_keeps_md5_default(test_session, optional):
+    dc.read_values(
+        file=[NullablePathFile(source="s3://b", path=None), None]
+        if optional
+        else [NullablePathFile(source="s3://b", path=None)],
+        output={"file": NullablePathFile | None if optional else NullablePathFile},
+        session=test_session,
+    ).save("nullable_path")
+    _strip_file_md5_from_stored_dataset(test_session, "nullable_path")
+    rows = dc.read_dataset("nullable_path", session=test_session).to_values("file")
+    assert rows[0].path is None
+    assert rows[0].md5 == ""
+    if optional:
+        assert rows[1] is None
+
+
+def test_old_file_subclass_with_nullable_etag_reads_md5_default(test_session):
+    dc.read_values(
+        file=[NullableEtagFile(source="s3://b", path="a")], session=test_session
+    ).save("nullable_etag")
+    _strip_file_md5_from_stored_dataset(test_session, "nullable_etag")
+
+    chain = dc.read_dataset("nullable_etag", session=test_session)
+    assert [f.md5 for f in chain.to_values("file")] == [""]
+
+
+def test_union_with_saved_partial_file(test_session):
+    chain = dc.read_values(
+        file=[File(source="s3://b", path="a")], session=test_session
+    ).select_except("file.md5")
+    assert chain.union(chain.save("partial")).count() == 2
+
+
+@pytest.mark.parametrize("legacy_schema_v1", [False, True])
+def test_backward_compat_dataset_without_file_md5(
+    test_session, tmp_path, legacy_schema_v1
+):
+    from datachain.diff import CompareStatus
+    from datachain.lib.dc.listings import read_listing_dataset
+
+    local_file = tmp_path / "hello.txt"
+    local_file.write_text("hello world")
+    local_etag = local_file.stat().st_mtime.hex()
+    source_uri = f"file://{tmp_path}"
+
+    ds_name = f"old_ds_{int(legacy_schema_v1)}"
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="a.txt",
+                size=5,
+                version="1",
+                etag="e1",
+                md5="should_be_dropped",
+            ),
+            File(
+                source=source_uri,
+                path="hello.txt",
+                size=11,
+                version="",
+                etag=local_etag,
+            ),
+        ],
+        opt_file=[
+            File(source="gs://b", path="opt.txt", etag="eo"),
+            None,
+        ],
+        output={"file": File, "opt_file": File | None},
+        session=test_session,
+    ).save(ds_name)
+
+    _strip_file_md5_from_stored_dataset(
+        test_session, ds_name, legacy_schema_v1=legacy_schema_v1
+    )
+
+    old = dc.read_dataset(ds_name, session=test_session).order_by("file.path")
+    assert old.to_values("file.md5") == ["", ""]
+    assert [f.md5 for f in old.to_values("file")] == ["", ""]
+    opts = old.to_values("opt_file")
+    assert opts[0] is not None and opts[0].md5 == ""
+    assert opts[1] is None
+    assert old.filter(C("file.md5") == "").count() == 2
+    assert old.order_by("file.md5", "file.path").to_values("file.path") == [
+        "a.txt",
+        "hello.txt",
+    ]
+    assert old.distinct("file.md5").count() == 1
+
+    # Opening a file from the old dataset
+    (hello_obj,) = old.filter(C("file.path") == "hello.txt").to_values("file")
+    assert hello_obj.read_text() == "hello world"
+
+    # Union (both arm orders), merge, subtract, file_diff with a new dataset
+    new = dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="a.txt",
+                size=5,
+                version="1",
+                etag="e1",
+                md5="d41d8cd98f00b204e9800998ecf8427e",
+            ),
+            File(
+                source=source_uri,
+                path="hello.txt",
+                size=11,
+                version="",
+                etag="e_local_changed",
+            ),
+        ],
+        opt_file=[None, None],
+        output={"file": File, "opt_file": File | None},
+        session=test_session,
+    ).save(f"new_ds_{int(legacy_schema_v1)}")
+
+    assert old.union(new).count() == 4
+    assert new.union(old).count() == 4
+    assert old.merge(new, on="file.path").count() == 2
+    assert old.subtract(new, on="file.path").count() == 0
+
+    fdiff = new.file_diff(
+        old, added=True, deleted=True, modified=True, same=True, status_col="diff"
+    )
+    assert dict(fdiff.to_list("file.path", "diff")) == {
+        "a.txt": CompareStatus.SAME,
+        "hello.txt": CompareStatus.MODIFIED,
+    }
+
+    # A delta pipeline saved before File.md5 does not reprocess unchanged files.
+    src_name = f"old_delta_src_{int(legacy_schema_v1)}"
+    out_name = f"old_delta_out_{int(legacy_schema_v1)}"
+    processed: list[str] = []
+
+    def record(file: File) -> str:
+        processed.append(file.path)
+        return file.path
+
+    dc.read_values(
+        file=[
+            File(source="s3://b", path="a.txt", version="1", etag="e1"),
+            File(source="s3://b", path="b.txt", version="1", etag="e2"),
+        ],
+        session=test_session,
+    ).save(src_name)
+    _strip_file_md5_from_stored_dataset(
+        test_session, src_name, legacy_schema_v1=legacy_schema_v1
+    )
+
+    dc.read_dataset(src_name, delta=True, session=test_session).settings(
+        prefetch=0
+    ).map(res=record).save(out_name)
+    _strip_file_md5_from_stored_dataset(
+        test_session, out_name, legacy_schema_v1=legacy_schema_v1
+    )
+    assert sorted(processed) == ["a.txt", "b.txt"]
+
+    # a.txt is unchanged, b.txt has a new etag: only b.txt is reprocessed.
+    dc.read_values(
+        file=[
+            File(source="s3://b", path="a.txt", version="1", etag="e1"),
+            File(source="s3://b", path="b.txt", version="1", etag="e2_mod"),
+        ],
+        session=test_session,
+    ).save(src_name)
+    processed.clear()
+    updated = (
+        dc.read_dataset(src_name, delta=True, session=test_session)
+        .settings(prefetch=0)
+        .map(res=record)
+        .save(out_name)
+    )
+    assert processed == ["b.txt"]
+    assert sorted(updated.to_values("file.path")) == ["a.txt", "b.txt"]
+
+    # Cached listing without file__md5
+    lst_name = "lst__gs://old_bucket/"
+    ns = test_session.catalog.metastore.system_namespace_name
+    proj = test_session.catalog.metastore.listing_project_name
+    dc.read_values(
+        file=[File(source="gs://old_bucket", path="x.txt", size=3, etag="ex")],
+        session=test_session,
+    ).settings(namespace=ns, project=proj).save(lst_name, listing=True)
+    _strip_file_md5_from_stored_dataset(
+        test_session, lst_name, namespace=ns, project=proj
+    )
+    lst_chain, _ = read_listing_dataset(lst_name, session=test_session)
+    assert lst_chain.to_values("file.md5") == [""]
+
+    dataset = test_session.catalog.get_dataset(
+        lst_name, namespace_name=ns, project_name=proj, versions=None
+    )
+    test_session.catalog.metastore.update_dataset_version(
+        dataset, dataset.latest_version, feature_schema={}
+    )
+    lst_chain, _ = read_listing_dataset(lst_name, session=test_session)
+    assert lst_chain.to_values("file.md5") == [""]
 
 
 def test_delta_gen_without_delta_on_column_in_udf_params(test_session):

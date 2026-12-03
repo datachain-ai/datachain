@@ -289,7 +289,7 @@ def _build_source_replay_input(
     source_ds, version = source_info
     latest_version = source_ds.latest_version
 
-    from datachain.diff import CompareStatus
+    from datachain.diff import CompareStatus, _compare
     from datachain.lib.dc import C
 
     current_only = source_query.listing_fn is not None
@@ -301,11 +301,15 @@ def _build_source_replay_input(
         names = {name.casefold() for name in source.signals_schema.values}
         while status_col.casefold() in names:
             status_col = "_" + status_col
-        changes = source.diff(
+        md5 = ("file.md5", "file.md5") if spec.compare_md5 else None
+        changes = _compare(
+            source,
             previous,
             on=spec.on,
             compare=spec.compare,
+            same=False,
             status_col=status_col,
+            md5=md5,
         )._persist(preserve_hash=True)
         replay = changes.filter(C(status_col) != CompareStatus.DELETED).select_except(
             status_col

@@ -59,7 +59,8 @@ from datachain.error import (
 from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
-from datachain.lib.data_model import NULLABLE_SCALARS
+from datachain.lib.data_model import NULLABLE_SCALARS, TYPE_TAG_FIELD, union_layout
+from datachain.lib.file import File
 from datachain.lib.listing import ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
     KeyPresence,
@@ -316,6 +317,7 @@ class DeltaSpec:
     compare: str | Sequence[str] | None = None
     delta_retry: bool | str | None = None
     delta_unsafe: bool = False
+    compare_md5: bool = False
 
     @staticmethod
     def _normalize_hash_value(
@@ -333,7 +335,44 @@ class DeltaSpec:
             self.delta_retry,
             self.delta_unsafe,
         )
-        return hashlib.sha256(repr(normalized).encode("utf-8")).hexdigest()
+        signature = (normalized, "md5") if self.compare_md5 else normalized
+        return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
+
+
+def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
+    """Defaults for new File fields, preserving optional/union presence."""
+    cols = []
+
+    def walk(tree: dict[str, Any], prefix: list[str], presence: KeyPresence) -> None:
+        for field, (type_, subtree) in tree.items():
+            path = [*prefix, *field.split(".")]
+            name = DEFAULT_DELIMITER.join(path)
+            if subtree is not None:
+                layout = union_layout(type_)
+                tag = f"{name}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+                if layout is not None and layout.use_slots:
+                    for arm, (_, arm_tree) in subtree.items():
+                        if arm_tree is not None:
+                            walk(arm_tree, [*path, arm], (tag, arm))
+                else:
+                    walk(subtree, path, (tag, None) if layout else presence)
+                continue
+            if len(path) < 2 or field not in File._ADDED_COLUMNS or name in table.c:
+                continue
+            parent = DEFAULT_DELIMITER.join(path[:-1]) + DEFAULT_DELIMITER
+            if not any(column.name.startswith(parent) for column in table.c):
+                continue
+            sql_type = File._datachain_column_types[field]()
+            value: Any = sa.literal(File._ADDED_COLUMNS[field])
+            if presence is not None:
+                value = sa.case(
+                    (_key_present(table.c, presence), value), else_=sa.null()
+                )
+                sql_type = SQLType.as_nullable(sql_type)
+            cols.append(sa.type_coerce(value, sql_type).label(name))
+
+    walk(signals.tree, [], None)
+    return cols
 
 
 @frozen
@@ -350,21 +389,47 @@ class QueryStep:
             self.dataset_version,
         )
 
-    def apply(self) -> "StepResult":
-        def q(*columns):
-            return sqlalchemy.select(*columns)
+    def _added_file_columns(self, table: "Table") -> list:
+        """Defaults of the ``File`` columns the stored table lacks, for the
+        signals of this version's schema: NULL under a NULL ``Optional[File]``."""
+        schema = self.dataset.get_version(self.dataset_version).feature_schema
+        if not schema and is_listing_dataset(self.dataset.name):
+            schema = SignalSchema({"file": File}).serialize()
+        return _added_file_columns(
+            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
+        )
 
+    def _step_result(
+        self, table: "Table", alias_name: str | None = None
+    ) -> "StepResult":
+        if not (added := self._added_file_columns(table)):
+            source: sa.FromClause = table.alias(alias_name) if alias_name else table
+
+            def q(*columns):
+                return sqlalchemy.select(*columns)
+        else:
+            source = (
+                sa.select(*table.c, *added)
+                .select_from(table)
+                .subquery(alias_name or table.name)
+            )
+            base_query = sqlalchemy.select(*source.c).select_from(source)
+
+            def q(*columns):
+                return base_query.with_only_columns(*columns)
+
+        return step_result(
+            q,
+            source.columns,
+            dependencies=[(self.dataset, self.dataset_version)],
+        )
+
+    def apply(self) -> "StepResult":
         self._record_access()
         dr = self.catalog.warehouse.dataset_rows(self.dataset, self.dataset_version)
         # Use a short alias with dataset ID suffix for uniqueness and SQL brevity
         ds_id = dr.table.name.rsplit("_", 1)[-1]
-        aliased_table = dr.table.alias(f"__ds_t_{ds_id}")
-
-        return step_result(
-            q,
-            aliased_table.columns,
-            dependencies=[(self.dataset, self.dataset_version)],
-        )
+        return self._step_result(dr.table, f"__ds_t_{ds_id}")
 
     def hash(self) -> str:
         version = self.dataset.get_version(self.dataset_version)
@@ -566,6 +631,7 @@ class UDFStep(Step, ABC):
     workers: bool | int = False
     min_task_size: int | None = None
     batch_size: int | None = None
+    input_schema: SignalSchema | None = attrs.field(default=None, kw_only=True)
 
     @property
     def is_single_partition_aggregator(self) -> bool:
@@ -628,6 +694,19 @@ class UDFStep(Step, ABC):
                     f"Unexpected column '{table_col.name}' in input table"
                 )
 
+        if self.input_schema is not None and any(
+            name not in table.c for name in orig_col_types
+        ):
+            added = [
+                col
+                for col in _added_file_columns(table, self.input_schema)
+                if col.name in orig_col_types
+            ]
+            if added:
+                projected = (
+                    sa.select(*select_columns, *added).select_from(table).subquery()
+                )
+                return sqlalchemy.select(*projected.c)
         return sqlalchemy.select(*select_columns).select_from(table)
 
     @abstractmethod
@@ -3086,6 +3165,7 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
     ) -> "Self":
         """
         Adds one or more signals based on the results from the provided UDF.
@@ -3112,6 +3192,7 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query
@@ -3145,6 +3226,7 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
     ) -> "Self":
         query = self.clone()
         steps = query.steps
@@ -3159,6 +3241,7 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query

@@ -1315,6 +1315,7 @@ class DataChain:
         return self._evolve(
             query=self._query.add_signals(
                 udf_obj.to_udf_wrapper(self._settings.batch_size, batch=batch),
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=sys_schema | self.signals_schema | udf_obj.output,
@@ -1463,6 +1464,7 @@ class DataChain:
         return self._evolve(
             query=self._query.generate(
                 udf_obj.to_udf_wrapper(self._settings.batch_size),
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
@@ -1638,6 +1640,7 @@ class DataChain:
                 udf_obj.to_udf_wrapper(self._settings.batch_size),
                 partition_by=processed_partition_by,
                 is_aggregator=True,
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
@@ -2788,7 +2791,8 @@ class DataChain:
         """Calculate differences between two chains containing files.
 
         This method is specifically designed for file chains. It uses file `source`
-        and `path` to match files, and file `version` and `etag` to detect changes.
+        and `path` to match files, and file `version` and `etag` to detect changes;
+        where both files have `md5`, it replaces `etag`.
 
         Parameters:
             other: Chain to compare against.
@@ -2832,7 +2836,10 @@ class DataChain:
         compare_cols = get_file_signals(on, compare_file_signals)
         right_compare_cols = get_file_signals(right_on, compare_file_signals)
 
-        return self.diff(
+        from datachain.diff import _compare
+
+        return _compare(
+            self,
             other,
             on_cols,
             right_on=right_on_cols,
@@ -2843,6 +2850,7 @@ class DataChain:
             modified=modified,
             same=same,
             status_col=status_col,
+            md5=(f"{on}.md5", f"{right_on}.md5"),
         )
 
     def to_pandas(
