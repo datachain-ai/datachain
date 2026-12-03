@@ -933,54 +933,6 @@ class Catalog:
             content_hash=content_hash,
         )
 
-    def create_dataset_version(
-        self,
-        dataset: DatasetRecord,
-        version: str,
-        *,
-        columns: Sequence[Column],
-        sources="",
-        feature_schema=None,
-        query_script="",
-        error_message="",
-        error_stack="",
-        script_output="",
-        job_id: str | None = None,
-        uuid: str | None = None,
-        content_hash: str | None = None,
-    ) -> tuple[DatasetRecord, bool]:
-        """
-        Creates dataset version metadata (no rows table).
-
-        Returns:
-            A tuple of (dataset_record, version_created) where version_created
-            is True if this call actually created the version, False if the
-            version already existed (when ignore_if_exists applies).
-        """
-        assert [c.name for c in columns if c.name != "sys__id"], f"got {columns=}"
-        schema = {
-            c.name: c.type.to_dict() for c in columns if isinstance(c.type, SQLType)
-        }
-
-        dataset, version_created = self.metastore.create_dataset_version(
-            dataset,
-            version,
-            status=DatasetStatus.CREATED,
-            sources=sources,
-            feature_schema=feature_schema,
-            query_script=query_script,
-            error_message=error_message,
-            error_stack=error_stack,
-            script_output=script_output,
-            schema=schema,
-            job_id=job_id,
-            ignore_if_exists=True,
-            uuid=uuid,
-            content_hash=content_hash,
-        )
-
-        return dataset, version_created
-
     def dataset_version_warehouse_info(
         self, dataset: DatasetRecord, version: str
     ) -> dict[str, Any]:

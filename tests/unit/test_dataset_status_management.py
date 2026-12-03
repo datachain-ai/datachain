@@ -938,14 +938,8 @@ def test_bulk_remove_single_version_does_not_cascade_dataset_row(
     tombstones and live versions down with it."""
     catalog = test_session.catalog
     # Add a second version, then mark it FAILED so GC will pick it up.
-    columns = tuple(
-        sa.Column(name, typ) for name, typ in dataset_complete.schema.items()
-    )
-    second, _ = catalog.create_dataset_version(
-        dataset_complete, "2.0.0", columns=columns
-    )
-    catalog.metastore.update_dataset_version(
-        second, "2.0.0", status=DatasetStatus.FAILED
+    catalog.metastore.create_dataset_version(
+        dataset_complete, "2.0.0", status=DatasetStatus.FAILED
     )
 
     # Remove v1.0.0 with keep_metadata=True so we have a tombstone we expect
@@ -996,14 +990,8 @@ def test_remove_dataset_force_keep_metadata_mixed_versions(
     rest - keep_metadata is meaningful only where there is semver/lineage
     worth preserving."""
     catalog = test_session.catalog
-    columns = tuple(
-        sa.Column(name, typ) for name, typ in dataset_complete.schema.items()
-    )
-    updated, _ = catalog.create_dataset_version(
-        dataset_complete, "2.0.0", columns=columns
-    )
-    catalog.metastore.update_dataset_version(
-        updated, "2.0.0", status=DatasetStatus.FAILED
+    catalog.metastore.create_dataset_version(
+        dataset_complete, "2.0.0", status=DatasetStatus.FAILED
     )
 
     catalog.remove_dataset(dataset_complete.name, force=True, keep_metadata=True)

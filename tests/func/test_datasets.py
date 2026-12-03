@@ -520,12 +520,8 @@ def test_remove_dataset(test_session, saved_dataset):
 def test_remove_dataset_with_multiple_versions(test_session, saved_dataset):
     catalog = test_session.catalog
 
-    columns = tuple(sa.Column(name, typ) for name, typ in saved_dataset.schema.items())
-    updated_dataset, _ = catalog.create_dataset_version(
-        saved_dataset, "2.0.0", columns=columns
-    )
-    catalog.metastore.update_dataset_version(
-        updated_dataset, "2.0.0", status=DatasetStatus.COMPLETE
+    catalog.metastore.create_dataset_version(
+        saved_dataset, "2.0.0", status=DatasetStatus.COMPLETE
     )
     updated_dataset = catalog.get_dataset(saved_dataset.name, versions=None)
     assert updated_dataset.has_version("2.0.0")
