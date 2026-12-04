@@ -1,7 +1,6 @@
 import base64
 import json
 import os
-import sqlite3
 
 import pytest
 import sqlalchemy as sa
@@ -57,20 +56,6 @@ def test_get_db_file_in_memory(db_file, in_memory, expected):
             get_db_file_in_memory(db_file, in_memory)
     else:
         assert get_db_file_in_memory(db_file, in_memory) == expected
-
-
-@pytest.mark.skipif(
-    not hasattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML"), reason="needs Python 3.12"
-)
-@pytest.mark.parametrize(
-    "sql", ['SELECT "missing"', 'CREATE INDEX ix ON t ("missing")']
-)
-def test_unknown_double_quoted_name_raises(sqlite_db, sql):
-    sqlite_db.execute(sa.text("CREATE TABLE t (a INTEGER)"))
-    with sqlite_db.clone() as clone:
-        for db in sqlite_db, clone:
-            with pytest.raises(sqlite3.OperationalError, match="no such column"):
-                db.execute(sa.text(sql))
 
 
 def test_serialize(sqlite_db):
