@@ -1,6 +1,5 @@
 import asyncio
 import functools
-import posixpath
 import threading
 from collections.abc import Callable
 from contextlib import closing
@@ -96,9 +95,6 @@ class HfClient(Client):
             "refresh": True,
         }
 
-    def _ls_dir_kwargs(self) -> dict[str, Any]:
-        return {"expand_info": True, "refresh": True}
-
     async def _fetch_default(
         self, start_prefix: str, result_queue: ResultQueue
     ) -> None:
@@ -145,13 +141,8 @@ class HfClient(Client):
             with closing(TreeListing(fs._api, resolved, stop).batches()) as batches:
                 for batch in batches:
                     for entry in batch:
-                        if stop.is_set():
-                            return
-                        name = f"{resolved.root}/{entry.path}"
-                        if not name.startswith(under):  # a bucket lists by prefix
-                            continue
                         matched = True
-                        relative = base + name[len(under) :]
+                        relative = base + f"{resolved.root}/{entry.path}"[len(under) :]
                         page.append(self._row(relative, vars(entry)))
                         if len(page) >= self.LIST_PAGE_SIZE:
                             emit(page)
@@ -230,9 +221,6 @@ class HfClient(Client):
             version=version,
             **({"last_modified": last_modified} if last_modified else {}),
         )
-
-    def rel_path(self, path):
-        return posixpath.relpath(path, self.name)
 
 
 def _unavailable(error: OSError, path: str, version: str | None) -> OSError:

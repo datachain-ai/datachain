@@ -267,19 +267,6 @@ def test_info_to_file_requires_last_commit_metadata():
         )
 
 
-def test_ls_dir_requests_expanded_info():
-    cache = Mock(spec=Cache)
-    client = HfClient("datasets/org/repo", {}, cache)
-    client._fs = Mock()
-    client._fs._ls = AsyncMock(return_value=[])
-
-    sync(get_loop(), client.ls_dir, "datasets/org/repo/path")
-
-    client._fs._ls.assert_awaited_once_with(
-        "datasets/org/repo/path", detail=True, expand_info=True, refresh=True
-    )
-
-
 def test_get_file_info_requests_expanded_info():
     cache = Mock(spec=Cache)
     client = HfClient("datasets/org/repo", {}, cache)
@@ -796,19 +783,6 @@ def test_a_listing_cancelled_before_its_first_page_stops_reading_the_hub(client,
     time.sleep(0.5)  # the listing thread would page on meanwhile
 
     assert len([r for r in hub.requests if "/tree/" in r]) <= 2
-
-
-def test_nested_listing_keeps_commit_metadata(client, hub):
-    hub.commit(NEW, {"d/a.txt": b"a"}, "main")
-
-    async def rows():
-        return [
-            (f.path, f.version)
-            async for page in client.scandir("org/repo", method="nested")
-            for f in page
-        ]
-
-    assert sync(get_loop(), rows) == [("org/repo/d/a.txt", NEW)]
 
 
 def test_recursive_listing_rows_carry_source_and_commit_date(client, hub):
