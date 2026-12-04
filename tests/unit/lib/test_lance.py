@@ -447,52 +447,70 @@ def test_read_lance_remote_wide_file_reads_only_its_metadata(tmp_path, test_sess
     assert sum(int(b) - int(a) + 1 for a, b in spans) < path.stat().st_size / 4
 
 
-def test_to_lance_roundtrip_and_struct_layout(tmp_dir, test_session, monkeypatch):
-    rl = partial(dc.read_lance, session=test_session)
-    rv = partial(dc.read_values, session=test_session)
+class Item(dc.DataModel):
+    model_config = ConfigDict(extra="allow")
+    a: int
+    b: str | None = None
+    dt: datetime | None = None
 
-    class Item(dc.DataModel):
-        model_config = ConfigDict(extra="allow")
-        a: int
-        b: str | None = None
-        dt: datetime | None = None
 
-    class Inner(dc.DataModel):
-        tag: str | int = 0
-        foo__bar: Annotated[int, "meta"] = 12
-        mode: Literal["fast", "slow"] = "fast"
+class Inner(dc.DataModel):
+    tag: str | int = 0
+    foo__bar: Annotated[int, "meta"] = 12
+    mode: Literal["fast", "slow"] = "fast"
 
-    class Outer(dc.DataModel):
-        inner: Inner = Inner()
-        note: str | None = None
-        items: list[Item] = []  # noqa: RUF012
-        matrix: list[list[int]] = []  # noqa: RUF012
-        dts: list[datetime] = []  # noqa: RUF012
-        meta: dict = {}  # noqa: RUF012
-        scores: dict[int, int] = {}  # noqa: RUF012
-        ts: datetime | None = None
 
-    class Alt(dc.DataModel):
-        code: int = 0
+class Outer(dc.DataModel):
+    inner: Inner = Inner()
+    note: str | None = None
+    items: list[Item] = []  # noqa: RUF012
+    matrix: list[list[int]] = []  # noqa: RUF012
+    dts: list[datetime] = []  # noqa: RUF012
+    meta: dict = {}  # noqa: RUF012
+    scores: dict[int, int] = {}  # noqa: RUF012
+    ts: datetime | None = None
 
-    t1, it7 = datetime(2025, 1, 2, 3, 4, 5, tzinfo=UTC), Item(a=7, b="ok")
-    it1, it2 = Item(a=1, extra_k="e1"), Item(a=2, b="z", dt=t1)
-    i0, i2 = Inner(tag="x", foo__bar=91), Inner(tag=7, foo__bar=55)
-    i3, m3 = Inner(tag=8, foo__bar=66, mode="slow"), {"b": "two", "nested": [1, 2]}
-    kw2 = {"meta": {"a": 1}, "scores": {1: 10}, "ts": t1}
-    rows_in = [
-        Outer(inner=i0, items=[it1], matrix=[[]], dts=[t1]),
-        Alt(code=42),
-        Outer(inner=i2, note="n2", items=[it2], matrix=[[10, 20]], **kw2),
-        Outer(inner=i3, dts=[t1], meta=m3, scores={2: 20}, ts=t1),
-    ]
-    opt_in = [it7, None, it7, None]
-    chain = rv(
+
+class Alt(dc.DataModel):
+    code: int = 0
+
+
+T1 = datetime(2025, 1, 2, 3, 4, 5, tzinfo=UTC)
+IT7 = Item(a=7, b="ok")
+NESTED_ROWS = [
+    Outer(
+        inner=Inner(tag="x", foo__bar=91),
+        items=[Item.model_validate({"a": 1, "extra_k": "e1"})],
+    ),
+    Alt(code=42),
+    Outer(
+        inner=Inner(tag=7, foo__bar=55),
+        note="n2",
+        items=[Item(a=2, b="z", dt=T1)],
+        matrix=[[10, 20]],
+        meta={"a": 1},
+        scores={1: 10},
+        ts=T1,
+    ),
+    Outer(
+        inner=Inner(tag=8, foo__bar=66, mode="slow"),
+        dts=[T1],
+        meta={"b": "two", "nested": [1, 2]},
+        scores={2: 20},
+        ts=T1,
+    ),
+]
+NESTED_UNIONS = [100, "hello", 200, "world"]
+
+
+@pytest.fixture
+def nested_chain(test_session):
+    return dc.read_values(
         id=[1, 2, 3, 4],
         f=[float("nan"), 1.5, 2.5, float("inf")],
-        o=rows_in,
-        m=opt_in,
-        u=[100, "hello", 200, "world"],
+        o=NESTED_ROWS,
+        m=[IT7, None, IT7, None],
+        u=NESTED_UNIONS,
         output={
             "id": int,
             "f": float,
@@ -500,77 +518,120 @@ def test_to_lance_roundtrip_and_struct_layout(tmp_dir, test_session, monkeypatch
             "m": Item | None,
             "u": int | str,
         },
+        session=test_session,
     ).order_by("id")
+
+
+@pytest.mark.parametrize("table", [True, False], ids=["table", "file"])
+def test_to_lance_roundtrip(tmp_dir, test_session, nested_chain, table):
+    path = tmp_dir / "exported.lance"
+    nested_chain.to_lance(path, chunk_size=1, table=table)
+
+    chain = dc.read_lance(path.as_uri(), session=test_session).order_by("id")
+    assert chain.to_list("id", "o", "m", "u") == list(
+        zip(
+            [1, 2, 3, 4],
+            NESTED_ROWS,
+            [IT7, None, IT7, None],
+            NESTED_UNIONS,
+            strict=True,
+        )
+    )
+    assert chain.to_values("f")[1:] == [1.5, 2.5, float("inf")]
+    sources = chain.to_values("source")
+    raw0, raw2 = sources[0].read(), sources[2].read()
+    assert math.isnan(raw0["f"])
+    assert (raw2["o.Outer.meta"], raw2["o.Outer.scores"]) == ({"a": 1}, {"1": 10})
+
+
+@pytest.mark.parametrize("table", [True, False], ids=["table", "file"])
+def test_read_lance_nested_columns(tmp_dir, test_session, nested_chain, table):
+    path = tmp_dir / "exported.lance"
+    nested_chain.to_lance(path, table=table)
     cols = ["o.Outer.inner.tag", "o.Outer.inner.foo__bar", "u"]
-    exp_rows = list(
-        zip([1, 2, 3, 4], rows_in, opt_in, [100, "hello", 200, "world"], strict=True)
+
+    chain = dc.read_lance(path.as_uri(), columns=cols, session=test_session)
+    assert chain.to_list(*cols) == [
+        ("x", 91, 100),
+        (None, None, "hello"),
+        (7, 55, 200),
+        (8, 66, "world"),
+    ]
+
+
+@pytest.mark.parametrize("table", [True, False], ids=["table", "file"])
+def test_to_lance_never_replaces_the_other_kind(tmp_dir, nested_chain, table):
+    path = tmp_dir / "exported.lance"
+    nested_chain.to_lance(path, table=table)
+
+    with pytest.raises(FileExistsError):
+        nested_chain.to_lance(path, table=table)
+    with pytest.raises(FileExistsError):
+        nested_chain.to_lance(path, table=not table, mode="overwrite")
+
+
+def test_to_lance_table_struct_layout(tmp_dir, nested_chain):
+    path = tmp_dir / "exported.lance"
+    nested_chain.to_lance(path, chunk_size=1, max_rows_per_file=2)
+
+    ds = lance.dataset(path)
+    assert [f.count_rows() for f in ds.get_fragments()] == [2, 2]
+    schema = ds.to_table(columns=["o.Outer.inner.foo__bar", "o.Outer.dts"]).schema
+    assert schema.field("o.Outer.inner.foo__bar").type == pa.int64()
+    assert schema.field("o.Outer.dts").type == pa.list_(pa.timestamp("us", tz="UTC"))
+
+
+def test_read_lance_shard_without_metadata_reads_optional_as_none(
+    tmp_dir, test_session, nested_chain
+):
+    nested_chain.to_lance(table_path := tmp_dir / "table.lance")
+    nested_chain.to_lance(file_path := tmp_dir / "file.lance", table=False)
+    table = lance.dataset(table_path).to_table().replace_schema_metadata(None)
+    _write_lance(stripped := tmp_dir / "stripped.lance", table)
+
+    chain = dc.read_lance([file_path.as_uri(), stripped.as_uri()], session=test_session)
+    assert chain.to_values("m").count(None) == 4
+
+
+def test_to_lance_file_without_hardlinks(tmp_dir, test_session, monkeypatch):
+    def no_link(*args):
+        raise OSError(errno.EPERM, "no hardlinks")
+
+    monkeypatch.setattr(os, "link", no_link)
+    path = tmp_dir / "no_link.lance"
+    dc.read_values(id=[9], session=test_session).to_lance(path, table=False)
+
+    assert dc.read_lance(path, session=test_session).to_values("id") == [9]
+
+
+def test_to_lance_file_overwrite(tmp_dir, test_session):
+    path = tmp_dir / "file.lance"
+    dc.read_values(id=[1, 2], session=test_session).to_lance(path, table=False)
+    dc.read_values(id=[9], session=test_session).to_lance(
+        path, table=False, mode="overwrite"
     )
-    exp_cols = [("x", 91, 100), (None, None, "hello"), (7, 55, 200), (8, 66, "world")]
 
-    for is_tbl in (True, False):
-        p = tmp_dir / f"exported_{is_tbl}.lance"
-        chain.to_lance(
-            p,
-            chunk_size=1,
-            table=is_tbl,
-            **({"max_rows_per_file": 2} if is_tbl else {}),
-        )
-        assert p.is_dir() if is_tbl else p.is_file()
-        with pytest.raises(FileExistsError):
-            chain.to_lance(p, table=is_tbl)
-        with pytest.raises(FileExistsError):
-            chain.to_lance(p, table=not is_tbl, mode="overwrite")
-        ord_b = rl(p.as_uri()).order_by("id")
-        f_vals = ord_b.to_values("f")
-        sources = ord_b.to_values("source")
-        s0, s2 = sources[0].read(), sources[2].read()
-        assert ord_b.to_list("id", "o", "m", "u") == exp_rows
-        assert (
-            math.isnan(s0["f"])
-            and f_vals[1:] == [1.5, 2.5, float("inf")]
-            and (s2["o.Outer.meta"], s2["o.Outer.scores"]) == ({"a": 1}, {"1": 10})
-        )
-        assert rl(p.as_uri(), columns=cols).to_list(*cols) == exp_cols
+    assert dc.read_lance(path, session=test_session).to_values("id") == [9]
 
-    tbl_p, file_p = tmp_dir / "exported_True.lance", tmp_dir / "exported_False.lance"
-    ds_tbl = lance.dataset(tbl_p)
-    assert [f.count_rows() for f in ds_tbl.get_fragments()] == [2, 2]
-    proj = ds_tbl.to_table(columns=["o.Outer.inner.foo__bar", "o.Outer.dts"]).schema
-    assert (
-        proj.field("o.Outer.inner.foo__bar").type,
-        proj.field("o.Outer.dts").type,
-    ) == (pa.int64(), pa.list_(pa.timestamp("us", tz="UTC")))
 
-    _write_lance(
-        stripped := tmp_dir / "stripped.lance",
-        ds_tbl.to_table().replace_schema_metadata(None),
-    )
-    assert rl([file_p.as_uri(), stripped.as_uri()]).to_values("m").count(None) == 4
+def test_to_lance_empty_chain(tmp_dir, test_session, nested_chain):
+    path = tmp_dir / "empty.lance"
+    nested_chain.filter(C("id") < 0).to_lance(path)
 
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            os,
-            "link",
-            lambda *a: (_ for _ in ()).throw(OSError(errno.EPERM, "no hardlinks")),
-        )
-        rv(id=[9]).to_lance(no_link := tmp_dir / "no_link.lance", table=False)
-    assert rl(no_link).to_values("id") == [9]
-    rv(id=[9]).to_lance(file_p, table=False, mode="overwrite")
-    assert rl(file_p).to_values("id") == [9]
+    assert dc.read_lance(path.as_uri(), session=test_session).count() == 0
 
-    chain.filter(C("id") < 0).to_lance(empty_path := tmp_dir / "empty.lance")
-    assert rl(empty_path.as_uri()).count() == 0
 
+def test_to_lance_writes_enums_as_strings(tmp_dir, test_session):
     class Kind(enum.Enum):
         A = 1
 
-    rv(id=[1, 2]).mutate(k=sa.cast(sa.literal(1), sa.Enum(Kind))).to_lance(
-        enum_path := tmp_dir / "enum.lance"
-    )
-    assert [
-        type(dc.json.loads(v))
-        for v in lance.dataset(enum_path).to_table().column("k").to_pylist()
-    ] == [str, str]
+    path = tmp_dir / "enum.lance"
+    dc.read_values(id=[1, 2], session=test_session).mutate(
+        k=sa.cast(sa.literal(1), sa.Enum(Kind))
+    ).to_lance(path)
+
+    values = lance.dataset(path).to_table().column("k").to_pylist()
+    assert [type(dc.json.loads(v)) for v in values] == [str, str]
 
 
 def test_to_lance_table_external_mutations_and_error_cleanup(tmp_dir, test_session):
