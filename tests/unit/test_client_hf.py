@@ -571,12 +571,64 @@ def test_a_large_tree_splits_into_its_folders(client, hub):
     assert trees == {"", "/d0", "/d1", "/d2"}
 
 
+def test_a_split_lists_a_chain_of_large_folders_once(client, hub):
+    # a LeRobot layout: data/ sorts first, so the root's first page is all
+    # data/chunk-000, while the root still has other folders
+    files = {
+        **{f"data/chunk-000/{i:03}.parquet": b"x" for i in range(200)},
+        **{f"meta/{i}.json": b"x" for i in range(4)},
+        **{f"videos/chunk-000/cam/{i:03}.mp4": b"x" for i in range(200)},
+    }
+    hub.commit(NEW, files, "main")
+    hub.page_size = TreeListing.PAGE
+
+    rows = [row[0] for page in _listing(client, "org/repo") for row in page]
+
+    assert sorted(rows) == sorted(f"org/repo/{f}" for f in files)
+    # per-folder listing takes 13; probing the root and videos/ costs 2 more
+    assert len([r for r in hub.requests if "/tree/" in r]) == 15
+
+
+def test_a_folder_that_disappears_while_listed_fails_the_listing(client, hub):
+    files = {f"d{d}/{i:03}.txt": b"x" for d in range(3) for i in range(120)}
+    hub.commit(NEW, files, "main")
+    hub.page_size = TreeListing.PAGE
+    tree = hub._tree
+    hub._tree = lambda request, files, folder, sha="": (
+        hub._error(404, "EntryNotFound")
+        if folder == "d1"
+        else tree(request, files, folder, sha)
+    )
+
+    with pytest.raises(FileNotFoundError, match="d1 disappeared"):
+        _listing(client, "org/repo")
+
+
+def test_a_wide_folder_holds_a_bounded_number_of_folders(client, hub):
+    hub.commit(
+        NEW, {f"d{d:03}/{i}.txt": b"x" for d in range(300) for i in range(30)}, "main"
+    )
+    hub.page_size = TreeListing.PAGE
+    fs = client.fs.sync_fs
+    listing = TreeListing(
+        fs._api, fs.resolve_path("datasets/org/repo"), threading.Event()
+    )
+    batches = listing.batches()
+
+    next(batches)
+    time.sleep(0.5)  # the reader pauses; the listing fills its queues
+    pending = listing.pending
+    batches.close()
+
+    assert pending <= 2 * TreeListing.WORKERS + 2
+
+
 def test_a_tree_listing_reads_ahead_a_bounded_number_of_pages(client, hub):
     hub.commit(NEW, {f"data/{i:04}.txt": b"x" for i in range(5000)}, "main")
     hub.page_size = TreeListing.PAGE  # 100 pages
     fs = client.fs.sync_fs
     resolved = fs.resolve_path("datasets/org/repo/data")
-    listing = TreeListing(fs._api, resolved).batches()
+    listing = TreeListing(fs._api, resolved, threading.Event()).batches()
     hub.requests.clear()
 
     assert len(next(listing)) == TreeListing.HELD_PAGES * TreeListing.PAGE
@@ -600,11 +652,14 @@ def test_each_listing_reads_the_hubs_current_tree(client, hub):
 
 def test_recursive_listing_of_a_bucket_skips_siblings(catalog, hub):
     hub.bucket.update({"logs/a.parquet": b"a" * 100, "logs_old/b.parquet": b"b"})
+    hub.bucket.update({f"logs_old/{i:03}": b"x" for i in range(500)})
+    hub.page_size = TreeListing.PAGE
     client = HfClient("buckets", {"token": False}, catalog.cache)
 
     assert _listing(client, "org/bucket/logs") == [
         [("org/bucket/logs/a.parquet", 100, "xet-logs/a.parquet", "")]
     ]
+    assert len([r for r in hub.requests if "/tree/" in r]) == 1
 
 
 def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub):
@@ -659,6 +714,48 @@ def test_a_cancelled_listing_stops_reading_the_hub(client, hub):
     assert sync(get_loop(), first_page)
     time.sleep(1)  # the listing thread notices the cancel meanwhile
     assert len([r for r in hub.requests if "/tree/" in r]) < 100
+
+
+def test_a_listing_cancelled_before_its_first_page_stops_reading_the_hub(client, hub):
+    hub.commit(
+        NEW, {f"d{d}/{i:03}.txt": b"x" for d in range(20) for i in range(60)}, "main"
+    )
+    hub.page_size = TreeListing.PAGE
+    held, release = threading.Event(), threading.Event()
+    tree = hub._tree
+
+    def first_held(*args, **kwargs):
+        if not held.is_set():
+            held.set()
+            release.wait(5)
+        return tree(*args, **kwargs)
+
+    hub._tree = first_held
+
+    async def cancel_during_first_request():
+        task = asyncio.create_task(anext(aiter(client.scandir("org/repo"))))
+        await asyncio.to_thread(held.wait, 5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    sync(get_loop(), cancel_during_first_request)
+    release.set()
+    time.sleep(0.5)  # the listing thread would page on meanwhile
+
+    assert len([r for r in hub.requests if "/tree/" in r]) <= 2
+
+
+def test_nested_listing_keeps_commit_metadata(client, hub):
+    hub.commit(NEW, {"d/a.txt": b"a"}, "main")
+
+    async def rows():
+        return [
+            (f.path, f.version)
+            async for page in client.scandir("org/repo", method="nested")
+            for f in page
+        ]
+
+    assert sync(get_loop(), rows) == [("org/repo/d/a.txt", NEW)]
 
 
 def test_recursive_listing_rows_carry_source_and_commit_date(client, hub):

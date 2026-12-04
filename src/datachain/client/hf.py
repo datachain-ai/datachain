@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import posixpath
 import threading
 from collections.abc import Callable
 from contextlib import closing
@@ -93,6 +94,9 @@ class HfClient(Client):
             "expand_info": True,
         }
 
+    def _ls_dir_kwargs(self) -> dict[str, Any]:
+        return {"expand_info": True}
+
     async def _fetch_default(
         self, start_prefix: str, result_queue: ResultQueue
     ) -> None:
@@ -136,7 +140,7 @@ class HfClient(Client):
         page: list[FileRow] = []
         matched = False
         try:
-            with closing(TreeListing(fs._api, resolved).batches()) as batches:
+            with closing(TreeListing(fs._api, resolved, stop).batches()) as batches:
                 for batch in batches:
                     for entry in batch:
                         if stop.is_set():
@@ -150,7 +154,7 @@ class HfClient(Client):
                         if len(page) >= self.LIST_PAGE_SIZE:
                             emit(page)
                             page = []
-        except EntryNotFoundError:  # a repository file, or nothing
+        except EntryNotFoundError:  # the path is a repository file, or nothing
             pass
         if not matched:
             try:
@@ -220,6 +224,9 @@ class HfClient(Client):
             version=version,
             **({"last_modified": last_modified} if last_modified else {}),
         )
+
+    def rel_path(self, path):
+        return posixpath.relpath(path, self.name)
 
 
 def _unavailable(
