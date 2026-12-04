@@ -2216,8 +2216,7 @@ class SQLJoin(Step):
             for p in ensure_sequence(self.predicates)
             if isinstance(p, (str, ColumnElement))
         )
-        shared = _projectable_reads(self.query1) & _projectable_reads(self.query2)
-        query = dq.apply_steps(uses_sys=_names_sys(cols), shared_reads=shared).select()
+        query = dq.apply_steps(uses_sys=_names_sys(cols)).select()
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2555,7 +2554,7 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
         if not bounded and isinstance(step, UDFSignal):
             return None
         cols = step.used_columns()
-        if cols is None or "sys__rand" in cols:
+        if cols is None or _names_sys(cols):
             return None
         if not bounded or isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
             # Clauses without a subquery boundary still see columns the select dropped.
@@ -2567,14 +2566,6 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
 def _names_sys(cols: set[str] | None) -> bool:
     # in any case: SQLite resolves column names case-insensitively
     return cols is None or any(c.lower() in _SYS for c in cols)
-
-
-def _projectable_reads(dq: "DatasetQuery") -> frozenset[str]:
-    return frozenset(
-        step.hash()
-        for step in dq.steps
-        if isinstance(step, RowGenerator) and step.udf.inner.projectable
-    )
 
 
 def _has_udf_checkpoint(step: RowGenerator, hasher: Any) -> bool:
@@ -2591,7 +2582,6 @@ def _project_step(
     hasher: Any,
     checkpoints_enabled: bool,
     uses_sys: bool = False,
-    shared_reads: frozenset[str] = frozenset(),
 ) -> Step:
     if (
         isinstance(step, RowGenerator)
@@ -2604,15 +2594,11 @@ def _project_step(
             step.udf, inner=projected, output=projected.output.to_udf_spec()
         )
         narrow = attrs.evolve(step, udf=udf)
-        if uses_sys:
-            # A join on sys columns needs one read on both sides: the full read
-            # when both sides read this source, else the one a saved side came from.
-            if (
-                step.hash() not in shared_reads
-                and checkpoints_enabled
-                and _has_udf_checkpoint(narrow, hasher)
-            ):
-                return narrow
+        # A join on sys columns or a save keeps the full read's sys values,
+        # unless a later step makes new rows.
+        if uses_sys and not any(
+            isinstance(s, (RowGenerator, SQLGroupBy)) for s in later_steps
+        ):
             return step
         # Keep the read this chain already ran on, so the steps after it stay cached.
         if (
@@ -2820,9 +2806,7 @@ class DatasetQuery:
             for sub_query in step.sub_queries:
                 sub_query.resolve_all_listings()
 
-    def apply_steps(
-        self, uses_sys: bool = False, shared_reads: frozenset[str] = frozenset()
-    ) -> QueryGenerator:
+    def apply_steps(self, uses_sys: bool = False) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
         sqlalchemy.SelectBase.
@@ -2876,7 +2860,6 @@ class DatasetQuery:
                 hasher,
                 self.checkpoints_enabled,
                 uses_sys=uses_sys,
-                shared_reads=shared_reads,
             )
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
@@ -3435,7 +3418,8 @@ class DatasetQuery:
             name = self.session.generate_temp_dataset_name()
 
         try:
-            query = self.apply_steps()
+            # saved rows keep the sys values of the chain's full read
+            query = self.apply_steps(uses_sys=True)
             columns = [
                 c if isinstance(c, Column) else Column(c.name, c.type)
                 for c in query.columns

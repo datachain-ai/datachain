@@ -219,12 +219,6 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
             id="to_values",
         ),
         pytest.param(
-            lambda c: c.select("a", "sys.id").to_values("a"),
-            [3, 2, 1, 1],
-            ["a"],
-            id="select_with_sys_id",
-        ),
-        pytest.param(
             lambda c: c.select("a", d=C("b") + 1).to_list("a", "d"),
             [(3, 31), (2, 21), (1, 11), (1, 11)],
             ["a", "b"],
@@ -450,6 +444,22 @@ def test_read_parquet_projects_columns_across_steps(
             True,
             id="select_data_and_both_sys_columns",
         ),
+        pytest.param(
+            lambda c: c.select("a", "sys.id").to_values("a"),
+            [3, 2, 1, 1],
+            id="select_with_sys_id",
+        ),
+        pytest.param(
+            lambda c: c.filter(C("SYS__ID") > 0).select("a").to_values("a"),
+            [3, 2, 1, 1],
+            id="sys_id_in_another_case",
+            marks=skip_if_not_sqlite,  # ClickHouse names are case-sensitive
+        ),
+        pytest.param(
+            lambda c: c.select("a").save("narrow").to_values("a"),
+            [3, 2, 1, 1],
+            id="save_of_a_selection",
+        ),
     ],
 )
 def test_read_parquet_fallback_reads_all_columns(
@@ -546,6 +556,22 @@ def test_read_parquet_zero_column_count(tmp_dir, test_session):
                 .merge(names, on="sys.rand", inner=True)
             ),
             id="saved_selection_and_its_chain",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("id", "name")
+                .save("names")
+                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
+            ),
+            id="saved_selection_and_another_selection",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("id", "name")
+                .persist()
+                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
+            ),
+            id="persisted_selection_and_another_selection",
         ),
     ],
 )
