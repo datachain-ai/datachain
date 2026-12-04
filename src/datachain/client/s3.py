@@ -600,6 +600,10 @@ class ClientS3(RangeListedClient):
                     "get_object", Bucket=bucket, Key=key, **kwargs, **span
                 )
                 try:
+                    etag = resp.get("ETag", "")
+                    if not pinned and (not etag or etag.startswith("W/")):
+                        await self._check_unchanged(file)  # no etag to compare
+                        etag = file.etag
                     data = await self._checked_body(
                         file,
                         sized,
@@ -609,12 +613,13 @@ class ClientS3(RangeListedClient):
                         resp["ResponseMetadata"]["HTTPStatusCode"],
                         resp.get("ContentRange"),
                         resp.get("ContentLength"),
-                        resp.get("ETag", "").strip('"'),
+                        etag.strip('"'),
                         resp.get("VersionId"),
                     )
                 finally:
                     resp["Body"].close()
-                found = self.clean_s3_version(resp.get("VersionId"))
+                # a "null" version is still read by its id after an overwrite
+                found = resp.get("VersionId")
                 if sized and data and found and fs.version_aware and not file.version:
                     # a stream reads on from the version its first range found
                     file.version = kwargs["VersionId"] = found

@@ -715,10 +715,11 @@ class File(DataModel):
             with self._open_read(block_size=block_size, cache=length < 0) as stream:
                 yield stream
             return
-        file = self.model_copy()  # the caller's file can change during the read
-        client = None
-        if file._catalog is not None and not file.location:
-            client = file._catalog.get_client(file.source)
+        file, client = self, None
+        if self._catalog is not None and not self.location:
+            client = self._catalog.get_client(self.source)
+            if client.READS_CHECKED:
+                file = self.model_copy()  # the caller's file can change during the read
             if not (length < 0 and file._caching_enabled):
                 data = client.read_checked(file, length)
                 if data is not None:
@@ -732,7 +733,7 @@ class File(DataModel):
 
     def _read_text_checked(self, open_kwargs: dict[str, Any]) -> str | None:
         """``read_text`` over ``_open_checked_read``, or None for a read to leave to
-        ``open``: a subclass's, or one with an option of it or a wrong text option."""
+        ``open``: a subclass's, or one with an option of it."""
         cls = type(self)
         own = cls._open_read is File._open_read and cls.open in (
             File.open,
@@ -740,11 +741,6 @@ class File(DataModel):
         )
         if not own or open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED):
             return None
-        if open_kwargs:
-            try:
-                io.TextIOWrapper(io.BytesIO(), **open_kwargs)
-            except (LookupError, TypeError, ValueError):
-                return None
         with (
             self._open_checked_read() as f,
             self._wrap_text(f, "r", open_kwargs=open_kwargs) as stream,

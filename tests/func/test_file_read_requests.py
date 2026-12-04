@@ -9,7 +9,6 @@ from botocore.exceptions import ClientError
 from PIL import Image
 from s3fs import S3FileSystem
 
-from datachain.client.fsspec import _CheckedFile
 from datachain.lib.dc import lerobot
 
 TREE = {"cat": "meow", "empty": "", "dogs": {"dog1": "woof"}}
@@ -24,12 +23,11 @@ READS = [
 ]
 READ_IDS = ["read", "read_bytes", "part", "past_the_end", "read_text"]
 
-pytestmark = [
-    pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True),
-    pytest.mark.parametrize("tree", [TREE], indirect=True),
-]
+pytestmark = pytest.mark.parametrize("tree", [TREE], indirect=True)
+both = pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+# gcsfs opens the file, and the s3fs request options are S3's
+s3_only = pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
 pinned_only = pytest.mark.parametrize("version_aware", [True], indirect=True)
-s3_stream = pytest.mark.usefixtures("s3_only")
 
 
 class _Requests(list):
@@ -53,12 +51,6 @@ def requests(monkeypatch):
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", record)
     return sent
-
-
-@pytest.fixture
-def s3_only(cloud_type):
-    if cloud_type != "s3":
-        pytest.skip("gcsfs opens the file")
 
 
 @pytest.fixture
@@ -95,6 +87,7 @@ def _stream_read(file):
         return stream.read()
 
 
+@both
 @pytest.mark.parametrize("read,expected,byte_range", READS, ids=READ_IDS)
 @pytest.mark.parametrize("pinned", [True, False])
 def test_read_of_a_listed_file_is_one_request(
@@ -112,7 +105,7 @@ def test_read_of_a_listed_file_is_one_request(
     assert request[2].get("Range") == byte_range
 
 
-@s3_stream
+@s3_only
 @pytest.mark.parametrize("pinned", [True, False])
 @pytest.mark.parametrize("block_size", [None, BLOCK])
 def test_open_sends_nothing_and_each_block_read_is_one_request(
@@ -136,6 +129,7 @@ def test_open_sends_nothing_and_each_block_read_is_one_request(
             ]
 
 
+@both
 @pytest.mark.parametrize("pinned", [True, False])
 def test_open_then_read_of_a_whole_file_is_one_request_on_s3(
     cloud_type, version_aware, listed, requests, pinned
@@ -152,7 +146,7 @@ def test_open_then_read_of_a_whole_file_is_one_request_on_s3(
     assert gets[-1]
 
 
-@s3_stream
+@s3_only
 @pytest.mark.parametrize("pinned", [True, False])
 def test_image_header_read_through_open_is_one_request(
     cloud_type, version_aware, listed, requests, pinned
@@ -171,18 +165,17 @@ def test_image_header_read_through_open_is_one_request(
     assert _is_get_of("noise.jpg", request)
 
 
-@s3_stream
+@s3_only
 @pytest.mark.parametrize("pinned", [True, False])
 @pytest.mark.parametrize("block_size", [None, 0, 1000])
 @pytest.mark.parametrize("size", [1, 5123])
 def test_open_reads_seeks_and_tells_as_the_file_of_its_filesystem_does(
-    cloud_type, version_aware, client, listed, pinned, block_size, size
+    cloud_type, version_aware, client, listed, requests, pinned, block_size, size
 ):
     rng = random.Random(size)  # noqa: S311
     data = bytes(rng.choice(b"ab\n") for _ in range(size))
     file = listed("lines", pinned=pinned, data=data)
-    checked = client._open_remote(file, block_size)
-    native = client.fs.open(file.get_fs_path(), **client._block_size_kwargs(block_size))
+    native_kwargs = client._block_size_kwargs(block_size)
     calls = [
         lambda f, n: f.read(n),
         lambda f, n: f.readline(),
@@ -193,16 +186,18 @@ def test_open_reads_seeks_and_tells_as_the_file_of_its_filesystem_does(
         lambda f, n: f.read(),
     ]
 
-    with checked, native:
-        assert isinstance(checked, _CheckedFile)
-        for _ in range(300):
-            call, n = rng.choice(calls), rng.choice([0, 1, 7, 999, size, size + 9])
-            n = min(n, size) if call is calls[5] else n
-            assert call(checked, n) == call(native, n)
-            assert checked.tell() == native.tell()
+    with file.open(block_size=block_size) as checked:
+        assert requests == []
+        with client.fs.open(file.get_fs_path(), **native_kwargs) as native:
+            for _ in range(300):
+                call = rng.choice(calls)
+                n = rng.choice([0, 1, 7, 999, size, size + 9])
+                n = min(n, size) if call is calls[5] else n
+                assert call(checked, n) == call(native, n)
+                assert checked.tell() == native.tell()
 
 
-@s3_stream
+@s3_only
 @pytest.mark.parametrize(
     "pinned,change,message",
     [
@@ -228,6 +223,7 @@ def test_open_of_a_file_changed_since_listed_fails_on_its_first_read(
             assert _is_get_of("cat", request)
 
 
+@both
 def test_open_reads_the_file_it_was_opened_for(cloud_type, version_aware, listed):
     file = listed("cat")
 
@@ -236,7 +232,7 @@ def test_open_reads_the_file_it_was_opened_for(cloud_type, version_aware, listed
         assert stream.read() == b"meow"
 
 
-@s3_stream
+@s3_only
 @pytest.mark.parametrize("pinned", [True, False])
 @pytest.mark.parametrize(
     "data,size,now", [(b"meowmeow", 4, "8"), (b"me", 4, "at most 3"), (b"meow", 4, "")]
@@ -264,7 +260,7 @@ def test_first_read_at_the_listed_end_of_an_open_file_checks_its_size(
             assert len(requests) == 2
 
 
-@s3_stream
+@s3_only
 @pytest.mark.parametrize("pinned", [True, False])
 def test_pickled_open_file_reads_on_from_the_file_it_was_opened_for(
     cloud_type, version_aware, client, listed, pinned
@@ -277,7 +273,7 @@ def test_pickled_open_file_reads_on_from_the_file_it_was_opened_for(
         copy = pickle.loads(pickle.dumps(stream))  # noqa: S301
 
     with copy:
-        assert (type(copy), copy.tell(), copy.blocksize) == (_CheckedFile, 1, 2)
+        assert (copy.tell(), copy.blocksize) == (1, 2)
         if version_aware:  # a stream keeps the version it read first
             assert copy.read() == b"eow"
         else:
@@ -285,13 +281,13 @@ def test_pickled_open_file_reads_on_from_the_file_it_was_opened_for(
                 copy.read()
 
 
-@s3_stream
+@s3_only
 def test_open_file_of_no_version_reads_on_from_the_version_its_first_range_read(
     cloud_type, version_aware, client, listed
 ):
     file = listed("cat", pinned=False, data=b"0123456789", size=10)
 
-    with client._open_remote(file, 2) as stream:
+    with file.open(block_size=2) as stream:
         assert stream.read(2) == b"01"
         client.fs.pipe_file(file.get_fs_path(), b"ABCDEFGHIJ")
         if version_aware:
@@ -301,6 +297,40 @@ def test_open_file_of_no_version_reads_on_from_the_version_its_first_range_read(
                 stream.read()
 
 
+@s3_only
+@pinned_only
+def test_open_file_of_a_null_version_reads_on_from_it(
+    cloud_type, version_aware, client, listed, monkeypatch
+):
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        response = await call_s3(self, method, *args, **kwargs)
+        if method == "get_object":  # as S3 answers, unlike moto
+            response.setdefault("VersionId", "null")
+        return response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+    def versioning(status):
+        config = {"Status": status}
+        client.fs.call_s3(
+            "put_bucket_versioning", Bucket=client.name, VersioningConfiguration=config
+        )
+
+    versioning("Suspended")
+    try:
+        file = listed("null", pinned=False, data=b"0123456789", size=10)
+    finally:
+        versioning("Enabled")
+
+    with file.open(block_size=2) as stream:
+        assert stream.read(2) == b"01"
+        client.fs.pipe_file(file.get_fs_path(), b"ABCDEFGHIJ")
+        assert stream.read() == b"23456789"
+
+
+@both
 @pytest.mark.parametrize("pinned", [True, False])
 def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
     cloud_type, version_aware, client, listed, requests, pinned
@@ -317,7 +347,7 @@ def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
     # gcsfs may repeat the metadata GET of its own open_object
     assert set(sent) == set(expected)
     assert len(sent) <= len(expected)
-    if client._is_pinned(file):
+    if file.version:
         file.size = 7
     else:
         client.fs.pipe_file(file.get_fs_path(), b"MEOW")
@@ -325,11 +355,10 @@ def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
         lerobot._open(file).read()
 
 
+@s3_only
 def test_s3_open_with_a_cache_it_does_not_check_for_is_left_to_s3fs(
     cloud_type, version_aware, client, listed, requests, monkeypatch
 ):
-    if cloud_type != "s3":
-        pytest.skip("s3fs setting")
     monkeypatch.setattr(client.fs, "default_cache_type", "bytes")
 
     assert _stream_read(listed("cat")) == b"meow"
@@ -337,6 +366,7 @@ def test_s3_open_with_a_cache_it_does_not_check_for_is_left_to_s3fs(
     assert [request[0] for request in requests] == ["HEAD", "GET"]
 
 
+@both
 @pytest.mark.parametrize("read", ["cached_read", "ensure_cached"])
 def test_cache_reads_send_the_requests_of_download(
     cloud_type, version_aware, listed, requests, read
@@ -357,6 +387,7 @@ def test_cache_reads_send_the_requests_of_download(
     assert requests == []
 
 
+@both
 @pinned_only
 def test_partial_read_under_a_prefixed_source_with_caching_enabled_is_one_request(
     cloud_type, version_aware, cloud_test_catalog, client, listed, requests, mocker
@@ -373,6 +404,7 @@ def test_partial_read_under_a_prefixed_source_with_caching_enabled_is_one_reques
     file._download_cb.relative_update.assert_called_once_with(2)
 
 
+@both
 @pytest.mark.parametrize(
     "contents,ignores_condition",
     [(b"MEOW", False), (b"MEOW", True), (b"meow meow", False), (b"", False)],
@@ -399,22 +431,23 @@ def test_read_of_an_unpinned_file_changed_since_listed_fails(
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    "cloud_type,field,value",
     [
-        ("size", 0),
-        ("size", -1),
-        ("etag", ""),
-        ("etag", 'W/"e'),
-        ("local_expiry_check", 1),
-        ("s3_additional_kwargs", {"IfNoneMatch": '"other"'}),
-        ("req_kw", {"IfModifiedSince": datetime(2000, 1, 1, tzinfo=UTC)}),
+        *(
+            (cloud, field, value)
+            for cloud in ["s3", "gs"]
+            for field, value in [("size", 0), ("size", -1), ("etag", "")]
+        ),
+        ("s3", "etag", 'W/"e'),
+        ("s3", "local_expiry_check", 1),
+        ("s3", "s3_additional_kwargs", {"IfNoneMatch": '"other"'}),
+        ("s3", "req_kw", {"IfModifiedSince": datetime(2000, 1, 1, tzinfo=UTC)}),
     ],
+    indirect=["cloud_type"],
 )
 def test_unpinned_read_that_cannot_be_checked_is_left_to_the_stream(
     cloud_type, version_aware, client, listed, requests, monkeypatch, field, value
 ):
-    if cloud_type == "gs" and (field not in ("size", "etag") or '"' in str(value)):
-        pytest.skip("s3fs request")
     file = listed("cat", pinned=False)
     target = file if field in ("size", "etag") else client.fs
     monkeypatch.setattr(target, field, value, raising=False)
@@ -432,13 +465,12 @@ def test_unpinned_read_that_cannot_be_checked_is_left_to_the_stream(
     )
 
 
+@s3_only
 @pytest.mark.parametrize("pinned", [True, False])
 @pytest.mark.parametrize("kwargs", ["s3_additional_kwargs", "req_kw"])
 def test_s3_read_fails_on_a_condition_of_its_caller_as_the_stream_does(
     cloud_type, version_aware, client, listed, requests, monkeypatch, kwargs, pinned
 ):
-    if cloud_type != "s3":
-        pytest.skip("s3fs request")
     file = listed("cat", pinned=pinned)
     monkeypatch.setattr(client.fs, kwargs, {"IfMatch": '"stale"'})
 
@@ -451,11 +483,10 @@ def test_s3_read_fails_on_a_condition_of_its_caller_as_the_stream_does(
         assert (method, headers["If-Match"]) == ("HEAD", '"stale"')
 
 
+@s3_only
 def test_s3_unpinned_read_of_a_response_of_no_length_is_left_to_the_stream(
     cloud_type, version_aware, listed, requests, monkeypatch
 ):
-    if cloud_type != "s3":
-        pytest.skip("s3fs response")
     file = listed("cat", pinned=False)
     call_s3 = S3FileSystem._call_s3
 
@@ -475,6 +506,28 @@ def test_s3_unpinned_read_of_a_response_of_no_length_is_left_to_the_stream(
         assert [request[2].get("Range") for request in requests] == ranges
 
 
+@s3_only
+def test_s3_unpinned_read_of_a_response_of_no_etag_checks_the_file_with_a_head(
+    cloud_type, version_aware, listed, requests, monkeypatch
+):
+    file = listed("cat", pinned=False)
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        response = await call_s3(self, method, *args, **kwargs)
+        if method == "get_object":
+            del response["ETag"]
+        return response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+    for read, expected in [(_stream_read, b"meow"), *((r, e) for r, e, _ in READS)]:
+        requests.clear()
+        assert read(file) == expected
+        assert [request[0] for request in requests] == ["GET", "HEAD"]
+
+
+@both
 @pytest.mark.parametrize("path,size", [("cat", 2), ("cat", 7), ("empty", 7)])
 @pytest.mark.parametrize("pinned", [True, False])
 def test_read_of_a_file_of_another_size_fails_in_one_request_if_it_is_pinned(
@@ -496,6 +549,7 @@ def test_read_of_a_file_of_another_size_fails_in_one_request_if_it_is_pinned(
     assert not file.version or len(requests) == len(READS)
 
 
+@both
 @pytest.mark.parametrize("pinned", [True, False])
 def test_read_of_a_file_deleted_since_listed_fails(
     cloud_type, version_aware, client, listed, pinned
@@ -515,6 +569,7 @@ def test_read_of_a_file_deleted_since_listed_fails(
             read(file)
 
 
+@both
 @pinned_only
 @pytest.mark.parametrize("sent_range", [None, "bytes=1-2"])
 def test_partial_read_of_a_response_to_another_range(
@@ -533,6 +588,7 @@ def test_partial_read_of_a_response_to_another_range(
     assert len(requests) == 1
 
 
+@s3_only
 @pinned_only
 @pytest.mark.parametrize(
     "answer,error,message",
@@ -552,8 +608,6 @@ def test_s3_pinned_read_fails_on_a_version_or_a_condition_it_did_not_send(
     error,
     message,
 ):
-    if cloud_type != "s3":
-        pytest.skip("s3fs response")
     file = listed("cat")
     config = cloud_test_catalog.catalog.client_config
     monkeypatch.setitem(config, "version_aware", answer != "not_version_aware")
@@ -573,6 +627,7 @@ def test_s3_pinned_read_fails_on_a_version_or_a_condition_it_did_not_send(
     assert not isinstance(raised.value, FileNotFoundError)
 
 
+@both
 @pinned_only
 @pytest.mark.parametrize("read", [READS[0][0], _stream_read])
 def test_read_sends_the_payer(
@@ -590,6 +645,7 @@ def test_read_sends_the_payer(
     assert sent == (("requester", None) if cloud_type == "s3" else (None, "payer"))
 
 
+@both
 @pytest.mark.parametrize("is_checked", [True, False])
 def test_read_reads_the_file_it_was_asked_for(
     cloud_type, version_aware, client, listed, monkeypatch, is_checked

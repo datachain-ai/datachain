@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 from datetime import datetime
@@ -223,27 +222,27 @@ class GCSClient(RangeListedClient):
             raise FileNotFoundError(file.get_fs_path())
         return int(size)
 
-    async def _uses_grpc_data_path(self, bucket: str) -> bool:
+    async def _is_zonal(self, bucket: str) -> bool:
         fs = self.fs
-        if hasattr(fs, "_uses_grpc_data_path"):
-            return await fs._uses_grpc_data_path(bucket)
         if not hasattr(fs, "_lookup_bucket_type"):
             return False
         if (bucket_type := fs._storage_layout_cache.get(bucket)) is None:
-            # Older gcsfs retries UNKNOWN on every read. Keep that fallback for
-            # five minutes; newer gcsfs manages expiry and invalidation itself.
-            types = vars(fs).setdefault("_datachain_bucket_types", {})
-            if bucket not in types or monotonic() >= types[bucket][0]:
-                types[bucket] = (
-                    monotonic() + 300,
-                    asyncio.ensure_future(fs._lookup_bucket_type(bucket)),
-                )
-            try:
-                bucket_type = await types[bucket][1]
-            except BaseException:
-                types.pop(bucket, None)
-                raise
+            # gcsfs looks an UNKNOWN bucket type up on every call; keep it 5 minutes
+            unknown = vars(fs).setdefault("_datachain_unknown_buckets", {})
+            if monotonic() < unknown.get(bucket, 0):
+                return False
+            bucket_type = await fs._lookup_bucket_type(bucket)
+            if bucket not in fs._storage_layout_cache:
+                unknown[bucket] = monotonic() + 300
         return bucket_type.name == "ZONAL_HIERARCHICAL"
+
+    def read_checked(self, file: File, length: int = -1) -> bytes | None:
+        # gcsfs reads a range of two of its chunks or more in parallel requests
+        chunk = getattr(self.fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 0)
+        size = length if 0 < length < file.size else file.size
+        if chunk and size >= 2 * chunk:
+            return None
+        return super().read_checked(file, length)
 
     async def _checked_fetch(self, file: File, sized: bool):
         fs = self.fs
@@ -257,8 +256,8 @@ class GCSClient(RangeListedClient):
         url = fs.url(path)
         if pinned and not url.endswith(f"&generation={file.version}"):
             return None  # gcsfs takes it for a part of the name
-        if await self._uses_grpc_data_path(fs.split_path(path)[0]):
-            return None  # gcsfs reads zonal and Rapid Cache Ultra buckets over gRPC
+        if await self._is_zonal(fs.split_path(path)[0]):
+            return None  # gcsfs reads zonal buckets over gRPC
 
         async def fetch(start: int, end: int | None) -> bytes | None:
             headers = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}
@@ -280,12 +279,6 @@ class GCSClient(RangeListedClient):
                     etag = resp.headers.get("ETag", "W/")
                     if not pinned and etag.startswith("W/"):
                         return None  # no etag to compare with the listed one
-                    if (
-                        not pinned
-                        and getattr(file, "md5", False)
-                        and etag.strip('"') != file.etag
-                    ):
-                        return None  # metadata can change the etag without the MD5
                     stored = resp.headers.get("x-goog-stored-content-encoding", "")
                     served = resp.headers.get("Content-Encoding", "identity")
                     decoded = stored.lower() not in ("", served.lower())

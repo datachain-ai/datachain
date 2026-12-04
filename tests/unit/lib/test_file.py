@@ -1297,10 +1297,9 @@ def test_read_text_of_checked_bytes_is_what_a_text_stream_reads(
             return stream.read()
 
     expected = outcome(stream_read)
-    option_error = isinstance(expected, tuple) and expected[0] is not UnicodeDecodeError
 
     assert outcome(lambda: file.read_text(**kwargs)) == expected
-    assert read_checked.call_count == (not option_error)
+    assert read_checked.call_count == 1
 
 
 def test_read_of_a_file_with_its_own_open_is_read_through_it(tmp_path, checked_bytes):

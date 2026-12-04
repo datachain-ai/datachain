@@ -1537,7 +1537,7 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
     def send_head(self):
         # Close the file before the body goes out, so tests can delete it on Windows
         f = super().send_head()
-        if f is None or isinstance(f, io.BytesIO):
+        if f is None or isinstance(f, io.BytesIO) or self.command != "GET":
             return f
         with f:
             return io.BytesIO(f.read())
