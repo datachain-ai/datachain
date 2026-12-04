@@ -88,14 +88,16 @@ class HfClient(Client):
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         return {"revision": version_id} if version_id else {}
 
+    # refresh: the SDK caches trees, and a branch or a bucket changes
     def _file_info_kwargs(self, version_id: str | None = None) -> dict[str, Any]:
         return {
             **self._version_kwargs(version_id),
             "expand_info": True,
+            "refresh": True,
         }
 
     def _ls_dir_kwargs(self) -> dict[str, Any]:
-        return {"expand_info": True}
+        return {"expand_info": True, "refresh": True}
 
     async def _fetch_default(
         self, start_prefix: str, result_queue: ResultQueue
@@ -174,15 +176,19 @@ class HfClient(Client):
         return FileRow(self.uri, path, size, etag=etag, **metadata)
 
     def _open_remote(self, file: "File", block_size: int | None = None):
+        from huggingface_hub.errors import RevisionNotFoundError
+
         try:
             return super()._open_remote(file, block_size)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, RevisionNotFoundError) as e:
             raise _unavailable(e, file.get_fs_path(), file.version) from e
 
     async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+        from huggingface_hub.errors import RevisionNotFoundError
+
         try:
             return await super().get_file(lpath, rpath, callback, version_id)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, RevisionNotFoundError) as e:
             raise _unavailable(e, lpath, version_id) from e
 
     async def _check_unchanged(
@@ -193,7 +199,7 @@ class HfClient(Client):
         await super()._check_unchanged(file, info=info)
 
     def _is_bucket(self) -> bool:
-        return self.name == "buckets"
+        return self.name.partition("/")[0] == "buckets"
 
     def _entry_metadata(self, info: dict[str, Any]) -> tuple[int, str, str, Any]:
         last_commit = info.get("last_commit")
@@ -229,11 +235,10 @@ class HfClient(Client):
         return posixpath.relpath(path, self.name)
 
 
-def _unavailable(
-    error: FileNotFoundError, path: str, version: str | None
-) -> FileNotFoundError:
+def _unavailable(error: OSError, path: str, version: str | None) -> OSError:
     if not version:
         return error
+    path = path.removeprefix(HfClient.PREFIX)
     return FileNotFoundError(
         f"{HfClient.PREFIX}{path} is not available at revision {version}. Re-run "
         "the original dc.read_storage(...) call with update=True to refresh "
