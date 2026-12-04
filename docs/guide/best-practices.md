@@ -169,16 +169,13 @@ dc.read_storage("s3://bucket/images/")
 dc.read_storage("s3://bucket/images")
 ```
 
-## anon=True for Public Buckets
+## anon for Public Buckets
 
-Pass `anon=True` explicitly or the call stalls or returns 403.
+A public bucket is detected, so `anon` is optional. `anon=True` skips the detection.
 
 ```python
-# GOOD
-dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)
-
-# BAD -- hangs waiting for credentials
 dc.read_storage("gs://datachain-demo/dogs-and-cats/")
+dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)  # no detection
 ```
 
 ## Glob Patterns Inside read_storage()
