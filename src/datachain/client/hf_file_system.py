@@ -10,7 +10,7 @@ from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedRepositoryPath,
     HfFileSystemStreamFile,
 )
-from huggingface_hub.utils import parse_hf_uri
+from huggingface_hub.utils import EntryNotFoundError, parse_hf_uri
 
 
 def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
@@ -31,6 +31,12 @@ class _PinnedFile(HfFileSystemFile):
     def url(self) -> str:
         return _file_url(self)
 
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        try:
+            return super()._fetch_range(start, end)
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
+
 
 class _PinnedStreamFile(HfFileSystemStreamFile):
     def url(self) -> str:
@@ -46,10 +52,16 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
             and (length := headers.get("Content-Length"))
             and str(length).isdigit()
         ):
+            known = getattr(self, "size", None)  # from the first full response
+            if known is not None and int(length) != known:
+                raise OSError(f"{self.path} is {length} bytes, not {known} bytes")
             self.size = int(length)
 
     def _open_connection(self):
-        super()._open_connection()
+        try:
+            super()._open_connection()
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
         self._take_size()
         if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
             # a full body on resume: skip what was read

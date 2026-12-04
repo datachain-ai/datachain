@@ -654,10 +654,28 @@ def test_bucket_stream_url_is_the_sdks(catalog, hub):
         assert stream.url() == fs.url("buckets/org/bucket/file")
 
 
-def test_download_missing_file_raises_file_not_found(client, hub):
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda c, f: c.put_in_cache(f),
+        lambda c, f: c.open_object(f, use_cache=False).read(1),  # a range
+        lambda c, f: c.open_object(f, use_cache=False, block_size=0).read(),
+    ],
+    ids=["cache", "open", "stream"],
+)
+def test_download_missing_file_raises_file_not_found(client, hub, read):
     file = File(source=client.uri, path="org/repo/missing.txt", size=4, version=OLD)
     with pytest.raises(FileNotFoundError):
-        client.put_in_cache(file)
+        read(client, file)
+
+
+def test_cache_fill_of_a_branch_file_reads_past_a_stale_size(client, hub):
+    file = File(source=client.uri, path="org/repo/a.txt", size=1, version="main")
+
+    client.put_in_cache(file)
+
+    with client.open_object(file) as stream:
+        assert stream.read() == b"newer!"
 
 
 # an unknown size, and no Content-Length: nothing to compare
@@ -695,7 +713,9 @@ def test_download_retry_handles_full_200_and_partial_206(client, hub, status, re
         ranges.append(request.headers.get("range"))
         if len(ranges) == 1:
             return hub.response(_interrupted(b"0123"), headers={"Content-Length": "8"})
-        return hub.response([retry], status, {"Content-Length": str(len(retry))})
+        # a short full body without a length: the resume skip finds the end
+        headers = {} if retry == b"01" else {"Content-Length": str(len(retry))}
+        return hub.response([retry], status, headers)
 
     hub.serve_file = serve
     file = File(source=client.uri, path="org/repo/a.txt", size=8, version=OLD)
@@ -708,6 +728,25 @@ def test_download_retry_handles_full_200_and_partial_206(client, hub, status, re
     with client.open_object(file) as f:
         assert f.read() == b"01234567"
     assert ranges == [None, "bytes=4-"]
+
+
+def test_download_retry_of_another_full_length_raises(client, hub):
+    hub.commit(OLD, {"a.txt": b"01234567"})
+    client.CHUNK_SIZE = 4
+    served = []
+
+    def serve(request, body):
+        served.append(request)
+        if len(served) == 1:
+            return hub.response(_interrupted(b"0123"), headers={"Content-Length": "8"})
+        return hub.response([b"012345"], 200, {"Content-Length": "6"})
+
+    hub.serve_file = serve
+    file = File(source=client.uri, path="org/repo/a.txt", size=-1, version=OLD)
+
+    with pytest.raises(OSError, match="8 bytes"):
+        client.put_in_cache(file)
+    assert not client.cache.contains(file)
 
 
 def test_download_of_a_branch_file_resumes_on_one_commit(client, hub):
