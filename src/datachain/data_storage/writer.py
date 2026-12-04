@@ -11,6 +11,7 @@ import time
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Self
 
+import numpy as np
 import sqlalchemy as sa
 
 from datachain.data_storage.schema import committed_part_keys, parts_table_name
@@ -94,7 +95,6 @@ class Writer:
     def append_arrow(self, batch: "pa.RecordBatch") -> None:
         """Append stored Arrow columns, assigning ids without Python row objects.
         Source constants, when present, are already columns in the batch."""
-        import numpy as np
         import pyarrow as pa
 
         if self.rows:

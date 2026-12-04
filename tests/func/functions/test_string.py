@@ -44,6 +44,7 @@ def test_get_element_of_string_split(test_session):
         dc.read_values(
             id=(1, 2),
             path=("a/b/c.txt", "dir/sub dir/файл"),
+            n=(0, 5),
             session=test_session,
         )
         .mutate(
@@ -52,14 +53,18 @@ def test_get_element_of_string_split(test_session):
             second=element(1),
             rest=element(1, limit=1),
             last=element(-1),
+            missing=element(5),
+            by_column=element(dc.C("n")),
         )
         .order_by("id")
-        .to_list("first", "first_limited", "second", "rest", "last")
+        .to_list(
+            "first", "first_limited", "second", "rest", "last", "missing", "by_column"
+        )
     )
 
     assert ds == [
-        ("a", "a", "b", "b/c.txt", "c.txt"),
-        ("dir", "dir", "sub dir", "sub dir/файл", "файл"),
+        ("a", "a", "b", "b/c.txt", "c.txt", None, "a"),
+        ("dir", "dir", "sub dir", "sub dir/файл", "файл", None, None),
     ]
 
 
