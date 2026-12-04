@@ -46,6 +46,7 @@ class FakeHub:
         self.commits: dict[str, dict[str, bytes]] = {}
         self.refs: dict[str, str] = {}
         self.bucket: dict[str, bytes] = {}
+        self.bucket_hashes: dict[str, str] = {}  # Xet hashes other than xet-<path>
         self.page_size: int | None = None  # of a tree listing
         self.last_commits = True  # whether expanded entries name their commit
         self.expand = False  # whether the current request expands entries
@@ -99,7 +100,8 @@ class FakeHub:
             if path in files:
                 entry = {"type": "file", "path": path, "size": len(files[path])}
                 if not sha:
-                    out.append(entry | {"xetHash": f"xet-{path}", "uploadedAt": DATE})
+                    xet = self.bucket_hashes.get(path, f"xet-{path}")
+                    out.append(entry | {"xetHash": xet, "uploadedAt": DATE})
                     continue
                 commit = self._last_commit(sha, path)
                 entry["oid"] = f"blob-{commit[:4]}-{path}"
@@ -168,8 +170,9 @@ class FakeHub:
                 200, json=self._entries(self.commits[sha], paths, sha)
             )
         if m := re.fullmatch(r"/(?:datasets/)?org/repo/resolve/([^/]+)/(.+)", path):
-            sha = self._sha(m[1]) or ""
-            etag = f'"blob-{self._last_commit(sha, m[2])[:4]}-{m[2]}"' if sha else ""
+            if (sha := self._sha(m[1])) is None:
+                return self._error(404, "RevisionNotFound")
+            etag = f'"blob-{self._last_commit(sha, m[2])[:4]}-{m[2]}"'
             headers = {"X-Repo-Commit": sha, "ETag": etag}
             return self._file(request, self.commits.get(sha, {}).get(m[2]), headers)
         return None
@@ -310,7 +313,7 @@ def test_ls_dir_requests_expanded_info():
     sync(get_loop(), client.ls_dir, "datasets/org/repo/path")
 
     client._fs._ls.assert_awaited_once_with(
-        "datasets/org/repo/path", detail=True, expand_info=True
+        "datasets/org/repo/path", detail=True, expand_info=True, refresh=True
     )
 
 
@@ -330,7 +333,7 @@ def test_get_file_info_requests_expanded_info():
     file = client.get_file_info("path/to/file.parquet")
 
     client._fs._info.assert_awaited_once_with(
-        "hf://datasets/org/repo/path/to/file.parquet", expand_info=True
+        "hf://datasets/org/repo/path/to/file.parquet", expand_info=True, refresh=True
     )
     assert file.version == "commit123"
     assert file.last_modified == commit_date
@@ -356,7 +359,7 @@ def test_upload_requests_expanded_info_for_returned_file():
         "hf://datasets/org/repo/path/to/file.parquet", b"data"
     )
     client._fs.info.assert_called_once_with(
-        "hf://datasets/org/repo/path/to/file.parquet", expand_info=True
+        "hf://datasets/org/repo/path/to/file.parquet", expand_info=True, refresh=True
     )
     assert file.version == "commit123"
     assert file.last_modified == commit_date
@@ -476,9 +479,30 @@ def test_a_file_whose_revision_is_gone_asks_for_a_new_listing(client, hub):
     file = File(source=client.uri, path="org/repo/a.txt", version="c" * 40, size=4)
     for read in (client.put_in_cache, partial(client.open_object, use_cache=False)):
         with pytest.raises(
-            FileNotFoundError, match=re.escape("repo/a.txt is not available")
-        ):
+            FileNotFoundError,
+            match="^" + re.escape("hf://datasets/org/repo/a.txt is not"),
+        ) as error:
             read(file)
+        assert "hf://hf://" not in str(error.value)
+
+
+def test_a_revision_gone_after_a_read_asks_for_a_new_listing(client, hub):
+    file = File(source=client.uri, path="org/repo/a.txt", version=OLD, size=4)
+    with client.open_object(file, use_cache=False) as stream:
+        assert stream.read() == b"old!"
+    del hub.commits[OLD]
+
+    with pytest.raises(FileNotFoundError, match="not available at revision"):
+        client.put_in_cache(file)
+
+
+def test_a_relisting_reads_the_hubs_current_tree(client, hub):
+    async def versions():
+        return [f.version async for page in client.scandir("org/repo") for f in page]
+
+    assert sync(get_loop(), versions) == [NEW]
+    hub.commit("c" * 40, {"a.txt": b"newest"}, "main")
+    assert sync(get_loop(), versions) == ["c" * 40]
 
 
 @pytest.mark.parametrize("version", [OLD, "main"])
@@ -498,8 +522,9 @@ def test_a_file_with_a_version_is_read_without_an_unchanged_check(client, hub, v
     [
         ("datasets", "org/repo/a.txt", "blob-bbbb-a.txt"),
         pytest.param("buckets", "org/bucket/a.txt", "xet-a.txt"),
+        pytest.param("buckets/org/bucket", "a.txt", "xet-a.txt"),
     ],
-    ids=["repo", "bucket"],
+    ids=["repo", "bucket", "bucket-uri"],
 )
 def test_a_file_without_a_version_is_checked_against_its_etag(
     catalog, hub, client_name, path, etag
@@ -514,6 +539,21 @@ def test_a_file_without_a_version_is_checked_against_its_etag(
             FileNotFoundError, match=re.escape(f"etag was old, now {etag}")
         ):
             read(changed)
+
+
+def test_a_listed_bucket_file_is_checked_against_its_current_hash(catalog, hub):
+    hub.bucket["a.txt"] = b"old!"
+    client = HfClient("buckets", {"token": False}, catalog.cache)
+
+    async def files():
+        return [f async for page in client.scandir("org/bucket") for f in page]
+
+    [file] = sync(get_loop(), files)
+    hub.bucket["a.txt"], hub.bucket_hashes["a.txt"] = b"new!", "xet-new"
+
+    for read in (client.put_in_cache, client.open_object):
+        with pytest.raises(FileNotFoundError, match="now xet-new"):
+            read(file)
 
 
 @pytest.mark.parametrize("prefix", ["datasets/org/", "org/"])
@@ -653,10 +693,28 @@ def test_bucket_stream_url_is_the_sdks(catalog, hub):
         assert stream.url() == fs.url("buckets/org/bucket/file")
 
 
-def test_download_missing_file_raises_file_not_found(client, hub):
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda c, f: c.put_in_cache(f),
+        lambda c, f: c.open_object(f, use_cache=False).read(1),  # a range
+        lambda c, f: c.open_object(f, use_cache=False, block_size=0).read(),
+    ],
+    ids=["cache", "open", "stream"],
+)
+def test_download_missing_file_raises_file_not_found(client, hub, read):
     file = File(source=client.uri, path="org/repo/missing.txt", size=4, version=OLD)
     with pytest.raises(FileNotFoundError):
-        client.put_in_cache(file)
+        read(client, file)
+
+
+def test_cache_fill_of_a_branch_file_reads_past_a_stale_size(client, hub):
+    file = File(source=client.uri, path="org/repo/a.txt", size=1, version="main")
+
+    client.put_in_cache(file)
+
+    with client.open_object(file) as stream:
+        assert stream.read() == b"newer!"
 
 
 # an unknown size, and no Content-Length: nothing to compare
@@ -694,7 +752,9 @@ def test_download_retry_handles_full_200_and_partial_206(client, hub, status, re
         ranges.append(request.headers.get("range"))
         if len(ranges) == 1:
             return hub.response(_interrupted(b"0123"), headers={"Content-Length": "8"})
-        return hub.response([retry], status, {"Content-Length": str(len(retry))})
+        # a short full body without a length: the resume skip finds the end
+        headers = {} if retry == b"01" else {"Content-Length": str(len(retry))}
+        return hub.response([retry], status, headers)
 
     hub.serve_file = serve
     file = File(source=client.uri, path="org/repo/a.txt", size=8, version=OLD)
@@ -707,6 +767,25 @@ def test_download_retry_handles_full_200_and_partial_206(client, hub, status, re
     with client.open_object(file) as f:
         assert f.read() == b"01234567"
     assert ranges == [None, "bytes=4-"]
+
+
+def test_download_retry_of_another_full_length_raises(client, hub):
+    hub.commit(OLD, {"a.txt": b"01234567"})
+    client.CHUNK_SIZE = 4
+    served = []
+
+    def serve(request, body):
+        served.append(request)
+        if len(served) == 1:
+            return hub.response(_interrupted(b"0123"), headers={"Content-Length": "8"})
+        return hub.response([b"012345"], 200, {"Content-Length": "6"})
+
+    hub.serve_file = serve
+    file = File(source=client.uri, path="org/repo/a.txt", size=-1, version=OLD)
+
+    with pytest.raises(OSError, match="8 bytes"):
+        client.put_in_cache(file)
+    assert not client.cache.contains(file)
 
 
 def test_download_of_a_branch_file_resumes_on_one_commit(client, hub):

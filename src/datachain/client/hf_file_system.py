@@ -13,7 +13,7 @@ from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedRepositoryPath,
     HfFileSystemStreamFile,
 )
-from huggingface_hub.utils import get_session, parse_hf_uri
+from huggingface_hub.utils import EntryNotFoundError, get_session, parse_hf_uri
 
 
 def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
@@ -44,10 +44,16 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
             and (length := headers.get("Content-Length"))
             and str(length).isdigit()
         ):
+            known = getattr(self, "size", None)  # from the first full response
+            if known is not None and int(length) != known:
+                raise OSError(f"{self.path} is {length} bytes, not {known} bytes")
             self.size = int(length)
 
     def _open_connection(self):
-        super()._open_connection()
+        try:
+            super()._open_connection()
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
         self._take_size()
         if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
             # a full body on resume: skip what was read
@@ -113,7 +119,10 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
             self._resolved_url_reused = False
         url = self.url()
         r = self._request_range(url, start, end)
-        hf_file_system.hf_raise_for_status(r)
+        try:
+            hf_file_system.hf_raise_for_status(r)
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
         final = str(r.url)
         session = get_session()
         if (
@@ -173,3 +182,26 @@ class PinnedHfFileSystem(HfFileSystem):
             repo_type=resolved.repo_type,
         )
         return info.sha or resolved.revision
+
+    def ls(
+        self,
+        path: str,
+        detail: bool = True,
+        refresh: bool = False,
+        revision: str | None = None,
+        **kwargs,
+    ) -> list[str | dict[str, Any]]:
+        if refresh:
+            self._forget(path, revision)
+        return super().ls(path, detail, refresh=refresh, revision=revision, **kwargs)
+
+    def _forget(self, path: str, revision: str | None) -> None:
+        """Drop the cached listings of ``path`` and its parent before a refresh,
+        which ``info`` makes too: huggingface_hub 1.x appends a refreshed listing
+        to the cached one."""
+        try:
+            path = self.resolve_path(path, revision=revision).unresolve()
+        except FileNotFoundError:
+            return
+        for cached in (path, self._parent(path)):
+            self.dircache.pop(cached, None)
