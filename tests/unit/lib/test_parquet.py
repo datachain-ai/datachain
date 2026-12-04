@@ -492,6 +492,12 @@ def test_read_parquet_projects_columns_across_steps(
             True,
             id="select_data_and_both_sys_columns",
         ),
+        pytest.param(
+            lambda c: c.mutate(r=C("SYS__RAND") + 0).to_list("a", "r")[0][0],
+            3,
+            id="sys_rand_in_another_case",
+            marks=skip_if_not_sqlite,  # ClickHouse names are case-sensitive
+        ),
     ],
 )
 def test_read_parquet_fallback_reads_all_columns(
