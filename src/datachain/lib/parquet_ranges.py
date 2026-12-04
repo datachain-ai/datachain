@@ -30,6 +30,7 @@ def column_ranges(
     metadata: pq.FileMetaData,
     columns: Sequence[str],
     gap: int = PARQUET_RANGE_GAP,
+    row_groups: Sequence[int] | None = None,
 ) -> list[tuple[int, int]]:
     """Byte ranges of the column chunks for the top-level Arrow `columns`."""
     tops = [
@@ -41,7 +42,7 @@ def column_ranges(
     indices = [i for i, top in enumerate(tops) if top in wanted]
     ranges = sorted(
         (start, start + col.total_compressed_size)
-        for r in range(metadata.num_row_groups)
+        for r in (range(metadata.num_row_groups) if row_groups is None else row_groups)
         for group in (metadata.row_group(r),)
         for i in indices
         if (col := group.column(i)).total_compressed_size > 0
@@ -61,6 +62,7 @@ def read_parquet_parts(
     file: "File",
     columns: Sequence[str],
     reserve: Callable[[int], bool],
+    keep: Callable[[int, int, bytes], Sequence[int]] | None = None,
 ) -> tuple[tuple[int, list[tuple[int, bytes]]], bool]:
     """Read the Parquet footer sample and selected column chunks, then close."""
     with client.open_object(
@@ -80,7 +82,12 @@ def read_parquet_parts(
             sample = stream.read(sample_start - footer_start) + sample
             sample_start = footer_start
         try:
-            ranges = column_ranges(pq.read_metadata(pa.BufferReader(sample)), columns)
+            row_groups = None if keep is None else keep(size, sample_start, sample)
+            ranges = column_ranges(
+                pq.read_metadata(pa.BufferReader(sample)),
+                columns,
+                row_groups=row_groups,
+            )
         except (pa.ArrowException, OSError):
             return (size, [(sample_start, sample)]), False
         spans = [

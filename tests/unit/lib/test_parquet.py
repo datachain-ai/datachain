@@ -261,12 +261,6 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
             id="to_values",
         ),
         pytest.param(
-            lambda c: c.select("a", "sys.id").to_values("a"),
-            [3, 2, 1, 1],
-            ["a"],
-            id="select_with_sys_id",
-        ),
-        pytest.param(
             lambda c: c.select("a", d=C("b") + 1).to_list("a", "d"),
             [(3, 31), (2, 21), (1, 11), (1, 11)],
             ["a", "b"],
@@ -498,6 +492,22 @@ def test_read_parquet_projects_columns_across_steps(
             id="sys_rand_in_another_case",
             marks=skip_if_not_sqlite,  # ClickHouse names are case-sensitive
         ),
+        pytest.param(
+            lambda c: c.select("a", "sys.id").to_values("a"),
+            [3, 2, 1, 1],
+            id="select_with_sys_id",
+        ),
+        pytest.param(
+            lambda c: c.filter(C("SYS__ID") > 0).select("a").to_values("a"),
+            [3, 2, 1, 1],
+            id="sys_id_in_another_case",
+            marks=skip_if_not_sqlite,  # ClickHouse names are case-sensitive
+        ),
+        pytest.param(
+            lambda c: c.select("a").save("narrow").to_values("a"),
+            [3, 2, 1, 1],
+            id="save_of_a_selection",
+        ),
     ],
 )
 def test_read_parquet_fallback_reads_all_columns(
@@ -658,15 +668,20 @@ def test_read_parquet_filter_without_select_preserves_source_index_and_all_colum
     )
     pq.write_table(table, path, row_group_size=2)
 
-    chain = (
-        dc.read_parquet(path.as_uri(), session=test_session)
-        .filter(C("id") == 30)
-        .save("filtered_only")
-    )
-    assert arrow_rows == [1]
+    chain = dc.read_parquet(path.as_uri(), session=test_session).filter(C("id") == 30)
     ((source, i, text),) = chain.to_list("source", "id", "text")
+    assert arrow_rows == [1]
     assert (source.index, i, text) == (2, 30, "w2")
     assert source.read() == {"id": 30, "text": "w2"}
+
+
+def test_parse_tabular_nrows_zero_with_a_filter_reads_nothing(
+    rows_parquet, test_session
+):
+    chain = dc.read_storage(rows_parquet, session=test_session).parse_tabular(
+        format="parquet", nrows=0, source=False
+    )
+    assert chain.filter(C("a") == 2).to_values("a") == []
 
 
 def test_read_parquet_filter_with_nested_column_preserves_source_index(
@@ -1064,6 +1079,22 @@ def test_read_parquet_filter_on_column_missing_in_one_file(tmp_dir, test_session
                 .merge(names, on="sys.rand", inner=True)
             ),
             id="saved_selection_and_its_chain",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("id", "name")
+                .save("names")
+                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
+            ),
+            id="saved_selection_and_another_selection",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("id", "name")
+                .persist()
+                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
+            ),
+            id="persisted_selection_and_another_selection",
         ),
     ],
 )

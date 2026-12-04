@@ -713,7 +713,7 @@ def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfi
 
 @pytest.mark.parametrize("prefetch_max_size", [1, 8 * 1024 * 1024])
 @pytest.mark.parametrize("cache", [False, True])
-def test_filtered_parquet_prefetches_only_whole_small_files(
+def test_filtered_parquet_prefetch(
     tmp_path, test_session, http_server, monkeypatch, mocker, prefetch_max_size, cache
 ):
     pq.write_table(
@@ -723,7 +723,7 @@ def test_filtered_parquet_prefetches_only_whole_small_files(
     )
     monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", prefetch_max_size)
     ordinary = mocker.spy(Generator, "_prefetch_file")
-    ranges = mocker.spy(ArrowGenerator, "_read_parquet_parts")
+    ranges = mocker.spy(parquet_ranges, "column_ranges")
 
     rows = (
         dc.read_parquet(
@@ -736,8 +736,10 @@ def test_filtered_parquet_prefetches_only_whole_small_files(
     )
 
     assert rows == [(1, "y")]
-    assert ordinary.call_count == 1
-    assert ranges.call_count == 0
+    if prefetch_max_size == 1 and not cache:  # a large file: kept row groups
+        assert [c.kwargs["row_groups"] for c in ranges.call_args_list] == [[1]]
+    else:  # a small file downloads whole
+        assert (ordinary.call_count, ranges.call_count) == (1, 0)
 
 
 def test_parquet_column_ranges():

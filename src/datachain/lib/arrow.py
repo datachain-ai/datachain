@@ -3,7 +3,7 @@ import copy
 import hashlib
 import sys
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -516,7 +516,6 @@ class ArrowGenerator(Generator):
     def _parquet_columns(self, file: File) -> list[str] | None:
         if (
             not self.prefetch_max_size
-            or self.filter is not None
             or not is_parquet(self.kwargs.get("format"))
             or self.datachain_read
             or file._caching_enabled
@@ -554,7 +553,11 @@ class ArrowGenerator(Generator):
         client = file._catalog.get_client(file.source)  # type: ignore[union-attr]
         try:
             parts, fit = parquet_ranges.read_parquet_parts(
-                client, file, columns, reserve=reserve
+                client,
+                file,
+                columns,
+                reserve=reserve,
+                keep=None if self.filter is None else self._kept_row_groups(file),
             )
         except BaseException:
             self._release_parts_bytes(reserved)
@@ -566,6 +569,19 @@ class ArrowGenerator(Generator):
                     return 0, parts, False
                 self._parts[id(file)] = (file, reserved, parts)
         return reserved, parts, fit
+
+    def _kept_row_groups(self, file: File) -> Callable[[int, int, bytes], list[int]]:
+        """The row groups the filter's statistics keep, from the footer sample."""
+
+        def keep(size: int, start: int, sample: bytes) -> list[int]:
+            fs = pyarrow_fs(file, "parquet", (size, [(start, sample)]))
+            fragment = ParquetFileFormat().make_fragment(
+                file.get_fs_path(), filesystem=fs
+            )
+            subset = fragment.subset(self.filter, schema=self.input_schema)
+            return [group.id for group in subset.row_groups]
+
+        return keep
 
     def _release_parts_bytes(self, n: int) -> None:
         with self._parts_lock:
@@ -645,7 +661,7 @@ class ArrowGenerator(Generator):
     def _batches(
         self, ds: Dataset, kw: dict[str, Any]
     ) -> Iterator[tuple[int | pa.Array, pa.RecordBatch]]:
-        if self.filter is not None:
+        if self.filter is not None and self.nrows is None:
             return filter_batches(ds, self.filter, self.filter_columns, **kw)
         return read_batches(ds, self.nrows, **kw)
 
