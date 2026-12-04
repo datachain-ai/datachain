@@ -1,16 +1,19 @@
 """Hugging Face filesystem support, imported only for HF clients."""
 
+import sys
 from dataclasses import replace
 from typing import Any
+from urllib.parse import parse_qsl, urlparse
 
-from huggingface_hub import HfFileSystem, hf_hub_url
+from huggingface_hub import HfFileSystem, hf_file_system, hf_hub_url
+from huggingface_hub.constants import HF_HUB_DOWNLOAD_TIMEOUT
 from huggingface_hub.hf_file_system import (
     HfFileSystemFile,
     HfFileSystemResolvedBucketPath,
     HfFileSystemResolvedRepositoryPath,
     HfFileSystemStreamFile,
 )
-from huggingface_hub.utils import EntryNotFoundError, parse_hf_uri
+from huggingface_hub.utils import EntryNotFoundError, get_session, parse_hf_uri
 
 
 def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
@@ -25,17 +28,6 @@ def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
         revision=resolved.revision,
         endpoint=file_obj.fs.endpoint,
     )
-
-
-class _PinnedFile(HfFileSystemFile):
-    def url(self) -> str:
-        return _file_url(self)
-
-    def _fetch_range(self, start: int, end: int) -> bytes:
-        try:
-            return super()._fetch_range(start, end)
-        except EntryNotFoundError as e:  # a known size skips the lookup
-            raise FileNotFoundError(self.path) from e
 
 
 class _PinnedStreamFile(HfFileSystemStreamFile):
@@ -75,6 +67,81 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
                 self.loc += len(skipped)
 
 
+def _http_errors() -> tuple[type[Exception], ...]:
+    """Errors of the SDK's HTTP library, httpx or httpx2."""
+    module = sys.modules[type(get_session()).__module__.partition(".")[0]]
+    return (OSError, module.HTTPError)
+
+
+class PinnedHfFileSystemFile(HfFileSystemFile):
+    """Reuse a cross-origin redirect URL across range reads on an open file."""
+
+    _resolved_url: str | None = None
+    _resolved_url_reused: bool = False
+    _can_cache_url: bool = True
+
+    def url(self) -> str:
+        return _file_url(self)
+
+    def _request_range(self, url: str, start: int, end: int, *, auth: bool = True):
+        headers = {
+            "range": f"bytes={start}-{end - 1}",
+            **self.fs._api._build_hf_headers(),
+        }
+        if not auth:
+            headers = {
+                key: val
+                for key, val in headers.items()
+                if key.lower() != "authorization"
+            }
+        return hf_file_system.http_backoff(
+            "GET",
+            url,
+            headers=headers,
+            timeout=HF_HUB_DOWNLOAD_TIMEOUT,
+            max_retries=5 if auth else 0,  # a failed reuse falls back to the Hub
+        )
+
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        if not getattr(self.resolved_path, "repo_id", None):
+            return super()._fetch_range(start, end)
+        if resolved_url := self._resolved_url:
+            try:
+                r = self._request_range(resolved_url, start, end, auth=False)
+            except _http_errors():
+                r = None
+            if r is not None and r.status_code == 206:
+                self._resolved_url_reused = True
+                return r.content
+            self._resolved_url = None
+            if not self._resolved_url_reused:
+                self._can_cache_url = False
+            self._resolved_url_reused = False
+        url = self.url()
+        r = self._request_range(url, start, end)
+        try:
+            hf_file_system.hf_raise_for_status(r)
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
+        final = str(r.url)
+        session = get_session()
+        if (
+            self._can_cache_url
+            and session.auth is None
+            and urlparse(final).hostname != urlparse(url).hostname
+            and all(
+                key.lower() != "authorization"
+                for key in (*r.request.headers, *session.headers)
+            )
+            and not any(
+                "range" in key.lower()
+                for key, _ in parse_qsl(urlparse(final).query, keep_blank_values=True)
+            )
+        ):
+            self._resolved_url = final
+        return r.content
+
+
 class PinnedHfFileSystem(HfFileSystem):
     """Use the listed commit even when a URI names a branch or tag."""
 
@@ -104,7 +171,7 @@ class PinnedHfFileSystem(HfFileSystem):
         block_size = block_size if block_size is not None else self.block_size
         if block_size is not None:
             kwargs["block_size"] = block_size
-        cls = _PinnedStreamFile if block_size == 0 else _PinnedFile
+        cls = _PinnedStreamFile if block_size == 0 else PinnedHfFileSystemFile
         return cls(self, path, mode=mode, revision=revision, **kwargs)
 
     def commit_of(self, resolved: HfFileSystemResolvedRepositoryPath) -> str:
