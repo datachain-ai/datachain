@@ -5,6 +5,7 @@ import logging
 import os
 import posixpath
 import re
+import stat
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -60,6 +61,7 @@ ExportPlacement = Literal["filename", "etag", "fullpath", "checksum", "filepath"
 
 FileType = Literal["binary", "text", "image", "video", "audio"]
 EXPORT_FILES_MAX_THREADS = 5
+EXPORT_LOCAL_FILES_MAX_THREADS = 32
 PARTIAL_READ_BLOCK_SIZE = 1024 * 1024
 TAR_READ_BLOCK_SIZE = 5 * 1024 * 1024
 
@@ -73,19 +75,25 @@ class FileExporter(NodesThreadPool):
         placement: ExportPlacement,
         use_cache: bool,
         link_type: Literal["copy", "symlink"],
-        max_threads: int = EXPORT_FILES_MAX_THREADS,
+        max_threads: int | None = None,
         client_config: dict | None = None,
     ):
         from datachain.client.fsspec import Client
         from datachain.client.local import FileClient
 
-        super().__init__(max_threads)
+        self.is_local = Client.get_implementation(output) is FileClient
+        if max_threads is None:
+            max_threads = (
+                EXPORT_LOCAL_FILES_MAX_THREADS
+                if self.is_local and not use_cache
+                else EXPORT_FILES_MAX_THREADS
+            )
+        super().__init__(max_threads or 1)
         self.output = output
         self.placement = placement
         self.use_cache = use_cache
         self.link_type = link_type
         self.client_config = client_config
-        self.is_local = Client.get_implementation(output) is FileClient
 
     def done_task(self, done):
         for task in done:
@@ -792,34 +800,60 @@ class File(DataModel):
             metadata=metadata,
             write_options=write_options,
         )
-        with self.open(mode="rb") as src:
-            backing = (
-                VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
-                if self.location
-                else self
-            )
-            source = backing.get_local_path()
-            local_destination = (
+        source_client = (
+            self._catalog.get_client(self.source)
+            if not self.location
+            and client.PREFIX == "file://"
+            and type(self).open in (File.open, TextFile.open)
+            else None
+        )
+        downloads = (
+            source_client is not None
+            and source_client.PREFIX != "file://"
+            and self._can_replace_destination(
                 client.fs._strip_protocol(client.get_uri(rel_path))
-                if client.PREFIX == "file://"
-                else None
             )
-            if local_destination is not None and (
-                (source is not None and self._same_file(source, local_destination))
-                or (
-                    (source is None or self.location)
-                    and backing._is_local_file(local_destination)
+        )
+        if downloads:
+            assert source_client is not None
+            client.validate_file_path(rel_path)
+            lpath = client.fs._strip_protocol(client.get_uri(rel_path))
+            os.makedirs(os.path.dirname(lpath), exist_ok=True)
+            if self._caching_enabled:
+                self.ensure_cached()
+            source = self.get_local_path()
+            if source is None or not self._same_file(source, lpath):
+                source_client.download_to(self, lpath, callback=self._download_cb)
+            result = client.get_file_info(rel_path)
+        else:
+            with self.open(mode="rb") as src:
+                backing = (
+                    VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
+                    if self.location
+                    else self
                 )
-            ):
-                if self.location:
-                    raise FileError(
-                        "Cannot overwrite a virtual file's backing file",
-                        self.source,
-                        self.path,
+                source = backing.get_local_path()
+                local_destination = (
+                    client.fs._strip_protocol(client.get_uri(rel_path))
+                    if client.PREFIX == "file://"
+                    else None
+                )
+                if local_destination is not None and (
+                    (source is not None and self._same_file(source, local_destination))
+                    or (
+                        (source is None or self.location)
+                        and backing._is_local_file(local_destination)
                     )
-                result = client.get_file_info(rel_path)
-            else:
-                result = client.upload(src, rel_path, write_config=write_config)
+                ):
+                    if self.location:
+                        raise FileError(
+                            "Cannot overwrite a virtual file's backing file",
+                            self.source,
+                            self.path,
+                        )
+                    result = client.get_file_info(rel_path)
+                else:
+                    result = client.upload(src, rel_path, write_config=write_config)
         result._set_stream(self._catalog)
         return result
 
@@ -841,6 +875,15 @@ class File(DataModel):
         if (self.source and not self.source.startswith("file://")) or self.location:
             return False
         return self._same_file(self.get_fs_path(), destination)
+
+    @staticmethod
+    def _can_replace_destination(destination: str) -> bool:
+        """Keep links and special files on the existing streaming write path."""
+        try:
+            info = os.lstat(destination)
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
     @staticmethod
     def _same_file(source: str, destination: str) -> bool:

@@ -23,6 +23,43 @@ from datachain.client.writeconfig import WriteConfig
 from datachain.lib.file import File
 
 
+@pytest.mark.parametrize(
+    "version,size,data,changed",
+    [
+        ("123", 3, b"ABCDEF", True),
+        ("123", 3, b"ABC", False),
+        ("", 0, b"ABCDEF", False),
+        ("123", -1, b"ABCDEF", False),
+    ],
+)
+def test_download_rejects_append_to_a_pinned_generation(
+    tmp_path, monkeypatch, version, size, data, changed
+):
+    client = GCSClient(
+        "b", {"token": "anon"}, Cache(tmp_path / "cache", tmp_path / "tmp")
+    )
+    file = File(source="gs://b", path="a", version=version, size=size)
+    get_size = AsyncMock(return_value=size)
+    monkeypatch.setattr(client, "get_size", get_size)
+
+    async def download(file, path, callback):
+        await asyncio.to_thread(Path(path).write_bytes, data)
+
+    monkeypatch.setattr(client, "_download_stream", download)
+    destination = tmp_path / "out"
+    destination.write_bytes(b"previous")
+
+    if changed:
+        with pytest.raises(FileNotFoundError, match="size was 3, now 6"):
+            client.download_to(file, str(destination))
+    else:
+        client.download_to(file, str(destination))
+
+    assert destination.read_bytes() == (b"previous" if changed else data)
+    assert not list(tmp_path.glob(".*.tmp"))
+    assert get_size.await_count == int(bool(version) and size >= 0)
+
+
 @pytest.mark.parametrize("block_size", [None, 256 * 1024])
 def test_tar_member_versioned_gcs_read_ahead(
     catalog,

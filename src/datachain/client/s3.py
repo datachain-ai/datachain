@@ -30,6 +30,9 @@ from .ranges import PROCESS_LIST_WORKERS, Keep, Page
 if TYPE_CHECKING:
     from datachain.client.writeconfig import WriteConfig
 
+_DOWNLOAD_ETAG: ContextVar[list[str | None] | None] = ContextVar(
+    "s3_download_etag", default=None
+)
 logger = logging.getLogger("datachain")
 
 _CREDENTIAL_CHECKS: dict[tuple, tuple[float, bool]] = {}
@@ -409,6 +412,17 @@ class _S3FileSystem(S3FileSystem):
     _connect = set_session
     connect = sync_wrapper(set_session)
 
+    async def _call_s3(self, method, *akwarglist, **kwargs):
+        # s3fs does not forward _get_file kwargs to its initial or resumed GET.
+        etag = _DOWNLOAD_ETAG.get() if method == "get_object" else None
+        if etag is not None and etag[0] is not None:
+            kwargs["IfMatch"] = etag[0]
+        response = await super()._call_s3(method, *akwarglist, **kwargs)
+        # Unlisted files learn the condition from their first response.
+        if etag is not None and etag[0] is None:
+            etag[0] = response.get("ETag")
+        return response
+
 
 class ClientS3(RangeListedClient):
     FS_CLASS = _S3FileSystem
@@ -433,6 +447,25 @@ class ClientS3(RangeListedClient):
     # that state replaces them, so those files are checked by etag.
     PINNED_VERSION_IS_IMMUTABLE = True
     _declined_pages = 0  # pages in a row the patterns declined before reading one
+
+    async def _download_stream(self, file: File, lpath: str, callback) -> None:
+        # one sequential stream: flat memory, and a failed read resumes from its offset
+        etag = (
+            [f'"{file.etag}"' if file.etag else None]
+            if not file.version or file.version == "null"
+            else None
+        )
+        token = _DOWNLOAD_ETAG.set(etag)
+        try:
+            await self.fs._get_file(
+                file.get_fs_path(),
+                lpath,
+                callback=callback,
+                max_concurrency=1,
+                **self._version_kwargs(file.version),
+            )
+        finally:
+            _DOWNLOAD_ETAG.reset(token)
 
     @staticmethod
     def _normalize_s3_kwargs(kwargs: dict) -> dict:
