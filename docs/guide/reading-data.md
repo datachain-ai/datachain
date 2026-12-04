@@ -252,6 +252,8 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
+Files need a complete summary section. Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+
 ## LeRobot Datasets
 
 `dc.read_lerobot()` reads a [LeRobot](https://github.com/huggingface/lerobot) v3 dataset as a row per episode: its metadata (`episode_index`, `length`, `tasks`, ...) and, under `videos`, a `VideoFragment` per camera that points into the shared mp4. Only the metadata is read, so the rows are ready in seconds; the videos are not downloaded. Column names and camera keys are normalized like `read_parquet` columns, e.g. `observation.image` becomes `videos.observation_image`.
@@ -296,6 +298,8 @@ stuck = scored.filter(dc.C("motion") < 1.0)  # the scene barely changes
 ```
 
 Many episodes share one mp4. A function that takes a fragment seeks to that episode's span instead of reading the whole file; with `settings(cache=True)` each mp4 downloads once and is reused by the other episodes.
+
+Episodes with a camera file missing from storage are skipped with a warning, and the `stats/` columns are left out: `dc.read_parquet("<root>/meta/episodes/")` has every episode with its stats.
 
 ## SQL Databases
 
