@@ -105,7 +105,12 @@ class HfClient(Client):
             file.get_fs_path(),
             **self._block_size_kwargs(block_size),
             **self._version_kwargs(file.version),
-            **({"size": file.size} if file.size and file.size > 0 else {}),
+            # the size holds at a commit; a branch may have moved on
+            **(
+                {"size": file.size}
+                if file.size > 0 and COMMIT.fullmatch(file.version)
+                else {}
+            ),
         )
 
     async def _check_unchanged(
