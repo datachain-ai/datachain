@@ -102,7 +102,7 @@ class HfClient(Client):
         try:
             return await super().get_file(lpath, rpath, callback, version_id)
         except FileNotFoundError as e:
-            raise _unavailable(e, rpath, version_id) from e
+            raise _unavailable(e, lpath, version_id) from e
 
     async def _check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None

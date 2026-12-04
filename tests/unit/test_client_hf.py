@@ -416,7 +416,9 @@ def test_cache_fill_checks_the_path_at_its_version(client, hub, version):
 def test_a_file_whose_revision_is_gone_asks_for_a_new_listing(client, hub):
     file = File(source=client.uri, path="org/repo/a.txt", version="c" * 40, size=4)
     for read in (client.put_in_cache, partial(client.open_object, use_cache=False)):
-        with pytest.raises(FileNotFoundError, match="update=True"):
+        with pytest.raises(
+            FileNotFoundError, match=re.escape("repo/a.txt is not available")
+        ):
             read(file)
 
 
