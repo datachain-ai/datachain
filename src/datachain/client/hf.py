@@ -57,47 +57,98 @@ def get_hf_filesystem_cls():
             f"{fsspec_version} is installed."
         )
 
-    from huggingface_hub import HfFileSystem
+    from .hf_file_system import PinnedHfFileSystem
 
-    fs_cls = _wrap_class(HfFileSystem)
-    # AsyncFileSystemWrapper does not set class properties, so we need to set them back.
-    fs_cls.protocol = HfFileSystem.protocol
+    fs_cls = _wrap_class(PinnedHfFileSystem)
+    # AsyncFileSystemWrapper does not set class properties, so we set them back.
+    fs_cls.protocol = PinnedHfFileSystem.protocol
     return fs_cls
 
 
 class HfClient(Client):
     PREFIX = "hf://"
     protocol = "hf"
+    CREDENTIAL_KEYS = frozenset({"token"})
 
     @classproperty
     def FS_CLASS(cls):  # noqa: N802, N805
         return get_hf_filesystem_cls()
 
+    @classmethod
+    def create_fs(cls, **kwargs):
+        if kwargs.pop("anon", False):
+            kwargs["token"] = False
+        return super().create_fs(**kwargs)
+
+    def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
+        return {"revision": version_id} if version_id else {}
+
+    # refresh: the SDK caches trees, and a branch or a bucket changes
     def _file_info_kwargs(self, version_id: str | None = None) -> dict[str, Any]:
         return {
             **self._version_kwargs(version_id),
             "expand_info": True,
+            "refresh": True,
         }
 
     def _ls_dir_kwargs(self) -> dict[str, Any]:
-        return {"expand_info": True}
+        return {"expand_info": True, "refresh": True}
+
+    def _open_remote(self, file: "File", block_size: int | None = None):
+        from huggingface_hub.errors import RevisionNotFoundError
+
+        try:
+            return super()._open_remote(file, block_size)
+        except (FileNotFoundError, RevisionNotFoundError) as e:
+            raise _unavailable(e, file.get_fs_path(), file.version) from e
+
+    async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+        from huggingface_hub.errors import RevisionNotFoundError
+
+        try:
+            return await super().get_file(lpath, rpath, callback, version_id)
+        except (FileNotFoundError, RevisionNotFoundError) as e:
+            raise _unavailable(e, lpath, version_id) from e
+
+    async def _check_unchanged(
+        self, file: "File", *, info: dict[str, Any] | None = None
+    ) -> None:
+        if file.version:
+            return  # read at its revision; a bucket file has none
+        await super()._check_unchanged(file, info=info)
+
+    def _is_bucket(self) -> bool:
+        return self.name.partition("/")[0] == "buckets"
 
     def info_to_file(self, v: dict[str, Any], path: str) -> File:
         last_commit = v.get("last_commit")
-        if last_commit is None:
+        if last_commit is None and not self._is_bucket():
             raise RuntimeError(
                 "huggingface_hub returned file metadata without last_commit; "
                 "expected expanded HF metadata for file version tracking"
             )
-
+        last_modified = (
+            last_commit.date if last_commit else v.get("mtime") or v.get("uploaded_at")
+        )
         return File(
             source=self.uri,
             path=path,
             size=v["size"],
-            etag=v.get("blob_id", ""),
-            version=last_commit.oid,
-            last_modified=last_commit.date,
+            etag=v.get("blob_id") or v.get("xet_hash") or "",
+            version=last_commit.oid if last_commit else "",
+            **({"last_modified": last_modified} if last_modified else {}),
         )
 
     def rel_path(self, path):
         return posixpath.relpath(path, self.name)
+
+
+def _unavailable(error: OSError, path: str, version: str | None) -> OSError:
+    if not version:
+        return error
+    path = path.removeprefix(HfClient.PREFIX)
+    return FileNotFoundError(
+        f"{HfClient.PREFIX}{path} is not available at revision {version}. Re-run "
+        "the original dc.read_storage(...) call with update=True to refresh "
+        "the listing."
+    )
