@@ -426,6 +426,14 @@ def test_open_reads_the_listed_commit(client, hub, block_size, path):
     assert not [r for r in hub.requests if "main" in r]
 
 
+@pytest.mark.parametrize("block_size", [None, 0])
+def test_open_at_a_branch_reads_past_a_stale_size(client, hub, block_size):
+    file = File(source=client.uri, path="org/repo/a.txt", size=1, version="main")
+
+    with client.open_object(file, use_cache=False, block_size=block_size) as stream:
+        assert stream.read(1) + stream.read() == b"newer!"
+
+
 @pytest.mark.parametrize("version,data", [(OLD, b"old!"), ("", b"newer!")])
 def test_cache_fill_downloads_the_file_at_one_commit(client, hub, version, data):
     file = File(source=client.uri, path="org/repo@main/a.txt", version=version)
