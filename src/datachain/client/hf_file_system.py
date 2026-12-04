@@ -30,3 +30,26 @@ class PinnedHfFileSystem(HfFileSystem):
         if (revision := kwargs.get("revision")) is not None:
             rpath = self.resolve_path(rpath, revision=revision).unresolve()
         return super().get_file(rpath, *args, **kwargs)
+
+    def ls(
+        self,
+        path: str,
+        detail: bool = True,
+        refresh: bool = False,
+        revision: str | None = None,
+        **kwargs,
+    ) -> list[str | dict[str, Any]]:
+        if refresh:
+            self._forget(path, revision)
+        return super().ls(path, detail, refresh=refresh, revision=revision, **kwargs)
+
+    def _forget(self, path: str, revision: str | None) -> None:
+        """Drop the cached listings of ``path`` and its parent before a refresh,
+        which ``info`` makes too: huggingface_hub 1.x appends a refreshed listing
+        to the cached one."""
+        try:
+            path = self.resolve_path(path, revision=revision).unresolve()
+        except FileNotFoundError:
+            return
+        for cached in (path, self._parent(path)):
+            self.dircache.pop(cached, None)

@@ -40,15 +40,18 @@ def fake_hf_model():
         def __init__(self, *args, **kwargs):
             self._parameters = {"p_1": torch.nn.Parameter(torch.tensor(1.0))}
 
-        def get_text_features(self, tensor):
-            return BaseModelOutputWithPooling(
+        # as a model whose config sets return_dict=False
+        def get_text_features(self, tensor, return_dict=None):
+            out = BaseModelOutputWithPooling(
                 pooler_output=torch.randn(len(tensor), 512)
             )
+            return out if return_dict else out.to_tuple()
 
-        def get_image_features(self, tensor):
-            return BaseModelOutputWithPooling(
+        def get_image_features(self, tensor, return_dict=None):
+            out = BaseModelOutputWithPooling(
                 pooler_output=torch.randn(len(tensor), 512)
             )
+            return out if return_dict else out.to_tuple()
 
     class Tokenizer(PreTrainedTokenizer):
         def __init__(self, *args, **kwargs):
