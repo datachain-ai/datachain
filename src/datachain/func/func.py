@@ -630,13 +630,7 @@ class _TagAwareFunc(Func):
         if signals_schema is not None and isinstance(col, str):
             tags = signals_schema.tags(col)
             if tags and tags[-1].node == col:
-
-                def column(name: str) -> Column:
-                    c = Column(name)
-                    c.table = table
-                    return c
-
-                present = signals_schema.present(col, column)
+                present = signals_schema.present(col, table)
                 return self._present_column(present, label)
         return super().get_column(signals_schema, label, table)
 

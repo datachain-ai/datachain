@@ -33,7 +33,7 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import and_, asc, case, cast, desc, nulls_last, or_, true
+from sqlalchemy import and_, asc, case, cast, desc, not_, nulls_last, or_, true
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -1378,11 +1378,14 @@ class SignalSchema:
             tags = self._tags[db_col] = tuple(found)
         return tags
 
-    def present(self, path: str, column: Callable[[str], Any] = Column) -> Any:
-        """SQL: the row holds a value at ``path``. ``column`` gives the column for a
-        DB name, to test a query other than the dataset's own."""
+    def present(self, path: str, table: Any = None) -> Any:
+        """SQL: the row holds a value at ``path``. ``table`` is the table or subquery
+        to test, when it is not the dataset's own."""
         tags = self.tags(self.to_db_col(path))
-        return and_(true(), *(tag_holds(column(t.column), t.arm) for t in tags))
+        return and_(
+            true(),
+            *(tag_holds(Column(t.column, _selectable=table), t.arm) for t in tags),
+        )
 
     def column(self, path: str) -> Any:
         """SQL value of ``path``: its column, or for a field several arms of a union
@@ -1401,9 +1404,10 @@ class SignalSchema:
         Optional model changes only in the rows that hold it. The other rows keep it
         empty, so its tag alone tells whether a value is there."""
         return columns | {
-            name: case((self.present(name), columns[name]), else_=self.column(name))
-            for name in fields
-            if C.is_nested(name) and self.tags(self.to_db_col(name))
+            # the stored column comes first: the result takes its nullable type
+            name: case((not_(self.present(name)), self.column(name)), else_=value)
+            for name, value in columns.items()
+            if name in fields and C.is_nested(name) and self.tags(self.to_db_col(name))
         }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
