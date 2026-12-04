@@ -1,5 +1,6 @@
 import datachain as dc
 from datachain import func
+from datachain.sql.types import String
 
 
 def test_string_length(test_session):
@@ -62,9 +63,10 @@ def test_get_element_of_string_split(test_session):
         )
     )
 
+    missing = String.default_value(test_session.catalog.warehouse.db.dialect)
     assert ds == [
-        ("a", "a", "b", "b/c.txt", "c.txt", None, "a"),
-        ("dir", "dir", "sub dir", "sub dir/файл", "файл", None, None),
+        ("a", "a", "b", "b/c.txt", "c.txt", missing, "a"),
+        ("dir", "dir", "sub dir", "sub dir/файл", "файл", missing, missing),
     ]
 
 
