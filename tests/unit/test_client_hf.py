@@ -6,6 +6,7 @@ import pickle
 import re
 import threading
 from datetime import UTC, datetime
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -44,6 +45,7 @@ class FakeHub:
         self.bucket: dict[str, bytes] = {}
         self.page_size: int | None = None  # of a tree listing
         self.last_commits = True  # whether expanded entries name their commit
+        self.expand = False  # whether the current request expands entries
         self.serve_file: Callable | None = None  # (request, body) -> Response
         self.requests: list[str] = []
         self.closed: list[str] = []
@@ -92,7 +94,7 @@ class FakeHub:
                     continue
                 commit = self._last_commit(sha, path)
                 entry["oid"] = f"blob-{commit[:4]}-{path}"
-                if self.last_commits:
+                if self.last_commits and self.expand:
                     entry["lastCommit"] = {"id": commit, "title": "", "date": DATE}
                 out.append(entry)
             elif any(f.startswith(f"{path}/") for f in files):
@@ -190,6 +192,9 @@ class FakeHub:
 
     def __call__(self, request):
         path = unquote(request.url.path)
+        # the Hub names a file's last commit only when asked to expand
+        query = request.url.query + b"&" + request.content
+        self.expand = "expand=true" in query.decode().lower()
         self.requests.append(path)
         response = self._repo(request, path) or self._bucket(request, path)
         if response is None and re.match(r"/(api/)?(datasets|models|spaces)/", path):
@@ -379,12 +384,16 @@ def test_open_object_huggingface_block_size_zero_reads_only_asked_bytes(
 
 @pytest.mark.parametrize("block_size", [None, 0])
 @pytest.mark.parametrize("path", ["org/repo@main/a.txt", "org/repo/a.txt"])
-def test_open_reads_the_listed_commit(client, hub, block_size, path):
-    file = File(source=client.uri, path=path, size=4, version=OLD)
+@pytest.mark.parametrize("size", [4, 0])  # 0: unknown
+def test_open_reads_the_listed_commit(client, hub, block_size, path, size):
+    file = File(source=client.uri, path=path, size=size, version=OLD)
 
     with client.open_object(file, use_cache=False, block_size=block_size) as stream:
         assert stream.read() == b"old!"
     assert not [r for r in hub.requests if "main" in r]
+    # a known size at a commit needs no metadata request
+    metadata = [r for r in hub.requests if "/paths-info/" in r or "/tree/" in r]
+    assert bool(metadata) == (not size)
 
 
 @pytest.mark.parametrize("block_size", [None, 0])
@@ -424,6 +433,15 @@ def test_cache_fill_checks_the_path_at_its_version(client, hub, version):
     assert not [r for r in hub.requests if "moved" in r]
 
 
+def test_a_file_whose_revision_is_gone_asks_for_a_new_listing(client, hub):
+    file = File(source=client.uri, path="org/repo/a.txt", version="c" * 40, size=4)
+    for read in (client.put_in_cache, partial(client.open_object, use_cache=False)):
+        with pytest.raises(
+            FileNotFoundError, match=re.escape("repo/a.txt is not available")
+        ):
+            read(file)
+
+
 @pytest.mark.parametrize("version", [OLD, "main"])
 def test_a_file_with_a_version_is_read_without_an_unchanged_check(client, hub, version):
     file = File(
@@ -451,8 +469,12 @@ def test_a_file_without_a_version_is_checked_against_its_etag(
     client = HfClient(client_name, {"token": False}, catalog.cache)
 
     client.check_unchanged(File(source=client.uri, path=path, etag=etag))
-    with pytest.raises(FileNotFoundError, match=re.escape(f"etag was old, now {etag}")):
-        client.check_unchanged(File(source=client.uri, path=path, etag="old"))
+    changed = File(source=client.uri, path=path, etag="old")
+    for read in (client.check_unchanged, client.put_in_cache, client.open_object):
+        with pytest.raises(
+            FileNotFoundError, match=re.escape(f"etag was old, now {etag}")
+        ):
+            read(changed)
 
 
 @pytest.mark.parametrize("prefix", ["datasets/org/", "org/"])
@@ -524,7 +546,7 @@ def test_bucket_file_metadata(catalog):
     client = HfClient("buckets", {}, catalog.cache)
     date = datetime(2025, 1, 2, tzinfo=UTC)
     file = client.info_to_file(
-        {"size": 12, "xet_hash": "xet-123", "uploaded_at": date},
+        {"size": 12, "xet_hash": "xet-123", "mtime": date, "uploaded_at": DATE},
         "org/bucket/file.bin",
     )
     assert (file.path, file.size, file.etag, file.version, file.last_modified) == (
