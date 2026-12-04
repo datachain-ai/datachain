@@ -104,22 +104,26 @@ Datasets keep references to the files in your storage, not copies of them. A fil
 
 ## Async Prefetch
 
-Prefetch downloads files before the operation needs them. `prefetch=N` downloads the next N files while the current one is processed. The default is 2, and `prefetch=0` turns it off. Use 10 to 16 for small files and 1 for large files.
+Prefetch downloads files before the operation needs them. By default, `map()` and `gen()` download up to 16 files ahead in each process, up to 512 MiB in total. At least 4 files stay ahead however large they are, so with large files the total can be higher.
+
+`prefetch=N` sets the number of files and removes the 512 MiB limit. `prefetch_bytes` sets the size limit; a file larger than it downloads alone. `prefetch=0` turns prefetch off.
 
 ```python
 import datachain as dc
 
 (
-    dc.read_storage("s3://bucket/images/", type="image")
-    .settings(prefetch=16)
+    dc.read_storage("s3://bucket/thumbnails/", type="image")
+    .settings(prefetch=64)
     .map(emb=compute_embedding)
     .save("image_embeddings")
 )
 ```
 
-Small images download quickly, so with 16 fetched ahead the function rarely waits for a file.
+Thumbnails are small, so each one takes longer to request than to download. With 64 requests at a time, the function rarely waits for a file.
 
-In `batch_map()`, `prefetch` counts batches instead of files. See [Batched Inference](batch-inference.md#prefetch).
+When files come from an archive, such as a tar shard, the whole archive stays on disk until the operation ends, so disk use can go above the size limit.
+
+In `batch_map()`, `prefetch` counts batches instead of files, and the default is 2. See [Batched Inference](batch-inference.md#prefetch).
 
 Prefetch runs only when the function receives a `File` object. Fields such as `file.path` and `file.size` come from the listing, so a function that takes only those fields through `params=` downloads nothing.
 
@@ -238,7 +242,8 @@ Settings are passed to `settings()` in the chain:
 | `parallel` | 1 | Processes on each worker, or on your machine in a local run. `True` uses one per available CPU. |
 | `workers` | The job's start count | Workers an operation asks for. Studio only. |
 | `min_task_size` | 1 | Minimum rows per task. Studio only. |
-| `prefetch` | 2 | Files each process downloads ahead, or batches in `batch_map()`. `0` turns it off. See [Async Prefetch](#async-prefetch). |
+| `prefetch` | 16, or 2 in `batch_map()` | Files each process downloads ahead, or batches in `batch_map()`. `0` turns it off. See [Async Prefetch](#async-prefetch). |
+| `prefetch_bytes` | 512 MiB | Total size of the files each process downloads ahead in `map()` and `gen()`. See [Async Prefetch](#async-prefetch). |
 | `batch_size` | 10,000 locally, 8,192 in Studio | Rows written to the database at once. Lower it if results are large and memory runs out. For rows per `batch_map()` call, use its `batch` argument. |
 | `cache` | `False` | Keeps downloaded files for later runs. See [File Cache](#file-cache). |
 
