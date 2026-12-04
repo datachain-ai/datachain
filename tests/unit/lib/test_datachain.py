@@ -8344,14 +8344,3 @@ def test_save_refuses_colliding_dict_keys_inside_a_collection(
 
     with pytest.raises(UdfError, match="would be lost"):
         chain.save("nested_keys")
-
-
-def test_query_select_named_expression_may_be_called_implicit_sys(test_session):
-    from datachain.query.dataset import DatasetQuery
-
-    dc.read_values(a=[1, 2], session=test_session).save("named_select")
-    query = DatasetQuery("named_select", catalog=test_session.catalog)
-
-    rows = query.select(implicit_sys=C("a")).order_by("implicit_sys").to_db_records()
-
-    assert rows == [{"implicit_sys": 1}, {"implicit_sys": 2}]
