@@ -17,7 +17,7 @@ DataChain uses [fsspec](https://filesystem-spec.readthedocs.io/en/latest/) to in
 - AWS S3 storage: `s3://bucket-name/path/to/data`
 - Google Cloud Storage: `gs://bucket-name/path/to/data`
 - Azure Blob Storage: `az://container-name/path/to/data`
-- Hugging Face: `hf://dataset-name`
+- Hugging Face: `hf://datasets/<org>/<name>/path/to/data`
 
 ## Export placement strategies
 
@@ -356,14 +356,18 @@ DataChain uses [adlfs](https://fsspec.github.io/adlfs/) to interact with Azure B
 
 ### Hugging Face
 
-DataChain uses [huggingface_hub](https://pypi.org/project/huggingface-hub/) to interact with Hugging Face. You can pass the following parameters to client config to interact with Hugging Face.
+DataChain uses [huggingface_hub](https://pypi.org/project/huggingface-hub/) to interact with Hugging Face.
+
+- URIs: `hf://datasets/<org>/<repo>/<path>`, `hf://<org>/<model>/<path>` and `hf://buckets/<org>/<bucket>/<path>`. Add `@<rev>` after a repository to read a branch, tag or commit: `hf://datasets/<org>/<repo>@<rev>/<path>`.
+
+You can pass the following parameters to client config to interact with Hugging Face.
 
 - `token`: `str` or `bool` (default: `None`)
 
     A valid user access token (string). Defaults to the locally saved
     token, which is the recommended method for authentication (see
     https://huggingface.co/docs/huggingface_hub/quick-start#authentication).
-    To disable authentication, pass `False`.
+    To disable authentication, pass `False`; `anon=True` does the same.
 
 - `endpoint`: `str` (default: `None`)
 
