@@ -1,42 +1,23 @@
 """Hugging Face filesystem support, imported only for HF clients."""
 
-import re
-import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, suppress
+import queue
+import threading
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
-from itertools import repeat
 from typing import Any
 
-from huggingface_hub import HfFileSystem
-from huggingface_hub.hf_api import RepoFile
+from huggingface_hub import (
+    BucketFile,
+    HfApi,
+    HfFileSystem,
+    RepoFile,
+    RepoFolder,
+)
 from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedBucketPath,
     HfFileSystemResolvedRepositoryPath,
 )
-from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError, parse_hf_uri
-
-_COMMIT = re.compile(r"[0-9a-f]{40}")
-_RATELIMIT_RESET = re.compile(r'"[^"]+"\s*;\s*r\s*=\s*0\s*;\s*t\s*=\s*(\d+)')
-_FILE_ATTRS = ("size", "blob_id", "lfs", "last_commit", "security", "xet_hash")
-
-
-def _retry_delay(response: Any, attempt: int) -> float:
-    hdrs = {k.lower(): v for k, v in (getattr(response, "headers", None) or {}).items()}
-    delays = []
-    if (rl := hdrs.get("ratelimit")) and (m := _RATELIMIT_RESET.search(rl)):
-        delays.append(float(m.group(1)))
-    if (raw := hdrs.get("retry-after")) is not None:
-        try:
-            delays.append(max(0.0, float(raw)))
-        except ValueError:
-            with suppress(TypeError, ValueError, OverflowError):
-                dt = parsedate_to_datetime(raw)
-                dt = dt if dt.tzinfo else dt.replace(tzinfo=UTC)
-                delays.append(max(0.0, (dt - datetime.now(UTC)).total_seconds()))
-    return max(delays, default=float(2**attempt))
+from huggingface_hub.utils import EntryNotFoundError, parse_hf_uri
 
 
 class PinnedHfFileSystem(HfFileSystem):
@@ -59,77 +40,227 @@ class PinnedHfFileSystem(HfFileSystem):
             rpath = self.resolve_path(rpath, revision=revision).unresolve()
         return super().get_file(rpath, *args, **kwargs)
 
-    def forget_tree(self, path: str) -> None:
-        """Drop the cached listings of ``path`` and below: huggingface_hub 1.x
-        appends a refreshed listing to the cached one."""
-        under = f"{path}/"
-        for cached in [p for p in self.dircache if p == path or p.startswith(under)]:
+    def ls(
+        self,
+        path: str,
+        detail: bool = True,
+        refresh: bool = False,
+        revision: str | None = None,
+        **kwargs,
+    ) -> list[str | dict[str, Any]]:
+        if refresh:
+            self._forget(path, revision)
+        return super().ls(path, detail, refresh=refresh, revision=revision, **kwargs)
+
+    def _forget(self, path: str, revision: str | None) -> None:
+        """Drop the cached listings of ``path`` and its parent before a refresh,
+        which ``info`` makes too: huggingface_hub 1.x appends a refreshed listing
+        to the cached one."""
+        try:
+            path = self.resolve_path(path, revision=revision).unresolve()
+        except FileNotFoundError:
+            return
+        for cached in (path, self._parent(path)):
             self.dircache.pop(cached, None)
 
-    def _fetch_paths_info(self, repo_id: str, kw: dict[str, Any], batch: list[str]):
-        deadline = time.monotonic() + 60.0
-        for attempt in range(4):
-            try:
-                return self._api.get_paths_info(repo_id, batch, expand=True, **kw)
-            except HfHubHTTPError as err:
-                if getattr(err.response, "status_code", None) != 429 or attempt == 3:
-                    raise
-                delay = _retry_delay(err.response, attempt)
-                if time.monotonic() + delay > deadline:
-                    raise
-                time.sleep(delay)
-        raise AssertionError
 
-    def list_repo_files(self, resolved: Any) -> dict[str, dict[str, Any]]:
-        prefix = f"{replace(resolved, path_in_repo='').unresolve()}/"
-        path_in_repo = resolved.path_in_repo.strip("/")
-        repo_id, rtype = resolved.repo_id, resolved.repo_type
-        with ExitStack() as stack:
-            sha = resolved.revision
-            if not (sha and _COMMIT.fullmatch(sha)):
-                sha = self._api.repo_info(repo_id, revision=sha, repo_type=rtype).sha
-                if not sha:
-                    raise RuntimeError(f"No sha for {repo_id}@{resolved.revision}")
-            kw = {"revision": sha, "repo_type": rtype}
-            single_file = False
+_DONE = object()
+
+
+class TreeListing:
+    """The files below a resolved path, in batches as they are listed.
+
+    A repository sub-tree lists recursively until a page shows it holds large
+    folders, as in huggingface_hub 2.4+. Then it and those folders list their
+    children in parallel, and its other folders list as sub-trees of their own.
+    Files leave as they come, and pending folders are bounded, so memory stays
+    bounded. A bucket lists in one pass."""
+
+    PAGE = 50  # entries in a page of an expanded tree
+    BIG = PAGE // 2  # entries that make a folder worth its own request
+    HELD_PAGES = 10  # pages held while a sub-tree may still split
+    WORKERS = 16
+
+    def __init__(
+        self,
+        api: HfApi,
+        resolved: HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath,
+        cancel: threading.Event,
+    ) -> None:
+        self.api = api
+        self.resolved = resolved
+        self.cancel = cancel
+        self.stop = threading.Event()
+        self.out: queue.Queue = queue.Queue(maxsize=2 * self.WORKERS)
+        self.tasks: queue.Queue = queue.Queue(maxsize=self.WORKERS)
+        self.lock = threading.Lock()
+        self.pending = 0
+
+    def _stopped(self) -> bool:
+        return self.stop.is_set() or self.cancel.is_set()
+
+    def batches(self) -> Generator[list[RepoFile | BucketFile], None, None]:
+        if isinstance(self.resolved, HfFileSystemResolvedBucketPath):
+            yield from self._bucket(self.resolved)
+            return
+        self._submit(self._subtree, self.resolved.path_in_repo)
+        workers = [threading.Thread(target=self._work) for _ in range(self.WORKERS)]
+        for worker in workers:
+            worker.start()
+        try:
+            while not self._stopped():
+                try:
+                    item = self.out.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is _DONE:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            self.stop.set()
+            for worker in workers:
+                worker.join()
+
+    def _bucket(
+        self, resolved: HfFileSystemResolvedBucketPath
+    ) -> Iterator[list[RepoFile | BucketFile]]:
+        # the Hub matches a bucket prefix by key: `logs/` leaves out `logs_old`
+        prefix = f"{resolved.path}/" if resolved.path else None
+        entries = self.api.list_bucket_tree(resolved.bucket_id, prefix, recursive=True)
+        batch: list[RepoFile | BucketFile] = []
+        for entry in entries:
+            if self._stopped():
+                return
+            if isinstance(entry, BucketFile):
+                batch.append(entry)
+            if len(batch) >= self.PAGE:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
+    def _tree(self, path: str, recursive: bool) -> Iterator[RepoFile | RepoFolder]:
+        assert isinstance(self.resolved, HfFileSystemResolvedRepositoryPath)
+        entries = self.api.list_repo_tree(
+            self.resolved.repo_id,
+            path or None,
+            recursive=recursive,
+            expand=True,
+            revision=self.resolved.revision,
+            repo_type=self.resolved.repo_type,
+        )
+        try:
+            yield from entries
+        except EntryNotFoundError:
+            if path == self.resolved.path_in_repo:
+                raise  # a file, or nothing
+            raise FileNotFoundError(
+                f"{self.resolved.root}/{path} disappeared while it was listed"
+            ) from None
+
+    def _submit(self, fn: Callable[..., None], *args: Any) -> None:
+        with self.lock:
+            self.pending += 1
+        try:
+            self.tasks.put_nowait((fn, args))
+        except queue.Full:  # a wide folder lists its folders itself
+            self._run(fn, *args)
+
+    def _work(self) -> None:
+        while not self._stopped():
             try:
-                tree = self._api.list_repo_tree(
-                    repo_id, path_in_repo or None, recursive=True, expand=False, **kw
-                )
-                paths = list(
-                    dict.fromkeys(e.path for e in tree if isinstance(e, RepoFile))
-                )
-            except EntryNotFoundError:
-                if not path_in_repo:
-                    raise
-                paths, single_file = [path_in_repo], True
-            if not paths:
-                return {}
-            batches = [paths[i : i + 50] for i in range(0, len(paths), 50)]
-            raw = getattr(self, "max_workers", None)
-            w = self.storage_options.get("max_workers") if raw is None else raw
-            workers = min(len(batches), max(1, min(16, int(16 if w is None else w))))
-            mapper: Any = map
-            if workers > 1:
-                pool = ThreadPoolExecutor(max_workers=workers)
-                stack.callback(pool.shutdown, wait=True, cancel_futures=True)
-                mapper = pool.map
-            expanded: dict[str, dict[str, Any]] = {}
-            args = (self._fetch_paths_info, repeat(repo_id), repeat(kw), batches)
-            for batch, entries in zip(batches, mapper(*args), strict=True):
-                if single_file and not entries:
-                    raise FileNotFoundError(resolved.unresolve())
-                returned = [e.path for e in entries if isinstance(e, RepoFile)]
-                if len(returned) != len(entries) or sorted(returned) != sorted(batch):
-                    other = {
-                        getattr(e, "path", repr(e))
-                        for e in entries
-                        if not isinstance(e, RepoFile) or returned.count(e.path) > 1
-                    }
-                    bad = sorted((set(batch) ^ set(returned)) | other)
-                    raise RuntimeError(f"Bad paths-info {repo_id}@{sha}: {bad}")
-                for e in entries:
-                    name = f"{prefix}{e.path}"
-                    info = {k: getattr(e, k) for k in _FILE_ATTRS if hasattr(e, k)}
-                    expanded[name] = {**info, "name": name, "type": "file"}
-        return {name: expanded[name] for name in sorted(expanded)}
+                fn, args = self.tasks.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            self._run(fn, *args)
+
+    def _run(self, fn: Callable[..., None], *args: Any) -> None:
+        try:
+            if not self._stopped():
+                fn(*args)
+        except BaseException as exc:  # noqa: BLE001
+            self._put(exc)
+        finally:
+            with self.lock:
+                self.pending -= 1
+                done = not self.pending
+            if done:
+                self._put(_DONE)
+
+    def _put(self, item: Any) -> None:
+        while not self._stopped():  # a stopped reader leaves the queue full
+            try:
+                self.out.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
+    def _subtree(self, path: str) -> None:
+        """List a sub-tree, holding its first pages: once its folders prove
+        large, it splits instead."""
+        held: list[RepoFile | RepoFolder] | None = []
+        batch: list[RepoFile | BucketFile] = []
+        for entry in self._tree(path, recursive=True):
+            if self._stopped():
+                return
+            if held is None:
+                if isinstance(entry, RepoFile):
+                    batch.append(entry)
+                if len(batch) >= self.PAGE:
+                    self._put(batch)
+                    batch = []
+                continue
+            held.append(entry)
+            if len(held) % self.PAGE:
+                continue
+            # a full page: deciding now saves fetching the next one
+            if big := self._big_folders(path, held):
+                self._split(path, big)
+                return
+            if len(held) >= self.HELD_PAGES * self.PAGE:
+                self._put([e for e in held if isinstance(e, RepoFile)])
+                held = None
+        files = [e for e in held or () if isinstance(e, RepoFile)] + batch
+        if files:
+            self._put(files)
+
+    def _big_folders(self, path: str, held: list[RepoFile | RepoFolder]) -> set[str]:
+        """The folders, at any depth, holding at least ``BIG`` held entries, if
+        the top ones hold that many on average, as huggingface_hub decides."""
+        prefix = f"{path}/" if path else ""
+        counts: dict[str, int] = {}
+        for entry in held:
+            parts = entry.path[len(prefix) :].split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                folder = "/".join(parts[:i])
+                counts[folder] = counts.get(folder, 0) + 1
+        top = [n for folder, n in counts.items() if "/" not in folder]
+        if not top or sum(top) < self.BIG * len(top):
+            return set()
+        return {prefix + folder for folder, n in counts.items() if n >= self.BIG}
+
+    def _split(self, path: str, big: set[str]) -> None:
+        """List the children of ``path`` and of its large folders, at once:
+        a chain of single folders isn't listed level after level."""
+        claimed = {path, *big}
+        for folder in big:
+            self._submit(self._children, folder, claimed)
+        self._children(path, claimed)
+
+    def _children(self, path: str, claimed: set[str]) -> None:
+        batch: list[RepoFile | BucketFile] = []
+        for entry in self._tree(path, recursive=False):
+            if self._stopped():
+                return
+            if isinstance(entry, RepoFolder):
+                if entry.path not in claimed:
+                    self._submit(self._subtree, entry.path)
+            else:
+                batch.append(entry)
+                if len(batch) >= self.PAGE:
+                    self._put(batch)
+                    batch = []
+        if batch:
+            self._put(batch)

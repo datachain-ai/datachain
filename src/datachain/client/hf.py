@@ -3,6 +3,7 @@ import functools
 import posixpath
 import threading
 from collections.abc import Callable
+from contextlib import closing
 from typing import Any
 
 from datachain.lib.file import File, FileRow
@@ -87,14 +88,16 @@ class HfClient(Client):
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         return {"revision": version_id} if version_id else {}
 
+    # refresh: the SDK caches trees, and a branch or a bucket changes
     def _file_info_kwargs(self, version_id: str | None = None) -> dict[str, Any]:
         return {
             **self._version_kwargs(version_id),
             "expand_info": True,
+            "refresh": True,
         }
 
     def _ls_dir_kwargs(self) -> dict[str, Any]:
-        return {"expand_info": True}
+        return {"expand_info": True, "refresh": True}
 
     async def _fetch_default(
         self, start_prefix: str, result_queue: ResultQueue
@@ -125,69 +128,68 @@ class HfClient(Client):
         emit: Callable[[list[FileRow]], None],
         stop: threading.Event,
     ) -> None:
+        from huggingface_hub.utils import EntryNotFoundError
+
+        from .hf_file_system import TreeListing
+
         prefix = prefix.strip("/")
         path = f"{self.name}/{prefix}".rstrip("/")
         fs = self.fs.sync_fs
         resolved = fs.resolve_path(path)
-        repository = bool(getattr(resolved, "repo_id", None))
         path = resolved.unresolve()
         under = f"{path}/"
         base = f"{prefix}/" if prefix else ""
-        # fresh: the SDK caches trees, and a branch or a bucket changes
-        fs.forget_tree(path)
-        found = (
-            fs.list_repo_files(resolved)
-            if repository
-            else fs.find(path, detail=True, refresh=True)
-        )
-        if repository and resolved.path_in_repo.strip("/"):
-            fs.dircache.pop(fs._parent(path), None)
         page: list[FileRow] = []
         matched = False
-        for name, info in found.items():
-            if stop.is_set():
-                return
-            if name == path:
-                if not repository:
-                    info = fs.info(name, refresh=True)
-                relative = prefix
-            elif name.startswith(under):
-                relative = base + name[len(under) :]
-            else:
-                continue
-            matched = True
-            size, etag, version, last_modified = self._entry_metadata(
-                info, repository=repository
-            )
-            metadata = {
-                **({"version": version} if version else {}),
-                **({"last_modified": last_modified} if last_modified else {}),
-            }
-            page.append(
-                FileRow(
-                    self.uri,
-                    relative,
-                    size,
-                    etag=etag,
-                    **metadata,
-                )
-            )
-            if len(page) >= self.LIST_PAGE_SIZE:
-                emit(page)
-                page = []
-        if not matched and not repository:
-            fs.info(path, refresh=True)
-        elif page:
+        try:
+            with closing(TreeListing(fs._api, resolved, stop).batches()) as batches:
+                for batch in batches:
+                    for entry in batch:
+                        if stop.is_set():
+                            return
+                        name = f"{resolved.root}/{entry.path}"
+                        if not name.startswith(under):  # a bucket lists by prefix
+                            continue
+                        matched = True
+                        relative = base + name[len(under) :]
+                        page.append(self._row(relative, vars(entry)))
+                        if len(page) >= self.LIST_PAGE_SIZE:
+                            emit(page)
+                            page = []
+        except EntryNotFoundError:  # the path is a repository file, or nothing
+            pass
+        if not matched:
+            try:
+                fs.info(path, refresh=True)  # a file lists nothing
+            except FileNotFoundError:  # huggingface_hub 1.x names a missing parent
+                raise FileNotFoundError(path) from None
+            return
+        if page:
             emit(page)
 
+    def _row(self, path: str, info: dict[str, Any]) -> FileRow:
+        size, etag, version, last_modified = self._entry_metadata(info)
+        metadata: dict[str, Any] = {
+            **({"version": version} if version else {}),
+            **({"last_modified": last_modified} if last_modified else {}),
+        }
+        return FileRow(self.uri, path, size, etag=etag, **metadata)
+
     def _open_remote(self, file: "File", block_size: int | None = None):
-        self.check_unchanged(file)
-        return self.fs.open(
-            file.get_fs_path(),
-            **self._block_size_kwargs(block_size),
-            **self._version_kwargs(file.version),
-            **({"size": file.size} if file.size and file.size > 0 else {}),
-        )
+        from huggingface_hub.errors import RevisionNotFoundError
+
+        try:
+            return super()._open_remote(file, block_size)
+        except (FileNotFoundError, RevisionNotFoundError) as e:
+            raise _unavailable(e, file.get_fs_path(), file.version) from e
+
+    async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+        from huggingface_hub.errors import RevisionNotFoundError
+
+        try:
+            return await super().get_file(lpath, rpath, callback, version_id)
+        except (FileNotFoundError, RevisionNotFoundError) as e:
+            raise _unavailable(e, lpath, version_id) from e
 
     async def _check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
@@ -196,23 +198,12 @@ class HfClient(Client):
             return  # read at its revision; a bucket file has none
         await super()._check_unchanged(file, info=info)
 
-    def _is_bucket(self, info: dict[str, Any] | None = None) -> bool:
-        return (
-            self.name == "buckets"
-            or self.name.startswith("buckets/")
-            or (
-                info is not None
-                and "last_commit" not in info
-                and any(k in info for k in ("xet_hash", "mtime", "uploaded_at"))
-            )
-        )
+    def _is_bucket(self) -> bool:
+        return self.name.partition("/")[0] == "buckets"
 
-    def _entry_metadata(
-        self, info: dict[str, Any], *, repository: bool | None = None
-    ) -> tuple[int, str, str, Any]:
+    def _entry_metadata(self, info: dict[str, Any]) -> tuple[int, str, str, Any]:
         last_commit = info.get("last_commit")
-        is_repo = not self._is_bucket(info) if repository is None else repository
-        if is_repo and last_commit is None:
+        if last_commit is None and not self._is_bucket():
             raise RuntimeError(
                 "huggingface_hub returned file metadata without last_commit; "
                 "expected expanded HF metadata for file version tracking"
@@ -242,3 +233,14 @@ class HfClient(Client):
 
     def rel_path(self, path):
         return posixpath.relpath(path, self.name)
+
+
+def _unavailable(error: OSError, path: str, version: str | None) -> OSError:
+    if not version:
+        return error
+    path = path.removeprefix(HfClient.PREFIX)
+    return FileNotFoundError(
+        f"{HfClient.PREFIX}{path} is not available at revision {version}. Re-run "
+        "the original dc.read_storage(...) call with update=True to refresh "
+        "the listing."
+    )
