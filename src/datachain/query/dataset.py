@@ -2596,8 +2596,7 @@ def _projectable_reads(dq: "DatasetQuery") -> frozenset[str]:
     return frozenset(
         step.hash()
         for step in dq.steps
-        if isinstance(step, RowGenerator)
-        and getattr(step.udf.inner, "projectable", False)
+        if isinstance(step, RowGenerator) and step.udf.inner.projectable
     )
 
 
@@ -2619,7 +2618,7 @@ def _project_step(
 ) -> Step:
     if (
         isinstance(step, RowGenerator)
-        and getattr(step.udf.inner, "projectable", False)
+        and step.udf.inner.projectable
         and (
             projected := step.udf.inner.project(
                 _used_columns(later_steps),

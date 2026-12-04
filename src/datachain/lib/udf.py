@@ -389,6 +389,7 @@ class UDFBase(AbstractUDF):
     is_output_batched = False
     udf_kind = "map"  # named in output errors: map, gen or agg
     prefetch: int = 0
+    projectable = False  # whether the planner may narrow it with project()
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
