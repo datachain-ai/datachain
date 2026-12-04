@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
 from inspect import isclass
+from itertools import combinations
 from operator import itemgetter
 from typing import (
     IO,
@@ -32,7 +33,7 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import and_, asc, cast, desc, nulls_last, or_, true
+from sqlalchemy import and_, asc, case, cast, desc, nulls_last, or_, true
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -1356,17 +1357,25 @@ class SignalSchema:
             if has_subtree and (layout := union_layout(type_)) is not None
         }
 
-    def tags(self, db_col: str) -> list[Tag]:
+    @cached_property
+    def _tags(self) -> dict[str, tuple[Tag, ...]]:
+        return {}
+
+    def tags(self, db_col: str) -> tuple[Tag, ...]:
         """The tags a row needs set to hold ``db_col``, outermost first: one for each
         union or Optional model above it, and its own when it is one."""
-        parts = db_col.split(DEFAULT_DELIMITER)
-        tags = []
-        for i in range(1, len(parts) + 1):
-            node = DEFAULT_DELIMITER.join(parts[:i])
-            if (layout := self._tagged_db_cols.get(node)) is not None:
-                inner = parts[i] if i < len(parts) else TYPE_TAG_FIELD
-                arm = inner if layout.use_slots and inner != TYPE_TAG_FIELD else None
-                tags.append(Tag(node, _tag_col(node), arm, layout))
+        if (tags := self._tags.get(db_col)) is None:
+            parts = db_col.split(DEFAULT_DELIMITER)
+            found = []
+            for i in range(1, len(parts) + 1):
+                node = DEFAULT_DELIMITER.join(parts[:i])
+                if (layout := self._tagged_db_cols.get(node)) is not None:
+                    inner = parts[i] if i < len(parts) else TYPE_TAG_FIELD
+                    arm = (
+                        inner if layout.use_slots and inner != TYPE_TAG_FIELD else None
+                    )
+                    found.append(Tag(node, _tag_col(node), arm, layout))
+            tags = self._tags[db_col] = tuple(found)
         return tags
 
     def present(self, path: str, column: Callable[[str], Any] = Column) -> Any:
@@ -1374,6 +1383,28 @@ class SignalSchema:
         DB name, to test a query other than the dataset's own."""
         tags = self.tags(self.to_db_col(path))
         return and_(true(), *(tag_holds(column(t.column), t.arm) for t in tags))
+
+    def column(self, path: str) -> Any:
+        """SQL value of ``path``: its column, or for a field several arms of a union
+        have (``f.path`` on ``ImageFile | VideoFile``) the one in the arm the row
+        holds."""
+        names = [ColumnMeta.to_db_name(p) for p in self._full_paths(path) or [path]]
+        types = [self._db_leaf_sql_type([n], self.get_column_type(n)) for n in names]
+        if len({repr(t) for t in types}) > 1:
+            raise SignalResolvingError([path], "has a different type in each union arm")
+        *arms, last = (Column(n, t) for n, t in zip(names, types, strict=True))
+        whens = [(self.present(c.name), c) for c in arms]
+        return case(*whens, else_=last) if whens else last
+
+    def in_rows_holding(self, columns: dict, fields: Iterable[str]) -> dict:
+        """``columns`` to write, where each of ``fields`` that sits in a union or
+        Optional model changes only in the rows that hold it. The other rows keep it
+        empty, so its tag alone tells whether a value is there."""
+        return columns | {
+            name: case((self.present(name), columns[name]), else_=self.column(name))
+            for name in fields
+            if C.is_nested(name) and self.tags(self.to_db_col(name))
+        }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
         """Discriminator columns stored as a number: the layout written before arm
@@ -1388,15 +1419,31 @@ class SignalSchema:
                 legacy.append(tag)
         return legacy
 
+    @cached_property
+    def _tag_values(self) -> list[tuple[str, list[tuple[str, str]]]]:
+        """Per column under a tag: the tag columns above it, each with the value it
+        has in a row where the column holds a value."""
+        cols: list[str] = self.db_signals()  # type: ignore[assignment]
+        return [
+            (
+                col,
+                [
+                    (t.column, t.arm or arm_selector(t.layout.arms[0]))
+                    for t in self.tags(col)
+                    if t.column != col
+                ],
+            )
+            for col in cols
+            if self.tags(col)
+        ]
+
     def infer_type_tags(self, flat: dict[str, Any]) -> None:
         """Fill a pre-flattened record's missing ``_type_tag`` from the columns
         carrying a value: ``to_records()`` hides it, so a round trip rebuilds it."""
-        given = set(flat)
-        for col, value in list(flat.items()):
-            for tag in self.tags(col) if value is not None else ():
-                if tag.column not in given and tag.column != col:
-                    arm = tag.arm or arm_selector(tag.layout.arms[0])
-                    flat.setdefault(tag.column, arm)
+        for col, tags in self._tag_values:
+            if flat.get(col) is not None:
+                for tag, arm in tags:
+                    flat.setdefault(tag, arm)
 
     def enclosing_type_tag(self, db_col: str) -> str | None:
         """DB name of the ``_type_tag`` discriminator for the closest tagged-union
@@ -1462,73 +1509,44 @@ class SignalSchema:
                     " and never compare equal; key on another column",
                 )
 
-    @staticmethod
-    def _field_type(cur: DataType, name: str) -> "DataType | None":
-        """Annotation of model field ``name`` on ``cur`` (unwrapping Optional), or
-        None when ``cur`` is not a model or has no such field."""
-        fr = ModelStore.to_pydantic(unwrap_optional(cur)[0])
-        if fr is None or name not in fr.model_fields:
-            return None
-        return fr.model_fields[name].annotation  # type: ignore[return-value]
+    @cached_property
+    def _arm_paths(self) -> dict[str, list[str]]:
+        """Paths under a union arm, by each name a path may give them: the full one,
+        and it with arm names left out (``block.name`` for ``block.Text.name``)."""
+        paths: dict[str, list[str]] = {}
+        unions = {n for n, node in self._tagged_db_cols.items() if node.use_slots}
+        for path, *_ in self.get_flat_tree() if unions else ():
+            arms = [
+                i
+                for i in range(1, len(path))
+                if DEFAULT_DELIMITER.join(path[:i]) in unions
+                and path[i] != TYPE_TAG_FIELD
+            ]
+            inner = [i for i in arms if i < len(path) - 1]
+            for n in range(len(inner) + 1) if arms else ():
+                for skip in combinations(inner, n):
+                    name = ".".join(p for i, p in enumerate(path) if i not in skip)
+                    paths.setdefault(name, []).append(".".join(path))
+        return paths
 
-    def _select_union_arm(
-        self, layout: "UnionLayout", segment: str
-    ) -> tuple[int | None, DataType | None, int]:
-        """The single arm ``segment`` selects, by arm type name (consumes it) or a
-        model field name (does not). An arm name wins; an ambiguous field raises.
-        Returns ``(index, arm, consumed)``; index None when nothing matches."""
-        # an arm name is exact and unique, so it wins over any field of that name
-        for idx, arm in enumerate(layout.arms):
-            if arm_selector(arm) == segment:
-                return idx, arm, 1
-        matches = [
-            (idx, arm, 0)
-            for idx, arm in enumerate(layout.arms)
-            if (fr := ModelStore.to_pydantic(arm)) is not None
-            and segment in fr.model_fields
-        ]
-        if len(matches) > 1:
-            names = ", ".join(arm_selector(arm) for _, arm, _ in matches)
-            raise SignalResolvingError(
-                [segment],
-                f"is ambiguous across union arms ({names}); reference it with a "
-                "type-qualified path like '<signal>.<ArmType>' or "
-                "'<signal>.<ArmType>.<field>'",
-            )
-        if matches:
-            return matches[0]
-        return None, None, 0
+    def _full_paths(self, path: str) -> list[str]:
+        """Full paths under a union arm that ``path`` names. The full one wins, so an
+        arm name wins over a field of that name."""
+        name = path if "." in path else path.replace(DEFAULT_DELIMITER, ".")
+        found = self._arm_paths.get(name, [])
+        return [name] if name in found else found
 
     def resolve_arm_path(self, path: str) -> str | None:
-        """Validate + normalize a readable arm path, e.g. ``block.name`` ->
-        ``block.Text.name`` (arms are stored under their type name). ``path`` may be
-        dotted or ``__``-joined. None when not a multi-arm union arm; raises on an
-        ambiguous field."""
-        parts = path.split(".") if "." in path else path.split(DEFAULT_DELIMITER)
-        if len(parts) < 2 or parts[0] not in self.values:
-            return None
-        cur: DataType = self.values[parts[0]]
-        out = [parts[0]]
-        rewrote = False
-        i = 1
-        while i < len(parts):
-            layout = union_layout(cur)
-            if layout is not None and layout.use_slots:
-                idx, arm, consumed = self._select_union_arm(layout, parts[i])
-                if idx is None or arm is None:
-                    return None
-                cur = arm
-                out.append(arm_selector(arm))
-                rewrote = True
-                i += consumed
-            else:
-                nxt = self._field_type(cur, parts[i])
-                if nxt is None:
-                    return None
-                out.append(parts[i])
-                cur = nxt
-                i += 1
-        return ".".join(out) if rewrote else None
+        """Full path for a readable one, e.g. ``block.name`` -> ``block.Text.name``
+        (arms are stored under their type name). ``path`` may be dotted or
+        ``__``-joined. None when not under a union arm; raises on a field several
+        arms have."""
+        found = self._full_paths(path)
+        if len(found) > 1:
+            raise SignalResolvingError(
+                [path], f"is ambiguous across union arms: {', '.join(found)}"
+            )
+        return found[0] if found else None
 
     def to_db_col(self, name: str) -> str:
         """Readable signal/arm path -> DB column name, e.g. ``block.name`` ->

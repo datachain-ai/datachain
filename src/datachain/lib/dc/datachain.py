@@ -2174,6 +2174,7 @@ class DataChain:
                     mutated[name] = value  # type: ignore[assignment]
 
             new_schema = schema.mutate(kwargs)
+            mutated = schema.in_rows_holding(mutated, kwargs)
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
