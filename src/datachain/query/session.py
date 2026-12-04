@@ -385,11 +385,12 @@ class Session:
                             use_new_connection=True
                         )
                         connections.callback(catalog.warehouse.close_on_exit)
-                    for dataset in list(
+                    datasets = list(
                         catalog.metastore.list_datasets_by_prefix(
                             prefix, include_incomplete=True
                         )
-                    ):
+                    )
+                    for dataset in datasets:
                         # Session datasets are always wiped — never soft-deleted.
                         catalog.remove_dataset(
                             dataset.name,
@@ -397,6 +398,8 @@ class Session:
                             force=True,
                             keep_metadata=False,
                         )
+                    if datasets:
+                        catalog.warehouse.reclaim_space()
             # suppress error when metastore has been reset during testing
             except TableMissingError:
                 pass
