@@ -45,7 +45,8 @@ def read_parquet(
         columns: Input columns to read, in order. Accepts original or normalized
             names, e.g. "ZIP Code" or "zip_code". For Parquet exported by DataChain,
             it picks signals as `select()` does, e.g. "p.x". Omit to read only the
-            columns the chain uses, or all of them when `output` is given.
+            columns the chain uses; all are read with `output` or `column`, or for
+            Parquet exported by DataChain.
         kwargs: Parameters to pass to `read_storage`. A directory or glob is
             listed once and the listing is reused for 4 hours, so files added or
             changed since are missed or fail to read. Pass `update=True` to list

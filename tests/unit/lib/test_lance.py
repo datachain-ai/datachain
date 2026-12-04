@@ -20,6 +20,7 @@ from lance.file import LanceFileWriter
 from pydantic import ConfigDict
 
 import datachain as dc
+from datachain.catalog import Catalog
 from datachain.client.http import HTTPClient
 from datachain.lib import arrow
 from datachain.lib.dc import C, DatasetPrepareError
@@ -216,9 +217,12 @@ def test_read_lance_rejects_table_internals_blobs_and_clones(tmp_dir, test_sessi
     lance.write_dataset(pa.table({"id": [1], "nested": arr}), blob_ds_dir)
     blob_frag = next((blob_ds_dir / "data").glob("*.lance"))
     shutil.copy(blob_frag, standalone_blob := tmp_dir / "standalone_blob.lance")
-    for bad_blob in (blob_ds_dir, standalone_blob.as_uri()):
-        with pytest.raises(DatasetPrepareError, match=r"blob column 'nested\.payload'"):
-            rl(bad_blob)
+    for blob in (blob_ds_dir, standalone_blob.as_uri()):
+        with pytest.raises(ValueError, match=r"blob column 'nested\.payload'"):
+            rl(blob).to_list()
+        # a read that leaves the blob column out works
+        assert rl(blob).select("id").to_values("id") == [1]
+        assert rl(blob, columns=["id"]).to_values("id") == [1]
 
     ms, pfx = test_session.catalog.metastore, test_session.get_temp_prefix()
     n_tmp = len(list(ms.list_datasets_by_prefix(pfx)))
@@ -233,8 +237,9 @@ def test_read_lance_json_columns(tmp_dir, test_session):
     lance.write_dataset(pa.table({"id": [1, 2], "j": j}), t := tmp_dir / "j_t.lance")
     assert rl(t).filter(C("j") == '{"a":2}').to_list("id", "j") == [(2, '{"a":2}')]
     _write_lance(f := tmp_dir / "j_f.lance", {"id": [1, 2], "j": j})
-    with pytest.raises(DatasetPrepareError, match="JSON column 'j'"):
-        rl(f)
+    with pytest.raises(ValueError, match="JSON column 'j'"):
+        rl(f).to_list()
+    assert rl(f).to_values("id") == [1, 2]
     for path in (f, "https://h/j_f.lance"):
         with pytest.raises(TypeError, match="Lance tables only"):
             rl(path, storage_options={"timeout": "5s"})
@@ -823,6 +828,22 @@ def test_read_lance_table_rows_keep_no_storage_options(tmp_dir, test_session):
 
     assert len(sources) == 2
     assert not [s for s in sources if "storage_options" in s.kwargs]
+
+
+def test_lance_storage_options_stay_with_their_chain_and_reach_workers(
+    tmp_dir, test_session
+):
+    path = tmp_dir / "t.lance"
+    dc.read_values(id=[1, 2], session=test_session).to_lance(path)
+    chain = dc.read_lance(
+        path, storage_options={"timeout": "30s"}, session=test_session
+    )
+    catalog = chain.session.catalog
+
+    assert catalog.lance_storage_options
+    assert not test_session.catalog.lance_storage_options
+    worker = Catalog(catalog.metastore, catalog.warehouse, **catalog.get_init_params())
+    assert worker.lance_storage_options == catalog.lance_storage_options
 
 
 def test_read_lance_rejects_a_file_that_is_not_lance(tmp_dir, test_session):

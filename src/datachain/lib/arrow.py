@@ -10,7 +10,7 @@ import shutil
 import struct
 import sys
 import threading
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -229,21 +229,30 @@ def _holds_non_lance(client: "Client", path: str) -> bool:
 
 def _find_lance_unsupported(
     fields: Sequence[pa.Field], prefix: str = ""
-) -> tuple[str, str] | None:
-    """The first blob column, or JSON column a file reader returns as JSONB bytes."""
+) -> Iterator[tuple[str, str]]:
+    """Blob columns, and JSON columns a file reader returns as JSONB bytes."""
     for f in fields:
         n = prefix.rstrip(".") if f.name == "item" and prefix else f"{prefix}{f.name}"
         meta = f.metadata or {}
         if meta.get(b"lance-encoding:blob") == b"true" or getattr(
             f.type, "extension_name", ""
         ).startswith("lance.blob"):
-            return "blob", n
-        if meta.get(b"ARROW:extension:name") == b"lance.json":
-            return "JSON", n
-        children = [f.type.field(i) for i in range(f.type.num_fields)]
-        if found := _find_lance_unsupported(children, f"{n}."):
-            return found
-    return None
+            yield "blob", n
+        elif meta.get(b"ARROW:extension:name") == b"lance.json":
+            yield "JSON", n
+        else:
+            children = [f.type.field(i) for i in range(f.type.num_fields)]
+            yield from _find_lance_unsupported(children, f"{n}.")
+
+
+def _check_lance_read(schema: pa.Schema, columns: Sequence[str]) -> None:
+    """Raise if the read takes a column DataChain can't read."""
+    for kind, path in _find_lance_unsupported(list(schema)):
+        if any(
+            c == path or path.startswith(f"{c}.") or c.startswith(f"{path}.")
+            for c in columns
+        ):
+            raise ValueError(f"Lance {kind} column '{path}' is not supported")
 
 
 def _require_lance():
@@ -500,9 +509,19 @@ def _nest_lance(
     return out_fields, out_arrays
 
 
+def _storage_field(f: pa.Field) -> pa.Field:
+    """The field with Lance extension types, such as blobs, as their storage."""
+    if getattr(f.type, "extension_name", "").startswith("lance."):
+        return f.with_type(f.type.storage_type)
+    if pa.types.is_struct(f.type):
+        children = [_storage_field(f.type.field(i)) for i in range(f.type.num_fields)]
+        return f.with_type(pa.struct(children))
+    return f
+
+
 def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
-    if found := _find_lance_unsupported(list(schema)):
-        raise ValueError(f"Lance {found[0]} column '{found[1]}' is not supported")
+    if next(_find_lance_unsupported(list(schema)), None):
+        schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
     flat = _flatten_structs(pa.Table.from_pylist([], schema=schema)).schema
     if (signal_schema := _get_datachain_schema(schema)) is not None:
         if not dc_read and flat.names != export_schema(signal_schema).names:
@@ -724,6 +743,7 @@ class _LanceTableDataset:
     ):
         self._ds = ds
         self._frag = ds.get_fragment(int(fragment)) if fragment is not None else None
+        self.raw_schema = ds.schema
         self._physical_schema = _decode_lance_schema(ds.schema, datachain_read)
         self._dc = datachain_read or _written_by_datachain(self._physical_schema)
         self.schema = schema or self._physical_schema
@@ -794,6 +814,7 @@ class _LanceDataset:
                 ) from exc
             meta = self._base_reader.metadata()
             self.num_rows: int = meta.num_rows
+            self.raw_schema = meta.schema
             self._physical_schema = _decode_lance_schema(meta.schema, datachain_read)
             self._dc = datachain_read or _written_by_datachain(self._physical_schema)
             self.schema = schema or self._physical_schema
@@ -1259,7 +1280,6 @@ class ArrowGenerator(Generator):
     def _parquet_columns(self, file: File) -> list[str] | None:
         if (
             not self.prefetch_max_size
-            or self.filter is not None
             or not is_parquet(self.kwargs.get("format"))
             or self.datachain_read
             or file._caching_enabled
@@ -1297,7 +1317,11 @@ class ArrowGenerator(Generator):
         client = file._catalog.get_client(file.source)  # type: ignore[union-attr]
         try:
             parts, fit = parquet_ranges.read_parquet_parts(
-                client, file, columns, reserve=reserve
+                client,
+                file,
+                columns,
+                reserve=reserve,
+                keep=None if self.filter is None else self._kept_row_groups(file),
             )
         except BaseException:
             self._release_parts_bytes(reserved)
@@ -1309,6 +1333,19 @@ class ArrowGenerator(Generator):
                     return 0, parts, False
                 self._parts[id(file)] = (file, reserved, parts)
         return reserved, parts, fit
+
+    def _kept_row_groups(self, file: File) -> Callable[[int, int, bytes], list[int]]:
+        """The row groups the filter's statistics keep, from the footer sample."""
+
+        def keep(size: int, start: int, sample: bytes) -> list[int]:
+            fs = pyarrow_fs(file, "parquet", (size, [(start, sample)]))
+            fragment = ParquetFileFormat().make_fragment(
+                file.get_fs_path(), filesystem=fs
+            )
+            subset = fragment.subset(self.filter, schema=self.input_schema)
+            return [group.id for group in subset.row_groups]
+
+        return keep
 
     def _release_parts_bytes(self, n: int) -> None:
         with self._parts_lock:
@@ -1412,9 +1449,11 @@ class ArrowGenerator(Generator):
         ds: Dataset | _LanceTableDataset | _LanceDataset,
         kw: dict[str, Any],
     ) -> Iterator[tuple[int | pa.Array, pa.RecordBatch]]:
+        if isinstance(ds, (_LanceTableDataset, _LanceDataset)):
+            _check_lance_read(ds.raw_schema, kw.get("columns") or ds.schema.names)
         if isinstance(ds, _LanceTableDataset):
             return ds.scan_batches(self.filter, **kw)
-        if self.filter is not None:
+        if self.filter is not None and self.nrows is None:
             if not isinstance(ds, _LanceDataset):
                 return filter_batches(ds, self.filter, self.filter_columns, **kw)
             # an absent column reads as NULL, which the warehouse may store as a default

@@ -90,6 +90,7 @@ def session_for(
     catalog = session.catalog.copy()
     catalog.client_config = client_config
     catalog.source_client_configs = {}
+    catalog.lance_storage_options = dict(catalog.lance_storage_options)
     return session._with_catalog(catalog)
 
 
