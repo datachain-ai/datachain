@@ -1807,17 +1807,14 @@ class DataChain:
             return self
         new_schema = self.signals_schema.to_partial(*args)
 
-        implicit_sys = (
-            "sys" in self.signals_schema.values and "sys" not in new_schema.values
-        )
-        if implicit_sys:
+        if "sys" in self.signals_schema.values and "sys" not in new_schema.values:
             new_schema = SignalSchema({"sys": self.signals_schema.values["sys"]}) | (
                 new_schema
             )
 
         columns = new_schema.db_signals()
         return self._evolve(
-            query=self._query.select_columns(columns, implicit_sys=implicit_sys),
+            query=self._query.select(*columns),
             signal_schema=new_schema,
         )
 

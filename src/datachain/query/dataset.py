@@ -6,6 +6,7 @@ import secrets
 import string
 import subprocess
 import sys
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
@@ -1842,25 +1843,16 @@ class RegenerateSystemColumns(Step):
         return step_result(q, new_query.selected_columns)
 
 
-# The columns every row gets: a read that names them reads in full, since a
-# narrowed read gives its rows other values.
-_SYS = frozenset({"sys__id", "sys__rand"})
-
-
 @frozen
 class SQLSelect(SQLClause):
     bounds_columns: ClassVar[bool] = True
     args: tuple[Function | ColumnElement, ...]
-    implicit_sys: bool = False
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
     def used_columns(self) -> set[str] | None:
-        if not self.args:
-            return None
-        cols = _expr_columns(self.args)
-        return cols - _SYS if cols is not None and self.implicit_sys else cols
+        return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query) -> Select:
         subquery = query.subquery()
@@ -2211,12 +2203,7 @@ class SQLJoin(Step):
         tags: tuple[tuple[str, str], ...] = (),
     ) -> sa.Subquery:
         temp_tables_before = len(dq.temp_table_names)
-        cols = _expr_columns(
-            p
-            for p in ensure_sequence(self.predicates)
-            if isinstance(p, (str, ColumnElement))
-        )
-        query = dq.apply_steps(uses_sys=_names_sys(cols)).select()
+        query = dq.apply_steps().select()
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2241,6 +2228,28 @@ class SQLJoin(Step):
         temp_tables.append(table.name)
         warehouse.insert_into(table, query)
         return table.select().subquery(dq.table.name)
+
+    def _warn_on_unrelated_sys(self) -> None:
+        """Sys values are assigned when a table is written: reads of one file
+        with other columns or rows, or a saved read, give rows other values."""
+        q1, q2 = self.query1, self.query2
+        if q1.sys_source == q2.sys_source or not (q1.sys_from_read or q2.sys_from_read):
+            return
+        cols = _expr_columns(
+            p
+            for p in ensure_sequence(self.predicates)
+            if isinstance(p, (str, ColumnElement))
+        )
+        # in any case: SQLite resolves column names case-insensitively
+        if names := sorted({c.lower() for c in cols or ()} & _SYS_COLUMNS):
+            col = names[0].replace(DEFAULT_DELIMITER, ".")
+            warnings.warn(
+                f"merge on {col}: the two sides got their sys values from "
+                "different tables (e.g. reads of one file with different "
+                "columns), so they don't match; persist() the chain first",
+                UserWarning,
+                stacklevel=2,
+            )
 
     def bind_and_validate_expression(self, exp: ColumnElement, q1, q2) -> ColumnElement:
         left_name = self.query1.table.name
@@ -2315,6 +2324,7 @@ class SQLJoin(Step):
     ) -> StepResult:
         q1 = self.get_query(self.query1, temp_tables, self.left_tags)
         q2 = self.get_query(self.query2, temp_tables, self.right_tags)
+        self._warn_on_unrelated_sys()
 
         q1_columns = _drop_system_columns(q1.c)
         existing_column_names = {c.name for c in q1_columns}
@@ -2548,44 +2558,32 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     the input columns, or None when every column must be kept."""
     if not any(s.bounds_columns for s in steps):
         return None
-    if _maps_read_rows(steps):
-        return None
     used: set[str] = set()
     bounded = False
     for step in steps:
+        if not bounded and isinstance(step, UDFSignal):
+            return None
+        if bounded and not isinstance(step, SQLClause):
+            break  # a map, join or union: later steps see its rows
         cols = step.used_columns()
-        if cols is None or _names_sys(cols):
+        if cols is None:
             return None
         if not bounded or isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
             # Clauses without a subquery boundary still see columns the select dropped.
             used |= cols
+        if step.bounds_columns and not isinstance(step, SQLSelect):
+            break  # later steps see this step's rows, not the read's columns
         bounded = bounded or step.bounds_columns
     return used
 
 
-def _maps_read_rows(steps: Sequence[Step]) -> bool:
-    """Whether a map runs on the read's rows: it keeps their sys values and is
-    cached on them, so a narrowed read would run it again for a full one."""
-    for step in steps:
-        if isinstance(step, UDFSignal):
-            return True
-        if isinstance(step, (RowGenerator, SQLGroupBy)):
-            return False
-    return False
-
-
-def _names_sys(cols: set[str] | None) -> bool:
-    # in any case: SQLite resolves column names case-insensitively
-    return cols is None or any(c.lower() in _SYS for c in cols)
-
-
-def _uses_sys(step: Step) -> bool:
-    return _names_sys(step.used_columns())
+_SYS_COLUMNS = frozenset({"sys__id", "sys__rand"})
+# Steps whose output rows get sys values of their own.
+_NEW_SYS_STEPS = (RowGenerator, SQLGroupBy, SQLUnion, SQLJoin, RegenerateSystemColumns)
 
 
 def _read_filters(steps: Sequence[Step]) -> list[Any]:
-    """Return the filters that apply to a read's rows as it emits them, unless a
-    step reads sys.id or sys.rand, which differ if the read emits fewer rows."""
+    """Return the filters that apply to a read's rows as it emits them."""
     filters: list[Any] = []
     for step in steps:
         if isinstance(step, SQLFilter):
@@ -2598,8 +2596,6 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
                 break
         elif not isinstance(step, SQLOrderBy):
             break
-    if filters and (_maps_read_rows(steps) or any(_uses_sys(s) for s in steps)):
-        return []
     return filters
 
 
@@ -2616,7 +2612,6 @@ def _project_step(
     later_steps: Sequence[Step],
     hasher: Any,
     checkpoints_enabled: bool,
-    uses_sys: bool = False,
 ) -> Step:
     if (
         isinstance(step, RowGenerator)
@@ -2634,12 +2629,6 @@ def _project_step(
             step.udf, inner=projected, output=projected.output.to_udf_spec()
         )
         narrow = attrs.evolve(step, udf=udf)
-        # A join on sys columns or a save keeps the full read's sys values,
-        # unless a later step makes new rows.
-        if uses_sys and not any(
-            isinstance(s, (RowGenerator, SQLGroupBy)) for s in later_steps
-        ):
-            return step
         # Keep the read this chain already ran on, so the steps after it stay cached.
         if (
             checkpoints_enabled
@@ -2676,6 +2665,12 @@ class DatasetQuery:
         self._chunk_total: int | None = None
         self.temp_table_names: list[str] = []
         self.dependencies: set[DatasetDependencyType] = set()
+        # set by apply_steps: the hash of the steps that gave the rows their sys
+        # values, and whether the last of them is a read the planner may narrow
+        self.sys_source: str | None = None
+        self.sys_from_read = False
+        # a saved query's rows keep the sys values of the query that saved them
+        self.sys_origin: tuple[str | None, bool] | None = None
         self.table = self.get_table()
         self.starting_step: QueryStep | None = None
         self.delta_spec: DeltaSpec | None = None
@@ -2846,7 +2841,7 @@ class DatasetQuery:
             for sub_query in step.sub_queries:
                 sub_query.resolve_all_listings()
 
-    def apply_steps(self, uses_sys: bool = False) -> QueryGenerator:
+    def apply_steps(self) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
         sqlalchemy.SelectBase.
@@ -2889,6 +2884,7 @@ class DatasetQuery:
             raise RuntimeError("DatasetQuery has no starting dataset or steps")
 
         _hash = hasher.hexdigest()
+        self.sys_source, self.sys_from_read = self.sys_origin or (_hash, False)
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
@@ -2899,11 +2895,15 @@ class DatasetQuery:
                 query.steps[i + 1 :],
                 hasher,
                 self.checkpoints_enabled,
-                uses_sys=uses_sys,
             )
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash
+            if isinstance(step, _NEW_SYS_STEPS):
+                self.sys_source = _hash
+                self.sys_from_read = (
+                    isinstance(step, RowGenerator) and step.udf.inner.projectable
+                )
 
             result = step.apply(
                 result.query_generator,
@@ -3044,14 +3044,8 @@ class DatasetQuery:
             >>> ds.select(C.name, size10x=C.size * 10).order_by(C.size10x).results()
         """
         named_args = [v.label(k) for k, v in kwargs.items()]
-        return self.select_columns((*args, *named_args))
-
-    @detach
-    def select_columns(self, columns: Sequence, implicit_sys: bool = False) -> "Self":
-        """Select `columns`; with `implicit_sys`, the sys columns are kept only
-        for internal use and are not part of the selected signals."""
         query = self.clone()
-        query.steps.append(SQLSelect(tuple(columns), implicit_sys=implicit_sys))
+        query.steps.append(SQLSelect((*args, *named_args)))
         return query
 
     @detach
@@ -3458,8 +3452,7 @@ class DatasetQuery:
             name = self.session.generate_temp_dataset_name()
 
         try:
-            # saved rows keep the sys values of the chain's full read
-            query = self.apply_steps(uses_sys=True)
+            query = self.apply_steps()
             columns = [
                 c if isinstance(c, Column) else Column(c.name, c.type)
                 for c in query.columns
@@ -3520,13 +3513,15 @@ class DatasetQuery:
                 raise
         finally:
             self.cleanup()
-        return self.__class__(
+        saved = self.__class__(
             name=name,
             namespace_name=project.namespace.name,
             project_name=project.name,
             version=version,
             session=self.session,
         )
+        saved.sys_origin = (self.sys_source, self.sys_from_read)
+        return saved
 
     def _check_explicit_version(
         self, name: str, version: str, project: Project
