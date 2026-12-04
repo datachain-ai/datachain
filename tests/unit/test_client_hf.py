@@ -817,7 +817,7 @@ def test_range_reads_never_reuse_a_url_when_the_session_has_credentials(
 
     client, file = ranged
     hub.client_options.update(options)
-    getattr(utils, "close_session", getattr(utils, "reset_sessions", None))()
+    utils.close_session()
     assert _read(client, file, 2) == [b"0123", b"4567"]
     assert len([s for s in hub.seen if s[0] == RESOLVE_URL]) == 2
 
