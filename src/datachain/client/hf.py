@@ -1,6 +1,5 @@
 import asyncio
 import functools
-import re
 import threading
 from collections.abc import Callable
 from contextlib import closing
@@ -10,8 +9,6 @@ from datachain.lib.file import File, FileRow
 from datachain.progress import tqdm
 
 from .fsspec import Client, ResultQueue
-
-COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 class classproperty:  # noqa: N801
@@ -133,7 +130,6 @@ class HfClient(Client):
         path = f"{self.name}/{prefix}".rstrip("/")
         fs = self.fs.sync_fs
         resolved = fs.resolve_path(path)
-        repository = bool(getattr(resolved, "repo_id", None))
         path = resolved.unresolve()
         under = f"{path}/"
         base = f"{prefix}/" if prefix else ""
@@ -150,7 +146,7 @@ class HfClient(Client):
                             continue
                         matched = True
                         relative = base + name[len(under) :]
-                        page.append(self._row(relative, vars(entry), repository))
+                        page.append(self._row(relative, vars(entry)))
                         if len(page) >= self.LIST_PAGE_SIZE:
                             emit(page)
                             page = []
@@ -165,10 +161,8 @@ class HfClient(Client):
         if page:
             emit(page)
 
-    def _row(self, path: str, info: dict[str, Any], repository: bool) -> FileRow:
-        size, etag, version, last_modified = self._entry_metadata(
-            info, repository=repository
-        )
+    def _row(self, path: str, info: dict[str, Any]) -> FileRow:
+        size, etag, version, last_modified = self._entry_metadata(info)
         metadata: dict[str, Any] = {
             **({"version": version} if version else {}),
             **({"last_modified": last_modified} if last_modified else {}),
@@ -176,18 +170,16 @@ class HfClient(Client):
         return FileRow(self.uri, path, size, etag=etag, **metadata)
 
     def _open_remote(self, file: "File", block_size: int | None = None):
-        self.check_unchanged(file)
-        return self.fs.open(
-            file.get_fs_path(),
-            **self._block_size_kwargs(block_size),
-            **self._version_kwargs(file.version),
-            # the size holds at a commit; a branch may have moved on
-            **(
-                {"size": file.size}
-                if file.size > 0 and COMMIT.fullmatch(file.version)
-                else {}
-            ),
-        )
+        try:
+            return super()._open_remote(file, block_size)
+        except FileNotFoundError as e:
+            raise _unavailable(e, file.get_fs_path(), file.version) from e
+
+    async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+        try:
+            return await super().get_file(lpath, rpath, callback, version_id)
+        except FileNotFoundError as e:
+            raise _unavailable(e, lpath, version_id) from e
 
     async def _check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
@@ -196,23 +188,12 @@ class HfClient(Client):
             return  # read at its revision; a bucket file has none
         await super()._check_unchanged(file, info=info)
 
-    def _is_bucket(self, info: dict[str, Any] | None = None) -> bool:
-        return (
-            self.name == "buckets"
-            or self.name.startswith("buckets/")
-            or (
-                info is not None
-                and "last_commit" not in info
-                and any(k in info for k in ("xet_hash", "mtime", "uploaded_at"))
-            )
-        )
+    def _is_bucket(self) -> bool:
+        return self.name == "buckets"
 
-    def _entry_metadata(
-        self, info: dict[str, Any], *, repository: bool | None = None
-    ) -> tuple[int, str, str, Any]:
+    def _entry_metadata(self, info: dict[str, Any]) -> tuple[int, str, str, Any]:
         last_commit = info.get("last_commit")
-        is_repo = not self._is_bucket(info) if repository is None else repository
-        if is_repo and last_commit is None:
+        if last_commit is None and not self._is_bucket():
             raise RuntimeError(
                 "huggingface_hub returned file metadata without last_commit; "
                 "expected expanded HF metadata for file version tracking"
@@ -239,3 +220,15 @@ class HfClient(Client):
             version=version,
             **({"last_modified": last_modified} if last_modified else {}),
         )
+
+
+def _unavailable(
+    error: FileNotFoundError, path: str, version: str | None
+) -> FileNotFoundError:
+    if not version:
+        return error
+    return FileNotFoundError(
+        f"{HfClient.PREFIX}{path} is not available at revision {version}. Re-run "
+        "the original dc.read_storage(...) call with update=True to refresh "
+        "the listing."
+    )
