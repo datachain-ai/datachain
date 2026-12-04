@@ -608,6 +608,40 @@ def test_mutate_on_an_arm_column(test_session):
     assert [r["v__int"] for r in rows] == [2, None]
 
 
+def test_mutate_of_a_union_field_leaves_rows_that_hold_another_type(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        v=[1, "a", None],
+        output={"id": int, "v": int | str | None},
+        session=test_session,
+    ).mutate(v__int=5)
+    assert chain.order_by("id").to_values("v") == [5, "a", None]
+    assert chain.order_by("id").to_values("v.int") == [5, None, None]
+    assert chain.filter(C("v.int") == 5).count() == 1
+
+
+def test_mutate_of_an_optional_model_field_leaves_rows_without_the_model(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        foo=[_Foo(a=1, b="old"), None],
+        output={"id": int, "foo": _Foo | None},
+        session=test_session,
+    ).mutate(foo__b="new")
+    assert [f and f.b for f in chain.order_by("id").to_values("foo")] == ["new", None]
+    assert chain.filter(C("foo.b") == "new").count() == 1
+
+
+def test_schema_column_reads_a_shared_field_from_the_type_each_row_holds(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        pet=[_Cat(name="tom"), _Dog(name="rex"), None],
+        output={"id": int, "pet": _Cat | _Dog | None},
+        session=test_session,
+    )
+    name = chain.signals_schema.column("pet.name")
+    assert chain.mutate(n=name).order_by("id").to_values("n") == ["tom", "rex", None]
+
+
 def test_union_cannot_be_a_diff_key(test_session):
     def chain():
         return dc.read_values(

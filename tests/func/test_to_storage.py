@@ -616,17 +616,17 @@ class FilePair(DataModel):
 @pytest.mark.parametrize(
     "signal,msg",
     [
-        ("frag", "'frag' is VideoFragment, not a file; use signal='frag.video'"),
+        ("frag", "'frag' is not a file; use signal='frag.video'"),
         (
             "frags",
             (
-                "'frags' is AudioFragment | VideoFragment, not a file; use signal="
-                "'frags.AudioFragment.audio' or signal='frags.VideoFragment.video'"
+                "'frags' is not a file; use signal='frags.AudioFragment.audio'"
+                " or signal='frags.VideoFragment.video'"
             ),
         ),
-        ("pair", "'pair' is FilePair, not a file; use signal='pair.file'"),
-        ("files", "'files' is list, not a file"),
-        ("mixed", "'mixed' is int | str, not a file"),
+        ("pair", "'pair' is not a file; use signal='pair.file'"),
+        ("files", "'files' is not a file"),
+        ("mixed", "'mixed' is not a file"),
     ],
 )
 def test_to_storage_rejects_a_signal_without_files(test_session, tmp_path, signal, msg):
@@ -696,20 +696,3 @@ def test_to_storage_filename_checks_the_files_a_union_holds(
     else:
         chain.to_storage(output, signal=signal, placement="filename")
         assert {p.name: p.read_bytes() for p in output.iterdir()} == exported
-
-
-def test_to_storage_filename_ignores_a_value_in_an_arm_the_row_does_not_hold(
-    test_session, tmp_path
-):
-    (tmp_path / "a.bin").write_bytes(b"first")
-    (tmp_path / "b.bin").write_bytes(b"second")
-    chain = dc.read_values(
-        value=[
-            VideoFile(source=tmp_path.as_uri(), path="a.bin"),
-            VideoFile(source=tmp_path.as_uri(), path="b.bin"),
-        ],
-        output={"value": ImageFile | VideoFile},
-        session=test_session,
-    ).mutate(value__ImageFile__path="ignored.bin")
-    chain.to_storage(tmp_path / "out", signal="value", placement="filename")
-    assert {p.name for p in (tmp_path / "out").iterdir()} == {"a.bin", "b.bin"}

@@ -28,7 +28,11 @@ from datachain.lib.data_model import (
     validate_chain_type,
 )
 from datachain.lib.dc import DatasetPrepareError
-from datachain.lib.signal_schema import SignalSchema, SignalSchemaWarning
+from datachain.lib.signal_schema import (
+    SignalResolvingError,
+    SignalSchema,
+    SignalSchemaWarning,
+)
 from datachain.lib.utils import DataChainParamsError
 from datachain.sql.types import Int64, String
 
@@ -454,6 +458,31 @@ def test_arm_name_wins_over_a_field_of_the_same_name():
     schema = SignalSchema({"v": Left | Right})
     assert schema.resolve_arm_path("v.Left.value") == "v.Left.value"
     assert schema.to_db_col("v.Left.value") == "v__Left__value"
+
+
+def test_field_in_several_arms_is_ambiguous_and_names_each_full_path():
+    class Left(DataModel):
+        value: int = 0
+
+    class Right(DataModel):
+        value: int = 0
+
+    schema = SignalSchema({"v": Left | Right})
+    msg = r"ambiguous across union arms: v\.Left\.value, v\.Right\.value"
+    with pytest.raises(SignalResolvingError, match=msg):
+        schema.to_db_col("v.value")
+
+
+def test_column_of_a_field_with_a_different_type_in_each_arm_raises():
+    class Left(DataModel):
+        value: int = 0
+
+    class Right(DataModel):
+        value: str = ""
+
+    schema = SignalSchema({"v": Left | Right})
+    with pytest.raises(SignalResolvingError, match="a different type in each"):
+        schema.column("v.value")
 
 
 def test_same_named_arms_answer_false_instead_of_raising():

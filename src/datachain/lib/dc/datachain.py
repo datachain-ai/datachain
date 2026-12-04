@@ -287,18 +287,6 @@ def _common_key_columns(
     return signals, presence
 
 
-def _signal_values(chain: "DataChain", signal: str) -> IteratorGenerator[Any]:
-    """Values of ``signal``; raises when it holds values but none of them is a file."""
-    has_value = has_file = False
-    with closing(chain.to_iter(signal)) as rows:
-        for (value,) in rows:
-            has_value |= value is not None
-            has_file |= isinstance(value, File)
-            yield value
-    if has_value and not has_file:
-        raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
-
-
 class DataChain:
     """DataChain - a data structure for batch data processing and evaluation.
 
@@ -2187,6 +2175,7 @@ class DataChain:
                     mutated[name] = value  # type: ignore[assignment]
 
             new_schema = schema.mutate(kwargs)
+            mutated = schema.in_rows_holding(mutated, kwargs)
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
@@ -3568,15 +3557,26 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
-        self._check_file_signal(signal)
-        chain = self.persist()
-        count = chain.count()
+        schema = self.signals_schema
+        (anno,) = schema.resolve(signal).values.values()
+        arms, _ = union_arms(anno)
+        if not any(inspect.isclass(a) and issubclass(a, File) for a in arms):
+            inner = [s for s in schema.get_signals(File) if s.startswith(f"{signal}.")]
+            use = " or ".join(f"signal='{s}'" for s in inner)
+            raise DataChainParamsError(
+                f"to_storage(): '{signal}' is not a file" + (use and f"; use {use}")
+            )
 
-        if placement == "filename":
-            path = chain.signals_schema.column(f"{signal}.path")
-            named = chain._query.filter(path.isnot(None))
-            if named.distinct(pathfunc.name(path)).count() != named.count():
-                raise ValueError("Files with the same name found")
+        chain = self.persist()
+        path = schema.column(f"{signal}.path")
+        files = chain._query.filter(path.isnot(None))
+        count = files.count()
+        if not count and chain._query.filter(schema.present(signal)).count():
+            raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
+        if placement == "filename" and (
+            files.distinct(pathfunc.name(path)).count() != count
+        ):
+            raise ValueError("Files with the same name found")
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
@@ -3597,21 +3597,11 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(_signal_values(chain, signal)) as values:
-            file_exporter.run(values, progress_bar)
-
-    def _check_file_signal(self, signal: str) -> None:
-        (anno,) = self.signals_schema.resolve(signal).values.values()
-        arms, _ = union_arms(anno)
-        if any(inspect.isclass(a) and issubclass(a, File) for a in arms):
-            return
-        name = " | ".join(getattr(a, "__name__", str(a)) for a in arms)
-        files = self.signals_schema.get_signals(File)
-        inner = [s for s in files if s.startswith(f"{signal}.")]
-        hint = "; use " + " or ".join(f"signal='{s}'" for s in inner) if inner else ""
-        raise DataChainParamsError(
-            f"to_storage(): '{signal}' is {name}, not a file{hint}"
-        )
+        with closing(chain.to_iter(signal)) as rows_iter:
+            file_exporter.run(
+                (rows[0] for rows in rows_iter),
+                progress_bar,
+            )
 
     def shuffle(self) -> "Self":
         """Shuffle rows with a best-effort deterministic ordering.
