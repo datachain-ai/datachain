@@ -576,6 +576,7 @@ class DataChain:
         llm: str | None = None,
         llm_params: "LLMParams | None" = None,
         prefetch_bytes: int | None = None,
+        threads: int | None = None,
     ) -> "Self":
         """Set chain execution parameters. Returns the chain itself, allowing method
         chaining for subsequent operations. To restore all settings to their default
@@ -596,6 +597,15 @@ class DataChain:
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
                 If True, all available CPUs are used. Defaults to 1.
+            threads: Concurrent UDF calls per process: rows in `map()` and
+                `gen()`, batches in `batch_map()`, partitions in `agg()`.
+                Defaults to 1. Threads share the UDF and its `setup()` state,
+                which must be thread-safe. With threads, `gen()` and `agg()`
+                collect a call's outputs before writing them: they hold them in
+                memory per thread and must not change an object after yielding
+                it. On a failure, the process's running calls finish before the
+                error is raised; give blocking calls a timeout. DataChain's own
+                readers ignore it.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
             min_task_size: Minimum number of rows per worker/process for parallel
@@ -633,6 +643,7 @@ class DataChain:
                 cache=cache,
                 prefetch=prefetch,
                 prefetch_bytes=prefetch_bytes,
+                threads=threads,
                 parallel=parallel,
                 workers=workers,
                 namespace=namespace,
@@ -705,7 +716,7 @@ class DataChain:
         if not column:
             column = f"{col}_expl"
 
-        return self.map(json_to_model, params=col, output={column: model})
+        return self._map(json_to_model, col, {column: model}, {})
 
     @property
     def namespace_name(self) -> str:
@@ -1216,7 +1227,7 @@ class DataChain:
             chain.save("new_dataset")
             ```
         """
-        return self._map(func, params, output, signal_map)
+        return self._map(func, params, output, signal_map, self._settings.threads)
 
     def batch_map(
         self,
@@ -1267,7 +1278,9 @@ class DataChain:
         """
         if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
             raise DataChainParamsError("batch_map() batch must be a positive integer")
-        return self._map(func, params, output, signal_map, batch=batch)
+        return self._map(
+            func, params, output, signal_map, self._settings.threads, batch=batch
+        )
 
     def _map(
         self,
@@ -1275,6 +1288,7 @@ class DataChain:
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Any],
+        threads: int | None = None,
         batch: int | None = None,
     ) -> "Self":
         target_class = BatchMapper if batch is not None else Mapper
@@ -1289,7 +1303,14 @@ class DataChain:
                     "Use batch_map(..., batch=N) for UDF batching; "
                     "settings(batch_size=N) controls database insert buffering."
                 )
-            elif name in {"parallel", "prefetch", "prefetch_bytes", "cache", "workers"}:
+            elif name in {
+                "parallel",
+                "prefetch",
+                "prefetch_bytes",
+                "cache",
+                "workers",
+                "threads",
+            }:
                 hint = f"Use settings({name}=...) before {method}()."
             else:
                 hint = "Named outputs must be functions or UDF instances."
@@ -1314,6 +1335,7 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
+        udf_obj._threads = threads or 1
 
         sys_schema = SignalSchema({"sys": Sys})
         return self._evolve(
@@ -1460,7 +1482,18 @@ class DataChain:
             chain.save("new_dataset")
             ```
         """
-        udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
+        return self._gen(func, params, output, signal_map, self._settings.threads)
+
+    def _gen(
+        self,
+        func: Callable | Generator | None,
+        params: str | Sequence[str] | None = None,
+        output: OutputType = None,
+        signal_map: dict[str, Any] | None = None,
+        threads: int | None = None,
+    ) -> "Self":
+        udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map or {})
+        udf_obj._threads = threads or 1
         udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
             udf_obj.output
         )
@@ -1639,6 +1672,7 @@ class DataChain:
             processed_partition_by = []
 
         udf_obj = self._udf_to_obj(Aggregator, func, params, output, signal_map)
+        udf_obj._threads = self._settings.threads or 1
         return self._evolve(
             query=self._query.generate(
                 udf_obj.to_udf_wrapper(self._settings.batch_size),
@@ -3074,7 +3108,7 @@ class DataChain:
 
         # Prefetch downloads whole files, so a partial read prefetches only small ones.
         partial = nrows or (columns is not None and is_parquet(format))
-        return self.gen(  # type: ignore[arg-type]
+        return self._gen(
             ArrowGenerator(
                 schema,
                 model,

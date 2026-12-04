@@ -1,17 +1,23 @@
+import asyncio
 import functools
 import os
 import pickle
 import posixpath
 import sys
+import threading
 import time
+from collections import Counter
 from collections.abc import Iterator
+from pathlib import Path
 
 import multiprocess as mp
 import pytest
 
 import datachain as dc
+from datachain.cache import Cache
 from datachain.client.fileslice import FileWrapper
 from datachain.client.fsspec import Client
+from datachain.client.local import FileClient
 from datachain.error import DataChainError
 from datachain.func import path as pathfunc
 from datachain.lib.file import AudioFile, AudioFragment, File
@@ -1411,3 +1417,171 @@ def test_udf_with_user_column_named_sys_partition_id_raises(test_session):
         chain.map(r=lambda num: num * 2, output=int).to_list("r")
     with pytest.raises(DataChainError, match="sys__partition_id"):
         chain.agg(r=lambda num: [sum(num)], partition_by="k", output=int).to_list("r")
+
+
+@pytest.mark.parametrize("prefetch", [0, 4])
+def test_threaded_parallel_map_keeps_files_until_read(
+    test_session_tmpfile, tmp_path, prefetch
+):
+    source = tmp_path / "files"
+    source.mkdir()
+    for i in range(40):
+        (source / str(i)).write_bytes(bytes([i]))
+
+    class ReadByte(Mapper):
+        def setup(self):
+            self.setup_thread = threading.get_ident()
+
+        def process(self, file: File) -> int:
+            assert threading.get_ident() != self.setup_thread
+            time.sleep(0.02)
+            assert file._catalog.cache.contains(file) == bool(prefetch)
+            with file.open() as stream:
+                return stream.read(1)[0]
+
+    rows = (
+        dc.read_storage(source.as_uri(), session=test_session_tmpfile)
+        .settings(cache=False, parallel=2, threads=4, prefetch=prefetch)
+        .map(value=ReadByte(), output=int)
+        .save("bytes")
+        .to_list("file", "value")
+    )
+    assert sorted((int(file.name), value) for file, value in rows) == [
+        (i, i) for i in range(40)
+    ]
+    assert all(not file.get_local_path() for file, _ in rows)
+
+
+@pytest.mark.parametrize(
+    "verb,prefetch",
+    [("batch_map", 0), ("batch_map", 4), ("gen", 0), ("gen", 4), ("agg", 0)],
+)
+def test_threaded_parallel_udfs_read_files(
+    test_session_tmpfile, tmp_path, verb, prefetch
+):
+    source = tmp_path / "files"
+    source.mkdir()
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    for i in range(40):
+        (source / str(i)).write_bytes(bytes([i]))
+
+    def read(file: File) -> int:
+        (calls / f"{os.getpid()}-{threading.get_ident()}").touch()
+        time.sleep(0.02)
+        with file.open() as stream:
+            return stream.read(1)[0]
+
+    chain = dc.read_storage(source.as_uri(), session=test_session_tmpfile).settings(
+        cache=False, parallel=2, threads=4, prefetch=prefetch
+    )
+    output = {"file": File, "value": int}
+    if verb == "batch_map":
+        chain = chain.batch_map(
+            value=lambda file: [read(f) for f in file], output=int, batch=3
+        )
+    elif verb == "gen":
+        chain = chain.gen(lambda file: [(file, read(file))], output=output)
+    else:
+        chain = chain.agg(
+            lambda file: [(file[0], read(file[0]))],
+            partition_by="file.path",
+            output=output,
+        )
+    rows = chain.save("bytes").to_list("file", "value")
+    assert sorted((int(file.name), value) for file, value in rows) == [
+        (i, i) for i in range(40)
+    ]
+    assert all(not file.get_local_path() for file, _ in rows)
+    threads_per_pid = Counter(p.name.split("-")[0] for p in calls.iterdir())
+    assert os.getpid() not in map(int, threads_per_pid)
+    assert all(count > 1 for count in threads_per_pid.values())
+
+
+def test_threaded_prefetch_failure_keeps_active_files_until_teardown(
+    test_session, tmp_path, monkeypatch, mocker
+):
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED", raising=False)
+    for i in range(6):
+        (tmp_path / str(i)).write_text(str(i))
+
+    started = threading.Barrier(2)
+    evicted = threading.Event()
+    events = []
+    downloads = mocker.spy(File, "_prefetch")
+    remove = Cache.remove
+
+    def track_remove(cache, file):
+        remove(cache, file)
+        if file.name == "0":
+            evicted.set()
+
+    monkeypatch.setattr(Cache, "remove", track_remove)
+
+    class ReadFile(Mapper):
+        def process(self, file: File) -> int:
+            started.wait(timeout=3)
+            if file.name == "0":
+                raise ValueError("failed file")
+            assert evicted.wait(3)
+            local_path = file.get_local_path()
+            assert local_path
+            assert Path(local_path).read_text() == "1"
+            events.append(Path(file._catalog.cache.cache_dir))
+            return 1
+
+        def teardown(self):
+            events.append("teardown")
+
+    chain = (
+        dc.read_storage(tmp_path.as_uri(), session=test_session)
+        .order_by("file.path")
+        .settings(parallel=1, threads=2, prefetch=1, prefetch_bytes=1, cache=False)
+    )
+    with pytest.raises(ValueError, match="failed file"):
+        chain.map(value=ReadFile()).to_values("value")
+    cache_dir, teardown = events
+    assert teardown == "teardown"
+    assert not cache_dir.exists()
+    assert [call.args[0].name for call in downloads.call_args_list] == ["0", "1"]
+
+
+@pytest.mark.parametrize("prefetch", [0, 4])
+def test_threaded_map_deduplicates_shared_file_downloads(
+    test_session, tmp_path, monkeypatch, prefetch
+):
+    source = tmp_path / "files"
+    source.mkdir()
+    for i in range(3):
+        (source / f"f{i}.bin").write_bytes(f"payload-{i}".encode())
+
+    unique = (
+        dc.read_storage(source.as_uri(), session=test_session)
+        .order_by("file.path")
+        .to_values("file")
+    )
+    fetches, checks = [], []
+    orig_get, orig_check = FileClient.get_file, Client._check_unchanged
+
+    async def slow_get(self, lpath, rpath, callback, version_id=None):
+        fetches.append(lpath)
+        await asyncio.sleep(0.05)
+        return await orig_get(self, lpath, rpath, callback, version_id=version_id)
+
+    async def track_check(self, file, *, info=None):
+        checks.append(file.path)
+        return await orig_check(self, file, info=info)
+
+    monkeypatch.setattr(FileClient, "get_file", slow_get)
+    monkeypatch.setattr(Client, "_check_unchanged", track_check)
+
+    res = (
+        dc.read_values(file=[f for f in unique for _ in range(8)], session=test_session)
+        .settings(threads=8, cache=True, prefetch=prefetch)
+        .map(data=lambda file: file.read(), output=bytes)
+        .order_by("sys.id")
+        .to_values("data")
+    )
+    assert res == [f"payload-{i}".encode() for i in range(3) for _ in range(8)]
+    assert Counter(fetches) == {f.get_fs_path(): 1 for f in unique}
+    assert Counter(checks) == {f.path: 1 for f in unique}

@@ -1,19 +1,24 @@
 import io
 import pickle
 import tarfile
+import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from cloudpickle import dumps, loads
-from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
+from fsspec.callbacks import DEFAULT_CALLBACK, Callback, TqdmCallback
 from pydantic import BaseModel
 
 import datachain as dc
 from datachain import Generator, Mapper
+from datachain.lib import udf as udf_module
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import ArrowRow, File
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
@@ -24,6 +29,8 @@ from datachain.lib.udf import (
     UDFBase,
     UdfError,
     UdfRunError,
+    _threaded_map,
+    noop,
 )
 from datachain.lib.utils import DataChainError
 from datachain.query import dataset
@@ -470,8 +477,14 @@ def test_teardown_runs_once_and_keeps_process_error(
     assert ("Failed to tear down" in caplog.text) == process_error
 
 
+@pytest.mark.parametrize("threads", [None, 1, 4])
 @pytest.mark.parametrize("verb", list(UDF_CLASSES))
-def test_udf_instance_shared_by_chains(test_session, verb):
+def test_udf_instance_shared_by_chains_runs_on_threads_only_when_set(
+    test_session, monkeypatch, verb, threads
+):
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED", raising=False)
+    caller = threading.get_ident()
+    on_caller = threads in (None, 1)
     process = {
         "map": lambda value: value * 2,
         "batch_map": lambda value: [v * 2 for v in value],
@@ -481,10 +494,13 @@ def test_udf_instance_shared_by_chains(test_session, verb):
 
     class Twice(UDF_CLASSES[verb]):
         def process(self, value):
+            assert (threading.get_ident() == caller) == on_caller
             return process(value)
 
     udf = Twice()
-    chain = dc.read_values(value=[1, 2, 3], session=test_session)
+    chain = dc.read_values(value=[1, 2, 3], session=test_session).settings(
+        parallel=1, threads=threads
+    )
     first = _apply(chain, verb, first=udf)
     second = _apply(chain, verb, second=udf)
     assert sorted(first.to_values("first")) == [2, 4, 6]
@@ -674,6 +690,47 @@ def test_a_prefetched_file_reads_its_cached_copy(test_session, tmp_path):
 
 
 @pytest.mark.parametrize(
+    "threads,settings",
+    [
+        (n, {"prefetch": p, "prefetch_bytes": 1000})
+        for n in (1, 4)
+        for p in (1, 2, 4, AUTO_PREFETCH)
+    ]
+    + [(8, {"prefetch": 1}), (8, {})],
+)
+def test_prefetch_feeds_all_threads_within_the_byte_budget(
+    test_session, tmp_path, monkeypatch, threads, settings
+):
+    fetched, at_barrier = [], []
+    barrier = threading.Barrier(threads, action=lambda: at_barrier.append(len(fetched)))
+    prefetch = File._prefetch
+
+    async def fetch(file, download_cb=None):
+        fetched.append(file.path)
+        return await prefetch(file, download_cb)
+
+    def inspect(file: File) -> str:
+        assert file.size == size
+        barrier.wait(timeout=3)
+        return file.path
+
+    monkeypatch.setattr(File, "_prefetch", fetch)
+    count = 2 * threads if "prefetch_bytes" in settings else threads
+    size = 2000 if "prefetch_bytes" in settings else 4 * AUTO_PREFETCH_BYTES
+    files = _write(tmp_path, *[50] * count)
+    for file in files:
+        file.size = size
+    paths = (
+        dc.read_values(file=files, session=test_session)
+        .settings(threads=threads, **settings)
+        .map(path=inspect)
+        .to_values("path")
+    )
+    assert sorted(paths) == sorted(f.path for f in files)
+    assert at_barrier == list(range(threads, count + 1, threads))
+
+
+@pytest.mark.parametrize(
     "sizes,settings,ahead,listed",
     [
         # prefetch=1 holds 2*1+1 = 3 rows, though the bytes fit more
@@ -774,3 +831,339 @@ def test_prefetch_skips_parent_files_over_max_size(
     assert res == [6]
     shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
     assert not test_session.catalog.cache.contains(shard)
+
+
+def test_threaded_map_bounds_concurrent_calls_and_reports_progress(test_session):
+    caller = threading.get_ident()
+    threads = 10
+    lifecycle, consumed = [], []
+
+    class SlowMap(Mapper):
+        def setup(self):
+            self.barrier = threading.Barrier(threads)
+            lifecycle.append(("setup", threading.get_ident()))
+
+        def process(self, x):
+            self.barrier.wait(timeout=3)
+            time.sleep(0.01)
+            return x * 2
+
+        def teardown(self):
+            lifecycle.append(("teardown", threading.get_ident()))
+
+    def check_progress_thread(*args):
+        assert threading.get_ident() == caller
+
+    def rows():
+        for i in range(100):
+            assert i + 1 - len(consumed) <= 2 * threads
+            yield i, i
+
+    progress = Callback(hooks={"count": check_progress_thread})
+    udf = Mapper._create(
+        get_sign(func=SlowMap(), output={"y": int}), SignalSchema({"x": int})
+    )
+    udf._threads = threads
+    with closing(
+        udf.run(
+            ["sys__id", "x"], rows(), test_session.catalog, False, processed_cb=progress
+        )
+    ) as outputs:
+        start = time.monotonic()
+        consumed.extend(next(outputs))
+        assert time.monotonic() - start < 1
+    assert sorted(consumed) == [(2 * i, i) for i in range(100)]
+    assert progress.value == 100
+    assert lifecycle == [("setup", caller), ("teardown", caller)]
+
+
+@pytest.mark.parametrize("error", [UdfRunError("failed"), UdfError("failed")])
+def test_threaded_failure_while_reading_stops_submissions_and_joins_workers(
+    caplog, mocker, error
+):
+    reading, reported = threading.Event(), threading.Event()
+    started = threading.Barrier(2)
+    workers, released = {}, []
+    submit = mocker.spy(ThreadPoolExecutor, "submit")
+
+    def on_failure(record):
+        if record.exc_info and record.exc_info[1] is error:
+            reported.set()
+        return True
+
+    def rows():
+        for i in range(4):
+            if i == 3:
+                reading.set()
+                assert reported.wait(3)
+            yield (i,), partial(released.append, i)
+
+    def process(i):
+        workers[i] = threading.current_thread()
+        started.wait(timeout=3)
+        if i == 0:
+            assert reading.wait(3)
+            raise error
+        assert reported.wait(3)
+        raise RuntimeError("sibling failed")
+
+    with caplog.filtering(on_failure), pytest.raises(type(error)) as caught:
+        list(_threaded_map(process, rows(), 2, 4))
+    assert caught.value is error
+    assert caplog.messages.count("Threaded UDF call failed") == 1
+    assert submit.call_count == 3
+    assert set(workers) == {0, 1}
+    assert all(not worker.is_alive() for worker in workers.values())
+    assert sorted(released) == list(range(4))
+
+
+def test_interrupted_submit_closes_input_before_cancelling_and_joining(
+    caplog, monkeypatch
+):
+    started = threading.Barrier(3)
+    cancelled, closed = threading.Event(), threading.Event()
+    finished, released = [], []
+    interrupt = KeyboardInterrupt("stop map")
+    submit = ThreadPoolExecutor.submit
+
+    def interrupt_submit(pool, run, row):
+        future = submit(pool, run, row)
+        if row[0] == 3:
+            started.wait(timeout=3)
+            raise interrupt
+        return future
+
+    def release(i):
+        assert closed.is_set()
+        released.append(i)
+        if i == 2:
+            cancelled.set()
+        if i >= 2:
+            raise KeyboardInterrupt("interrupted cleanup")
+        assert i in finished
+
+    def rows():
+        try:
+            for i in range(4):
+                yield (i,), partial(release, i)
+        finally:
+            closed.set()
+
+    def process(i):
+        if i < 2:
+            started.wait(timeout=3)
+            assert cancelled.wait(3)
+        finished.append(i)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", interrupt_submit)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        list(_threaded_map(process, rows(), 2, 4))
+    assert caught.value is interrupt
+    assert "Waiting for running UDF calls" in caplog.text
+    assert sorted(i for i in finished if i != 3) == [0, 1]
+    assert sorted(released) == list(range(4))
+
+
+def _threaded_udf(verb, body, **methods):
+    process = {
+        "map": lambda self, value: body(value),
+        "batch_map": lambda self, value: [body(v) for v in value],
+        "gen": lambda self, value: iter([body(value), -value]),
+        "agg": lambda self, value: [body(value[0])],
+    }[verb]
+    return type("Threaded", (UDF_CLASSES[verb],), {"process": process, **methods})()
+
+
+def _apply_per_row(chain, verb, udf):
+    kwargs = {"batch": 1} if verb == "batch_map" else {}
+    if verb == "agg":
+        kwargs = {"partition_by": "value"}
+    return getattr(chain, verb)(out=udf, output=int, **kwargs)
+
+
+@pytest.mark.parametrize("verb", list(UDF_CLASSES))
+def test_threads_overlap_calls_for_every_udf_type(test_session, monkeypatch, verb):
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED", raising=False)
+    barrier = threading.Barrier(4)
+
+    def body(value):
+        barrier.wait(timeout=3)
+        return value * 10
+
+    chain = dc.read_values(value=list(range(8)), session=test_session)
+    chain = chain.settings(parallel=1, threads=4)
+    res = _apply_per_row(chain, verb, _threaded_udf(verb, body)).to_values("out")
+    expected = [v * 10 for v in range(8)]
+    if verb == "gen":
+        expected += [-v for v in range(8)]
+    assert sorted(res) == sorted(expected)
+
+
+@pytest.mark.parametrize("verb", list(UDF_CLASSES))
+def test_threaded_udf_failure_lets_running_calls_finish_before_teardown(
+    test_session, monkeypatch, verb
+):
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED", raising=False)
+    started = threading.Barrier(2)
+    finished, at_teardown = [], []
+
+    def body(value):
+        started.wait(timeout=3)
+        if value == 1:
+            raise ValueError("failed call")
+        time.sleep(0.1)
+        finished.append(value)
+        return value
+
+    udf = _threaded_udf(
+        verb, body, teardown=lambda self: at_teardown.append(list(finished))
+    )
+    chain = dc.read_values(value=[1, 2], session=test_session)
+    chain = chain.settings(parallel=1, threads=2)
+    with pytest.raises(ValueError, match="failed call"):
+        _apply_per_row(chain, verb, udf).to_values("out")
+    assert at_teardown == [[2]]
+
+
+def test_threaded_gen_closed_early_cancels_queued_and_joins_running_calls(
+    test_session,
+):
+    threads, started, finished, at_teardown = 2, [], [], []
+    second, release = threading.Event(), threading.Event()
+
+    class Slow(Generator):
+        def process(self, x):
+            started.append(x)
+            if x == 1:
+                second.set()
+            assert (release if x else second).wait(3)
+            finished.append(x)
+            yield x
+
+        def teardown(self):
+            at_teardown.append((sorted(started), sorted(finished)))
+
+    udf = Generator._create(
+        get_sign(func=Slow(), output={"y": int}), SignalSchema({"x": int})
+    )
+    udf._threads = threads
+    rows = ((i, i) for i in range(100))
+    outputs = udf.run(["sys__id", "x"], rows, test_session.catalog, False)
+    row_id, part = next(outputs)
+    assert (row_id, list(part)) == (0, [(0,)])
+    threading.Timer(0.2, release.set).start()
+    outputs.close()
+    assert release.is_set()
+    ((started_ids, finished_ids),) = at_teardown
+    assert started_ids == finished_ids
+    assert started_ids[:2] == [0, 1]
+    assert len(started_ids) <= threads + 1
+
+
+def test_threaded_batch_map_keeps_results_with_their_batch(test_session, monkeypatch):
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED", raising=False)
+
+    def double(value: list[int]) -> list[int]:
+        time.sleep(0.01 * (len(value) + value[0] % 3))
+        return [v * 2 for v in value]
+
+    def triple(value: list[int]) -> Iterator[int]:
+        yield from (v * 3 for v in value)
+
+    res = (
+        dc.read_values(value=list(range(50)), session=test_session)
+        .settings(parallel=1, threads=4)
+        .batch_map(doubled=double, tripled=triple, batch=3)
+        .to_list("value", "doubled", "tripled")
+    )
+    assert sorted(res) == [(v, 2 * v, 3 * v) for v in range(50)]
+
+
+def _udf_threads(chain):
+    return [
+        step.udf.inner._threads
+        for step in chain._query.steps
+        if isinstance(step, dataset.UDFStep)
+    ]
+
+
+def test_readers_ignore_threads(test_session, tmp_path, mocker):
+    threaded = mocker.spy(udf_module, "_threaded_map")
+    pq.write_table(pa.table({"a": [1, 2]}), tmp_path / "t.parquet")
+    (tmp_path / "t.csv").write_text("a\n1\n2\n")
+    (tmp_path / "t.json").write_text('[{"a": 1}, {"a": 2}]')
+    settings = {"threads": 4, "parallel": 1}
+    opts = {"session": test_session, "settings": settings}
+
+    chains = [
+        dc.read_values(a=[1, 2], **opts),
+        dc.read_parquet(str(tmp_path / "t.parquet"), **opts),
+        dc.read_csv(str(tmp_path / "t.csv"), **opts),
+        dc.read_json(str(tmp_path / "t.json"), column="j", **opts),
+        dc.read_values(j=['{"a": 1}'], **opts).explode("j", column="x"),
+        dc.read_webdataset(tmp_path.as_uri(), **opts),
+        dc.read_mcap(tmp_path.as_uri(), **opts),
+        dc.read_zarr(tmp_path.as_uri(), **opts),
+    ]
+    assert all(set(_udf_threads(chain)) == {1} for chain in chains)
+    for chain, column in zip(chains[:5], ["a", "a", "a", "j.a", "x.a"], strict=True):
+        assert chain.to_values(column)
+    assert threaded.call_count == 0
+
+    chain = dc.read_values(a=[1, 2], **opts).map(b=lambda a: a + 1, output=int)
+    assert _udf_threads(chain) == [1, 4]
+    assert sorted(chain.to_values("b")) == [2, 3]
+    assert threaded.call_count == 1
+
+
+def test_threaded_map_releases_a_row_after_its_result_is_consumed():
+    released = []
+    rows = (((i,), partial(released.append, i)) for i in range(3))
+    results = _threaded_map(lambda i: i * 2, rows, 2, 4)
+    first = next(results)
+    assert released == []
+    assert sorted([first, *results]) == [(0, 0), (1, 2), (2, 4)]
+    assert sorted(released) == [0, 1, 2]
+
+
+def test_threaded_map_starts_no_queued_call_once_closing():
+    started, all_submitted, release = [], threading.Event(), threading.Event()
+
+    def rows():
+        try:
+            for i in range(10):
+                if i == 3:
+                    all_submitted.set()
+                yield (i,), noop
+        finally:
+            release.set()
+            time.sleep(0.2)
+
+    def process(i):
+        started.append(i)
+        assert (release if i else all_submitted).wait(3)
+        return i
+
+    results = _threaded_map(process, rows(), 1, 4)
+    assert next(results) == (0, 0)
+    results.close()
+    assert started == [0, 1]
+
+
+def test_unthreaded_gen_streams_each_output_before_the_next(test_session):
+    taken = []
+
+    class Stream(Generator):
+        def process(self, x):
+            yield x
+            assert taken == [(x,)]
+            yield -x
+
+    udf = Generator._create(
+        get_sign(func=Stream(), output={"y": int}), SignalSchema({"x": int})
+    )
+    outputs = udf.run(["sys__id", "x"], iter([(1, 1)]), test_session.catalog, False)
+    _, part = next(outputs)
+    for row in part:
+        taken.append(row)  # noqa: PERF402
+    assert taken == [(1,), (-1,)]

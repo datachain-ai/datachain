@@ -585,7 +585,10 @@ def test_delta_retry_update_after_source_schema_change_raises_schema_drift(
     assert "new columns detected: extra" in msg
 
 
-def test_storage_delta_replay_regenerates_system_columns(test_session, tmp_dir):
+@pytest.mark.parametrize("threads", [None, 4])
+def test_storage_delta_replay_regenerates_system_columns(
+    test_session, tmp_dir, threads
+):
     data_dir = tmp_dir / f"regen_storage_{uuid.uuid4().hex[:8]}"
     data_dir.mkdir()
     storage_uri = data_dir.as_uri()
@@ -616,7 +619,8 @@ def test_storage_delta_replay_regenerates_system_columns(test_session, tmp_dir):
 
         chain = dc.read_storage(storage_uri, **read_kwargs)
         return (
-            chain.mutate(num=1)
+            chain.settings(threads=threads)
+            .mutate(num=1)
             .select_except("num")
             .map(measurement_id=get_measurement_id)
             .map(err=lambda file: "")
@@ -633,9 +637,11 @@ def test_storage_delta_replay_regenerates_system_columns(test_session, tmp_dir):
 
     build_chain(delta=True).save(result_name)
 
-    assert set(
-        dc.read_dataset(result_name, session=test_session).to_values("measurement_id")
-    ) == {1, 2, 3}
+    assert sorted(
+        dc.read_dataset(result_name, session=test_session).to_list(
+            "measurement_id", "double"
+        )
+    ) == [(1, 2), (2, 4), (3, 6)]
 
 
 def test_delta_update_from_storage(test_session, tmp_dir, tmp_path):
@@ -736,9 +742,10 @@ def test_delta_update_from_storage(test_session, tmp_dir, tmp_path):
     ).to_values("file.etag")[0] > etags[6]
 
 
+@pytest.mark.parametrize("threads", [None, 4])
 @pytest.mark.parametrize("explicit_key", [False, True])
 def test_delta_update_from_storage_after_overwrite_delete_and_add(
-    test_session, tmp_path, explicit_key
+    test_session, tmp_path, explicit_key, threads
 ):
     data_dir = tmp_path / "refresh"
     data_dir.mkdir()
@@ -768,8 +775,10 @@ def test_delta_update_from_storage_after_overwrite_delete_and_add(
             session=test_session,
             **kwargs,
         )
-        return chain.gen(generate, output={"file": File, "value": int}).filter(
-            C.value < 4
+        return (
+            chain.settings(threads=threads)
+            .gen(generate, output={"file": File, "value": int})
+            .filter(C.value < 4)
         )
 
     def rows(chain):
@@ -1257,7 +1266,8 @@ def test_delta_rejects_chain_that_changes_the_key(test_session, operation):
     )
 
 
-def test_delta_gen_reports_the_key_column_that_changed(test_session):
+@pytest.mark.parametrize("threads", [None, 4])
+def test_delta_gen_reports_the_key_column_that_changed(test_session, threads):
     def generate(id, ts):
         yield id, ts + 1
 
@@ -1267,7 +1277,8 @@ def test_delta_gen_reports_the_key_column_that_changed(test_session):
         delta=True,
         delta_on=["id", "ts"],
         session=test_session,
-    ).gen(generate, output={"id": int, "ts": int})
+    )
+    chain = chain.settings(threads=threads).gen(generate, output={"id": int, "ts": int})
 
     with pytest.raises(DataChainParamsError, match="change delta key 'ts'"):
         chain.save("composite_key_result")

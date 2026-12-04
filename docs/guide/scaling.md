@@ -21,6 +21,8 @@ chain = (
 )
 ```
 
+`settings(threads=N)` runs N UDF calls at once in each process (rows in `map()` and `gen()`, batches in `batch_map()`, partitions in `agg()`), for I/O-bound UDFs that read part of a file or call an API (`prefetch=0`). Threads share the UDF and its `setup()` state, which must be safe for concurrent use. With `threads>1`, `gen()` holds one input's outputs in memory per thread.
+
 ## Distributed Execution
 
 `settings(workers=K)` spreads work across K machines via Studio's BYOC model (10-300 machine Kubernetes clusters). Processes and workers compose: `parallel=8, workers=50` means 8 processes on each of 50 machines.

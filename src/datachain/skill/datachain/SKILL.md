@@ -122,6 +122,8 @@ print(
 )
 ```
 
+More I/O in flight: `threads=N` runs up to N UDF calls at once inside each process (rows in `map`/`gen`, batches in `batch_map`, partitions in `agg`), e.g. `.settings(parallel=4, threads=16, prefetch=0)`. It pays off for uncached I/O per call (`prefetch=0`, `cache=False`: header or range reads, API calls); CPU-bound UDFs scale with `parallel`, not threads. Threads share the UDF instance and its `setup()` state, which must be safe for concurrent use; give blocking calls a timeout. With threads, `gen` holds one input's outputs in memory per thread.
+
 Images: `type="image"` (does not filter by extension - add a glob like `images/*.jpg`), `def info(file: dc.ImageFile) -> dc.Image: return file.get_info()` (width, height, format).
 Audio: `type="audio"`, `dc.AudioFile` -> `dc.Audio` (duration, sample_rate, channels).
 

@@ -493,3 +493,20 @@ def test_settings_positional_arguments_preserve_order():
         4,
         8,
     )
+
+
+@pytest.mark.parametrize("value", [0, -1, False, True, "4", 1.5])
+def test_threads_requires_a_positive_int(value):
+    with pytest.raises(SettingsError, match="threads"):
+        Settings(threads=value)
+
+
+def test_threads_merge_without_query_kwargs():
+    settings = Settings()
+    assert settings.threads is None
+    settings.add(Settings(threads=4))
+    settings.add(Settings())
+    assert settings.threads == 4
+    assert "threads" not in settings.to_dict()
+    settings.add(Settings(threads=1))
+    assert settings.threads == 1

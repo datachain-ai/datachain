@@ -95,4 +95,8 @@ def read_json(
     # JSON is parsed whole, so only JSONL with nrows reads part of a file.
     partial = nrows and format == "jsonl"
     max_size = PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None
-    return chain.gen(params={"file": File}, **{column: _ReadJson(parse, max_size)})  # type: ignore[arg-type]
+    return chain._gen(
+        None,
+        {"file": File},  # type: ignore[arg-type]
+        signal_map={column: _ReadJson(parse, max_size)},  # type: ignore[dict-item]
+    )

@@ -272,6 +272,7 @@ def test_get_file_key_and_version(char):
 
 def test_put_in_cache_pinned_version_still_checks_etag():
     client, _, bc = _make_client_sdk()
+    client.cache.contains.return_value = False
     file = File(
         source="az://mycontainer", path="blob.txt", version=_VER, etag="stale-etag"
     )

@@ -76,4 +76,4 @@ def read_zarr(
     file_name = unique_name("file", [column])
     if file_name != "file":
         chain = chain.mutate(**{file_name: C("file")})
-    return chain.map(file_to_store, params=file_name, output={column: ZarrStore})
+    return chain._map(file_to_store, file_name, {column: ZarrStore}, {})
