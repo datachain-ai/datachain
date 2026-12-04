@@ -715,6 +715,27 @@ def test_read_records_with_pre_flattened_data(test_session):
     assert people[2].city == "SF"
 
 
+def test_read_records_mixed_flatten_plan_per_call(test_session, mocker):
+    spy = mocker.spy(SignalSchema, "db_signals")
+    p1 = Person(name="Alice", age=30, city="NYC")
+    p2 = Person(name="Bob", age=25, city="LA")
+    flat = {"id": 2, "person__name": "Bob", "person__age": 25, "person__city": "LA"}
+    rows = [
+        {"id": 1, "person": p1, "tag": 7},
+        {**flat, "tag__str": "hi"},
+        {"id": 3, "person": p2, "tag": None},
+        {**flat, "id": 4, "tag": "ok"},
+    ]
+    schema = {"id": int, "person": Person, "tag": int | str | None}
+    ds = dc.read_records(rows, schema=schema, session=test_session)
+    named = [c.kwargs["name"] for c in spy.call_args_list if "name" in c.kwargs]
+    assert sorted(named) == ["person", "tag"]
+    got = ds.order_by("id").to_list("id", "person", "tag")
+    assert got == [(1, p1, 7), (2, p2, "hi"), (3, p2, None), (4, p2, "ok")]
+    ds = dc.read_records([{"person": 5}], schema={"person": int}, session=test_session)
+    assert ds.to_values("person") == [5]
+
+
 def test_empty_chain_skip_udf_run(test_session):
     # Test that UDF is not called for empty chain
     with patch.object(UDFAdapter, "run") as mock_udf_run:
@@ -2063,6 +2084,16 @@ def test_persist_restores_sys_signals_after_merge(test_session):
     sys_schema = persisted.signals_schema.resolve("sys.id", "sys.rand").values
     assert sys_schema["sys.id"] is int
     assert sys_schema["sys.rand"] is int
+
+
+def test_persist_in_non_default_project(test_session):
+    persisted = (
+        dc.read_values(num=[1, 2], session=test_session)
+        .settings(project="numbers")
+        .persist()
+    )
+    assert persisted.dataset.project.name == "numbers"
+    assert sorted(persisted.to_values("num")) == [1, 2]
 
 
 def test_shuffle_after_merge(test_session):
