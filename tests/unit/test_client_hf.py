@@ -4,7 +4,7 @@ import importlib
 import json
 import pickle
 import re
-import sys
+import threading
 import time
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -22,7 +22,7 @@ from huggingface_hub.utils import _http, get_session
 from datachain.asyn import get_loop
 from datachain.cache import Cache
 from datachain.client.hf import HfClient
-from datachain.client.hf_file_system import PinnedHfFileSystem
+from datachain.client.hf_file_system import PinnedHfFileSystem, TreeListing
 from datachain.lib.file import File
 
 if TYPE_CHECKING:
@@ -103,6 +103,8 @@ class FakeHub:
     def _tree(self, request, files: dict[str, bytes], folder: str, sha: str = ""):
         recursive = request.url.params.get("recursive") in ("true", "True")
         prefix, names = f"{folder}/" if folder else "", set[str]()
+        if recursive and not sha:  # a bucket lists by key prefix, not by folder
+            names = {f for f in files if f.startswith(folder)}
         for f in files:
             if f.startswith(prefix):
                 parts = f[len(prefix) :].split("/")
@@ -255,19 +257,6 @@ def test_info_to_file_requires_last_commit_metadata():
             },
             "path/to/file.parquet",
         )
-
-
-def test_ls_dir_requests_expanded_info():
-    cache = Mock(spec=Cache)
-    client = HfClient("datasets/org/repo", {}, cache)
-    client._fs = Mock()
-    client._fs._ls = AsyncMock(return_value=[])
-
-    sync(get_loop(), client.ls_dir, "datasets/org/repo/path")
-
-    client._fs._ls.assert_awaited_once_with(
-        "datasets/org/repo/path", detail=True, expand_info=True
-    )
 
 
 def test_get_file_info_requests_expanded_info():
@@ -501,10 +490,6 @@ def test_unpinned_paths_use_sdk_repo_type(catalog, hub, path):
     resolved = client.fs.sync_fs.resolve_path(path)
     assert resolved.repo_id == "org/repo"
     assert resolved.path_in_repo == "a.txt"
-    if not path.startswith("datasets/"):
-        rel = client.rel_path(resolved.unresolve())
-        client.validate_file_path(rel)
-        assert rel == "repo/a.txt"
 
 
 def test_special_ref_path_matches_sdk_parsing(client, hub):
@@ -543,15 +528,15 @@ def test_recursive_listing_keeps_each_files_last_commit(client, hub):
     assert len([r for r in hub.requests if "/tree/" in r]) == 1
 
 
-def test_recursive_listing_of_a_single_file(client, hub):
-    assert _listing(client, "org/repo@main/a.txt") == [
-        [("org/repo@main/a.txt", 6, "blob-bbbb-a.txt", NEW)]
-    ]
+@pytest.mark.parametrize("path", ["org/repo@main/a.txt", "org/repo@main/a.txt/"])
+def test_listing_a_file_lists_nothing(client, hub, path):
+    assert _listing(client, path) == []
 
 
-def test_recursive_listing_of_a_missing_path(client, hub):
-    with pytest.raises(FileNotFoundError):
-        _listing(client, "org/repo@main/missing")
+@pytest.mark.parametrize("path", ["missing", "missing/sub"])
+def test_recursive_listing_of_a_missing_path(client, hub, path):
+    with pytest.raises(FileNotFoundError, match=f"repo@main/{path}$"):
+        _listing(client, f"org/repo@main/{path}")
 
 
 def test_recursive_listing_follows_the_hubs_pages(client, hub):
@@ -564,6 +549,33 @@ def test_recursive_listing_follows_the_hubs_pages(client, hub):
     assert len([r for r in hub.requests if "/tree/" in r]) > 1
 
 
+def test_a_large_tree_splits_into_its_folders(client, hub):
+    files = {f"d{d}/{i:03}.txt": b"x" for d in range(3) for i in range(120)}
+    hub.commit(NEW, files | {"a.txt": b"a"}, "main")
+    hub.page_size = TreeListing.PAGE
+
+    rows = [row[0] for page in _listing(client, "org/repo") for row in page]
+
+    assert sorted(rows) == sorted(f"org/repo/{f}" for f in [*files, "a.txt"])
+    trees = {r.rpartition("/tree/main")[2] for r in hub.requests if "/tree/" in r}
+    assert trees == {"", "/d0", "/d1", "/d2"}
+
+
+def test_a_tree_listing_reads_ahead_a_bounded_number_of_pages(client, hub):
+    hub.commit(NEW, {f"data/{i:04}.txt": b"x" for i in range(5000)}, "main")
+    hub.page_size = TreeListing.PAGE  # 100 pages
+    fs = client.fs.sync_fs
+    resolved = fs.resolve_path("datasets/org/repo/data")
+    listing = TreeListing(fs._api, resolved).batches()
+    hub.requests.clear()
+
+    assert len(next(listing)) == TreeListing.HELD_PAGES * TreeListing.PAGE
+    time.sleep(0.2)  # the listing fills its queue meanwhile
+    listing.close()
+
+    assert len([r for r in hub.requests if "/tree/" in r]) < 50
+
+
 def test_each_listing_reads_the_hubs_current_tree(client, hub):
     def etags():
         return [row[2] for page in _listing(client, "org/repo") for row in page]
@@ -572,10 +584,8 @@ def test_each_listing_reads_the_hubs_current_tree(client, hub):
     hub.commit("c" * 40, {"a.txt": b"newest"}, "main")
     assert etags() == ["blob-cccc-a.txt"]
     assert etags() == ["blob-cccc-a.txt"]
-    # a lookup after the scans reads the last one, cached once
     file = client.get_file_info("org/repo/a.txt")
     assert (file.etag, file.version) == ("blob-cccc-a.txt", "c" * 40)
-    assert len(client.fs.sync_fs.dircache["datasets/org/repo"]) == 1
 
 
 def test_recursive_listing_of_a_bucket_skips_siblings(catalog, hub):
@@ -600,9 +610,22 @@ def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub):
     assert sync(get_loop(), cancel_after_first_page) == ["org/repo/a.txt"]
 
 
-def test_a_cancelled_listing_frees_its_thread(client, hub):
+def test_a_cancelled_listing_frees_its_thread(client, hub, monkeypatch):
     hub.commit(NEW, {f"{i:02}.txt": b"x" for i in range(50)}, "main")
     client.LIST_PAGE_SIZE = 1  # more pages than the listing queue holds
+    returned = threading.Event()
+    to_thread = asyncio.to_thread
+
+    async def tracked(func, *args):
+        def run():
+            try:
+                return func(*args)
+            finally:
+                returned.set()
+
+        return await to_thread(run)
+
+    monkeypatch.setattr(asyncio, "to_thread", tracked)
 
     async def first_page():
         async with aclosing(client.scandir("org/repo")) as pages:
@@ -610,21 +633,32 @@ def test_a_cancelled_listing_frees_its_thread(client, hub):
                 await asyncio.sleep(0.3)  # the listing fills the queue meanwhile
                 return [row.path for row in page]
 
-    def listing_threads():
-        frames = sys._current_frames().values()
-        return [f for f in frames if any(c.co_name == "_list" for c in _codes(f))]
-
     assert sync(get_loop(), first_page) == ["org/repo/00.txt"]
-    deadline = time.monotonic() + 5
-    while listing_threads() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not listing_threads()
+    assert returned.wait(5)
 
 
-def _codes(frame):
-    while frame is not None:
-        yield frame.f_code
-        frame = frame.f_back
+def test_a_cancelled_listing_stops_reading_the_hub(client, hub):
+    hub.commit(NEW, {f"{i:05}.txt": b"x" for i in range(10_000)}, "main")
+    hub.page_size = TreeListing.PAGE  # 200 pages
+
+    async def first_page():
+        async with aclosing(client.scandir("org/repo")) as pages:
+            async for page in pages:
+                return len(page)
+
+    assert sync(get_loop(), first_page)
+    time.sleep(1)  # the listing thread notices the cancel meanwhile
+    assert len([r for r in hub.requests if "/tree/" in r]) < 100
+
+
+def test_recursive_listing_rows_carry_source_and_commit_date(client, hub):
+    async def rows():
+        return [row async for page in client.scandir("org/repo") for row in page]
+
+    [row] = sync(get_loop(), rows)
+
+    assert row.source == "hf://datasets"
+    assert row.last_modified == datetime(2024, 10, 12, tzinfo=UTC)
 
 
 def test_listing_an_empty_repository(client, hub):
@@ -632,10 +666,10 @@ def test_listing_an_empty_repository(client, hub):
     assert _listing(client, "org/repo") == []
 
 
-def test_listing_a_file_with_an_at_sign_in_its_name(client, hub):
-    hub.commit(NEW, {"a@b.txt": b"x"}, "main")
-    assert _listing(client, "org/repo/a@b.txt") == [
-        [("org/repo/a@b.txt", 1, "blob-bbbb-a@b.txt", NEW)]
+def test_listing_a_folder_with_an_at_sign_in_its_name(client, hub):
+    hub.commit(NEW, {"a@b/c.txt": b"x"}, "main")
+    assert _listing(client, "org/repo/a@b") == [
+        [("org/repo/a@b/c.txt", 1, "blob-bbbb-a@b/c.txt", NEW)]
     ]
 
 

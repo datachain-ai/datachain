@@ -1,9 +1,9 @@
 import asyncio
 import functools
-import posixpath
 import re
 import threading
 from collections.abc import Callable
+from contextlib import closing
 from typing import Any
 
 from datachain.lib.file import File, FileRow
@@ -96,9 +96,6 @@ class HfClient(Client):
             "expand_info": True,
         }
 
-    def _ls_dir_kwargs(self) -> dict[str, Any]:
-        return {"expand_info": True}
-
     async def _fetch_default(
         self, start_prefix: str, result_queue: ResultQueue
     ) -> None:
@@ -128,6 +125,10 @@ class HfClient(Client):
         emit: Callable[[list[FileRow]], None],
         stop: threading.Event,
     ) -> None:
+        from huggingface_hub.utils import EntryNotFoundError
+
+        from .hf_file_system import TreeListing
+
         prefix = prefix.strip("/")
         path = f"{self.name}/{prefix}".rstrip("/")
         fs = self.fs.sync_fs
@@ -136,47 +137,43 @@ class HfClient(Client):
         path = resolved.unresolve()
         under = f"{path}/"
         base = f"{prefix}/" if prefix else ""
-        expand = {"expand_info": True} if repository else {}
-        # fresh: the SDK caches trees, and a branch or a bucket changes
-        fs.forget_tree(path)
-        found = fs.find(path, detail=True, refresh=True, **expand)
         page: list[FileRow] = []
         matched = False
-        for name, info in found.items():
-            if stop.is_set():
-                return
-            if name == path:
-                info = fs.info(name, refresh=True, **expand)
-                relative = prefix
-            elif name.startswith(under):
-                relative = base + name[len(under) :]
-            else:
-                continue
-            matched = True
-            size, etag, version, last_modified = self._entry_metadata(
-                info, repository=repository
-            )
-            metadata = {
-                **({"version": version} if version else {}),
-                **({"last_modified": last_modified} if last_modified else {}),
-            }
-            page.append(
-                FileRow(
-                    self.uri,
-                    relative,
-                    size,
-                    etag=etag,
-                    **metadata,
-                )
-            )
-            if len(page) >= self.LIST_PAGE_SIZE:
-                emit(page)
-                page = []
+        try:
+            with closing(TreeListing(fs._api, resolved).batches()) as batches:
+                for batch in batches:
+                    for entry in batch:
+                        if stop.is_set():
+                            return
+                        name = f"{resolved.root}/{entry.path}"
+                        if not name.startswith(under):  # a bucket lists by prefix
+                            continue
+                        matched = True
+                        relative = base + name[len(under) :]
+                        page.append(self._row(relative, vars(entry), repository))
+                        if len(page) >= self.LIST_PAGE_SIZE:
+                            emit(page)
+                            page = []
+        except EntryNotFoundError:  # a repository file, or nothing
+            pass
         if not matched:
-            fs.info(path, refresh=True)
+            try:
+                fs.info(path, refresh=True)  # a file lists nothing
+            except FileNotFoundError:  # huggingface_hub 1.x names a missing parent
+                raise FileNotFoundError(path) from None
             return
         if page:
             emit(page)
+
+    def _row(self, path: str, info: dict[str, Any], repository: bool) -> FileRow:
+        size, etag, version, last_modified = self._entry_metadata(
+            info, repository=repository
+        )
+        metadata: dict[str, Any] = {
+            **({"version": version} if version else {}),
+            **({"last_modified": last_modified} if last_modified else {}),
+        }
+        return FileRow(self.uri, path, size, etag=etag, **metadata)
 
     def _open_remote(self, file: "File", block_size: int | None = None):
         self.check_unchanged(file)
@@ -242,6 +239,3 @@ class HfClient(Client):
             version=version,
             **({"last_modified": last_modified} if last_modified else {}),
         )
-
-    def rel_path(self, path):
-        return posixpath.relpath(path, self.name)
