@@ -455,6 +455,10 @@ dc.read_csv("s3://bucket/data.csv")
 dc.read_json("s3://bucket/ann.json", jmespath="images")
 dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
+# a row per MCAP file; duration=10: a row per 10 s window
+dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
+# LeRobot v3: a row per episode, a VideoFragment per camera
+dc.read_lerobot("s3://bucket/dataset/")
 dc.read_pandas(df)
 dc.read_values(scores=[1.2, 3.4])
 dc.read_records([{"a": 1}], schema={"a": int})
