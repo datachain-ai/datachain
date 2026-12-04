@@ -7,13 +7,15 @@ from datetime import timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 from aiohttp import web
 from dateutil.parser import isoparse
 from fsspec.asyn import sync
 from fsspec.callbacks import DEFAULT_CALLBACK
+from gcsfs import extended_gcsfs
 from gcsfs.core import GCSFile
-from gcsfs.extended_gcsfs import BucketType
+from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
@@ -306,6 +308,7 @@ class _Recording(dict):
 
 _PLAIN = b"hello world " * 400
 _GZIPPED = gzip.compress(_PLAIN)
+_MEDIA_HEADERS = {"ETag": '"e1"'}
 
 
 @pytest.fixture
@@ -327,14 +330,21 @@ def gcs_stub_url():
     async def media(request):
         if "gzip" not in request.headers.get("Accept-Encoding", ""):
             return web.Response(body=_PLAIN)
+        if request.query.get("generation") == "400":
+            error = {"error": {"message": "invalid argument"}}
+            return web.json_response(error, status=400)
+        headers = {"Content-Encoding": "gzip", "x-goog-generation": _VER}
+        headers.update(_MEDIA_HEADERS)
         start, end = 0, len(_GZIPPED) - 1
-        if rng := request.headers.get("Range"):
+        rng = headers.get("Accept-Ranges") != "none" and request.headers.get("Range")
+        if rng:
             first, last = rng.removeprefix("bytes=").split("-")
             start, end = int(first), int(last or end)
+            headers["Content-Range"] = f"bytes {start}-{end}/{len(_GZIPPED)}"
         return web.Response(
             status=206 if rng else 200,
             body=_GZIPPED[start : end + 1],
-            headers={"Content-Encoding": "gzip"},
+            headers={k: v for k, v in headers.items() if v},
         )
 
     app = web.Application()
@@ -358,10 +368,12 @@ def gcs_stub_url():
 
 @pytest.fixture
 def stub_client(request, gcs_stub_url, tmp_path, mocker):
-    mocker.patch(
-        "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_type",
-        AsyncMock(return_value=BucketType.UNKNOWN),
-    )
+    if hasattr(ExtendedGcsFileSystem, "_get_bucket_type"):
+        mocker.patch.object(
+            ExtendedGcsFileSystem,
+            "_get_bucket_type",
+            AsyncMock(return_value=extended_gcsfs.BucketType.UNKNOWN),
+        )
     client = GCSClient(
         "b",
         {
@@ -380,6 +392,20 @@ def stub_client(request, gcs_stub_url, tmp_path, mocker):
 _STUB_FILE = File(
     source="gs://b", path="data.txt", version=_VER, etag="e1", size=len(_GZIPPED)
 )
+
+
+@pytest.fixture
+def stub_file(stub_client, mocker):
+    def stub_file(**fields):
+        file = _STUB_FILE.model_copy(update=fields)
+        file._set_stream(mocker.Mock(get_client=lambda source: stub_client))
+        return file
+
+    return stub_file
+
+
+def _is_media(call):
+    return "/download/" in str(call.args[2])
 
 
 @pytest.mark.parametrize(
@@ -406,6 +432,194 @@ def test_uncached_read_of_gzip_encoded_object_keeps_stored_bytes(stub_client, of
         data = f.read()
 
     assert data == _GZIPPED[offset:]
+
+
+@pytest.mark.parametrize("length", [-1, 16])
+def test_checked_read_of_gzip_encoded_object_keeps_stored_bytes(stub_client, length):
+    end = len(_GZIPPED) if length < 0 else length
+
+    assert stub_client.read_checked(_STUB_FILE, length) == _GZIPPED[:end]
+
+
+@pytest.mark.parametrize(
+    "version,error",
+    [
+        ("notnumeric", None),  # no generation to gcsfs, which reads it
+        ("999", (OSError, f"unexpected response .* version '{_VER}'")),
+        ("400", (ValueError, "Bad Request")),
+    ],
+)
+def test_checked_read_of_a_version_the_server_does_not_answer_for(
+    stub_client, version, error
+):
+    file = _STUB_FILE.model_copy(update={"version": version})
+
+    if error is None:
+        assert stub_client.read_checked(file, 2) is None
+        return
+    with pytest.raises(error[0], match=error[1]):
+        stub_client.read_checked(file, 2)
+
+
+@pytest.mark.parametrize(
+    "etag,checked", [('"e1"', True), ("e1", True), ('W/"e1"', False), (None, False)]
+)
+def test_read_of_no_generation_is_left_to_gcsfs_without_the_etag_of_the_response(
+    stub_client, stub_file, monkeypatch, mocker, etag, checked
+):
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", etag)
+    file = stub_file(version="")
+    requests = mocker.spy(aiohttp.ClientSession, "_request")
+
+    assert file.read_bytes(2) == _GZIPPED[:2]
+
+    sent = [_is_media(call) for call in requests.call_args_list]
+    assert sent[0]
+    assert sent.count(True) == (1 if checked else 2)
+    assert file.read() == _GZIPPED
+    assert stub_client.read_checked(file) == (_GZIPPED if checked else None)
+
+
+_STORED_GZIP = {"x-goog-stored-content-encoding": "GZIP"}
+_DECODED = {**_STORED_GZIP, "Content-Encoding": None, "Accept-Ranges": "none"}
+
+
+@pytest.mark.parametrize(
+    "headers,checked",
+    [
+        (_STORED_GZIP, [-1, 16]),
+        ({**_STORED_GZIP, "Accept-Ranges": "none"}, [-1]),
+        (_DECODED, []),
+        ({**_DECODED, "Content-Encoding": "identity"}, []),
+        ({"x-goog-stored-content-encoding": "identity"}, []),
+    ],
+    ids=["stored", "range_ignored", "decoded", "identity", "encoded"],
+)
+@pytest.mark.parametrize("version", [_VER, ""])
+@pytest.mark.parametrize("length", [-1, 16])
+def test_read_of_an_object_that_gcs_does_not_serve_as_stored_is_left_to_gcsfs(
+    stub_client, stub_file, monkeypatch, mocker, headers, checked, version, length
+):
+    for name, value in headers.items():
+        monkeypatch.setitem(_MEDIA_HEADERS, name, value)
+    file = stub_file(version=version)
+    with stub_client.open_object(file, use_cache=False, block_size=16) as stream:
+        native = stream.read(length)
+    requests = mocker.spy(aiohttp.ClientSession, "_request")
+
+    assert file.read_bytes(length) == native
+
+    sent = [_is_media(call) for call in requests.call_args_list]
+    assert sent[:2] == ([True] if length in checked else [True, False])
+    assert (stub_client.read_checked(file, length) is None) == (length not in checked)
+
+
+@pytest.mark.parametrize(
+    "stub_client", [{"headers": {"range": "bytes=0-"}}], indirect=True
+)
+def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(stub_client):
+    assert stub_client.read_checked(_STUB_FILE) is None
+
+
+@pytest.mark.parametrize(
+    "kind,learned,checked",
+    [
+        ("NON_HIERARCHICAL", False, True),
+        ("HIERARCHICAL", False, True),
+        ("UNKNOWN", False, True),
+        ("ZONAL_HIERARCHICAL", False, False),
+        ("NON_HIERARCHICAL", True, True),
+        ("ZONAL_HIERARCHICAL", True, False),
+    ],
+)
+def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
+    monkeypatch, mocker, gcs_stub_url, tmp_path, kind, learned, checked
+):
+    if not hasattr(extended_gcsfs, "BucketType"):
+        pytest.skip("Legacy bucket-type cache")
+    bucket_type = extended_gcsfs.BucketType[kind]
+    lookups = []
+
+    async def get_bucket_type(self, bucket):
+        lookups.append(bucket)
+        await asyncio.sleep(0)
+        return bucket_type
+
+    monkeypatch.setattr(ExtendedGcsFileSystem, "_get_bucket_type", get_bucket_type)
+    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    config = {"endpoint_url": gcs_stub_url, "token": "anon", "skip_instance_cache": 1}
+    client = GCSClient("b", config, Cache(str(tmp_path / "c"), str(tmp_path / "t")))
+    fs = client.fs
+    if learned:
+        fs._storage_layout_cache["b"] = bucket_type
+    requests = mocker.spy(aiohttp.ClientSession, "_request")
+
+    try:
+        data = [client.read_checked(_STUB_FILE) for _ in range(3)]
+    finally:
+        if fs._session is not None:
+            sync(fs.loop, fs._session.close)
+
+    assert data == [_GZIPPED if checked else None] * 3
+    assert lookups == ([] if learned else ["b"])
+    kept = vars(fs).get("_datachain_unknown_buckets", {})
+    assert set(kept) == ({"b"} if kind == "UNKNOWN" else set())
+    assert requests.call_count == (3 if checked else 0)
+
+
+@pytest.mark.parametrize(
+    "size,length,checked",
+    [
+        (20 << 20, -1, False),
+        (10 << 20, -1, False),
+        ((10 << 20) - 1, -1, True),
+        (20 << 20, 10 << 20, False),
+        (20 << 20, 16, True),
+    ],
+)
+def test_read_that_gcsfs_splits_into_parallel_ranges_is_left_to_it(
+    stub_client, size, length, checked
+):
+    file = _STUB_FILE.model_copy(update={"size": size, "version": ""})
+    expected = _GZIPPED[:length] if length > 0 else _GZIPPED
+
+    assert stub_client.read_checked(file, length) == (expected if checked else None)
+
+
+@pytest.mark.skipif(
+    not hasattr(extended_gcsfs, "BucketType"), reason="Legacy bucket-type cache"
+)
+def test_unknown_bucket_type_is_rechecked_after_five_minutes(stub_client, monkeypatch):
+    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    now = [0]
+    monkeypatch.setattr("datachain.client.gcs.monotonic", lambda: now[0])
+    fs = stub_client.fs
+
+    assert not sync(fs.loop, stub_client._is_zonal, "b")
+    assert not sync(fs.loop, stub_client._is_zonal, "b")
+    fs._get_bucket_type.assert_awaited_once()
+
+    fs._get_bucket_type.return_value = extended_gcsfs.BucketType.ZONAL_HIERARCHICAL
+    now[0] = 301
+    assert sync(fs.loop, stub_client._is_zonal, "b")
+    assert fs._get_bucket_type.await_count == 2
+
+
+@pytest.mark.skipif(
+    not hasattr(extended_gcsfs, "BucketType"), reason="Legacy bucket-type cache"
+)
+def test_failed_bucket_type_lookup_can_be_retried(stub_client, monkeypatch):
+    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    fs = stub_client.fs
+    fs._get_bucket_type.side_effect = [
+        RuntimeError("lookup failed"),
+        extended_gcsfs.BucketType.UNKNOWN,
+    ]
+
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        sync(fs.loop, stub_client._is_zonal, "b")
+    assert not sync(fs.loop, stub_client._is_zonal, "b")
+    assert fs._get_bucket_type.await_count == 2
 
 
 @pytest.mark.parametrize("version_aware", [False, True])

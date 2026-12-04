@@ -1,12 +1,13 @@
 import json
 import os
 from datetime import datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from urllib.parse import quote
 
 from fsspec.asyn import get_loop, sync
 from gcsfs import GCSFileSystem
-from gcsfs.retry import HttpError
+from gcsfs.retry import HttpError, retry_request, validate_response
 
 from datachain.lib.file import File, FileRow
 
@@ -33,6 +34,7 @@ class GCSClient(RangeListedClient):
     # class change, change the etag but keep the generation. Appends to an object in
     # a zonal bucket also keep the generation, but they change the size.
     PINNED_VERSION_IS_IMMUTABLE = True
+    READS_CHECKED = True
     # the fields a listing asks for: GCS sends every field otherwise
     LIST_FIELDS = (
         "items(name,size,generation,etag,timeDeleted,updated),nextPageToken,prefixes"
@@ -219,6 +221,86 @@ class GCSClient(RangeListedClient):
         if size is None:
             raise FileNotFoundError(file.get_fs_path())
         return int(size)
+
+    async def _is_zonal(self, bucket: str) -> bool:
+        fs = self.fs
+        if not hasattr(fs, "_lookup_bucket_type"):
+            return False
+        if (bucket_type := fs._storage_layout_cache.get(bucket)) is None:
+            # gcsfs looks an UNKNOWN bucket type up on every call; keep it 5 minutes
+            unknown = vars(fs).setdefault("_datachain_unknown_buckets", {})
+            if monotonic() < unknown.get(bucket, 0):
+                return False
+            bucket_type = await fs._lookup_bucket_type(bucket)
+            if bucket not in fs._storage_layout_cache:
+                unknown[bucket] = monotonic() + 300
+        return bucket_type.name == "ZONAL_HIERARCHICAL"
+
+    def read_checked(self, file: File, length: int = -1) -> bytes | None:
+        # gcsfs reads a range of two of its chunks or more in parallel requests
+        chunk = getattr(self.fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 0)
+        size = length if 0 < length < file.size else file.size
+        if chunk and size >= 2 * chunk:
+            return None
+        return super().read_checked(file, length)
+
+    async def _checked_fetch(self, file: File, sized: bool):
+        fs = self.fs
+        pinned = self._is_pinned(file)
+        # the answer for a file of no generation is taken only with the listed etag
+        if not pinned and (file.version or not file.etag):
+            return None
+        if any(h.lower() == "range" for h in fs.session_kwargs.get("headers") or ()):
+            return None  # a range of the caller's is for the requests of gcsfs
+        path = self._path_with_generation(file.get_fs_path(), file.version)
+        url = fs.url(path)
+        if pinned and not url.endswith(f"&generation={file.version}"):
+            return None  # gcsfs takes it for a part of the name
+        if await self._is_zonal(fs.split_path(path)[0]):
+            return None  # gcsfs reads zonal buckets over gRPC
+
+        async def fetch(start: int, end: int | None) -> bytes | None:
+            headers = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}
+
+            @retry_request(retries=fs.retries)
+            async def get() -> bytes | None:
+                await fs._set_session()
+                async with fs.session.request(
+                    "GET",
+                    url,
+                    params=fs._get_params({}),
+                    headers=fs._get_headers(headers),
+                    timeout=fs.requests_timeout,
+                ) as resp:
+                    if resp.status == 416:
+                        raise self._past_the_end(file, start)
+                    if resp.status >= 400:
+                        validate_response(resp.status, await resp.read(), url)
+                    etag = resp.headers.get("ETag", "W/")
+                    if not pinned and etag.startswith("W/"):
+                        return None  # no etag to compare with the listed one
+                    stored = resp.headers.get("x-goog-stored-content-encoding", "")
+                    served = resp.headers.get("Content-Encoding", "identity")
+                    decoded = stored.lower() not in ("", served.lower())
+                    unranged = headers and resp.status == 200
+                    if decoded or (stored.lower() == "gzip" and unranged):
+                        return None  # GCS decoded the object, or ignored the range
+                    return await self._checked_body(
+                        file,
+                        sized,
+                        start,
+                        end,
+                        resp.read,
+                        resp.status,
+                        resp.headers.get("Content-Range"),
+                        resp.headers.get("Content-Length"),
+                        etag.strip('"'),
+                        resp.headers.get("x-goog-generation"),
+                    )
+
+            return await get()
+
+        return fetch
 
     def _open_remote(self, file: File, block_size: int | None = None) -> BinaryIO:
         full_path = self._path_with_generation(file.get_fs_path(), file.version)
