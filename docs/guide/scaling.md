@@ -15,7 +15,7 @@ import datachain as dc
 
 chain = (
     dc.read_storage("s3://bucket/images/", type="image")
-    .settings(parallel=8, prefetch=10)
+    .settings(parallel=8)
     .map(emb=compute_embedding)
     .save("image_embeddings")
 )
@@ -30,7 +30,7 @@ import datachain as dc
 
 (
     dc.read_storage("s3://bucket/images/", type="image")
-    .settings(parallel=8, workers=50, cache=True, prefetch=10)
+    .settings(parallel=8, workers=50, cache=True)
     .map(emb=compute_embedding)
     .save("image_embeddings")
 )
@@ -62,7 +62,7 @@ DataChain's storage-native architecture means files live in cloud storage and ar
 
 ## Async Prefetch
 
-Prefetch downloads file content ahead of the UDF that reads it. `prefetch=N` downloads the next N files in full while the current one is processed. Default is 2; `prefetch=0` disables it. Tune by file size: ~10-16 for small files, 1 for large files.
+`map()` and `gen()` download up to 16 files in parallel per process, aiming for 512 MiB ahead; at least 4 files stay ahead, however large, so the 512 MiB is a target, not a cap. Set `prefetch=N` to change the count (this drops the size target unless `prefetch_bytes` is also set), `prefetch_bytes` to change the size (a cap: a larger file downloads alone), or `prefetch=0` to turn it off. A parent file, such as a tar shard, stays in the temporary cache until the UDF ends, so disk use can exceed the size.
 
 In `batch_map()`, `prefetch` counts batches; see [Batched Inference](batch-inference.md#prefetch).
 

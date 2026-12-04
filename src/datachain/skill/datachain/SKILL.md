@@ -1,6 +1,6 @@
 ---
 name: datachain
-description: Process and query data files in S3, GCS, Azure or local datasets, including inventories, media metadata, batched inference, saved results, refresh and resume.
+description: Process and query data files in S3, GCS, Azure or local datasets, including inventories, media metadata, robotics recordings (MCAP, LeRobot), batched inference, saved results, refresh and resume.
 ---
 
 # DataChain
@@ -23,6 +23,16 @@ If a saved dataset answers the question, query it with `dc.read_dataset(name, ve
 
 In Python, `dc.describe(name)` returns recorded metadata. Run named Python scripts from the project directory so saved datasets record their code.
 
+Save what is costly to compute. End every chain that decodes media or runs a model (audits, per-file features, scores, embeddings) with `.save("name")`, even for a single question, and name it by content. Follow-up sessions find it with `datachain dataset ls` and query it in SQL: no listing, no downloads, no decoding.
+
+```python
+import datachain as dc
+
+# A later session: rows saved by the media metadata recipe below.
+long_videos = dc.read_dataset("video_meta").filter(dc.C("info.duration") > 60)
+print(long_videos.to_list("file.path", "info.duration"))
+```
+
 ### Shared team state with Studio (optional)
 
 With [Studio MCP](https://www.datachain.ai/docs/studio/user-guide/agents/mcp/) connected, inspect shared datasets and relevant jobs before computing. Use knowledge descriptions for discovery, then verify versions, schemas and producing code. Knowledge search covers only enriched datasets, so also browse the dataset catalog.
@@ -38,18 +48,20 @@ The update recipe reuses `load_encoder` and `embed_images` from the inference ex
 
 ### Bucket inventory (metadata only, nothing downloaded)
 
-For a one-off inventory, list once and compute counts and bytes in the same loop without downloading file contents.
+One-off totals or searches that need no saved result: stream the listing with `dc.list_storage(..., versions=False)` and compute everything in one loop. Nothing is saved or downloaded.
 
 ```python
 from collections import Counter
 import datachain as dc
 
-n, size = Counter(), Counter()
-# versions=False lists current objects.
+n, size, big = Counter(), Counter(), []
+# versions=False skips version ids: a faster listing of the current files.
 for f in dc.list_storage("s3://bucket/prefix/", versions=False):
     key = f.parent, f.get_file_ext()
     n[key] += 1
     size[key] += f.size
+    if f.size > 1 << 30:
+        big.append(f.path)  # a search in the same pass
 ```
 
 Rows carry `path`, `size`, `etag`, `last_modified`, `source`, and `name`, `parent`, `get_file_ext()`. A
@@ -67,18 +79,24 @@ by_ext = files.mutate(ext=dc.func.path.file_ext("file.path")).group_by(
     n=dc.func.count(), bytes=dc.func.sum("file.size"), partition_by="ext"
 )
 print(by_ext.to_list("ext", "n", "bytes"))
+
+# Totals: count and bytes in one query. files.count() then files.sum(...) runs two.
+((n, total_bytes),) = files.group_by(
+    n=dc.func.count(), bytes=dc.func.sum("file.size")
+).to_list("n", "bytes")
 ```
 
 `func.path`: `parent`, `name`, `file_stem`, `file_ext`. `func.string`: `split(col, sep, limit)`, `length`,
 `replace`, `regexp_replace`. Aggregate in SQL or stream with `to_iter()`; don't `to_list()` millions of rows.
 
-- Totals: the same `group_by` without `partition_by` is one query and one row; `count()` then `sum()` runs two.
+- To filter one prefix several ways, save its whole listing once with `dc.list_storage(uri).save()`; `read_storage` calls under `uri` with the same `versions=` reuse it.
+- Several aggregates go in one `group_by`; without `partition_by` it returns one row. For no files `n` is 0 and `bytes` is `None` or 0: test `n`.
 - Path parts in SQL, not a UDF (a UDF taking `file` downloads it). `file.path` has no bucket prefix, so for
   `ABI-L1b-RadC/2017/059/x.nc`: `mutate(year=dc.func.array.get_element(dc.func.string.split("file.path", "/"), 1))`.
 
 ### Per-file media metadata
 
-Metadata reads depend on the format; some formats require the entire file. Use `prefetch=0` for metadata-only UDFs; UDFs that read whole files, small ones especially, keep the default.
+Prefetch downloads each whole file before the UDF runs. Set `prefetch=0` for UDFs that read only a header or a byte range: `get_info()`, `read_bytes(n)`, or `file.open()` passed to a seeking reader (Parquet footer, JPEG header, MP4 index). `cache=True` downloads whole files too, so leave it off for these reads. UDFs that read whole files, small ones especially, keep the default prefetch; some formats can only be read whole.
 
 ```python
 import datachain as dc
@@ -106,6 +124,19 @@ print(
 
 Images: `type="image"` (does not filter by extension - add a glob like `images/*.jpg`), `def info(file: dc.ImageFile) -> dc.Image: return file.get_info()` (width, height, format).
 Audio: `type="audio"`, `dc.AudioFile` -> `dc.Audio` (duration, sample_rate, channels).
+
+Other formats: pass `file.open()` to the format's own reader, with the same `.settings(parallel=True, prefetch=0)`. A plain `file.open()` reads ahead in large blocks (50 MiB on S3), which suits reading a file in order; for a seeking reader, pass `block_size=0` to fetch only the ranges it asks for.
+
+```python
+import datachain as dc
+import pyarrow.parquet as pq
+
+
+def parquet_rows(file: dc.File) -> int:
+    # block_size=0: fetch exactly the ranges the reader asks for.
+    with file.open(block_size=0) as f:
+        return pq.ParquetFile(f).metadata.num_rows
+```
 
 ### Model inference over files (embeddings, detectors, classifiers)
 
@@ -163,7 +194,7 @@ for the batch size and worker count; see the [batch_map reference](https://www.d
 
 Columns: `file.*`, `img.embedding`, `img.width`, `img.height`. If decode failures should be skipped, catch them inside `embed_images` and return a sentinel row, such as an empty embedding, for each failed input. Filter empty embeddings before searching. Otherwise, fix the failure and rerun to reuse saved checkpoints.
 
-### Video and recording readers
+### Video frames
 
 `VideoFile.get_frames(step=...)` yields frames with `.timestamp` and `.get_np()` for pixel arrays.
 Save each selected timestamp with its source video so it can be read again later:
@@ -182,10 +213,65 @@ dc.read_storage("s3://bucket/videos/", type="video").gen(
 ).save("video_frames")
 ```
 
-MCAP requires a separate Python reader, such as `mcap.reader.make_reader`.
-The [runnable MCAP inventory](https://github.com/datachain-ai/datachain/blob/3136ddeb2df26d156ee0ad54f91738c1131a6e24/examples/robotics/mcap_inventory.py)
-shows how to read topics and timestamps and save a recording selection. Keep the source `file` in
-generator outputs when using file-delta updates.
+Keep the source `file` in generator outputs when using file-delta updates.
+
+### MCAP robot logs
+
+`dc.read_mcap()` reads `*.mcap` files (ROS 2, Foxglove) under a path.
+
+```python
+import datachain as dc
+
+# One row per file, from its summary section only: messages are not scanned.
+logs = dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
+logs.filter(dc.C("summary.messages") > 0).save("joint_logs")
+
+
+def message_count(mcap: dc.McapSlice) -> int:
+    # Reads only this window's chunks of its topics, when the file has chunk indexes.
+    return sum(1 for _ in mcap.messages())
+
+
+# duration=10: one row per 10 seconds of log time.
+windows = dc.read_mcap("s3://bucket/logs/", topics="/joint_states", duration=10)
+windows.settings(parallel=True).map(n=message_count).save("joint_windows")
+```
+
+Per-file columns: `mcap.*` (the file), `summary.messages`, `summary.duration` (seconds), `summary.start`, `summary.end`, `summary.topics`.
+Window columns: `mcap.mcap.*` (the file), `mcap.start`, `mcap.end`, `mcap.topics`. `topics` limits what the summary counts and what windows return.
+Messages carry `topic`, `log_time`, `publish_time` and `data` (bytes); starts, ends and message times are nanoseconds. `mcap.messages(decoder_factories=[DecoderFactory()])`, with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, fills `msg.decoded`.
+Files need a complete summary section. Windows seek only when the file has chunk indexes (MCAP writers' default); a file without them is scanned whole for every window: read it in one pass per file instead, with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+
+### LeRobot datasets
+
+`dc.read_lerobot()` reads a LeRobot v3 dataset root as one row per episode. It lists the whole root but downloads only `meta/`; videos are not downloaded.
+
+```python
+import json
+import datachain as dc
+
+root = "s3://bucket/dataset"
+(info,) = dc.read_storage(f"{root}/meta/info.json").to_values("file")
+fps = json.loads(info.read_text())["fps"]
+
+
+def brightness(cam: dc.VideoFragment) -> float:
+    # Seeks to the episode's first frame in the mp4 it shares with other episodes.
+    return float(cam.video.get_frame(round(cam.start * fps)).get_np().mean())
+
+
+scored = (
+    dc.read_lerobot(root)
+    .settings(parallel=True)
+    .map(brightness=brightness, params=["videos.observation_images_wrist"])
+    .save("episode_scores")
+)
+```
+
+Columns: those of `meta/episodes/` (`episode_index`, `length`, `tasks`, ...) and one `dc.VideoFragment` per camera under `videos` (`video`, `start`, `end` in seconds).
+Names are normalized: camera `observation.images.wrist` is `videos.observation_images_wrist`, column `data/file_index` is `data_file_index`.
+Episode questions (`length`, `tasks`) are SQL filters that touch no video. `cam.video.get_frames(start, end, step)` takes frame numbers.
+Episodes with a camera file missing from storage are skipped with a warning, and `stats/` columns are dropped: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats. Per-frame data: `dc.read_parquet(f"{root}/data/")`, merged on `episode_index`.
 
 ### Search saved embeddings (follow-up questions)
 
