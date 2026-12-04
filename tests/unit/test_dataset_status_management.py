@@ -938,14 +938,8 @@ def test_bulk_remove_single_version_does_not_cascade_dataset_row(
     tombstones and live versions down with it."""
     catalog = test_session.catalog
     # Add a second version, then mark it FAILED so GC will pick it up.
-    columns = tuple(
-        sa.Column(name, typ) for name, typ in dataset_complete.schema.items()
-    )
-    second, _ = catalog.create_dataset_version(
-        dataset_complete, "2.0.0", columns=columns
-    )
-    catalog.metastore.update_dataset_version(
-        second, "2.0.0", status=DatasetStatus.FAILED
+    catalog.metastore.create_dataset_version(
+        dataset_complete, "2.0.0", status=DatasetStatus.FAILED
     )
 
     # Remove v1.0.0 with keep_metadata=True so we have a tombstone we expect
@@ -996,14 +990,8 @@ def test_remove_dataset_force_keep_metadata_mixed_versions(
     rest - keep_metadata is meaningful only where there is semver/lineage
     worth preserving."""
     catalog = test_session.catalog
-    columns = tuple(
-        sa.Column(name, typ) for name, typ in dataset_complete.schema.items()
-    )
-    updated, _ = catalog.create_dataset_version(
-        dataset_complete, "2.0.0", columns=columns
-    )
-    catalog.metastore.update_dataset_version(
-        updated, "2.0.0", status=DatasetStatus.FAILED
+    catalog.metastore.create_dataset_version(
+        dataset_complete, "2.0.0", status=DatasetStatus.FAILED
     )
 
     catalog.remove_dataset(dataset_complete.name, force=True, keep_metadata=True)
@@ -1589,6 +1577,8 @@ def test_running_ancestor_version_is_not_reclaimed_and_completion_is_owner_fence
 
     with pytest.raises(ConcurrentDatasetModificationError):
         catalog.complete_dataset_version(ds1, "1.0.0", expected_job_id=job1)
+    taken = catalog.get_dataset("concurrent_save", versions=["1.0.0"])
+    assert taken.get_version("1.0.0").job_id == job2
 
 
 def test_delayed_reservation_release_does_not_delete_replacement(
@@ -1706,18 +1696,18 @@ def test_removing_claim_recovers_after_error_or_dead_owner(test_session, monkeyp
 def test_claim_version_recreates_dataset_deleted_by_failed_first_save(
     test_session, monkeypatch
 ):
-    catalog = test_session.catalog
-    create_ver = catalog.create_dataset_version
+    metastore = test_session.catalog.metastore
+    create_ver = metastore.create_dataset_version
     deleted_once = False
 
     def delete_parent_then_create(dataset, version, **kwargs):
         nonlocal deleted_once
         if dataset.name == "first_race" and not deleted_once:
             deleted_once = True
-            catalog.metastore.remove_dataset(dataset)
+            metastore.remove_dataset(dataset)
         return create_ver(dataset, version, **kwargs)
 
-    monkeypatch.setattr(catalog, "create_dataset_version", delete_parent_then_create)
+    monkeypatch.setattr(metastore, "create_dataset_version", delete_parent_then_create)
     saved = dc.read_values(v=[1], session=test_session).save("first_race")
     assert deleted_once
     assert saved.version == "1.0.0"

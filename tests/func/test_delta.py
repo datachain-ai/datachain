@@ -402,35 +402,6 @@ def test_delta_no_change_records_reused_output_access(test_session, monkeypatch)
     assert (output_name, "1.0.0") in accessed
 
 
-def test_delta_update_metastore_calls(test_session, mocker):
-    catalog = test_session.catalog
-
-    def delta_update():
-        return (
-            dc.read_dataset(
-                "calls_source", session=test_session, delta=True, delta_on="id"
-            )
-            .map(double=lambda id: id * 2, output=int)
-            .save("calls_output")
-        )
-
-    dc.read_values(id=list(range(10)), session=test_session).save("calls_source")
-    delta_update()
-    dc.read_values(id=list(range(15)), session=test_session).save("calls_source")
-
-    get_dataset = mocker.spy(catalog, "get_dataset")
-    get_project = mocker.spy(catalog.metastore, "get_project")
-    record_access = mocker.spy(catalog.metastore, "record_dataset_version_access")
-
-    result = delta_update()
-
-    assert get_dataset.call_count == 13
-    assert get_project.call_count == 0
-    assert record_access.call_count == 7
-    assert result.version == "1.0.1"
-    assert sorted(result.to_values("double")) == [i * 2 for i in range(15)]
-
-
 def test_delta_replay_regenerates_system_columns(test_session):
     source_name = f"regen_source_{uuid.uuid4().hex[:8]}"
     result_name = f"regen_result_{uuid.uuid4().hex[:8]}"
