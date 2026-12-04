@@ -29,7 +29,7 @@ def test_convert_text_hf(fake_hf_model):
     converted_text = convert_text(
         text,
         tokenizer=processor.tokenizer,
-        encoder=lambda tokens: model.get_text_features(tokens).pooler_output,
+        encoder=lambda t: model.get_text_features(t, return_dict=True).pooler_output,
     )
     assert converted_text.dtype == torch.float32
 
