@@ -1845,7 +1845,6 @@ class RegenerateSystemColumns(Step):
 # The columns every row gets: a read that names them reads in full, since a
 # narrowed read gives its rows other values.
 _SYS = frozenset({"sys__id", "sys__rand"})
-_SYS_NAMES = _SYS | {"rowid", "_rowid_", "oid"}  # SQLite's names of sys__id
 
 
 @frozen
@@ -2567,7 +2566,7 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
 
 def _names_sys(cols: set[str] | None) -> bool:
     # in any case: SQLite resolves column names case-insensitively
-    return cols is None or any(c.lower() in _SYS_NAMES for c in cols)
+    return cols is None or any(c.lower() in _SYS for c in cols)
 
 
 def _projectable_reads(dq: "DatasetQuery") -> frozenset[str]:
