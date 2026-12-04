@@ -54,7 +54,7 @@ labels = dc.read_csv("s3://bucket/csvs/", delimiter=";")
 meta = dc.read_json("gs://bucket/annotations.json", jmespath="images")
 captions = dc.read_json("gs://bucket/coco.json", jmespath="annotations")
 
-# Parquet and Lance -- globs match standalone files; pass a table directory path for a Lance table
+# Parquet and Lance -- glob patterns match standalone files (Parquet also reads Hive partitioning); pass a table directory path for a Lance table
 data = dc.read_parquet("s3://bucket/data/*.parquet")
 data = dc.read_parquet("s3://bucket/202{1..4}/{yellow,green}-{01..12}.parquet")
 data = dc.read_lance("s3://bucket/table.lance")

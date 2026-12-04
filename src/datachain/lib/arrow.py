@@ -188,16 +188,14 @@ _LANCE_TABLE_DIRS = frozenset(
 )
 
 
-def _is_lance_table_file(file: File, client: "Client | None" = None) -> bool:
+def _is_lance_table_file(file: File, client: "Client") -> bool:
     fs_path = file.get_fs_path().replace("\\", "/").rstrip("/")
     parts, stop = fs_path.split("/"), (2 if "://" in fs_path else 0)
     for i in range(len(parts) - 2, stop, -1):
         if parts[i] in _LANCE_TABLE_DIRS:
             p = f"{'/'.join(parts[:i])}/"
-            if (i > stop + 1 and parts[i - 1].endswith(".lance")) or (
-                client is not None
-                and client.fs.isdir(f"{p}_versions")
-                and (parts[i] == "data" or client.fs.isdir(f"{p}data"))
+            if client.fs.isdir(f"{p}_versions") and (
+                parts[i] == "data" or client.fs.isdir(f"{p}data")
             ):
                 return True
     return False
@@ -405,18 +403,29 @@ def _lance_metadata_copy(file: File, client: "Client", tmp: list[Cache]) -> str 
             file, use_cache=False, cb=file._download_cb, block_size=0
         ) as f:
             size = f.seek(0, io.SEEK_END)
-            lo = max(0, size - _LANCE_TAIL_BYTES)
-            f.seek(lo)
-            tail = f.read(size - lo)  # a sized read stays a range read on HF
-            if size < 40 or len(tail) != size - lo or tail[-4:] != b"LANC":
+            lo, tail = size, b""
+
+            def extend(start: int) -> None:
+                nonlocal lo, tail
+                if start < lo:
+                    f.seek(start)
+                    head = f.read(lo - start)  # a sized read stays a range read on HF
+                    if len(head) != lo - start:
+                        raise ValueError("short read")
+                    lo, tail = start, head + tail
+
+            extend(max(0, size - _LANCE_TAIL_BYTES))
+            if size < 40 or tail[-4:] != b"LANC":
                 return None
             # Footer: column metadata start, _, global buffer table, buffer count.
             meta, _, table, n = struct.unpack_from("<QQQI", tail, len(tail) - 40)
-            if not (n and lo <= meta < size and lo <= table <= size - 16):
+            if not (n and meta < size and table <= size - 16):
                 return None
+            extend(table)  # wide files hold more metadata than the tail
             pos, length = struct.unpack_from("<QQ", tail, table - lo)
-            if not (lo <= pos and pos + length <= size):
+            if pos + length > size:
                 return None
+            extend(min(meta, pos))
     except (ValueError, struct.error):  # no range reads or not a Lance v2 file
         return None
     tmp.append(get_temp_cache(client.cache.tmp_dir, prefix="lance-"))
@@ -644,8 +653,12 @@ def write_lance(
                 rows += batch.num_rows
                 size += batch.nbytes
                 if rows >= limit or size >= LANCE_WRITE_BUFFER_BYTES:
-                    fragments.extend(write_frags(buf))
-                    buf, rows, size = [], 0, 0
+                    # whole files of `limit` rows; the rest starts the next one
+                    full = pa.Table.from_batches(buf)
+                    cut = rows - rows % limit if rows >= limit else rows
+                    fragments.extend(write_frags(full.slice(0, cut).to_batches()))
+                    buf = full.slice(cut).to_batches()
+                    rows, size = rows - cut, sum(b.nbytes for b in buf)
             if buf:
                 fragments.extend(write_frags(buf))
             lance.LanceDataset.commit(
@@ -718,7 +731,6 @@ class _LanceTableDataset:
     def scan_batches(
         self,
         filter_expr: pc.Expression | None = None,
-        filter_columns: Sequence[str] = (),
         **kw: Any,
     ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
         if self._frag is None:
@@ -731,7 +743,7 @@ class _LanceTableDataset:
             self._frag.scanner, columns=raw_cols, batch_size=step, with_row_id=True
         )
         batches: Iterable[pa.RecordBatch] | None = None
-        if filter_expr is not None and set(filter_columns) <= present:
+        if filter_expr is not None:
             with suppress(pa.ArrowException, ValueError):
                 it = iter(scan(filter=filter_expr).to_batches())
                 first = next(it, None)
@@ -741,11 +753,10 @@ class _LanceTableDataset:
         with tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar:
             for b in batches:
                 pbar.update(b.num_rows)
-                if b.num_rows:
-                    yield (
-                        b.column("_rowid").cast(pa.int64()),
-                        _align_lance(b, self.schema, columns, self._dc),
-                    )
+                yield (
+                    b.column("_rowid").cast(pa.int64()),
+                    _align_lance(b, self.schema, columns, self._dc),
+                )
 
     def take(self, indices: Sequence[int]) -> pa.Table:
         try:
@@ -775,7 +786,12 @@ class _LanceDataset:
             self._path = _local_lance_path(file, self._tmp, metadata_only)
             if not os.path.getsize(self._path):
                 raise ValueError(f"Lance file '{file.path}' is 0 bytes")
-            self._base_reader = reader_cls(self._path)
+            try:
+                self._base_reader = reader_cls(self._path)
+            except OSError as exc:
+                raise ValueError(
+                    f"'{file.path}' is not a Lance v2 file: {exc}"
+                ) from exc
             meta = self._base_reader.metadata()
             self.num_rows: int = meta.num_rows
             self._physical_schema = _decode_lance_schema(meta.schema, datachain_read)
@@ -1401,7 +1417,7 @@ class ArrowGenerator(Generator):
         kw: dict[str, Any],
     ) -> Iterator[tuple[int | pa.Array, pa.RecordBatch]]:
         if isinstance(ds, _LanceTableDataset):
-            return ds.scan_batches(self.filter, self.filter_columns, **kw)
+            return ds.scan_batches(self.filter, **kw)
         if self.filter is not None:
             if not isinstance(ds, _LanceDataset):
                 return filter_batches(ds, self.filter, self.filter_columns, **kw)

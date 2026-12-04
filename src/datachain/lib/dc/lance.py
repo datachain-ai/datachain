@@ -34,12 +34,18 @@ def _open_lance_table(
     scheme = urlsplit(target.source).scheme.lower()
     has_ver = False
     try:
+        client = session.catalog.get_client(target.source)
         if scheme in ("http", "https", "hf"):
-            if version is None:
+            # an HTTP server can't list a table; the Hub shows its versions
+            has_ver = scheme == "hf" and _has_lance_versions(target, client)
+            if version is None and not has_ver:
                 return None
             raise ValueError(f"Lance tables are not supported for '{scheme}://' URIs")
-        client = session.catalog.get_client(target.source)
-        has_ver = bool(target.path and (opts or _has_lance_versions(target, client)))
+        # options may hold the only working credentials; a local path is probed
+        remote = scheme not in ("", "file")
+        has_ver = bool(
+            target.path and ((opts and remote) or _has_lance_versions(target, client))
+        )
         if not has_ver:
             if version is None:
                 return None

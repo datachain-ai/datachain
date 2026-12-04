@@ -27,6 +27,7 @@ from datachain.lib.file import ArrowRow, File
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.storage_config import session_for
 from datachain.utils import safe_closing
+from tests.conftest import _RangeHandler, _serve
 from tests.utils import skip_if_not_sqlite
 
 
@@ -180,9 +181,10 @@ def test_read_lance_table_parallel_over_fragments(tmp_dir, test_session_tmpfile)
     assert [s.read()["v"] for s in sources] == ["s0", "s1", "s2"]
 
 
+@pytest.mark.parametrize("parent", ["user", "user.lance"])
 @pytest.mark.parametrize("folder", ["_indices", "_versions", "_refs", "data"])
-def test_read_lance_allows_user_folder_names(tmp_dir, test_session, folder):
-    user_dir = tmp_dir / f"user_{folder}" / folder
+def test_read_lance_allows_user_folder_names(tmp_dir, test_session, folder, parent):
+    user_dir = tmp_dir / f"{folder}_{parent}" / folder
     user_dir.mkdir(parents=True)
     if folder == "data":
         (user_dir.parent / "_versions").write_text("not a dir")
@@ -233,10 +235,9 @@ def test_read_lance_json_columns(tmp_dir, test_session):
     _write_lance(f := tmp_dir / "j_f.lance", {"id": [1, 2], "j": j})
     with pytest.raises(DatasetPrepareError, match="JSON column 'j'"):
         rl(f)
-    with pytest.raises(DatasetPrepareError):
-        rl(f, storage_options={"timeout": "5s"})
-    with pytest.raises(TypeError, match="Lance tables only"):
-        rl("https://h/j_f.lance", storage_options={"timeout": "5s"})
+    for path in (f, "https://h/j_f.lance"):
+        with pytest.raises(TypeError, match="Lance tables only"):
+            rl(path, storage_options={"timeout": "5s"})
 
 
 def test_read_lance_tables_scan_only_wanted_columns(tmp_dir, test_session, monkeypatch):
@@ -415,6 +416,30 @@ def test_read_lance_remote_metadata_and_cache(tmp_dir, test_session, monkeypatch
     f3 = File(source="http://mock", path="wide3.lance", size=len(raw_bytes))
     rv(file=[f3], settings={"cache": True}).parse_tabular(format="lance")
     assert (downloads, cache.get_total_size()) == (6, 2 * len(raw_bytes))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no sparse metadata copy on Windows")
+def test_read_lance_remote_wide_file_reads_only_its_metadata(tmp_path, test_session):
+    table = pa.table({f"c{i}": list(range(200)) for i in range(1000)})
+    _write_lance(path := tmp_path / "wide.lance", table)
+    ranges = []
+
+    class Logged(_RangeHandler):
+        def send_head(self):
+            if self.command == "GET":
+                ranges.append(self.headers.get("Range"))
+            return super().send_head()
+
+    server = _serve(tmp_path, Logged)
+    try:
+        chain = dc.read_lance(f"{next(server)}/wide.lance", session=test_session)
+    finally:
+        server.close()
+
+    assert "c999" in chain.schema
+    assert None not in ranges  # no full download
+    spans = [r.removeprefix("bytes=").split("-") for r in ranges]
+    assert sum(int(b) - int(a) + 1 for a, b in spans) < path.stat().st_size / 4
 
 
 def test_to_lance_roundtrip_and_struct_layout(tmp_dir, test_session, monkeypatch):
@@ -752,29 +777,57 @@ def test_to_lance_writes_a_file_when_the_buffer_fills(
     )
 
 
-def test_read_lance_file_filter_reads_kept_rows_of_other_columns(
-    tmp_dir, test_session, monkeypatch
-):
-    class Point(dc.DataModel):
-        x: int
-        y: str
+@pytest.mark.parametrize("n,chunk", [(5000, 300), (3000, 1000)])
+def test_to_lance_writes_full_files(tmp_dir, test_session, n, chunk):
+    path = tmp_dir / "full.lance"
+    dc.read_values(x=list(range(n)), session=test_session).to_lance(
+        path, chunk_size=chunk, max_rows_per_file=1000
+    )
 
+    ds = lance.dataset(str(path))
+    assert [f.count_rows() for f in ds.get_fragments()] == [1000] * (n // 1000)
+    assert sorted(ds.to_table()["x"].to_pylist()) == list(range(n))
+
+
+def test_read_lance_file_filter_reads_kept_rows_of_other_columns(
+    tmp_dir, test_session, monkeypatch, mocker
+):
     path = tmp_dir / "points.lance"
-    dc.read_values(
-        id=list(range(10)),
-        p=[Point(x=i % 3, y=f"y{i}") for i in range(10)],
-        session=test_session,
-    ).to_lance(path, table=False)
+    _write_lance(
+        path,
+        {"id": range(10), "x": [i % 3 for i in range(10)], "y": list("abcdefghij")},
+    )
     monkeypatch.setattr(arrow.ArrowGenerator, "DEFAULT_BATCH_SIZE", 4)
     chain = dc.read_lance(path.as_uri(), session=test_session)
+    filtered = mocker.spy(arrow._LanceDataset, "filtered_batches")
 
     def read():
         return (
-            chain.filter(C("p.x") == 1)
-            .order_by("id")
-            .to_list("id", "p.y", "source.index")
+            chain.filter(C("x") == 1).order_by("id").to_list("id", "y", "source.index")
         )
 
     pushed = read()
+    assert filtered.call_count == 1
     monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
-    assert pushed == read() == [(1, "y1", 1), (4, "y4", 4), (7, "y7", 7)]
+    assert pushed == read() == [(1, "b", 1), (4, "e", 4), (7, "h", 7)]
+
+
+def test_read_lance_table_rows_keep_no_storage_options(tmp_dir, test_session):
+    path = tmp_dir / "t.lance"
+    dc.read_values(id=[1, 2], session=test_session).to_lance(path)
+    chain = dc.read_lance(
+        path, storage_options={"timeout": "30s"}, session=test_session
+    )
+
+    sources = chain.to_values("source")
+
+    assert len(sources) == 2
+    assert not [s for s in sources if "storage_options" in s.kwargs]
+
+
+def test_read_lance_rejects_a_file_that_is_not_lance(tmp_dir, test_session):
+    (path := tmp_dir / "bad.lance").write_bytes(b"not a lance file" * 10)
+    with pytest.raises(
+        DatasetPrepareError, match=r"'bad\.lance' is not a Lance v2 file"
+    ):
+        dc.read_lance(path, session=test_session).to_list()

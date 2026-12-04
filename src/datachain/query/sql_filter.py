@@ -55,9 +55,7 @@ def literal(node: Any) -> Any:
             or (node.type.python_type is bytes and node.literal_execute)
         ):
             return None
-        values = node.value if isinstance(node.value, (list, tuple)) else [node.value]
-        kind = node.type.python_type
-        return node.value if all(type(v) is kind for v in values) else None
+        return node.value
     if isinstance(node, (True_, False_)):
         return isinstance(node, True_)
     return None
