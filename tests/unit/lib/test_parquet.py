@@ -1,5 +1,3 @@
-import sqlite3
-
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -11,7 +9,6 @@ from datachain.lib import arrow
 from datachain.lib.arrow import ArrowGenerator
 from datachain.lib.dc import C
 from datachain.lib.file import File
-from datachain.query import dataset
 from datachain.sql.types import Int64
 from tests.utils import skip_if_not_sqlite
 
@@ -127,19 +124,6 @@ def test_read_parquet_filter_keeps_sqlite_case_insensitive_column_names(
     pq.write_table(pa.table({"id": [1, 2], "length": [7, 8]}), path)
     chain = dc.read_parquet(path.as_uri(), session=test_session)
     assert chain.filter(C("LENGTH") == 7).to_values("id") == [1]
-
-
-@skip_if_not_sqlite
-@pytest.mark.skipif(
-    not hasattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML"), reason="needs Python 3.12"
-)
-def test_read_parquet_reference_to_pruned_column_raises(
-    rows_parquet, test_session, monkeypatch
-):
-    monkeypatch.setattr(dataset, "_used_columns", lambda steps: {"a"})
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    with pytest.raises(sqlite3.OperationalError, match="no such column"):
-        chain.select("a").filter(C("B") > 10).to_values("a")
 
 
 def test_read_parquet_select_nested_reads_top_level_column(

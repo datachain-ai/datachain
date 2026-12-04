@@ -77,7 +77,7 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 When `columns` and `output` are omitted, DataChain keeps only the columns your chain actually uses. When you narrow columns with `select()`, `group_by()`, `count()`, or `gen()`, Parquet and Lance read only those columns from the file; CSV parses the whole file but stores only those columns; `read_json()` reads all columns. You can place `filter()`, `order_by()`, and `mutate()` before `select()` in any order — DataChain keeps only the columns needed by those steps. After `map()`, `select_except()`, or a join, every column is read.
 
-For Parquet and Lance, `filter()` conditions on `int`, `str`, `bool`, and `bytes` columns are applied while reading the file, so only matching rows are read; results are unchanged. This covers filters placed before any step other than `filter()`, `select()`, or `order_by()`.
+For Parquet and Lance, `filter()` conditions on `int`, `str`, `bool`, and `bytes` columns are applied while reading the file, so only matching rows are read; results are unchanged. A filter is applied this way when only `filter()`, `select()`, and `order_by()` come between it and the read.
 
 For `read_csv()`, `read_parquet()`, `read_lance()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 
