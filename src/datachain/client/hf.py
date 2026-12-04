@@ -1,13 +1,10 @@
 import functools
 import posixpath
-import re
 from typing import Any
 
 from datachain.lib.file import File
 
 from .fsspec import Client
-
-COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 class classproperty:  # noqa: N801
@@ -96,18 +93,16 @@ class HfClient(Client):
         return {"expand_info": True}
 
     def _open_remote(self, file: "File", block_size: int | None = None):
-        self.check_unchanged(file)
-        return self.fs.open(
-            file.get_fs_path(),
-            **self._block_size_kwargs(block_size),
-            **self._version_kwargs(file.version),
-            # the size holds at a commit; a branch may have moved on
-            **(
-                {"size": file.size}
-                if file.size > 0 and COMMIT.fullmatch(file.version)
-                else {}
-            ),
-        )
+        try:
+            return super()._open_remote(file, block_size)
+        except FileNotFoundError as e:
+            raise _unavailable(e, file.get_fs_path(), file.version) from e
+
+    async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+        try:
+            return await super().get_file(lpath, rpath, callback, version_id)
+        except FileNotFoundError as e:
+            raise _unavailable(e, rpath, version_id) from e
 
     async def _check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
@@ -116,20 +111,12 @@ class HfClient(Client):
             return  # read at its revision; a bucket file has none
         await super()._check_unchanged(file, info=info)
 
-    def _is_bucket(self, info: dict[str, Any] | None = None) -> bool:
-        return (
-            self.name == "buckets"
-            or self.name.startswith("buckets/")
-            or (
-                info is not None
-                and "last_commit" not in info
-                and any(k in info for k in ("xet_hash", "mtime", "uploaded_at"))
-            )
-        )
+    def _is_bucket(self) -> bool:
+        return self.name == "buckets"
 
     def info_to_file(self, v: dict[str, Any], path: str) -> File:
         last_commit = v.get("last_commit")
-        if last_commit is None and not self._is_bucket(v):
+        if last_commit is None and not self._is_bucket():
             raise RuntimeError(
                 "huggingface_hub returned file metadata without last_commit; "
                 "expected expanded HF metadata for file version tracking"
@@ -140,7 +127,7 @@ class HfClient(Client):
         return File(
             source=self.uri,
             path=path,
-            size=v.get("size") or 0,
+            size=v["size"],
             etag=v.get("blob_id") or v.get("xet_hash") or "",
             version=last_commit.oid if last_commit else "",
             **({"last_modified": last_modified} if last_modified else {}),
@@ -148,3 +135,15 @@ class HfClient(Client):
 
     def rel_path(self, path):
         return posixpath.relpath(path, self.name)
+
+
+def _unavailable(
+    error: FileNotFoundError, path: str, version: str | None
+) -> FileNotFoundError:
+    if not version:
+        return error
+    return FileNotFoundError(
+        f"{HfClient.PREFIX}{path} is not available at revision {version}. Re-run "
+        "the original dc.read_storage(...) call with update=True to refresh "
+        "the listing."
+    )

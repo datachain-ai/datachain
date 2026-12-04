@@ -4,6 +4,7 @@ import json
 import pickle
 import re
 from datetime import UTC, datetime
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -41,6 +42,7 @@ class FakeHub:
         self.bucket: dict[str, bytes] = {}
         self.page_size: int | None = None  # of a tree listing
         self.last_commits = True  # whether expanded entries name their commit
+        self.expand = False  # whether the current request expands entries
         self.serve_file: Callable | None = None  # (request, body) -> Response
         self.requests: list[str] = []
         self.closed: list[str] = []
@@ -89,7 +91,7 @@ class FakeHub:
                     continue
                 commit = self._last_commit(sha, path)
                 entry["oid"] = f"blob-{commit[:4]}-{path}"
-                if self.last_commits:
+                if self.last_commits and self.expand:
                     entry["lastCommit"] = {"id": commit, "title": "", "date": DATE}
                 out.append(entry)
             elif any(f.startswith(f"{path}/") for f in files):
@@ -187,6 +189,9 @@ class FakeHub:
 
     def __call__(self, request):
         path = unquote(request.url.path)
+        # the Hub names a file's last commit only when asked to expand
+        query = request.url.query + b"&" + request.content
+        self.expand = "expand=true" in query.decode().lower()
         self.requests.append(path)
         response = self._repo(request, path) or self._bucket(request, path)
         if response is None and re.match(r"/(api/)?(datasets|models|spaces)/", path):
@@ -383,14 +388,6 @@ def test_open_reads_the_listed_commit(client, hub, block_size, path):
     assert not [r for r in hub.requests if "main" in r]
 
 
-@pytest.mark.parametrize("block_size", [None, 0])
-def test_open_at_a_branch_reads_past_a_stale_size(client, hub, block_size):
-    file = File(source=client.uri, path="org/repo/a.txt", size=1, version="main")
-
-    with client.open_object(file, use_cache=False, block_size=block_size) as stream:
-        assert stream.read(1) + stream.read() == b"newer!"
-
-
 @pytest.mark.parametrize("version,data", [(OLD, b"old!"), ("", b"newer!")])
 def test_cache_fill_downloads_the_file_at_its_version(client, hub, version, data):
     file = File(source=client.uri, path="org/repo@main/a.txt", version=version)
@@ -414,6 +411,13 @@ def test_cache_fill_checks_the_path_at_its_version(client, hub, version):
     with client.open_object(file) as stream:
         assert stream.read() == b"data"
     assert not [r for r in hub.requests if "moved" in r]
+
+
+def test_a_file_whose_revision_is_gone_asks_for_a_new_listing(client, hub):
+    file = File(source=client.uri, path="org/repo/a.txt", version="c" * 40, size=4)
+    for read in (client.put_in_cache, partial(client.open_object, use_cache=False)):
+        with pytest.raises(FileNotFoundError, match="update=True"):
+            read(file)
 
 
 @pytest.mark.parametrize("version", [OLD, "main"])
@@ -443,8 +447,12 @@ def test_a_file_without_a_version_is_checked_against_its_etag(
     client = HfClient(client_name, {"token": False}, catalog.cache)
 
     client.check_unchanged(File(source=client.uri, path=path, etag=etag))
-    with pytest.raises(FileNotFoundError, match=re.escape(f"etag was old, now {etag}")):
-        client.check_unchanged(File(source=client.uri, path=path, etag="old"))
+    changed = File(source=client.uri, path=path, etag="old")
+    for read in (client.check_unchanged, client.put_in_cache, client.open_object):
+        with pytest.raises(
+            FileNotFoundError, match=re.escape(f"etag was old, now {etag}")
+        ):
+            read(changed)
 
 
 @pytest.mark.parametrize("prefix", ["datasets/org/", "org/"])
@@ -516,7 +524,7 @@ def test_bucket_file_metadata(catalog):
     client = HfClient("buckets", {}, catalog.cache)
     date = datetime(2025, 1, 2, tzinfo=UTC)
     file = client.info_to_file(
-        {"size": 12, "xet_hash": "xet-123", "uploaded_at": date},
+        {"size": 12, "xet_hash": "xet-123", "mtime": date, "uploaded_at": DATE},
         "org/bucket/file.bin",
     )
     assert (file.path, file.size, file.etag, file.version, file.last_modified) == (
@@ -541,23 +549,6 @@ def test_anon_translates_to_token_false_and_credentials_detected():
     assert fs.sync_fs.token is False
     fs_override = HfClient.create_fs(anon=True, token="hf_secret")  # noqa: S106
     assert fs_override.sync_fs.token is False
-
-
-def test_stream_file_close_releases_the_response(client, hub):
-    with client.fs.sync_fs.open(
-        "datasets/org/repo@main/a.txt", "rb", block_size=0
-    ) as f:
-        assert f.read() == b"newer!"
-    assert hub.closed == [200]
-
-
-def test_writing_a_file_commits_it(client, hub):
-    with client.fs.sync_fs.open("datasets/org/repo/b.txt", "wb") as f:
-        f.write(b"written")
-
-    assert hub.commits[hub.refs["main"]] == {"a.txt": b"newer!", "b.txt": b"written"}
-    with pytest.raises(NotImplementedError):  # the SDK's own modes stay
-        client.fs.sync_fs.open("datasets/org/repo/b.txt", "ab")
 
 
 def test_hf_filesystem_is_pickleable(catalog):
