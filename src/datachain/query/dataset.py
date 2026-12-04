@@ -2548,11 +2548,11 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     the input columns, or None when every column must be kept."""
     if not any(s.bounds_columns for s in steps):
         return None
+    if _maps_read_rows(steps):
+        return None
     used: set[str] = set()
     bounded = False
     for step in steps:
-        if not bounded and isinstance(step, UDFSignal):
-            return None
         cols = step.used_columns()
         if cols is None or _names_sys(cols):
             return None
@@ -2561,6 +2561,17 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
             used |= cols
         bounded = bounded or step.bounds_columns
     return used
+
+
+def _maps_read_rows(steps: Sequence[Step]) -> bool:
+    """Whether a map runs on the read's rows: it keeps their sys values and is
+    cached on them, so a narrowed read would run it again for a full one."""
+    for step in steps:
+        if isinstance(step, UDFSignal):
+            return True
+        if isinstance(step, (RowGenerator, SQLGroupBy)):
+            return False
+    return False
 
 
 def _names_sys(cols: set[str] | None) -> bool:
@@ -2587,7 +2598,7 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
                 break
         elif not isinstance(step, SQLOrderBy):
             break
-    if filters and any(_uses_sys(step) for step in steps):
+    if filters and (_maps_read_rows(steps) or any(_uses_sys(s) for s in steps)):
         return []
     return filters
 
