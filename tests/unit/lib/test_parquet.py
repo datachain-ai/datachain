@@ -168,7 +168,7 @@ def test_read_parquet_reuses_cached_full_read_before_projecting(
     assert arrow_reads == [["a", "b", "c"], ["a"]]
 
 
-def test_read_parquet_full_read_does_not_invalidate_narrow_map_checkpoint(
+def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
     rows_parquet, test_session, arrow_reads
 ):
     calls = 0
@@ -179,13 +179,12 @@ def test_read_parquet_full_read_does_not_invalidate_narrow_map_checkpoint(
         return a + 1
 
     chain = dc.read_parquet(rows_parquet, session=test_session)
-    mapped = chain.select("a", "b").map(x=slow)
+    mapped = chain.select("a").map(x=slow)
     assert mapped.to_values("x") == [4, 3, 2, 2]
+    joined = mapped.merge(chain.select("c"), on="sys.id")
+    assert sorted(joined.to_list("x", "c")) == [(2, 300), (2, 400), (3, 200), (4, 100)]
     assert calls == 4
-    assert len(chain.to_list()) == 4
-    assert mapped.to_values("x") == [4, 3, 2, 2]
-    assert calls == 4
-    assert arrow_reads == [["a", "b"], ["a", "b", "c"]]
+    assert arrow_reads == [["a", "b", "c"]]
 
 
 def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow_reads):
@@ -241,7 +240,7 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
                 c.select("a", "b").map(x=lambda a: a + 1, output=int).to_values("x")
             ),
             [4, 3, 2, 2],
-            ["a", "b"],
+            ["a", "b", "c"],
             id="select_then_map",
         ),
         pytest.param(

@@ -2550,9 +2550,12 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
         return None
     used: set[str] = set()
     bounded = False
+    new_rows = False
     for step in steps:
-        if not bounded and isinstance(step, UDFSignal):
+        # a map keeps its input's sys values, and its results are cached on them
+        if not new_rows and isinstance(step, UDFSignal):
             return None
+        new_rows = new_rows or isinstance(step, (RowGenerator, SQLGroupBy))
         cols = step.used_columns()
         if cols is None or _names_sys(cols):
             return None
