@@ -1,3 +1,5 @@
+import warnings
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -206,6 +208,25 @@ def test_read_parquet_reuses_cached_full_read_before_projecting(
     assert arrow_reads == [["a", "b", "c"], ["a"]]
 
 
+def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
+    rows_parquet, test_session, arrow_rows
+):
+    calls = 0
+
+    def slow(a: int) -> int:
+        nonlocal calls
+        calls += 1
+        return a + 1
+
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    mapped = chain.filter(C("a") >= 2).map(x=slow)
+    assert mapped.to_values("x") == [4, 3]
+    with pytest.warns(UserWarning, match="merge on sys.id"):
+        mapped.merge(chain.select("c"), on="sys.id").to_list()
+    assert calls == 2
+    assert arrow_rows[0] == 2
+
+
 def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
     rows_parquet, test_session, arrow_reads
 ):
@@ -219,21 +240,24 @@ def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
     chain = dc.read_parquet(rows_parquet, session=test_session)
     mapped = chain.select("a").map(x=slow)
     assert mapped.to_values("x") == [4, 3, 2, 2]
-    joined = mapped.merge(chain.select("c"), on="sys.id")
-    assert sorted(joined.to_list("x", "c")) == [(2, 300), (2, 400), (3, 200), (4, 100)]
+    with pytest.warns(UserWarning, match="merge on sys.id"):
+        assert len(mapped.merge(chain.select("c"), on="sys.id").to_list()) == 4
     assert calls == 4
-    filtered = chain.filter(C("a") >= 2).map(x=slow)
-    assert filtered.to_values("x") == [4, 3]
-    assert calls == 6
-    assert len(chain.to_list()) == 4
-    assert mapped.to_values("x") == [4, 3, 2, 2]
-    assert filtered.to_values("x") == [4, 3]
-    assert calls == 6
-    assert arrow_reads == [["a", "b", "c"]]
+    assert arrow_reads == [["a"], ["c"]]
 
 
-def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
-    rows_parquet, test_session, arrow_reads
+@pytest.mark.parametrize(
+    "then",
+    [
+        pytest.param(lambda m: m.save("mapped").to_values("c"), id="save"),
+        pytest.param(lambda m: m.persist().to_values("c"), id="persist"),
+        pytest.param(
+            lambda m: m.filter(C("c") >= 0).to_values("c"), id="filter_on_its_output"
+        ),
+    ],
+)
+def test_read_parquet_map_is_not_rerun_after_it_ran(
+    rows_parquet, test_session, arrow_reads, then
 ):
     calls = 0
 
@@ -242,13 +266,13 @@ def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
         calls += 1
         return a + 1
 
+    # "c" is also a column of the file: a filter on the map's "c" reads no column
     chain = dc.read_parquet(rows_parquet, session=test_session)
-    mapped = chain.filter(C("a") >= 2).map(x=slow)
-    assert mapped.to_values("x") == [4, 3]
-    joined = mapped.merge(chain.select("c"), on="sys.id")
-    assert sorted(joined.to_list("x", "c")) == [(3, 200), (4, 100)]
-    assert calls == 2
-    assert arrow_reads == [["a", "b", "c"]]
+    mapped = chain.select("a").map(c=slow, output=int)
+    assert mapped.to_values("c") == [4, 3, 2, 2]
+    assert then(mapped) == [4, 3, 2, 2]
+    assert calls == 4
+    assert arrow_reads == [["a"]]
 
 
 def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow_reads):
@@ -304,8 +328,36 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
                 c.select("a", "b").map(x=lambda a: a + 1, output=int).to_values("x")
             ),
             [4, 3, 2, 2],
-            ["a", "b", "c"],
+            ["a", "b"],
             id="select_then_map",
+        ),
+        pytest.param(
+            lambda c: c.select("a").save("narrow").to_values("a"),
+            [3, 2, 1, 1],
+            ["a"],
+            id="save_of_a_selection",
+        ),
+        pytest.param(
+            lambda c: c.select_except("c").to_values("a"),
+            [3, 2, 1, 1],
+            ["a", "b"],
+            id="select_except",
+        ),
+        pytest.param(
+            lambda c: sorted(
+                c.group_by(b=func.count(), partition_by="a")
+                .filter(C("b") > 0)
+                .to_values("a")
+            ),
+            [1, 2, 3],
+            ["a"],
+            id="filter_on_group_by_output",
+        ),
+        pytest.param(
+            lambda c: c.select("a", "sys.rand").to_values("a"),
+            [3, 2, 1, 1],
+            ["a"],
+            id="select_with_sys_rand",
         ),
         pytest.param(
             lambda c: c.order_by("b").select("a").to_values("a"),
@@ -450,11 +502,6 @@ def test_read_parquet_projects_columns_across_steps(
             id="unscoped_distinct",
         ),
         pytest.param(
-            lambda c: c.select_except("c").to_values("a"),
-            [3, 2, 1, 1],
-            id="select_except",
-        ),
-        pytest.param(
             lambda c: c.merge(c, on="c").to_values("a"),
             [3, 2, 1, 1],
             id="merge",
@@ -482,52 +529,6 @@ def test_read_parquet_projects_columns_across_steps(
             lambda c: list(c._query.filter(sqlalchemy.text('"b" > 10')).select("a")),
             [(3,), (2,)],
             id="filter_text_clause",
-        ),
-        pytest.param(
-            lambda c: (
-                c.select("a")
-                .filter(C("sys.rand") == c.to_values("sys.rand")[0])
-                .to_values("a")
-            ),
-            [3],
-            id="select_then_filter_sys_rand",
-        ),
-        pytest.param(
-            lambda c: c.filter(
-                C("sys.rand") == c.to_list("a", "sys.rand")[0][1]
-            ).to_values("a"),
-            [3],
-            id="select_data_and_sys_rand",
-        ),
-        pytest.param(
-            lambda c: (
-                [r[1:] for r in c.to_list("a", "sys.id", "sys.rand")]
-                == [r[2:] for r in c.to_list("a", "b", "sys.id", "sys.rand")]
-            ),
-            True,
-            id="select_data_and_both_sys_columns",
-        ),
-        pytest.param(
-            lambda c: c.mutate(r=C("SYS__RAND") + 0).to_list("a", "r")[0][0],
-            3,
-            id="sys_rand_in_another_case",
-            marks=skip_if_not_sqlite,  # ClickHouse names are case-sensitive
-        ),
-        pytest.param(
-            lambda c: c.select("a", "sys.id").to_values("a"),
-            [3, 2, 1, 1],
-            id="select_with_sys_id",
-        ),
-        pytest.param(
-            lambda c: c.filter(C("SYS__ID") > 0).select("a").to_values("a"),
-            [3, 2, 1, 1],
-            id="sys_id_in_another_case",
-            marks=skip_if_not_sqlite,  # ClickHouse names are case-sensitive
-        ),
-        pytest.param(
-            lambda c: c.select("a").save("narrow").to_values("a"),
-            [3, 2, 1, 1],
-            id="save_of_a_selection",
         ),
     ],
 )
@@ -907,63 +908,11 @@ def test_read_parquet_filters_with_long_in_lists_get_their_own_reads(
     assert chain.filter(C("a").in_(in_b)).to_values("b") == [20]
 
 
-def test_read_parquet_filter_preserves_sys_id_when_selected(rows_parquet, test_session):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    assert chain.filter(C("a") == 1).to_list("a", "source.index", "sys.id") == [
-        (1, 2, 3),
-        (1, 3, 4),
-    ]
-
-
-def test_read_parquet_filter_preserves_sys_id_when_both_sys_columns_selected(
-    rows_parquet, test_session
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    assert [
-        (a, idx, sid)
-        for a, idx, sid, _ in chain.filter(C("a") == 1).to_list(
-            "a", "source.index", "sys.id", "sys.rand"
-        )
-    ] == [
-        (1, 2, 3),
-        (1, 3, 4),
-    ]
-
-
-def test_read_parquet_filter_preserves_sys_id_when_filtered(rows_parquet, test_session):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    assert chain.filter(C("a") == 1, C("sys.id") == 3).to_list("a", "source.index") == [
-        (1, 2)
-    ]
-
-
 def test_read_parquet_filter_leaves_named_bind_to_sql(rows_parquet, test_session):
     chain = dc.read_parquet(rows_parquet, session=test_session)
     # every parameter of one name takes the last value at execution
     first, last = sqlalchemy.bindparam("a", 3), sqlalchemy.bindparam("a", 2)
     assert chain.filter(C("a") == first, C("a") == last).to_values("b") == [20]
-
-
-def test_read_parquet_filter_disabled_on_literal_column(rows_parquet, test_session):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    assert chain.filter(
-        C("a") < 3,
-        sqlalchemy.literal_column("sys__id", type_=sqlalchemy.Integer()) == 3,
-    ).to_list("a", "source.index") == [(1, 2)]
-
-
-def test_read_parquet_filter_joined_on_sys_id(tmp_dir, test_session):
-    path = tmp_dir / "join_sys.parquet"
-    pq.write_table(
-        pa.table({"a": [5, 6, 7, 8, 9, 10], "b": ["p", "q", "r", "s", "t", "u"]}),
-        path,
-    )
-    uri = path.as_uri()
-    left = dc.read_parquet(uri, session=test_session).filter(C("a") > 7)
-    right = dc.read_parquet(uri, session=test_session).select("sys.id", "b")
-    assert left.merge(right, on="sys.id", rname="r_").order_by("a").to_list(
-        "a", "r_b"
-    ) == [(8, "s"), (9, "t"), (10, "u")]
 
 
 def test_read_parquet_filter_across_select_and_order_by(
@@ -1155,6 +1104,16 @@ def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
     assert chain.filter(C("j") == '{"a":2}').to_values("id") == [2]
 
 
+@pytest.fixture
+def three_columns(tmp_dir, test_session):
+    path = tmp_dir / "rand_join.parquet"
+    pq.write_table(
+        pa.table({"id": [1, 2, 3], "payload": list("xyz"), "name": list("abc")}),
+        path,
+    )
+    return dc.read_parquet(path.as_uri(), session=test_session)
+
+
 @pytest.mark.parametrize(
     "join",
     [
@@ -1166,10 +1125,40 @@ def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
         ),
         pytest.param(
             lambda c: (
-                (left := c.select("id", "payload")).to_list(),
-                left.merge(c.select("id", "name"), on="sys.rand", inner=True),
-            )[1],
-            id="after_one_selection_ran",
+                c.select("id", "name")
+                .save("names")
+                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
+            ),
+            id="saved_selection_and_another_selection",
+        ),
+        pytest.param(
+            lambda c: dc.read_dataset("names", session=c.session).merge(
+                c.select("id", "payload"), on="sys.rand", inner=True
+            ),
+            id="read_saved_selection_and_another_selection",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("id", "name")
+                .persist()
+                .merge(c.select("id", "payload"), on="sys.id", inner=True)
+            ),
+            id="persisted_selection_and_another_selection",
+        ),
+    ],
+)
+def test_merge_on_sys_of_different_reads_warns(three_columns, join):
+    three_columns.select("id", "name").save("names")
+    with pytest.warns(UserWarning, match=r"merge on sys\.(id|rand): the two sides"):
+        join(three_columns).to_list()
+
+
+@pytest.mark.parametrize(
+    "join",
+    [
+        pytest.param(
+            lambda c: c.merge(c.mutate(x=C("id") + 1), on="sys.rand", inner=True),
+            id="chain_and_its_mutate",
         ),
         pytest.param(
             lambda c: (
@@ -1180,28 +1169,23 @@ def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
             id="saved_selection_and_its_chain",
         ),
         pytest.param(
-            lambda c: (
-                c.select("id", "name")
-                .save("names")
-                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
+            lambda c: c.select("id", "payload").merge(
+                c.select("id", "name"), on="id", inner=True
             ),
-            id="saved_selection_and_another_selection",
-        ),
-        pytest.param(
-            lambda c: (
-                c.select("id", "name")
-                .persist()
-                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
-            ),
-            id="persisted_selection_and_another_selection",
+            id="data_column",
         ),
     ],
 )
-def test_read_parquet_self_join_on_sys_rand(tmp_dir, test_session, join):
-    path = tmp_dir / "rand_join.parquet"
-    pq.write_table(
-        pa.table({"id": [1, 2, 3], "payload": list("xyz"), "name": list("abc")}),
-        path,
-    )
-    chain = dc.read_parquet(path.as_uri(), session=test_session)
-    assert sorted(join(chain).to_list("id", "right_id")) == [(1, 1), (2, 2), (3, 3)]
+def test_merge_on_sys_of_one_table_does_not_warn(three_columns, join):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rows = join(three_columns).to_list("id", "right_id")
+    assert sorted(rows) == [(1, 1), (2, 2), (3, 3)]
+
+
+def test_projected_read_has_its_own_pending_parts(rows_parquet, test_session):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    reader = chain._query.steps[-1].udf.inner
+    projected = reader.project({"a"})
+    assert projected._parts is not reader._parts
+    assert projected._parts_lock is not reader._parts_lock

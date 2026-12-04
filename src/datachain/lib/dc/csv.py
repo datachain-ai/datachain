@@ -55,7 +55,7 @@ def read_csv(
             See https://arrow.apache.org/docs/python/generated/pyarrow.csv.ParseOptions.html
         columns: Input columns to read, in order. Accepts original or normalized
             names, e.g. "ZIP Code" or "zip_code". If omitted, the columns the
-            chain uses, or all of them when `output` is given.
+            chain uses, or all of them when `output` or `column` is given.
 
     Example:
         Read a file or directory:
