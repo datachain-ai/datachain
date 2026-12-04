@@ -4,7 +4,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from functools import cached_property, partial, wraps
-from time import sleep
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -74,6 +74,8 @@ logger = logging.getLogger("datachain")
 RETRY_START_SEC = 0.01
 RETRY_MAX_TIMES = 10
 RETRY_FACTOR = 2
+RECLAIM_BATCH_PAGES = 1024
+RECLAIM_BUDGET_SEC = 0.5
 
 DETECT_TYPES = sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
 
@@ -200,16 +202,19 @@ class SQLiteDatabaseEngine(DatabaseEngine):
             db.execute("PRAGMA cache_size = -102400")  # 100 MiB
             # Switching to WAL requires an exclusive lock, so retry briefly
             # in case another process is initializing the same DB file.
-            for _ in range(5):
+            for attempt in range(6):
                 try:
+                    if (
+                        db_file != ":memory:"
+                        and db.execute("PRAGMA page_count").fetchone()[0] == 0
+                    ):
+                        db.execute("PRAGMA auto_vacuum = INCREMENTAL")
                     db.execute("PRAGMA journal_mode = WAL")
                     break
                 except sqlite3.OperationalError as e:
-                    if not _is_sqlite_lock_error(e):
+                    if attempt == 5 or not _is_sqlite_lock_error(e):
                         raise
                     sleep(1)
-            else:
-                db.execute("PRAGMA journal_mode = WAL")  # final attempt, let it raise
             db.execute("PRAGMA synchronous = NORMAL")
             db.execute("PRAGMA case_sensitive_like = ON")
 
@@ -1068,3 +1073,23 @@ class SQLiteWarehouse(AbstractWarehouse):
                 create_fn=lambda n: self.create_udf_table(columns, name=n),
                 progress_cb=pbar.update,
             )
+
+    def reclaim_space(self) -> None:
+        if self.db.is_closed or self.db.db_file == ":memory:":
+            return
+        conn = self.db.db
+        if conn.in_transaction:
+            return  # executescript() would commit it
+        try:
+            if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+                return
+            free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+            deadline = monotonic() + RECLAIM_BUDGET_SEC
+            # One write transaction per batch lets other writers in between.
+            for _ in range(0, free, RECLAIM_BATCH_PAGES):
+                # execute() frees only one page per call on Python 3.11
+                conn.executescript(f"PRAGMA incremental_vacuum({RECLAIM_BATCH_PAGES})")
+                if monotonic() >= deadline:
+                    break  # later writes reuse the remaining free pages
+        except sqlite3.OperationalError as e:
+            logger.debug("Skipping space reclaim: %s", e)
