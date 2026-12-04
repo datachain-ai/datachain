@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import posixpath
+import re
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -9,6 +10,8 @@ from datachain.lib.file import File, FileRow
 from datachain.progress import tqdm
 
 from .fsspec import Client, ResultQueue
+
+COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 class classproperty:  # noqa: N801
@@ -181,7 +184,12 @@ class HfClient(Client):
             file.get_fs_path(),
             **self._block_size_kwargs(block_size),
             **self._version_kwargs(file.version),
-            **({"size": file.size} if file.size and file.size > 0 else {}),
+            # the size holds at a commit; a branch may have moved on
+            **(
+                {"size": file.size}
+                if file.size > 0 and COMMIT.fullmatch(file.version)
+                else {}
+            ),
         )
 
     async def _check_unchanged(
