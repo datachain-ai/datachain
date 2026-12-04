@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, unquote
 
 import pytest
 from fsspec.asyn import sync
-from huggingface_hub import HfApi, hf_file_system
+from huggingface_hub import hf_file_system
 from huggingface_hub.hf_file_system import HfFileSystemFile
 from huggingface_hub.utils import _http, get_session
 
@@ -578,9 +578,6 @@ def test_each_listing_reads_the_hubs_current_tree(client, hub):
     assert len(client.fs.sync_fs.dircache["datasets/org/repo"]) == 1
 
 
-@pytest.mark.skipif(
-    not hasattr(HfApi, "list_bucket_tree"), reason="the SDK has no buckets"
-)
 def test_recursive_listing_of_a_bucket_skips_siblings(catalog, hub):
     hub.bucket.update({"logs/a.parquet": b"a" * 100, "logs_old/b.parquet": b"b"})
     client = HfClient("buckets", {"token": False}, catalog.cache)
