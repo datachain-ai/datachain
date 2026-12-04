@@ -1060,8 +1060,7 @@ def filter_batches(
                     index,
                     pbar,
                 ):
-                    if batch.num_rows:
-                        matched = 2
+                    matched = 2
                     yield indices, batch
                 continue
             rg = groups[i]
@@ -1239,9 +1238,6 @@ class ArrowGenerator(Generator):
         self, file: File, download_cb: "Callback | None" = None
     ) -> bool:
         if self.params is not None and "lance_fragment" in self.params.values:
-            return False
-        # Let filtering choose the row groups before fetching their payload.
-        if self.filter is not None and not file._caching_enabled:
             return False
         if await super()._prefetch_file(file, download_cb):
             return True

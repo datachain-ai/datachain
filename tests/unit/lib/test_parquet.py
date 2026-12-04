@@ -774,6 +774,33 @@ def test_read_parquet_filter_pushdown_nulls_and_booleans(
     )
 
 
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        pytest.param(C("cat").is_(None) | (C("id") == 0), [0, 1, 4, 5], id="some_null"),
+        pytest.param(C("an").is_(None), list(range(8)), id="all_null"),
+    ],
+)
+def test_read_parquet_filter_is_none_on_dictionary_column_keeps_null_row_groups(
+    tmp_dir, test_session, predicate, expected
+):
+    path = tmp_dir / "dict.parquet"
+    cat = ["k1", None, "k2", "k1", None, None, "k3", "k3"]
+    pq.write_table(
+        pa.table(
+            {
+                "id": list(range(8)),
+                "cat": pa.array(cat).dictionary_encode(),
+                "an": pa.array([None] * 8, type=pa.string()).dictionary_encode(),
+            }
+        ),
+        path,
+        row_group_size=2,
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    assert sorted(chain.filter(predicate).to_values("id")) == expected
+
+
 @skip_if_not_sqlite
 @pytest.mark.parametrize(
     "predicate,expected",

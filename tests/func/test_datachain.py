@@ -1880,7 +1880,8 @@ def test_read_parquet_columns_fetch_only_those_columns(
     assert sum(cb.value for cb in download_callbacks) > 0
 
 
-@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.filterwarnings("ignore:Sending a large body:ResourceWarning")
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
 @pytest.mark.parametrize("version_aware", [False], indirect=True)
 def test_read_parquet_filter_fetches_only_matching_row_groups(
     cloud_test_catalog_upload, fetched_bytes
@@ -1907,7 +1908,8 @@ def test_read_parquet_filter_fetches_only_matching_row_groups(
     assert 0 < fetched_bytes[0] < file.size // 4
 
 
-@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.filterwarnings("ignore:Sending a large body:ResourceWarning")
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
 @pytest.mark.parametrize("version_aware", [False], indirect=True)
 @pytest.mark.parametrize(
     "start_id,expected,small_bytes,max_requests",

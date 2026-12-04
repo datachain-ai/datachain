@@ -713,7 +713,7 @@ def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfi
 
 @pytest.mark.parametrize("prefetch_max_size", [1, 8 * 1024 * 1024])
 @pytest.mark.parametrize("cache", [False, True])
-def test_filtered_parquet_skips_eager_prefetch(
+def test_filtered_parquet_prefetches_only_whole_small_files(
     tmp_path, test_session, http_server, monkeypatch, mocker, prefetch_max_size, cache
 ):
     pq.write_table(
@@ -736,7 +736,7 @@ def test_filtered_parquet_skips_eager_prefetch(
     )
 
     assert rows == [(1, "y")]
-    assert ordinary.call_count == int(cache)
+    assert ordinary.call_count == 1
     assert ranges.call_count == 0
 
 
