@@ -14,7 +14,7 @@ from types import MappingProxyType
 import sqlalchemy as sa
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.elements import BindParameter, ColumnClause, Label, literal
+from sqlalchemy.sql.elements import Label, literal
 from sqlalchemy.sql.expression import case
 from sqlalchemy.sql.functions import func
 
@@ -496,31 +496,13 @@ def name_file_ext_length(name):
     return case((func.instr(name, dot) == 0, 0), else_=expr)
 
 
-def is_plain_column(expr) -> bool:
-    return isinstance(expr, ColumnClause) and not expr.is_literal
-
-
 def path_file_stem(path):
-    no_slash = func.instr(path, slash) == 0
+    # The callback takes text; a number keeps SQLite's stem of its text form.
     sqlite_stem = func.rtrim(
         func.substr(path, 1, func.length(path) - name_file_ext_length(path)), dot
     )
-    callback = func.dc_path_file_stem(path)
-    if is_plain_column(path):
-        # The callback cannot take invalid UTF-8; SQLite's functions stop at a NUL.
-        in_sqlite = (func.typeof(path) != "text") | (
-            func.instr(path, func.char(0)) == 0
-        )
-        return case((no_slash & in_sqlite, sqlite_stem), else_=callback)
-    # SQLite length() stops at NUL. A volatile path can change after this check.
-    has_nul = (func.typeof(path) == "text") & (func.instr(path, func.char(0)) > 0)
-    parent_length = func.length(path_parent(path))
-    name = func.ltrim(func.substr(path, parent_length + 1), slash)
-    stem_length = func.length(path) - parent_length - name_file_ext_length(name)
-    sqlite_path_stem = func.ltrim(
-        func.rtrim(func.substr(path, parent_length + 1, stem_length), dot), slash
-    )
-    return case((has_nul, callback), (no_slash, sqlite_stem), else_=sqlite_path_stem)
+    is_number = func.typeof(path).in_(["integer", "real"])
+    return case((is_number, sqlite_stem), else_=func.dc_path_file_stem(path))
 
 
 def path_file_ext(path):
@@ -661,11 +643,7 @@ def compile_array_get_element(element, compiler, **kwargs):
     if len(clauses) == 2:
         arr, idx = clauses
         split = arr.element if isinstance(arr, Label) else arr
-        if (
-            isinstance(split, string.split)
-            and len(split.clauses.clauses) in (2, 3)
-            and (isinstance(idx, BindParameter) or is_plain_column(idx))
-        ):
+        if isinstance(split, string.split) and len(split.clauses.clauses) in (2, 3):
             source, sep, *maxsplit = split.clauses.clauses
             fused = func.dc_split_element(
                 source, sep, *maxsplit or [sa.literal_column("-1")], idx

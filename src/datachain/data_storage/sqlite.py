@@ -40,6 +40,7 @@ from sqlalchemy.sql.sqltypes import TupleType
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 import datachain.sql.sqlite
+from datachain import json
 from datachain.data_storage import AbstractDBMetastore, AbstractWarehouse
 from datachain.data_storage.codec import (
     TypeCodec,
@@ -979,8 +980,6 @@ def decode_sqlite_datetime(value: Any) -> Any:
 
 
 def _decode_array(item: Callable[[Any], Any], value: Any) -> Any:
-    from datachain import json
-
     return item(json.loads(value) if isinstance(value, str) else value)
 
 

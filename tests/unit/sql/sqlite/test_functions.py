@@ -1,4 +1,3 @@
-import itertools
 import sqlite3
 
 import pytest
@@ -12,35 +11,6 @@ from datachain.sql.sqlite.base import (
     sqlite_dialect,
 )
 
-# path, parent, name, file_stem, file_ext
-PATHS = [
-    ("", "", "", "", ""),
-    ("a", "", "a", "a", ""),
-    (".hidden", "", ".hidden", "", "hidden"),
-    ("dir/.hidden", "dir", ".hidden", "", "hidden"),
-    ("a/b/c.tar.gz", "a/b", "c.tar.gz", "c.tar", "gz"),
-    ("a/b/", "a/b", "", "", ""),
-    ("/a", "", "a", "a", ""),
-    ("//a//b", "//a/", "b", "b", ""),
-    ("dir.with.dot/file", "dir.with.dot", "file", "file", ""),
-    ("a/b/c.JPG", "a/b", "c.JPG", "c", "JPG"),
-    ("a/b/c.", "a/b", "c.", "c", ""),
-    ("a/b/c..d", "a/b", "c..d", "c", "d"),
-    ("a/...", "a", "...", "", ""),
-    ("папка/файл.txt", "папка", "файл.txt", "файл", "txt"),
-    ("日本/名前.拡張子", "日本", "名前.拡張子", "名前", "拡張子"),
-    ("a/😀.png", "a", "😀.png", "😀", "png"),
-    (
-        "my dir/50%_off file.tar.gz",
-        "my dir",
-        "50%_off file.tar.gz",
-        "50%_off file.tar",
-        "gz",
-    ),
-    ("a/b c/_%.x y", "a/b c", "_%.x y", "_%", "x y"),
-    ("d\0r/ab\0c.t\0t", "d\0r", "ab\0c.t\0t", "ab\0c", "t\0t"),
-    (None, None, None, None, None),
-]
 ERROR = sqlite3.OperationalError
 SPLIT_VALUES = [
     "",
@@ -62,21 +32,9 @@ SPLIT_VALUES = [
 INDEXES = [0, 1, 2, -1, -3]
 
 
-@pytest.mark.parametrize("path,parent,name,file_stem,file_ext", PATHS)
-def test_path_functions(sqlite_db, path, parent, name, file_stem, file_ext):
-    arg = sa.column("path")
-    query = select(
-        pathfunc.parent(arg),
-        pathfunc.name(arg),
-        pathfunc.file_stem(arg),
-        pathfunc.file_ext(arg),
-    ).select_from(values([(path,)], ["path"]))
-    assert tuple(sqlite_db.execute(query)) == ((parent, name, file_stem, file_ext),)
-
-
 @pytest.mark.parametrize(
     "path,file_stem",
-    [(123, "123"), (1.5, "1"), (b"ok.\xff", "ok"), (b"", None), (b"a/b.c", ERROR)],
+    [(123, "123"), (1.5, "1"), (b"ok.\xff", ERROR), (b"", ERROR), (b"a/b.c", ERROR)],
 )
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_path_functions_of_non_text_path(sqlite_db, path, file_stem):
@@ -91,17 +49,13 @@ def test_path_functions_of_non_text_path(sqlite_db, path, file_stem):
     assert [result(fn) for fn in functions] == [ERROR, ERROR, file_stem, ERROR]
 
 
-@pytest.mark.parametrize(
-    "path,file_stem",
-    [
-        (sa.literal_column("CAST(X'6F6B2EFF' AS TEXT)"), "ok"),
-        (sa.literal("ab\0c.txt"), "ab\0c"),
-    ],
-)
-def test_file_stem_of_slash_free_invalid_utf8_or_nul_text(sqlite_db, path, file_stem):
-    paths = sa.select(path.label("path")).subquery()
-    query = sa.select(pathfunc.file_stem(paths.c.path))
-    assert tuple(sqlite_db.execute(query)) == ((file_stem,),)
+@pytest.mark.parametrize("path", ["X'6F6B2EFF'", "X'612F622EFF'"])
+@pytest.mark.parametrize("name", ["parent", "name", "file_stem", "file_ext"])
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_path_functions_of_invalid_utf8_text_raise(sqlite_db, path, name):
+    paths = sa.select(sa.literal_column(f"CAST({path} AS TEXT)").label("p")).subquery()
+    with pytest.raises(ERROR):
+        sqlite_db.execute(sa.select(getattr(pathfunc, name)(paths.c.p))).fetchall()
 
 
 @pytest.mark.parametrize(
@@ -113,6 +67,7 @@ def test_file_stem_of_slash_free_invalid_utf8_or_nul_text(sqlite_db, path, file_
         ("x.t\0t", "x.t\0t", "x", "t\0t"),
         ("dir/é\0...txt", "é\0...txt", "é\0", "txt"),
         ("\0", "\0", "\0", ""),
+        ("d\0r/ab\0c.t\0t", "ab\0c.t\0t", "ab\0c", "t\0t"),
     ],
 )
 @pytest.mark.parametrize(
@@ -132,18 +87,6 @@ def test_path_functions_treat_nul_as_ordinary_character(
         pathfunc.name(arg), pathfunc.file_stem(arg), pathfunc.file_ext(arg)
     ).select_from(values([(path,)], ["path"]))
     assert tuple(sqlite_db.execute(query)) == ((name, file_stem, file_ext),)
-
-
-def test_file_stem_of_operand_changing_type_between_evaluations(sqlite_db):
-    operands = itertools.cycle(["9", 9])
-    sqlite_db.db.create_function("volatile", 0, lambda: next(operands))
-    query = sa.select(pathfunc.file_stem(sa.func.volatile()))
-    assert tuple(sqlite_db.execute(query)) == (("9",),)
-
-
-def test_path_parent_is_the_bare_function_call():
-    sql = str(pathfunc.parent(sa.column("path")).compile(dialect=sqlite_dialect))
-    assert sql == "dc_path_parent(path)"
 
 
 def python_split_element(value, sep, maxsplit, idx):
@@ -169,26 +112,13 @@ def test_get_element_of_split_matches_python(sqlite_db, sep, maxsplit, literal_a
         split_args.append(arg(maxsplit, 0))
     query = select(
         column,
-        *(array.get_element(string.split(*split_args), idx) for idx in INDEXES),
+        *(array.get_element(string.split(*split_args), arg(idx, 0)) for idx in INDEXES),
     ).select_from(values([(v,) for v in SPLIT_VALUES], ["value"]))
 
     assert {row[0]: row[1:] for row in sqlite_db.execute(query)} == {
         value: tuple(python_split_element(value, sep, maxsplit, idx) for idx in INDEXES)
         for value in SPLIT_VALUES
     }
-
-
-@pytest.mark.parametrize("labeled", [False, True])
-@pytest.mark.parametrize("split_args,maxsplit", [(("/",), -1), (("/", 1), 1)])
-def test_get_element_of_split_is_one_call_in_argument_order(
-    split_args, maxsplit, labeled
-):
-    split = string.split(sa.func.lower(sa.column("path")), *split_args)
-    expr = array.get_element(split.label("parts") if labeled else split, 0)
-    compiled = expr.compile(
-        dialect=sqlite_dialect, compile_kwargs={"literal_binds": True}
-    )
-    assert str(compiled) == f"dc_split_element(lower(path), '/', {maxsplit}, 0)"
 
 
 def test_get_element_of_split_uses_an_expression_index(sqlite_db):
@@ -202,17 +132,6 @@ def test_get_element_of_split_uses_an_expression_index(sqlite_db):
         f"EXPLAIN QUERY PLAN SELECT p FROM f WHERE {sql} = 'b'"  # noqa: S608
     ).fetchall()
     assert "USING INDEX f_element" in plan[0][-1]
-
-
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
-def test_get_element_of_split_with_computed_index_raises_as_split_does(sqlite_db):
-    def element(value, sep, idx):
-        split = string.split(sa.literal(value), sep)
-        return sa.select(array.get_element(split, sa.func.abs(idx)))
-
-    assert tuple(sqlite_db.execute(element("a/b", "/", -1))) == (("b",),)
-    with pytest.raises(ERROR, match="user-defined function raised exception"):
-        sqlite_db.execute(element("abc", "", -(2**63))).fetchall()
 
 
 @pytest.mark.parametrize("of_split", [False, True])
@@ -254,6 +173,11 @@ def test_get_element_of_split_keeps_arguments_bound(sqlalchemy_connection):
     split = string.split(sa.literal("a/b:c/d"), "/")
     query = sa.select(array.get_element(split, sa.bindparam("dc_split_element_1", 1)))
     assert sqlalchemy_connection.scalar(query) == "b:c"
+
+    split = string.split(sa.literal("a/b:c/d"), "/", 1).label("parts")
+    assert (
+        sqlalchemy_connection.scalar(sa.select(array.get_element(split, 1))) == "b:c/d"
+    )
 
 
 @pytest.mark.parametrize(

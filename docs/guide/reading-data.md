@@ -406,7 +406,7 @@ labeled = files.merge(labels, on="file.path", right_on="path")
 | AWS S3 | `s3://bucket-name/path/` |
 | Google Cloud Storage | `gs://bucket-name/path/` |
 | Azure Blob Storage | `az://container-name/path/` |
-| HuggingFace Hub | `hf://dataset-name` |
+| HuggingFace Hub | `hf://datasets/<org>/<name>/path/` |
 | Local Filesystem | `./path/to/data` or `file://path` |
 
 Each provider uses standard credential locations by default. For non-default configurations, use `client_config`:
