@@ -140,7 +140,11 @@ class Cache:  # noqa: PLW1641
         )
         try:
             await client.get_file(
-                from_path, tmp_info, callback=cb, version_id=file.version
+                from_path,
+                tmp_info,
+                callback=cb,
+                version_id=file.version,
+                expected_size=file.size if file.size > 0 else None,  # as listed
             )
             oid = file.get_hash()
             self.odb.add(tmp_info, odb_fs, oid, hardlink=True)

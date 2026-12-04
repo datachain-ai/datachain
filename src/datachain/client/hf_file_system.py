@@ -3,12 +3,76 @@
 from dataclasses import replace
 from typing import Any
 
-from huggingface_hub import HfFileSystem
+from huggingface_hub import HfFileSystem, hf_hub_url
 from huggingface_hub.hf_file_system import (
+    HfFileSystemFile,
     HfFileSystemResolvedBucketPath,
     HfFileSystemResolvedRepositoryPath,
+    HfFileSystemStreamFile,
 )
-from huggingface_hub.utils import parse_hf_uri
+from huggingface_hub.utils import EntryNotFoundError, parse_hf_uri
+
+
+def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
+    """The file's URL at its resolved revision."""
+    resolved = file_obj.resolved_path
+    if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
+        return file_obj.fs.url(file_obj.path)
+    return hf_hub_url(
+        resolved.repo_id,
+        resolved.path_in_repo,
+        repo_type=resolved.repo_type,
+        revision=resolved.revision,
+        endpoint=file_obj.fs.endpoint,
+    )
+
+
+class _PinnedFile(HfFileSystemFile):
+    def url(self) -> str:
+        return _file_url(self)
+
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        try:
+            return super()._fetch_range(start, end)
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
+
+
+class _PinnedStreamFile(HfFileSystemStreamFile):
+    def url(self) -> str:
+        return _file_url(self)
+
+    def _take_size(self) -> None:
+        """The size a full, unencoded response announces."""
+        if getattr(self.response, "status_code", None) != 200:
+            return
+        headers = getattr(self.response, "headers", None) or {}
+        if (
+            headers.get("Content-Encoding", "identity").lower() == "identity"
+            and (length := headers.get("Content-Length"))
+            and str(length).isdigit()
+        ):
+            known = getattr(self, "size", None)  # from the first full response
+            if known is not None and int(length) != known:
+                raise OSError(f"{self.path} is {length} bytes, not {known} bytes")
+            self.size = int(length)
+
+    def _open_connection(self):
+        try:
+            super()._open_connection()
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
+        self._take_size()
+        if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
+            # a full body on resume: skip what was read
+            resume_loc, self.loc = self.loc, 0
+            while self.loc < resume_loc:
+                skipped = self._read_from_stream(
+                    self._stream_iterator, min(resume_loc - self.loc, 1 << 23)
+                )
+                if not skipped:
+                    raise OSError(f"{self.path} ended before byte {resume_loc}")
+                self.loc += len(skipped)
 
 
 class PinnedHfFileSystem(HfFileSystem):
@@ -25,11 +89,32 @@ class PinnedHfFileSystem(HfFileSystem):
         uri = replace(parse_hf_uri(f"hf://{path}"), revision=revision).to_uri()
         return super().resolve_path(uri, revision=revision)
 
-    def get_file(self, rpath: str, *args: Any, **kwargs: Any) -> None:
-        # the path carries the revision too, for fsspec's generic copy
-        if (revision := kwargs.get("revision")) is not None:
-            rpath = self.resolve_path(rpath, revision=revision).unresolve()
-        return super().get_file(rpath, *args, **kwargs)
+    def _open(
+        self,
+        path: str,
+        mode: str = "rb",
+        block_size: int | None = None,
+        revision: str | None = None,
+        **kwargs: Any,
+    ) -> HfFileSystemFile | HfFileSystemStreamFile:
+        if mode != "rb":
+            return super()._open(
+                path, mode=mode, block_size=block_size, revision=revision, **kwargs
+            )
+        block_size = block_size if block_size is not None else self.block_size
+        if block_size is not None:
+            kwargs["block_size"] = block_size
+        cls = _PinnedStreamFile if block_size == 0 else _PinnedFile
+        return cls(self, path, mode=mode, revision=revision, **kwargs)
+
+    def commit_of(self, resolved: HfFileSystemResolvedRepositoryPath) -> str:
+        """The commit a branch or tag of ``resolved``'s repository points to."""
+        info = self._api.repo_info(
+            resolved.repo_id,
+            revision=resolved.revision,
+            repo_type=resolved.repo_type,
+        )
+        return info.sha or resolved.revision
 
     def ls(
         self,
