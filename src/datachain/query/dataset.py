@@ -1842,6 +1842,8 @@ class RegenerateSystemColumns(Step):
         return step_result(q, new_query.selected_columns)
 
 
+# The columns every row gets: a read that names them reads in full, since a
+# narrowed read gives its rows other values.
 _SYS = frozenset({"sys__id", "sys__rand"})
 _SYS_NAMES = _SYS | {"rowid", "_rowid_", "oid"}  # SQLite's names of sys__id
 
