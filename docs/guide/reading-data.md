@@ -75,7 +75,7 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 When `columns` and `output` are omitted, DataChain keeps only the columns your chain actually uses. When you narrow columns with `select()`, `group_by()`, `count()`, or `gen()`, Parquet reads only those columns from the file; CSV parses the whole file but stores only those columns; `read_json()` reads all columns. You can place `filter()`, `order_by()`, and `mutate()` before `select()` in any order — DataChain keeps only the columns needed by those steps. A `map()` before the narrowing step, `select_except()`, and a join of chains that are not narrowed themselves read every column.
 
-For Parquet, `filter()` conditions on `int`, `str`, `bool`, and `bytes` columns are applied while reading the file, so only matching rows are read; results are unchanged. A filter is applied this way when only `filter()`, `select()`, and `order_by()` come between it and `read_parquet()`.
+When `columns` and `output` are omitted, Parquet also applies `filter()` conditions on `int`, `str`, `bool`, and `bytes` columns while reading the file, so only matching rows are read; results are unchanged. A filter is applied this way when only `filter()`, `select()`, and `order_by()` come between it and `read_parquet()`.
 
 For `read_csv()`, `read_parquet()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 

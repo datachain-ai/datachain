@@ -5,7 +5,6 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import sqlalchemy  # noqa: F401
 from sqlalchemy.sql import operators as sa_op
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -41,6 +40,8 @@ def _filter_fields(
             and (optional or not field.nullable)
             and not pa.types.is_null(col_type)
             and not pa.types.is_uint64(col_type)
+            # pyarrow<26 prunes row groups of a dictionary column's nulls
+            and not pa.types.is_dictionary(col_type)
         ):
             fields[name] = (raw, anno)
     return fields

@@ -3006,7 +3006,7 @@ class DataChain:
         )
 
         if (
-            nrows is not None
+            nrows
             and format not in ["csv", "json"]
             and not isinstance(format, (CsvFileFormat, JsonFileFormat))
         ):
