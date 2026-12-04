@@ -2598,7 +2598,7 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
                 break
         elif not isinstance(step, SQLOrderBy):
             break
-    if filters and any(_uses_sys(step) for step in steps):
+    if filters and (_maps_read_rows(steps) or any(_uses_sys(s) for s in steps)):
         return []
     return filters
 

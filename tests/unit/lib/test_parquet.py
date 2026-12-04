@@ -232,6 +232,25 @@ def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
     assert arrow_reads == [["a", "b", "c"]]
 
 
+def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
+    rows_parquet, test_session, arrow_reads
+):
+    calls = 0
+
+    def slow(a: int) -> int:
+        nonlocal calls
+        calls += 1
+        return a + 1
+
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    mapped = chain.filter(C("a") >= 2).map(x=slow)
+    assert mapped.to_values("x") == [4, 3]
+    joined = mapped.merge(chain.select("c"), on="sys.id")
+    assert sorted(joined.to_list("x", "c")) == [(3, 200), (4, 100)]
+    assert calls == 2
+    assert arrow_reads == [["a", "b", "c"]]
+
+
 def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow_reads):
     csv_path = tmp_dir / "rows.csv"
     csv_path.write_text("a,b,c\n3,30,100\n2,20,200\n")
