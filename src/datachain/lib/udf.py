@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import inspect
 import logging
@@ -40,6 +41,7 @@ from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.utils import TIME_ZERO, internal, safe_closing
 
 logger = logging.getLogger("datachain")
+PREFETCH_FILE_WORKERS = 20
 
 if TYPE_CHECKING:
     from collections import abc
@@ -695,6 +697,8 @@ class _PrefetchBudget:
         self.rows = self.bytes = 0
         self.targets: Counter[str] = Counter()
         self.target_sizes: dict[str, int] = {}
+        # parent files stay for the run: a later row may read another virtual file
+        self.parents: set[str] = set()
         self.stopped = False
         self.changed = threading.Condition()
 
@@ -736,11 +740,13 @@ class _PrefetchBudget:
             ):
                 self.changed.wait()
             self.rows += 1
-            for oid, (_, size, _) in item.items():
+            for oid, (_, size, evict) in item.items():
                 if not self.targets[oid]:
                     self.bytes += size
                     self.target_sizes[oid] = size
                 self.targets[oid] += 1
+                if not evict:
+                    self.parents.add(oid)
 
     def give_back(self, item: Mapping[str, _Target], remove: bool = False) -> None:
         with self.changed:
@@ -750,7 +756,7 @@ class _PrefetchBudget:
                 if not self.targets[oid]:
                     del self.targets[oid]
                     self.bytes -= self.target_sizes.pop(oid)
-                    if remove and evict:
+                    if remove and evict and oid not in self.parents:
                         _remove_target(target)
             self.changed.notify_all()
 
@@ -763,17 +769,41 @@ async def _prefetch_input(
         None
     ),
 ) -> None:
+    # Up to PREFETCH_FILE_WORKERS distinct files download at once; copies of
+    # one file wait in the same queue, so they don't take a worker each.
+    groups: dict[str, list[File]] = {}
     for obj in files:
-        try:
-            prefetched = (
-                await prefetch_file(obj, download_cb)
-                if prefetch_file is not None
-                else await obj._prefetch(download_cb)
-            )
-            if prefetched:
-                after_prefetch()
-        except FileError as e:
-            logger.warning("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
+        groups.setdefault(obj.get_hash(), []).append(obj)
+    pending = iter(groups.values())
+
+    async def download() -> None:
+        for group in pending:
+            for obj in group:
+                try:
+                    prefetched = (
+                        await prefetch_file(obj, download_cb)
+                        if prefetch_file is not None
+                        else await obj._prefetch(download_cb)
+                    )
+                    if prefetched:
+                        after_prefetch()
+                except FileError as e:
+                    logger.warning(
+                        "Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e
+                    )
+
+    workers = min(len(groups), PREFETCH_FILE_WORKERS)
+    if workers < 2:
+        await download()
+        return
+    tasks = [asyncio.create_task(download()) for _ in range(workers)]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def _prefetch_inputs(

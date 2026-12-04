@@ -9,7 +9,8 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from typing import Generic, TypeVar
 
 from fsspec.asyn import get_loop
@@ -67,13 +68,20 @@ class AsyncMapper(Generic[InputT, ResultT]):
         task.add_done_callback(self._tasks.discard)
         return task
 
+    async def _put_work(self, item: InputT) -> None:
+        if self._shutdown_producer.is_set():
+            return
+        await self.work_queue.put(item)
+        if self._shutdown_producer.is_set():
+            self._drain_work_queue()
+
     def _produce(self) -> None:
         try:
             with safe_closing(self.iterable):
                 for item in self.iterable:
                     if self._shutdown_producer.is_set():
                         return
-                    coro = self.work_queue.put(item)
+                    coro = self._put_work(item)
                     fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
                     fut.result()  # wait until the item is in the queue
         finally:
@@ -81,6 +89,13 @@ class AsyncMapper(Generic[InputT, ResultT]):
 
     async def produce(self) -> None:
         await self.to_thread(self._produce)
+
+    def _drain_work_queue(self) -> None:
+        q = self.work_queue
+        while not q.empty():
+            with suppress(asyncio.QueueEmpty):
+                q.get_nowait()
+                q.task_done()
 
     def shutdown_producer(self) -> None:
         """
@@ -96,12 +111,6 @@ class AsyncMapper(Generic[InputT, ResultT]):
         if self._on_shutdown is not None:
             self._on_shutdown()
         self.loop.call_soon_threadsafe(self._drain_work_queue)
-
-    def _drain_work_queue(self) -> None:
-        q = self.work_queue
-        while not q.empty():
-            q.get_nowait()
-            q.task_done()
 
     async def worker(self) -> None:
         while (item := await self.work_queue.get()) is not None:
@@ -173,13 +182,23 @@ class AsyncMapper(Generic[InputT, ResultT]):
     async def _break_iteration(self) -> None:
         """Signal that iteration must stop ASAP."""
         while not self.result_queue.empty():
-            self.result_queue.get_nowait()
+            with suppress(asyncio.QueueEmpty):
+                self.result_queue.get_nowait()
         await self.result_queue.put(None)
 
     def iterate(self, timeout=None) -> Generator[ResultT, None, None]:
         init = asyncio.run_coroutine_threadsafe(self.init(), self.loop)
         init.result()
-        async_run = asyncio.run_coroutine_threadsafe(self.run(), self.loop)
+        finished = threading.Event()
+
+        async def run():
+            try:
+                await self.run()
+            finally:
+                self._drain_work_queue()
+                finished.set()
+
+        async_run = asyncio.run_coroutine_threadsafe(run(), self.loop)
         try:
             while True:
                 if (result := self.next_result(timeout)) is not None:
@@ -192,7 +211,7 @@ class AsyncMapper(Generic[InputT, ResultT]):
             self.shutdown_producer()
             if not async_run.done():
                 async_run.cancel()
-                wait([async_run])
+            finished.wait()
             self._producer_is_shutdown.wait()
 
     def __iter__(self):
