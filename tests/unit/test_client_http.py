@@ -95,6 +95,7 @@ def test_get_uri_with_scheme_only_source_reads_host_from_path(client_class, path
     [
         ("https://example.com/reports", "?format=csv"),
         ("https://example.com/reports", "#latest"),
+        ("https://example.com", "data/a+b:c@d=e,f;g!h$i&j'k(l)*"),
         ("https://", "example.com?a=1/b=2"),
     ],
 )
@@ -102,6 +103,12 @@ def test_get_uri_returns_the_url_that_file_read_opens(source, path):
     client = HTTPSClient.from_source(source, Mock(spec=Cache))
 
     assert client.get_uri(path) == File(source=source, path=path).get_fs_path()
+
+
+def test_get_uri_of_http_client_from_https_source_keeps_https():
+    client = HTTPClient.from_source("https://example.com", Mock(spec=Cache))
+
+    assert client.get_uri("file.csv") == "https://example.com/file.csv"
 
 
 def test_read_storage_of_url_with_port_and_dotted_dir_reads_the_file(

@@ -62,7 +62,7 @@ class HTTPClient(Client):
         return parsed.path in ("", "/") and not parsed.query and not parsed.fragment
 
     def get_uri(self, rel_path: str) -> str:
-        base_url = f"{self.PREFIX}{self.name}"
+        base_url: str = self.uri
         if not self.name:
             host = re.split(r"[/?#]", rel_path, maxsplit=1)[0]
             base_url += host
@@ -81,8 +81,8 @@ class HTTPClient(Client):
                 path_part, query_part = path_part.split("?", 1)
                 query_part = f"?{query_part}"
 
-            # Preserve '/' delimiters and existing percent-escapes.
-            path_part = quote(path_part, safe="/%")
+            # Keep valid path characters as File.read() sends them; encode the rest.
+            path_part = quote(path_part, safe="/%:@!$&'()*+,;=")
             rel_path = f"{path_part}{query_part}{fragment_part}"
 
             if (
