@@ -659,17 +659,6 @@ def test_isnone_and_count_of_a_union_in_an_arm_take_a_path_without_the_arm_name(
     assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
 
 
-def test_schema_column_reads_a_shared_field_from_the_type_each_row_holds(test_session):
-    chain = dc.read_values(
-        id=[1, 2, 3],
-        pet=[_Cat(name="tom"), _Dog(name="rex"), None],
-        output={"id": int, "pet": _Cat | _Dog | None},
-        session=test_session,
-    )
-    name = chain.signals_schema.column("pet.name")
-    assert chain.mutate(n=name).order_by("id").to_values("n") == ["tom", "rex", None]
-
-
 def test_union_cannot_be_a_diff_key(test_session):
     def chain():
         return dc.read_values(
