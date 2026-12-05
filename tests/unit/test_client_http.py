@@ -87,6 +87,7 @@ def test_get_uri_after_parse_url_returns_the_url(url):
         (HTTPSClient, "https://", "example.com?a=1/b=2"),
         (HTTPSClient, "https://example.com/reports", "?format=csv"),
         (HTTPSClient, "https://example.com/reports", "#latest"),
+        (HTTPSClient, "https://example.com/reports/", "daily.csv"),
         (HTTPSClient, "https://example.com", "data/a+b:c@d=e,f;g!h$i&j'k(l)*"),
         (HTTPClient, "https://example.com", "file.csv"),
         (HTTPClient, "https://", "[::1]:8443/v1.0/file.txt"),
