@@ -2972,9 +2972,11 @@ class DataChain:
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
-            columns: Input columns to read, in order; all if omitted. Accepts original
-                or normalized names, e.g. "ZIP Code" or "zip_code". For Parquet exported
-                by DataChain, it picks signals as `select()` does, e.g. "p.x".
+            columns: Input columns to read, in order. Accepts original or normalized
+                names, e.g. "ZIP Code" or "zip_code". For Parquet exported by DataChain,
+                it picks signals as `select()` does, e.g. "p.x". Omit to read only the
+                columns the chain uses; all are read with `output` or `column`, or
+                for Parquet exported by DataChain.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3074,6 +3076,7 @@ class DataChain:
 
         # Prefetch downloads whole files, so a partial read prefetches only small ones.
         partial = nrows or (columns is not None and is_parquet(format))
+        projectable = infer and not col_names and not column and columns is None
         return self.gen(  # type: ignore[arg-type]
             ArrowGenerator(
                 schema,
@@ -3085,6 +3088,7 @@ class DataChain:
                 output_from_types=from_types,
                 parse_options=parse_options,
                 prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None,
+                projectable=projectable,
                 **kwargs,
             ),
             output=output,

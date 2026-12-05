@@ -42,9 +42,11 @@ def read_parquet(
             "source", or the first free "cN_source" if that name is taken.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
-        columns: Input columns to read, in order; all if omitted. Accepts original
-            or normalized names, e.g. "ZIP Code" or "zip_code". For Parquet exported
-            by DataChain, it picks signals as `select()` does, e.g. "p.x".
+        columns: Input columns to read, in order. Accepts original or normalized
+            names, e.g. "ZIP Code" or "zip_code". For Parquet exported by DataChain,
+            it picks signals as `select()` does, e.g. "p.x". Omit to read only the
+            columns the chain uses; all are read with `output` or `column`, or for
+            Parquet exported by DataChain.
         kwargs: Parameters to pass to `read_storage`. A directory or glob is
             listed once and the listing is reused for 4 hours, so files added or
             changed since are missed or fail to read. Pass `update=True` to list
