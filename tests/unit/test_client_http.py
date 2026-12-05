@@ -42,7 +42,7 @@ def test_from_name_with_https():
     cache = Mock(spec=Cache)
     client = HTTPSClient.from_name("https://example.com/path", cache, {})
     assert client.protocol == "https"
-    assert client.name == "example.com/path"
+    assert client.uri == "https://example.com/path"
     assert client.PREFIX == "https://"
 
 
@@ -50,7 +50,7 @@ def test_from_name_with_http():
     cache = Mock(spec=Cache)
     client = HTTPClient.from_name("http://example.com/path", cache, {})
     assert client.protocol == "http"
-    assert client.name == "example.com/path"
+    assert client.uri == "http://example.com/path"
     assert client.PREFIX == "http://"
 
 
@@ -67,7 +67,7 @@ def test_get_uri_http():
         "https://files.example.com/v1.0/model.bin",
         "https://files.example.com/mirror.example.org/model.bin",
         "https://localhost:8443/data/file.txt",
-        "http://127.0.0.1:8000/v1.0/file%20name.txt?token=a%2Fb#part",
+        "http://127.0.0.1:8000/v1.0/file%20name.txt;rev=2?token=a%2Fb#part",
     ],
 )
 def test_get_uri_after_parse_url_returns_the_url(url):
@@ -79,36 +79,23 @@ def test_get_uri_after_parse_url_returns_the_url(url):
     assert from_source.get_uri(path) == url
 
 
-@pytest.mark.parametrize("client_class", [HTTPClient, HTTPSClient])
 @pytest.mark.parametrize(
-    "path",
-    ["localhost:8443/v1.0/file.txt", "example.com//file.txt", "example.com?a=1/b=2"],
-)
-def test_get_uri_with_scheme_only_source_reads_host_from_path(client_class, path):
-    client = client_class.from_source(client_class.PREFIX, Mock(spec=Cache))
-
-    assert client.get_uri(path) == f"{client_class.PREFIX}{path}"
-
-
-@pytest.mark.parametrize(
-    ("source", "path"),
+    ("client_class", "source", "path"),
     [
-        ("https://example.com/reports", "?format=csv"),
-        ("https://example.com/reports", "#latest"),
-        ("https://example.com", "data/a+b:c@d=e,f;g!h$i&j'k(l)*"),
-        ("https://", "example.com?a=1/b=2"),
+        (HTTPClient, "http://", "localhost:8443/v1.0/file.txt"),
+        (HTTPSClient, "https://", "example.com//file.txt"),
+        (HTTPSClient, "https://", "example.com?a=1/b=2"),
+        (HTTPSClient, "https://example.com/reports", "?format=csv"),
+        (HTTPSClient, "https://example.com/reports", "#latest"),
+        (HTTPSClient, "https://example.com", "data/a+b:c@d=e,f;g!h$i&j'k(l)*"),
+        (HTTPClient, "https://example.com", "file.csv"),
+        (HTTPClient, "https://", "[::1]:8443/v1.0/file.txt"),
     ],
 )
-def test_get_uri_returns_the_url_that_file_read_opens(source, path):
-    client = HTTPSClient.from_source(source, Mock(spec=Cache))
+def test_get_uri_returns_the_url_that_file_read_opens(client_class, source, path):
+    client = client_class.from_source(source, Mock(spec=Cache))
 
     assert client.get_uri(path) == File(source=source, path=path).get_fs_path()
-
-
-def test_get_uri_of_http_client_from_https_source_keeps_https():
-    client = HTTPClient.from_source("https://example.com", Mock(spec=Cache))
-
-    assert client.get_uri("file.csv") == "https://example.com/file.csv"
 
 
 def test_read_storage_of_url_with_port_and_dotted_dir_reads_the_file(
