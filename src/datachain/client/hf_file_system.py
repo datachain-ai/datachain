@@ -3,14 +3,22 @@
 from collections.abc import Iterator
 from dataclasses import replace
 from itertools import islice
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import quote
 
 from huggingface_hub import BucketFile, HfApi, HfFileSystem, RepoFile
+from huggingface_hub.constants import DEFAULT_REVISION
+from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedBucketPath,
     HfFileSystemResolvedRepositoryPath,
 )
-from huggingface_hub.utils import hf_raise_for_status, http_backoff, parse_hf_uri
+from huggingface_hub.utils import (
+    HfUri,
+    hf_raise_for_status,
+    http_backoff,
+    parse_hf_uri,
+)
 
 
 class PinnedHfFileSystem(HfFileSystem):
@@ -58,72 +66,87 @@ class PinnedHfFileSystem(HfFileSystem):
 
 
 class HubListing:
-    """Batches of the files below a resolved path, then each batch with its
-    metadata: a repository lists its plain tree at one commit and expands
+    """Batches of the files below an ``hf://`` URI, then each batch with its
+    metadata: a repository lists its plain tree at one commit and expands up to
     ``PATHS`` files a request; a bucket lists them complete."""
 
     PATHS = 500  # a paths-info request takes 1000 form fields
 
-    def __init__(
-        self,
-        api: HfApi,
-        resolved: HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath,
-    ) -> None:
+    def __init__(self, api: HfApi, uri: HfUri) -> None:
         self.api = api
-        self.resolved = resolved
+        self.uri = uri
         self.sha = ""
+        self.paths = self.PATHS
+        self.closed = False  # no new requests once set
 
     def batches(self) -> Iterator[list[RepoFile | BucketFile]]:
-        resolved = self.resolved
+        uri = self.uri
         tree: Iterator[Any]
-        if isinstance(resolved, HfFileSystemResolvedBucketPath):
+        if uri.is_bucket:
             # the Hub matches a bucket prefix by key: `logs/` leaves out `logs_old`
-            prefix = f"{resolved.path}/" if resolved.path else None
-            tree = iter(
-                self.api.list_bucket_tree(resolved.bucket_id, prefix, recursive=True)
-            )
+            prefix = f"{uri.path_in_repo}/" if uri.path_in_repo else None
+            tree = iter(self.api.list_bucket_tree(uri.id, prefix, recursive=True))
         else:
-            info = self.api.repo_info(
-                resolved.repo_id,
-                revision=resolved.revision,
-                repo_type=resolved.repo_type,
+            revision = quote(uri.revision or DEFAULT_REVISION, safe="")
+            # expand=sha leaves out the repository's file list
+            info = self._request(
+                "GET", f"revision/{revision}", params={"expand": "sha"}
             )
-            if not info.sha:
-                raise RuntimeError(f"No sha for {resolved.unresolve()}")
-            self.sha = info.sha
+            if not (sha := info.get("sha")):
+                raise RuntimeError(f"No sha for {uri.to_uri()}")
+            self.sha = sha
             tree = iter(
                 self.api.list_repo_tree(
-                    resolved.repo_id,
-                    resolved.path_in_repo or None,
+                    uri.id,
+                    uri.path_in_repo or None,
                     recursive=True,
-                    revision=self.sha,
-                    repo_type=resolved.repo_type,
+                    revision=sha,
+                    repo_type=uri.type,
                 )
             )
-        while batch := list(islice(tree, self.PATHS)):
-            if files := [e for e in batch if isinstance(e, RepoFile | BucketFile)]:
-                yield files
+        files = (e for e in tree if isinstance(e, RepoFile | BucketFile))
+        while not self.closed and (batch := list(islice(files, self.paths))):
+            yield batch
 
     def expand(self, files: list[RepoFile | BucketFile]) -> list[RepoFile | BucketFile]:
         """The files with their last commits."""
-        resolved = self.resolved
-        if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
+        if self.uri.is_bucket:
             return files
-        repo = f"{resolved.repo_type}s/{resolved.repo_id}"
-        # HfApi.get_paths_info does not retry a 429 or a 5xx
-        response = http_backoff(
-            "POST",
-            f"{self.api.endpoint}/api/{repo}/paths-info/{self.sha}",
-            data={"paths": [f.path for f in files], "expand": True},
-            headers=self.api._build_hf_headers(),
+        expanded: list[RepoFile | BucketFile] = []
+        while files and not self.closed:
+            n = self.paths  # other threads lower it
+            batch, rest = files[:n], files[n:]
+            try:
+                expanded += self._paths_info(batch)
+            except HfHubHTTPError as e:
+                if e.response.status_code != 413 or len(batch) == 1:
+                    raise
+                # the Hub takes fewer paths a request
+                self.paths = min(self.paths, len(batch) // 2)
+                continue
+            files = rest
+        return expanded
+
+    def _paths_info(self, files: list[RepoFile | BucketFile]) -> list[RepoFile]:
+        paths = [f.path for f in files]
+        reply = self._request(
+            "POST", f"paths-info/{self.sha}", data={"paths": paths, "expand": True}
         )
-        hf_raise_for_status(response)
-        expanded: list[RepoFile | BucketFile] = [
-            RepoFile(**e) for e in response.json() if e.get("type") == "file"
-        ]
-        if len(expanded) != len(files):
+        expanded = [RepoFile(**e) for e in reply if e.get("type") == "file"]
+        if sorted(e.path for e in expanded) != sorted(paths):
             raise RuntimeError(
-                f"paths-info of {repo}@{self.sha} named {len(expanded)} of "
-                f"{len(files)} files"
+                f"paths-info of {self.uri.id}@{self.sha} does not name the "
+                f"{len(paths)} files asked for"
             )
         return expanded
+
+    def _request(self, method: Literal["GET", "POST"], endpoint: str, **kwargs) -> Any:
+        """A repository API reply; HfApi does not retry a 429 or a 5xx here."""
+        response = http_backoff(
+            method,
+            f"{self.api.endpoint}/api/{self.uri.type}s/{self.uri.id}/{endpoint}",
+            headers=self.api._build_hf_headers(),
+            **kwargs,
+        )
+        hf_raise_for_status(response)
+        return response.json()

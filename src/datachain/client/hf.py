@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import posixpath
 from collections import deque
 from typing import Any
 
@@ -94,30 +95,47 @@ class HfClient(Client):
             "refresh": True,
         }
 
+    def _ls_dir_kwargs(self) -> dict[str, Any]:
+        return {"expand_info": True, "refresh": True}
+
     async def _fetch_default(
         self, start_prefix: str, result_queue: ResultQueue
     ) -> None:
-        from huggingface_hub.utils import EntryNotFoundError
+        from huggingface_hub.errors import (
+            BucketNotFoundError,
+            EntryNotFoundError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        )
+        from huggingface_hub.hf_file_system import _raise_file_not_found
+        from huggingface_hub.utils import parse_hf_uri
 
         from .hf_file_system import HubListing
 
         prefix = start_prefix.strip("/")
-        fs = self.fs.sync_fs
         path = f"{self.name}/{prefix}".rstrip("/")
-        resolved = await asyncio.to_thread(fs.resolve_path, path)
-        path = resolved.unresolve()
+        uri = parse_hf_uri(f"hf://{path}")
+        sub = f"{uri.path_in_repo}/" if uri.path_in_repo else ""
         base = f"{prefix}/" if prefix else ""
-        listing = HubListing(fs._api, resolved)
+        fs = self.fs.sync_fs
+        listing = HubListing(fs._api, uri)
         batches = listing.batches()
         try:
             batch = await asyncio.to_thread(next, batches, None)
         except EntryNotFoundError:  # the path is a repository file, or nothing
             batch = None
+        except (
+            BucketNotFoundError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        ) as e:
+            _raise_file_not_found(path, e)
         if batch is None:
-            try:
-                await asyncio.to_thread(fs.info, path, refresh=True)  # a file
-            except FileNotFoundError:  # huggingface_hub 1.x names a missing parent
-                raise FileNotFoundError(path) from None
+            if uri.path_in_repo:
+                try:
+                    await asyncio.to_thread(fs.info, path, refresh=True)  # a file
+                except FileNotFoundError:  # huggingface_hub 1.x names a parent
+                    raise FileNotFoundError(path) from None
             return
 
         pending: deque[asyncio.Task] = deque()
@@ -125,9 +143,7 @@ class HfClient(Client):
 
             async def put(entries: list) -> None:
                 rows = [
-                    self.info_to_file(
-                        vars(e), base + f"{resolved.root}/{e.path}"[len(path) + 1 :]
-                    )
+                    self.info_to_file(vars(e), base + e.path.removeprefix(sub))
                     for e in entries
                 ]
                 await result_queue.put(rows)
@@ -143,6 +159,7 @@ class HfClient(Client):
                 while pending:
                     await put(await pending.popleft())
             finally:
+                listing.closed = True
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -191,6 +208,9 @@ class HfClient(Client):
             version=last_commit.oid if last_commit else "",
             **({"last_modified": last_modified} if last_modified else {}),
         )
+
+    def rel_path(self, path):
+        return posixpath.relpath(path, self.name)
 
 
 def _unavailable(error: OSError, path: str, version: str | None) -> OSError:
