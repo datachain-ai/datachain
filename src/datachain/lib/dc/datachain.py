@@ -2091,8 +2091,8 @@ class DataChain:
         protected: dict[str, set[str]] = {}
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
-                path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
+                path, source = map(self.signals_schema.to_db_col, (result_key, key))
+                protected.setdefault(path, {path}).add(source)
         for name, value in kwargs.items():
             target = ColumnMeta.to_db_name(name)
             for key, sources in protected.items():
@@ -2114,12 +2114,11 @@ class DataChain:
     def _mutate(self, method: str, **kwargs) -> "Self":
         from sqlalchemy.sql.sqltypes import NullType
 
-        self._check_delta_key_mutation(method, kwargs)
-
         primitives = (bool, str, int, float)
 
         try:
             kwargs = self._resolve_arm_columns(kwargs)
+            self._check_delta_key_mutation(method, kwargs)
 
             for col_name, expr in kwargs.items():
                 if not isinstance(expr, (*primitives, Column, Func)):

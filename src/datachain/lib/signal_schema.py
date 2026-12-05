@@ -1378,8 +1378,8 @@ class SignalSchema:
         return tags
 
     def present(self, path: str, table: Any = None) -> Any:
-        """SQL: the row holds a value at ``path``. ``table`` is the table or subquery
-        to test, when it is not the dataset's own."""
+        """SQL: the row's tags hold ``path``; a NULL optional scalar has no tag, so it
+        counts. ``table`` is the table or subquery to test, if not the dataset's."""
         tags = self.tags(self.to_db_col(path))
         return and_(
             true(),
@@ -1391,7 +1391,7 @@ class SignalSchema:
         name = self.to_db_col(path)
         return Column(name, self._db_leaf_sql_type([name], self.get_column_type(name)))
 
-    def in_rows_holding(self, columns: dict, fields: Iterable[str]) -> dict:
+    def in_rows_holding(self, columns: dict, fields: Mapping[str, Any]) -> dict:
         """``columns`` to write, where each of ``fields`` that sits in a union or
         Optional model changes only in the rows that hold it. The other rows keep it
         empty, so its tag alone tells whether a value is there."""
@@ -1399,7 +1399,7 @@ class SignalSchema:
             # the stored column comes first: the result takes its nullable type
             name: case((not_(self.present(name)), self.column(name)), else_=value)
             for name, value in columns.items()
-            if name in fields and C.is_nested(name) and self.tags(self.to_db_col(name))
+            if name in fields and C.is_nested(name) and self.enclosing_type_tag(name)
         }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
@@ -1419,14 +1419,13 @@ class SignalSchema:
     def _tag_values(self) -> list[tuple[str, list[tuple[str, str]]]]:
         """Per column under a tag: the tag columns above it, each with the value it
         has in a row where the column holds a value."""
-        cols: list[str] = self.db_signals()  # type: ignore[assignment]
+        cols: list[str] = self.db_signals() if self._tagged_db_cols else []  # type: ignore[assignment]
         return [
             (
                 col,
                 [
                     (t.column, t.arm or arm_selector(t.layout.arms[0]))
                     for t in self.tags(col)
-                    if t.column != col
                 ],
             )
             for col in cols
@@ -1508,14 +1507,14 @@ class SignalSchema:
     def _full_paths(self, path: list[str], tree: dict, at: tuple = ()) -> list[str]:
         """Full paths that ``path`` names below ``at``. It may leave out a union's arm
         name, except where its next part names an arm of that union."""
-        layout = self._tagged_db_cols.get(DEFAULT_DELIMITER.join(at))
         if not path:
             return [".".join(at)]
         if path[0] in tree:
             arms, path = [path[0]], path[1:]
         else:
+            layout = self._tagged_db_cols.get(DEFAULT_DELIMITER.join(at))
             union = layout is not None and layout.use_slots
-            arms = [arm for arm in tree if union and arm != TYPE_TAG_FIELD]
+            arms = [arm for arm in tree if arm != TYPE_TAG_FIELD] if union else []
         return [
             full
             for arm in arms
@@ -1528,7 +1527,7 @@ class SignalSchema:
         ``__``-joined. None when not under a union arm; raises on a field several
         arms have."""
         parts = path.split(".") if "." in path else path.split(DEFAULT_DELIMITER)
-        found = self._full_paths(parts, self.tree)
+        found = self._full_paths(parts, self.tree) if len(parts) > 1 else []
         if len(found) > 1:
             raise SignalResolvingError(
                 [path], f"is ambiguous across union arms: {', '.join(found)}"
