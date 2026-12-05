@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
 from urllib.parse import quote, urlparse
@@ -33,7 +34,7 @@ class HTTPClient(Client):
 
     def __init__(self, name: str, fs_kwargs: dict[str, Any], cache: "Cache") -> None:
         # The name is the URL without its scheme, empty when paths start with the host.
-        super().__init__(name.split("://", 1)[-1], fs_kwargs, cache)
+        super().__init__(name.removeprefix(self.PREFIX), fs_kwargs, cache)
 
     @classmethod
     def split_url(cls, url: str) -> tuple[str, str]:
@@ -63,8 +64,9 @@ class HTTPClient(Client):
     def get_uri(self, rel_path: str) -> str:
         base_url = f"{self.PREFIX}{self.name}"
         if not self.name:
-            host, _, rel_path = rel_path.partition("/")
+            host = re.split(r"[/?#]", rel_path, maxsplit=1)[0]
             base_url += host
+            rel_path = rel_path[len(host) :]
 
         if rel_path:
             # `rel_path` may include query/fragment (see split_url). Only
@@ -83,7 +85,11 @@ class HTTPClient(Client):
             path_part = quote(path_part, safe="/%")
             rel_path = f"{path_part}{query_part}{fragment_part}"
 
-            if not base_url.endswith("/") and not rel_path.startswith("/"):
+            if (
+                path_part
+                and not path_part.startswith("/")
+                and not base_url.endswith("/")
+            ):
                 base_url += "/"
             full_url = base_url + rel_path
         else:

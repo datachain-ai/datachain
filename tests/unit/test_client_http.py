@@ -80,13 +80,14 @@ def test_get_uri_after_parse_url_returns_the_url(url):
 
 
 @pytest.mark.parametrize("client_class", [HTTPClient, HTTPSClient])
-def test_get_uri_with_scheme_only_source_reads_host_from_path(client_class):
+@pytest.mark.parametrize(
+    "path",
+    ["localhost:8443/v1.0/file.txt", "example.com//file.txt", "example.com?a=1/b=2"],
+)
+def test_get_uri_with_scheme_only_source_reads_host_from_path(client_class, path):
     client = client_class.from_source(client_class.PREFIX, Mock(spec=Cache))
 
-    assert (
-        client.get_uri("localhost:8443/v1.0/file.txt")
-        == f"{client_class.PREFIX}localhost:8443/v1.0/file.txt"
-    )
+    assert client.get_uri(path) == f"{client_class.PREFIX}{path}"
 
 
 def test_read_storage_of_url_with_port_and_dotted_dir_reads_the_file(
