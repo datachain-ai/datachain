@@ -31,19 +31,9 @@ class HTTPClient(Client):
         fs.invalidate_cache()
         return cast("HTTPFileSystem", fs)
 
-    @classmethod
-    def from_name(
-        cls,
-        name: str,
-        cache: "Cache",
-        kwargs: dict[str, Any],
-    ) -> "HTTPClient":
-        parsed = urlparse(name)
-
-        if parsed.scheme:
-            name = parsed.netloc + parsed.path
-
-        return cls(name, kwargs, cache)
+    def __init__(self, name: str, fs_kwargs: dict[str, Any], cache: "Cache") -> None:
+        # The name is the URL without its scheme, empty when paths start with the host.
+        super().__init__(name.split("://", 1)[-1], fs_kwargs, cache)
 
     @classmethod
     def split_url(cls, url: str) -> tuple[str, str]:
@@ -71,15 +61,10 @@ class HTTPClient(Client):
         return parsed.path in ("", "/") and not parsed.query and not parsed.fragment
 
     def get_uri(self, rel_path: str) -> str:
-        if self.name.startswith(("http://", "https://")):
-            base_url = self.name
-        else:
-            if not self.name and rel_path and "/" in rel_path:
-                first_part = rel_path.split("/", maxsplit=1)[0]
-                if "." in first_part and not first_part.startswith("."):
-                    return f"{self.protocol}://{rel_path}"
-
-            base_url = f"{self.protocol}://{self.name}"
+        base_url = f"{self.PREFIX}{self.name}"
+        if not self.name:
+            host, _, rel_path = rel_path.partition("/")
+            base_url += host
 
         if rel_path:
             # `rel_path` may include query/fragment (see split_url). Only
