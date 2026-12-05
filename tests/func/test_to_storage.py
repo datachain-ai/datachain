@@ -617,6 +617,14 @@ class PairHolder(DataModel):
     pair: FilePair
 
 
+class NamedError(DataModel):
+    path: str
+
+
+class NumberedError(DataModel):
+    path: int
+
+
 @pytest.mark.parametrize(
     "signal,msg",
     [
@@ -675,6 +683,19 @@ def test_to_storage_skips_union_values_that_are_not_files(
     else:
         chain.to_storage(output, signal="value")
         assert [p.read_text() for p in output.rglob("*.txt")] == exported
+
+
+@pytest.mark.parametrize("other", [NamedError(path="a.txt"), NumberedError(path=1)])
+def test_to_storage_reads_paths_only_from_the_file_types_of_a_union(
+    test_session, tmp_path, other
+):
+    (tmp_path / "a.txt").write_text("content")
+    file = File(source=tmp_path.as_uri(), path="a.txt")
+    chain = dc.read_values(
+        value=[file, other], output={"value": File | type(other)}, session=test_session
+    )
+    chain.to_storage(tmp_path / "out", signal="value", placement="filename")
+    assert [p.read_text() for p in (tmp_path / "out").iterdir()] == ["content"]
 
 
 @pytest.mark.parametrize(

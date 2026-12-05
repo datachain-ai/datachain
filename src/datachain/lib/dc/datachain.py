@@ -3568,7 +3568,10 @@ class DataChain:
             )
 
         chain = self.persist()
-        path = schema.column(f"{signal}.path")
+        # the signal itself or its File types; a type's columns are empty in other rows
+        at = [s for s in schema.get_signals(File) if name in (s, s.rpartition(".")[0])]
+        paths = [schema.column(f"{s}.path") for s in at]
+        path = sqlalchemy.func.coalesce(*paths) if len(paths) > 1 else paths[0]
         files = chain.filter(path.isnot(None))
         count = files.count()
         if not count and chain._query.filter(schema.present(signal)).count():
