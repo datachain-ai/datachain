@@ -1,10 +1,13 @@
+import asyncio
 import functools
 import posixpath
+from collections import deque
 from typing import Any
 
 from datachain.lib.file import File
+from datachain.progress import tqdm
 
-from .fsspec import Client
+from .fsspec import Client, ResultQueue
 
 
 class classproperty:  # noqa: N801
@@ -69,6 +72,7 @@ class HfClient(Client):
     PREFIX = "hf://"
     protocol = "hf"
     CREDENTIAL_KEYS = frozenset({"token"})
+    EXPAND_REQUESTS = 8  # paths-info requests in flight
 
     @classproperty
     def FS_CLASS(cls):  # noqa: N802, N805
@@ -93,6 +97,72 @@ class HfClient(Client):
 
     def _ls_dir_kwargs(self) -> dict[str, Any]:
         return {"expand_info": True, "refresh": True}
+
+    async def _fetch_default(
+        self, start_prefix: str, result_queue: ResultQueue
+    ) -> None:
+        from huggingface_hub.errors import (
+            BucketNotFoundError,
+            EntryNotFoundError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        )
+        from huggingface_hub.hf_file_system import _raise_file_not_found
+        from huggingface_hub.utils import parse_hf_uri
+
+        from .hf_file_system import HubListing
+
+        prefix = start_prefix.strip("/")
+        path = f"{self.name}/{prefix}".rstrip("/")
+        uri = parse_hf_uri(f"hf://{path}")
+        sub = f"{uri.path_in_repo}/" if uri.path_in_repo else ""
+        base = f"{prefix}/" if prefix else ""
+        fs = self.fs.sync_fs
+        listing = HubListing(fs._api, uri)
+        batches = listing.batches()
+        try:
+            batch = await asyncio.to_thread(next, batches, None)
+        except EntryNotFoundError:  # the path is a repository file, or nothing
+            batch = None
+        except (
+            BucketNotFoundError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        ) as e:
+            _raise_file_not_found(path, e)
+        if batch is None:
+            if uri.path_in_repo:
+                try:
+                    await asyncio.to_thread(fs.info, path, refresh=True)  # a file
+                except FileNotFoundError:  # huggingface_hub 1.x names a parent
+                    raise FileNotFoundError(path) from None
+            return
+
+        pending: deque[asyncio.Task] = deque()
+        with tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False) as pbar:
+
+            async def put(entries: list) -> None:
+                rows = [
+                    self.info_to_file(vars(e), base + e.path.removeprefix(sub))
+                    for e in entries
+                ]
+                await result_queue.put(rows)
+                pbar.update(len(rows))
+
+            try:
+                while batch:
+                    expand = asyncio.to_thread(listing.expand, batch)
+                    pending.append(asyncio.ensure_future(expand))
+                    if len(pending) >= self.EXPAND_REQUESTS:
+                        await put(await pending.popleft())
+                    batch = await asyncio.to_thread(next, batches, None)
+                while pending:
+                    await put(await pending.popleft())
+            finally:
+                listing.closed = True
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
     def _open_remote(self, file: "File", block_size: int | None = None):
         from huggingface_hub.errors import RevisionNotFoundError
