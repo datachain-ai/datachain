@@ -609,6 +609,56 @@ def test_mutate_on_an_arm_column(test_session):
     assert [r["v__int"] for r in rows] == [2, None]
 
 
+def test_mutate_of_a_union_field_leaves_rows_that_hold_another_type(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        v=[1, "a", None],
+        output={"id": int, "v": int | str | None},
+        session=test_session,
+    ).mutate(v__int=5)
+    assert chain.order_by("id").to_values("v") == [5, "a", None]
+    assert chain.order_by("id").to_values("v.int") == [5, None, None]
+    assert chain.filter(C("v.int") == 5).count() == 1
+
+
+def test_mutate_of_an_optional_model_field_leaves_rows_without_the_model(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        foo=[_Foo(a=1, b="old"), None],
+        output={"id": int, "foo": _Foo | None},
+        session=test_session,
+    ).mutate(foo__b="new")
+    assert [f and f.b for f in chain.order_by("id").to_values("foo")] == ["new", None]
+    assert chain.filter(C("foo.b") == "new").count() == 1
+
+
+def test_mutate_of_a_field_without_its_type_name_writes_the_rows_holding_that_type(
+    test_session,
+):
+    chain = dc.read_values(
+        id=[1, 2],
+        v=[_Foo(a=1), _Bar(x=2.0)],
+        output={"id": int, "v": _Foo | _Bar},
+        session=test_session,
+    ).mutate(v__a=5)
+    assert chain.order_by("id").to_values("v.a") == [5, None]
+    assert chain.filter(C("v.a") == 5).count() == 1
+
+
+def test_isnone_and_count_of_a_union_in_an_arm_take_a_path_without_the_arm_name(
+    test_session,
+):
+    chain = dc.read_values(
+        id=[1, 2],
+        holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
+        output={"id": int, "holder": _PetHolder | _Foo},
+        session=test_session,
+    )
+    missing = chain.mutate(missing=func.isnone("holder.pet"))
+    assert missing.order_by("id").to_values("missing") == [False, True]
+    assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
+
+
 def test_union_cannot_be_a_diff_key(test_session):
     def chain():
         return dc.read_values(
