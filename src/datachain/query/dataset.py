@@ -2228,28 +2228,6 @@ class SQLJoin(Step):
         warehouse.insert_into(table, query)
         return table.select().subquery(dq.table.name)
 
-    def _check_sys_sources(self) -> None:
-        """Sys values are assigned when a table is written: reads of one file
-        with other columns or rows, or a saved read, give rows other values.
-        Checked from the plan, so neither side runs first."""
-        cols = _expr_columns(
-            p
-            for p in ensure_sequence(self.predicates)
-            if isinstance(p, (str, ColumnElement))
-        )
-        # in any case: SQLite resolves column names case-insensitively
-        names = sorted({c.lower() for c in cols or ()} & _SYS_COLUMNS)
-        if not names:
-            return
-        (src1, read1) = self.query1.planned_sys_origin()
-        (src2, read2) = self.query2.planned_sys_origin()
-        if src1 != src2 and (read1 or read2):
-            col = names[0].replace(DEFAULT_DELIMITER, ".")
-            raise DataChainError(
-                f"Cannot merge on {col} across separate reads: the values "
-                "differ. persist() the chain first."
-            )
-
     def bind_and_validate_expression(self, exp: ColumnElement, q1, q2) -> ColumnElement:
         left_name = self.query1.table.name
         right_name = self.query2.table.name
@@ -2321,7 +2299,6 @@ class SQLJoin(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        self._check_sys_sources()
         q1 = self.get_query(self.query1, temp_tables, self.left_tags)
         q2 = self.get_query(self.query2, temp_tables, self.right_tags)
 
@@ -2576,16 +2553,6 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
-_SYS_COLUMNS = frozenset({"sys__id", "sys__rand"})
-# Steps whose output rows get sys values of their own.
-_NEW_SYS_STEPS = (RowGenerator, SQLGroupBy, SQLUnion, SQLJoin, RegenerateSystemColumns)
-
-
-def _sys_origin(step: Step, step_hash: str) -> tuple[str | None, bool]:
-    """The table a step writes sys values to, and whether it is a narrowable read."""
-    return step_hash, isinstance(step, RowGenerator) and step.udf.inner.projectable
-
-
 def _has_udf_checkpoint(step: RowGenerator, hasher: Any) -> bool:
     h = hasher.copy()
     h.update(step.hash().encode("utf-8"))
@@ -2647,12 +2614,6 @@ class DatasetQuery:
         self._chunk_total: int | None = None
         self.temp_table_names: list[str] = []
         self.dependencies: set[DatasetDependencyType] = set()
-        # set by apply_steps: the hash of the steps that gave the rows their sys
-        # values, and whether the last of them is a read the planner may narrow
-        self.sys_source: str | None = None
-        self.sys_from_read = False
-        # a saved query's rows keep the sys values of the query that saved them
-        self.sys_origin: tuple[str | None, bool] | None = None
         self.table = self.get_table()
         self.starting_step: QueryStep | None = None
         self.delta_spec: DeltaSpec | None = None
@@ -2828,50 +2789,6 @@ class DatasetQuery:
         Apply the steps in the query and return the resulting
         sqlalchemy.SelectBase.
         """
-        query, hasher = self._prepare_steps()
-
-        if query.starting_step is not None:
-            result = query.starting_step.apply()
-            self.dependencies.update(result.dependencies)
-        elif query.steps:
-
-            def q(*columns):
-                return sqlalchemy.select(*columns)
-
-            result = step_result(q, ())
-        else:
-            raise RuntimeError("DatasetQuery has no starting dataset or steps")
-
-        self.sys_source, self.sys_from_read = self.sys_origin or (
-            hasher.hexdigest(),
-            False,
-        )
-        # Stage flags reset at the start of every apply_steps run; they only
-        # describe the in-flight query under construction here.
-        state = QueryState(self.catalog.warehouse)
-        for step, hash_input, hash_output in self._plan_steps(query, hasher):
-            if isinstance(step, _NEW_SYS_STEPS):
-                self.sys_source, self.sys_from_read = _sys_origin(step, hash_output)
-
-            result = step.apply(
-                result.query_generator,
-                self.temp_table_names,
-                state,
-                hash_input=hash_input,
-                hash_output=hash_output,
-                checkpoints_enabled=self.checkpoints_enabled,
-            )  # a chain of steps linked by results
-            self.dependencies.update(result.dependencies)
-            # Most non-SQLClause steps materialize a fresh relation, so any
-            # prior query-state flags no longer apply. Steps that preserve the
-            # in-flight selectable, or manage flags themselves, opt out.
-            if step.resets_query_state_after_apply:
-                state.reset()
-
-        return result.query_generator
-
-    def _prepare_steps(self) -> tuple["DatasetQuery", Any]:
-        """The query whose steps apply_steps runs, and the hasher at its start."""
         self.resolve_all_listings()
 
         hasher = hashlib.sha256()
@@ -2896,13 +2813,23 @@ class DatasetQuery:
             # Prepend the chunk filter to the step chain.
             query = query.filter(C.sys__rand % total == index)
             query.steps = query.steps[-1:] + query.steps[:-1]
-        return query, hasher
 
-    def _plan_steps(
-        self, query: "DatasetQuery", hasher: Any
-    ) -> Iterator[tuple[Step, str, str]]:
-        """Each step as it runs (projected), with its input and output hashes."""
+        if query.starting_step is not None:
+            result = query.starting_step.apply()
+            self.dependencies.update(result.dependencies)
+        elif query.steps:
+
+            def q(*columns):
+                return sqlalchemy.select(*columns)
+
+            result = step_result(q, ())
+        else:
+            raise RuntimeError("DatasetQuery has no starting dataset or steps")
+
         _hash = hasher.hexdigest()
+        # Stage flags reset at the start of every apply_steps run; they only
+        # describe the in-flight query under construction here.
+        state = QueryState(self.catalog.warehouse)
         for i, step in enumerate(query.steps):
             hash_input = _hash
             step = _project_step(
@@ -2910,16 +2837,24 @@ class DatasetQuery:
             )
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
-            yield step, hash_input, _hash
+            hash_output = _hash
 
-    def planned_sys_origin(self) -> tuple[str | None, bool]:
-        """Where apply_steps would take sys values from, without running a step."""
-        query, hasher = self._prepare_steps()
-        origin = self.sys_origin or (hasher.hexdigest(), False)
-        for step, _, hash_output in self._plan_steps(query, hasher):
-            if isinstance(step, _NEW_SYS_STEPS):
-                origin = _sys_origin(step, hash_output)
-        return origin
+            result = step.apply(
+                result.query_generator,
+                self.temp_table_names,
+                state,
+                hash_input=hash_input,
+                hash_output=hash_output,
+                checkpoints_enabled=self.checkpoints_enabled,
+            )  # a chain of steps linked by results
+            self.dependencies.update(result.dependencies)
+            # Most non-SQLClause steps materialize a fresh relation, so any
+            # prior query-state flags no longer apply. Steps that preserve the
+            # in-flight selectable, or manage flags themselves, opt out.
+            if step.resets_query_state_after_apply:
+                state.reset()
+
+        return result.query_generator
 
     @staticmethod
     def _chunk_limit(steps: list["Step"], index: int, total: int) -> list["Step"]:
@@ -3512,15 +3447,13 @@ class DatasetQuery:
                 raise
         finally:
             self.cleanup()
-        saved = self.__class__(
+        return self.__class__(
             name=name,
             namespace_name=project.namespace.name,
             project_name=project.name,
             version=version,
             session=self.session,
         )
-        saved.sys_origin = (self.sys_source, self.sys_from_read)
-        return saved
 
     def _check_explicit_version(
         self, name: str, version: str, project: Project
