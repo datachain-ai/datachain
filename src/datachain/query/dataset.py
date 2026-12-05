@@ -6,7 +6,6 @@ import secrets
 import string
 import subprocess
 import sys
-import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
@@ -2229,7 +2228,7 @@ class SQLJoin(Step):
         warehouse.insert_into(table, query)
         return table.select().subquery(dq.table.name)
 
-    def _warn_on_unrelated_sys(self) -> None:
+    def _check_sys_sources(self) -> None:
         """Sys values are assigned when a table is written: reads of one file
         with other columns or rows, or a saved read, give rows other values."""
         q1, q2 = self.query1, self.query2
@@ -2243,12 +2242,11 @@ class SQLJoin(Step):
         # in any case: SQLite resolves column names case-insensitively
         if names := sorted({c.lower() for c in cols or ()} & _SYS_COLUMNS):
             col = names[0].replace(DEFAULT_DELIMITER, ".")
-            warnings.warn(
+            raise DataChainError(
                 f"merge on {col}: the two sides got their sys values from "
-                "different tables (e.g. reads of one file with different "
-                "columns), so they don't match; persist() the chain first",
-                UserWarning,
-                stacklevel=2,
+                "different reads (e.g. of one file with different columns), "
+                "so they don't match; persist() the chain before splitting it, "
+                "or merge on a data column"
             )
 
     def bind_and_validate_expression(self, exp: ColumnElement, q1, q2) -> ColumnElement:
@@ -2324,7 +2322,7 @@ class SQLJoin(Step):
     ) -> StepResult:
         q1 = self.get_query(self.query1, temp_tables, self.left_tags)
         q2 = self.get_query(self.query2, temp_tables, self.right_tags)
-        self._warn_on_unrelated_sys()
+        self._check_sys_sources()
 
         q1_columns = _drop_system_columns(q1.c)
         existing_column_names = {c.name for c in q1_columns}

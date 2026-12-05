@@ -7,6 +7,7 @@ import sqlalchemy
 
 import datachain as dc
 from datachain import func
+from datachain.error import DataChainError
 from datachain.lib import arrow
 from datachain.lib.arrow import ArrowGenerator
 from datachain.lib.dc import C
@@ -208,7 +209,7 @@ def test_read_parquet_reuses_cached_full_read_before_projecting(
     assert arrow_reads == [["a", "b", "c"], ["a"]]
 
 
-def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
+def test_read_parquet_filtered_join_on_sys_id_of_another_read_raises(
     rows_parquet, test_session, arrow_rows
 ):
     calls = 0
@@ -221,13 +222,13 @@ def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
     chain = dc.read_parquet(rows_parquet, session=test_session)
     mapped = chain.filter(C("a") >= 2).map(x=slow)
     assert mapped.to_values("x") == [4, 3]
-    with pytest.warns(UserWarning, match="merge on sys.id"):
+    with pytest.raises(DataChainError, match=r"merge on sys\.id"):
         mapped.merge(chain.select("c"), on="sys.id").to_list()
     assert calls == 2
     assert arrow_rows[0] == 2
 
 
-def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
+def test_read_parquet_join_on_sys_id_of_another_read_raises(
     rows_parquet, test_session, arrow_reads
 ):
     calls = 0
@@ -240,8 +241,8 @@ def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
     chain = dc.read_parquet(rows_parquet, session=test_session)
     mapped = chain.select("a").map(x=slow)
     assert mapped.to_values("x") == [4, 3, 2, 2]
-    with pytest.warns(UserWarning, match="merge on sys.id"):
-        assert len(mapped.merge(chain.select("c"), on="sys.id").to_list()) == 4
+    with pytest.raises(DataChainError, match=r"merge on sys\.id"):
+        mapped.merge(chain.select("c"), on="sys.id").to_list()
     assert calls == 4
     assert arrow_reads == [["a"], ["c"]]
 
@@ -1069,9 +1070,9 @@ def three_columns(tmp_dir, test_session):
         ),
     ],
 )
-def test_merge_on_sys_of_different_reads_warns(three_columns, join):
+def test_merge_on_sys_of_different_reads_raises(three_columns, join):
     three_columns.select("id", "name").save("names")
-    with pytest.warns(UserWarning, match=r"merge on sys\.(id|rand): the two sides"):
+    with pytest.raises(DataChainError, match=r"merge on sys\.(id|rand): the two sides"):
         join(three_columns).to_list()
 
 
@@ -1098,7 +1099,7 @@ def test_merge_on_sys_of_different_reads_warns(three_columns, join):
         ),
     ],
 )
-def test_merge_on_sys_of_one_table_does_not_warn(three_columns, join):
+def test_merge_on_sys_of_one_table_is_allowed(three_columns, join):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         rows = join(three_columns).to_list("id", "right_id")
