@@ -613,6 +613,10 @@ class FilePair(DataModel):
     n: int
 
 
+class PairHolder(DataModel):
+    pair: FilePair
+
+
 @pytest.mark.parametrize(
     "signal,msg",
     [
@@ -625,6 +629,10 @@ class FilePair(DataModel):
             ),
         ),
         ("pair", "'pair' is not a file; use signal='pair.file'"),
+        (
+            "held.pair",
+            "'held.pair' is not a file; use signal='held.PairHolder.pair.file'",
+        ),
         ("files", "'files' is not a file"),
         ("mixed", "'mixed' is not a file"),
     ],
@@ -634,7 +642,9 @@ def test_to_storage_rejects_a_signal_without_files(test_session, tmp_path, signa
     fragment = VideoFragment(video=file, start=0, end=1)
     output = {"frag": VideoFragment, "frags": VideoFragment | AudioFragment}
     output |= {"pair": FilePair, "files": list[File], "mixed": int | str}
-    values = [fragment, fragment, FilePair(file=file, n=1), [file], 1]
+    output |= {"held": PairHolder | int}
+    pair = FilePair(file=file, n=1)
+    values = [fragment, fragment, pair, [file], 1, PairHolder(pair=pair)]
     chain = dc.read_values(
         **{k: [v] for k, v in zip(output, values, strict=True)},
         output=output,

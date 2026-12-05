@@ -3558,10 +3558,10 @@ class DataChain:
             ```
         """
         schema = self.signals_schema
-        (anno,) = schema.resolve(signal).values.values()
+        ((name, anno),) = schema.resolve(signal).values.items()
         arms, _ = union_arms(anno)
         if not any(inspect.isclass(a) and issubclass(a, File) for a in arms):
-            inner = [s for s in schema.get_signals(File) if s.startswith(f"{signal}.")]
+            inner = [s for s in schema.get_signals(File) if s.startswith(f"{name}.")]
             use = " or ".join(f"signal='{s}'" for s in inner)
             raise DataChainParamsError(
                 f"to_storage(): '{signal}' is not a file" + (use and f"; use {use}")
@@ -3569,12 +3569,12 @@ class DataChain:
 
         chain = self.persist()
         path = schema.column(f"{signal}.path")
-        files = chain._query.filter(path.isnot(None))
+        files = chain.filter(path.isnot(None))
         count = files.count()
         if not count and chain._query.filter(schema.present(signal)).count():
             raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
         if placement == "filename" and (
-            files.distinct(pathfunc.name(path)).count() != count
+            files._query.distinct(pathfunc.name(path)).count() != count
         ):
             raise ValueError("Files with the same name found")
 
@@ -3597,7 +3597,7 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(chain.to_iter(signal)) as rows_iter:
+        with closing(files.to_iter(signal)) as rows_iter:
             file_exporter.run(
                 (rows[0] for rows in rows_iter),
                 progress_bar,
