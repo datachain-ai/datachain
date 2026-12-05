@@ -49,6 +49,7 @@ class FakeHub:
         self.last_commits = True  # whether expanded entries name their commit
         self.expand = False  # whether the current request expands entries
         self.serve_file: Callable | None = None  # (request, body) -> Response
+        self.intercept: Callable | None = None  # request -> Response, or None
         self.requests: list[str] = []
         self.closed: list[str] = []
 
@@ -202,6 +203,8 @@ class FakeHub:
         query = request.url.query + b"&" + request.content
         self.expand = "expand=true" in query.decode().lower()
         self.requests.append(path)
+        if self.intercept and (response := self.intercept(request)):
+            return response
         response = self._repo(request, path) or self._bucket(request, path)
         if response is None and re.match(r"/(api/)?(datasets|models|spaces)/", path):
             return self._error(404, "RepoNotFound")
@@ -576,6 +579,7 @@ def test_recursive_listing_keeps_each_files_last_commit(client, hub):
     ]
     # one recursive request, not one per directory
     assert len([r for r in hub.requests if "/tree/" in r]) == 1
+    assert not [r for r in hub.requests if "/paths-info/" in r]
 
 
 @pytest.mark.parametrize("path", ["org/repo@main/a.txt", "org/repo@main/a.txt/"])
@@ -599,52 +603,106 @@ def test_recursive_listing_follows_the_hubs_pages(client, hub):
     assert len([r for r in hub.requests if "/tree/" in r]) > 1
 
 
-def test_a_large_tree_splits_into_its_folders(client, hub):
-    files = {f"d{d}/{i:03}.txt": b"x" for d in range(3) for i in range(120)}
-    hub.commit(NEW, files | {"a.txt": b"a"}, "main")
-    hub.page_size = TreeListing.PAGE
-
-    rows = [row[0] for page in _listing(client, "org/repo") for row in page]
-
-    assert sorted(rows) == sorted(f"org/repo/{f}" for f in [*files, "a.txt"])
-    trees = {r.rpartition("/tree/main")[2] for r in hub.requests if "/tree/" in r}
-    assert trees == {"", "/d0", "/d1", "/d2"}
+def _is_paths_info(request) -> bool:
+    return request.method == "POST" and "/paths-info/" in request.url.path
 
 
-def test_a_split_lists_a_chain_of_large_folders_once(client, hub):
-    # a LeRobot layout: data/ sorts first, so the root's first page is all
-    # data/chunk-000, while the root still has other folders
-    files = {
-        **{f"data/chunk-000/{i:03}.parquet": b"x" for i in range(200)},
-        **{f"meta/{i}.json": b"x" for i in range(4)},
-        **{f"videos/chunk-000/cam/{i:03}.mp4": b"x" for i in range(200)},
+def _is_repo_info(path: str) -> bool:
+    return bool(re.fullmatch(r"/api/datasets/org/repo(/revision/[^/]+)?", path))
+
+
+@pytest.mark.parametrize("revision,lookups", [("", 2), (f"@{NEW}", 1)])
+def test_a_large_tree_lists_one_commit_in_batches_of_paths(
+    client, hub, revision, lookups
+):
+    files = {f"d{i % 3}/f{i:03}": bytes(i) for i in range(120)}
+    first = dict(list(files.items())[:60])
+    hub.commit(OLD, first)
+    hub.commit(NEW, files, "main")
+    hub.page_size = 60
+    tree, batches = hub._tree, []
+
+    def moving_main(request, *args):
+        if not hub.expand:  # after the commit is pinned
+            hub.commit("c" * 40, {}, "main")
+        return tree(request, *args)
+
+    def record(request):
+        if _is_paths_info(request):
+            batches.append(parse_qs(request.content.decode())["paths"])
+
+    hub._tree = moving_main
+    hub.intercept = record
+
+    rows = [row for page in _listing(client, f"org/repo{revision}") for row in page]
+
+    def last(path):
+        return OLD if path in first else NEW
+
+    assert sorted(rows) == [
+        (f"org/repo{revision}/{p}", len(data), f"blob-{last(p)[:4]}-{p}", last(p))
+        for p, data in sorted(files.items())
+    ]
+    assert sorted(map(len, batches)) == [20, 50, 50]
+    assert len([r for r in hub.requests if _is_repo_info(r)]) == lookups
+
+
+def test_a_bad_paths_info_reply_fails_the_listing(client, hub):
+    hub.commit(OLD, {f"f{i:02}": b"x" for i in range(60)})
+    edits = {
+        "f00": [],
+        "f01": [{"type": "directory", "path": "f01", "oid": "tree"}],
+        "f02": [{"type": "file", "path": "f02", "size": 1}] * 2,
+        "f03": [{"type": "file", "path": "ghost", "size": 1}],
     }
-    hub.commit(NEW, files, "main")
-    hub.page_size = TreeListing.PAGE
 
-    rows = [row[0] for page in _listing(client, "org/repo") for row in page]
+    def reply(request):
+        if not _is_paths_info(request):
+            return None
+        paths = parse_qs(request.content.decode())["paths"]
+        files = hub._entries(hub.commits[OLD], paths, OLD)
+        if path in paths:
+            files = [e for e in files if e["path"] != path] + edits[path]
+        return hub.http.Response(200, json=files)
 
-    assert sorted(rows) == sorted(f"org/repo/{f}" for f in files)
-    # per-folder listing takes 13; probing the root and videos/ costs 2 more
-    assert len([r for r in hub.requests if "/tree/" in r]) == 15
+    hub.intercept = reply
+    for path in edits:
+        with pytest.raises(RuntimeError, match=rf"{OLD}.*{path}"):
+            _listing(client, f"org/repo@{OLD}")
 
 
-def test_a_folder_that_disappears_while_listed_fails_the_listing(client, hub):
-    files = {f"d{d}/{i:03}.txt": b"x" for d in range(3) for i in range(120)}
-    hub.commit(NEW, files, "main")
-    hub.page_size = TreeListing.PAGE
-    tree = hub._tree
-    hub._tree = lambda request, files, folder, sha="": (
-        hub._error(404, "EntryNotFound")
-        if folder == "d1"
-        else tree(request, files, folder, sha)
+def test_a_large_tree_at_a_commit_without_a_sha_fails(client, hub):
+    hub.commit(NEW, {f"f{i:02}": b"x" for i in range(60)}, "main")
+    hub.intercept = lambda request: (
+        hub.http.Response(200, json={"id": "org/repo"})
+        if len([r for r in hub.requests if _is_repo_info(r)]) > 1
+        and _is_repo_info(request.url.path)
+        else None
     )
-
-    with pytest.raises(FileNotFoundError, match="d1 disappeared"):
+    with pytest.raises(RuntimeError, match="No sha"):
         _listing(client, "org/repo")
 
 
-def test_a_wide_folder_holds_a_bounded_number_of_folders(client, hub):
+def test_a_throttled_or_failing_paths_info_is_retried(client, hub, monkeypatch):
+    hub.commit(NEW, {f"f{i:02}": b"x" for i in range(60)}, "main")
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    errors = [
+        hub.http.Response(429, headers={"RateLimit": '"api";r=0;t=55'}),
+        hub.http.Response(503),
+    ]
+    hub.intercept = lambda request: (
+        errors.pop(0) if _is_paths_info(request) and errors else None
+    )
+
+    rows = [row for page in _listing(client, "org/repo") for row in page]
+
+    assert len(rows) == 60
+    assert sleeps[0] == 56
+    assert len(sleeps) == 2
+
+
+def test_a_large_tree_holds_a_bounded_number_of_batches(client, hub):
     hub.commit(
         NEW, {f"d{d:03}/{i}.txt": b"x" for d in range(300) for i in range(30)}, "main"
     )
@@ -664,18 +722,18 @@ def test_a_wide_folder_holds_a_bounded_number_of_folders(client, hub):
 
 
 def test_a_tree_listing_reads_ahead_a_bounded_number_of_pages(client, hub):
-    hub.commit(NEW, {f"data/{i:04}.txt": b"x" for i in range(5000)}, "main")
-    hub.page_size = TreeListing.PAGE  # 100 pages
+    hub.commit(NEW, {f"data/{i:05}.txt": b"x" for i in range(10_000)}, "main")
+    hub.page_size = TreeListing.PAGE  # 200 pages
     fs = client.fs.sync_fs
     resolved = fs.resolve_path("datasets/org/repo/data")
     listing = TreeListing(fs._api, resolved, threading.Event()).batches()
     hub.requests.clear()
 
-    assert len(next(listing)) == TreeListing.HELD_PAGES * TreeListing.PAGE
-    time.sleep(0.2)  # the listing fills its queue meanwhile
+    assert len(next(listing)) == TreeListing.PAGE
+    time.sleep(0.2)  # the listing fills its queues meanwhile
     listing.close()
 
-    assert len([r for r in hub.requests if "/tree/" in r]) < 50
+    assert len([r for r in hub.requests if "/tree/" in r]) < 100
 
 
 def test_each_listing_reads_the_hubs_current_tree(client, hub):

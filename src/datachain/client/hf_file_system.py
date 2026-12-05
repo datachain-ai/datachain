@@ -1,9 +1,11 @@
 """Hugging Face filesystem support, imported only for HF clients."""
 
 import queue
+import re
 import threading
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
+from itertools import islice
 from typing import Any
 
 from huggingface_hub import (
@@ -11,13 +13,12 @@ from huggingface_hub import (
     HfApi,
     HfFileSystem,
     RepoFile,
-    RepoFolder,
 )
 from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedBucketPath,
     HfFileSystemResolvedRepositoryPath,
 )
-from huggingface_hub.utils import EntryNotFoundError, parse_hf_uri
+from huggingface_hub.utils import hf_raise_for_status, http_backoff, parse_hf_uri
 
 
 class PinnedHfFileSystem(HfFileSystem):
@@ -65,20 +66,19 @@ class PinnedHfFileSystem(HfFileSystem):
 
 
 _DONE = object()
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 class TreeListing:
     """The files below a resolved path, in batches as they are listed.
 
-    A repository sub-tree lists recursively until a page shows it holds large
-    folders, as in huggingface_hub 2.4+. Then it and those folders list their
-    children in parallel, and its other folders list as sub-trees of their own.
-    Files leave as they come, and pending folders are bounded, so memory stays
-    bounded. A bucket lists in one pass."""
+    A repository sub-tree that fits in one page of an expanded tree is listed
+    with it. A larger one lists its plain tree at one commit and fetches the
+    files' metadata in parallel, ``PAGE`` paths a request. Files leave as they
+    come, and pending batches are bounded, so memory stays bounded. A bucket
+    lists in one pass."""
 
     PAGE = 50  # entries in a page of an expanded tree
-    BIG = PAGE // 2  # entries that make a folder worth its own request
-    HELD_PAGES = 10  # pages held while a sub-tree may still split
     WORKERS = 16
 
     def __init__(
@@ -103,7 +103,7 @@ class TreeListing:
         if isinstance(self.resolved, HfFileSystemResolvedBucketPath):
             yield from self._bucket(self.resolved)
             return
-        self._submit(self._subtree, self.resolved.path_in_repo)
+        self._submit(self._repo)
         workers = [threading.Thread(target=self._work) for _ in range(self.WORKERS)]
         for worker in workers:
             worker.start()
@@ -141,31 +141,12 @@ class TreeListing:
         if batch:
             yield batch
 
-    def _tree(self, path: str, recursive: bool) -> Iterator[RepoFile | RepoFolder]:
-        assert isinstance(self.resolved, HfFileSystemResolvedRepositoryPath)
-        entries = self.api.list_repo_tree(
-            self.resolved.repo_id,
-            path or None,
-            recursive=recursive,
-            expand=True,
-            revision=self.resolved.revision,
-            repo_type=self.resolved.repo_type,
-        )
-        try:
-            yield from entries
-        except EntryNotFoundError:
-            if path == self.resolved.path_in_repo:
-                raise  # a file, or nothing
-            raise FileNotFoundError(
-                f"{self.resolved.root}/{path} disappeared while it was listed"
-            ) from None
-
     def _submit(self, fn: Callable[..., None], *args: Any) -> None:
         with self.lock:
             self.pending += 1
         try:
             self.tasks.put_nowait((fn, args))
-        except queue.Full:  # a wide folder lists its folders itself
+        except queue.Full:  # the lister fetches the batch itself
             self._run(fn, *args)
 
     def _work(self) -> None:
@@ -197,70 +178,67 @@ class TreeListing:
             except queue.Full:
                 pass
 
-    def _subtree(self, path: str) -> None:
-        """List a sub-tree, holding its first pages: once its folders prove
-        large, it splits instead."""
-        held: list[RepoFile | RepoFolder] | None = []
-        batch: list[RepoFile | BucketFile] = []
-        for entry in self._tree(path, recursive=True):
+    def _repo(self) -> None:
+        resolved = self.resolved
+        assert isinstance(resolved, HfFileSystemResolvedRepositoryPath)
+        tree = self.api.list_repo_tree(
+            resolved.repo_id,
+            resolved.path_in_repo or None,
+            recursive=True,
+            expand=True,
+            revision=resolved.revision,
+            repo_type=resolved.repo_type,
+        )
+        first = list(islice(tree, self.PAGE))
+        if len(first) < self.PAGE:  # one request: a consistent listing
+            if files := [e for e in first if isinstance(e, RepoFile)]:
+                self._put(files)
+            return
+        if self._stopped():
+            return
+        sha: str | None = resolved.revision
+        if not _COMMIT.fullmatch(resolved.revision):
+            sha = self.api.repo_info(
+                resolved.repo_id, revision=sha, repo_type=resolved.repo_type
+            ).sha
+        if not sha:
+            raise RuntimeError(f"No sha for {resolved.repo_id}@{resolved.revision}")
+        batch: list[str] = []
+        for entry in self.api.list_repo_tree(
+            resolved.repo_id,
+            resolved.path_in_repo or None,
+            recursive=True,
+            revision=sha,
+            repo_type=resolved.repo_type,
+        ):
             if self._stopped():
                 return
-            if held is None:
-                if isinstance(entry, RepoFile):
-                    batch.append(entry)
-                if len(batch) >= self.PAGE:
-                    self._put(batch)
-                    batch = []
-                continue
-            held.append(entry)
-            if len(held) % self.PAGE:
-                continue
-            # a full page: deciding now saves fetching the next one
-            if big := self._big_folders(path, held):
-                self._split(path, big)
-                return
-            if len(held) >= self.HELD_PAGES * self.PAGE:
-                self._put([e for e in held if isinstance(e, RepoFile)])
-                held = None
-        files = [e for e in held or () if isinstance(e, RepoFile)] + batch
-        if files:
-            self._put(files)
-
-    def _big_folders(self, path: str, held: list[RepoFile | RepoFolder]) -> set[str]:
-        """The folders, at any depth, holding at least ``BIG`` held entries, if
-        the top ones hold that many on average, as huggingface_hub decides."""
-        prefix = f"{path}/" if path else ""
-        counts: dict[str, int] = {}
-        for entry in held:
-            parts = entry.path[len(prefix) :].split("/")[:-1]
-            for i in range(1, len(parts) + 1):
-                folder = "/".join(parts[:i])
-                counts[folder] = counts.get(folder, 0) + 1
-        top = [n for folder, n in counts.items() if "/" not in folder]
-        if not top or sum(top) < self.BIG * len(top):
-            return set()
-        return {prefix + folder for folder, n in counts.items() if n >= self.BIG}
-
-    def _split(self, path: str, big: set[str]) -> None:
-        """List the children of ``path`` and of its large folders, at once:
-        a chain of single folders isn't listed level after level."""
-        claimed = {path, *big}
-        for folder in big:
-            self._submit(self._children, folder, claimed)
-        self._children(path, claimed)
-
-    def _children(self, path: str, claimed: set[str]) -> None:
-        batch: list[RepoFile | BucketFile] = []
-        for entry in self._tree(path, recursive=False):
-            if self._stopped():
-                return
-            if isinstance(entry, RepoFolder):
-                if entry.path not in claimed:
-                    self._submit(self._subtree, entry.path)
-            else:
-                batch.append(entry)
-                if len(batch) >= self.PAGE:
-                    self._put(batch)
-                    batch = []
+            if isinstance(entry, RepoFile):
+                batch.append(entry.path)
+            if len(batch) >= self.PAGE:
+                self._submit(self._paths_info, sha, batch)
+                batch = []
         if batch:
-            self._put(batch)
+            self._submit(self._paths_info, sha, batch)
+
+    def _paths_info(self, sha: str, paths: list[str]) -> None:
+        """Put the expanded entries of ``paths``; an incomplete reply raises."""
+        resolved = self.resolved
+        assert isinstance(resolved, HfFileSystemResolvedRepositoryPath)
+        repo = f"{resolved.repo_type}s/{resolved.repo_id}"
+        # the SDK pages trees with this backoff, but not paths-info
+        response = http_backoff(
+            "POST",
+            f"{self.api.endpoint}/api/{repo}/paths-info/{sha}",
+            data={"paths": paths, "expand": True},
+            headers=self.api._build_hf_headers(),
+        )
+        hf_raise_for_status(response)
+        entries = response.json()
+        got = [e.get("path") for e in entries]
+        files = [e.get("path") for e in entries if e.get("type") == "file"]
+        if len(files) != len(got) or sorted(files) != sorted(paths):
+            bad = (set(paths) ^ set(files)) | {p for p in got if got.count(p) > 1}
+            bad_paths = sorted(map(str, bad))
+            raise RuntimeError(f"Bad paths-info for {repo}@{sha}: {bad_paths}")
+        self._put([RepoFile(**e) for e in entries])
