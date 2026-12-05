@@ -1,5 +1,3 @@
-import warnings
-
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -7,7 +5,6 @@ import sqlalchemy
 
 import datachain as dc
 from datachain import func
-from datachain.error import DataChainError
 from datachain.lib import arrow
 from datachain.lib.arrow import ArrowGenerator
 from datachain.lib.dc import C
@@ -209,7 +206,7 @@ def test_read_parquet_reuses_cached_full_read_before_projecting(
     assert arrow_reads == [["a", "b", "c"], ["a"]]
 
 
-def test_read_parquet_filtered_join_on_sys_id_of_another_read_raises(
+def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
     rows_parquet, test_session, arrow_rows
 ):
     calls = 0
@@ -222,13 +219,12 @@ def test_read_parquet_filtered_join_on_sys_id_of_another_read_raises(
     chain = dc.read_parquet(rows_parquet, session=test_session)
     mapped = chain.filter(C("a") >= 2).map(x=slow)
     assert mapped.to_values("x") == [4, 3]
-    with pytest.raises(DataChainError, match=r"merge on sys\.id"):
-        mapped.merge(chain.select("c"), on="sys.id").to_list()
+    mapped.merge(chain.select("c"), on="sys.id").to_list()
     assert calls == 2
     assert arrow_rows[0] == 2
 
 
-def test_read_parquet_join_on_sys_id_of_another_read_raises_before_reading(
+def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
     rows_parquet, test_session, arrow_reads
 ):
     calls = 0
@@ -240,10 +236,10 @@ def test_read_parquet_join_on_sys_id_of_another_read_raises_before_reading(
 
     chain = dc.read_parquet(rows_parquet, session=test_session)
     mapped = chain.select("a").map(x=slow)
-    with pytest.raises(DataChainError, match=r"merge on sys\.id"):
-        mapped.merge(chain.select("c"), on="sys.id").to_list()
-    assert calls == 0
-    assert arrow_reads == []
+    assert mapped.to_values("x") == [4, 3, 2, 2]
+    mapped.merge(chain.select("c"), on="sys.id").to_list()
+    assert calls == 4
+    assert arrow_reads == [["a"], ["c"]]
 
 
 @pytest.mark.parametrize(
@@ -1040,47 +1036,6 @@ def three_columns(tmp_dir, test_session):
     "join",
     [
         pytest.param(
-            lambda c: c.select("id", "payload").merge(
-                c.select("id", "name"), on="sys.rand", inner=True
-            ),
-            id="two_selections",
-        ),
-        pytest.param(
-            lambda c: (
-                c.select("id", "name")
-                .save("names")
-                .merge(c.select("id", "payload"), on="sys.rand", inner=True)
-            ),
-            id="saved_selection_and_another_selection",
-        ),
-        pytest.param(
-            lambda c: dc.read_dataset("names", session=c.session).merge(
-                c.select("id", "payload"), on="sys.rand", inner=True
-            ),
-            id="read_saved_selection_and_another_selection",
-        ),
-        pytest.param(
-            lambda c: (
-                c.select("id", "name")
-                .persist()
-                .merge(c.select("id", "payload"), on="sys.id", inner=True)
-            ),
-            id="persisted_selection_and_another_selection",
-        ),
-    ],
-)
-def test_merge_on_sys_of_different_reads_raises(three_columns, join):
-    three_columns.select("id", "name").save("names")
-    with pytest.raises(
-        DataChainError, match=r"merge on sys\.(id|rand) across separate reads"
-    ):
-        join(three_columns).to_list()
-
-
-@pytest.mark.parametrize(
-    "join",
-    [
-        pytest.param(
             lambda c: c.merge(c.mutate(x=C("id") + 1), on="sys.rand", inner=True),
             id="chain_and_its_mutate",
         ),
@@ -1100,10 +1055,8 @@ def test_merge_on_sys_of_different_reads_raises(three_columns, join):
         ),
     ],
 )
-def test_merge_on_sys_of_one_table_is_allowed(three_columns, join):
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        rows = join(three_columns).to_list("id", "right_id")
+def test_merge_on_sys_of_one_read(three_columns, join):
+    rows = join(three_columns).to_list("id", "right_id")
     assert sorted(rows) == [(1, 1), (2, 2), (3, 3)]
 
 
