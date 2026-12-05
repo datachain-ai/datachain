@@ -1,7 +1,13 @@
+import glob
+import os
+import sqlite3
+from pathlib import Path
+
 import pytest
 
 import datachain as dc
-from tests.utils import instantiate_tree
+from datachain.lib.listing import get_listing
+from tests.utils import instantiate_tree, skip_if_not_sqlite
 
 DEEP_TREE = {
     "deep": {
@@ -76,6 +82,67 @@ def tmp_dir(tmp_path):
     return tmp_path
 
 
+REPORTS_TREE = {
+    "report.json": "",
+    "report1.json": "",
+    "notreport.json": "",
+    "rep dir": {"not.json": ""},
+    "r": {"port.json": ""},
+    "nested": {
+        "report.json": "",
+        "notreport.json": "",
+        "deep": {"report.json": "", "y.json": ""},
+    },
+    "a": {
+        "report.json": "",
+        "repdir": {"not.json": ""},
+        "nested": {"report.json": "", "deep": {"z.json": ""}},
+        "b": {"c": {"report.json": ""}},
+    },
+}
+
+GLOB_PATTERNS = [
+    "**/report.json",
+    "**/rep*.json",
+    "**/r?port.json",
+    "**/nested/*.json",
+    "**/rep dir/*.json",
+    "**/*d*y.json",
+    "**/nested/**/report.json",
+    "**/**/report.json",
+    "*/**/report.json",
+    "?/**/*.json",
+    "nest*/**/report.json",
+    "*/report.json",
+    "*/*/report.json",
+    "[an]*/**",
+    "**",
+]
+
+
+@pytest.fixture
+def reports_dir(tmp_path):
+    instantiate_tree(tmp_path, REPORTS_TREE)
+    return tmp_path
+
+
+@pytest.fixture(params=["read_storage", "list_storage"])
+def storage_paths(request):
+    def paths(uri, **kwargs):
+        if request.param == "read_storage":
+            return sorted(dc.read_storage(uri, **kwargs).to_values("file.path"))
+        return sorted(row.path for row in dc.list_storage(uri, **kwargs))
+
+    return paths
+
+
+def python_glob(root, pattern):
+    paths = glob.glob(f"{root}/{pattern}", recursive=True, include_hidden=True)
+    return sorted(
+        {Path(p).relative_to(root).as_posix() for p in paths if os.path.isfile(p)}
+    )
+
+
 def test_simple_wildcard(tmp_dir):
     result = dc.read_storage(f"{tmp_dir}/deep/level1/temp/*.tmp")
     names = {f.name for f in result.to_values("file")}
@@ -86,6 +153,82 @@ def test_recursive(tmp_dir):
     result = dc.read_storage(f"{tmp_dir}/deep/**/*.mp3")
     files = {f.name for f in result.to_values("file")}
     assert files == {"audio.mp3", "song1.mp3", "track2.mp3"}
+
+
+@pytest.mark.parametrize("recursive", [True, False])
+@pytest.mark.parametrize("pattern", GLOB_PATTERNS)
+def test_pattern_selects_the_files_python_glob_selects(
+    reports_dir, storage_paths, pattern, recursive
+):
+    expected = python_glob(reports_dir, pattern)
+    uri = f"{reports_dir}/{pattern}"
+    assert storage_paths(uri, recursive=recursive) == expected
+
+
+def test_folder_brace_alternative_without_recursion_lists_one_level(
+    reports_dir, storage_paths
+):
+    assert storage_paths(f"{reports_dir}/{{,*/report.json}}", recursive=False) == [
+        "a/report.json",
+        "nested/report.json",
+        "notreport.json",
+        "report.json",
+        "report1.json",
+    ]
+
+
+@pytest.mark.parametrize(
+    "recursive,expected",
+    [
+        (
+            True,
+            [
+                "nested/deep/report.json",
+                "nested/deep/y.json",
+                "nested/notreport.json",
+                "nested/report.json",
+            ],
+        ),
+        (False, ["nested/notreport.json", "nested/report.json"]),
+    ],
+)
+def test_pattern_ending_in_slash_reads_the_folders_it_matches(
+    reports_dir, storage_paths, recursive, expected
+):
+    assert storage_paths(f"{reports_dir}/nest*/", recursive=recursive) == expected
+
+
+def test_overlapping_brace_alternatives_return_each_file_once(
+    reports_dir, storage_paths
+):
+    assert storage_paths(f"{reports_dir}/*.{{json,js*}}") == [
+        "notreport.json",
+        "report.json",
+        "report1.json",
+    ]
+
+
+def test_thousand_brace_alternatives_of_one_folder(reports_dir, storage_paths):
+    assert storage_paths(f"{reports_dir}/report{{1..1000}}.js?n") == ["report1.json"]
+
+
+@skip_if_not_sqlite
+def test_thousand_brace_patterns_after_limiting_sqlite_variables(
+    reports_dir, test_session
+):
+    db = test_session.catalog.warehouse.db.db
+    db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    uri = f"{reports_dir}/**/report{{,{{1..1000}}}}.js?n"
+    chain = dc.read_storage(uri, session=test_session)
+    assert sorted(chain.to_values("file.path")) == [
+        "a/b/c/report.json",
+        "a/nested/report.json",
+        "a/report.json",
+        "nested/deep/report.json",
+        "nested/report.json",
+        "report.json",
+        "report1.json",
+    ]
 
 
 def test_recursive_patterns_ext(tmp_dir):
@@ -271,7 +414,7 @@ def test_hugging_face_glob_patterns():
     assert pattern is None
 
     base, pattern = split_uri_pattern("hf://datasets/username/repo-name/data/*.txt")
-    assert base == "hf://datasets/username/repo-name/data"
+    assert base == "hf://datasets/username/repo-name/data/"
     assert pattern == "*.txt"
 
     with pytest.raises(
@@ -342,3 +485,126 @@ def test_read_special_chars_prefix_after_parent_listed(tmp_dir):
     assert dc.read_storage(f"{tmp_dir}/").count() == count_dict_items(DEEP_TREE) + 1
     files = dc.read_storage(f"{special}/").to_values("file")
     assert [f.name for f in files] == ["file"]
+
+
+@pytest.fixture
+def working_directory_csv(tmp_path, monkeypatch):
+    from datachain.client.local import FileClient
+
+    (tmp_path / "data.csv").write_text("data")
+    monkeypatch.chdir(tmp_path)
+    scandir = FileClient.scandir
+
+    async def scan_working_directory(client, start_prefix, method="default"):
+        # Guard against a regression scanning the filesystem root before filtering.
+        assert Path(client.name) == tmp_path
+        async for page in scandir(client, start_prefix, method=method):
+            yield page
+
+    monkeypatch.setattr(FileClient, "scandir", scan_working_directory)
+
+
+def test_read_relative_glob_scans_working_directory(
+    test_session, working_directory_csv
+):
+    (file,) = dc.read_storage("*.csv", session=test_session).to_values("file")
+    assert file.path == "data.csv"
+    assert file.read_text() == "data"
+
+
+def test_catalog_relative_glob_scans_working_directory(
+    test_session, working_directory_csv
+):
+    rows = [
+        row
+        for _, result in test_session.catalog.ls(["*.csv"], fields=["name"])
+        for row in result
+    ]
+    assert rows == [("data.csv",)]
+
+
+GLOB_COLLISION_TREE = {
+    "photos": "shadow",
+    "photos/a.jpg": "jpg",
+    "photos/b.png": "png",
+    "x.jpg": "file",
+}
+
+
+@pytest.fixture(params=[False, True], ids=["fresh", "cached-parent"])
+def glob_collision_listing(cloud_test_catalog, request):
+    if request.param:
+        dc.read_storage(
+            f"{cloud_test_catalog.src_uri}/", session=cloud_test_catalog.session
+        ).exec()
+    _, _, _, reused = get_listing(
+        f"{cloud_test_catalog.src_uri}/photos/", cloud_test_catalog.session
+    )
+    assert reused is request.param
+    return cloud_test_catalog
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [GLOB_COLLISION_TREE], indirect=True)
+def test_read_storage_glob_with_same_named_object(glob_collision_listing):
+    ctc = glob_collision_listing
+    expected = get_listing(f"{ctc.src_uri}/photos/", ctc.session)
+    paths = dc.read_storage(
+        f"{ctc.src_uri}/photos/*.jpg", session=ctc.session
+    ).to_values("file.path")
+    assert paths == ["photos/a.jpg"]
+    assert [
+        listing.name for listing in ctc.catalog.listings(prefix=f"{ctc.src_uri}/")
+    ] == [expected[0]]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [GLOB_COLLISION_TREE], indirect=True)
+def test_list_storage_glob_with_same_named_object(glob_collision_listing):
+    ctc = glob_collision_listing
+    rows = dc.list_storage(f"{ctc.src_uri}/photos/*.jpg", session=ctc.session)
+    assert [row.path for row in rows] == ["photos/a.jpg"]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [GLOB_COLLISION_TREE], indirect=True)
+def test_save_storage_glob_with_same_named_object(glob_collision_listing):
+    ctc = glob_collision_listing
+    chain = dc.list_storage(f"{ctc.src_uri}/photos/*.jpg", session=ctc.session).save()
+    assert chain.to_values("file.path") == ["photos/a.jpg"]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [GLOB_COLLISION_TREE], indirect=True)
+def test_catalog_glob_with_same_named_object(glob_collision_listing):
+    ctc = glob_collision_listing
+    expected = get_listing(f"{ctc.src_uri}/photos/", ctc.session)
+    names = [
+        row[0]
+        for _, rows in ctc.catalog.ls([f"{ctc.src_uri}/photos/*.jpg"], fields=["name"])
+        for row in rows
+    ]
+    assert names == ["a.jpg"]
+    assert [
+        listing.name for listing in ctc.catalog.listings(prefix=f"{ctc.src_uri}/")
+    ] == [expected[0]]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [GLOB_COLLISION_TREE], indirect=True)
+def test_read_same_named_object_after_glob(cloud_test_catalog):
+    ctc = cloud_test_catalog
+    dc.read_storage(f"{ctc.src_uri}/photos/*.jpg", session=ctc.session).exec()
+    assert dc.read_storage(f"{ctc.src_uri}/photos", session=ctc.session).to_values(
+        "file.path"
+    ) == ["photos"]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [GLOB_COLLISION_TREE], indirect=True)
+def test_glob_under_file_only_key(cloud_test_catalog):
+    ctc = cloud_test_catalog
+    with pytest.raises(FileNotFoundError):
+        dc.read_storage(f"{ctc.src_uri}/x.jpg/*", session=ctc.session).to_values(
+            "file.path"
+        )

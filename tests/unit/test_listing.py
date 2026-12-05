@@ -1,24 +1,34 @@
 import posixpath
+import random
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import true
 
 import datachain as dc
 from datachain.catalog.catalog import DataSource
 from datachain.client import Client
 from datachain.fs.utils import path_to_fsspec_uri
-from datachain.lib.dc.storage_pattern import split_uri_pattern
+from datachain.lib.dc.storage_pattern import path_filter, split_uri_pattern
 from datachain.lib.file import File
 from datachain.lib.listing import (
     LISTING_PREFIX,
+    PathFilter,
     _desanitize_ds_name,
     _sanitize_ds_name,
     get_listing,
+    glob_match,
     is_listing_dataset,
     listing_uri_from_name,
     parse_listing_uri,
+    select_paths,
 )
-from datachain.listing import Listing
-from datachain.node import DirType
+from datachain.listing import SavedListing
+from datachain.node import DirType, Node, NodeWithPath
+from datachain.sql.functions import path as pathfunc
+from datachain.utils import uses_glob
 from tests.utils import skip_if_not_sqlite
 
 TREE = {
@@ -60,12 +70,11 @@ def listing(test_session):
         .save(dataset_name, listing=True)
     )
 
-    with Listing(
+    with SavedListing(
         catalog.metastore.clone(),
         catalog.warehouse.clone(),
         Client.get_client(fake_uri, catalog.cache, **catalog.client_config),
         dataset_name=dataset_name,
-        column="file",
     ) as listing_obj:
         yield listing_obj
 
@@ -272,6 +281,87 @@ def test_subdirs(listing):
     _match_filenames(dirs, ["dir1", "dir2"])
 
 
+@pytest.mark.parametrize("column", ["file", "document"])
+@pytest.mark.parametrize(
+    "location",
+    [None, {}, [], {"vtype": "tar", "offset": 128}, [{"vtype": "tar", "offset": 128}]],
+)
+def test_saved_nodes_preserve_file_metadata(test_session, column, location):
+    file = File(
+        source="s3://bucket",
+        path="folder/a.txt",
+        size=123,
+        version="version-1",
+        etag="etag-1",
+        last_modified=datetime(2026, 10, 23, 1, 2, 3, tzinfo=UTC),
+        location=location,
+    )
+    chain = dc.read_values(session=test_session, **{column: [file]}).save("nodes")
+    catalog = test_session.catalog
+    dataset = chain.dataset
+    rows = catalog.warehouse.dataset_rows(
+        dataset, dataset.latest_version, column=column
+    )
+    expected_identity = chain.settings(sys=True).to_list("sys.id", "sys.rand")[0]
+    nodes = [
+        catalog.warehouse.get_node_by_path(rows, file.path),
+        *catalog.warehouse.expand_path(rows, "folder/*.txt"),
+        *catalog.warehouse.expand_path(rows, "*/a.txt"),
+        *(n.n for n in catalog.warehouse.get_subtree_files(rows, Node.root())),
+    ]
+
+    assert len(nodes) == 4
+    for node in nodes:
+        assert node.to_file() == file
+        assert node.location == location
+        assert (node.sys__id, node.sys__rand) == expected_identity
+        assert node.dir_type == DirType.FILE
+
+
+@pytest.mark.parametrize(
+    "pattern,path,dir_type",
+    [
+        ("dir*/d2", "dir1/d2", DirType.DIR),
+        ("dir*/d2/", "dir1/d2", DirType.DIR),
+        ("dir*/d2/file1.csv", "dir1/d2/file1.csv", DirType.FILE),
+        ("dir*/diagram.png", "dir2/diagram.png", DirType.FILE),
+    ],
+)
+def test_exact_path_after_glob(listing, pattern, path, dir_type):
+    nodes = listing.expand_path(pattern)
+
+    assert len(nodes) == 1
+    assert nodes[0].path == path
+    assert nodes[0].dir_type == dir_type
+    assert nodes[0].is_dir == (dir_type == DirType.DIR)
+
+
+@pytest.mark.parametrize(
+    "pattern", ["dir*/missing.txt", "dir*/missing/a.txt", "missing.txt"]
+)
+def test_missing_exact_path(listing, pattern):
+    with pytest.raises(FileNotFoundError, match="Unable to resolve path"):
+        listing.warehouse.expand_path(listing.dataset_rows, pattern)
+
+
+def test_exact_path_after_glob_matches_multiple_directories(test_session):
+    chain = dc.read_values(
+        session=test_session,
+        file=[File(path=path) for path in ("one/a.txt", "two/a.txt", "other/b.txt")],
+    ).save("nodes")
+    dataset = chain.dataset
+    warehouse = test_session.catalog.warehouse
+    rows = warehouse.dataset_rows(dataset, dataset.latest_version)
+
+    nodes = warehouse.expand_path(rows, "*/a.txt")
+
+    assert {node.path for node in nodes} == {"one/a.txt", "two/a.txt"}
+
+
+def test_exact_path_after_glob_with_no_parent_matches(listing):
+    assert listing.expand_path("missing*/a.txt") == []
+
+
 @pytest.mark.parametrize(
     "name,is_listing",
     [
@@ -405,3 +495,236 @@ def test_desanitize_old_xhh_still_works():
     # Simulate an old stored name: s3://my.bucket/ -> lst__s3://my_x2ebucket/
     old_encoded = "lst__s3://my_x2ebucket/"
     assert _desanitize_ds_name(old_encoded) == "lst__s3://my.bucket/"
+
+
+_GLOB_PATTERNS = [
+    "*",
+    "a*",
+    "*b",
+    "a?c",
+    "?",
+    "[abc]",
+    "[^abc]",
+    "[a-c]x",
+    "[]a]",
+    "[^]a]",
+    "[a-]",
+    "[-a]",
+    "a/*",
+    "*/b",
+    "a.b",
+    "a\\b",
+    "[",
+    "a[b",
+    "[!a]",
+    "**",
+    "a*b*c",
+    "[z-a]",
+    "[a-c-e]",
+    "[]-a]",
+    "[^a-]",
+    "*.[ch]",
+    "x?y*",
+    "a+b",
+    "(a)",
+    "a$",
+    "^a",
+]
+_GLOB_PATHS = [
+    "",
+    "a",
+    "b",
+    "abc",
+    "ab",
+    "a/b",
+    "a/b/c",
+    "x/a.b",
+    "]",
+    "-",
+    "!",
+    "a-",
+    "a\\b",
+    "aXc",
+    "ac",
+    "a[b",
+    "c",
+    "z",
+    "a.c",
+    "a.h",
+    "xyz",
+    "a+b",
+    "(a)",
+    "a$",
+    "^a",
+    "\n",
+    "a\nb",
+]
+
+
+@pytest.mark.parametrize("pattern", _GLOB_PATTERNS)
+def test_glob_match_is_sqlite_glob(pattern):
+    with closing(sqlite3.connect(":memory:")) as conn:
+        for path in _GLOB_PATHS:
+            (expected,) = conn.execute("SELECT ? GLOB ?", (path, pattern)).fetchone()
+            assert glob_match(path, pattern) == bool(expected), (path, pattern)
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        PathFilter(),
+        PathFilter.ls("dir/", True),
+        PathFilter.ls("dir/", False),
+        PathFilter.ls("dir//", False),
+        PathFilter.ls("dir///", True),
+        PathFilter.ls("dir///", False),
+        PathFilter.ls("", False),
+        PathFilter.ls("d*/x", True),
+        path_filter("dir/", ["**/*.txt"], True),
+        path_filter("", ["a?"], False),
+        path_filter("dir/", ["**/x.txt"], True),
+        path_filter("dir/", ["*/x.txt"], True),
+        path_filter("", ["d*/**/x*"], True),
+        path_filter("", ["[^d]*/x*"], True),
+        path_filter("", ["[.-0]*/x"], True),
+        path_filter("", ["*/a["], True),
+        path_filter("", ["a*", "*.txt", "d*/**/x*"], True),
+        path_filter("", ["**/?"], True),
+    ],
+)
+def test_path_filter_python_matches_sql(test_session, paths):
+    names = [
+        "a",
+        "ab",
+        "x.txt",
+        "dir",
+        "dir/x.txt",
+        "dir/a/x.txt",
+        "dirx/x",
+        "d/x",
+        "dir//x.txt",
+        "dir///x.txt",
+        "a/x.txt",
+        "a/b/x.txt",
+        "./x",
+        "0/x",
+        "a\n",
+        "d/a\n",
+    ]
+    chain = dc.read_values(path=names, session=test_session)
+    for condition in paths.sql(dc.C("path")):
+        chain = chain.filter(condition)
+
+    assert sorted(chain.to_values("path")) == sorted(filter(paths.matcher(), names))
+
+
+@pytest.mark.parametrize(
+    "pattern,path,expected",
+    [
+        ("a[^b]c/x", "a/c/x", False),
+        ("a[^b]c/x", "adc/x", True),
+        ("a[.-0]c/x", "a/c/x", False),
+        ("a[.-0]c/x", "a.c/x", True),
+    ],
+)
+def test_pattern_class_stays_in_one_folder(pattern, path, expected):
+    assert path_filter("", [pattern], True).matcher()(path) is expected
+
+
+def test_glob_match_is_sqlite_glob_on_random_patterns():
+    rng = random.Random(0)  # noqa: S311
+    with closing(sqlite3.connect(":memory:")) as conn:
+        for _ in range(3000):
+            pattern = "".join(rng.choices("ab-]^[*?/!", k=rng.randint(0, 9)))
+            path = "".join(rng.choices("ab-]^[/!", k=rng.randint(0, 9)))
+            (expected,) = conn.execute("SELECT ? GLOB ?", (path, pattern)).fetchone()
+            assert glob_match(path, pattern) == bool(expected), (path, pattern)
+
+
+def test_path_filter_is_linear_in_globstars(test_session):
+    paths = path_filter("", ["/".join(["**", "a"] * 8 + ["**", "z*"])], True)
+    names = ["a/" * 48 + "zz/y", "a/" * 8 + "z"]
+    chain = dc.read_values(path=names, session=test_session)
+    for condition in paths.sql(dc.C("path")):
+        chain = chain.filter(condition)
+
+    assert chain.to_values("path") == ["a/" * 8 + "z"]
+    assert [name for name in names if paths.matcher()(name)] == ["a/" * 8 + "z"]
+
+
+def test_glob_match_is_linear_in_stars():
+    path = "a" * 1000 + ".txt"
+
+    assert not glob_match(path, "*a" * 30 + "b.txt")
+    assert glob_match(path, "*a" * 30 + "*.txt")
+
+
+@pytest.mark.parametrize(
+    "list_path,patterns,recursive,descends,glob",
+    [
+        ("dir/", (), True, True, None),
+        ("dir/", (), False, False, None),
+        ("", (), True, True, None),
+        ("d*/x", (), True, True, None),
+        ("dir/", ("*.txt",), True, False, "dir/*.txt"),
+        ("dir/", ("**/*.txt",), True, True, "dir/*.txt"),
+        ("dir/", ("**",), True, True, "dir/*"),
+        ("", ("a?",), False, False, "a?"),
+        ("", ("[a-**]",), True, False, "[a-**]"),
+        ("", ("[^a-**]",), True, False, "[^a-**]"),
+    ],
+)
+def test_select_paths_keeps_filter_steps(
+    test_session, list_path, patterns, recursive, descends, glob
+):
+    chain = dc.read_values(file=[File(path="dir/x.txt")], session=test_session)
+    path = dc.C("file.path")
+    expected = chain.filter(dc.C("file.is_latest") == true())
+    if not descends:
+        expected = expected.filter(pathfunc.parent(path) == list_path.strip("/"))
+    elif list_path:
+        expected = expected.filter(
+            path.glob(list_path)
+            if uses_glob(list_path)
+            else (path == list_path) | path.glob(list_path.rstrip("/") + "/*")
+        )
+    if glob:
+        expected = expected.filter(path.glob(glob))
+
+    actual = select_paths(chain, path_filter(list_path, patterns, recursive))
+
+    assert [s.hash() for s in actual._query.steps] == [
+        s.hash() for s in expected._query.steps
+    ]
+
+
+@pytest.mark.parametrize(
+    "parts,expected",
+    [
+        (["d", "e.txt"], False),
+        (["d/e.txt"], False),
+        (["d", "", "e.txt"], True),
+        (["d//e.txt"], True),
+        (["/e.txt"], True),
+        (["d/"], True),
+    ],
+)
+def test_node_with_path_has_empty_segments(parts, expected):
+    nwp = NodeWithPath(Node(path="/".join(parts)), path=parts)
+    assert nwp.has_empty_segments is expected
+
+
+@skip_if_not_sqlite
+def test_warehouse_empty_segment_folder_expansion_and_size(test_session):
+    files = [
+        File(path="d/e.txt", size=1),
+        File(path="d//e.txt", size=2),
+        File(path="d///f.txt", size=3),
+    ]
+    dataset = dc.read_values(file=files, session=test_session).save("empty_seg").dataset
+    wh = test_session.catalog.warehouse
+    rows = wh.dataset_rows(dataset, dataset.latest_version)
+
+    (node,) = wh.expand_path(rows, "d*//")
+    assert node.path == "d/"
+    assert wh.size(rows, node) == (5, 0)

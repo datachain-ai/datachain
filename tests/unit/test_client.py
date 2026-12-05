@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -8,6 +9,7 @@ from fsspec.asyn import sync
 from hypothesis import given
 from hypothesis import strategies as st
 
+import datachain as dc
 from datachain.asyn import get_loop
 from datachain.client import Client
 from datachain.client.fsspec import RangeListedClient
@@ -64,6 +66,23 @@ def test_parse_file_path_ends_with_slash(cloud_type):
     uri, rel_part = Client.parse_url("./animals/".replace("/", os.sep))
     assert uri == (Path().absolute() / Path("animals")).as_uri()
     assert rel_part == ""
+
+
+def test_s3_client_loads_no_other_backend():
+    code = (
+        "import sys\n"
+        "from datachain.client import Client\n"
+        "Client.get_implementation('s3://bucket/key')\n"
+        "print(sorted({'gcsfs', 'adlfs', 'huggingface_hub'} & set(sys.modules)))"
+    )
+    root = os.path.dirname(os.path.dirname(dc.__file__))
+    out = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        check=True,
+        env={**os.environ, "PYTHONPATH": root},
+    )
+    assert out.stdout.strip() == b"[]"
 
 
 @given(st.text(min_size=1), st.text(min_size=1), st.text())
@@ -174,7 +193,7 @@ class _ReorderingClient(RangeListedClient):
         raise NotImplementedError
 
     async def _list_page(
-        self, prefix, start_after, token, hi=None, page_size=None
+        self, prefix, start_after, token, hi=None, page_size=None, delimiter=""
     ) -> Page:
         keep = Keep(self, start_after, hi)
         if token is None:
@@ -241,7 +260,7 @@ class _OverSeekingClient(RangeListedClient):
         raise NotImplementedError
 
     async def _list_page(
-        self, prefix, start_after, token, hi=None, page_size=None
+        self, prefix, start_after, token, hi=None, page_size=None, delimiter=""
     ) -> Page:
         keep = Keep(self, start_after, hi)
         keys = [k for k in self.keys if k.startswith(prefix)]
@@ -306,7 +325,7 @@ class _HiddenInversionClient(RangeListedClient):
         raise NotImplementedError
 
     async def _list_page(
-        self, prefix, start_after, token, hi=None, page_size=None
+        self, prefix, start_after, token, hi=None, page_size=None, delimiter=""
     ) -> Page:
         keep = Keep(self, start_after, hi)
         if token is None:

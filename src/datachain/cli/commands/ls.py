@@ -4,8 +4,8 @@ from itertools import chain
 from typing import TYPE_CHECKING
 
 from datachain.cli.utils import determine_flavors
-from datachain.config import Config
 from datachain.query.session import Session
+from datachain.remote.studio import StudioClient, is_token_set
 
 if TYPE_CHECKING:
     from datachain.catalog import Catalog
@@ -20,11 +20,15 @@ def ls(
     team: str | None = None,
     **kwargs,
 ):
-    token = Config().read().get("studio", {}).get("token")
-    all, local, studio = determine_flavors(studio, local, all, token)
-
-    show_local = all or local
-    show_studio = all or studio
+    show_local, show_studio = determine_flavors(
+        studio, local, all, lambda: is_token_set(team)
+    )
+    client = None
+    if show_studio:
+        client = StudioClient(team=team)
+        # Fails before any output, local results included: without a login or a
+        # team, also when there is no path to request.
+        client.check_auth()
     label_sections = show_local and show_studio
 
     if show_local:
@@ -32,10 +36,10 @@ def ls(
             print("Local:")
         ls_local(sources, long=long, **kwargs)
 
-    if show_studio:
+    if client:
         if label_sections:
             print("\nStudio:")
-        ls_remote(sources, long=long, team=team)
+        ls_remote(sources, client, long=long)
 
 
 def ls_local(
@@ -47,10 +51,17 @@ def ls_local(
 ):
     from datachain import listings
 
+    catalog = catalog or Session.get().catalog
     if sources:
-        session = Session.get(catalog=catalog, client_config=client_config)
-        catalog = session.catalog
-        actual_sources = list(ls_urls(sources, catalog=catalog, long=long, **kwargs))
+        actual_sources = list(
+            ls_urls(
+                sources,
+                catalog=catalog,
+                long=long,
+                client_config=client_config,
+                **kwargs,
+            )
+        )
         if len(actual_sources) == 1:
             for _, entries in actual_sources:
                 for entry in entries:
@@ -69,7 +80,7 @@ def ls_local(
                     print(format_ls_entry(entry))
     else:
         # Collect results in a list here to prevent interference from `tqdm` and `print`
-        listing = listings().to_list("listing")
+        listing = listings(session=catalog.session).to_list("listing")
         for (ls,) in listing:
             print(format_ls_entry(f"{ls.uri}@v{ls.version}"))  # type: ignore[union-attr]
 
@@ -81,15 +92,9 @@ def format_ls_entry(entry: str) -> str:
     return shlex.quote(entry)
 
 
-def ls_remote(
-    paths: Iterable[str],
-    long: bool = False,
-    team: str | None = None,
-):
+def ls_remote(paths: Iterable[str], client: StudioClient, long: bool = False):
     from datachain.node import long_line_str
-    from datachain.remote.studio import StudioClient
 
-    client = StudioClient(team=team)
     first = True
     for path, response in client.ls(paths):
         if not first:
@@ -150,15 +155,18 @@ def _ls_urls_flat(
     sources,
     long: bool,
     catalog: "Catalog",
+    client_config: dict | None = None,
     **kwargs,
 ) -> Iterator[tuple[str, Iterable[str]]]:
     from datachain.client import Client
     from datachain.node import long_line_str
 
+    config = catalog.client_config if client_config is None else client_config
+    _prepared_listings: set[str] = set()
     for source in sources:
         client_cls = Client.get_implementation(source)
         if client_cls.is_root_url(source):
-            buckets = client_cls.ls_buckets(**catalog.client_config)
+            buckets = client_cls.ls_buckets(**config)
             if long:
                 values: Iterable[str] = (
                     long_line_str(b.name, b.created) for b in buckets
@@ -171,7 +179,13 @@ def _ls_urls_flat(
             fields = ["name", "dir_type"]
             if long:
                 fields.append("last_modified")
-            for data_source, results in catalog.ls([source], fields=fields, **kwargs):
+            for data_source, results in catalog.ls(
+                [source],
+                fields=fields,
+                client_config=client_config,
+                _prepared_listings=_prepared_listings,
+                **kwargs,
+            ):
                 values = [_node_data_to_ls_values(r, long) for r in results]
                 found = True
                 yield data_source.dirname(), values

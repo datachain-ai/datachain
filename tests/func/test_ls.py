@@ -10,15 +10,10 @@ import msgpack
 import pytest
 
 import datachain as dc
+import datachain.lib.listing as listing_lib
 from datachain.cli import ls
-from datachain.config import Config, ConfigLevel
 from datachain.lib.listing import LISTING_PREFIX, _sanitize_ds_name
-
-
-@pytest.fixture
-def studio_config(global_config_dir):
-    with Config(ConfigLevel.GLOBAL).edit() as conf:
-        conf["studio"] = {"token": "isat_access_token", "team": "team_name"}
+from tests.utils import studio_login
 
 
 def same_lines(lines1, lines2):
@@ -259,7 +254,7 @@ dog3
 """
 
 
-def test_ls_remote_sources(cloud_type, capsys, monkeypatch, studio_config):
+def test_ls_remote_sources(cloud_type, capsys, monkeypatch, studio_token):
     src = f"{cloud_type}://bucket"
     with monkeypatch.context() as m:
         m.setattr("requests.request", mock_post)
@@ -268,7 +263,7 @@ def test_ls_remote_sources(cloud_type, capsys, monkeypatch, studio_config):
     assert captured.out == ls_remote_sources_output.format(src=src)
 
 
-def test_ls_all_labels_local_and_studio_sections(capsys, monkeypatch, studio_config):
+def test_ls_all_labels_local_and_studio_sections(capsys, monkeypatch, studio_token):
     ls_module = importlib.import_module("datachain.cli.commands.ls")
     with monkeypatch.context() as m:
         m.setattr(ls_module, "ls_local", lambda *a, **kw: print("local-data"))
@@ -277,8 +272,22 @@ def test_ls_all_labels_local_and_studio_sections(capsys, monkeypatch, studio_con
     assert capsys.readouterr().out == "Local:\nlocal-data\n\nStudio:\nstudio-data\n"
 
 
+def test_ls_all_lists_local_only_without_a_token_for_the_team(
+    capsys, requests_mock, tmp_dir
+):
+    studio_login(teams=["team-a"])
+    (tmp_dir / "data.txt").write_text("x")
+
+    ls([str(tmp_dir)], all=True, team="team-b")
+
+    out = capsys.readouterr().out
+    assert "data.txt" in out
+    assert "Studio:" not in out
+    assert not requests_mock.called
+
+
 def test_ls_default_only_local_when_logged_into_studio(
-    capsys, monkeypatch, studio_config
+    capsys, monkeypatch, studio_token
 ):
     ls_module = importlib.import_module("datachain.cli.commands.ls")
     called = {"local": 0, "remote": 0}
@@ -390,3 +399,31 @@ REMOTE_DATA: dict[str, list[dict[str, Any]]] = {
         },
     ],
 }
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("root", [False, True])
+def test_ls_client_config_override(cloud_test_catalog, capsys, root):
+    ctc = cloud_test_catalog
+    config = ctc.client_config.copy()
+    original = {"endpoint_url": "http://127.0.0.1:1", "anon": True}
+    ctc.catalog.client_config = original.copy()
+    uri = ctc.src_uri
+    if root:
+        uri = uri[: uri.find("://") + 3]
+    ls([uri], catalog=ctc.catalog, client_config=config)
+    output = capsys.readouterr().out
+    if not root:
+        assert same_lines(output, "cats/\ndescription\ndogs/\n")
+    else:
+        assert ctc.src_uri.removeprefix(uri) in output
+    assert ctc.catalog.client_config == original
+
+
+def test_ls_updates_duplicate_sources_once(cloud_test_catalog, mocker, capsys):
+    ctc = cloud_test_catalog
+    uri = f"{ctc.src_uri}/dogs/"
+    write = mocker.spy(listing_lib, "write_listing")
+    ls([uri, uri], catalog=ctc.catalog, update=True)
+    assert capsys.readouterr().out.splitlines().count("dog1") == 2
+    assert write.call_count == 1

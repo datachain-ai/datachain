@@ -11,11 +11,12 @@ import struct
 import sys
 import threading
 import traceback
+from collections.abc import Sequence
 from contextlib import suppress
-from functools import partial
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-from datachain.lib.file import FileRow
+from datachain.lib.file import as_file_row
+from datachain.utils import usable_cpu_count
 
 from .ranges import Page
 
@@ -25,57 +26,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger("datachain")
 
 
-def _cpu_quotas(
-    root: str = "/sys/fs/cgroup", membership: str = "/proc/self/cgroup"
-) -> list[tuple[int, int]]:
-    """``(quota, period)`` of each cgroup this process is in, and their parents."""
-    quotas = []
-    with suppress(OSError):
-        for line in _read_text(membership).splitlines():
-            _, controllers, path = line.split(":", 2)
-            if not controllers:  # v2
-                base, files = root, ["cpu.max"]
-            elif "cpu" in controllers.split(","):  # v1
-                base = os.path.join(root, controllers)
-                files = ["cpu.cfs_quota_us", "cpu.cfs_period_us"]
-            else:
-                continue
-            parts = [p for p in path.split("/") if p]
-            for depth in range(len(parts) + 1):
-                folder = os.path.join(base, *parts[:depth])
-                with suppress(OSError, ValueError):
-                    quota, period = " ".join(
-                        _read_text(os.path.join(folder, name)) for name in files
-                    ).split()
-                    if quota not in ("max", "-1"):
-                        quotas.append((int(quota), int(period)))
-    return quotas
-
-
-def _read_text(path: str) -> str:
-    with open(path) as f:
-        return f.read()
-
-
-def usable_cpus() -> int:
-    """The CPUs this process may run on, within its cgroups' CPU quotas."""
-    if hasattr(os, "process_cpu_count"):
-        cpus = os.process_cpu_count() or 1
-    elif hasattr(os, "sched_getaffinity"):
-        cpus = len(os.sched_getaffinity(0))
-    else:
-        cpus = os.cpu_count() or 1
-    return max(min([cpus, *(quota // period for quota, period in _cpu_quotas())]), 1)
-
-
 # a frozen app's executable starts the app, not Python's "-c"
 _SPAWNS = bool(sys.executable) and not getattr(sys, "frozen", False)
-LIST_PROCESSES = min(4, cpus) if _SPAWNS and (cpus := usable_cpus()) > 1 else 0
+LIST_PROCESSES = min(8, cpus) if _SPAWNS and (cpus := usable_cpu_count()) > 1 else 0
 HEADER = struct.Struct("<Q")  # the size of the pickle that follows
 # a child that doesn't answer a page in time is stuck (stopped, deadlocked): the
 # parent kills it and lists the page itself; a page normally takes under a second
 REPLY_TIMEOUT = float(os.environ.get("DATACHAIN_LISTING_REPLY_TIMEOUT", "300"))
-_as_file_row = partial(tuple.__new__, FileRow)  # skips FileRow's argument handling
 
 
 def dump(message: Any) -> bytes:
@@ -157,6 +114,36 @@ def _kill_children() -> None:
         _kill(proc)
 
 
+class Rows(Sequence):
+    """Rows a child sent, unpickled by whoever reads them, not the event loop."""
+
+    def __init__(self, rows: Sequence[tuple]) -> None:
+        self._rows: list | bytes = list(rows)
+        self.size = len(rows)
+
+    def _load(self) -> list:
+        if isinstance(rows := self._rows, bytes):
+            self._rows = rows = list(map(as_file_row, pickle.loads(rows)))  # noqa: S301
+        return rows
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, index):  # type: ignore[override]
+        return self._load()[index]
+
+    def __iter__(self):
+        return iter(self._load())
+
+    def __getstate__(self) -> tuple[bytes, int]:
+        # plain tuples: a row type would unpickle per row in Python
+        plain = [tuple(r) for r in self._load()]
+        return pickle.dumps(plain, protocol=5), self.size
+
+    def __setstate__(self, state: tuple[bytes, int]) -> None:
+        self._rows, self.size = state
+
+
 class Pool:
     """Child processes fetching pages for one ``RangeListing``. The parent fetches
     any page a child fails or loses, so errors reach the user as raised."""
@@ -164,8 +151,9 @@ class Pool:
     def __init__(self, client: "RangeListedClient", prefix: str, size: int) -> None:
         # the page size travels so that tests can shrink it in children too
         spec = (type(client), client.name, client.fs_kwargs, client.cache)
+        listing = (client.LIST_PAGE_SIZE, prefix, client.encode_page)
         try:
-            self.spec = dump((*spec, client.LIST_PAGE_SIZE, prefix))
+            self.spec = dump((*spec, *listing, client._unversioned))
         except Exception:
             logger.debug(
                 "Listing in one process: client config does not pickle", exc_info=True
@@ -243,8 +231,7 @@ class Pool:
             return None
         if (page := reply.result()) is None:
             return None
-        rows, *rest = page
-        return Page(list(map(_as_file_row, rows)), *rest)
+        return Page(*page)
 
     def _drop(self, proc: asyncio.subprocess.Process, replies: dict) -> None:
         """Kills a stuck child; its pending pages come back None now, as the kill
@@ -270,6 +257,16 @@ class Pool:
             await asyncio.wait(waits, timeout=5)
 
 
+def _child_client(spec: tuple) -> tuple["RangeListedClient", str]:
+    """The parent's client, in the parent's listing mode, and the listing's prefix."""
+    cls, name, fs_kwargs, cache, page_size, prefix, encode, unversioned = spec
+    client = cls(name, fs_kwargs, cache)
+    client.LIST_PAGE_SIZE = page_size
+    client.encode_page = encode
+    client._unversioned = unversioned
+    return client, prefix
+
+
 def main(out_fd: int) -> None:
     """A child's entry: the spec, then requests, on stdin; replies on ``out_fd``."""
     from fsspec.asyn import get_loop, sync
@@ -280,9 +277,7 @@ def main(out_fd: int) -> None:
         os.dup2(devnull.fileno(), 0)
     try:
         if (spec := load(inp)) is not None:
-            cls, name, fs_kwargs, cache, page_size, prefix = spec
-            client = cls(name, fs_kwargs, cache)
-            client.LIST_PAGE_SIZE = page_size
+            client, prefix = _child_client(spec)
     except Exception as e:  # noqa: BLE001
         spec = None  # such as a class in the parent's __main__: the parent lists alone
         with suppress(OSError):
@@ -334,8 +329,8 @@ async def _serve(
         answer = None
         with suppress(Exception):
             page = await client._list_page(prefix, start_after, token, hi)
-            # plain tuples: a row type would unpickle per row in Python
-            answer = dump((rid, ([tuple(r) for r in page.rows], *page[1:])))
+            encode = client.encode_page or Rows
+            answer = dump((rid, (encode(page.rows), *page[1:])))
         write_frame(answer or dump((rid, None)))
 
     # read from the start: a parent gone during the warm-up ends this child

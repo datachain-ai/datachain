@@ -15,28 +15,29 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 from urllib.parse import urlparse
 
-from fsspec.callbacks import DEFAULT_CALLBACK, Callback
+from fsspec import Callback
+from fsspec.callbacks import DEFAULT_CALLBACK
 from fsspec.utils import stringify_path
 from pydantic import Field, field_validator, model_validator
 
+import datachain.sql  # noqa: F401
 from datachain import json
-from datachain.client.fileslice import FileSlice
+from datachain.client import fileslice
 from datachain.client.writeconfig import WriteConfig
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.data_model import DataModel
 from datachain.lib.utils import DataChainError, rebase_path
 from datachain.nodes_thread_pool import NodesThreadPool
 from datachain.sql.types import JSON, Boolean, DateTime, Int, String
-from datachain.utils import TIME_ZERO
+from datachain.utils import TIME_ZERO, parent_path
 
 if TYPE_CHECKING:
-    from typing import Self
+    from typing import BinaryIO, Self
 
     from numpy import ndarray
 
     from datachain.catalog import Catalog
     from datachain.client.fsspec import Client
-    from datachain.dataset import RowDict
     from datachain.query.session import Session
 
 sha256 = partial(hashlib.sha256, usedforsecurity=False)
@@ -60,6 +61,7 @@ ExportPlacement = Literal["filename", "etag", "fullpath", "checksum", "filepath"
 FileType = Literal["binary", "text", "image", "video", "audio"]
 EXPORT_FILES_MAX_THREADS = 5
 PARTIAL_READ_BLOCK_SIZE = 1024 * 1024
+TAR_READ_BLOCK_SIZE = 5 * 1024 * 1024
 
 
 class FileExporter(NodesThreadPool):
@@ -74,26 +76,35 @@ class FileExporter(NodesThreadPool):
         max_threads: int = EXPORT_FILES_MAX_THREADS,
         client_config: dict | None = None,
     ):
+        from datachain.client.fsspec import Client
+        from datachain.client.local import FileClient
+
         super().__init__(max_threads)
         self.output = output
         self.placement = placement
         self.use_cache = use_cache
         self.link_type = link_type
         self.client_config = client_config
+        self.is_local = Client.get_implementation(output) is FileClient
 
     def done_task(self, done):
         for task in done:
             task.result()
 
     def do_task(self, file: "File | None"):
-        if file is not None:
-            file.export(
-                self.output,
-                self.placement,
-                self.use_cache,
-                link_type=self.link_type,
-                client_config=self.client_config,
-            )
+        # a union arm may be a non-File value (e.g. Union[File, str]); skip it
+        if isinstance(file, File):
+            # a local disk cannot hold an empty path segment
+            if self.is_local and "//" in file._get_destination_suffix(self.placement):
+                logger.warning("File '%s' not exported: path has '//'", file.path)
+            else:
+                file.export(
+                    self.output,
+                    self.placement,
+                    self.use_cache,
+                    link_type=self.link_type,
+                    client_config=self.client_config,
+                )
         self.increase_counter(1)
 
 
@@ -147,6 +158,9 @@ class TarVFile(VFile):
 
         Reads always consult the cache (hit → local, miss → remote stream);
         ``_caching_enabled`` only governs whether a miss is also persisted.
+        Read-ahead defaults to 5 MiB, capped at the member size.
+        Explicit ``block_size`` values are forwarded unchanged.
+        HTTP(S) clients ignore this setting.
         """
         tar_file = cls.parent(file, location)
 
@@ -159,8 +173,10 @@ class TarVFile(VFile):
             raise VFileError("'size' is not specified", file.source, file.path)
 
         client = file._catalog.get_client(tar_file.source)
+        if block_size is None:
+            block_size = min(size, TAR_READ_BLOCK_SIZE)
         fd = client.open_object(tar_file, use_cache=True, block_size=block_size)
-        return FileSlice(fd, offset, size, file.name)
+        return fileslice.FileSlice(fd, offset, size, file.name)
 
     @classmethod
     def parent(cls, file: "File", location: list[dict]) -> "File":
@@ -513,10 +529,6 @@ class File(DataModel):
         file._set_stream(catalog)
         return file
 
-    @classmethod
-    def _from_row(cls, row: "RowDict") -> "Self":
-        return cls(**{key: row[key] for key in cls._datachain_column_types})
-
     @property
     def name(self) -> str:
         """The file name extracted from the path.
@@ -539,7 +551,7 @@ class File(DataModel):
             file.parent  # 'data/subdir'
             ```
         """
-        return str(PurePosixPath(self.path).parent)
+        return parent_path(self.path) if "/" in self.path else "."
 
     @contextmanager
     def open(
@@ -569,8 +581,9 @@ class File(DataModel):
         ``write_options`` escape hatch set object metadata on the written
         object (mapped per backend, ignored on the local filesystem).
 
-        ``block_size`` sets the read-ahead block for uncached remote reads, and
-        the upload part size for writes. HTTP(S) reads ignore it.
+        ``block_size`` sets the read-ahead block for uncached remote reads (0
+        turns read-ahead off), and the upload part size for writes. HTTP(S)
+        reads ignore it.
         """
         writing = any(ch in mode for ch in "wax+")
 
@@ -595,32 +608,19 @@ class File(DataModel):
         if self._catalog is None:
             raise RuntimeError("Cannot open file: catalog is not set")
 
-        base_cfg = getattr(self._catalog, "client_config", {}) or {}
+        base_cfg = self._catalog.client_config_for(self.source)
         merged_cfg = {**base_cfg, **(client_config or {})}
-        client: Client = self._catalog.get_client(self.source, **merged_cfg)
+        client: Client = self._catalog.get_client(self.source, client_config=merged_cfg)
 
         if not writing:
-            if self.location:
-                with VFileRegistry.open(
-                    self,
-                    self.location,  # type: ignore[arg-type]
-                    block_size=block_size,
-                ) as f:
-                    with self._wrap_text(f, mode, open_kwargs=open_kwargs) as wrapped:
-                        yield wrapped
-                return
-            if self._caching_enabled:
-                self.ensure_cached()
-            with client.open_object(
-                self, use_cache=True, cb=self._download_cb, block_size=block_size
-            ) as f:
+            with self._open_read(client=client, block_size=block_size) as f:
                 with self._wrap_text(f, mode, open_kwargs=open_kwargs) as wrapped:
                     yield wrapped
             return
 
         # write path
         full_path = self.get_fs_path()
-        fs_mode = mode if "b" in mode else f"{mode}b"
+        fs_mode = mode if "b" in mode else mode.replace("t", "", 1) + "b"
         binary_kwargs = {
             k: v for k, v in open_kwargs.items() if k not in self._TEXT_WRAPPER_ALLOWED
         }
@@ -642,6 +642,32 @@ class File(DataModel):
         refreshed = client.get_file_info(self.path, version_id=version_hint)
         for k, v in refreshed.model_dump().items():
             setattr(self, k, v)
+
+    @contextmanager
+    def _open_read(
+        self,
+        *,
+        block_size: int | None = None,
+        cache: bool = True,
+        client: "Client | None" = None,
+    ) -> Iterator["BinaryIO"]:
+        if self._catalog is None:
+            raise RuntimeError("Cannot open file: catalog is not set")
+        if self.location:
+            with VFileRegistry.open(
+                self,
+                self.location,  # type: ignore[arg-type]
+                block_size=block_size,
+            ) as stream:
+                yield stream
+            return
+        if cache and self._caching_enabled:
+            self.ensure_cached()
+        client = client or self._catalog.get_client(self.source)
+        with client.open_object(
+            self, use_cache=True, cb=self._download_cb, block_size=block_size
+        ) as stream:
+            yield stream
 
     @contextmanager
     def _wrap_text(
@@ -683,7 +709,7 @@ class File(DataModel):
     def read_bytes(self, length: int = -1):
         """Returns file contents as bytes."""
         block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
-        with self.open(mode="rb", block_size=block_size) as stream:
+        with self._open_read(block_size=block_size, cache=length < 0) as stream:
             return stream.read(length)
 
     def read_text(self, **open_kwargs):
@@ -767,7 +793,33 @@ class File(DataModel):
             write_options=write_options,
         )
         with self.open(mode="rb") as src:
-            result = client.upload(src, rel_path, write_config=write_config)
+            backing = (
+                VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
+                if self.location
+                else self
+            )
+            source = backing.get_local_path()
+            local_destination = (
+                client.fs._strip_protocol(client.get_uri(rel_path))
+                if client.PREFIX == "file://"
+                else None
+            )
+            if local_destination is not None and (
+                (source is not None and self._same_file(source, local_destination))
+                or (
+                    (source is None or self.location)
+                    and backing._is_local_file(local_destination)
+                )
+            ):
+                if self.location:
+                    raise FileError(
+                        "Cannot overwrite a virtual file's backing file",
+                        self.source,
+                        self.path,
+                    )
+                result = client.get_file_info(rel_path)
+            else:
+                result = client.upload(src, rel_path, write_config=write_config)
         result._set_stream(self._catalog)
         return result
 
@@ -784,6 +836,18 @@ class File(DataModel):
             client_cls.storage_uri(storage), **(client_config or {})
         )
         return client, rel_path
+
+    def _is_local_file(self, destination: str) -> bool:
+        if (self.source and not self.source.startswith("file://")) or self.location:
+            return False
+        return self._same_file(self.get_fs_path(), destination)
+
+    @staticmethod
+    def _same_file(source: str, destination: str) -> bool:
+        try:
+            return os.path.samefile(source, destination)
+        except OSError:
+            return False
 
     def _symlink_to(self, destination: str) -> None:
         if self.location:
@@ -864,7 +928,7 @@ class File(DataModel):
 
         suffix = self._get_destination_suffix(placement)
         output_str = stringify_path(output)
-        client = self._catalog.get_client(output_str, **(client_config or {}))
+        client, _ = self._resolve_destination(output_str, client_config)
 
         # Normalization and traversal safety: for local exports, resolve to absolute
         # and validate the suffix. Cloud exports skip this — the cloud client already
@@ -892,6 +956,8 @@ class File(DataModel):
                     stringify_path(output),
                     dst,
                 )
+            if link_type == "symlink" and self._is_local_file(dst):
+                link_type = "copy"
         else:
             # For cloud exports, simply join the output prefix and suffix.
             # Relying on cloud clients to do their own validation.
@@ -906,7 +972,9 @@ class File(DataModel):
                 if exc.errno not in (errno.ENOTSUP, errno.EXDEV, errno.ENOSYS):
                     raise
 
-        self.save(
+        # copy as stored; subclass save() overrides may re-encode
+        File.save(
+            self,
             dst,
             client_config=client_config,
             content_type=content_type,
@@ -923,9 +991,17 @@ class File(DataModel):
         caching_enabled: bool = False,
         download_cb: Callback = DEFAULT_CALLBACK,
     ) -> None:
-        self._catalog = catalog
-        self._caching_enabled = caching_enabled
-        self._download_cb = download_cb
+        if type(self) is File:
+            # pydantic's __setattr__ costs more than the read of a plain File
+            self.__dict__.update(
+                _catalog=catalog,
+                _caching_enabled=caching_enabled,
+                _download_cb=download_cb,
+            )
+        else:
+            self._catalog = catalog
+            self._caching_enabled = caching_enabled
+            self._download_cb = download_cb
 
     def ensure_cached(self) -> None:
         """Download the file to the local cache.
@@ -948,15 +1024,17 @@ class File(DataModel):
         client = self._catalog.get_client(self.source)
         client.download(self, callback=self._download_cb)
 
+    def _prefetch_target(self) -> "File":
+        if self.location:
+            return VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
+        return self
+
     async def _prefetch(self, download_cb: "Callback | None" = None) -> bool:
         if self._catalog is None:
             raise RuntimeError("cannot prefetch file because catalog is not setup")
 
-        file = self
-        if self.location:
-            file = VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
-
-        client = self._catalog.get_client(self.source)
+        file = self._prefetch_target()
+        client = self._catalog.get_client(file.source)
         await client._download(file, callback=download_cb or self._download_cb)
         file._set_stream(
             self._catalog, caching_enabled=True, download_cb=DEFAULT_CALLBACK
@@ -1177,6 +1255,37 @@ class FileRow(NamedTuple):
     last_modified: datetime = TIME_ZERO
     location: dict | list[dict] | None = None
 
+    # File's path helpers, which read only ``path``: no File is built
+    @property
+    def name(self) -> str:
+        return PurePosixPath(self.path).name
+
+    @property
+    def parent(self) -> str:
+        return parent_path(self.path) if "/" in self.path else "."
+
+    def get_file_suffix(self) -> str:
+        return PurePosixPath(self.path).suffix
+
+    def get_file_ext(self) -> str:
+        return PurePosixPath(self.path).suffix.lstrip(".")
+
+    def get_file_stem(self) -> str:
+        return PurePosixPath(self.path).stem
+
+    # File's helpers that need a File: one is built from the row
+    def get_fs_path(self) -> str:
+        return File(**self._asdict()).get_fs_path()
+
+    def get_hash(self) -> str:
+        return File(**self._asdict()).get_hash()
+
+    def rebase(self, *args, **kwargs) -> str:
+        return File(**self._asdict()).rebase(*args, **kwargs)
+
+
+as_file_row = partial(tuple.__new__, FileRow)  # skips FileRow's argument handling
+
 
 class TextFile(File):
     """`DataModel` for reading text files."""
@@ -1244,7 +1353,9 @@ class ImageFile(File):
         """
         Retrieves metadata and information about the image file.
 
-        With prefetch and cache off, reads only the parts of the file it needs.
+        Reuses cached content when available without populating the cache.
+        Use `.settings(prefetch=0)` for metadata-only chains to avoid downloading
+        files in advance.
 
         Returns:
             Image: A Model containing image metadata such as width, height and format.
@@ -1356,7 +1467,9 @@ class VideoFile(File):
         """
         Retrieves metadata and information about the video file.
 
-        With prefetch and cache off, reads only the parts of the file it needs.
+        Reuses cached content when available without populating the cache.
+        Use `.settings(prefetch=0)` for metadata-only chains to avoid downloading
+        files in advance.
 
         Args:
             video_stream_index: Zero-based index among video streams to inspect.
@@ -1533,7 +1646,9 @@ class AudioFile(File):
         """
         Retrieves metadata and information about the audio file.
 
-        With prefetch and cache off, reads only the parts of the file it needs.
+        Reuses cached content when available without populating the cache.
+        Use `.settings(prefetch=0)` for metadata-only chains to avoid downloading
+        files in advance.
 
         Returns:
             Audio: A Model containing audio metadata such as duration,
@@ -2105,7 +2220,7 @@ class ArrowRow(DataModel):
         from pyarrow.csv import ParseOptions, ReadOptions
         from pyarrow.dataset import CsvFileFormat, dataset
 
-        from datachain.lib.arrow import fix_pyarrow_format
+        from datachain.lib.arrow import fix_pyarrow_format, pyarrow_fs
 
         kwargs = dict(self.kwargs)
         if csv := kwargs.pop("csv", None):
@@ -2126,9 +2241,10 @@ class ArrowRow(DataModel):
             ds = dataset(path, **kwargs)
         else:
             path = self.file.get_fs_path()
-            ds = dataset(path, filesystem=self.file.get_fs(), **kwargs)
+            fs = pyarrow_fs(self.file, kwargs.get("format"))
+            ds = dataset(path, filesystem=fs, **kwargs)
 
-        return ds.take([self.index]).to_reader()
+        yield next(ds.take([self.index]).to_reader())
 
     def read(self):
         """Returns row contents as dict.
@@ -2138,7 +2254,7 @@ class ArrowRow(DataModel):
         kept, e.g. column types.
         """
         with self.open() as record_batch:
-            return record_batch.to_pylist()[0]
+            return record_batch.to_pylist(maps_as_pydicts="strict")[0]
 
 
 def get_file_type(type_: FileType = "binary") -> type[File]:

@@ -90,7 +90,7 @@ every operation below it. A per-call `llm=` argument overrides it for that call.
 
 Routing is handled by [LiteLLM](https://docs.litellm.ai), so any provider-prefixed
 string works: `anthropic/claude-haiku-4-5`, `openai/gpt-5-mini`,
-`bedrock/anthropic.claude-3-5-sonnet-v1:0`, `vertex_ai/gemini-2.0-flash`, etc.
+`bedrock/anthropic.claude-haiku-4-5`, `vertex_ai/gemini-2.0-flash`, etc.
 Credentials are read from the environment / cloud IAM by default; pass them
 explicitly with `.settings(llm_params=...)`. A dict of params is part of the cache
 key; a callable (resolved per worker, e.g. for secrets) is not, so put
@@ -135,7 +135,7 @@ Reliability is layered:
 
 - **File data**: DataChain prefetches inputs (overlapping downloads with in-flight
   calls), caches them, and retries transient fetch errors; tune with
-  `.settings(prefetch=N)` (default 2).
+  `.settings(prefetch=N)`.
 - **Model calls**: guarded per call with `retries=` and `fallback=`.
 
 Materialized `llm.*` columns are cached and versioned, so re-running a chain reads

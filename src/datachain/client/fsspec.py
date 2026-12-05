@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import importlib
 import io
 import logging
 import multiprocessing
@@ -10,6 +11,7 @@ import shutil
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncIterator,
+    Callable,
     Iterator,
     Sequence,
 )
@@ -19,8 +21,9 @@ from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, NamedTuple
 from urllib.parse import urlparse
 
 from dvc_objects.fs.system import reflink
+from fsspec import Callback
 from fsspec.asyn import get_loop, sync
-from fsspec.callbacks import DEFAULT_CALLBACK, Callback
+from fsspec.callbacks import DEFAULT_CALLBACK
 
 from datachain.cache import Cache
 from datachain.client.fileslice import FileWrapper
@@ -55,11 +58,6 @@ def is_cloud_uri(uri: str) -> bool:
     return protocol in CLOUD_STORAGE_PROTOCOLS
 
 
-def get_cloud_schemes() -> list[str]:
-    """Get list of cloud storage scheme prefixes."""
-    return [f"{p}://" for p in CLOUD_STORAGE_PROTOCOLS]
-
-
 class Bucket(NamedTuple):
     name: str
     uri: "StorageURI"
@@ -72,6 +70,17 @@ class BucketStatus(NamedTuple):
     error: str | None = None
 
 
+_CLIENTS = {
+    "s3": (".s3", "ClientS3"),
+    "gs": (".gcs", "GCSClient"),
+    "az": (".azure", "AzureClient"),
+    "file": (".local", "FileClient"),
+    "hf": (".hf", "HfClient"),
+    "http": (".http", "HTTPClient"),
+    "https": (".http", "HTTPSClient"),
+}
+
+
 class Client(ABC):
     MAX_THREADS = multiprocessing.cpu_count()
     FS_CLASS: ClassVar[type["AbstractFileSystem"]]
@@ -80,6 +89,12 @@ class Client(ABC):
     # client_config keys this backend treats as credentials.
     CREDENTIAL_KEYS: ClassVar[frozenset[str]] = frozenset()
     LIST_PAGE_SIZE: ClassVar[int] = 1000
+    # True when the bytes at a version id are never replaced, only appended to.
+    # Then a changed size means the file changed, and a changed etag alone doesn't.
+    PINNED_VERSION_IS_IMMUTABLE: ClassVar[bool] = False
+    # Set by a listing writer: what a listing child makes of a page's rows before
+    # sending them, a picklable function. The parent's own pages stay rows.
+    encode_page: Callable[[list], Any] | None = None
 
     @classmethod
     def has_explicit_credentials(cls, client_config: dict | None) -> bool:
@@ -105,34 +120,16 @@ class Client(ABC):
         return str(etag)
 
     @staticmethod
-    def get_implementation(url: str | os.PathLike[str]) -> type["Client"]:  # noqa: PLR0911
-        from .azure import AzureClient
-        from .gcs import GCSClient
-        from .hf import HfClient
-        from .http import HTTPClient, HTTPSClient
-        from .local import FileClient
-        from .s3 import ClientS3
-
-        protocol = urlparse(os.fspath(url)).scheme
-
-        if not protocol or is_win_local_path(os.fspath(url)):
-            return FileClient
-        if protocol == ClientS3.protocol:
-            return ClientS3
-        if protocol == GCSClient.protocol:
-            return GCSClient
-        if protocol == AzureClient.protocol:
-            return AzureClient
-        if protocol == FileClient.protocol:
-            return FileClient
-        if protocol == HfClient.protocol:
-            return HfClient
-        if protocol == HTTPClient.protocol:
-            return HTTPClient
-        if protocol == HTTPSClient.protocol:
-            return HTTPSClient
-
-        raise NotImplementedError(f"Unsupported protocol: {protocol}")
+    def get_implementation(url: str | os.PathLike[str]) -> type["Client"]:
+        url = os.fspath(url)
+        protocol = urlparse(url).scheme
+        if not protocol or is_win_local_path(url):
+            protocol = "file"
+        try:
+            module, name = _CLIENTS[protocol]
+        except KeyError:
+            raise NotImplementedError(f"Unsupported protocol: {protocol}") from None
+        return getattr(importlib.import_module(module, __package__), name)
 
     @staticmethod
     def is_data_source_uri(name: str) -> bool:
@@ -385,8 +382,7 @@ class Client(ABC):
                 subdirs.add(subprefix)
             else:
                 files.append(self.info_to_file(info, subprefix))
-        if files:
-            await result_queue.put(files)
+        await result_queue.put(files)
         found_count = len(subdirs) + len(files)
         pbar.update(found_count)
         return subdirs
@@ -394,11 +390,12 @@ class Client(ABC):
     @staticmethod
     def _is_valid_key(key: str) -> bool:
         """
-        Check if the key looks like a valid path.
+        Check if the key should be indexed.
 
-        Invalid keys are ignored when indexing.
+        Folder markers (``a/``) and keys with a leading ``/`` are skipped
+        (see #2040); keys with ``//`` inside (``a//b``) are kept.
         """
-        return not (key.startswith("/") or key.endswith("/") or "//" in key)
+        return not (key.startswith("/") or key.endswith("/"))
 
     def _is_version_aware(self) -> bool:
         return getattr(self.fs, "version_aware", False)
@@ -407,6 +404,13 @@ class Client(ABC):
         if version_id:
             return {"version_id": version_id}
         return {}
+
+    @staticmethod
+    def _block_size_kwargs(block_size: int | None) -> dict[str, Any]:
+        # Hugging Face opens a stream that can't seek for block_size=0.
+        if block_size == 0:
+            return {"cache_type": "none"}
+        return {"block_size": block_size}
 
     def _file_info_kwargs(self, version_id: str | None = None) -> dict[str, Any]:
         return self._version_kwargs(version_id)
@@ -470,16 +474,34 @@ class Client(ABC):
         cb: Callback = DEFAULT_CALLBACK,
         block_size: int | None = None,
     ) -> BinaryIO:
-        """Open a file, including files in tar archives."""
+        """Open a file, including files in tar archives.
+
+        Each read fetches at least `block_size` bytes (by default 50 MiB on S3),
+        which suits reading a file in order. With `block_size=0`, each read
+        fetches only the bytes asked for, for callers like pyarrow that read a
+        few ranges.
+        """
         if use_cache and (cache_path := self.cache.get_path(file)):
             return open(cache_path, mode="rb")
         assert not file.location
-        kwargs = self._version_kwargs(file.version)
-        full_path = file.get_fs_path()
-        return FileWrapper(
-            self.fs.open(full_path, block_size=block_size, **kwargs),
-            cb,
-        )  # type: ignore[return-value]
+        return FileWrapper(self._open_remote(file, block_size), cb)  # type: ignore[return-value]
+
+    def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
+        self.check_unchanged(file)
+        return self.fs.open(
+            file.get_fs_path(),
+            **self._block_size_kwargs(block_size),
+            **self._version_kwargs(file.version),
+        )
+
+    def _open_checked(self, file: "File", fs_path: str, **open_kwargs: Any) -> BinaryIO:
+        stream = self.fs.open(fs_path, **open_kwargs)
+        try:
+            self.check_unchanged(file, info=stream.details)
+        except BaseException:
+            stream.close()
+            raise
+        return stream
 
     def upload(
         self,
@@ -593,31 +615,77 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._download, file, callback=callback))
 
     async def _download(self, file: "File", *, callback: "Callback" = None) -> None:
-        if self.cache.contains(file):
-            # Already in cache, so there's nothing to do.
-            return
-        await self._put_in_cache(file, callback=callback)
+        async with self.cache._download_lock(file):
+            if self.cache.contains(file):
+                # Already in cache, so there's nothing to do.
+                return
+            await self._put_in_cache(file, callback=callback)
 
     def put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
         sync(get_loop(), functools.partial(self._put_in_cache, file, callback=callback))
 
     async def _put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
         assert not file.location
-        if file.etag:
-            etag = await self.get_current_etag(file)
-            if file.etag != etag:
-                raise FileNotFoundError(
-                    f"{file.source}/{file.path} changed on the source since the "
-                    f"catalog was created (etag was {self.format_etag(file.etag)}, now "
-                    f"{self.format_etag(etag)}). "
-                    "Re-run the original dc.read_storage(...) call with "
-                    "update=True to refresh the catalog."
-                )
+        await self._check_unchanged(file)
         await self.cache.download(file, self, callback=callback)
+
+    def check_unchanged(
+        self, file: "File", *, info: dict[str, Any] | None = None
+    ) -> None:
+        """Fail if the file changed on the source since the catalog listed it."""
+        sync(get_loop(), self._check_unchanged, file, info=info)
+
+    async def _check_unchanged(
+        self, file: "File", *, info: dict[str, Any] | None = None
+    ) -> None:
+        # Metadata updates can change a pinned file's etag without changing its
+        # bytes, so compare its size instead, which still catches appends. A negative
+        # size means it's unknown, so nothing is compared.
+        pinned = (
+            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
+        )
+
+        change = ""
+        if pinned and file.size >= 0:
+            size = int(info["size"]) if info is not None else await self.get_size(file)
+            if size != file.size:
+                change = f"size was {file.size}, now {size}"
+        elif not pinned and file.etag:
+            etag = (
+                self.info_to_file(info, file.path).etag
+                if info is not None
+                else await self.get_current_etag(file)
+            )
+            if etag != file.etag:
+                change = (
+                    f"etag was {self.format_etag(file.etag)}, "
+                    f"now {self.format_etag(etag)}"
+                )
+
+        if change:
+            raise FileNotFoundError(
+                f"{file.source}/{file.path} changed on the source since it was listed "
+                f"({change}). Re-run the original dc.read_storage(...) call "
+                "with update=True to refresh the listing."
+            )
 
 
 class RangeListedClient(Client):
     """A client that lists in parallel key ranges (``RangeListing``)."""
+
+    LISTS_LEVELS: ClassVar[bool] = False  # whether _list_page takes a delimiter
+    NAMES_FOLDERS: ClassVar[bool] = False  # whether it names them (``Page.folders``)
+    # lists current objects only: no versions were asked for, or the storage
+    # holds or lists none; None until a listing settles it
+    _unversioned: bool | None = None
+
+    def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
+        return self._open_checked(
+            file,
+            file.get_fs_path(),
+            **self._block_size_kwargs(block_size),
+            **self._version_kwargs(file.version),
+        )
 
     @staticmethod
     def key_order(key: str) -> Any:
@@ -625,13 +693,34 @@ class RangeListedClient(Client):
         return key
 
     async def _fetch_ranges(self, start_prefix: str, result_queue: ResultQueue) -> None:
+        prefix = start_prefix.lstrip(DELIMITER) + DELIMITER if start_prefix else ""
+        await self._fetch_prefix(prefix, result_queue)
+
+    _fetch_default = _fetch_ranges
+
+    async def _settle_versions(self, prefix: str) -> None:
+        """Sets ``_unversioned`` for a listing under ``prefix``, before its pages."""
+
+    async def _fetch_prefix(self, start_prefix: str, result_queue: ResultQueue) -> None:
+        """Keys that start with ``start_prefix``, which needn't end a folder."""
         from .listing_worker import LIST_PROCESSES, Pool
 
-        prefix = start_prefix.lstrip(DELIMITER) + DELIMITER if start_prefix else ""
+        prefix = start_prefix.lstrip(DELIMITER)
+        await self._settle_versions(prefix)  # each listing: versioning can change
         pool = Pool(self, prefix, LIST_PROCESSES) if LIST_PROCESSES else None
         await RangeListing(self, prefix, result_queue, pool).run()
 
-    _fetch_default = _fetch_ranges
+    async def _fetch_level(self, start_prefix: str, result_queue: ResultQueue) -> None:
+        """Keys under ``start_prefix`` with no delimiter past it, in parallel key
+        ranges: nothing below the level is listed. No child processes: a level
+        has few rows to parse."""
+        prefix = start_prefix.lstrip(DELIMITER)
+        await self._settle_versions(prefix)
+        await RangeListing(self, prefix, result_queue, None, DELIMITER).run()
+
+    async def has_keys(self, prefix: str) -> bool:
+        page = await self._list_page(prefix, "", None, page_size=1)
+        return page.last is not None or page.token is not None
 
     def _lists_in_key_order(self) -> bool:
         return True
@@ -643,10 +732,12 @@ class RangeListedClient(Client):
         token: Any,
         hi: str | None = None,
         page_size: int | None = None,
+        delimiter: str = "",
     ) -> Page:
         """One page under ``prefix``, in key order: the one after ``token``, or
         the first after ``start_after``. Keys past ``hi`` make no rows; a backend
-        that can end a listing at a key ends it after ``hi``."""
+        that can end a listing at a key ends it after ``hi``. With ``delimiter``
+        (``LISTS_LEVELS``), keys with it past ``prefix`` are skipped."""
         raise NotImplementedError
 
     async def _probe(self, prefix: str, start_after: str) -> str | None:

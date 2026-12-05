@@ -1,13 +1,25 @@
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, get_origin, get_type_hints
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, get_origin, get_type_hints
 
-from datachain.dataset import parse_dataset_with_version
+from datachain.catalog import is_namespace_local
+from datachain.dataset import (
+    LISTING_PREFIX,
+    SESSION_DATASET_PREFIX,
+    DatasetRecord,
+    parse_dataset_with_version,
+)
 from datachain.error import (
     DatasetNotFoundError,
     DatasetVersionNotFoundError,
+    OutdatedDatasetFormatError,
     ProjectNotFoundError,
 )
+from datachain.lib.dataset_description import DatasetDescription
 from datachain.lib.dataset_info import DatasetInfo
+from datachain.lib.dataset_metadata import (
+    read_dataset_description,
+    read_dataset_metadata,
+)
 from datachain.lib.projects import get as get_project
 from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema
@@ -23,6 +35,56 @@ if TYPE_CHECKING:
     from .datachain import DataChain
 
     P = ParamSpec("P")
+
+
+def _reject_legacy_tags(
+    name: str, schema: "SignalSchema", column_types: Mapping[str, Any]
+) -> None:
+    """Queries read the discriminator as an arm name, so a dataset holding the
+    numeric one answers isnone()/count() wrongly instead of failing.
+    """
+    legacy = schema.legacy_tag_columns(column_types)
+    if legacy:
+        raise OutdatedDatasetFormatError(
+            f"dataset {name!r} stores a numeric Optional[DataModel] discriminator "
+            f"in {', '.join(legacy)}; re-create the dataset with this version to "
+            "read it"
+        )
+
+
+def _read_query(
+    query: DatasetQuery, settings: Settings | None = None, delta: bool = False
+) -> "DataChain":
+    from .datachain import DataChain
+
+    assert query.name is not None
+    signals_schema = SignalSchema({"sys": Sys})
+    if query.feature_schema:
+        signals_schema |= SignalSchema.deserialize(query.feature_schema)
+    else:
+        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
+
+    if delta:
+        signals_schema = signals_schema.clone_without_sys_signals()
+
+    _reject_legacy_tags(query.name, signals_schema, query.column_types or {})
+
+    return DataChain(query, settings or Settings(), signals_schema)
+
+
+def read_dataset_record(
+    dataset: DatasetRecord, version: str, session: Session
+) -> "DataChain":
+    """Read a version of a dataset whose record is already loaded."""
+    query = DatasetQuery(
+        name=dataset.name,
+        project_name=dataset.project.name,
+        namespace_name=dataset.project.namespace.name,
+        version=version,
+        session=session,
+        dataset=dataset,
+    )
+    return _read_query(query)
 
 
 def read_dataset(
@@ -43,6 +105,7 @@ def read_dataset(
     delta_retry: bool | str | None = None,
     delta_unsafe: bool = False,
     update: bool = False,
+    in_memory: bool = False,
 ) -> "DataChain":
     """Get data from a saved Dataset. It returns the chain itself.
     If dataset or version is not found locally, it will try to pull it from Studio.
@@ -88,6 +151,8 @@ def read_dataset(
             diff, file_diff, agg, group_by, distinct. When multiple delta
             sources participate in one composed query, this must be enabled on
             every participating delta source.
+        in_memory: If True, reads from the in-memory session, where chains
+            created with `in_memory=True` save. Defaults to False.
 
 
     Example:
@@ -126,7 +191,6 @@ def read_dataset(
         ```
 
         ```py
-        session = Session.get(client_config={"aws_endpoint_url": "<minio-url>"})
         settings = {
             "cache": True,
             "parallel": 4,
@@ -134,25 +198,17 @@ def read_dataset(
             "min_task_size": 1000,
             "prefetch": 10,
         }
-        chain = dc.read_dataset(
-            name="my_cats",
-            version="1.0.0",
-            session=session,
-            settings=settings,
-        )
+        with dc.Session("minio", client_config={"aws_endpoint_url": "<minio-url>"}):
+            dc.read_dataset(name="my_cats", version="1.0.0", settings=settings).show()
         ```
     """
     from datachain.telemetry import telemetry
-
-    from .datachain import DataChain
 
     name, name_version = parse_dataset_with_version(name)
     if version is None:
         version = name_version
 
-    telemetry.send_event_once("class", "datachain_init", name=name, version=version)
-
-    session = Session.get(session)
+    session = Session.get(session, in_memory=in_memory)
     catalog = session.catalog
 
     namespace_name, project_name, name = catalog.get_full_dataset_name(
@@ -161,6 +217,16 @@ def read_dataset(
         namespace_name=namespace,
     )
 
+    # Telemetry records what kind of dataset was read, never its name or path.
+    if name.startswith(LISTING_PREFIX):
+        source = "listing"
+    elif name.startswith(SESSION_DATASET_PREFIX):
+        source = "temp"
+    else:
+        source = "dataset"
+    telemetry.send_event_once("class", "datachain_init", source=source)
+
+    resolved_dataset = None
     if version is not None:
         dataset = session.catalog.get_dataset_with_remote_fallback(
             name,
@@ -199,6 +265,14 @@ def read_dataset(
             # This handles cases like "1.2.3" which are exact versions, not specifiers
             pass
 
+        # Optimization: for local or Studio datasets we already have all metadata,
+        # so pass it down to avoid an extra lookup in DatasetQuery (remote datasets
+        # stay None so DatasetQuery still pulls missing version data).
+        if (is_studio() or is_namespace_local(namespace_name)) and dataset.has_version(
+            str(version)
+        ):
+            resolved_dataset = dataset
+
     if settings:
         _settings = Settings(**settings)
     else:
@@ -211,18 +285,9 @@ def read_dataset(
         version=version,  #  type: ignore[arg-type]
         session=session,
         update=update,
+        dataset=resolved_dataset,
     )
-
-    signals_schema = SignalSchema({"sys": Sys})
-    if query.feature_schema:
-        signals_schema |= SignalSchema.deserialize(query.feature_schema)
-    else:
-        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
-
-    if delta:
-        signals_schema = signals_schema.clone_without_sys_signals()
-
-    chain = DataChain(query, _settings, signals_schema)
+    chain = _read_query(query, _settings, delta=bool(delta))
 
     if delta:
         if delta_on is None:
@@ -236,6 +301,57 @@ def read_dataset(
         )
 
     return chain
+
+
+def describe(
+    name: str,
+    namespace: str | None = None,
+    project: str | None = None,
+    version: str | None = None,
+    session: Session | None = None,
+    *,
+    studio: bool = False,
+    in_memory: bool = False,
+) -> DatasetDescription:
+    """Describe a saved dataset using recorded metadata only.
+
+    Args:
+        name: Dataset name, optionally qualified and suffixed with ``@version``.
+        namespace: Namespace for an unqualified name, as in ``read_dataset``.
+        project: Project for an unqualified name, as in ``read_dataset``.
+        version: Exact version to describe; defaults to the latest complete version.
+        session: Optional session; defaults to the current session.
+        studio: Read Studio directly instead of a local copy.
+        in_memory: If True, describes a dataset of the in-memory session, where
+            chains created with `in_memory=True` save. Defaults to False.
+
+    Returns:
+        DatasetDescription with a typed schema, every available completed version,
+        direct dependencies, direct dependents, the producing job, and the script.
+        Uses the session catalog without reading dataset rows or storage objects.
+        Reads the local catalog first, then Studio for remote namespaces.
+        Metadata unavailable through the Studio API is returned as None.
+
+    Example:
+        ```py
+        import datachain as dc
+
+        info = dc.describe("images")
+        print(info.selected_version.num_objects)
+        print(info.available_versions)
+        info.schema.print_tree()
+        ```
+    """
+    catalog = Session.get(session, in_memory=in_memory).catalog
+    metadata = read_dataset_metadata(
+        catalog,
+        name,
+        namespace,
+        project,
+        version,
+        studio=studio,
+    )
+    return read_dataset_description(catalog, metadata)
 
 
 def datasets(
@@ -253,7 +369,8 @@ def datasets(
     Args:
         session: Optional session instance. If not provided, uses default session.
         settings: Optional dictionary of settings to configure the chain.
-        in_memory: If True, creates an in-memory session. Defaults to False.
+        in_memory: If True, lists the datasets of the in-memory session, where
+            chains created with `in_memory=True` save. Defaults to False.
         column: Name of the output column in the chain. Defaults to None which
             means no top level column will be created.
         include_listing: If True, includes listing datasets. Defaults to False.
@@ -352,7 +469,8 @@ def delete_dataset(
         studio: If True, removes dataset from Studio only, otherwise removes local
             dataset. Defaults to False.
         session: Optional session instance. If not provided, uses default session.
-        in_memory: If True, creates an in-memory session. Defaults to False.
+        in_memory: If True, deletes from the in-memory session, where chains
+            created with `in_memory=True` save. Defaults to False.
 
     Returns: None
 
@@ -429,7 +547,8 @@ def move_dataset(
             will be used in that case). The original dataset will be moved here.
         session: An optional session instance. If not provided, the default session
             will be used.
-        in_memory: If True, creates an in-memory session. Defaults to False.
+        in_memory: If True, moves within the in-memory session, where chains
+            created with `in_memory=True` save. Defaults to False.
 
     Returns:
         None
@@ -465,6 +584,6 @@ def move_dataset(
         project_id=catalog.metastore.get_project(
             dest_project,
             dest_namespace,
-            create=is_studio(),
+            create=is_studio() and not catalog.in_memory,
         ).id,
     )

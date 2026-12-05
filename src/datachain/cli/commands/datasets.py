@@ -1,5 +1,8 @@
+import json
 import sys
+from collections import Counter
 from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from tabulate import tabulate
@@ -7,9 +10,15 @@ from tabulate import tabulate
 from datachain import semver
 from datachain.catalog import is_namespace_local
 from datachain.cli.utils import determine_flavors
-from datachain.config import Config
-from datachain.error import DataChainError, DatasetNotFoundError
+from datachain.data_storage import JobStatus
+from datachain.error import DatasetNotFoundError
+from datachain.lib.dataset_description import DatasetDescription
+from datachain.lib.dataset_info import DatasetInfo
+from datachain.lib.dc import describe
+from datachain.lib.listing_info import ListingInfo
+from datachain.remote.studio import StudioClient, is_token_set
 from datachain.studio import list_datasets as list_datasets_studio
+from datachain.utils import DatasetIdentifier
 
 if TYPE_CHECKING:
     from datachain.catalog import Catalog
@@ -48,21 +57,26 @@ def list_datasets(
     name: str | None = None,
     include_removed: bool = False,
 ) -> None:
-    token = Config().read().get("studio", {}).get("token")
-    all, local, studio = determine_flavors(studio, local, all, token)
+    show_local, show_studio = determine_flavors(
+        studio, local, all, lambda: is_token_set(team)
+    )
+    if show_studio:
+        # Fails before the local lookup, which could fail first on a name that is
+        # only in Studio.
+        StudioClient(team=team).check_auth()
     if name:
         latest_only = False
 
     local_pairs = (
         list(list_datasets_local(catalog, name, include_removed=include_removed))
-        if all or local
+        if show_local
         else []
     )
     local_datasets = {(n, v) for n, v, _ in local_pairs}
     local_removed = {(n, v) for n, v, r in local_pairs if r}
     studio_datasets = (
         set(list_datasets_studio(team=team, name=name, include_removed=include_removed))
-        if all or studio
+        if show_studio
         else set()
     )
 
@@ -103,7 +117,7 @@ def list_datasets(
     rows = [
         _datasets_tabulate_row(
             name=n,
-            both=all or (local and studio),
+            both=show_local and show_studio,
             local_version=local_version,
             studio_version=studio_version,
             local_removed=local_removed,
@@ -202,14 +216,7 @@ def rm_dataset(
         # removing Studio dataset from CLI
         from datachain.studio import remove_studio_dataset
 
-        if Config().read().get("studio", {}).get("token"):
-            remove_studio_dataset(
-                team, name, namespace_name, project_name, version, force
-            )
-        else:
-            raise DataChainError(
-                "Not logged in to Studio. Log in with 'datachain auth login'."
-            )
+        remove_studio_dataset(team, name, namespace_name, project_name, version, force)
     else:
         try:
             project = catalog.metastore.get_project(project_name, namespace_name)
@@ -240,11 +247,105 @@ def edit_dataset(
     else:
         from datachain.studio import edit_studio_dataset
 
-        if Config().read().get("studio", {}).get("token"):
-            edit_studio_dataset(
-                team, name, namespace_name, project_name, new_name, description, attrs
-            )
+        edit_studio_dataset(
+            team, name, namespace_name, project_name, new_name, description, attrs
+        )
+
+
+def _timestamp(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z").rstrip()
+
+
+def _dataset_label(
+    info: DatasetInfo, default_namespace: str = "local", default_project: str = "local"
+) -> str:
+    if isinstance(info, ListingInfo):
+        return f"{info.uri}@{info.version}"
+    if info.namespace == default_namespace and info.project == default_project:
+        return f"{info.name}@{info.version}"
+    return str(DatasetIdentifier(info.namespace, info.project, info.name, info.version))
+
+
+def print_dataset_description(
+    info: DatasetDescription,
+    *,
+    default_namespace: str = "local",
+    default_project: str = "local",
+) -> None:
+    """Print a dataset description for the CLI."""
+    selected = info.selected_version
+    entries = [
+        entry
+        for entry in [*(info.dependencies or []), *(info.dependents or [])]
+        if entry is not None
+    ]
+    labels = {
+        entry.name: _dataset_label(entry.dataset, default_namespace, default_project)
+        for entry in entries
+    }
+    counts = Counter(labels.values())
+    for entry in entries:
+        label = labels[entry.name]
+        if counts[label] > 1 and isinstance(entry.dataset, ListingInfo):
+            kind = "all versions" if entry.dataset.versions else "current only"
+            labels[entry.name] = f"{label} ({kind})"
+
+    print(f"Name: {_dataset_label(selected, default_namespace, default_project)}")
+    print(f"Rows: {selected.num_objects}")
+    print(f"Source: {info.source}")
+    print("Created: " + _timestamp(selected.created_at))
+    if info.description:
+        print(f"Description: {info.description}")
+    print("Versions: " + ", ".join(info.available_versions))
+    print("Schema:")
+    info.schema.print_tree(start_at=2)
+    for title, dependencies in [
+        ("Dependencies", info.dependencies),
+        ("Dependents", info.dependents),
+    ]:
+        if dependencies is None:
+            print(f"{title}: unavailable")
+        elif not dependencies:
+            print(f"{title}: none recorded")
         else:
-            raise DataChainError(
-                "Not logged in to Studio. Log in with 'datachain auth login'."
-            )
+            print(f"{title}:")
+            for dependency in dependencies:
+                if dependency is None:
+                    print("  unavailable dependency")
+                else:
+                    removed = " (removed)" if dependency.removed else ""
+                    print(f"  {labels[dependency.name]}{removed}")
+    if job := info.job:
+        print(f"Job: {job.id}")
+        print(f"Job_status: {JobStatus(job.status).name}")
+        print("Job_created: " + _timestamp(job.created_at))
+        print(
+            "Job_finished: "
+            + (_timestamp(job.finished_at) if job.finished_at else "not recorded")
+        )
+        print(f"Workers: {job.workers}")
+        if job.python_version:
+            print(f"Python: {job.python_version}")
+    elif selected.job_id:
+        print(f"Job: {selected.job_id} (unavailable)")
+    print("Script:")
+    print(selected.query_script or "No script recorded.")
+
+
+def describe_dataset_cmd(
+    catalog: "Catalog",
+    name: str,
+    json_output: bool = False,
+    studio: bool = False,
+) -> None:
+    info = describe(name, session=catalog.session, studio=studio)
+    if json_output:
+        print(json.dumps(info.to_dict(), indent=2))
+    else:
+        print_dataset_description(
+            info,
+            default_namespace=catalog.metastore.default_namespace_name,
+            default_project=catalog.metastore.default_project_name,
+        )

@@ -12,6 +12,7 @@ import pytest
 import datachain as dc
 from datachain.client.fileslice import FileWrapper
 from datachain.client.fsspec import Client
+from datachain.error import DataChainError
 from datachain.func import path as pathfunc
 from datachain.lib.file import AudioFile, AudioFragment, File
 from datachain.lib.udf import Mapper, UdfRunError
@@ -1325,3 +1326,88 @@ def test_agg_list_file_persist_and_read(tmp_dir, test_session):
     assert [f.model_dump() for f in actual_sorted] == [
         f.model_dump() for f in expected_sorted
     ]
+
+
+def test_parallel_udf_imports_sibling_modules_from_another_directory(
+    tmp_path, catalog_tmpfile, monkeypatch
+):
+    from tests.utils import (
+        e2e_subprocess_env,
+        run_test_subprocess,
+        wait_for_test_subprocess,
+    )
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "factor.py").write_text("FACTOR = 3\n")
+    (scripts / "child_module.py").write_text("VALUE = 1\n")
+    (scripts / "child.py").write_text(
+        "from child_module import VALUE\nassert VALUE == 1\n"
+    )
+    (scripts / "helper.py").write_text(
+        "import subprocess, sys\nfrom pathlib import Path\nfrom factor import FACTOR\n"
+        "def multiply(value: int) -> int:\n"
+        "    child = str(Path(__file__).with_name('child.py'))\n"
+        "    subprocess.run([sys.executable, child], check=True)\n"
+        "    return value * FACTOR\n"
+    )
+    (tmp_path / "helper.py").write_text("raise AssertionError('wrong helper')\n")
+    script = scripts / "pipeline.py"
+    script.write_text(
+        "import datachain as dc\nfrom helper import multiply\n"
+        "result = dc.read_values(value=[1, 2, 3]).settings(parallel=2)\n"
+        "result = result.map(result=multiply)\n"
+        "assert sorted(result.to_values('result')) == [3, 6, 9]\n"
+    )
+    env = e2e_subprocess_env(catalog_tmpfile)
+    env.pop("PYTHONSAFEPATH", None)
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(extra), env.get("PYTHONPATH")])
+    )
+    monkeypatch.chdir(tmp_path)
+    rc, _, stderr = wait_for_test_subprocess(
+        run_test_subprocess([sys.executable, str(script)], env)
+    )
+    assert rc == 0, stderr
+
+
+def test_map_with_user_column_named_partition_id_preserves_column(test_session):
+    chain = dc.read_values(
+        idx=[0, 1, 2, 3, 4],
+        key=["a", "a", "b", "b", "b"],
+        partition_id=[10, None, 5, None, 1],
+        session=test_session,
+    )
+    assert (
+        chain.map(label=lambda key, partition_id: f"{key}:{partition_id}")
+        .order_by("idx")
+        .to_values("label")
+    ) == ["a:10", "a:None", "b:5", "b:None", "b:1"]
+
+
+def test_agg_with_user_column_named_partition_id_groups_by_partition_by(test_session):
+    chain = dc.read_values(
+        key=["a", "a", "b", "b", "b"],
+        partition_id=[10, None, 5, None, 1],
+        session=test_session,
+    )
+    assert (
+        chain.agg(cnt=lambda key: [len(key)], partition_by="key", output=int)
+        .order_by("cnt")
+        .to_values("cnt")
+    ) == [2, 3]
+
+
+def test_udf_with_user_column_named_sys_partition_id_raises(test_session):
+    chain = dc.read_values(
+        num=[1, 2, 3, 4],
+        k=["a", "a", "b", "b"],
+        sys__partition_id=[9, 8, 9, 8],
+        session=test_session,
+    )
+    with pytest.raises(DataChainError, match="sys__partition_id"):
+        chain.map(r=lambda num: num * 2, output=int).to_list("r")
+    with pytest.raises(DataChainError, match="sys__partition_id"):
+        chain.agg(r=lambda num: [sum(num)], partition_by="k", output=int).to_list("r")

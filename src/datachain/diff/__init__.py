@@ -68,7 +68,9 @@ def _compare(  # noqa: C901
     # all left and right columns
     cols = left.signals_schema.clone_without_sys_signals().db_signals()
     right_cols = right.signals_schema.clone_without_sys_signals().db_signals()
-    cols_select = list(left.signals_schema.clone_without_sys_signals().values.keys())
+
+    left.signals_schema.reject_union_keys("diff", *on)
+    right.signals_schema.reject_union_keys("diff", *(right_on or on))
 
     # getting correct on and right_on column names
     on_ = on
@@ -121,31 +123,30 @@ def _compare(  # noqa: C901
             ]
         )
 
-    dc_diff = (
-        left.merge(right, on=on, right_on=right_on, rname=rname, full=True)
-        .mutate(
-            **{
-                diff_col: case(
-                    (isnone(ldiff_col), CompareStatus.DELETED),
-                    (isnone(rdiff_col), CompareStatus.ADDED),
-                    (modified_cond, CompareStatus.MODIFIED),
-                    else_=CompareStatus.SAME,
-                )
-            }
-        )
-        # when the row is deleted, we need to take column values from the right chain
-        .mutate(
-            **{
-                f"{l_on}": ifelse(
-                    C(diff_col) == CompareStatus.DELETED,
-                    C(f"{rname + l_on if on == right_on else r_on}"),
-                    C(l_on),
-                )
-                for l_on, r_on in zip(on, right_on, strict=False)  # type: ignore[arg-type]
-            }
-        )
-        .select_except(ldiff_col, rdiff_col)
+    dc_diff = left.merge(
+        right, on=on, right_on=right_on, rname=rname, full=True
+    ).mutate(
+        **{
+            diff_col: case(
+                (isnone(ldiff_col), CompareStatus.DELETED),
+                (isnone(rdiff_col), CompareStatus.ADDED),
+                (modified_cond, CompareStatus.MODIFIED),
+                else_=CompareStatus.SAME,
+            )
+        }
     )
+    # Restore deleted keys without changing the models' logical field types.
+    restored_keys = {
+        l_on: ifelse(
+            C(diff_col) == CompareStatus.DELETED,
+            C(f"{rname + l_on if on == right_on else r_on}"),
+            C(l_on),
+        ).get_column(dc_diff.signals_schema)
+        for l_on, r_on in zip(on, right_on, strict=False)  # type: ignore[arg-type]
+    }
+    dc_diff = dc_diff._evolve(
+        query=dc_diff._query.mutate(new_schema=dc_diff.signals_schema, **restored_keys)
+    ).select_except(ldiff_col, rdiff_col)
 
     if not added:
         dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.ADDED)
@@ -156,17 +157,16 @@ def _compare(  # noqa: C901
     if not deleted:
         dc_diff = dc_diff.filter(C(diff_col) != CompareStatus.DELETED)
 
-    if status_col:
-        cols_select.append(diff_col)
-
-    dc_diff = dc_diff.select(*cols_select)
-
     # final schema is schema from the left chain with status column added if needed
-    dc_diff.signals_schema = (
+    final_schema = (
         schema if not status_col else SignalSchema({status_col: str}) | schema
     )
-
-    return dc_diff
+    return dc_diff._evolve(
+        query=dc_diff._query.select(
+            *final_schema.clone_without_sys_signals().db_signals()
+        ),
+        signal_schema=final_schema,
+    )
 
 
 def compare_and_split(

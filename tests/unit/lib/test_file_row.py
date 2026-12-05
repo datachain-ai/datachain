@@ -4,18 +4,16 @@ from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
+from pydantic import ValidationError
 
 import datachain as dc
 from datachain.lib.convert.flatten import iter_flat_columns
-from datachain.lib.file import FileRow
+from datachain.lib.file import File, FileRow
 from datachain.lib.udf import UdfError
-from datachain.query import dataset
 
 
 def test_file_row_fields_are_the_flat_columns_of_file():
-    assert FileRow._fields == tuple(
-        "__".join(c.path) for c in iter_flat_columns(dc.File)
-    )
+    assert FileRow._fields == tuple("__".join(c) for c in iter_flat_columns(dc.File))
     assert (
         FileRow("s3://bucket", "a.txt")[2:]
         == tuple(dc.File(source="s3://bucket", path="a.txt").model_dump().values())[2:]
@@ -58,17 +56,6 @@ def test_gen_file_rows_are_stored_as_files(test_session, file_type):
     assert {type(f) for f in rows.to_values("file")} == {file_type}
 
 
-def test_gen_file_rows_skip_conversion(test_session, mocker):
-    spy = mocker.spy(dataset, "adjust_outputs")
-
-    dc.read_values(n=[3], session=test_session).gen(
-        file=lambda n: _files(n, True), output=dc.File
-    ).save("files")
-
-    files = [c for c in spy.call_args_list if "file__path" in c.args[1]]
-    assert len(files) == 1  # the File object among the rows
-
-
 def test_file_row_is_no_optional_file(test_session):
     def rows(n: int) -> Iterator[dc.File | None]:
         yield FileRow("s3://bucket", f"{n}")  # type: ignore[misc]
@@ -86,3 +73,44 @@ def test_file_validators_are_known():
     validators = dc.File.__pydantic_decorators__
     assert set(validators.field_validators) == {"validate_location", "validate_source"}
     assert set(validators.model_validators) == {"_normalize_path"}
+
+
+def test_file_rows_take_file_attributes():
+    row = FileRow("s3://bucket", "dir/a.txt", 3)
+    file = File(source="s3://bucket", path="dir/a.txt", size=3)
+
+    assert row.get_fs_path() == file.get_fs_path() == "s3://bucket/dir/a.txt"
+    assert row.get_hash() == file.get_hash()
+    assert row.rebase("dir", "/out") == file.rebase("dir", "/out") == "/out/a.txt"
+    assert row.name == "a.txt"
+    assert row.get_file_ext() == "txt"
+    with pytest.raises(AttributeError):
+        row.missing  # noqa: B018
+
+
+def test_file_rows_only_take_path_helpers():
+    row = FileRow("s3://bucket", "dir/a.txt")
+
+    assert row.parent == "dir"
+    assert not hasattr(row, "read")
+    assert not hasattr(row, "model_dump")
+    with pytest.raises(AttributeError):  # rows read no files: see to_objects()
+        row.open()
+
+
+def test_invalid_file_rows_have_path_helpers_only():
+    row = FileRow("no-scheme", "d/a.txt")
+
+    assert (row.name, row.parent, row.get_file_ext()) == ("a.txt", "d", "txt")
+    with pytest.raises(ValidationError):  # it needs a valid File
+        row.get_fs_path()
+
+
+@pytest.mark.parametrize("path", ["d/e.tar.gz", "e", "d//e.txt", "a/b/.hidden", ""])
+def test_file_row_path_helpers_match_file(path):
+    row = FileRow("s3://b", path)
+    file = File(source="s3://b", path=path)
+
+    assert (row.name, row.parent) == (file.name, file.parent)
+    for helper in ("get_file_ext", "get_file_stem", "get_file_suffix"):
+        assert getattr(row, helper)() == getattr(file, helper)()
