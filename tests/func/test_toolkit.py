@@ -1,6 +1,11 @@
+from unittest.mock import Mock
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import datachain as dc
+from datachain import C
 from datachain.toolkit import train_test_split
 
 
@@ -79,3 +84,35 @@ def test_split_after_merge(test_session):
         (3, "c"),
         (4, "d"),
     }
+
+
+@pytest.mark.parametrize("checkpoints", [True, False])
+@pytest.mark.parametrize("weights", [[0.8, 0.2], [0.5, 0.3, 0.2]])
+def test_split_of_a_file_read_with_other_columns_per_split(
+    test_session, tmp_dir, monkeypatch, checkpoints, weights
+):
+    if not checkpoints:
+        monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "True")
+    n = 1000
+    table = {"id": range(n), "a": range(n), "b": range(n)}
+    pq.write_table(pa.table(table), tmp_dir / "t.parquet")
+    chain = dc.read_parquet(tmp_dir.as_uri() + "/t.parquet", session=test_session)
+
+    splits = train_test_split(chain, weights)
+    ids = [
+        set(split.select("id", col).to_values("id"))
+        for split, col in zip(splits, ["a", "b", "a"], strict=False)
+    ]
+
+    assert sum(map(len, ids)) == n
+    assert set().union(*ids) == set(range(n))
+
+
+def test_split_of_a_dataset_reads_it_in_place(test_session, monkeypatch):
+    dc.read_values(x=list(range(10)), session=test_session).save("nums")
+    chain = dc.read_dataset("nums", session=test_session).filter(C("x") > 2)
+    monkeypatch.setattr(dc.DataChain, "persist", Mock(side_effect=AssertionError))
+
+    train, test = train_test_split(chain, [0.5, 0.5])
+
+    assert sorted(train.to_values("x") + test.to_values("x")) == list(range(3, 10))

@@ -2,8 +2,17 @@ import random
 
 from datachain import C, DataChain
 from datachain.lib.signal_schema import SignalResolvingError
+from datachain.query.dataset import (
+    SQLFilter,
+    SQLMutate,
+    SQLOrderBy,
+    SQLSelect,
+    SQLSelectExcept,
+)
 
 RESOLUTION = 2**31 - 1  # Maximum positive value for a 32-bit signed integer.
+# steps that keep the sys.rand of the table a chain reads
+_KEEP_SYS = (SQLFilter, SQLMutate, SQLOrderBy, SQLSelect, SQLSelectExcept)
 
 
 def train_test_split(
@@ -72,9 +81,8 @@ def train_test_split(
 
     weights_normalized = [weight / sum(weights) for weight in weights]
 
-    try:
-        dc.signals_schema.resolve("sys.rand")
-    except SignalResolvingError:
+    # each read of a file gets its own sys.rand, so the splits read one table
+    if not _reads_stored_sys(dc):
         dc = dc.persist()
 
     rand_col = C("sys.rand")
@@ -103,3 +111,11 @@ def train_test_split(
         splits.append(dc.filter(condition))
 
     return splits
+
+
+def _reads_stored_sys(dc: DataChain) -> bool:
+    try:
+        dc.signals_schema.resolve("sys.rand")
+    except SignalResolvingError:
+        return False
+    return all(isinstance(step, _KEEP_SYS) for step in dc._query.steps)
