@@ -3,7 +3,7 @@ import functools
 from collections import deque
 from typing import Any
 
-from datachain.lib.file import File, FileRow
+from datachain.lib.file import File
 from datachain.progress import tqdm
 
 from .fsspec import Client, ResultQueue
@@ -125,8 +125,8 @@ class HfClient(Client):
 
             async def put(entries: list) -> None:
                 rows = [
-                    self._row(
-                        base + f"{resolved.root}/{e.path}"[len(path) + 1 :], vars(e)
+                    self.info_to_file(
+                        vars(e), base + f"{resolved.root}/{e.path}"[len(path) + 1 :]
                     )
                     for e in entries
                 ]
@@ -146,14 +146,6 @@ class HfClient(Client):
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
-
-    def _row(self, path: str, info: dict[str, Any]) -> FileRow:
-        size, etag, version, last_modified = self._entry_metadata(info)
-        metadata: dict[str, Any] = {
-            **({"version": version} if version else {}),
-            **({"last_modified": last_modified} if last_modified else {}),
-        }
-        return FileRow(self.uri, path, size, etag=etag, **metadata)
 
     def _open_remote(self, file: "File", block_size: int | None = None):
         from huggingface_hub.errors import RevisionNotFoundError
@@ -181,33 +173,22 @@ class HfClient(Client):
     def _is_bucket(self) -> bool:
         return self.name.partition("/")[0] == "buckets"
 
-    def _entry_metadata(self, info: dict[str, Any]) -> tuple[int, str, str, Any]:
-        last_commit = info.get("last_commit")
+    def info_to_file(self, v: dict[str, Any], path: str) -> File:
+        last_commit = v.get("last_commit")
         if last_commit is None and not self._is_bucket():
             raise RuntimeError(
                 "huggingface_hub returned file metadata without last_commit; "
                 "expected expanded HF metadata for file version tracking"
             )
         last_modified = (
-            last_commit.date
-            if last_commit
-            else info.get("mtime") or info.get("uploaded_at")
+            last_commit.date if last_commit else v.get("mtime") or v.get("uploaded_at")
         )
-        return (
-            info.get("size") or 0,
-            info.get("blob_id") or info.get("xet_hash") or "",
-            last_commit.oid if last_commit else "",
-            last_modified,
-        )
-
-    def info_to_file(self, v: dict[str, Any], path: str) -> File:
-        size, etag, version, last_modified = self._entry_metadata(v)
         return File(
             source=self.uri,
             path=path,
-            size=size,
-            etag=etag,
-            version=version,
+            size=v["size"],
+            etag=v.get("blob_id") or v.get("xet_hash") or "",
+            version=last_commit.oid if last_commit else "",
             **({"last_modified": last_modified} if last_modified else {}),
         )
 
