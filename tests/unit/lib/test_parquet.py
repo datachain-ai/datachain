@@ -228,7 +228,7 @@ def test_read_parquet_filtered_join_on_sys_id_of_another_read_raises(
     assert arrow_rows[0] == 2
 
 
-def test_read_parquet_join_on_sys_id_of_another_read_raises(
+def test_read_parquet_join_on_sys_id_of_another_read_raises_before_reading(
     rows_parquet, test_session, arrow_reads
 ):
     calls = 0
@@ -240,11 +240,10 @@ def test_read_parquet_join_on_sys_id_of_another_read_raises(
 
     chain = dc.read_parquet(rows_parquet, session=test_session)
     mapped = chain.select("a").map(x=slow)
-    assert mapped.to_values("x") == [4, 3, 2, 2]
     with pytest.raises(DataChainError, match=r"merge on sys\.id"):
         mapped.merge(chain.select("c"), on="sys.id").to_list()
-    assert calls == 4
-    assert arrow_reads == [["a"], ["c"]]
+    assert calls == 0
+    assert arrow_reads == []
 
 
 @pytest.mark.parametrize(
@@ -1072,7 +1071,9 @@ def three_columns(tmp_dir, test_session):
 )
 def test_merge_on_sys_of_different_reads_raises(three_columns, join):
     three_columns.select("id", "name").save("names")
-    with pytest.raises(DataChainError, match=r"merge on sys\.(id|rand): the two sides"):
+    with pytest.raises(
+        DataChainError, match=r"merge on sys\.(id|rand) across separate reads"
+    ):
         join(three_columns).to_list()
 
 
