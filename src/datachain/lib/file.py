@@ -91,20 +91,18 @@ class FileExporter(NodesThreadPool):
         for task in done:
             task.result()
 
-    def do_task(self, file: "File | None"):
-        # a union arm may be a non-File value (e.g. Union[File, str]); skip it
-        if isinstance(file, File):
-            # a local disk cannot hold an empty path segment
-            if self.is_local and "//" in file._get_destination_suffix(self.placement):
-                logger.warning("File '%s' not exported: path has '//'", file.path)
-            else:
-                file.export(
-                    self.output,
-                    self.placement,
-                    self.use_cache,
-                    link_type=self.link_type,
-                    client_config=self.client_config,
-                )
+    def do_task(self, file: "File"):
+        # a local disk cannot hold an empty path segment
+        if self.is_local and "//" in file._get_destination_suffix(self.placement):
+            logger.warning("File '%s' not exported: path has '//'", file.path)
+        else:
+            file.export(
+                self.output,
+                self.placement,
+                self.use_cache,
+                link_type=self.link_type,
+                client_config=self.client_config,
+            )
         self.increase_counter(1)
 
 

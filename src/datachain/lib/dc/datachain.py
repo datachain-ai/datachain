@@ -3575,6 +3575,8 @@ class DataChain:
         count = files.count()
         if not count and chain._query.filter(schema.present(signal)).count():
             raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
+        if not count:
+            return
         if placement == "filename" and (
             files._query.distinct(pathfunc.name(path)).count() != count
         ):
