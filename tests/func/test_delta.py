@@ -1255,6 +1255,21 @@ def test_delta_rejects_chain_that_changes_the_key(test_session, operation):
     )
 
 
+@pytest.mark.parametrize("key", ["v.DeltaKey.b", "v.b"])
+@pytest.mark.parametrize("target", ["v__DeltaKey__b", "v__b"])
+def test_delta_rejects_a_mutate_of_a_union_key_named_with_or_without_its_type(
+    test_session, key, target
+):
+    dc.read_values(
+        v=[DeltaKey(a=1, b="x"), 2], output={"v": DeltaKey | int}, session=test_session
+    ).save("union_key_source")
+    chain = dc.read_dataset(
+        "union_key_source", delta=True, delta_on=key, session=test_session
+    )
+    with pytest.raises(DataChainParamsError, match="delta key 'v__DeltaKey__b'"):
+        chain.mutate(**{target: "z"}).save("union_key_result")
+
+
 def test_delta_gen_reports_the_key_column_that_changed(test_session):
     def generate(id, ts):
         yield id, ts + 1
