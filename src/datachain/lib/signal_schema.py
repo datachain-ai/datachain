@@ -1387,17 +1387,9 @@ class SignalSchema:
         )
 
     def column(self, path: str) -> Any:
-        """SQL value of ``path``: its column, or for a field several arms of a union
-        have (``f.path`` on ``ImageFile | VideoFile``) the one in the arm the row
-        holds."""
-        found = self._full_paths(path.split("."), self.tree) or [path]
-        names = [ColumnMeta.to_db_name(p) for p in found]
-        types = [self._db_leaf_sql_type([n], self.get_column_type(n)) for n in names]
-        if len({repr(t) for t in types}) > 1:
-            raise SignalResolvingError([path], "has a different type in each union arm")
-        *arms, last = (Column(n, t) for n, t in zip(names, types, strict=True))
-        whens = [(self.present(c.name), c) for c in arms]
-        return case(*whens, else_=last) if whens else last
+        """The typed SQL column of ``path``."""
+        name = self.to_db_col(path)
+        return Column(name, self._db_leaf_sql_type([name], self.get_column_type(name)))
 
     def in_rows_holding(self, columns: dict, fields: Iterable[str]) -> dict:
         """``columns`` to write, where each of ``fields`` that sits in a union or

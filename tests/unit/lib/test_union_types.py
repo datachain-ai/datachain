@@ -509,18 +509,6 @@ def test_field_in_several_arms_is_ambiguous_and_names_each_full_path():
         schema.to_db_col("v.value")
 
 
-def test_column_of_a_field_with_a_different_type_in_each_arm_raises():
-    class Left(DataModel):
-        value: int = 0
-
-    class Right(DataModel):
-        value: str = ""
-
-    schema = SignalSchema({"v": Left | Right})
-    with pytest.raises(SignalResolvingError, match="a different type in each"):
-        schema.column("v.value")
-
-
 def test_same_named_arms_answer_false_instead_of_raising():
     first = type("Dup", (DataModel,), {"__annotations__": {"a": int}, "a": 0})
     second = type("Dup", (DataModel,), {"__annotations__": {"b": int}, "b": 0})
