@@ -2553,6 +2553,23 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
+def _read_filters(steps: Sequence[Step]) -> list[Any]:
+    """Return the filters that apply to a read's rows as it emits them."""
+    filters: list[Any] = []
+    for step in steps:
+        if isinstance(step, SQLFilter):
+            filters.extend(step.parse_cols(step.expressions))
+        elif isinstance(step, SQLSelect):
+            if not all(
+                isinstance(a, str) or (isinstance(a, ColumnClause) and not a.is_literal)
+                for a in step.args
+            ):
+                break
+        elif not isinstance(step, SQLOrderBy):
+            break
+    return filters
+
+
 def _has_udf_checkpoint(step: RowGenerator, hasher: Any) -> bool:
     h = hasher.copy()
     h.update(step.hash().encode("utf-8"))
@@ -2570,8 +2587,13 @@ def _project_step(
     if (
         isinstance(step, RowGenerator)
         and step.udf.inner.projectable
-        and (used := _used_columns(later_steps)) is not None
-        and (projected := step.udf.inner.project(used)) is not None
+        and (
+            projected := step.udf.inner.project(
+                _used_columns(later_steps),
+                _read_filters(later_steps),
+            )
+        )
+        is not None
     ):
         assert projected.output is not None
         udf = attrs.evolve(
