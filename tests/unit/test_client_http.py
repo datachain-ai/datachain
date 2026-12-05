@@ -90,6 +90,20 @@ def test_get_uri_with_scheme_only_source_reads_host_from_path(client_class, path
     assert client.get_uri(path) == f"{client_class.PREFIX}{path}"
 
 
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        ("https://example.com/reports", "?format=csv"),
+        ("https://example.com/reports", "#latest"),
+        ("https://", "example.com?a=1/b=2"),
+    ],
+)
+def test_get_uri_returns_the_url_that_file_read_opens(source, path):
+    client = HTTPSClient.from_source(source, Mock(spec=Cache))
+
+    assert client.get_uri(path) == File(source=source, path=path).get_fs_path()
+
+
 def test_read_storage_of_url_with_port_and_dotted_dir_reads_the_file(
     http_server, tmp_path, test_session
 ):

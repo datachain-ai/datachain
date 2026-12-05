@@ -86,9 +86,9 @@ class HTTPClient(Client):
             rel_path = f"{path_part}{query_part}{fragment_part}"
 
             if (
-                path_part
-                and not path_part.startswith("/")
+                self.name
                 and not base_url.endswith("/")
+                and not rel_path.startswith("/")
             ):
                 base_url += "/"
             full_url = base_url + rel_path
