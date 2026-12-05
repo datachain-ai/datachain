@@ -632,6 +632,19 @@ def test_mutate_of_an_optional_model_field_leaves_rows_without_the_model(test_se
     assert chain.filter(C("foo.b") == "new").count() == 1
 
 
+def test_mutate_of_a_field_without_its_type_name_writes_the_rows_holding_that_type(
+    test_session,
+):
+    chain = dc.read_values(
+        id=[1, 2],
+        v=[_Foo(a=1), _Bar(x=2.0)],
+        output={"id": int, "v": _Foo | _Bar},
+        session=test_session,
+    ).mutate(v__a=5)
+    assert chain.order_by("id").to_values("v.a") == [5, None]
+    assert chain.filter(C("v.a") == 5).count() == 1
+
+
 def test_isnone_and_count_of_a_union_in_an_arm_take_a_path_without_the_arm_name(
     test_session,
 ):
