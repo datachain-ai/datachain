@@ -632,6 +632,20 @@ def test_mutate_of_an_optional_model_field_leaves_rows_without_the_model(test_se
     assert chain.filter(C("foo.b") == "new").count() == 1
 
 
+def test_isnone_and_count_of_a_union_in_an_arm_take_a_path_without_the_arm_name(
+    test_session,
+):
+    chain = dc.read_values(
+        id=[1, 2],
+        holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
+        output={"id": int, "holder": _PetHolder | _Foo},
+        session=test_session,
+    )
+    missing = chain.mutate(missing=func.isnone("holder.pet"))
+    assert missing.order_by("id").to_values("missing") == [False, True]
+    assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
+
+
 def test_schema_column_reads_a_shared_field_from_the_type_each_row_holds(test_session):
     chain = dc.read_values(
         id=[1, 2, 3],

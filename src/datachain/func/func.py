@@ -628,10 +628,10 @@ class _TagAwareFunc(Func):
     ) -> Column:
         col = self._db_cols[0] if self._db_cols else None
         if signals_schema is not None and isinstance(col, str):
+            col = signals_schema.to_db_col(col)
             tags = signals_schema.tags(col)
             if tags and tags[-1].node == col:
-                present = signals_schema.present(col, table)
-                return self._present_column(present, label)
+                return self._present_column(signals_schema.present(col, table), label)
         return super().get_column(signals_schema, label, table)
 
     def _present_column(self, present: Any, label: str | None) -> Column:

@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
 from inspect import isclass
-from itertools import combinations
 from operator import itemgetter
 from typing import (
     IO,
@@ -1391,7 +1390,8 @@ class SignalSchema:
         """SQL value of ``path``: its column, or for a field several arms of a union
         have (``f.path`` on ``ImageFile | VideoFile``) the one in the arm the row
         holds."""
-        names = [ColumnMeta.to_db_name(p) for p in self._full_paths(path) or [path]]
+        found = self._full_paths(path.split("."), self.tree) or [path]
+        names = [ColumnMeta.to_db_name(p) for p in found]
         types = [self._db_leaf_sql_type([n], self.get_column_type(n)) for n in names]
         if len({repr(t) for t in types}) > 1:
             raise SignalResolvingError([path], "has a different type in each union arm")
@@ -1438,7 +1438,7 @@ class SignalSchema:
                 ],
             )
             for col in cols
-            if self.tags(col)
+            if self.enclosing_type_tag(col)
         ]
 
     def infer_type_tags(self, flat: dict[str, Any]) -> None:
@@ -1513,44 +1513,36 @@ class SignalSchema:
                     " and never compare equal; key on another column",
                 )
 
-    @cached_property
-    def _arm_paths(self) -> dict[str, list[str]]:
-        """Paths under a union arm, by each name a path may give them: the full one,
-        and it with arm names left out (``block.name`` for ``block.Text.name``)."""
-        paths: dict[str, list[str]] = {}
-        unions = {n for n, node in self._tagged_db_cols.items() if node.use_slots}
-        for path, *_ in self.get_flat_tree() if unions else ():
-            arms = [
-                i
-                for i in range(1, len(path))
-                if DEFAULT_DELIMITER.join(path[:i]) in unions
-                and path[i] != TYPE_TAG_FIELD
-            ]
-            inner = [i for i in arms if i < len(path) - 1]
-            for n in range(len(inner) + 1) if arms else ():
-                for skip in combinations(inner, n):
-                    name = ".".join(p for i, p in enumerate(path) if i not in skip)
-                    paths.setdefault(name, []).append(".".join(path))
-        return paths
-
-    def _full_paths(self, path: str) -> list[str]:
-        """Full paths under a union arm that ``path`` names. The full one wins, so an
-        arm name wins over a field of that name."""
-        name = path if "." in path else path.replace(DEFAULT_DELIMITER, ".")
-        found = self._arm_paths.get(name, [])
-        return [name] if name in found else found
+    def _full_paths(self, path: list[str], tree: dict, at: tuple = ()) -> list[str]:
+        """Full paths that ``path`` names below ``at``. It may leave out a union's arm
+        name, except where its next part names an arm of that union."""
+        layout = self._tagged_db_cols.get(DEFAULT_DELIMITER.join(at))
+        if not path:
+            return [".".join(at)]
+        if path[0] in tree:
+            arms, path = [path[0]], path[1:]
+        else:
+            union = layout is not None and layout.use_slots
+            arms = [arm for arm in tree if union and arm != TYPE_TAG_FIELD]
+        return [
+            full
+            for arm in arms
+            for full in self._full_paths(path, tree[arm][1] or {}, (*at, arm))
+        ]
 
     def resolve_arm_path(self, path: str) -> str | None:
         """Full path for a readable one, e.g. ``block.name`` -> ``block.Text.name``
         (arms are stored under their type name). ``path`` may be dotted or
         ``__``-joined. None when not under a union arm; raises on a field several
         arms have."""
-        found = self._full_paths(path)
+        parts = path.split(".") if "." in path else path.split(DEFAULT_DELIMITER)
+        found = self._full_paths(parts, self.tree)
         if len(found) > 1:
             raise SignalResolvingError(
                 [path], f"is ambiguous across union arms: {', '.join(found)}"
             )
-        return found[0] if found else None
+        arm = found and any(t.arm for t in self.tags(ColumnMeta.to_db_name(found[0])))
+        return found[0] if arm else None
 
     def to_db_col(self, name: str) -> str:
         """Readable signal/arm path -> DB column name, e.g. ``block.name`` ->
