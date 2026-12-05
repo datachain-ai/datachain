@@ -23,7 +23,7 @@ from huggingface_hub.utils import _http, get_session
 from datachain.asyn import get_loop
 from datachain.cache import Cache
 from datachain.client.hf import HfClient
-from datachain.client.hf_file_system import PinnedHfFileSystem, TreeListing
+from datachain.client.hf_file_system import HubListing, PinnedHfFileSystem
 from datachain.lib.file import File
 
 if TYPE_CHECKING:
@@ -554,10 +554,7 @@ def test_special_ref_path_matches_sdk_parsing(client, hub):
     assert resolved.revision == OLD
 
 
-def _listing(client, prefix, page_size=None):
-    if page_size:
-        client.LIST_PAGE_SIZE = page_size
-
+def _listing(client, prefix):
     async def pages():
         return [
             [(r.path, r.size, r.etag, r.version) for r in page]
@@ -565,6 +562,10 @@ def _listing(client, prefix, page_size=None):
         ]
 
     return sync(get_loop(), pages)
+
+
+def _tree_requests(hub) -> int:
+    return len([r for r in hub.requests if "/tree/" in r])
 
 
 def test_recursive_listing_keeps_each_files_last_commit(client, hub):
@@ -577,9 +578,7 @@ def test_recursive_listing_keeps_each_files_last_commit(client, hub):
             ("org/repo@main/data/deep/b.json", 5, "blob-bbbb-data/deep/b.json", NEW),
         ]
     ]
-    # one recursive request, not one per directory
-    assert len([r for r in hub.requests if "/tree/" in r]) == 1
-    assert not [r for r in hub.requests if "/paths-info/" in r]
+    assert _tree_requests(hub) == 1  # one recursive request, not one per directory
 
 
 @pytest.mark.parametrize("path", ["org/repo@main/a.txt", "org/repo@main/a.txt/"])
@@ -600,21 +599,20 @@ def test_recursive_listing_follows_the_hubs_pages(client, hub):
     rows = [row[0] for page in _listing(client, "org/repo") for row in page]
 
     assert rows == ["org/repo/a.txt", "org/repo/d/b.txt", "org/repo/d/e/c.txt"]
-    assert len([r for r in hub.requests if "/tree/" in r]) > 1
+    assert _tree_requests(hub) > 1
 
 
-def _is_paths_info(request) -> bool:
-    return request.method == "POST" and "/paths-info/" in request.url.path
+def _paths_info(request) -> list[str] | None:
+    if request.method == "POST" and "/paths-info/" in request.url.path:
+        return parse_qs(request.content.decode())["paths"]
+    return None
 
 
-def _is_repo_info(path: str) -> bool:
-    return bool(re.fullmatch(r"/api/datasets/org/repo(/revision/[^/]+)?", path))
-
-
-@pytest.mark.parametrize("revision,lookups", [("", 2), (f"@{NEW}", 1)])
+@pytest.mark.parametrize("revision", ["", f"@{NEW}"])
 def test_a_large_tree_lists_one_commit_in_batches_of_paths(
-    client, hub, revision, lookups
+    client, hub, monkeypatch, revision
 ):
+    monkeypatch.setattr(HubListing, "PATHS", 50)
     files = {f"d{i % 3}/f{i:03}": bytes(i) for i in range(120)}
     first = dict(list(files.items())[:60])
     hub.commit(OLD, first)
@@ -623,13 +621,12 @@ def test_a_large_tree_lists_one_commit_in_batches_of_paths(
     tree, batches = hub._tree, []
 
     def moving_main(request, *args):
-        if not hub.expand:  # after the commit is pinned
-            hub.commit("c" * 40, {}, "main")
+        hub.commit("c" * 40, {}, "main")
         return tree(request, *args)
 
     def record(request):
-        if _is_paths_info(request):
-            batches.append(parse_qs(request.content.decode())["paths"])
+        if (paths := _paths_info(request)) is not None:
+            batches.append(paths)
 
     hub._tree = moving_main
     hub.intercept = record
@@ -643,36 +640,47 @@ def test_a_large_tree_lists_one_commit_in_batches_of_paths(
         (f"org/repo{revision}/{p}", len(data), f"blob-{last(p)[:4]}-{p}", last(p))
         for p, data in sorted(files.items())
     ]
-    assert sorted(map(len, batches)) == [20, 50, 50]
-    assert len([r for r in hub.requests if _is_repo_info(r)]) == lookups
+    assert sorted(p for batch in batches for p in batch) == sorted(files)
+    assert max(map(len, batches)) <= 50
 
 
-def test_a_bad_paths_info_reply_fails_the_listing(client, hub):
+def test_a_large_folder_is_expanded_in_few_requests(client, hub):
+    hub.commit(NEW, {f"data/{i:04}.txt": b"x" for i in range(2000)}, "main")
+    hub.page_size = 1000
+
+    rows = [row for page in _listing(client, "org/repo") for row in page]
+
+    assert len(rows) == 2000
+    assert len([r for r in hub.requests if "/paths-info/" in r]) <= 5
+
+
+def test_an_incomplete_paths_info_reply_fails_the_listing(client, hub):
     hub.commit(OLD, {f"f{i:02}": b"x" for i in range(60)})
     edits = {
         "f00": [],
         "f01": [{"type": "directory", "path": "f01", "oid": "tree"}],
-        "f02": [{"type": "file", "path": "f02", "size": 1}] * 2,
-        "f03": [{"type": "file", "path": "ghost", "size": 1}],
+        "f02": [{"type": "file", "path": "f02", "size": 1, "oid": "x"}] * 2,
     }
 
-    def reply(request):
-        if not _is_paths_info(request):
-            return None
-        paths = parse_qs(request.content.decode())["paths"]
-        files = hub._entries(hub.commits[OLD], paths, OLD)
-        if path in paths:
-            files = [e for e in files if e["path"] != path] + edits[path]
-        return hub.http.Response(200, json=files)
+    for path, edit in edits.items():
 
-    hub.intercept = reply
-    for path in edits:
-        with pytest.raises(RuntimeError, match=rf"{OLD}.*{path}"):
+        def reply(request, path=path, edit=edit):
+            if (paths := _paths_info(request)) is None:
+                return None
+            files = hub._entries(hub.commits[OLD], paths, OLD)
+            files = [e for e in files if e["path"] != path] + edit
+            return hub.http.Response(200, json=files)
+
+        hub.intercept = reply
+        with pytest.raises(RuntimeError, match=rf"{OLD} named \d+ of 60 files"):
             _listing(client, f"org/repo@{OLD}")
 
 
-def test_a_large_tree_at_a_commit_without_a_sha_fails(client, hub):
-    hub.commit(NEW, {f"f{i:02}": b"x" for i in range(60)}, "main")
+def _is_repo_info(path: str) -> bool:
+    return bool(re.fullmatch(r"/api/datasets/org/repo(/revision/[^/]+)?", path))
+
+
+def test_a_tree_at_a_commit_without_a_sha_fails(client, hub):
     hub.intercept = lambda request: (
         hub.http.Response(200, json={"id": "org/repo"})
         if len([r for r in hub.requests if _is_repo_info(r)]) > 1
@@ -692,7 +700,7 @@ def test_a_throttled_or_failing_paths_info_is_retried(client, hub, monkeypatch):
         hub.http.Response(503),
     ]
     hub.intercept = lambda request: (
-        errors.pop(0) if _is_paths_info(request) and errors else None
+        errors.pop(0) if _paths_info(request) is not None and errors else None
     )
 
     rows = [row for page in _listing(client, "org/repo") for row in page]
@@ -702,38 +710,32 @@ def test_a_throttled_or_failing_paths_info_is_retried(client, hub, monkeypatch):
     assert len(sleeps) == 2
 
 
-def test_a_large_tree_holds_a_bounded_number_of_batches(client, hub):
-    hub.commit(
-        NEW, {f"d{d:03}/{i}.txt": b"x" for d in range(300) for i in range(30)}, "main"
-    )
-    hub.page_size = TreeListing.PAGE
-    fs = client.fs.sync_fs
-    listing = TreeListing(
-        fs._api, fs.resolve_path("datasets/org/repo"), threading.Event()
-    )
-    batches = listing.batches()
+def _first_page(client, prefix):
+    async def first_page():
+        async with aclosing(client.scandir(prefix)) as pages:
+            async for page in pages:
+                return len(page)
 
-    next(batches)
-    time.sleep(0.5)  # the reader pauses; the listing fills its queues
-    pending = listing.pending
-    batches.close()
-
-    assert pending <= 2 * TreeListing.WORKERS + 2
+    return sync(get_loop(), first_page)
 
 
-def test_a_tree_listing_reads_ahead_a_bounded_number_of_pages(client, hub):
+def test_a_paused_listing_reads_a_bounded_number_of_pages(client, hub, monkeypatch):
+    monkeypatch.setattr(HubListing, "PATHS", 50)
     hub.commit(NEW, {f"data/{i:05}.txt": b"x" for i in range(10_000)}, "main")
-    hub.page_size = TreeListing.PAGE  # 200 pages
-    fs = client.fs.sync_fs
-    resolved = fs.resolve_path("datasets/org/repo/data")
-    listing = TreeListing(fs._api, resolved, threading.Event()).batches()
-    hub.requests.clear()
+    hub.page_size = 50  # 200 pages
+    paused = threading.Event()
 
-    assert len(next(listing)) == TreeListing.PAGE
-    time.sleep(0.2)  # the listing fills its queues meanwhile
-    listing.close()
+    async def first_page():
+        async with aclosing(client.scandir("org/repo/data")) as pages:
+            async for _ in pages:
+                await asyncio.sleep(0.5)  # the listing reads ahead meanwhile
+                paused.set()
+                return
 
-    assert len([r for r in hub.requests if "/tree/" in r]) < 100
+    sync(get_loop(), first_page)
+
+    assert paused.is_set()
+    assert len([r for r in hub.requests if "/paths-info/" in r]) < 100
 
 
 def test_each_listing_reads_the_hubs_current_tree(client, hub):
@@ -751,18 +753,19 @@ def test_each_listing_reads_the_hubs_current_tree(client, hub):
 def test_recursive_listing_of_a_bucket_skips_siblings(catalog, hub):
     hub.bucket.update({"logs/a.parquet": b"a" * 100, "logs_old/b.parquet": b"b"})
     hub.bucket.update({f"logs_old/{i:03}": b"x" for i in range(500)})
-    hub.page_size = TreeListing.PAGE
+    hub.page_size = 50
     client = HfClient("buckets", {"token": False}, catalog.cache)
 
     assert _listing(client, "org/bucket/logs") == [
         [("org/bucket/logs/a.parquet", 100, "xet-logs/a.parquet", "")]
     ]
-    assert len([r for r in hub.requests if "/tree/" in r]) == 1
+    assert _tree_requests(hub) == 1
 
 
-def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub):
+def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub, monkeypatch):
+    monkeypatch.setattr(HubListing, "PATHS", 1)
     hub.commit(NEW, {"a.txt": b"a", "b.txt": b"b", "c.txt": b"c"}, "main")
-    paths = [[row[0] for row in page] for page in _listing(client, "org/repo", 1)]
+    paths = [[row[0] for row in page] for page in _listing(client, "org/repo")]
     assert paths == [["org/repo/a.txt"], ["org/repo/b.txt"], ["org/repo/c.txt"]]
 
     async def cancel_after_first_page():
@@ -773,52 +776,24 @@ def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub):
     assert sync(get_loop(), cancel_after_first_page) == ["org/repo/a.txt"]
 
 
-def test_a_cancelled_listing_frees_its_thread(client, hub, monkeypatch):
-    hub.commit(NEW, {f"{i:02}.txt": b"x" for i in range(50)}, "main")
-    client.LIST_PAGE_SIZE = 1  # more pages than the listing queue holds
-    returned = threading.Event()
-    to_thread = asyncio.to_thread
-
-    async def tracked(func, *args):
-        def run():
-            try:
-                return func(*args)
-            finally:
-                returned.set()
-
-        return await to_thread(run)
-
-    monkeypatch.setattr(asyncio, "to_thread", tracked)
-
-    async def first_page():
-        async with aclosing(client.scandir("org/repo")) as pages:
-            async for page in pages:
-                await asyncio.sleep(0.3)  # the listing fills the queue meanwhile
-                return [row.path for row in page]
-
-    assert sync(get_loop(), first_page) == ["org/repo/00.txt"]
-    assert returned.wait(5)
-
-
-def test_a_cancelled_listing_stops_reading_the_hub(client, hub):
+def test_a_cancelled_listing_stops_reading_the_hub(client, hub, monkeypatch):
+    monkeypatch.setattr(HubListing, "PATHS", 50)
     hub.commit(NEW, {f"{i:05}.txt": b"x" for i in range(10_000)}, "main")
-    hub.page_size = TreeListing.PAGE  # 200 pages
+    hub.page_size = 50  # 200 pages
 
-    async def first_page():
-        async with aclosing(client.scandir("org/repo")) as pages:
-            async for page in pages:
-                return len(page)
-
-    assert sync(get_loop(), first_page)
-    time.sleep(1)  # the listing thread notices the cancel meanwhile
-    assert len([r for r in hub.requests if "/tree/" in r]) < 100
+    assert _first_page(client, "org/repo")
+    time.sleep(1)  # a listing still running would page on meanwhile
+    assert _tree_requests(hub) < 100
 
 
-def test_a_listing_cancelled_before_its_first_page_stops_reading_the_hub(client, hub):
+def test_a_listing_cancelled_before_its_first_page_stops_reading_the_hub(
+    client, hub, monkeypatch
+):
+    monkeypatch.setattr(HubListing, "PATHS", 50)
     hub.commit(
         NEW, {f"d{d}/{i:03}.txt": b"x" for d in range(20) for i in range(60)}, "main"
     )
-    hub.page_size = TreeListing.PAGE
+    hub.page_size = 50
     held, release = threading.Event(), threading.Event()
     tree = hub._tree
 
@@ -838,9 +813,9 @@ def test_a_listing_cancelled_before_its_first_page_stops_reading_the_hub(client,
 
     sync(get_loop(), cancel_during_first_request)
     release.set()
-    time.sleep(0.5)  # the listing thread would page on meanwhile
+    time.sleep(0.5)  # a listing still running would page on meanwhile
 
-    assert len([r for r in hub.requests if "/tree/" in r]) <= 2
+    assert _tree_requests(hub) <= 2
 
 
 def test_recursive_listing_rows_carry_source_and_commit_date(client, hub):

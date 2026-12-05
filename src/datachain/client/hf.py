@@ -1,8 +1,6 @@
 import asyncio
 import functools
-import threading
-from collections.abc import Callable
-from contextlib import closing
+from collections import deque
 from typing import Any
 
 from datachain.lib.file import File, FileRow
@@ -73,6 +71,7 @@ class HfClient(Client):
     PREFIX = "hf://"
     protocol = "hf"
     CREDENTIAL_KEYS = frozenset({"token"})
+    EXPAND_REQUESTS = 8  # paths-info requests in flight
 
     @classproperty
     def FS_CLASS(cls):  # noqa: N802, N805
@@ -98,65 +97,55 @@ class HfClient(Client):
     async def _fetch_default(
         self, start_prefix: str, result_queue: ResultQueue
     ) -> None:
-        loop = asyncio.get_running_loop()
-        stop = threading.Event()
-        with tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False) as pbar:
-
-            def emit(page: list[FileRow]) -> None:
-                pbar.update(len(page))
-                put = asyncio.run_coroutine_threadsafe(result_queue.put(page), loop)
-                while not stop.is_set():  # a stopped reader leaves the queue full
-                    try:
-                        put.result(timeout=0.1)
-                        return
-                    except TimeoutError:
-                        pass
-                put.cancel()
-
-            try:
-                await asyncio.to_thread(self._list, start_prefix, emit, stop)
-            finally:
-                stop.set()
-
-    def _list(
-        self,
-        prefix: str,
-        emit: Callable[[list[FileRow]], None],
-        stop: threading.Event,
-    ) -> None:
         from huggingface_hub.utils import EntryNotFoundError
 
-        from .hf_file_system import TreeListing
+        from .hf_file_system import HubListing
 
-        prefix = prefix.strip("/")
-        path = f"{self.name}/{prefix}".rstrip("/")
+        prefix = start_prefix.strip("/")
         fs = self.fs.sync_fs
-        resolved = fs.resolve_path(path)
+        path = f"{self.name}/{prefix}".rstrip("/")
+        resolved = await asyncio.to_thread(fs.resolve_path, path)
         path = resolved.unresolve()
-        under = f"{path}/"
         base = f"{prefix}/" if prefix else ""
-        page: list[FileRow] = []
-        matched = False
+        listing = HubListing(fs._api, resolved)
+        batches = listing.batches()
         try:
-            with closing(TreeListing(fs._api, resolved, stop).batches()) as batches:
-                for batch in batches:
-                    for entry in batch:
-                        matched = True
-                        relative = base + f"{resolved.root}/{entry.path}"[len(under) :]
-                        page.append(self._row(relative, vars(entry)))
-                        if len(page) >= self.LIST_PAGE_SIZE:
-                            emit(page)
-                            page = []
+            batch = await asyncio.to_thread(next, batches, None)
         except EntryNotFoundError:  # the path is a repository file, or nothing
-            pass
-        if not matched:
+            batch = None
+        if batch is None:
             try:
-                fs.info(path, refresh=True)  # a file lists nothing
+                await asyncio.to_thread(fs.info, path, refresh=True)  # a file
             except FileNotFoundError:  # huggingface_hub 1.x names a missing parent
                 raise FileNotFoundError(path) from None
             return
-        if page:
-            emit(page)
+
+        pending: deque[asyncio.Task] = deque()
+        with tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False) as pbar:
+
+            async def put(entries: list) -> None:
+                rows = [
+                    self._row(
+                        base + f"{resolved.root}/{e.path}"[len(path) + 1 :], vars(e)
+                    )
+                    for e in entries
+                ]
+                await result_queue.put(rows)
+                pbar.update(len(rows))
+
+            try:
+                while batch:
+                    expand = asyncio.to_thread(listing.expand, batch)
+                    pending.append(asyncio.ensure_future(expand))
+                    if len(pending) >= self.EXPAND_REQUESTS:
+                        await put(await pending.popleft())
+                    batch = await asyncio.to_thread(next, batches, None)
+                while pending:
+                    await put(await pending.popleft())
+            finally:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
     def _row(self, path: str, info: dict[str, Any]) -> FileRow:
         size, etag, version, last_modified = self._entry_metadata(info)
