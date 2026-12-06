@@ -17,8 +17,9 @@ from urllib.parse import parse_qs, unquote
 import pytest
 from fsspec.asyn import sync
 from huggingface_hub import hf_file_system
+from huggingface_hub.errors import EntryNotFoundError
 from huggingface_hub.hf_file_system import HfFileSystemFile
-from huggingface_hub.utils import _http, get_session, parse_hf_uri
+from huggingface_hub.utils import _http, get_session
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
@@ -621,10 +622,10 @@ def test_recursive_listing_of_a_missing_path(client, hub, path):
 @pytest.mark.parametrize(
     "name,path,reason",
     [
-        ("datasets", "org/nope", " (repository not found)"),
-        ("datasets", "org/repo@nope", " (revision not found)"),
-        ("datasets", "org/repo@nope/sub", " (revision not found)"),
-        ("buckets", "org/nope/logs", ""),
+        ("datasets", "org/nope", " (RepositoryNotFoundError)"),
+        ("datasets", "org/repo@nope", " (RevisionNotFoundError)"),
+        ("datasets", "org/repo@nope/sub", " (RevisionNotFoundError)"),
+        ("buckets", "org/nope/logs", " (BucketNotFoundError)"),
     ],
 )
 def test_listing_a_missing_repo_revision_or_bucket(catalog, hub, name, path, reason):
@@ -691,24 +692,40 @@ def test_a_large_folder_is_expanded_in_few_requests(client, hub):
     assert len([r for r in hub.requests if "/paths-info/" in r]) <= 5
 
 
-def test_a_hub_that_takes_fewer_paths_gets_smaller_requests(client, hub):
-    hub.commit(NEW, {f"data/{i:04}.txt": b"x" for i in range(2000)}, "main")
-    hub.page_size = 1000
-    sizes: list[int] = []
+def test_a_failed_later_tree_page_fails_the_listing(client, hub):
+    hub.commit(NEW, {f"s{i:04}/data/f.bin": b"x" for i in range(600)}, "main")
+    hub.page_size = 1000  # 600 files and 1,200 folders: 2 pages
+    tree = hub._tree
 
-    def limit(request):
-        if (paths := _paths_info(request)) is None:
-            return None
-        sizes.append(len(paths))
-        return hub.http.Response(413) if len(paths) > 100 else None
+    def second_page_missing(request, *args):
+        if "cursor" in str(request.url):
+            return hub._error(404, "EntryNotFound")
+        return tree(request, *args)
 
-    hub.intercept = limit
+    hub._tree = second_page_missing
 
-    rows = [row for page in _listing(client, "org/repo") for row in page]
+    with pytest.raises(EntryNotFoundError):
+        _listing(client, "org/repo")
 
-    assert len(rows) == 2000
-    assert sum(n for n in sizes if n <= 100) == 2000
-    assert len([n for n in sizes if n > 100]) <= 2 * HfClient.EXPAND_REQUESTS
+
+def test_a_revision_with_slashes_is_quoted(client, hub):
+    hub.commit("c" * 40, {"p.parquet": b"x"}, "refs/convert/parquet")
+    raw: list[str] = []
+    hub.intercept = lambda request: raw.append(request.url.raw_path.decode())
+
+    rows = _listing(client, "org/repo@refs/convert/parquet")
+
+    assert rows == [
+        [
+            (
+                "org/repo@refs/convert/parquet/p.parquet",
+                1,
+                "blob-cccc-p.parquet",
+                "c" * 40,
+            )
+        ]
+    ]
+    assert any("/revision/refs%2Fconvert%2Fparquet" in r for r in raw)
 
 
 def test_an_incomplete_paths_info_reply_fails_the_listing(client, hub):
@@ -821,70 +838,6 @@ def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub, monkey
     assert sync(get_loop(), cancel_after_first_page) == ["org/repo/a.txt"]
 
 
-def test_a_cancelled_listing_stops_reading_the_hub(client, hub, monkeypatch):
-    monkeypatch.setattr(HubListing, "PATHS", 50)
-    hub.commit(NEW, {f"{i:05}.txt": b"x" for i in range(10_000)}, "main")
-    hub.page_size = 50  # 200 pages
-
-    assert _first_page(client, "org/repo")
-    time.sleep(1)  # a listing still running would page on meanwhile
-    assert _tree_requests(hub) < 100
-
-
-def test_a_listing_cancelled_before_its_first_page_stops_reading_the_hub(
-    client, hub, monkeypatch
-):
-    monkeypatch.setattr(HubListing, "PATHS", 50)
-    hub.commit(
-        NEW, {f"d{d}/{i:03}.txt": b"x" for d in range(20) for i in range(60)}, "main"
-    )
-    hub.page_size = 50
-    held, release = threading.Event(), threading.Event()
-    tree = hub._tree
-
-    def first_held(*args, **kwargs):
-        if not held.is_set():
-            held.set()
-            release.wait(5)
-        return tree(*args, **kwargs)
-
-    hub._tree = first_held
-
-    async def cancel_during_first_request():
-        task = asyncio.create_task(anext(aiter(client.scandir("org/repo"))))
-        await asyncio.to_thread(held.wait, 5)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    sync(get_loop(), cancel_during_first_request)
-    release.set()
-    time.sleep(0.5)  # a listing still running would page on meanwhile
-
-    assert _tree_requests(hub) <= 2
-
-
-def test_a_late_413_keeps_the_smaller_learned_size(client, hub):
-    hub.commit(NEW, {f"f{i:03}": b"x" for i in range(200)}, "main")
-    fs = client.fs.sync_fs
-    listing = HubListing(fs._api, parse_hf_uri("hf://datasets/org/repo"))
-    [files] = listing.batches()
-    sizes: list[int] = []
-
-    def limit(request):
-        if (paths := _paths_info(request)) is None:
-            return None
-        sizes.append(len(paths))
-        if len(paths) > 50:
-            listing.paths = 50  # another request learned it meanwhile
-            return hub.http.Response(413)
-        return None
-
-    hub.intercept = limit
-
-    assert len(listing.expand(files)) == 200
-    assert sizes == [200, 50, 50, 50, 50]  # not 100 after the late 413
-
-
 def test_a_413_halves_the_paths_sent(client, hub):
     hub.commit(NEW, {f"f{i:03}": b"x" for i in range(200)}, "main")
     sizes: list[int] = []
@@ -899,35 +852,6 @@ def test_a_413_halves_the_paths_sent(client, hub):
 
     assert len([row for page in _listing(client, "org/repo") for row in page]) == 200
     assert sizes == [200, 100, 100]
-
-
-def test_a_cancelled_listing_starts_no_new_paths_info(client, hub):
-    hub.commit(NEW, {f"f{i:03}": b"x" for i in range(200)}, "main")
-    held, release = threading.Event(), threading.Event()
-    sizes: list[int] = []
-
-    def too_large(request):
-        if (paths := _paths_info(request)) is None:
-            return None
-        sizes.append(len(paths))
-        held.set()
-        release.wait(5)
-        return hub.http.Response(413)
-
-    hub.intercept = too_large
-
-    async def cancel_during_paths_info():
-        task = asyncio.create_task(anext(aiter(client.scandir("org/repo"))))
-        await asyncio.to_thread(held.wait, 5)
-        task.cancel()
-        await asyncio.sleep(0.2)  # the cancellation reaches the listing
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
-
-    sync(get_loop(), cancel_during_paths_info)
-    time.sleep(0.3)  # a listing still running would send a smaller batch meanwhile
-
-    assert sizes == [200]
 
 
 def test_a_nested_listing_lists_the_repository(client, hub):

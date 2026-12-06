@@ -72,7 +72,7 @@ class HfClient(Client):
     PREFIX = "hf://"
     protocol = "hf"
     CREDENTIAL_KEYS = frozenset({"token"})
-    EXPAND_REQUESTS = 8  # paths-info requests in flight
+    EXPAND_REQUESTS = 4  # paths-info requests in flight
 
     @classproperty
     def FS_CLASS(cls):  # noqa: N802, N805
@@ -103,11 +103,9 @@ class HfClient(Client):
     ) -> None:
         from huggingface_hub.errors import (
             BucketNotFoundError,
-            EntryNotFoundError,
             RepositoryNotFoundError,
             RevisionNotFoundError,
         )
-        from huggingface_hub.hf_file_system import _raise_file_not_found
         from huggingface_hub.utils import parse_hf_uri
 
         from .hf_file_system import HubListing
@@ -118,19 +116,17 @@ class HfClient(Client):
         sub = f"{uri.path_in_repo}/" if uri.path_in_repo else ""
         base = f"{prefix}/" if prefix else ""
         fs = self.fs.sync_fs
-        listing = HubListing(fs._api, uri)
+        listing = HubListing(fs, uri)
         batches = listing.batches()
         try:
             batch = await asyncio.to_thread(next, batches, None)
-        except EntryNotFoundError:  # the path is a repository file, or nothing
-            batch = None
         except (
             BucketNotFoundError,
             RepositoryNotFoundError,
             RevisionNotFoundError,
         ) as e:
-            _raise_file_not_found(path, e)
-        if batch is None:
+            raise FileNotFoundError(f"{path} ({type(e).__name__})") from e
+        if batch is None:  # the path is a repository file, or nothing
             if uri.path_in_repo:
                 try:
                     await asyncio.to_thread(fs.info, path, refresh=True)  # a file
@@ -159,7 +155,6 @@ class HfClient(Client):
                 while pending:
                     await put(await pending.popleft())
             finally:
-                listing.closed = True
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)

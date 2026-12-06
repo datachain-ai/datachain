@@ -2,19 +2,20 @@
 
 from collections.abc import Iterator
 from dataclasses import replace
-from itertools import islice
+from itertools import chain, islice
 from typing import Any, Literal
 from urllib.parse import quote
 
 from huggingface_hub import BucketFile, HfApi, HfFileSystem, RepoFile
 from huggingface_hub.constants import DEFAULT_REVISION
-from huggingface_hub.errors import HfHubHTTPError
+from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedBucketPath,
     HfFileSystemResolvedRepositoryPath,
 )
 from huggingface_hub.utils import (
     HfUri,
+    build_hf_headers,
     hf_raise_for_status,
     http_backoff,
     parse_hf_uri,
@@ -70,14 +71,12 @@ class HubListing:
     metadata: a repository lists its plain tree at one commit and expands up to
     ``PATHS`` files a request; a bucket lists them complete."""
 
-    PATHS = 500  # a paths-info request takes 1000 form fields
+    PATHS = 999  # the Hub takes up to 999 paths and 1 MiB a request
 
-    def __init__(self, api: HfApi, uri: HfUri) -> None:
-        self.api = api
+    def __init__(self, fs: HfFileSystem, uri: HfUri) -> None:
+        self.api = HfApi(endpoint=fs.endpoint, token=fs.token)
         self.uri = uri
         self.sha = ""
-        self.paths = self.PATHS
-        self.closed = False  # no new requests once set
 
     def batches(self) -> Iterator[list[RepoFile | BucketFile]]:
         uri = self.uri
@@ -104,35 +103,37 @@ class HubListing:
                     repo_type=uri.type,
                 )
             )
-        files = (e for e in tree if isinstance(e, RepoFile | BucketFile))
-        while not self.closed and (batch := list(islice(files, self.paths))):
+        try:
+            first = next(tree)
+        except (EntryNotFoundError, StopIteration):  # a file, nothing, or empty
+            return
+        entries = chain([first], tree)
+        files = (e for e in entries if isinstance(e, RepoFile | BucketFile))
+        while batch := list(islice(files, self.PATHS)):
             yield batch
 
     def expand(self, files: list[RepoFile | BucketFile]) -> list[RepoFile | BucketFile]:
         """The files with their last commits."""
         if self.uri.is_bucket:
             return files
-        expanded: list[RepoFile | BucketFile] = []
-        while files and not self.closed:
-            n = self.paths  # other threads lower it
-            batch, rest = files[:n], files[n:]
-            try:
-                expanded += self._paths_info(batch)
-            except HfHubHTTPError as e:
-                if e.response.status_code != 413 or len(batch) == 1:
-                    raise
-                # the Hub takes fewer paths a request
-                self.paths = min(self.paths, len(batch) // 2)
-                continue
-            files = rest
-        return expanded
+        try:
+            return self._paths_info(files)
+        except HfHubHTTPError as e:
+            if e.response.status_code != 413 or len(files) == 1:
+                raise
+        half = len(files) // 2  # long paths: over 1 MiB
+        return self.expand(files[:half]) + self.expand(files[half:])
 
-    def _paths_info(self, files: list[RepoFile | BucketFile]) -> list[RepoFile]:
+    def _paths_info(
+        self, files: list[RepoFile | BucketFile]
+    ) -> list[RepoFile | BucketFile]:
         paths = [f.path for f in files]
         reply = self._request(
             "POST", f"paths-info/{self.sha}", data={"paths": paths, "expand": True}
         )
-        expanded = [RepoFile(**e) for e in reply if e.get("type") == "file"]
+        expanded: list[RepoFile | BucketFile] = [
+            RepoFile(**e) for e in reply if e.get("type") == "file"
+        ]
         if sorted(e.path for e in expanded) != sorted(paths):
             raise RuntimeError(
                 f"paths-info of {self.uri.id}@{self.sha} does not name the "
@@ -145,7 +146,7 @@ class HubListing:
         response = http_backoff(
             method,
             f"{self.api.endpoint}/api/{self.uri.type}s/{self.uri.id}/{endpoint}",
-            headers=self.api._build_hf_headers(),
+            headers=build_hf_headers(token=self.api.token),
             **kwargs,
         )
         hf_raise_for_status(response)
