@@ -4,6 +4,7 @@ from unittest.mock import Mock, mock_open, patch
 
 import pytest
 
+import datachain as dc
 from datachain.cache import Cache
 from datachain.client.fsspec import Client
 from datachain.client.http import HTTPClient, HTTPSClient
@@ -41,7 +42,7 @@ def test_from_name_with_https():
     cache = Mock(spec=Cache)
     client = HTTPSClient.from_name("https://example.com/path", cache, {})
     assert client.protocol == "https"
-    assert client.name == "example.com/path"
+    assert client.uri == "https://example.com/path"
     assert client.PREFIX == "https://"
 
 
@@ -49,7 +50,7 @@ def test_from_name_with_http():
     cache = Mock(spec=Cache)
     client = HTTPClient.from_name("http://example.com/path", cache, {})
     assert client.protocol == "http"
-    assert client.name == "example.com/path"
+    assert client.uri == "http://example.com/path"
     assert client.PREFIX == "http://"
 
 
@@ -58,6 +59,57 @@ def test_get_uri_http():
     client = HTTPClient("example.com:8080", {}, cache)
 
     assert client.get_uri("file.txt") == "http://example.com:8080/file.txt"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://files.example.com/v1.0/model.bin",
+        "https://files.example.com/mirror.example.org/model.bin",
+        "https://localhost:8443/data/file.txt",
+        "http://127.0.0.1:8000/v1.0/file%20name.txt;rev=2?token=a%2Fb#part",
+    ],
+)
+def test_get_uri_after_parse_url_returns_the_url(url):
+    cache = Mock(spec=Cache)
+    source, path = Client.parse_url(url)
+    from_source = Client.get_implementation(url).from_source(source, cache)
+
+    assert Client.get_client(url, cache).get_uri(path) == url
+    assert from_source.get_uri(path) == url
+
+
+@pytest.mark.parametrize(
+    ("client_class", "source", "path"),
+    [
+        (HTTPClient, "http://", "localhost:8443/v1.0/file.txt"),
+        (HTTPSClient, "https://", "example.com//file.txt"),
+        (HTTPSClient, "https://", "example.com?a=1/b=2"),
+        (HTTPSClient, "https://example.com/reports", "?format=csv"),
+        (HTTPSClient, "https://example.com/reports", "#latest"),
+        (HTTPSClient, "https://example.com/reports/", "daily.csv"),
+        (HTTPSClient, "https://example.com", "data/a+b:c@d=e,f;g!h$i&j'k(l)*"),
+        (HTTPClient, "https://example.com", "file.csv"),
+        (HTTPClient, "https://", "[::1]:8443/v1.0/file.txt"),
+    ],
+)
+def test_get_uri_returns_the_url_that_file_read_opens(client_class, source, path):
+    client = client_class.from_source(source, Mock(spec=Cache))
+
+    assert client.get_uri(path) == File(source=source, path=path).get_fs_path()
+
+
+def test_read_storage_of_url_with_port_and_dotted_dir_reads_the_file(
+    http_server, tmp_path, test_session
+):
+    (tmp_path / "v1.0").mkdir()
+    (tmp_path / "v1.0" / "file.txt").write_bytes(b"content")
+    url = f"{http_server.replace('127.0.0.1', 'localhost')}/v1.0/file.txt"
+
+    (file,) = dc.read_storage(url, session=test_session).to_values("file")
+
+    assert file.size == len(b"content")
+    assert file.read() == b"content"
 
 
 def test_upload_raises_not_implemented():
