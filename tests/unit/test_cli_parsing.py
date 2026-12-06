@@ -3,7 +3,7 @@ from argparse import ArgumentTypeError
 
 import pytest
 
-from datachain.cli import get_logging_level, get_parser
+from datachain.cli import get_logging_level, get_parser, main
 from datachain.cli.parser.utils import CustomArgumentParser as ArgumentParser
 from datachain.cli.parser.utils import find_columns_type
 from datachain.cli.utils import CommaSeparatedArgs, determine_flavors
@@ -77,7 +77,7 @@ def test_bucket_status_parser():
     parser = get_parser()
     args = parser.parse_args(("bucket", "status", "s3://my-bucket/"))
     assert args.command == "bucket"
-    assert args.bucket_cmd == "status"
+    assert args.cmd == "status"
     assert args.uri == "s3://my-bucket/"
 
 
@@ -88,13 +88,6 @@ def test_bucket_status_account_name():
     )
     assert args.account_name == "myaccount"
     assert args.uri == "az://my-container/"
-
-
-def test_bucket_no_subcommand():
-    parser = get_parser()
-    args = parser.parse_args(("bucket",))
-    assert args.command == "bucket"
-    assert args.bucket_cmd is None
 
 
 def test_ls_flavor_defaults():
@@ -162,3 +155,28 @@ def test_dataset_help_lists_subcommands(capsys, monkeypatch):
         if line.startswith("    ")
     }
     assert {"pull", "edit", "ls", "describe", "rm"} <= listed
+
+
+@pytest.mark.parametrize(
+    "command,subcommand",
+    [
+        ("dataset", "pull"),
+        ("ds", "pull"),
+        ("bucket", "status"),
+        ("skill", "install"),
+        ("job", "run"),
+        ("pipeline", "create"),
+        ("auth", "login"),
+    ],
+)
+def test_group_without_subcommand_prints_group_help(
+    capsys, monkeypatch, tmp_path, command, subcommand
+):
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.chdir(tmp_path)
+    assert main([command]) == 1
+    err = capsys.readouterr().err
+    listed = {line.split()[0] for line in err.splitlines() if line.startswith("    ")}
+    assert "Available Commands:" in err
+    assert subcommand in listed
+    assert list(tmp_path.iterdir()) == []

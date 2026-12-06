@@ -3,7 +3,7 @@ from datachain.cli.commands.skill import (
     SKILLS,
     TARGET_LAYOUT,
 )
-from datachain.cli.parser.utils import CustomHelpFormatter
+from datachain.cli.parser.utils import CustomHelpFormatter, add_subcommands
 
 
 def add_skill_parser(subparsers, parent_parser) -> None:
@@ -16,10 +16,7 @@ def add_skill_parser(subparsers, parent_parser) -> None:
         help=skill_help,
         formatter_class=CustomHelpFormatter,
     )
-    skill_subparser = skill_parser.add_subparsers(
-        dest="skill_cmd",
-        help="Use `datachain skill CMD --help` to display command-specific help",
-    )
+    skill_subparser = add_subcommands(skill_parser)
 
     install_help = "Install DataChain skills into an AI coding tool"
     install_description = (

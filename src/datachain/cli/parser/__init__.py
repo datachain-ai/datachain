@@ -15,6 +15,7 @@ from .utils import (
     add_anon_arg,
     add_show_args,
     add_sources_arg,
+    add_subcommands,
     add_update_arg,
     find_columns_type,
 )
@@ -150,11 +151,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         formatter_class=CustomHelpFormatter,
     )
     add_anon_arg(datasets_parser)
-    datasets_subparser = datasets_parser.add_subparsers(
-        dest="datasets_cmd",
-        required=True,
-        help="Use `datachain dataset CMD --help` to display command-specific help",
-    )
+    datasets_subparser = add_subcommands(datasets_parser)
 
     parse_pull = datasets_subparser.add_parser(
         "pull",
@@ -540,10 +537,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         description="Commands for cloud storage buckets.",
         formatter_class=CustomHelpFormatter,
     )
-    bucket_subparsers = parse_bucket.add_subparsers(
-        dest="bucket_cmd",
-        help="Use `datachain bucket CMD --help` for command-specific help",
-    )
+    bucket_subparsers = add_subcommands(parse_bucket)
 
     parse_bucket_status = bucket_subparsers.add_parser(
         "status",
@@ -551,6 +545,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         description=(
             "Check existence and access level of a bucket without listing objects."
         ),
+        help="Check that a bucket exists and how it can be accessed",
         formatter_class=CustomHelpFormatter,
     )
     parse_bucket_status.add_argument(
