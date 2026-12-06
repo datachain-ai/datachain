@@ -453,12 +453,12 @@ def test_a_revision_gone_after_a_read_asks_for_a_new_listing(client, hub):
         assert stream.read() == b"old!"
     del hub.commits[OLD]
 
-    for read in (client.put_in_cache, partial(_read, client)):
+    for read in (client.put_in_cache, partial(_read_all, client)):
         with pytest.raises(FileNotFoundError, match="not available at revision"):
             read(file)
 
 
-def _read(client, file):
+def _read_all(client, file):
     with client.open_object(file, use_cache=False) as stream:
         return stream.read()
 
