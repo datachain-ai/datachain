@@ -25,12 +25,12 @@ class CustomArgumentParser(ArgumentParser):
 
     def add_subparsers(self, **kwargs):
         # main() walks these to print the help of a command run without a subcommand.
-        self.subcommands = super().add_subparsers(
-            title="Available Commands",
-            metavar="COMMAND",
-            help=f"Use `{self.prog} COMMAND --help` for command-specific help",
-            **kwargs,
+        kwargs.setdefault("title", "Available Commands")
+        kwargs.setdefault("metavar", "COMMAND")
+        kwargs.setdefault(
+            "help", f"Use `{self.prog} COMMAND --help` for command-specific help"
         )
+        self.subcommands = super().add_subparsers(**kwargs)
         return self.subcommands
 
 

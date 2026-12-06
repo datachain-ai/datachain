@@ -1,4 +1,6 @@
 import logging
+import os
+import sys
 from argparse import ArgumentTypeError
 
 import pytest
@@ -144,17 +146,25 @@ def test_dataset_describe_parser():
         get_parser().parse_args(("dataset", "describe", "labels", "--version", "1.0.0"))
 
 
-def test_dataset_help_lists_subcommands(capsys, monkeypatch):
+@pytest.mark.parametrize(
+    "command,subcommands",
+    [
+        ("dataset", {"pull", "edit", "ls", "describe", "rm"}),
+        ("", {"dataset", "bucket"}),
+        ("bucket", {"status"}),
+    ],
+)
+def test_help_lists_subcommands(capsys, monkeypatch, command, subcommands):
     monkeypatch.setenv("NO_COLOR", "1")
     with pytest.raises(SystemExit) as exc:
-        get_parser().parse_args(["dataset", "--help"])
+        get_parser().parse_args([*command.split(), "--help"])
     assert exc.value.code == 0
     listed = {
         line.split()[0]
         for line in capsys.readouterr().out.splitlines()
         if line.startswith("    ")
     }
-    assert {"pull", "edit", "ls", "describe", "rm"} <= listed
+    assert subcommands <= listed
 
 
 @pytest.mark.parametrize(
@@ -167,11 +177,32 @@ def test_command_without_subcommand_prints_its_help(
     args = command.split()
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         main([*args, "--help"])
+    assert exc.value.code == 0
     help_output = capsys.readouterr()
     assert main(args) == 1
     output = capsys.readouterr()
     assert (help_output.err, output.out) == ("", "")
     assert output.err == help_output.out
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="needs a pseudo-terminal")
+def test_command_without_subcommand_keeps_help_uncolored_when_only_stdout_is_a_terminal(
+    capsys, monkeypatch
+):
+    for name in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    master, slave = os.openpty()
+    with (
+        os.fdopen(master, "rb", buffering=0),
+        open(slave, "w") as terminal,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(sys, "stdout", terminal)
+        assert main(["bucket"]) == 1
+    err = capsys.readouterr().err
+    assert "Available Commands:" in err
+    assert "\x1b[" not in err

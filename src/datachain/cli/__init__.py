@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import sys
@@ -70,19 +71,20 @@ def main(argv: list[str] | None = None) -> int:
     # Required for Windows multiprocessing support
     freeze_support()
 
-    datachain_parser = get_parser()
-    args = datachain_parser.parse_args(argv)
+    parser = get_parser()
+    args = parser.parse_args(argv)
 
     if args.command == "internal-run-udf":
         return handle_udf()
     if args.command == "internal-run-udf-worker":
         return handle_udf_runner()
 
-    parser = datachain_parser
     while subcommands := getattr(parser, "subcommands", None):
         name = getattr(args, subcommands.dest)
         if name is None:
-            parser.print_help(sys.stderr)
+            # Python 3.14 argparse picks colors by stdout, so point stdout at stderr.
+            with contextlib.redirect_stdout(sys.stderr):
+                parser.print_help()
             return 1
         parser = subcommands.choices[name]
 
