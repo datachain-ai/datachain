@@ -453,8 +453,24 @@ def test_a_revision_gone_after_a_read_asks_for_a_new_listing(client, hub):
         assert stream.read() == b"old!"
     del hub.commits[OLD]
 
-    with pytest.raises(FileNotFoundError, match="not available at revision"):
-        client.put_in_cache(file)
+    for read in (client.put_in_cache, partial(_read, client)):
+        with pytest.raises(FileNotFoundError, match="not available at revision"):
+            read(file)
+
+
+def _read(client, file):
+    with client.open_object(file, use_cache=False) as stream:
+        return stream.read()
+
+
+@pytest.mark.parametrize("version", ["", "main"])
+def test_a_file_at_a_branch_is_read_past_its_listed_size(client, hub, version):
+    file = File(source=client.uri, path="org/repo/a.txt", size=1, version=version)
+
+    client.put_in_cache(file)
+
+    with client.open_object(file) as stream:
+        assert stream.read() == b"newer!"
 
 
 def test_a_relisting_reads_the_hubs_current_tree(client, hub):

@@ -10,7 +10,11 @@ from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedRepositoryPath,
     HfFileSystemStreamFile,
 )
-from huggingface_hub.utils import EntryNotFoundError, parse_hf_uri
+from huggingface_hub.utils import (
+    EntryNotFoundError,
+    RevisionNotFoundError,
+    parse_hf_uri,
+)
 
 
 def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
@@ -27,6 +31,15 @@ def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
     )
 
 
+def _gone(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> OSError:
+    """A read of a file whose path or commit is gone; a known size skips the
+    lookup that would say so on open."""
+    from .hf import _unavailable
+
+    revision = getattr(file_obj.resolved_path, "revision", None)
+    return _unavailable(FileNotFoundError(file_obj.path), file_obj.path, revision)
+
+
 class _PinnedFile(HfFileSystemFile):
     def url(self) -> str:
         return _file_url(self)
@@ -34,8 +47,8 @@ class _PinnedFile(HfFileSystemFile):
     def _fetch_range(self, start: int, end: int) -> bytes:
         try:
             return super()._fetch_range(start, end)
-        except EntryNotFoundError as e:  # a known size skips the lookup
-            raise FileNotFoundError(self.path) from e
+        except (EntryNotFoundError, RevisionNotFoundError) as e:
+            raise _gone(self) from e
 
 
 class _PinnedStreamFile(HfFileSystemStreamFile):
@@ -60,8 +73,8 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
     def _open_connection(self):
         try:
             super()._open_connection()
-        except EntryNotFoundError as e:  # a known size skips the lookup
-            raise FileNotFoundError(self.path) from e
+        except (EntryNotFoundError, RevisionNotFoundError) as e:
+            raise _gone(self) from e
         self._take_size()
         if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
             # a full body on resume: skip what was read
