@@ -13,7 +13,12 @@ from huggingface_hub.hf_file_system import (
     HfFileSystemResolvedRepositoryPath,
     HfFileSystemStreamFile,
 )
-from huggingface_hub.utils import EntryNotFoundError, get_session, parse_hf_uri
+from huggingface_hub.utils import (
+    EntryNotFoundError,
+    RevisionNotFoundError,
+    get_session,
+    parse_hf_uri,
+)
 
 
 def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
@@ -28,6 +33,15 @@ def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
         revision=resolved.revision,
         endpoint=file_obj.fs.endpoint,
     )
+
+
+def _gone(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> OSError:
+    """A read of a file whose path or commit is gone; a known size skips the
+    lookup that would say so on open."""
+    from .hf import _unavailable
+
+    revision = getattr(file_obj.resolved_path, "revision", None)
+    return _unavailable(FileNotFoundError(file_obj.path), file_obj.path, revision)
 
 
 class _PinnedStreamFile(HfFileSystemStreamFile):
@@ -52,8 +66,8 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
     def _open_connection(self):
         try:
             super()._open_connection()
-        except EntryNotFoundError as e:  # a known size skips the lookup
-            raise FileNotFoundError(self.path) from e
+        except (EntryNotFoundError, RevisionNotFoundError) as e:
+            raise _gone(self) from e
         self._take_size()
         if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
             # a full body on resume: skip what was read
@@ -121,8 +135,8 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
         r = self._request_range(url, start, end)
         try:
             hf_file_system.hf_raise_for_status(r)
-        except EntryNotFoundError as e:  # a known size skips the lookup
-            raise FileNotFoundError(self.path) from e
+        except (EntryNotFoundError, RevisionNotFoundError) as e:
+            raise _gone(self) from e
         final = str(r.url)
         session = get_session()
         if (
