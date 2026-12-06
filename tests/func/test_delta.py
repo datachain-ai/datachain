@@ -1375,6 +1375,57 @@ def test_delta_allows_changing_a_source_field_after_preserving_its_key(test_sess
     assert result.to_list("source_path", "file.path") == [("a", "out/a")]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda chain: chain.mutate(file__path="out/a"),
+        lambda chain: chain.mutate(file=C("out")),
+        lambda chain: chain.mutate(source_path=C("file.path")).mutate(
+            file__path="out/a"
+        ),
+    ],
+    ids=["field", "signal", "after_copy"],
+)
+def test_delta_rejects_copying_the_key_after_changing_its_source(test_session, change):
+    dc.read_values(
+        file=[File(path="a")], out=[File(path="out/a")], session=test_session
+    ).save("changed_source")
+    chain = dc.read_dataset(
+        "changed_source",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="source_path",
+        session=test_session,
+    )
+
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        change(chain).mutate(source_path=C("file.path"))
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda chain: chain.map(source_path=lambda file: file.path.upper()),
+        lambda chain: chain.batch_map(
+            source_path=lambda file: [f.path.upper() for f in file], batch=2
+        ),
+    ],
+    ids=["map", "batch_map"],
+)
+def test_delta_rejects_a_udf_that_writes_the_result_key(test_session, write):
+    dc.read_values(file=[File(path="a")], session=test_session).save("udf_source")
+    chain = dc.read_dataset(
+        "udf_source",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="source_path",
+        session=test_session,
+    )
+
+    with pytest.raises(DataChainParamsError, match="change delta key 'source_path'"):
+        write(chain)
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_delta_gen_keeps_keys_in_file_rows(test_session, changed):
     def generate(file):

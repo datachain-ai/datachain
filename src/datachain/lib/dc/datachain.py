@@ -1314,6 +1314,9 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
+        self._check_delta_key_mutation(
+            f"{method}()", dict.fromkeys(udf_obj.output.values)
+        )
 
         sys_schema = SignalSchema({"sys": Sys})
         return self._evolve(
@@ -2100,10 +2103,14 @@ class DataChain:
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
         protected: dict[str, set[str]] = {}
+        columns = self.signals_schema.db_signals()
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
-                path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
+                path, source = map(ColumnMeta.to_db_name, (result_key, key))
+                protected.setdefault(path, {path})
+                if path not in columns:  # the source key is read-only until copied
+                    protected.setdefault(source, {source})
+                    protected[path].add(source)
         for name, value in kwargs.items():
             target = ColumnMeta.to_db_name(name)
             for key, sources in protected.items():
