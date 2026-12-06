@@ -3559,7 +3559,8 @@ class DataChain:
         schema = self.signals_schema
         ((name, anno),) = schema.resolve(signal).values.items()
         arms, _ = union_arms(anno)
-        if not any(inspect.isclass(a) and issubclass(a, File) for a in arms):
+        types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
+        if not types:
             inner = [s for s in schema.get_signals(File) if s.startswith(f"{name}.")]
             use = " or ".join(f"signal='{s}'" for s in inner)
             raise DataChainParamsError(
@@ -3567,8 +3568,8 @@ class DataChain:
             )
 
         chain = self.persist()
-        # the signal itself or its File types; a type's columns are empty in other rows
-        at = [s for s in schema.get_signals(File) if name in (s, s.rpartition(".")[0])]
+        # a union keeps each type under its name; its columns are empty in other rows
+        at = [f"{name}.{arm_selector(t)}" for t in types] if len(arms) > 1 else [name]
         paths = [schema.column(f"{s}.path") for s in at]
         path = sqlalchemy.func.coalesce(*paths) if len(paths) > 1 else paths[0]
         files = chain.filter(path.isnot(None))
