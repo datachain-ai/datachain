@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
+import gcsfs.core
 import pytest
 from aiohttp import web
 from dateutil.parser import isoparse
@@ -568,22 +569,43 @@ def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
 
 
 @pytest.mark.parametrize(
-    "size,length,checked",
+    "splits,concurrency,size,length,checked",
     [
-        (20 << 20, -1, False),
-        (10 << 20, -1, False),
-        ((10 << 20) - 1, -1, True),
-        (20 << 20, 10 << 20, False),
-        (20 << 20, 16, True),
+        (True, 4, 20 << 20, -1, False),
+        (True, 4, 10 << 20, -1, False),
+        (True, 4, (10 << 20) - 1, -1, True),
+        (True, 4, 20 << 20, 10 << 20, False),
+        (True, 4, 20 << 20, 16, True),
+        (True, 1, 20 << 20, -1, True),
+        (False, 4, 5 << 20, -1, False),
+        (False, 4, (5 << 20) - 1, -1, True),
+        (False, 4, 20 << 20, 5 << 20, False),
+        (False, 1, 20 << 20, -1, True),
     ],
 )
 def test_read_that_gcsfs_splits_into_parallel_ranges_is_left_to_it(
-    stub_client, size, length, checked
+    stub_client, monkeypatch, splits, concurrency, size, length, checked
 ):
+    monkeypatch.setattr(gcsfs.core, "DEFAULT_CONCURRENCY", concurrency)
+    if not splits:  # gcsfs < 2026.7.0
+        monkeypatch.setattr("datachain.client.gcs.split_range", None)
     file = _STUB_FILE.model_copy(update={"size": size, "version": ""})
     expected = _GZIPPED[:length] if length > 0 else _GZIPPED
 
     assert stub_client.read_checked(file, length) == (expected if checked else None)
+
+
+def test_cached_read_does_not_create_the_filesystem(tmp_path, mocker):
+    create_fs = mocker.patch.object(
+        GCSClient, "create_fs", side_effect=RuntimeError("no credentials")
+    )
+    client = GCSClient("b", {}, Cache(str(tmp_path / "c"), str(tmp_path / "t")))
+    file = _STUB_FILE.model_copy(update={"size": 4})
+    client.cache.store_data(file, b"data")
+    file._set_stream(mocker.Mock(get_client=lambda source: client))
+
+    assert file.read_bytes(2) == b"da"
+    create_fs.assert_not_called()
 
 
 @pytest.mark.skipif(

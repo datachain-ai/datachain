@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import aiohttp
 import pytest
 from botocore.exceptions import ClientError
+from fsspec.asyn import sync
 from PIL import Image
 from s3fs import S3FileSystem
 
@@ -526,6 +527,34 @@ def test_s3_unpinned_read_of_a_response_of_no_etag_checks_the_file_with_a_head(
         requests.clear()
         assert read(file) == expected
         assert [request[0] for request in requests] == ["GET", "HEAD"]
+
+
+@s3_only
+def test_s3_unpinned_read_of_a_response_of_no_etag_heads_on_one_connection(
+    cloud_type, version_aware, cloud_test_catalog, listed, requests, monkeypatch
+):
+    data = b"m" * (8 << 20)
+    file = listed("big", pinned=False, data=data)
+    config = {
+        **cloud_test_catalog.client_config,
+        "config_kwargs": {"max_pool_connections": 1},
+        "skip_instance_cache": True,
+    }
+    client = cloud_test_catalog.catalog.get_client(
+        cloud_test_catalog.src_uri, client_config=config
+    )
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        response = await call_s3(self, method, *args, **kwargs)
+        if method == "get_object":
+            del response["ETag"]
+        return response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+    assert sync(client.fs.loop, client._read_checked, file, -1, timeout=30) == data
+    assert [request[0] for request in requests] == ["GET", "HEAD"]
 
 
 @both

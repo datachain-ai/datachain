@@ -5,6 +5,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from urllib.parse import quote
 
+import gcsfs.core
 from fsspec.asyn import get_loop, sync
 from gcsfs import GCSFileSystem
 from gcsfs.retry import HttpError, retry_request, validate_response
@@ -14,6 +15,11 @@ from datachain.lib.file import File, FileRow
 from .fsspec import BucketStatus, RangeListedClient
 from .ranges import Keep, Page
 
+try:
+    from gcsfs.concurrency import split_range
+except ImportError:  # gcsfs < 2026.7.0
+    split_range = None  # type: ignore[assignment]
+
 if TYPE_CHECKING:
     from datachain.client.writeconfig import WriteConfig
 
@@ -21,6 +27,17 @@ if TYPE_CHECKING:
 GCSFileSystem.set_session = GCSFileSystem._set_session
 # Skip the GCE metadata check — it adds latency and hangs outside GCE.
 os.environ.setdefault("NO_GCE_CHECK", "true")
+
+
+def _gcsfs_splits(fs: GCSFileSystem, size: int) -> bool:
+    """Whether gcsfs reads ``size`` bytes in parallel ranged requests."""
+    chunk = getattr(fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 0)
+    concurrency = getattr(gcsfs.core, "DEFAULT_CONCURRENCY", 1)
+    if not chunk or concurrency <= 1:
+        return False
+    if split_range is None:  # gcsfs < 2026.7.0 splits a range of one chunk
+        return size >= chunk
+    return len(split_range(size, concurrency, chunk)) > 1
 
 
 class GCSClient(RangeListedClient):
@@ -236,13 +253,11 @@ class GCSClient(RangeListedClient):
                 unknown[bucket] = monotonic() + 300
         return bucket_type.name == "ZONAL_HIERARCHICAL"
 
-    def read_checked(self, file: File, length: int = -1) -> bytes | None:
-        # gcsfs reads a range of two of its chunks or more in parallel requests
-        chunk = getattr(self.fs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 0)
+    async def _read_checked(self, file: File, length: int) -> bytes | None:
         size = length if 0 < length < file.size else file.size
-        if chunk and size >= 2 * chunk:
-            return None
-        return super().read_checked(file, length)
+        if _gcsfs_splits(self.fs, size):
+            return None  # a read for the parallel requests of gcsfs
+        return await super()._read_checked(file, length)
 
     async def _checked_fetch(self, file: File, sized: bool):
         fs = self.fs

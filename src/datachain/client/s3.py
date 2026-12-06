@@ -29,6 +29,8 @@ from .fsspec import BucketStatus, RangeListedClient
 from .ranges import PROCESS_LIST_WORKERS, Keep, Page
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from datachain.client.writeconfig import WriteConfig
 
 logger = logging.getLogger("datachain")
@@ -599,17 +601,26 @@ class ClientS3(RangeListedClient):
                 resp = await fs._call_s3(
                     "get_object", Bucket=bucket, Key=key, **kwargs, **span
                 )
+                read: Callable[[], Awaitable[bytes]] = resp["Body"].read
                 try:
                     etag = resp.get("ETag", "")
                     if not pinned and (not etag or etag.startswith("W/")):
-                        await self._check_unchanged(file)  # no etag to compare
+                        # no etag to compare: the HEAD needs the connection the
+                        # body holds until it is read
+                        body = await read()
+
+                        async def read_body() -> bytes:
+                            return body
+
+                        read = read_body
+                        await self._check_unchanged(file)
                         etag = file.etag
                     data = await self._checked_body(
                         file,
                         sized,
                         start,
                         end,
-                        resp["Body"].read,
+                        read,
                         resp["ResponseMetadata"]["HTTPStatusCode"],
                         resp.get("ContentRange"),
                         resp.get("ContentLength"),
