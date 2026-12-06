@@ -53,6 +53,7 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
+    union_arms,
     union_layout,
     unwrap_optional,
 )
@@ -3567,14 +3568,32 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
-        chain = self.persist()
-        count = chain.count()
+        schema = self.signals_schema
+        ((name, anno),) = schema.resolve(signal).values.items()
+        arms, _ = union_arms(anno)
+        types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
+        if not types:
+            inner = [s for s in schema.get_signals(File) if s.startswith(f"{name}.")]
+            use = " or ".join(f"signal='{s}'" for s in inner)
+            raise DataChainParamsError(
+                f"to_storage(): '{signal}' is not a file" + (use and f"; use {use}")
+            )
 
-        if placement == "filename":
-            path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-            named = chain._query.filter(C(path_col).isnot(None))
-            if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
-                raise ValueError("Files with the same name found")
+        chain = self.persist()
+        # a union keeps each type under its name; its columns are empty in other rows
+        at = [f"{name}.{arm_selector(t)}" for t in types] if len(arms) > 1 else [name]
+        paths = [schema.column(f"{s}.path") for s in at]
+        path = sqlalchemy.func.coalesce(*paths) if len(paths) > 1 else paths[0]
+        files = chain.filter(path.isnot(None))
+        count = files.count()
+        if not count and chain._query.filter(schema.present(signal)).count():
+            raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
+        if not count:
+            return
+        if placement == "filename" and (
+            files._query.distinct(pathfunc.name(path)).count() != count
+        ):
+            raise ValueError("Files with the same name found")
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
@@ -3595,7 +3614,7 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(chain.to_iter(signal)) as rows_iter:
+        with closing(files.to_iter(signal)) as rows_iter:
             file_exporter.run(
                 (rows[0] for rows in rows_iter),
                 progress_bar,
