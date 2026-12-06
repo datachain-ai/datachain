@@ -65,6 +65,7 @@ from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
     generate_merge_root_mapping,
+    tag_holds,
 )
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.progress import (
@@ -379,11 +380,9 @@ class QueryStep:
 
 def _key_present(columns: Any, presence: KeyPresence) -> ColumnElement:
     """Whether a key node holds a value, by ``SignalSchema.key_presence``."""
-    if presence is None:
-        return sa.true()
-    tag, arm = presence
-    is_set = columns[tag].is_not(None)
-    return is_set if arm is None else sa.and_(is_set, columns[tag] == arm)
+    return (
+        sa.true() if presence is None else tag_holds(columns[presence[0]], presence[1])
+    )
 
 
 @frozen

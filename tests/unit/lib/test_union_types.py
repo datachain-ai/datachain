@@ -28,7 +28,11 @@ from datachain.lib.data_model import (
     validate_chain_type,
 )
 from datachain.lib.dc import DatasetPrepareError
-from datachain.lib.signal_schema import SignalSchema, SignalSchemaWarning
+from datachain.lib.signal_schema import (
+    SignalResolvingError,
+    SignalSchema,
+    SignalSchemaWarning,
+)
 from datachain.lib.utils import DataChainParamsError
 from datachain.sql.types import Int64, String
 
@@ -454,6 +458,55 @@ def test_arm_name_wins_over_a_field_of_the_same_name():
     schema = SignalSchema({"v": Left | Right})
     assert schema.resolve_arm_path("v.Left.value") == "v.Left.value"
     assert schema.to_db_col("v.Left.value") == "v__Left__value"
+
+
+def test_arm_name_wins_over_a_field_of_that_name_in_another_arm():
+    class Leaf(DataModel):
+        value: int = 0
+
+    class Mid(DataModel):
+        child: Leaf
+
+    class Left(DataModel):
+        child: Leaf | int = 0
+
+    class Right(DataModel):
+        Left: Mid
+
+    schema = SignalSchema({"v": Left | Right})
+    assert schema.to_db_col("v.Left.child.value") == "v__Left__child__Leaf__value"
+
+
+def test_path_resolves_when_an_arm_its_field_and_an_inner_arm_share_a_name():
+    inner = type("Node", (DataModel,), {"__annotations__": {"value": int}})
+    outer = type("Node", (DataModel,), {"__annotations__": {"Node": inner | int}})
+    schema = SignalSchema({"v": outer | str})
+    assert schema.to_db_col("v.Node.Node.value") == "v__Node__Node__Node__value"
+
+
+def test_path_without_arm_names_resolves_under_twenty_nested_unions():
+    model = type("Deep0", (DataModel,), {"__annotations__": {"value": int}})
+    full = ["value"]
+    for depth in range(1, 20):
+        full = ["child", model.__name__, *full]
+        fields = {"__annotations__": {"child": model | str}}
+        model = type(f"Deep{depth}", (DataModel,), fields)
+    schema = SignalSchema({"v": model | str})
+    short = ".".join(["v", *["child"] * 19, "value"])
+    assert schema.to_db_col(short) == "__".join(["v", model.__name__, *full])
+
+
+def test_field_in_several_arms_is_ambiguous_and_names_each_full_path():
+    class Left(DataModel):
+        value: int = 0
+
+    class Right(DataModel):
+        value: int = 0
+
+    schema = SignalSchema({"v": Left | Right})
+    msg = r"ambiguous across union arms: v\.Left\.value, v\.Right\.value"
+    with pytest.raises(SignalResolvingError, match=msg):
+        schema.to_db_col("v.value")
 
 
 def test_same_named_arms_answer_false_instead_of_raising():

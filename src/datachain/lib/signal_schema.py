@@ -32,7 +32,7 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import and_, asc, cast, desc, nulls_last, or_
+from sqlalchemy import and_, asc, case, cast, desc, not_, nulls_last, or_, true
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -336,6 +336,21 @@ class SignalReader(NamedTuple):
 def _tag_col(prefix: str) -> str:
     """DB name of the ``_type_tag`` discriminator under ``prefix``."""
     return f"{prefix}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+
+
+class Tag(NamedTuple):
+    """A ``_type_tag`` a value depends on: the union or Optional model ``node`` (DB
+    name), its tag ``column``, and the ``arm`` holding the value (None: any value)."""
+
+    node: str
+    column: str
+    arm: str | None
+    layout: "UnionLayout"
+
+
+def tag_holds(tag: Any, arm: str | None) -> Any:
+    """SQL: the tag column ``tag`` is set, and names ``arm`` when one is given."""
+    return tag.is_not(None) if arm is None else and_(tag.is_not(None), tag == arm)
 
 
 # Whether a key node holds a value: its ``(tag, arm)`` discriminator is set (arm
@@ -1341,21 +1356,51 @@ class SignalSchema:
             if has_subtree and (layout := union_layout(type_)) is not None
         }
 
-    def _tagged_ancestors(self, db_col: str) -> "Iterator[tuple[str, UnionLayout]]":
-        """``(db_prefix, layout)`` for each ancestor of ``db_col`` (and itself) that is
-        a tagged-union node, innermost (longest prefix) first."""
-        parts = db_col.split(DEFAULT_DELIMITER)
-        for i in range(len(parts), 0, -1):
-            prefix = DEFAULT_DELIMITER.join(parts[:i])
-            if (layout := self._tagged_db_cols.get(prefix)) is not None:
-                yield prefix, layout
+    @cached_property
+    def _tags(self) -> dict[str, tuple[Tag, ...]]:
+        return {}
 
-    def type_tag_column(self, db_col: str) -> str | None:
-        """DB name of the ``_type_tag`` discriminator when ``db_col`` is itself a
-        tagged-union node (``Optional[DataModel]`` or a multi-arm union), else None."""
-        if db_col in self._tagged_db_cols:
-            return _tag_col(db_col)
-        return None
+    def tags(self, db_col: str) -> tuple[Tag, ...]:
+        """The tags a row needs set to hold ``db_col``, outermost first: one for each
+        union or Optional model above it, and its own when it is one."""
+        if (tags := self._tags.get(db_col)) is None:
+            parts = db_col.split(DEFAULT_DELIMITER)
+            found = []
+            for i in range(1, len(parts) + 1):
+                node = DEFAULT_DELIMITER.join(parts[:i])
+                if (layout := self._tagged_db_cols.get(node)) is not None:
+                    inner = parts[i] if i < len(parts) else TYPE_TAG_FIELD
+                    arm = (
+                        inner if layout.use_slots and inner != TYPE_TAG_FIELD else None
+                    )
+                    found.append(Tag(node, _tag_col(node), arm, layout))
+            tags = self._tags[db_col] = tuple(found)
+        return tags
+
+    def present(self, path: str, table: Any = None) -> Any:
+        """SQL: the row's tags hold ``path``; a NULL optional scalar has no tag, so it
+        counts. ``table`` is the table or subquery to test, if not the dataset's."""
+        tags = self.tags(self.to_db_col(path))
+        return and_(
+            true(),
+            *(tag_holds(Column(t.column, _selectable=table), t.arm) for t in tags),
+        )
+
+    def column(self, path: str) -> Any:
+        """The typed SQL column of ``path``."""
+        name = self.to_db_col(path)
+        return Column(name, self._db_leaf_sql_type([name], self.get_column_type(name)))
+
+    def in_rows_holding(self, columns: dict, fields: Mapping[str, Any]) -> dict:
+        """``columns`` to write, where each of ``fields`` that sits in a union or
+        Optional model changes only in the rows that hold it. The other rows keep it
+        empty, so its tag alone tells whether a value is there."""
+        return columns | {
+            # the stored column comes first: the result takes its nullable type
+            name: case((not_(self.present(name)), self.column(name)), else_=value)
+            for name, value in columns.items()
+            if name in fields and C.is_nested(name) and self.enclosing_type_tag(name)
+        }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
         """Discriminator columns stored as a number: the layout written before arm
@@ -1371,73 +1416,56 @@ class SignalSchema:
         return legacy
 
     @cached_property
-    def _tagged_arm_cols(self) -> list[tuple[str, list[tuple[str, str]]]]:
-        """Per tagged node: its discriminator column, and each arm's column prefix
-        with the name its tag holds."""
+    def _tag_values(self) -> list[tuple[str, list[tuple[str, str]]]]:
+        """Per column under a tag: the tag columns above it, each with the value it
+        has in a row where the column holds a value."""
+        cols: list[str] = self.db_signals() if self._tagged_db_cols else []  # type: ignore[assignment]
         return [
             (
-                _tag_col(prefix),
+                col,
                 [
-                    (
-                        f"{prefix}{DEFAULT_DELIMITER}{arm_selector(arm)}"
-                        if layout.use_slots
-                        else prefix,
-                        arm_selector(arm),
-                    )
-                    for arm in layout.arms
+                    (t.column, t.arm or arm_selector(t.layout.arms[0]))
+                    for t in self.tags(col)
                 ],
             )
-            for prefix, layout in self._tagged_db_cols.items()
+            for col in cols
+            if self.enclosing_type_tag(col)
         ]
 
     def infer_type_tags(self, flat: dict[str, Any]) -> None:
-        """Fill a pre-flattened record's missing ``_type_tag`` from the arm columns
+        """Fill a pre-flattened record's missing ``_type_tag`` from the columns
         carrying a value: ``to_records()`` hides it, so a round trip rebuilds it."""
-        for tag_col, arms in self._tagged_arm_cols:
-            if tag_col in flat:
-                continue
-            for arm_col, name in arms:
-                if any(
-                    value is not None
-                    and col != tag_col
-                    and (col == arm_col or col.startswith(arm_col + DEFAULT_DELIMITER))
-                    for col, value in flat.items()
-                ):
-                    flat[tag_col] = name
-                    break
+        for col, tags in self._tag_values:
+            if flat.get(col) is not None:
+                for tag, arm in tags:
+                    flat.setdefault(tag, arm)
 
     def enclosing_type_tag(self, db_col: str) -> str | None:
         """DB name of the ``_type_tag`` discriminator for the closest tagged-union
         ancestor of leaf ``db_col``, or None when ``db_col`` is not such a leaf (or is
         itself a discriminator).
         """
-        for prefix, _ in self._tagged_ancestors(db_col):
-            sentinel = _tag_col(prefix)
-            return None if sentinel == db_col else sentinel
-        return None
+        tags = self.tags(db_col)
+        return tags[-1].column if tags and tags[-1].column != db_col else None
 
     def tagged_parent(self, path: str) -> "tuple[str, UnionLayout, Any] | None":
         """The closest optional model or union holding ``path``, as its dotted name,
         its layout and the arm ``path`` is in; None when there is none. ``path`` is
         present only when that parent's ``_type_tag`` selects the arm."""
         db_col = ColumnMeta.to_db_name(path)
-        for prefix, layout in self._tagged_ancestors(db_col):
-            if prefix == db_col:
-                continue
-            parent = prefix.split(DEFAULT_DELIMITER)
-            arm = layout.arms[0]
-            if layout.use_slots:
-                name = db_col.split(DEFAULT_DELIMITER)[len(parent)]
-                arm = next(a for a in layout.arms if arm_selector(a) == name)
-            return ".".join(parent), layout, arm
-        return None
+        tags = [t for t in self.tags(db_col) if t.node != db_col]
+        if not tags:
+            return None
+        tag = tags[-1]
+        arm = next(a for a in tag.layout.arms if tag.arm in (None, arm_selector(a)))
+        return ".".join(tag.node.split(DEFAULT_DELIMITER)), tag.layout, arm
 
     def multiarm_union_root(self, col: str) -> str | None:
         """Dotted name of the outermost multi-arm union enclosing ``col``, else None. A
         union is atomic, so group_by/select must carry all its columns, not one arm."""
-        db_col = ColumnMeta.to_db_name(col)
-        slots = [p for p, layout in self._tagged_ancestors(db_col) if layout.use_slots]
-        return ".".join(slots[-1].split(DEFAULT_DELIMITER)) if slots else None
+        tags = self.tags(ColumnMeta.to_db_name(col))
+        roots = [t.node for t in tags if t.layout.use_slots]
+        return ".".join(roots[0].split(DEFAULT_DELIMITER)) if roots else None
 
     def key_columns(self, name: str) -> tuple[dict[str, str], set[str]]:
         """DB columns of key ``name`` by their path below it, and the paths of its
@@ -1462,15 +1490,8 @@ class SignalSchema:
         ``(tag, arm)`` when it names the union arm holding the node. None when it
         always does: a model under an absent parent still reads as a model."""
         root = self.to_db_col(name)
-        node = root + path
-        for prefix, layout in self._tagged_ancestors(node):
-            if len(prefix) < len(root):
-                break
-            if layout.use_slots and prefix != node:
-                arm = node[len(prefix) + len(DEFAULT_DELIMITER) :]
-                return _tag_col(prefix), arm.split(DEFAULT_DELIMITER)[0]
-            return _tag_col(prefix), None
-        return None
+        tags = [t for t in self.tags(root + path) if len(t.node) >= len(root)]
+        return (tags[-1].column, tags[-1].arm) if tags else None
 
     def reject_union_keys(self, method: str, *paths: str) -> None:
         """Raise when a diff key touches a multi-arm union: the comparison runs over
@@ -1483,73 +1504,36 @@ class SignalSchema:
                     " and never compare equal; key on another column",
                 )
 
-    @staticmethod
-    def _field_type(cur: DataType, name: str) -> "DataType | None":
-        """Annotation of model field ``name`` on ``cur`` (unwrapping Optional), or
-        None when ``cur`` is not a model or has no such field."""
-        fr = ModelStore.to_pydantic(unwrap_optional(cur)[0])
-        if fr is None or name not in fr.model_fields:
-            return None
-        return fr.model_fields[name].annotation  # type: ignore[return-value]
-
-    def _select_union_arm(
-        self, layout: "UnionLayout", segment: str
-    ) -> tuple[int | None, DataType | None, int]:
-        """The single arm ``segment`` selects, by arm type name (consumes it) or a
-        model field name (does not). An arm name wins; an ambiguous field raises.
-        Returns ``(index, arm, consumed)``; index None when nothing matches."""
-        # an arm name is exact and unique, so it wins over any field of that name
-        for idx, arm in enumerate(layout.arms):
-            if arm_selector(arm) == segment:
-                return idx, arm, 1
-        matches = [
-            (idx, arm, 0)
-            for idx, arm in enumerate(layout.arms)
-            if (fr := ModelStore.to_pydantic(arm)) is not None
-            and segment in fr.model_fields
+    def _full_paths(self, path: list[str], tree: dict, at: tuple = ()) -> list[str]:
+        """Full paths that ``path`` names below ``at``. It may leave out a union's arm
+        name, except where its next part names an arm of that union."""
+        if not path:
+            return [".".join(at)]
+        if path[0] in tree:
+            arms, path = [path[0]], path[1:]
+        else:
+            layout = self._tagged_db_cols.get(DEFAULT_DELIMITER.join(at))
+            union = layout is not None and layout.use_slots
+            arms = [arm for arm in tree if arm != TYPE_TAG_FIELD] if union else []
+        return [
+            full
+            for arm in arms
+            for full in self._full_paths(path, tree[arm][1] or {}, (*at, arm))
         ]
-        if len(matches) > 1:
-            names = ", ".join(arm_selector(arm) for _, arm, _ in matches)
-            raise SignalResolvingError(
-                [segment],
-                f"is ambiguous across union arms ({names}); reference it with a "
-                "type-qualified path like '<signal>.<ArmType>' or "
-                "'<signal>.<ArmType>.<field>'",
-            )
-        if matches:
-            return matches[0]
-        return None, None, 0
 
     def resolve_arm_path(self, path: str) -> str | None:
-        """Validate + normalize a readable arm path, e.g. ``block.name`` ->
-        ``block.Text.name`` (arms are stored under their type name). ``path`` may be
-        dotted or ``__``-joined. None when not a multi-arm union arm; raises on an
-        ambiguous field."""
+        """Full path for a readable one, e.g. ``block.name`` -> ``block.Text.name``
+        (arms are stored under their type name). ``path`` may be dotted or
+        ``__``-joined. None when not under a union arm; raises on a field several
+        arms have."""
         parts = path.split(".") if "." in path else path.split(DEFAULT_DELIMITER)
-        if len(parts) < 2 or parts[0] not in self.values:
-            return None
-        cur: DataType = self.values[parts[0]]
-        out = [parts[0]]
-        rewrote = False
-        i = 1
-        while i < len(parts):
-            layout = union_layout(cur)
-            if layout is not None and layout.use_slots:
-                idx, arm, consumed = self._select_union_arm(layout, parts[i])
-                if idx is None or arm is None:
-                    return None
-                cur = arm
-                out.append(arm_selector(arm))
-                rewrote = True
-                i += consumed
-            else:
-                nxt = self._field_type(cur, parts[i])
-                if nxt is None:
-                    return None
-                out.append(parts[i])
-                cur = nxt
-                i += 1
-        return ".".join(out) if rewrote else None
+        found = self._full_paths(parts, self.tree) if len(parts) > 1 else []
+        if len(found) > 1:
+            raise SignalResolvingError(
+                [path], f"is ambiguous across union arms: {', '.join(found)}"
+            )
+        arm = found and any(t.arm for t in self.tags(ColumnMeta.to_db_name(found[0])))
+        return found[0] if arm else None
 
     def to_db_col(self, name: str) -> str:
         """Readable signal/arm path -> DB column name, e.g. ``block.name`` ->
@@ -1559,30 +1543,20 @@ class SignalSchema:
     def multiarm_root_error(self, name: str) -> "DataChainColumnError | None":
         """Error for referencing a signal that has no single column — a multi-arm
         union or an Optional model — by its root name; None if ``name`` is fine."""
-        if "." in name:
-            name_path = name.split(".")
-        elif DEFAULT_DELIMITER in name:
-            name_path = name.split(DEFAULT_DELIMITER)
+        layout = self._tagged_db_cols.get(ColumnMeta.to_db_name(name))
+        if layout is None:
+            return None
+        if layout.use_slots:
+            hint = (
+                "a multi-arm Union signal has no single column; reference "
+                "a specific arm (e.g. C('col.int')) or a scalar key instead"
+            )
         else:
-            name_path = [name]
-        for path, type_, _, _ in self.get_flat_tree():
-            if path != name_path:
-                continue
-            layout = union_layout(type_)
-            if layout is None:
-                return None
-            if layout.use_slots:
-                hint = (
-                    "a multi-arm Union signal has no single column; reference "
-                    "a specific arm (e.g. C('col.int')) or a scalar key instead"
-                )
-            else:
-                hint = (
-                    "an Optional model signal has no single column; reference "
-                    "a nested field (e.g. C('addr.city')) or use func.isnone"
-                )
-            return DataChainColumnError(name, hint)
-        return None
+            hint = (
+                "an Optional model signal has no single column; reference "
+                "a nested field (e.g. C('addr.city')) or use func.isnone"
+            )
+        return DataChainColumnError(name, hint)
 
     def order_by_column(
         self, db_col: str, *, descending: bool = False
