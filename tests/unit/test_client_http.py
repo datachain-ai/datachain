@@ -1,12 +1,14 @@
+import os
 from datetime import UTC, datetime
 from unittest.mock import Mock, mock_open, patch
 
 import pytest
 
+import datachain as dc
 from datachain.cache import Cache
 from datachain.client.fsspec import Client
 from datachain.client.http import HTTPClient, HTTPSClient
-from datachain.lib.file import File
+from datachain.lib.file import File, FileError
 
 
 def test_protocol_detection_https():
@@ -40,7 +42,7 @@ def test_from_name_with_https():
     cache = Mock(spec=Cache)
     client = HTTPSClient.from_name("https://example.com/path", cache, {})
     assert client.protocol == "https"
-    assert client.name == "example.com/path"
+    assert client.uri == "https://example.com/path"
     assert client.PREFIX == "https://"
 
 
@@ -48,7 +50,7 @@ def test_from_name_with_http():
     cache = Mock(spec=Cache)
     client = HTTPClient.from_name("http://example.com/path", cache, {})
     assert client.protocol == "http"
-    assert client.name == "example.com/path"
+    assert client.uri == "http://example.com/path"
     assert client.PREFIX == "http://"
 
 
@@ -57,6 +59,57 @@ def test_get_uri_http():
     client = HTTPClient("example.com:8080", {}, cache)
 
     assert client.get_uri("file.txt") == "http://example.com:8080/file.txt"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://files.example.com/v1.0/model.bin",
+        "https://files.example.com/mirror.example.org/model.bin",
+        "https://localhost:8443/data/file.txt",
+        "http://127.0.0.1:8000/v1.0/file%20name.txt;rev=2?token=a%2Fb#part",
+    ],
+)
+def test_get_uri_after_parse_url_returns_the_url(url):
+    cache = Mock(spec=Cache)
+    source, path = Client.parse_url(url)
+    from_source = Client.get_implementation(url).from_source(source, cache)
+
+    assert Client.get_client(url, cache).get_uri(path) == url
+    assert from_source.get_uri(path) == url
+
+
+@pytest.mark.parametrize(
+    ("client_class", "source", "path"),
+    [
+        (HTTPClient, "http://", "localhost:8443/v1.0/file.txt"),
+        (HTTPSClient, "https://", "example.com//file.txt"),
+        (HTTPSClient, "https://", "example.com?a=1/b=2"),
+        (HTTPSClient, "https://example.com/reports", "?format=csv"),
+        (HTTPSClient, "https://example.com/reports", "#latest"),
+        (HTTPSClient, "https://example.com/reports/", "daily.csv"),
+        (HTTPSClient, "https://example.com", "data/a+b:c@d=e,f;g!h$i&j'k(l)*"),
+        (HTTPClient, "https://example.com", "file.csv"),
+        (HTTPClient, "https://", "[::1]:8443/v1.0/file.txt"),
+    ],
+)
+def test_get_uri_returns_the_url_that_file_read_opens(client_class, source, path):
+    client = client_class.from_source(source, Mock(spec=Cache))
+
+    assert client.get_uri(path) == File(source=source, path=path).get_fs_path()
+
+
+def test_read_storage_of_url_with_port_and_dotted_dir_reads_the_file(
+    http_server, tmp_path, test_session
+):
+    (tmp_path / "v1.0").mkdir()
+    (tmp_path / "v1.0" / "file.txt").write_bytes(b"content")
+    url = f"{http_server.replace('127.0.0.1', 'localhost')}/v1.0/file.txt"
+
+    (file,) = dc.read_storage(url, session=test_session).to_values("file")
+
+    assert file.size == len(b"content")
+    assert file.read() == b"content"
 
 
 def test_upload_raises_not_implemented():
@@ -177,14 +230,14 @@ async def test_fetch_dir():
 
 
 @pytest.mark.asyncio
-async def test_get_file():
+async def test_get_file(monkeypatch):
     cache = Mock(spec=Cache)
     client = HTTPSClient("example.com", {}, cache)
 
     async def mock_get_file(lpath, rpath, callback):
         return "data"
 
-    client.fs._get_file = mock_get_file
+    monkeypatch.setattr(client.fs, "_get_file", mock_get_file)
     result = await client.get_file("/local", "/remote", None)
     assert result == "data"
 
@@ -192,3 +245,50 @@ async def test_get_file():
 def test_storage_uri():
     assert str(HTTPSClient.storage_uri("https://example.com")) == "https://example.com"
     assert str(HTTPSClient.storage_uri("example.com")) == "https://example.com"
+
+
+@pytest.mark.parametrize("cache", [False, True])
+@pytest.mark.parametrize("operation", ["prefix", "metadata", "full"])
+def test_http_reads_reject_overwritten_source(
+    http_server, tmp_path, catalog, cache, operation
+):
+    from PIL import Image
+
+    if operation == "metadata":
+        pytest.importorskip("torch")
+
+    path = tmp_path / "image.png"
+    Image.new("RGB", (2, 2)).save(path)
+    client = catalog.get_client(http_server)
+    file = client.get_file_info("image.png")
+    assert file.etag
+    file._set_stream(catalog, caching_enabled=cache)
+    mtime = path.stat().st_mtime + 1
+    Image.new("RGB", (3, 3)).save(path)
+    os.utime(path, (mtime, mtime))
+
+    error = FileError if operation == "metadata" else FileNotFoundError
+    with pytest.raises(error) as exc:
+        if operation == "prefix":
+            file.read_bytes(3)
+        elif operation == "metadata":
+            file.as_image_file().get_info()
+        else:
+            file.read_bytes()
+    cause = exc.value.__cause__ if operation == "metadata" else exc.value
+    assert isinstance(cause, FileNotFoundError)
+    assert "changed on the source" in str(cause)
+    assert not catalog.cache.contains(file)
+
+
+def test_http_cache_hit_reads_saved_content_after_source_changes(
+    http_server, tmp_path, catalog
+):
+    path = tmp_path / "content.bin"
+    path.write_bytes(b"original")
+    file = catalog.get_client(http_server).get_file_info("content.bin")
+    file._set_stream(catalog, caching_enabled=True)
+    file.ensure_cached()
+    path.unlink()
+    assert file.read_bytes(3) == b"ori"
+    assert file.read_bytes() == b"original"

@@ -1,3 +1,4 @@
+import copy
 import functools
 import http.server
 import io
@@ -25,7 +26,6 @@ import datachain as dc
 from datachain.catalog import Catalog
 from datachain.catalog.loader import get_metastore, get_warehouse
 from datachain.cli.utils import CommaSeparatedArgs
-from datachain.config import Config, ConfigLevel
 from datachain.data_storage import AbstractMetastore, JobQueryType, JobStatus
 from datachain.data_storage.sqlite import (
     SQLiteDatabaseEngine,
@@ -41,6 +41,7 @@ from datachain.dataset import (
 from datachain.error import DatasetNotFoundError
 from datachain.lib.dc import Sys
 from datachain.lib.file import File
+from datachain.lib.model_store import ModelStore
 from datachain.lib.tar import build_tar_member
 from datachain.namespace import Namespace
 from datachain.project import Project
@@ -53,7 +54,13 @@ from datachain.utils import (
     DataChainDir,
 )
 
-from .utils import DEFAULT_TREE, instantiate_tree, make_tar, reset_session_job_state
+from .utils import (
+    DEFAULT_TREE,
+    instantiate_tree,
+    make_tar,
+    reset_session_job_state,
+    studio_login,
+)
 
 # gcsfs 2026.3+ turns on HNS/zonal support by default, so every gs op probes the
 # Storage Control API over gRPC. The mock gcs server can't answer that, so the
@@ -65,6 +72,17 @@ DEFAULT_DATACHAIN_BIN = "datachain"
 DEFAULT_DATACHAIN_GIT_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 collect_ignore = ["setup.py"]
+
+
+@pytest.fixture
+def empty_model_store():
+    """Give the test an empty ModelStore and restore the previous one after it."""
+    snapshot = copy.deepcopy(ModelStore.store)
+    ModelStore.store = {}
+    try:
+        yield
+    finally:
+        ModelStore.store = snapshot
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -144,6 +162,14 @@ def clean_session() -> Generator[None, None, None]:
     Session.cleanup_for_tests()
 
 
+@pytest.fixture
+def clean_job_state(monkeypatch):
+    monkeypatch.delenv("DATACHAIN_JOB_ID", raising=False)
+    reset_session_job_state()
+    yield
+    reset_session_job_state()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def clean_environment(
     monkeypatch_session: MonkeyPatch,
@@ -167,6 +193,9 @@ def clean_environment(
     monkeypatch_session.chdir(working_dir)
     monkeypatch_session.delenv(DataChainDir.ENV_VAR, raising=False)
     monkeypatch_session.delenv(DataChainDir.ENV_VAR_DATACHAIN_ROOT, raising=False)
+    # A developer's own Studio login must not reach the tests.
+    for var in ("TOKEN", "URL", "TEAM"):
+        monkeypatch_session.delenv(f"DATACHAIN_STUDIO_{var}", raising=False)
 
 
 def _create_job(metastore: AbstractMetastore) -> str:
@@ -1045,8 +1074,7 @@ def dataset_rows():
 
 @pytest.fixture
 def studio_token():
-    with Config(ConfigLevel.GLOBAL).edit() as conf:
-        conf["studio"] = {"token": "isat_access_token", "team": "team_name"}
+    studio_login(default_team="team_name")
 
 
 @pytest.fixture
@@ -1352,18 +1380,17 @@ def remote_project(remote_namespace):
 
 
 @pytest.fixture
-def compressed_parquet_data():
+def parquet_data():
     """
-    Factory fixture that creates lz4-compressed parquet for datasets.
+    Factory fixture that creates parquet for datasets.
     Returns a function that can be called with different data.
     """
     import io
     from datetime import datetime
 
-    import lz4.frame
     import pandas as pd
 
-    def create_compressed_parquet(data, src_uri=None):
+    def create_parquet(data, src_uri=None):
         def _adapt_row(row):
             """
             Adjusting row values to match remote response
@@ -1389,9 +1416,9 @@ def compressed_parquet_data():
         buffer = io.BytesIO()
         df.to_parquet(buffer)
 
-        return lz4.frame.compress(buffer.getvalue())
+        return buffer.getvalue()
 
-    return create_compressed_parquet
+    return create_parquet
 
 
 @pytest.fixture
@@ -1464,24 +1491,24 @@ def numbers_table(warehouse, numbers_ds) -> Generator[sqlalchemy.Table, None, No
 
 
 @pytest.fixture
-def mock_parquet_data(compressed_parquet_data, dog_entries, version="1.0.0"):
-    return compressed_parquet_data(dog_entries(version))
+def mock_parquet_data(parquet_data, dog_entries, version="1.0.0"):
+    return parquet_data(dog_entries(version))
 
 
 @pytest.fixture
-def mock_parquet_data_cloud(compressed_parquet_data, dog_entries, cloud_test_catalog):
+def mock_parquet_data_cloud(parquet_data, dog_entries, cloud_test_catalog):
     src_uri = cloud_test_catalog.src_uri
-    return compressed_parquet_data(dog_entries("1.0.0"), src_uri)
+    return parquet_data(dog_entries("1.0.0"), src_uri)
 
 
 @pytest.fixture
 def fetched_bytes(monkeypatch):
     from adlfs.spec import AzureBlobFile
-    from gcsfs.core import GCSFile
+    from gcsfs import GCSFileSystem
     from s3fs.core import S3File
 
     fetched = [0, 0]
-    for cls in (S3File, GCSFile, AzureBlobFile):
+    for cls in (S3File, AzureBlobFile):
 
         def fetch_range(self, *args, _orig=cls._fetch_range, **kwargs):
             data = _orig(self, *args, **kwargs)
@@ -1490,10 +1517,28 @@ def fetched_bytes(monkeypatch):
             return data
 
         monkeypatch.setattr(cls, "_fetch_range", fetch_range)
+    # GCS full reads can bypass GCSFile._fetch_range.
+    original_call = GCSFileSystem._call
+
+    async def call(self, method, *args, **kwargs):
+        response = await original_call(self, method, *args, **kwargs)
+        if method == "GET" and not kwargs.get("json_out"):
+            fetched[0] += len(response[1])
+            fetched[1] += 1
+        return response
+
+    monkeypatch.setattr(GCSFileSystem, "_call", call)
     return fetched
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        path = Path(self.translate_path(self.path))
+        if path.is_file():
+            stat = path.stat()
+            self.send_header("ETag", f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"')
+        super().end_headers()
+
     def log_message(self, format, *args):
         pass
 
@@ -1516,9 +1561,13 @@ class _RangeHandler(_QuietHandler):
         return io.BytesIO(body)
 
 
+class _Server(socketserver.TCPServer):
+    request_queue_size = 64  # concurrent reads connect at once
+
+
 def _serve(directory, handler_class):
     handler = functools.partial(handler_class, directory=str(directory))
-    with socketserver.TCPServer(("127.0.0.1", 0), handler) as server:
+    with _Server(("127.0.0.1", 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

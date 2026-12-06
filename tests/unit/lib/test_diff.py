@@ -9,6 +9,27 @@ from datachain.lib.file import File
 from tests.utils import sorted_dicts
 
 
+class DiffKey(BaseModel):
+    a: int
+    b: str
+
+
+def test_diff_on_optional_model_key_returns_deleted_key(test_session):
+    def chain(ids):
+        return dc.read_values(
+            key=[DiffKey(a=id, b=str(id)) for id in ids],
+            value=ids,
+            output={"key": DiffKey | None, "value": int},
+            session=test_session,
+        )
+
+    diff = chain([1]).diff(chain([1, 2]), on="key", status_col="status", same=True)
+    assert sorted(diff.to_list("key", "status"), key=repr) == [
+        (DiffKey(a=1, b="1"), CompareStatus.SAME),
+        (DiffKey(a=2, b="2"), CompareStatus.DELETED),
+    ]
+
+
 def _as_utc(d):
     return d.replace(tzinfo=UTC)
 
@@ -615,3 +636,30 @@ def test_diff_compare_optional_detects_null_changes(test_session):
 
     modified = new.diff(base, on=["id"], compare=["x"]).to_values("id")
     assert sorted(modified) == [2, 3]  # None->5 and 3->None
+
+
+def test_diff_model_signal_composes_with_union_and_merge(test_session):
+    a = dc.read_values(
+        k=[1, 2],
+        p=[DiffKey(a=1, b="x"), DiffKey(a=2, b="y")],
+        session=test_session,
+    )
+    b = dc.read_values(
+        k=[1],
+        p=[DiffKey(a=1, b="x")],
+        session=test_session,
+    )
+    d = a.diff(b, on="k")
+
+    assert d.union(b).order_by("k").to_list("k", "p") == [
+        (1, DiffKey(a=1, b="x")),
+        (2, DiffKey(a=2, b="y")),
+    ]
+    assert b.union(d).order_by("k").to_list("k", "p") == [
+        (1, DiffKey(a=1, b="x")),
+        (2, DiffKey(a=2, b="y")),
+    ]
+    assert a.merge(d, on="k").order_by("k").to_list("k", "p", "right_p") == [
+        (1, DiffKey(a=1, b="x"), None),
+        (2, DiffKey(a=2, b="y"), DiffKey(a=2, b="y")),
+    ]

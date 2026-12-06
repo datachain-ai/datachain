@@ -1,32 +1,34 @@
 import hashlib
 import inspect
 import logging
+import sys
+import threading
+import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import cached_property, partial
+from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from itertools import islice
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import attrs
-from fsspec.callbacks import DEFAULT_CALLBACK, Callback
-from pydantic import BaseModel
+from fsspec import Callback
+from fsspec.callbacks import DEFAULT_CALLBACK
 
 from datachain.asyn import AsyncMapper
 from datachain.cache import temporary_cache
-from datachain.dataset import RowDict
+from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
-from datachain.lib.convert.flatten import (
-    flatten,
-    flatten_value,
-    union_value_match,
-)
-from datachain.lib.file import File, FileError, FileRow
+from datachain.lib.data_model import union_arms
+from datachain.lib.file import File, FileError
+from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
-from datachain.lib.utils import AbstractUDF, DataChainParamsError
+from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
 from datachain.query.batch import (
     Batch,
     BatchingStrategy,
@@ -34,7 +36,8 @@ from datachain.query.batch import (
     Partition,
     RowsOutputBatch,
 )
-from datachain.utils import safe_closing, with_last_flag
+from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.utils import TIME_ZERO, internal, safe_closing
 
 logger = logging.getLogger("datachain")
 
@@ -43,9 +46,14 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from typing import Self
 
+    import pyarrow as pa
+
     from datachain.cache import Cache
     from datachain.catalog import Catalog
+    from datachain.data_storage import AbstractWarehouse
+    from datachain.data_storage.codec import RowCodec
     from datachain.lib.settings import Settings
+    from datachain.lib.signal_schema import KeyPresence
     from datachain.lib.udf_signature import UdfSignature
     from datachain.query.batch import RowsOutput
 
@@ -175,9 +183,116 @@ ColumnType = Any
 # Specification for the output of a UDF
 UDFOutputSpec = Mapping[str, ColumnType]
 
-# Result type when calling the UDF wrapper around the actual
-# Python function / class implementing it.
-UDFResult = dict[str, Any]
+# Result type when calling the UDF wrapper around the actual Python function / class
+# implementing it: the output values in their stored form, then the sys values.
+UDFResult = tuple[Any, ...]
+# A gen or agg result: the rows of one part (an input row, a partition) and its key
+UDFPart = tuple[Any, "Iterable[UDFResult | pa.RecordBatch]"]
+
+PROGRESS_INTERVAL = 0.1  # seconds
+
+
+class _Progress:
+    """Adds counts to a callback every ``PROGRESS_INTERVAL`` rather than per row:
+    a callback call costs about as much as a plain row's own work."""
+
+    __slots__ = ("callback", "pending", "report_at")
+
+    def __init__(self, callback: Callback) -> None:
+        self.callback = callback
+        self.pending = 0
+        self.report_at = 0.0
+
+    def add(self, count: int) -> None:
+        self.pending += count
+        if (now := time.monotonic()) >= self.report_at:
+            self.callback.relative_update(self.pending)
+            self.pending, self.report_at = 0, now + PROGRESS_INTERVAL
+
+    def __enter__(self) -> "Self":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.pending:
+            self.callback.relative_update(self.pending)
+
+
+def output_value_error(
+    error: RowEncodeError,
+    names: Sequence[str],
+    schema: SignalSchema,
+    udf_kind: str | None = None,
+    num_values: int | None = None,
+) -> UdfError:
+    """The error for a value an output column cannot take."""
+    name = names[error.column]
+    expected = type_to_str(schema.get_column_type(name))
+    cause = error.__cause__
+    if isinstance(cause, JsonSerializationError):
+        msg = (
+            f"UDF returned an invalid value for output column {name!r}. "
+            f"Expected JSON-serializable {expected}. {cause.message}"
+        )
+    else:
+        msg = (
+            f"UDF returned an invalid value for output column {name!r}. "
+            f"Expected {expected}, got {error.value!r} "
+            f"(type: {type(error.value).__name__})."
+        )
+    width = len(names)
+    if udf_kind is not None and num_values is not None and num_values != width:
+        value_word = "value" if num_values == 1 else "values"
+        are_word = "is" if width == 1 else "are"
+        msg += (
+            f" Note: UDF call returned {num_values} {value_word} "
+            f"while {width} {are_word} expected per output definition"
+        )
+        if udf_kind in ("agg", "gen"):
+            msg += (
+                f", {udf_kind}() UDFs usually use yield and have return type Iterator."
+            )
+        else:
+            msg += "."
+    return UdfError(msg)
+
+
+class OutputRows:
+    """A UDF's results as stored rows, compiled once per run: a result is
+    flattened into leaf values by the output schema, then encoded by the
+    warehouse's row codec. This is the only place UDF output values convert."""
+
+    def __init__(self, udf: "UDFBase", warehouse: "AbstractWarehouse") -> None:
+        spec = udf.output.to_udf_spec()
+        self.names = list(spec)
+        self.width = len(self.names)
+        self.schema = udf.output
+        self.udf_kind = udf.udf_kind
+        self.flatten = udf.output.row_flattener()
+        self.codec: RowCodec = warehouse.row_codec(spec.values())
+
+    def __call__(self, result: Any) -> tuple:
+        """One UDF result as a stored row."""
+        return self.encode(self.flatten(result))
+
+    def encode(self, values: Sequence[Any]) -> tuple:
+        """Leaf values as a stored row: missing trailing values are filled in,
+        extra ones dropped."""
+        num_values = len(values)
+        if num_values != self.width:
+            values = (*values[: self.width], *(None,) * (self.width - num_values))
+        try:
+            return self.codec.encode(values)
+        except RowEncodeError as e:
+            raise output_value_error(
+                e, self.names, self.schema, self.udf_kind, num_values
+            ) from e.__cause__
+
+    def encode_batch(self, batch: "pa.RecordBatch") -> "pa.RecordBatch | list[tuple]":
+        """An Arrow batch of leaf columns as stored columns or tuples."""
+        try:
+            return self.codec.encode_arrow(batch)
+        except RowEncodeError as e:
+            raise output_value_error(e, self.names, self.schema) from e.__cause__
 
 
 @attrs.define(slots=False)
@@ -211,7 +326,7 @@ class UDFAdapter:
         cache: bool,
         download_cb: Callback = DEFAULT_CALLBACK,
         processed_cb: Callback = DEFAULT_CALLBACK,
-    ) -> Iterator[Iterable[UDFResult]]:
+    ) -> Iterator[Iterable[UDFResult] | UDFPart]:
         yield from self.inner.run(
             udf_fields,
             udf_inputs,
@@ -223,7 +338,7 @@ class UDFAdapter:
 
     @property
     def prefetch(self) -> int:
-        return self.inner.prefetch
+        return self.inner._prefetch
 
 
 class UDFBase(AbstractUDF):
@@ -276,7 +391,10 @@ class UDFBase(AbstractUDF):
 
     is_input_batched = False
     is_output_batched = False
-    prefetch: int = 0
+    udf_kind = "map"  # named in output errors: map, gen or agg
+    _prefetch: int = 0
+    _prefetch_bytes: int | None = None
+    _prefetch_min_rows: int = 1
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
@@ -288,16 +406,33 @@ class UDFBase(AbstractUDF):
         self._func = None
 
     def hash(self, include_body: bool = True) -> str:
-        """
-        Creates SHA hash of this UDF function. It takes into account function,
-        inputs and outputs.
+        """The hash that checkpoints compare to reuse an earlier result: of the
+        function (or the `process` method), its parameters and its output.
 
-        For function-based UDFs, hashes self._func.
-        For class-based UDFs, hashes the process method.
+        Attributes set in `__init__` aren't part of it, so a class whose
+        constructor options change the output should add them, as a hex digest:
 
-        When include_body=False, the function body is excluded (identity-only:
-        __module__ + __qualname__ + defaults). Lambdas always include their
-        bytecode since they share the name '<lambda>'.
+        ```py
+        import hashlib
+
+        import datachain as dc
+
+        class Scale(dc.Mapper):
+            def __init__(self, factor: int):
+                super().__init__()
+                self.factor = factor
+
+            def process(self, x: int) -> int:
+                return x * self.factor
+
+            def hash(self, include_body: bool = True) -> str:
+                key = f"{super().hash(include_body)}:{self.factor}"
+                return hashlib.sha256(key.encode()).hexdigest()
+        ```
+
+        With `include_body=False`, the function body is left out: only its
+        module, name and defaults count. Lambdas always include their bytecode,
+        since they all share the name `<lambda>`.
         """
         # Hash user code: either _func (function-based) or process method (class-based)
         func_to_hash = self._func or self.process
@@ -381,6 +516,7 @@ class UDFBase(AbstractUDF):
         return self.__class__.__name__
 
     @property
+    @internal
     def verbose_name(self):
         """Returns the name of the function or class that implements the UDF."""
         if self._func and callable(self._func):
@@ -400,7 +536,10 @@ class UDFBase(AbstractUDF):
         self,
         batch_size: int | None = None,
         batch: int | None = None,
+        settings: "Settings | None" = None,
     ) -> UDFAdapter:
+        if settings is not None:
+            self._configure_prefetch(settings)
         return UDFAdapter(
             self,
             self.output.to_udf_spec(),
@@ -416,69 +555,80 @@ class UDFBase(AbstractUDF):
         cache: bool,
         download_cb: Callback = DEFAULT_CALLBACK,
         processed_cb: Callback = DEFAULT_CALLBACK,
-    ) -> Iterator[Iterable[UDFResult]]:
+    ) -> Iterator[Iterable[UDFResult] | UDFPart]:
         raise NotImplementedError
 
-    @cached_property
-    def _output_names(self) -> list[str]:
-        return list(self.output.values)
+    @property
+    def _has_file_inputs(self) -> bool:
+        return bool(
+            self.params
+            and any(
+                inspect.isclass(arm) and issubclass(arm, File)
+                for name, param_type in self.params.values.items()
+                if name not in self.params.setup_func
+                for arm in union_arms(param_type)[0]
+            )
+        )
 
-    def _flatten_row(self, row):
-        if len(self.output.values) > 1 and not isinstance(row, BaseModel):
-            annos = self.output.values
-            # The row may be shorter than the declared outputs (the arrow/parquet
-            # reader omits trailing signals) but not longer.
-            if len(row) > len(annos):
-                raise ValueError(
-                    f"UDF returned {len(row)} values but {len(annos)} are declared "
-                    "in output"
-                )
-            flat: list[Any] = []
-            names = self._output_names
-            # strict=False as shorter row is allowed for arrow/parquet (guarded above)
-            for i, (obj, anno) in enumerate(zip(row, annos.values(), strict=False)):
-                # names[i:] are the signals a cover model at this position holds
-                if union_value_match(obj, anno, names[i:]):
-                    flat.extend(flatten_value(obj, anno))
-                else:
-                    flat.extend(self._obj_to_list(obj))
-            return tuple(flat)
-        if isinstance(row, tuple):
-            return row
-        if len(self.output.values) == 1:
-            single_type = next(iter(self.output.values.values()))
-            return flatten_value(row, single_type)
-        return tuple(self._obj_to_list(row))
+    @property
+    def _effective_prefetch(self) -> int:
+        """Prefetch only when an input can carry a file."""
+        assert self.params is not None
+        # a setup value's type is known only at run time
+        setup = any(name in self.params.setup_func for name in self.params.values)
+        return self._prefetch if setup or self._has_file_inputs else 0
 
-    def _file_row_output(self) -> bool:
-        """Whether a ``FileRow`` is a whole output row: one output with
-        ``FileRow``'s columns. Listing's fast path: its rows are stored as they
-        come, without a ``File`` built and flattened per row."""
-        if len(self.output.values) != 1:
-            return False
-        name = next(iter(self.output.values))
-        return list(self.signal_names) == [f"{name}__{f}" for f in FileRow._fields]
+    def _configure_prefetch(self, settings: "Settings") -> None:
+        """Set the prefetch count and byte budget from the chain settings."""
+        self._prefetch = settings.prefetch or 0
+        self._prefetch_bytes = None
+        self._prefetch_min_rows = 1
+        # Batches keep the plain count; rows without files have nothing to fetch.
+        if self.is_input_batched or not self._has_file_inputs:
+            return
+        self._prefetch_bytes = settings.prefetch_bytes
+        if settings.prefetch_auto:
+            self._prefetch = AUTO_PREFETCH
+            if settings.prefetch_bytes is None:
+                self._prefetch_bytes = AUTO_PREFETCH_BYTES
+                self._prefetch_min_rows = 2 * DEFAULT_PREFETCH + 1
 
-    @staticmethod
-    def _obj_to_list(obj):
-        return flatten(obj) if isinstance(obj, BaseModel) else [obj]
+    @internal
+    def read_columns(self) -> list[str]:
+        """The db columns `run()` reads, besides sys__id and the partition id."""
+        assert self.params is not None
+        return self.params.read_columns()
 
-    def _parse_row(
-        self, row_dict: RowDict, catalog: "Catalog", cache: bool, download_cb: Callback
-    ) -> list[Any]:
-        assert self.params
-        obj_row = self.params.row_to_objs(row_dict)
-        self.params.set_file_streams(obj_row, catalog, cache, download_cb)
-        return obj_row
+    def _input_reader(
+        self,
+        udf_fields: "Sequence[str]",
+        catalog: "Catalog",
+        cache: bool,
+        download_cb: Callback,
+        include_id: bool = True,
+    ) -> Callable[[Sequence[Any]], Sequence[Any]]:
+        """A function reading the UDF's arguments (after ``sys__id`` when
+        `include_id`) from an input row of `udf_fields`, compiled once per run."""
+        assert self.params is not None
+        id_names = ["sys__id"] if include_id else []
+        columns = self.params.plain_columns()
+        if columns is not None:
+            positions = {name: i for i, name in enumerate(udf_fields)}
+            names = [*id_names, *columns]
+            if not names:
+                return lambda row: ()
+            getter = itemgetter(*(positions[c] for c in names))
+            return getter if len(names) > 1 else lambda row: (getter(row),)
+        read = self.params.row_reader(udf_fields)
+        set_streams = self.params.set_file_streams
+        id_pos = udf_fields.index("sys__id") if include_id else None
 
-    def _prepare_row(
-        self, row, udf_fields, catalog, cache, download_cb, include_id=False
-    ):
-        row_dict = RowDict(zip(udf_fields, row, strict=False))
-        udf_input = self._parse_row(row_dict, catalog, cache, download_cb)
-        if include_id:
-            return row_dict["sys__id"], *udf_input
-        return udf_input
+        def prepare(row: Sequence[Any]) -> Sequence[Any]:
+            objs = read(row)
+            set_streams(objs, catalog, cache, download_cb)
+            return (row[id_pos], *objs) if id_pos is not None else objs
+
+        return prepare
 
 
 def noop(*args, **kwargs):
@@ -494,32 +644,136 @@ def _row_files(row: Iterable, batch_columns: set[int] | None) -> Iterator[File]:
             yield from (item for item in obj if isinstance(item, File))
 
 
+def _row_prefetch_targets(
+    row: Iterable,
+    batch_columns: set[int] | None,
+    max_size: int | None = None,
+    custom_prefetch: bool = False,
+) -> tuple[list[File], list[tuple[File, bool]]]:
+    """Files to fetch for ``row``, and the cache targets to budget, each with
+    whether to evict it after the row. A parent file stays: a later row may read
+    another of its virtual files, and evicting it would download it again."""
+    to_fetch: list[File] = []
+    targets: list[tuple[File, bool]] = []
+    for obj in _row_files(row, batch_columns):
+        if not obj.path:
+            continue
+        target = obj._prefetch_target()
+        if not target.path:
+            continue
+        member = target is not obj
+        if not member:  # a snapshot to evict, as the UDF may change its file
+            target = obj.model_copy()
+        if max_size is None or 0 < target.size <= max_size:
+            targets.append((target, not member))
+            # the row's own file, so the UDF reads it as cached
+            to_fetch.append(target if member and not custom_prefetch else obj)
+        elif custom_prefetch:
+            to_fetch.append(obj)
+    return to_fetch, targets
+
+
+def _remove_target(target: File) -> None:
+    catalog = target._catalog
+    assert catalog is not None
+    try:
+        catalog.cache.remove(target)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Failed to remove prefetched item %r: %s", target.name, e)
+
+
+# a cache target, its budgeted bytes, and whether to evict it after its rows
+_Target = tuple[File, int, bool]
+
+
+class _PrefetchBudget:
+    """Listed-byte read-ahead target, allowing the legacy minimum row count."""
+
+    def __init__(self, max_rows: int, max_bytes: int | None, min_rows: int = 1) -> None:
+        self.max_rows, self.max_bytes = max_rows, max_bytes
+        self.min_rows = min(max(1, min_rows), max_rows)
+        self.rows = self.bytes = 0
+        self.targets: Counter[str] = Counter()
+        self.target_sizes: dict[str, int] = {}
+        self.stopped = False
+        self.changed = threading.Condition()
+
+    def _target_size(self, target: File) -> int:
+        if target.size > 0:
+            return target.size
+        if target.size == 0 and target.last_modified != TIME_ZERO:  # listed empty
+            return 0
+        return self.max_bytes or 0
+
+    def targets_for(self, targets: Iterable[tuple[File, bool]]) -> dict[str, _Target]:
+        by_oid: dict[str, _Target] = {}
+        for target, evict in targets:
+            oid = target.get_hash()
+            size = self._target_size(target)
+            prev = by_oid.get(oid)
+            if prev is None or size > prev[1]:
+                by_oid[oid] = (target, size, evict)
+        return by_oid
+
+    def _added_bytes(self, item: Mapping[str, _Target]) -> int:
+        return sum(size for oid, (_, size, _) in item.items() if not self.targets[oid])
+
+    def stop(self) -> None:
+        with self.changed:
+            self.stopped = True
+            self.changed.notify_all()
+
+    def take(self, item: Mapping[str, _Target]) -> None:
+        with self.changed:
+            while not self.stopped and (
+                self.rows >= self.max_rows
+                or (
+                    self.rows >= self.min_rows
+                    and self.max_bytes is not None
+                    and (added := self._added_bytes(item)) > 0
+                    and self.bytes + added > self.max_bytes
+                )
+            ):
+                self.changed.wait()
+            self.rows += 1
+            for oid, (_, size, _) in item.items():
+                if not self.targets[oid]:
+                    self.bytes += size
+                    self.target_sizes[oid] = size
+                self.targets[oid] += 1
+
+    def give_back(self, item: Mapping[str, _Target], remove: bool = False) -> None:
+        with self.changed:
+            self.rows -= 1
+            for oid, (target, _, evict) in item.items():
+                self.targets[oid] -= 1
+                if not self.targets[oid]:
+                    del self.targets[oid]
+                    self.bytes -= self.target_sizes.pop(oid)
+                    if remove and evict:
+                        _remove_target(target)
+            self.changed.notify_all()
+
+
 async def _prefetch_input(
-    row: T,
+    files: Iterable[File],
     download_cb: Callback | None = None,
     after_prefetch: "Callable[[], None]" = noop,
-    batch_columns: set[int] | None = None,
-    max_size: int | None = None,
-) -> T:
-    for obj in _row_files(row, batch_columns):  # type: ignore[arg-type]
-        if not obj.path or (max_size is not None and not 0 < obj.size <= max_size):
-            continue
+    prefetch_file: "Callable[[File, Callback | None], abc.Awaitable[bool]] | None" = (
+        None
+    ),
+) -> None:
+    for obj in files:
         try:
-            if await obj._prefetch(download_cb):
+            prefetched = (
+                await prefetch_file(obj, download_cb)
+                if prefetch_file is not None
+                else await obj._prefetch(download_cb)
+            )
+            if prefetched:
                 after_prefetch()
         except FileError as e:
             logger.warning("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
-    return row
-
-
-def _remove_prefetched(row: T, batch_columns: set[int] | None = None) -> None:
-    for obj in _row_files(row, batch_columns):  # type: ignore[arg-type]
-        catalog = obj._catalog
-        assert catalog is not None
-        try:
-            catalog.cache.remove(obj)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Failed to remove prefetched item %r: %s", obj.name, e)
 
 
 def _prefetch_inputs(
@@ -530,6 +784,11 @@ def _prefetch_inputs(
     remove_prefetched: bool = False,
     batch_columns: set[int] | None = None,
     max_size: int | None = None,
+    max_bytes: int | None = None,
+    min_rows: int = 2 * DEFAULT_PREFETCH + 1,
+    prefetch_file: "Callable[[File, Callback | None], abc.Awaitable[bool]] | None" = (
+        None
+    ),
 ) -> "abc.Generator[T, None, None]":
     if not prefetch:
         yield from prepared_inputs
@@ -545,17 +804,38 @@ def _prefetch_inputs(
         _prefetch_input,
         download_cb=download_cb,
         after_prefetch=after_prefetch,
-        batch_columns=batch_columns,
-        max_size=max_size,
+        prefetch_file=prefetch_file,
     )
-    mapper = AsyncMapper(f, prepared_inputs, workers=prefetch)
+    # prefetch=N holds N rows downloading, N downloaded and one in the UDF.
+    budget = _PrefetchBudget(2 * prefetch + 1, max_bytes, min_rows)
+    custom_prefetch = prefetch_file is not None
+
+    async def fetch(
+        item: tuple[T, list[File], dict[str, _Target]],
+    ) -> tuple[T, dict[str, _Target]]:
+        row, files, targets = item
+        await f(files)
+        return row, targets
+
+    def admitted() -> Iterator[tuple[T, list[File], dict[str, _Target]]]:
+        # Waiting here, before the read-ahead takes a row, leaves the rest of
+        # the input to `parallel` peers.
+        with safe_closing(prepared_inputs):
+            for row in prepared_inputs:
+                files, raw_targets = _row_prefetch_targets(
+                    row, batch_columns, max_size, custom_prefetch
+                )
+                targets = budget.targets_for(raw_targets)
+                budget.take(targets)
+                yield row, files, targets
+
+    mapper = AsyncMapper(fetch, admitted(), workers=prefetch, on_shutdown=budget.stop)
     with closing(mapper.iterate()) as row_iter:
-        for row in row_iter:
+        for row, targets in row_iter:
             try:
                 yield row  # type: ignore[misc]
             finally:
-                if remove_prefetched:
-                    _remove_prefetched(row, batch_columns)
+                budget.give_back(targets, remove=remove_prefetched)
 
 
 def _get_cache(
@@ -598,10 +878,11 @@ def _batch_results(result: Any, expected: int, label: str) -> list[Any]:
 class Mapper(UDFBase):
     """Inherit from this class to pass to `DataChain.map()`.
 
+    `process()` gets one row's values and returns one result, or a tuple for
+    several output columns.
+
     For lists of rows per call, use `BatchMapper` with `DataChain.batch_map()`.
     """
-
-    prefetch: int = 2
 
     def run(
         self,
@@ -613,7 +894,6 @@ class Mapper(UDFBase):
         processed_cb: Callback = DEFAULT_CALLBACK,
     ) -> Iterator[Iterable[UDFResult]]:
         self.setup()
-        signal_names = list(self.signal_names)
         # Prepared columns holding one value per row: sys__id and data columns.
         batch_columns: set[int] | None = None
         if self.is_input_batched:
@@ -626,13 +906,11 @@ class Mapper(UDFBase):
         label = (
             f"batch_map() function {(self.verbose_name if self._func else self.name)!r}"
         )
+        prefetch = self._effective_prefetch
+        output_row = OutputRows(self, catalog.warehouse)
 
         def _prepare_rows(udf_inputs) -> "abc.Generator[Sequence[Any], None, None]":
-            def prepare(row):
-                return self._prepare_row(
-                    row, udf_fields, catalog, cache, download_cb, include_id=True
-                )
-
+            prepare = self._input_reader(udf_fields, catalog, cache, download_cb)
             with safe_closing(udf_inputs):
                 for row in udf_inputs:
                     if batch_columns is None:
@@ -646,32 +924,35 @@ class Mapper(UDFBase):
         prepared_inputs = _prepare_rows(udf_inputs)
         prepared_inputs = _prefetch_inputs(
             prepared_inputs,
-            self.prefetch,
+            prefetch,
             download_cb=download_cb,
-            remove_prefetched=bool(self.prefetch) and not cache,
+            remove_prefetched=bool(prefetch) and not cache,
             batch_columns=batch_columns,
+            max_bytes=self._prefetch_bytes,
+            min_rows=self._prefetch_min_rows,
         )
 
-        with self._teardown_on_exit(), closing(prepared_inputs):
+        def _results(progress) -> Iterator[tuple]:
             for id_, *udf_args in prepared_inputs:
                 if batch_columns is None:
-                    udf_output = self._flatten_row(self.process(*udf_args))
-                    output = [
-                        {"sys__id": id_}
-                        | dict(zip(signal_names, udf_output, strict=False))
-                    ]
-                else:
-                    self._batch_length = len(id_)
-                    results = _batch_results(self.process(*udf_args), len(id_), label)
-                    output = [
-                        {"sys__id": row_id}
-                        | dict(
-                            zip(signal_names, self._flatten_row(result), strict=False)
-                        )
-                        for row_id, result in zip(id_, results, strict=True)
-                    ]
-                processed_cb.relative_update(len(output))
-                yield output
+                    row = (*output_row(self.process(*udf_args)), id_)
+                    progress.add(1)
+                    yield row
+                    continue
+                self._batch_length = len(id_)
+                results = _batch_results(self.process(*udf_args), len(id_), label)
+                progress.add(len(results))
+                # lazy: rows encoded before an invalid one are still written
+                for row_id, result in zip(id_, results, strict=True):
+                    yield (*output_row(result), row_id)
+
+        with (
+            self._teardown_on_exit(),
+            closing(prepared_inputs),
+            _Progress(processed_cb) as progress,
+        ):
+            # one lazy result for all rows: no per-row hand-off to the writer
+            yield _results(progress)
 
 
 class BatchMapper(Mapper):
@@ -889,14 +1170,46 @@ class _MultiSignalMapper(Mapper):
         return hashlib.sha256(b"".join([bytes.fromhex(p) for p in parts])).hexdigest()
 
 
+def _key_presence_values(
+    row: Sequence[Any], specs: Sequence[tuple[int, str | None] | None]
+) -> tuple[bool, ...]:
+    return tuple(
+        spec is None
+        or (row[spec[0]] is not None and (spec[1] is None or row[spec[0]] == spec[1]))
+        for spec in specs
+    )
+
+
 class Generator(UDFBase):
-    """Inherit from this class to pass to `DataChain.gen()`."""
+    """Inherit from this class to pass to `DataChain.gen()`.
+
+    `process()` gets one row's values and yields any number of results. Each
+    becomes a new row.
+    """
 
     is_output_batched = True
-    prefetch: int = 2
+    udf_kind = "gen"
     prefetch_max_size: int | None = None
+    # (input, output) columns of a delta key each output row must keep
+    delta_key: "Sequence[tuple[str, str]]" = ()
+    delta_key_presence: "Sequence[tuple[KeyPresence, KeyPresence]]" = ()
 
-    def run(
+    def read_columns(self) -> list[str]:
+        keys = [spec[0] for spec, _ in self.delta_key_presence if spec is not None]
+        return [*super().read_columns(), *(c for c, _ in self.delta_key), *keys]
+
+    async def _prefetch_file(
+        self, file: File, download_cb: Callback | None = None
+    ) -> bool:
+        target = file._prefetch_target()
+        if not target.path or (
+            self.prefetch_max_size is not None
+            and not 0 < target.size <= self.prefetch_max_size
+        ):
+            return False
+        return await target._prefetch(download_cb)
+
+    def run(  # noqa: C901
         self,
         udf_fields: "Sequence[str]",
         udf_inputs: "Iterable[Sequence[Any]]",
@@ -904,64 +1217,111 @@ class Generator(UDFBase):
         cache: bool,
         download_cb: Callback = DEFAULT_CALLBACK,
         processed_cb: Callback = DEFAULT_CALLBACK,
-    ) -> Iterator[Iterable[UDFResult]]:
+    ) -> Iterator[UDFPart]:
         self.setup()
         signal_names = list(self.signal_names)
-        file_row = FileRow if self._file_row_output() else None
+        key_inputs = [udf_fields.index(column) for column, _ in self.delta_key]
+        key_outputs = [signal_names.index(column) for _, column in self.delta_key]
+        presence_inputs = [
+            (udf_fields.index(spec[0]), spec[1]) if spec is not None else None
+            for spec, _ in self.delta_key_presence
+        ]
+        presence_outputs = [
+            (signal_names.index(spec[0]), spec[1]) if spec is not None else None
+            for _, spec in self.delta_key_presence
+        ]
+        key_columns = [column for _, column in self.delta_key]
+        key_columns += [
+            spec[0]
+            for left, right in self.delta_key_presence
+            if (spec := right or left) is not None
+        ]
+        input_keys: dict[Any, tuple] = {}
+        prefetch = self._effective_prefetch
+        output_rows = OutputRows(self, catalog.warehouse)
 
         def _prepare_rows(udf_inputs) -> "abc.Generator[Sequence[Any], None, None]":
+            prepare = self._input_reader(udf_fields, catalog, cache, download_cb)
             with safe_closing(udf_inputs):
                 for row in udf_inputs:
-                    yield self._prepare_row(
-                        row, udf_fields, catalog, cache, download_cb, include_id=True
+                    prepared = prepare(row)
+                    if key_columns:
+                        input_keys[prepared[0]] = tuple(
+                            row[i] for i in key_inputs
+                        ) + _key_presence_values(row, presence_inputs)
+                    yield prepared
+
+        def _check_delta_key(key, output):
+            values = tuple(output[i] for i in key_outputs) + _key_presence_values(
+                output, presence_outputs
+            )
+            for expected, value, column in zip(key, values, key_columns, strict=True):
+                if value != expected:
+                    from datachain.delta import delta_key_changed_error
+
+                    raise delta_key_changed_error(
+                        column.split(DEFAULT_DELIMITER)[0], "gen()"
                     )
 
-        def _process_row(row):
-            row_id, *row = row
-            has_output = False
+        def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":
+            pa = sys.modules.get("pyarrow")  # batches come only from arrow readers
+            for result_obj in result_objs:
+                if pa is not None and isinstance(result_obj, pa.RecordBatch):
+                    if key is not None:
+                        columns = (c.to_pylist() for c in result_obj.columns)
+                        for values in zip(*columns, strict=True):
+                            _check_delta_key(key, values)
+                    encoded = output_rows.encode_batch(result_obj)
+                    if isinstance(encoded, pa.RecordBatch):
+                        yield encoded
+                    else:
+                        yield from encoded
+                    continue
+                values = output_rows.flatten(result_obj)
+                if key is not None:
+                    _check_delta_key(key, values)
+                yield output_rows.encode(values)
+
+        def _process_row(row_id, row):
+            key = input_keys.pop(row_id) if key_columns else None
             result = self.process(*row)
             if result is None:
                 result = iter(())
             with safe_closing(result) as result_objs:
-                for result_obj, is_last in with_last_flag(result_objs):
-                    has_output = True
-                    if type(result_obj) is file_row:
-                        yield result_obj + (row_id, not is_last, None)  # noqa: RUF005
-                        continue
-                    udf_output = self._flatten_row(result_obj)
-                    udf_output = dict(zip(signal_names, udf_output, strict=False))
-                    udf_output["sys__input_id"] = row_id
-                    udf_output["sys__partial"] = not is_last
-                    udf_output["sys__empty"] = None
-                    yield udf_output
-            if not has_output:
-                # Marker: records that this input was processed but yielded nothing.
-                yield {
-                    "sys__input_id": row_id,
-                    "sys__partial": False,
-                    "sys__empty": True,
-                }
+                yield from _stored_rows(result_objs, key)
 
         prepared_inputs = _prepare_rows(udf_inputs)
         prepared_inputs = _prefetch_inputs(
             prepared_inputs,
-            self.prefetch,
+            prefetch,
             download_cb=download_cb,
-            remove_prefetched=bool(self.prefetch) and not cache,
+            remove_prefetched=bool(prefetch) and not cache,
             max_size=self.prefetch_max_size,
+            max_bytes=self._prefetch_bytes,
+            min_rows=self._prefetch_min_rows,
+            prefetch_file=self._prefetch_file,
         )
 
-        with self._teardown_on_exit(), closing(prepared_inputs):
-            for row in prepared_inputs:
-                yield _process_row(row)
-                processed_cb.relative_update(1)
+        with (
+            self._teardown_on_exit(),
+            closing(prepared_inputs),
+            _Progress(processed_cb) as progress,
+        ):
+            for row_id, *row in prepared_inputs:
+                yield row_id, _process_row(row_id, row)
+                progress.add(1)
 
 
 class Aggregator(UDFBase):
-    """Inherit from this class to pass to `DataChain.agg()`."""
+    """Inherit from this class to pass to `DataChain.agg()`.
+
+    `process()` gets, for each parameter, the list of values from all rows in
+    a `partition_by` group, and yields any number of results.
+    """
 
     is_input_batched = True
     is_output_batched = True
+    udf_kind = "agg"
 
     def run(
         self,
@@ -971,11 +1331,20 @@ class Aggregator(UDFBase):
         cache: bool,
         download_cb: Callback = DEFAULT_CALLBACK,
         processed_cb: Callback = DEFAULT_CALLBACK,
-    ) -> Iterator[Iterable[UDFResult]]:
+    ) -> Iterator[UDFPart]:
         from datachain.data_storage.schema import PARTITION_COLUMN_ID
 
         self.setup()
-        signal_names = list(self.signal_names)
+        output_row = OutputRows(self, catalog.warehouse)
+        prepare = self._input_reader(
+            udf_fields, catalog, cache, download_cb, include_id=False
+        )
+
+        def _output(result_objs: Any) -> Iterator[tuple]:
+            if result_objs is None:
+                return
+            with safe_closing(result_objs):
+                yield from map(output_row, result_objs)
 
         # Check if partition_id is available (when partition_by is used)
         partition_id_idx = None
@@ -991,37 +1360,13 @@ class Aggregator(UDFBase):
                 if partition_id_idx is not None:
                     input_id = batch[0][partition_id_idx]
 
-                prepared_rows = [
-                    self._prepare_row(row, udf_fields, catalog, cache, download_cb)
-                    for row in batch
-                ]
+                prepared_rows = [prepare(row) for row in batch]
                 batched_args = zip(*prepared_rows, strict=False)
                 # Convert aggregated column values to lists. This keeps behavior
                 # consistent with the type hints promoted in the public API.
                 udf_args = [
                     list(arg) if isinstance(arg, tuple) else arg for arg in batched_args
                 ]
-                result_objs = self.process(*udf_args)
-                if result_objs is None:
-                    result_objs = iter(())
-                udf_outputs = (self._flatten_row(row) for row in result_objs)
-
-                def _process_partition(udf_outputs, input_id):
-                    has_output = False
-                    for row, is_last in with_last_flag(udf_outputs):
-                        has_output = True
-                        udf_output = dict(zip(signal_names, row, strict=False))
-                        udf_output["sys__input_id"] = input_id
-                        udf_output["sys__partial"] = not is_last
-                        udf_output["sys__empty"] = None
-                        yield udf_output
-                    if not has_output:
-                        yield {
-                            "sys__input_id": input_id,
-                            "sys__partial": False,
-                            "sys__empty": True,
-                        }
-
-                output = _process_partition(udf_outputs, input_id)
+                output = _output(self.process(*udf_args))
                 processed_cb.relative_update(len(batch))
-                yield output
+                yield input_id, output

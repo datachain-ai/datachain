@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 
@@ -107,6 +105,16 @@ def test_read_zarr_custom_column(tmp_dir, test_session):
     assert store.path == "s.zarr"
 
 
+def test_read_zarr_into_file_column_names_file_signal_c0_file(tmp_dir, test_session):
+    _make_store(tmp_dir / "s.zarr", "s")
+    uri = (tmp_dir / "s.zarr").as_uri()
+
+    chain = dc.read_zarr(uri, column="file", session=test_session)
+    ((store, file),) = chain.to_list("file", "c0_file")
+    assert store.path == "s.zarr"
+    assert file == dc.read_zarr(uri, session=test_session).to_values("file")[0]
+
+
 def test_zarr_array_only_store(tmp_dir, test_session):
     zarr.open_array(str(tmp_dir / "arr.zarr"), mode="w", shape=(2, 3), dtype="uint8")
 
@@ -176,8 +184,10 @@ def test_zarr_store_open_passes_remote_storage_options(
 
     monkeypatch.setattr("datachain.lib.zarr.zarr.open", fake_open)
 
+    catalog = test_session.catalog.copy()
+    catalog.source_client_configs = {"s3://bucket": {"key": "secret"}}
     file = File(source="s3://bucket", path="s.zarr")
-    file._catalog = SimpleNamespace(client_config={"key": "secret"})
+    file._set_stream(catalog)
     info = ZarrStore(file=file).get_info()
 
     assert captured["storage_options"] == {"key": "secret"}

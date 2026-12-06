@@ -371,6 +371,21 @@ def test_prefix_of_only_delete_markers_is_not_found(client, tree):
         scandir(client, "dm")
 
 
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+def test_each_listing_checks_whether_the_bucket_holds_versions(client):
+    assert {e.version for e in scandir(client, "")} == {""}
+
+    client.fs.call_s3(
+        "put_bucket_versioning",
+        Bucket=client.name,
+        VersioningConfiguration={"Status": "Enabled"},
+    )
+    client.fs.pipe(f"{client.uri}/new", b"x")
+
+    assert {e.path: e.version for e in scandir(client, "")}["new"]
+
+
 @pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
 def test_scandir_one_page_is_one_range(client, mocker):
     ranges = mocker.spy(client, "_list_page")
@@ -1090,3 +1105,55 @@ def test_get_file_versioned_special_char_in_key(
     )
     assert dst1.read_bytes() == b"v1"
     assert dst2.read_bytes() == b"version-2"
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
+@pytest.mark.parametrize("tree", [{"changed": "woof"}], indirect=True)
+def test_open_object_rejects_changed_unversioned_object(client):
+    file = client.get_file_info("changed")
+    file.version = ""
+    client.fs.pipe_file(file.get_fs_path(), b"WOOF")
+    with pytest.raises(FileNotFoundError, match="changed on the source"):
+        with client.open_object(file, use_cache=False, block_size=2) as stream:
+            stream.read()
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize(
+    "unknown", [{"etag": "", "version": ""}, {"size": 0, "version": ""}, {"size": -1}]
+)
+def test_open_object_reads_without_listing_metadata(client, unknown):
+    file = client.get_file_info("dogs/dog1")
+    for name, value in unknown.items():
+        setattr(file, name, value)
+    with client.open_object(file, use_cache=False) as stream:
+        assert stream.read() == b"woof"
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize("version_aware", [True], indirect=True)
+@pytest.mark.parametrize("size", [0, 7])
+def test_open_object_rejects_inconsistent_pinned_size(client, mocker, size):
+    file = client.get_file_info("dogs/dog1")
+    file.size = size
+    opened = mocker.spy(client.fs, "open")
+    with pytest.raises(FileNotFoundError, match=f"size was {size}, now 4"):
+        client.open_object(file, use_cache=False)
+    assert opened.spy_return.closed
+
+
+@pytest.mark.parametrize(
+    "cloud_type,metadata_calls",
+    [("s3", 1), ("gs", 1), ("azure", 2)],
+    indirect=["cloud_type"],
+)
+@pytest.mark.parametrize("version_aware", [False, True], indirect=True)
+def test_open_object_reuses_backend_metadata_for_validation(
+    client, mocker, metadata_calls
+):
+    file = client.get_file_info("dogs/dog1")
+    info = mocker.spy(client.fs, "info")
+    async_info = mocker.spy(client.fs, "_info")
+    with client.open_object(file, use_cache=False, block_size=2) as stream:
+        assert stream.read() == b"woof"
+    assert info.call_count + async_info.call_count == metadata_calls

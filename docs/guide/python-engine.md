@@ -22,7 +22,7 @@ class Analysis(BaseModel):
     topics: list[str]
 
 def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-20250514", ...)
+    resp = client.messages.create(model="claude-sonnet-4-6", ...)
     return Analysis.model_validate_json(resp.content[0].text)
 ```
 
@@ -286,7 +286,7 @@ def eval_dialogue(file: dc.File) -> bool:
 
 
 chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", column="file", anon=True)
+    dc.read_storage("gs://datachain-demo/chatbot-KiT/", anon=True)
     .settings(parallel=4)
     .map(is_success=eval_dialogue)
     .save("mistral_evaluations")
@@ -314,7 +314,7 @@ def eval_dialog(file: dc.File) -> ChatCompletionResponse:
 
 
 chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", column="file", anon=True)
+    dc.read_storage("gs://datachain-demo/chatbot-KiT/", anon=True)
     .settings(parallel=4, cache=True)
     .map(response=eval_dialog)
     .map(status=lambda response: response.choices[0].message.content.lower()[:7])
@@ -339,7 +339,7 @@ class Analysis(BaseModel):
     topics: list[str]
 
 def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-20250514", ...)
+    resp = client.messages.create(model="claude-sonnet-4-6", ...)
     return Analysis.model_validate_json(resp.content[0].text)
 
 chain = (
