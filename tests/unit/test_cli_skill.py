@@ -14,7 +14,7 @@ def test_skill_install_defaults():
     parser = get_parser()
     args = parser.parse_args(["skill", "install"])
     assert args.command == "skill"
-    assert args.cmd == "install"
+    assert args.skill_cmd == "install"
     assert args.skills is None
     assert args.target == "claude"
     assert args.local is False
@@ -66,7 +66,7 @@ def test_skill_list_no_args():
     parser = get_parser()
     args = parser.parse_args(["skill", "list"])
     assert args.command == "skill"
-    assert args.cmd == "list"
+    assert args.skill_cmd == "list"
 
 
 def test_install_invalid_skill_raises(tmp_path, fake_skills_src, fake_home):

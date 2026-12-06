@@ -77,7 +77,7 @@ def test_bucket_status_parser():
     parser = get_parser()
     args = parser.parse_args(("bucket", "status", "s3://my-bucket/"))
     assert args.command == "bucket"
-    assert args.cmd == "status"
+    assert args.bucket_cmd == "status"
     assert args.uri == "s3://my-bucket/"
 
 
@@ -158,25 +158,20 @@ def test_dataset_help_lists_subcommands(capsys, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "command,subcommand",
-    [
-        ("dataset", "pull"),
-        ("ds", "pull"),
-        ("bucket", "status"),
-        ("skill", "install"),
-        ("job", "run"),
-        ("pipeline", "create"),
-        ("auth", "login"),
-    ],
+    "command",
+    ["", "dataset", "ds", "ds --anon", "bucket", "skill", "job", "pipeline", "auth"],
 )
-def test_group_without_subcommand_prints_group_help(
-    capsys, monkeypatch, tmp_path, command, subcommand
+def test_command_without_subcommand_prints_its_help(
+    capsys, monkeypatch, tmp_path, command
 ):
+    args = command.split()
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.chdir(tmp_path)
-    assert main([command]) == 1
-    err = capsys.readouterr().err
-    listed = {line.split()[0] for line in err.splitlines() if line.startswith("    ")}
-    assert "Available Commands:" in err
-    assert subcommand in listed
+    with pytest.raises(SystemExit):
+        main([*args, "--help"])
+    help_output = capsys.readouterr()
+    assert main(args) == 1
+    output = capsys.readouterr()
+    assert (help_output.err, output.out) == ("", "")
+    assert output.err == help_output.out
     assert list(tmp_path.iterdir()) == []

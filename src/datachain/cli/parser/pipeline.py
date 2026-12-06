@@ -1,4 +1,4 @@
-from datachain.cli.parser.utils import CustomHelpFormatter, add_subcommands
+from datachain.cli.parser.utils import CustomHelpFormatter
 
 
 def add_pipeline_parser(subparsers, parent_parser) -> None:
@@ -11,7 +11,7 @@ def add_pipeline_parser(subparsers, parent_parser) -> None:
         help=pipeline_helper,
         formatter_class=CustomHelpFormatter,
     )
-    pipeline_subparser = add_subcommands(pipeline_parser)
+    pipeline_subparser = pipeline_parser.add_subparsers(dest="cmd")
 
     pipeline_create_help = "Create a pipeline to update datasets in Studio"
     pipeline_create_description = (

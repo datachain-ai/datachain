@@ -23,16 +23,15 @@ class CustomArgumentParser(ArgumentParser):
         message = message.replace(hidden_portion, "")
         super().error(message)
 
-
-def add_subcommands(parser: ArgumentParser):
-    # main() prints this help when the command is run without a subcommand.
-    parser.set_defaults(print_group_help=parser.print_help)
-    return parser.add_subparsers(
-        title="Available Commands",
-        metavar="command",
-        dest="cmd",
-        help=f"Use `{parser.prog} command --help` for command-specific help",
-    )
+    def add_subparsers(self, **kwargs):
+        # main() walks these to print the help of a command run without a subcommand.
+        self.subcommands = super().add_subparsers(
+            title="Available Commands",
+            metavar="COMMAND",
+            help=f"Use `{self.prog} COMMAND --help` for command-specific help",
+            **kwargs,
+        )
+        return self.subcommands
 
 
 def find_columns_type(

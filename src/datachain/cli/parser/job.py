@@ -1,4 +1,4 @@
-from datachain.cli.parser.utils import CustomHelpFormatter, add_subcommands
+from datachain.cli.parser.utils import CustomHelpFormatter
 
 
 def add_jobs_parser(subparsers, parent_parser) -> None:
@@ -11,7 +11,7 @@ def add_jobs_parser(subparsers, parent_parser) -> None:
         help=jobs_help,
         formatter_class=CustomHelpFormatter,
     )
-    jobs_subparser = add_subcommands(jobs_parser)
+    jobs_subparser = jobs_parser.add_subparsers(dest="cmd")
 
     studio_run_help = "Run a job in Studio"
     studio_run_description = "Run a job in Studio. \n"

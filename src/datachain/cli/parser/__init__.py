@@ -15,7 +15,6 @@ from .utils import (
     add_anon_arg,
     add_show_args,
     add_sources_arg,
-    add_subcommands,
     add_update_arg,
     find_columns_type,
 )
@@ -57,12 +56,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         help=argparse.SUPPRESS,
     )
 
-    subp = parser.add_subparsers(
-        title="Available Commands",
-        metavar="command",
-        dest="command",
-        help=f"Use `{parser.prog} command --help` for command-specific help",
-    )
+    subp = parser.add_subparsers(dest="command")
     parse_cp = subp.add_parser(
         "cp",
         parents=[parent_parser],
@@ -151,7 +145,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         formatter_class=CustomHelpFormatter,
     )
     add_anon_arg(datasets_parser)
-    datasets_subparser = add_subcommands(datasets_parser)
+    datasets_subparser = datasets_parser.add_subparsers(dest="datasets_cmd")
 
     parse_pull = datasets_subparser.add_parser(
         "pull",
@@ -535,9 +529,10 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         "bucket",
         parents=[parent_parser],
         description="Commands for cloud storage buckets.",
+        help="Manage cloud storage buckets",
         formatter_class=CustomHelpFormatter,
     )
-    bucket_subparsers = add_subcommands(parse_bucket)
+    bucket_subparsers = parse_bucket.add_subparsers(dest="bucket_cmd")
 
     parse_bucket_status = bucket_subparsers.add_parser(
         "status",

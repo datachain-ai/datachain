@@ -193,19 +193,19 @@ def test_handle_command_invalid():
 
 @patch("datachain.cli.bucket_status_cmd", return_value=0)
 def test_handle_bucket_command_status(mock_cmd):
-    args = MagicMock(cmd="status", uri="s3://b", account_name=None)
+    args = MagicMock(bucket_cmd="status", uri="s3://b", account_name=None)
     assert handle_bucket_command(args, {"anon": True}) == 0
     mock_cmd.assert_called_once_with("s3://b", client_config={"anon": True})
 
 
 @patch("datachain.cli.bucket_status_cmd", return_value=0)
 def test_handle_bucket_command_status_with_account_name(mock_cmd):
-    args = MagicMock(cmd="status", uri="az://c", account_name="acct")
+    args = MagicMock(bucket_cmd="status", uri="az://c", account_name="acct")
     assert handle_bucket_command(args, {}) == 0
     mock_cmd.assert_called_once_with("az://c", client_config={"account_name": "acct"})
 
 
 def test_handle_bucket_command_unexpected_subcommand():
-    args = MagicMock(cmd="foobar")
+    args = MagicMock(bucket_cmd="foobar")
     with pytest.raises(NotImplementedError, match="Unexpected bucket subcommand"):
         handle_bucket_command(args, {})
