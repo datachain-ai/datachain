@@ -59,6 +59,6 @@ A rerun reuses rows already stored in checkpoints, even with a different batch s
 
 ## Prefetch
 
-In `batch_map()`, `settings(prefetch=N)` counts batches: up to N batches download at a time, the files of each batch one after another. Up to 2N+T batches can be on local disk per process, where T is `threads` (1 by default): the batches being processed and 2N ahead. Budget about (2N+T) × `batch` × average file size of disk per process, and start with `prefetch=1` or `2`.
+In `batch_map()`, `settings(prefetch=N)` counts batches: up to N batches download at a time, the files of each batch one after another. Up to 2N+T batches can be on local disk per process, where T is `threads` (1 by default): the batches being processed and 2N ahead. Budget about (2N+T) × `batch` × average file size of disk per process for the prefetch window (with `cache=True`, finished batches also stay on disk), and start with `prefetch=1` or `2`.
 
 `settings(batch_size=N)` sets database insert buffering; it does not change the number of rows per call.
