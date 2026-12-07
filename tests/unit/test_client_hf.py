@@ -453,14 +453,24 @@ def test_a_revision_gone_after_a_read_asks_for_a_new_listing(client, hub):
         assert stream.read() == b"old!"
     del hub.commits[OLD]
 
-    for read in (client.put_in_cache, partial(_read_all, client)):
+    reads = [partial(_read_one, client, block_size=b) for b in (None, 0)]
+    for read in (client.put_in_cache, *reads):
         with pytest.raises(FileNotFoundError, match="not available at revision"):
             read(file)
 
 
-def _read_all(client, file):
-    with client.open_object(file, use_cache=False) as stream:
-        return stream.read()
+def _read_one(client, file, block_size=None):
+    with client.open_object(file, use_cache=False, block_size=block_size) as stream:
+        return stream.read(1)
+
+
+@pytest.mark.parametrize("size", [0, 4])
+def test_a_missing_file_without_a_version_is_just_missing(client, hub, size):
+    file = File(source=client.uri, path="org/repo/missing.txt", size=size)
+    for read in (client.put_in_cache, partial(_read_one, client)):
+        with pytest.raises(FileNotFoundError) as error:
+            read(file)
+        assert "revision" not in str(error.value)
 
 
 @pytest.mark.parametrize("version", ["", "main"])
