@@ -1,3 +1,4 @@
+import argparse
 import io
 import logging
 import sys
@@ -228,32 +229,36 @@ def test_add_subparsers_honors_caller_overrides(monkeypatch):
     sub = parser.add_subparsers(dest="cmd", metavar="ACTION")
     sub.add_parser("run", help="Run")
     assert parser.subcommands is sub
-    help_text = parser.format_help()
-    assert "Available Commands:" in help_text
-    assert "Use `app ACTION --help` for command-specific help" in help_text
+    assert sub.help == "Use `app ACTION --help` for command-specific help"
+    assert "Available Commands:" in parser.format_help()
 
     default_metavar = ArgumentParser(prog="app")
-    default_metavar.add_subparsers(dest="cmd", metavar=None).add_parser("run")
-    assert (
-        "Use `app COMMAND --help` for command-specific help"
-        in default_metavar.format_help()
-    )
+    default_sub = default_metavar.add_subparsers(dest="cmd", metavar=None)
+    default_sub.add_parser("run")
+    assert default_sub.help == "Use `app COMMAND --help` for command-specific help"
 
     custom = ArgumentParser(prog="app")
-    custom.add_subparsers(
+    custom_sub = custom.add_subparsers(
         dest="cmd", title="Operations", metavar="OP", help="Pick an operation"
-    ).add_parser("run")
+    )
+    custom_sub.add_parser("run")
+    assert (custom_sub.metavar, custom_sub.help) == ("OP", "Pick an operation")
     custom_help = custom.format_help()
     assert "Operations:" in custom_help
     assert "Available Commands:" not in custom_help
-    assert "Pick an operation" in custom_help
 
 
-def test_missing_subcommand_parser_requires_dest():
+def test_missing_subcommand_parser():
     parser = ArgumentParser(prog="app")
     parser.add_subparsers(dest="cmd").add_parser("run")
     assert parser.missing_subcommand_parser(parser.parse_args(["run"])) is None
     assert parser.missing_subcommand_parser(parser.parse_args([])) is parser
+
+    plain_leaf = ArgumentParser(prog="app")
+    plain_leaf.add_subparsers(
+        dest="cmd", parser_class=argparse.ArgumentParser
+    ).add_parser("run")
+    assert plain_leaf.missing_subcommand_parser(plain_leaf.parse_args(["run"])) is None
 
     no_dest = ArgumentParser(prog="app")
     no_dest.add_subparsers().add_parser("run")

@@ -26,7 +26,7 @@ class CustomHelpFormatter(HelpFormatter):
 
 
 class CustomArgumentParser(ArgumentParser):
-    subcommands: "_SubParsersAction[CustomArgumentParser] | None" = None
+    subcommands: "_SubParsersAction[ArgumentParser] | None" = None
 
     def error(self, message):
         internal_commands = ["internal-run-udf", "internal-run-udf-worker"]
@@ -50,8 +50,11 @@ class CustomArgumentParser(ArgumentParser):
     def missing_subcommand_parser(
         self, args: "Namespace"
     ) -> "CustomArgumentParser | None":
-        current: CustomArgumentParser = self
-        while current.subcommands is not None:
+        current: ArgumentParser = self
+        while (
+            isinstance(current, CustomArgumentParser)
+            and current.subcommands is not None
+        ):
             dest = current.subcommands.dest
             if dest in (None, "", SUPPRESS):
                 raise RuntimeError(f"Subparsers for `{current.prog}` must set dest")
