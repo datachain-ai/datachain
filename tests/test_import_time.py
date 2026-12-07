@@ -122,9 +122,9 @@ def test_gen_yields_arrow_batch_with_pyarrow_imported_inside(tmp_path):
     _run_datachain(
         "import sys, datachain as dc\n"
         "def gen(x: int):\n"
+        '    assert "pyarrow" not in sys.modules\n'
         "    import pyarrow as pa\n"
         '    yield pa.record_batch([[x * 2, x * 3]], names=["out"])\n'
-        'assert "pyarrow" not in sys.modules\n'
         "rows = dc.read_values(x=[1]).gen(out=gen, output=int).to_list()\n"
         "assert sorted(rows) == [(2,), (3,)], rows",
         tmp_path,
