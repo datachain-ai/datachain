@@ -21,7 +21,7 @@ from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from datachain.asyn import get_loop
 from datachain.cache import Cache
 from datachain.client import Client
-from datachain.client.gcs import GCSClient
+from datachain.client.gcs import GCSClient, split_range
 from datachain.client.writeconfig import WriteConfig
 from datachain.lib.file import File
 
@@ -586,6 +586,8 @@ def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
 def test_read_that_gcsfs_splits_into_parallel_ranges_is_left_to_it(
     stub_client, monkeypatch, splits, concurrency, size, length, checked
 ):
+    if splits and split_range is None:
+        pytest.skip("gcsfs < 2026.7.0 has no split_range")
     monkeypatch.setattr(gcsfs.core, "DEFAULT_CONCURRENCY", concurrency)
     if not splits:  # gcsfs < 2026.7.0
         monkeypatch.setattr("datachain.client.gcs.split_range", None)
