@@ -32,8 +32,8 @@ def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
 
 
 def _gone(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> OSError:
-    """A read of a file whose path or commit is gone; a known size skips the
-    lookup that would say so on open."""
+    """The error when a file's path or commit is gone; with a known size, the first
+    read raises it instead of open()."""
     from .hf import _unavailable
 
     revision = getattr(file_obj.resolved_path, "revision", None)
