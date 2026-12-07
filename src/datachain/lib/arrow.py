@@ -223,8 +223,7 @@ def _probe_group(
     batch_size: int,
     index: str,
 ) -> pa.Table:
-    """The filter columns of the rows in a row group that `filter` keeps, with
-    their positions in the group, read a batch at a time."""
+    """The rows of a row group that the filter keeps, and their positions."""
     hits, offset = [], 0
     with safe_closing(
         part.to_batches(schema=schema, columns=keys, batch_size=batch_size)
@@ -285,9 +284,9 @@ def filter_batches(
     filter_columns: Sequence[str],
     **kw: Any,
 ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
-    """Yield the rows the filter keeps. Small row groups are scanned in one
-    pass; large ones read filter columns first, then scan four groups at a time
-    after two match until a window has no match."""
+    """Yield the rows the filter keeps. A large row group is read in two passes:
+    filter columns, then the rest of the matching rows. After two groups match,
+    groups are read whole, four at a time, until four in a row have no match."""
     (frag,) = ds.get_fragments()
     schema, columns = ds.schema, kw.get("columns") or ds.schema.names
     keys = [c for c in filter_columns if c in schema.names]
@@ -351,8 +350,8 @@ def filter_batches(
 class ArrowGenerator(Generator):
     # Rows per scanned batch: small enough to bound memory over many files.
     DEFAULT_BATCH_SIZE = 2**14
-    # A predicate that every row SQL filters in matches, the columns it reads,
-    # and the hash of the SQL it was translated from.
+    # The Arrow predicate (a superset of the SQL filter), its columns, and the
+    # SQL's hash.
     filter: pc.Expression | None = None
     filter_columns: tuple[str, ...] = ()
     filter_hash: str = ""

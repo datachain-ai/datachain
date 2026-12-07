@@ -83,7 +83,7 @@ All columns are read when:
 
 Each such chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
-When `columns` and `output` are omitted, Parquet also applies `filter()` conditions on `int`, `str`, `bool`, and `bytes` columns while reading the file, so only matching rows are read; results are unchanged. A filter is applied this way when only `filter()`, `select()`, and `order_by()` come between it and `read_parquet()`, and not for the reads above that read every column. Each different filter reads the file again; to filter one file many ways, `persist()` it first.
+If your chain filters rows by a number, string, bool or bytes column, Parquet skips the rows that don't match while reading. This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 
 For `read_csv()`, `read_parquet()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 
