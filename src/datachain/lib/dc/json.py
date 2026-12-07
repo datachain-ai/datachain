@@ -32,7 +32,7 @@ class _ReadJson(Generator):
         # The function's signature gives the step its params and output.
         self.process = parse  # type: ignore[method-assign]
         self.prefetch_max_size = prefetch_max_size
-        # read_meta() arguments, given for an inferred model the planner may narrow
+        # read_meta() arguments to narrow an inferred model; None for a user spec
         self.read_args = read_args
         self.projectable = read_args is not None
 
