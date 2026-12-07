@@ -1,7 +1,7 @@
 import copy
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import cloudpickle
@@ -36,11 +36,13 @@ class _ReadJson(Generator):
         self.read_args = read_args
         self.projectable = read_args is not None
 
-    def project(self, names: set[str]) -> "_ReadJson | None":
+    def project(
+        self, names: set[str] | None, filters: Sequence[Any] = ()
+    ) -> "_ReadJson | None":
         """Return a copy building only the model fields that ``names`` use,
-        or None when nothing would be dropped.
+        or None when nothing would be dropped; JSON rows aren't filtered.
         """
-        if self.read_args is None or self.output is None:
+        if names is None or self.read_args is None or self.output is None:
             return None
         [(column, model)] = self.output.values.items()
         # SQLite resolves column names case-insensitively.
