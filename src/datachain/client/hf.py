@@ -130,7 +130,7 @@ class HfClient(Client):
             if uri.path_in_repo:
                 try:
                     await asyncio.to_thread(fs.info, path, refresh=True)  # a file
-                except FileNotFoundError:  # huggingface_hub 1.x names a parent
+                except FileNotFoundError:  # the SDK 1.x names the missing parent
                     raise FileNotFoundError(path) from None
             return
 

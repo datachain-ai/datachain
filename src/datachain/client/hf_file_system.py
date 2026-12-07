@@ -67,9 +67,8 @@ class PinnedHfFileSystem(HfFileSystem):
 
 
 class HubListing:
-    """Batches of the files below an ``hf://`` URI, then each batch with its
-    metadata: a repository lists its plain tree at one commit and expands up to
-    ``PATHS`` files a request; a bucket lists them complete."""
+    """Lists the files below an ``hf://`` URI in batches: a repository's tree at one
+    commit, with last commits from ``paths-info``; a bucket's complete entries."""
 
     PATHS = 999  # the Hub takes up to 999 paths and 1 MiB a request
 
@@ -105,7 +104,7 @@ class HubListing:
             )
         try:
             first = next(tree)
-        except (EntryNotFoundError, StopIteration):  # a file, nothing, or empty
+        except (EntryNotFoundError, StopIteration):  # a file, missing, or empty
             return
         entries = chain([first], tree)
         files = (e for e in entries if isinstance(e, RepoFile | BucketFile))
@@ -121,7 +120,7 @@ class HubListing:
         except HfHubHTTPError as e:
             if e.response.status_code != 413 or len(files) == 1:
                 raise
-        half = len(files) // 2  # long paths: over 1 MiB
+        half = len(files) // 2  # over 1 MiB of long paths: split the request
         return self.expand(files[:half]) + self.expand(files[half:])
 
     def _paths_info(
@@ -142,7 +141,7 @@ class HubListing:
         return expanded
 
     def _request(self, method: Literal["GET", "POST"], endpoint: str, **kwargs) -> Any:
-        """A repository API reply; HfApi does not retry a 429 or a 5xx here."""
+        """A repository API reply, retried on 429 and 5xx (HfApi doesn't)."""
         response = http_backoff(
             method,
             f"{self.api.endpoint}/api/{self.uri.type}s/{self.uri.id}/{endpoint}",
