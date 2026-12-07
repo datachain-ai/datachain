@@ -425,22 +425,13 @@ class DataChain:
         """Returns Column instance with a type if name is found in current schema,
         otherwise raises an exception.
         """
-        if "." in name:
-            name_path = name.split(".")
-        elif DEFAULT_DELIMITER in name:
-            name_path = name.split(DEFAULT_DELIMITER)
-        else:
-            name_path = [name]
-        for path, type_, _, _ in self.signals_schema.get_flat_tree():
-            if path == name_path:
-                if (err := self.signals_schema.multiarm_root_error(name)) is not None:
-                    raise err
-                return Column(name, python_to_sql(type_))
-
-        if (resolved := self.signals_schema.resolve_arm_path(name)) is not None:
-            return self.column(resolved)
-
-        raise ValueError(f"Column with name {name} not found in the schema")
+        db = self.signals_schema.to_db_col(name)
+        try:
+            return self.signals_schema.column(db)
+        except SignalResolvingError as err:
+            raise ValueError(
+                f"Column with name {name} not found in the schema"
+            ) from err
 
     def c(self, column: str | Column) -> Column:
         """Returns Column instance attached to the current chain."""
@@ -1919,10 +1910,9 @@ class DataChain:
                     raise SignalResolvingError([col], "is not found")
                 for leaf in cast("list[Column]", columns):
                     add_partition_col(leaf)
-                    # GROUP BY the ancestor sentinel so the result keeps _type_tag.
-                    sentinel = self.signals_schema.enclosing_type_tag(leaf.name)
-                    if sentinel:
-                        add_partition_col(Column(sentinel))
+                    # GROUP BY ancestor sentinels so the result keeps every _type_tag.
+                    for tag in self.signals_schema.tags(leaf.name):
+                        add_partition_col(Column(tag.column))
 
                 # For nested field references (e.g., "nested.level1.name"),
                 # we need to distinguish between:

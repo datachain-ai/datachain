@@ -658,6 +658,45 @@ def test_isnone_and_count_of_a_union_in_an_arm_take_a_path_without_the_arm_name(
     assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
 
 
+def test_filter_on_short_nested_union_root_raises_column_error(test_session):
+    chain = dc.read_values(
+        holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
+        output={"holder": _PetHolder | _Foo},
+        session=test_session,
+    )
+    with pytest.raises(DataChainColumnError, match="multi-arm Union"):
+        chain.filter(C("holder.pet") == 1)
+
+
+def test_mutate_expr_on_optional_model_field(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        foo=[_Foo(a=10, b="old"), None],
+        output={"id": int, "foo": _Foo | None},
+        session=test_session,
+    ).mutate(foo__a=C("foo.a") + 1)
+    assert chain.order_by("id").to_values("foo.a") == [11, None]
+
+
+def test_group_by_nested_optional_model_keeps_outer_tag(test_session):
+    class _Inner(DataModel):
+        x: int = 0
+
+    class _Outer(DataModel):
+        inner: _Inner | None = None
+        y: int = 0
+
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        o=[_Outer(inner=_Inner(x=1), y=10), _Outer(inner=None, y=20), None],
+        output={"id": int, "o": _Outer | None},
+        session=test_session,
+    )
+    for key in ("o.inner", "o.inner.x"):
+        grouped = chain.group_by(cnt=func.count(), partition_by=key)
+        assert sum(grouped.to_values("cnt")) == 3
+
+
 def test_union_cannot_be_a_diff_key(test_session):
     def chain():
         return dc.read_values(

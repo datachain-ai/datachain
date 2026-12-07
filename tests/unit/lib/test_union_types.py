@@ -520,7 +520,10 @@ def test_dotted_and_double_underscore_names_read_a_model_field(test_session, nam
     "db_col, tag", [("v", None), ("v___type_tag", None), ("v__Foo__a", "v___type_tag")]
 )
 def test_enclosing_type_tag_is_for_columns_under_a_union(db_col, tag):
-    assert SignalSchema({"v": Foo | Bar}).enclosing_type_tag(db_col) == tag
+    schema = SignalSchema({"v": Foo | Bar})
+    assert schema.enclosing_type_tag(db_col) == tag
+    if tag is None:
+        assert schema.tagged_parent(db_col) is None
 
 
 def test_same_named_arms_answer_false_instead_of_raising():
