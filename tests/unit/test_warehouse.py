@@ -834,6 +834,16 @@ def _assert_matches_plain_join(
 
 
 @skip_if_not_sqlite
+@pytest.mark.parametrize("aggregate", [dc.func.max, dc.func.count])
+def test_a_merge_on_an_aggregate_is_not_materialized(test_session, aggregate):
+    left = dc.read_values(id=[1, 2, 3], session=test_session)
+    right = dc.read_values(rid=[1, 2, 3], name=["a", "b", "c"], session=test_session)
+
+    with pytest.raises(Exception, match="misuse of aggregate"):
+        left.merge(right, on="id", right_on=aggregate("rid")).to_list()
+
+
+@skip_if_not_sqlite
 @pytest.mark.parametrize("inner", [False, True])
 def test_computed_join_keeps_matches_across_union_arm_affinities(sqlite_db, inner):
     left = _table(sqlite_db, "arm_left", [{"key": "01"}], sa.Column("key", sa.String))

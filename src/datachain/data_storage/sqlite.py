@@ -34,7 +34,8 @@ from sqlalchemy.sql.elements import (
     Label,
     TypeCoerce,
 )
-from sqlalchemy.sql.expression import cast
+from sqlalchemy.sql.expression import Over, cast
+from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import Join, Select
 from sqlalchemy.sql.sqltypes import TupleType
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
@@ -172,6 +173,21 @@ def _is_computed(expression: "ColumnElement") -> bool:
     return any(not isinstance(p, (ColumnClause, Label)) for p in expression.proxy_set)
 
 
+# SQLite's aggregates: a probed key would fold the side into one row.
+_AGGREGATES = frozenset(
+    {"avg", "count", "group_concat", "json_group_array", "json_group_object"}
+    | {"max", "min", "string_agg", "sum", "total"}
+)
+
+
+def _aggregates(expression: "ColumnElement") -> bool:
+    return any(
+        isinstance(node, Over)
+        or (isinstance(node, FunctionElement) and node.name.lower() in _AGGREGATES)
+        for node in iterate(expression)
+    )
+
+
 def _has_affinity(expression: "ColumnElement") -> bool:
     return all(isinstance(p, (ColumnClause, Label, Cast)) for p in expression.proxy_set)
 
@@ -307,6 +323,7 @@ def _probe_computed_keys(
                     if (
                         tables == {side}
                         and _is_computed(key)
+                        and not _aggregates(key)
                         and len(_python_types(key)) <= 1
                     ):
                         side_keys[key] = (term, other)
