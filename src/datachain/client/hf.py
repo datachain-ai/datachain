@@ -5,8 +5,6 @@ import re
 from threading import Event
 from typing import Any
 
-from huggingface_hub.utils import EntryNotFoundError
-
 from datachain.lib.file import File
 
 from .fsspec import Client
@@ -218,28 +216,23 @@ class HfClient(Client):
         expected_size: int | None = None,
         revision: str | None = None,
     ) -> None:
-        try:
-            with (
-                self.fs.sync_fs.open(
-                    path, "rb", block_size=0, revision=revision
-                ) as src,
-                open(dst, "wb") as out,
+        with (
+            self.fs.sync_fs.open(path, "rb", block_size=0, revision=revision) as src,
+            open(dst, "wb") as out,
+        ):
+            written = 0
+            while (stop is None or not stop.is_set()) and (
+                chunk := src.read(self.CHUNK_SIZE)
             ):
-                written = 0
-                while (stop is None or not stop.is_set()) and (
-                    chunk := src.read(self.CHUNK_SIZE)
-                ):
-                    out.write(chunk)
-                    written += len(chunk)
-                    callback.relative_update(len(chunk))
-                if stop is None or not stop.is_set():
-                    for expected in (expected_size, getattr(src, "size", None)):
-                        if isinstance(expected, int) and written != expected:
-                            raise OSError(
-                                f"Expected {expected} bytes for {path}, got {written}"
-                            )
-        except EntryNotFoundError as e:
-            raise FileNotFoundError(path) from e
+                out.write(chunk)
+                written += len(chunk)
+                callback.relative_update(len(chunk))
+            if stop is None or not stop.is_set():
+                for expected in (expected_size, getattr(src, "size", None)):
+                    if isinstance(expected, int) and written != expected:
+                        raise OSError(
+                            f"Expected {expected} bytes for {path}, got {written}"
+                        )
 
     def rel_path(self, path):
         return posixpath.relpath(path, self.name)

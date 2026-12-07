@@ -35,13 +35,14 @@ def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
     )
 
 
-def _gone(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> OSError:
+def _gone(file_obj: HfFileSystemFile) -> OSError:
     """The error when a file's path or commit is gone; with a known size, the first
-    read raises it instead of open()."""
-    from .hf import _unavailable
+    read raises it instead of open(). It names the revision only if it's a commit."""
+    from .hf import COMMIT, _unavailable
 
-    revision = getattr(file_obj.resolved_path, "revision", None)
-    return _unavailable(FileNotFoundError(file_obj.path), file_obj.path, revision)
+    revision = getattr(file_obj.resolved_path, "revision", None) or ""
+    pinned = revision if COMMIT.fullmatch(revision) else None
+    return _unavailable(FileNotFoundError(file_obj.path), file_obj.path, pinned)
 
 
 class _PinnedStreamFile(HfFileSystemStreamFile):
@@ -66,8 +67,8 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
     def _open_connection(self):
         try:
             super()._open_connection()
-        except (EntryNotFoundError, RevisionNotFoundError) as e:
-            raise _gone(self) from e
+        except EntryNotFoundError as e:  # a known size skips the lookup
+            raise FileNotFoundError(self.path) from e
         self._take_size()
         if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
             # a full body on resume: skip what was read
