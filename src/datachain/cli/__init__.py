@@ -78,15 +78,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "internal-run-udf-worker":
         return handle_udf_runner()
 
-    while subcommands := getattr(parser, "subcommands", None):
-        name = getattr(args, subcommands.dest)
-        if name is None:
-            if sys.version_info[:2] == (3, 14):
-                # Python 3.14 argparse picks colors by stdout, even for stderr.
-                parser.color = False
-            parser.print_help(sys.stderr)
-            return 1
-        parser = subcommands.choices[name]
+    if (help_parser := parser.missing_subcommand_parser(args)) is not None:
+        if sys.version_info[:2] == (3, 14):
+            # Python 3.14 argparse picks colors by stdout, even for stderr.
+            help_parser.color = False
+        help_parser.print_help(sys.stderr)
+        return 1
 
     logger.addHandler(logging.StreamHandler())
     logging_level = get_logging_level(args)

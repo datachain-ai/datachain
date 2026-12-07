@@ -1,6 +1,16 @@
-from argparse import Action, ArgumentParser, ArgumentTypeError, HelpFormatter
+from argparse import (
+    SUPPRESS,
+    Action,
+    ArgumentParser,
+    ArgumentTypeError,
+    HelpFormatter,
+)
+from typing import TYPE_CHECKING
 
 from datachain.cli.utils import CommaSeparatedArgs
+
+if TYPE_CHECKING:
+    from argparse import Namespace, _SubParsersAction
 
 FIND_COLUMNS = ["du", "name", "path", "size", "type"]
 
@@ -16,6 +26,8 @@ class CustomHelpFormatter(HelpFormatter):
 
 
 class CustomArgumentParser(ArgumentParser):
+    subcommands: "_SubParsersAction[CustomArgumentParser] | None" = None
+
     def error(self, message):
         internal_commands = ["internal-run-udf", "internal-run-udf-worker"]
 
@@ -24,14 +36,30 @@ class CustomArgumentParser(ArgumentParser):
         super().error(message)
 
     def add_subparsers(self, **kwargs):
-        # main() walks these to print the help of a command run without a subcommand.
         kwargs.setdefault("title", "Available Commands")
-        kwargs.setdefault("metavar", "COMMAND")
+        metavar = kwargs.setdefault("metavar", "COMMAND")
+        placeholder = metavar or "COMMAND"
         kwargs.setdefault(
-            "help", f"Use `{self.prog} COMMAND --help` for command-specific help"
+            "help",
+            f"Use `{self.prog} {placeholder} --help` for command-specific help",
         )
-        self.subcommands = super().add_subparsers(**kwargs)
-        return self.subcommands
+        subcommands = super().add_subparsers(**kwargs)
+        self.subcommands = subcommands
+        return subcommands
+
+    def missing_subcommand_parser(
+        self, args: "Namespace"
+    ) -> "CustomArgumentParser | None":
+        current: CustomArgumentParser = self
+        while current.subcommands is not None:
+            dest = current.subcommands.dest
+            if dest in (None, "", SUPPRESS):
+                raise RuntimeError(f"Subparsers for `{current.prog}` must set dest")
+            name = getattr(args, dest)
+            if name is None:
+                return current
+            current = current.subcommands.choices[name]
+        return None
 
 
 def find_columns_type(
