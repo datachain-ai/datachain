@@ -586,6 +586,8 @@ def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
 def test_read_that_gcsfs_splits_into_parallel_ranges_is_left_to_it(
     stub_client, monkeypatch, splits, concurrency, size, length, checked
 ):
+    if not hasattr(gcsfs.core, "DEFAULT_CONCURRENCY"):
+        pytest.skip("gcsfs < 2026.4.0 reads a range in one request")
     if splits and split_range is None:
         pytest.skip("gcsfs < 2026.7.0 has no split_range")
     monkeypatch.setattr(gcsfs.core, "DEFAULT_CONCURRENCY", concurrency)
@@ -595,6 +597,13 @@ def test_read_that_gcsfs_splits_into_parallel_ranges_is_left_to_it(
     expected = _GZIPPED[:length] if length > 0 else _GZIPPED
 
     assert stub_client.read_checked(file, length) == (expected if checked else None)
+
+
+def test_read_is_checked_when_gcsfs_cannot_split(stub_client, monkeypatch):
+    monkeypatch.delattr(gcsfs.core, "DEFAULT_CONCURRENCY", raising=False)
+    file = _STUB_FILE.model_copy(update={"size": 20 << 20, "version": ""})
+
+    assert stub_client.read_checked(file, -1) == _GZIPPED
 
 
 def test_cached_read_does_not_create_the_filesystem(tmp_path, mocker):
