@@ -751,3 +751,43 @@ def test_to_storage_filename_checks_the_files_a_union_holds(
     else:
         chain.to_storage(output, signal=signal, placement="filename")
         assert {p.name: p.read_bytes() for p in output.iterdir()} == exported
+
+
+@pytest.mark.parametrize(
+    "second,stale_image_path,duplicate",
+    [
+        ("b.bin", "left/a.bin", False),
+        ("a.bin", "left/b.bin", True),
+    ],
+    ids=["distinct_active_stale_dup", "duplicate_active_stale_distinct"],
+)
+def test_to_storage_filename_ignores_stale_inactive_arm_paths(
+    test_session, tmp_path, second, stale_image_path, duplicate
+):
+    for path, data in (("left/a.bin", b"image"), (f"right/{second}", b"video")):
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_bytes(data)
+    records = dc.read_values(
+        value=[
+            ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
+            VideoFile(source=tmp_path.as_uri(), path=f"right/{second}"),
+        ],
+        output={"value": ImageFile | VideoFile},
+        session=test_session,
+    ).to_records()
+    records[0]["value___type_tag"] = "ImageFile"
+    records[1]["value___type_tag"] = "VideoFile"
+    records[1]["value__ImageFile__path"] = stale_image_path
+    chain = dc.read_records(
+        records, schema={"value": ImageFile | VideoFile}, session=test_session
+    )
+    output = tmp_path / "out"
+    if duplicate:
+        with pytest.raises(ValueError, match="Files with the same name found"):
+            chain.to_storage(output, signal="value", placement="filename")
+    else:
+        chain.to_storage(output, signal="value", placement="filename")
+        assert {p.name: p.read_bytes() for p in output.iterdir()} == {
+            "a.bin": b"image",
+            "b.bin": b"video",
+        }

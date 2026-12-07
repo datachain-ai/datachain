@@ -3570,7 +3570,11 @@ class DataChain:
             return
         if placement == "filename":
             paths = [schema.column(f"{s}.path") for s in at]
-            path = sqlalchemy.func.coalesce(*paths) if len(paths) > 1 else paths[0]
+            path = (
+                sqlalchemy.case(*zip(held, paths, strict=True))
+                if len(paths) > 1
+                else paths[0]
+            )
             if files._query.distinct(pathfunc.name(path)).count() != count:
                 raise ValueError("Files with the same name found")
 
