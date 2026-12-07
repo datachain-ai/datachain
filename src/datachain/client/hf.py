@@ -103,6 +103,7 @@ class HfClient(Client):
     ) -> None:
         from huggingface_hub.errors import (
             BucketNotFoundError,
+            GatedRepoError,
             RepositoryNotFoundError,
             RevisionNotFoundError,
         )
@@ -111,15 +112,18 @@ class HfClient(Client):
         from .hf_file_system import HubListing
 
         prefix = start_prefix.strip("/")
-        path = f"{self.name}/{prefix}".rstrip("/")
+        name = self.name.rstrip("/")
+        path = f"{name}/{prefix}".rstrip("/")
         uri = parse_hf_uri(f"hf://{path}")
-        sub = f"{uri.path_in_repo}/" if uri.path_in_repo else ""
-        base = f"{prefix}/" if prefix else ""
+        root = path.removesuffix(f"/{uri.path_in_repo}") if uri.path_in_repo else path
+        name_prefix = f"{name}/"
         fs = self.fs.sync_fs
         listing = HubListing(fs, uri)
         batches = listing.batches()
         try:
             batch = await asyncio.to_thread(next, batches, None)
+        except GatedRepoError:
+            raise
         except (
             BucketNotFoundError,
             RepositoryNotFoundError,
@@ -137,23 +141,32 @@ class HfClient(Client):
         pending: deque[asyncio.Task] = deque()
         with tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False) as pbar:
 
-            async def put(entries: list) -> None:
-                rows = [
-                    self.info_to_file(vars(e), base + e.path.removeprefix(sub))
-                    for e in entries
-                ]
-                await result_queue.put(rows)
-                pbar.update(len(rows))
+            async def emit_next() -> None:
+                entries = await pending[0]
+                pending.popleft()
+                rows = []
+                for e in entries:
+                    if not e.path or not self._is_valid_key(e.path):
+                        continue
+                    full = f"{root}/{e.path}"
+                    if not full.startswith(name_prefix):
+                        continue
+                    rows.append(
+                        self.info_to_file(vars(e), full.removeprefix(name_prefix))
+                    )
+                if rows:
+                    await result_queue.put(rows)
+                    pbar.update(len(rows))
 
             try:
                 while batch:
                     expand = asyncio.to_thread(listing.expand, batch)
                     pending.append(asyncio.ensure_future(expand))
                     if len(pending) >= self.EXPAND_REQUESTS:
-                        await put(await pending.popleft())
+                        await emit_next()
                     batch = await asyncio.to_thread(next, batches, None)
                 while pending:
-                    await put(await pending.popleft())
+                    await emit_next()
             finally:
                 for task in pending:
                     task.cancel()
@@ -205,7 +218,10 @@ class HfClient(Client):
         )
 
     def rel_path(self, path):
-        return posixpath.relpath(path, self.name)
+        # Model paths omit "models/" when resolved by HfFileSystem.
+        name = self.name.rstrip("/").removeprefix("models/")
+        path = path.removeprefix("models/")
+        return posixpath.relpath(path, "." if name == "models" else name)
 
 
 def _unavailable(error: OSError, path: str, version: str | None) -> OSError:

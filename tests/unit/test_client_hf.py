@@ -3,6 +3,7 @@ import base64
 import importlib
 import json
 import pickle
+import posixpath
 import re
 import threading
 import time
@@ -17,7 +18,11 @@ from urllib.parse import parse_qs, unquote
 import pytest
 from fsspec.asyn import sync
 from huggingface_hub import hf_file_system
-from huggingface_hub.errors import EntryNotFoundError
+from huggingface_hub.errors import (
+    EntryNotFoundError,
+    GatedRepoError,
+    HfHubHTTPError,
+)
 from huggingface_hub.hf_file_system import HfFileSystemFile
 from huggingface_hub.utils import _http, get_session
 
@@ -570,6 +575,10 @@ def test_unpinned_paths_use_sdk_repo_type(catalog, hub, path):
     resolved = client.fs.sync_fs.resolve_path(path)
     assert resolved.repo_id == "org/repo"
     assert resolved.path_in_repo == "a.txt"
+    if not path.startswith("datasets/"):
+        rel = client.rel_path(resolved.unresolve())
+        client.validate_file_path(rel)
+        assert rel == "repo/a.txt"
 
 
 def test_special_ref_path_matches_sdk_parsing(client, hub):
@@ -632,6 +641,15 @@ def test_listing_a_missing_repo_revision_or_bucket(catalog, hub, name, path, rea
     client = HfClient(name, {"token": False}, catalog.cache)
     with pytest.raises(FileNotFoundError, match=re.escape(f"{name}/{path}{reason}")):
         _listing(client, path)
+
+
+@pytest.mark.parametrize("endpoint", ["/revision/", "/tree/", "/paths-info/"])
+def test_listing_a_gated_repository_raises_gated_repo_error(client, hub, endpoint):
+    hub.intercept = lambda request: (
+        hub._error(401, "GatedRepo") if endpoint in request.url.path else None
+    )
+    with pytest.raises(GatedRepoError):
+        _listing(client, "org/repo")
 
 
 def test_a_listing_asks_for_the_commit_once(client, hub):
@@ -815,6 +833,48 @@ def test_recursive_listing_of_a_bucket_skips_siblings(catalog, hub):
     assert _tree_requests(hub) == 1
 
 
+def test_recursive_listing_of_a_bucket_skips_folder_markers(catalog, hub):
+    hub.bucket.update(
+        {
+            "logs/": b"",
+            "logs/a.parquet": b"a",
+            "logs/sub/": b"",
+            "logs/sub/b.parquet": b"bb",
+            "empty/": b"",
+        }
+    )
+    client = HfClient("buckets", {"token": False}, catalog.cache)
+
+    assert _listing(client, "org/bucket/logs") == [
+        [
+            ("org/bucket/logs/a.parquet", 1, "xet-logs/a.parquet", ""),
+            ("org/bucket/logs/sub/b.parquet", 2, "xet-logs/sub/b.parquet", ""),
+        ]
+    ]
+    assert _listing(client, "org/bucket/empty") == []
+
+
+def test_recursive_listing_with_dot_segment_prefix_preserves_canonical_path(
+    catalog, client, hub
+):
+    hub.commit(NEW, {"a/b/c.txt": b"c", "other/d.txt": b"d"}, "main")
+    tree = hub._tree
+
+    def normalized_tree(request, files, folder, sha=""):
+        if sha and folder:
+            norm = posixpath.normpath(folder)
+            folder = "" if norm == "." else norm
+        return tree(request, files, folder, sha)
+
+    hub._tree = normalized_tree
+
+    assert _listing(client, "org/repo/a/./b") == [
+        [("org/repo/a/b/c.txt", 1, "blob-bbbb-a/b/c.txt", NEW)]
+    ]
+    scoped = HfClient("datasets/org/repo/a", {"token": False}, catalog.cache)
+    assert _listing(scoped, "../other") == []
+
+
 def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub, monkeypatch):
     monkeypatch.setattr(HubListing, "PATHS", 1)
     hub.commit(NEW, {"a.txt": b"a", "b.txt": b"b", "c.txt": b"c"}, "main")
@@ -843,6 +903,63 @@ def test_a_413_halves_the_paths_sent(client, hub):
 
     assert len([row for page in _listing(client, "org/repo") for row in page]) == 200
     assert sizes == [200, 100, 100]
+
+
+@pytest.mark.parametrize("status", [403, 413])
+def test_paths_info_propagates_non_413_and_single_path_413_errors(client, hub, status):
+    hub.intercept = lambda request: (
+        hub.http.Response(status) if _paths_info(request) is not None else None
+    )
+
+    with pytest.raises(HfHubHTTPError) as exc:
+        _listing(client, "org/repo")
+    assert exc.value.response.status_code == status
+
+
+def test_pending_expand_tasks_are_cleaned_up_on_error(client, hub, monkeypatch):
+    monkeypatch.setattr(HubListing, "PATHS", 1)
+    hub.commit(NEW, {f"f{i}.txt": b"x" for i in range(6)}, "main")
+    hub.intercept = lambda request: (
+        hub.http.Response(403) if _paths_info(request) is not None else None
+    )
+    unretrieved: list[dict] = []
+    loop = get_loop()
+    orig_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unretrieved.append(ctx))
+    try:
+        with pytest.raises(HfHubHTTPError):
+            _listing(client, "org/repo")
+    finally:
+        loop.set_exception_handler(orig_handler)
+
+    assert unretrieved == []
+
+
+def test_model_and_repo_scoped_clients_list_and_resolve_rel_paths(catalog, hub):
+    models_client = HfClient("models", {"token": False}, catalog.cache)
+    assert models_client.rel_path("org/repo/a.txt") == "org/repo/a.txt"
+    assert models_client.rel_path("models/org/repo/a.txt") == "org/repo/a.txt"
+
+    async def nested_models():
+        return [
+            row.path
+            async for page in models_client.scandir("org/repo", method="nested")
+            for row in page
+        ]
+
+    assert sync(get_loop(), nested_models) == ["org/repo/a.txt"]
+
+    scoped_models = HfClient("models/org/repo", {"token": False}, catalog.cache)
+    assert scoped_models.rel_path("org/repo/a.txt") == "a.txt"
+
+    short_model = HfClient("org", {"token": False}, catalog.cache)
+    assert short_model.rel_path("models/org/repo/a.txt") == "repo/a.txt"
+    assert _listing(short_model, "repo") == [
+        [("repo/a.txt", 6, "blob-bbbb-a.txt", NEW)]
+    ]
+
+    scoped_dataset = HfClient("datasets/org/repo", {"token": False}, catalog.cache)
+    assert _listing(scoped_dataset, "") == [[("a.txt", 6, "blob-bbbb-a.txt", NEW)]]
 
 
 def test_a_nested_listing_lists_the_repository(client, hub):
