@@ -1,10 +1,4 @@
-from argparse import (
-    SUPPRESS,
-    Action,
-    ArgumentParser,
-    ArgumentTypeError,
-    HelpFormatter,
-)
+from argparse import Action, ArgumentParser, ArgumentTypeError, HelpFormatter
 from typing import TYPE_CHECKING
 
 from datachain.cli.utils import CommaSeparatedArgs
@@ -26,7 +20,7 @@ class CustomHelpFormatter(HelpFormatter):
 
 
 class CustomArgumentParser(ArgumentParser):
-    subcommands: "_SubParsersAction[ArgumentParser] | None" = None
+    commands: "_SubParsersAction[CustomArgumentParser] | None" = None
 
     def error(self, message):
         internal_commands = ["internal-run-udf", "internal-run-udf-worker"]
@@ -35,33 +29,24 @@ class CustomArgumentParser(ArgumentParser):
         message = message.replace(hidden_portion, "")
         super().error(message)
 
-    def add_subparsers(self, **kwargs):
-        kwargs.setdefault("title", "Available Commands")
-        metavar = kwargs.setdefault("metavar", "COMMAND")
-        placeholder = metavar or "COMMAND"
-        kwargs.setdefault(
-            "help",
-            f"Use `{self.prog} {placeholder} --help` for command-specific help",
+    def add_commands(self, *, dest: str) -> "_SubParsersAction[CustomArgumentParser]":
+        self.commands = self.add_subparsers(
+            dest=dest,
+            title="Available Commands",
+            metavar="COMMAND",
+            help=f"Use `{self.prog} COMMAND --help` for command-specific help",
         )
-        subcommands = super().add_subparsers(**kwargs)
-        self.subcommands = subcommands
-        return subcommands
+        return self.commands
 
-    def missing_subcommand_parser(
+    def missing_command_parser(
         self, args: "Namespace"
     ) -> "CustomArgumentParser | None":
-        current: ArgumentParser = self
-        while (
-            isinstance(current, CustomArgumentParser)
-            and current.subcommands is not None
-        ):
-            dest = current.subcommands.dest
-            if dest in (None, "", SUPPRESS):
-                raise RuntimeError(f"Subparsers for `{current.prog}` must set dest")
-            name = getattr(args, dest)
+        parser = self
+        while parser.commands is not None:
+            name = getattr(args, parser.commands.dest)
             if name is None:
-                return current
-            current = current.subcommands.choices[name]
+                return parser
+            parser = parser.commands.choices[name]
         return None
 
 
