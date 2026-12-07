@@ -77,13 +77,13 @@ If your chain uses only some columns, for example after `select()` or `group_by(
 
 All columns are read when:
 
-- you pass `output`, `column`, or a JSON `spec` (`columns` reads exactly the columns you list);
+- you pass `output` or `column` (`columns` reads exactly the columns you list);
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
 - the file was written by DataChain.
 
 Each such chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
-If your chain filters rows by a number, string, bool or bytes column, Parquet skips the rows that don't match while reading. This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
+If your chain filters rows by an integer, string, bool or bytes column, Parquet skips the rows that don't match while reading. This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls, and not when all columns are read (see above). Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 
 For `read_csv()`, `read_parquet()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 

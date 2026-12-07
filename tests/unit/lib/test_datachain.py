@@ -37,7 +37,6 @@ from datachain.error import (
     ProjectNotFoundError,
 )
 from datachain.func import string
-from datachain.lib import meta_formats
 from datachain.lib.arrow import ArrowRow
 from datachain.lib.data_model import DataModel
 from datachain.lib.dc import C, DatasetPrepareError, Sys
@@ -3744,56 +3743,75 @@ def test_read_json_nrows_keep_the_chain_prefetch(
     assert chain._settings.prefetch == DEFAULT_PREFETCH
 
 
-def _built_json_models(monkeypatch) -> list[list[str]]:
-    """The fields of each JSON model read_json builds from a given spec."""
-    built: list[list[str]] = []
-    read_meta = meta_formats.read_meta
+def _narrowed_json_fields(monkeypatch) -> list[list[str]]:
+    """The model fields of each narrowed JSON read."""
+    from datachain.lib.dc.json import _ReadJson
 
-    def spy(*args, spec=None, **kwargs):
-        if spec is not None:
-            built.append(list(spec.model_fields))
-        return read_meta(*args, spec=spec, **kwargs)
+    narrowed: list[list[str]] = []
+    project = _ReadJson.project
 
-    monkeypatch.setattr(meta_formats, "read_meta", spy)
-    return built
+    def spy(self, names, filters=()):
+        if (projected := project(self, names, filters)) is not None:
+            [model] = projected.output.values.values()
+            narrowed.append(list(model.model_fields))
+        return projected
 
-
-def _write_jsonl(path, n=3):
-    rows = [
-        {"user-id": i, "ts": f"t{i}", "nested": {"a": i, "b": [i]}} for i in range(n)
-    ]
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(_ReadJson, "project", spy)
+    return narrowed
 
 
-def test_read_json_builds_only_the_fields_a_chain_uses(
+def test_read_json_stores_only_the_fields_a_chain_uses(
     tmp_dir, test_session, monkeypatch
 ):
-    _write_jsonl(tmp_dir / "t.jsonl")
-    built = _built_json_models(monkeypatch)
+    rows = [
+        {"user-id": i, "ts": f"t{i}", "nested": {"a": i, "b": [i]}} for i in range(3)
+    ]
+    (tmp_dir / "t.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    narrowed = _narrowed_json_fields(monkeypatch)
     chain = dc.read_json(tmp_dir.as_uri(), format="jsonl", session=test_session)
 
     narrow = chain.select("jsonl.user_id", "jsonl.nested.a")
-    rows = narrow.to_list("jsonl.user_id", "jsonl.nested.a")
+    values = narrow.to_list("jsonl.user_id", "jsonl.nested.a")
 
-    assert sorted(rows) == [(0, 0), (1, 1), (2, 2)]
-    assert built == [["user_id", "nested"]]
+    assert sorted(values) == [(0, 0), (1, 1), (2, 2)]
+    assert narrowed == [["user_id", "nested"]]
     assert chain.order_by("jsonl.ts").to_values("jsonl")[0].nested.b == [0]
-    assert built == [["user_id", "nested"]]  # the whole model is not narrowed
+    assert narrowed == [["user_id", "nested"]]  # the whole model is not narrowed
 
 
-def test_read_json_with_a_spec_builds_it_whole(tmp_dir, test_session, monkeypatch):
+@pytest.mark.parametrize("checkpoints", [True, False])
+@pytest.mark.parametrize("given_spec", [True, False])
+def test_read_json_narrowed_keeps_the_rows_a_full_read_keeps(
+    tmp_dir, test_session, monkeypatch, checkpoints, given_spec
+):
+    if not checkpoints:
+        monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "True")
+
     class Rec(dc.DataModel):
-        ts: str
-        nested: dict
+        id: int
+        value: int
 
-    _write_jsonl(tmp_dir / "t.jsonl")
-    built = _built_json_models(monkeypatch)
+    # the schema comes from the first row: `value` is a required int
+    (tmp_dir / "sample.jsonl").write_text(json.dumps({"id": 0, "value": 0}) + "\n")
+    rows = [{"id": 1, "value": 2}, {"id": 2, "value": "bad"}, {"id": 3}]
+    (tmp_dir / "data" / "t.jsonl").parent.mkdir()
+    (tmp_dir / "data" / "t.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows)
+    )
     chain = dc.read_json(
-        tmp_dir.as_uri(), format="jsonl", spec=Rec, session=test_session
+        (tmp_dir / "data").as_uri(),
+        format="jsonl",
+        session=test_session,
+        **(
+            {"spec": Rec}
+            if given_spec
+            else {"schema_from": (tmp_dir / "sample.jsonl").as_uri()}
+        ),
     )
 
-    assert sorted(chain.select("jsonl.ts").to_values("jsonl.ts")) == ["t0", "t1", "t2"]
-    assert built == [["ts", "nested"]]  # the spec read_json was given, only
+    assert chain.select("jsonl.id").to_values("jsonl.id") == [1]
+    assert chain.count() == 1
+    assert chain.to_values("jsonl.id") == [1]
 
 
 def test_read_parquet_columns_are_part_of_the_step(abc_parquet, test_session):
