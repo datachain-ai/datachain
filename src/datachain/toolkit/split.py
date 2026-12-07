@@ -4,15 +4,27 @@ from datachain import C, DataChain
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.query.dataset import (
     SQLFilter,
+    SQLLimit,
     SQLMutate,
+    SQLOffset,
     SQLOrderBy,
     SQLSelect,
     SQLSelectExcept,
+    UDFSignal,
 )
 
 RESOLUTION = 2**31 - 1  # Maximum positive value for a 32-bit signed integer.
 # steps that keep the sys.rand of the table a chain reads
-_KEEP_SYS = (SQLFilter, SQLMutate, SQLOrderBy, SQLSelect, SQLSelectExcept)
+_KEEP_SYS = (
+    SQLFilter,
+    SQLLimit,
+    SQLMutate,
+    SQLOffset,
+    SQLOrderBy,
+    SQLSelect,
+    SQLSelectExcept,
+    UDFSignal,
+)
 
 
 def train_test_split(

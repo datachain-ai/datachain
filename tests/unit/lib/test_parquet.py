@@ -151,7 +151,7 @@ def test_read_parquet_reused_for_different_column_selections(
     assert arrow_reads == [["a"], ["c"], ["a", "b", "c"]]
 
 
-def test_read_parquet_reuses_cached_full_read_before_projecting(
+def test_read_parquet_projects_deterministically_after_full_read(
     rows_parquet, test_session, arrow_reads
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
@@ -162,10 +162,11 @@ def test_read_parquet_reuses_cached_full_read_before_projecting(
         (1, 10, 400),
     ]
     assert chain.to_values("a") == [3, 2, 1, 1]
+    assert chain.to_values("a") == [3, 2, 1, 1]
     assert chain.filter(C("b") > 10).count() == 2
-    assert arrow_reads == [["a", "b", "c"]]
+    assert arrow_reads == [["a", "b", "c"], ["a"], ["b"]]
     assert chain.settings(ephemeral=True).to_values("a") == [3, 2, 1, 1]
-    assert arrow_reads == [["a", "b", "c"], ["a"]]
+    assert arrow_reads == [["a", "b", "c"], ["a"], ["b"], ["a"]]
 
 
 def test_read_parquet_full_read_does_not_invalidate_narrow_map_checkpoint(
@@ -258,6 +259,36 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
         format="json"
     ).to_values("c") == [100, 200]
     assert arrow_reads == [["a", "b"], ["c"]]
+
+
+@pytest.mark.parametrize("preview_first", [True, False])
+def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
+    tmp_dir, test_session, preview_first
+):
+    path = tmp_dir / "rows.csv"
+    path.write_text("a,b\n1,10\n2,20\n3,30\n")
+    uri = path.as_uri()
+
+    preview = dc.read_csv(uri, nrows=1, session=test_session)
+    full = dc.read_csv(uri, source=False, session=test_session)
+    full_with_source = dc.read_csv(uri, source=True, session=test_session)
+
+    p_preview = preview._query.steps[-1].udf.inner.project({"a"})
+    p_full = full._query.steps[-1].udf.inner.project({"a"})
+    p_full_src = full_with_source._query.steps[-1].udf.inner.project({"a"})
+    assert p_preview is not None
+    assert p_full is not None
+    assert p_full_src is not None
+    for include_body in (True, False):
+        assert p_preview.hash(include_body) != p_full.hash(include_body)
+        assert p_full.hash(include_body) == p_full_src.hash(include_body)
+
+    if preview_first:
+        assert preview.to_values("a") == [1]
+        assert full.to_values("a") == [1, 2, 3]
+    else:
+        assert full.to_values("a") == [1, 2, 3]
+        assert preview.to_values("a") == [1]
 
 
 @pytest.mark.parametrize(

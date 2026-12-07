@@ -259,10 +259,10 @@ class ArrowGenerator(Generator):
             self._parts.clear()
 
     def hash(self, include_body: bool = True) -> str:
-        # The read schema and columns decide what is read, so reads that differ
-        # only in them must not reuse each other's results.
+        # The read schema, columns, and row limit decide what is read, so reads
+        # that differ in them must not reuse each other's results.
         schema = self.input_schema.to_string() if self.input_schema else ""
-        read = schema + json.dumps(self.columns)
+        read = schema + json.dumps([self.columns, self.nrows])
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
 
     def project(self, names: set[str]) -> "ArrowGenerator | None":

@@ -31,12 +31,17 @@ class _ReadJson(Generator):
         self.process = parse  # type: ignore[method-assign]
         self.parse = parse  # a narrowed read wraps it
         self.prefetch_max_size = prefetch_max_size
+        self._schema_hash: str | None = None
 
     def hash(self, include_body: bool = True) -> str:
-        # A narrowed read runs a wrapper; the parse it wraps (spec, format,
-        # jmespath, nrows) decides its rows.
+        # A narrowed read wraps self.parse and narrows self.output, so keep the
+        # full validation schema and wrapped parse (spec, format, jmespath, nrows).
+        assert self.output is not None
         parse = hash_callable(self.parse, include_body=include_body)
-        return hashlib.sha256((super().hash(include_body) + parse).encode()).hexdigest()
+        schema = self._schema_hash or self.output.hash()
+        return hashlib.sha256(
+            (super().hash(include_body) + parse + schema).encode()
+        ).hexdigest()
 
     def project(self, names: set[str]) -> "_ReadJson | None":
         """Return a copy storing only the model fields that ``names`` use, or None
@@ -60,6 +65,7 @@ class _ReadJson(Generator):
         if len(kept) == len(fields):
             return None
         projected = copy.copy(self)
+        projected._schema_hash = self._schema_hash or self.output.hash()
         # a partial model keeps the full one registered under its own name
         projected.output = self.output.to_partial(*(f"{column}.{f}" for f in kept))
         narrow = projected.output.values[column]

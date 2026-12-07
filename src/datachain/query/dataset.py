@@ -2550,20 +2550,7 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
-def _has_udf_checkpoint(step: RowGenerator, hasher: Any) -> bool:
-    h = hasher.copy()
-    h.update(step.hash().encode("utf-8"))
-    return bool(
-        step._find_udf_checkpoint(step.session.get_or_create_job(), h.hexdigest())
-    )
-
-
-def _project_step(
-    step: Step,
-    later_steps: Sequence[Step],
-    hasher: Any,
-    checkpoints_enabled: bool,
-) -> Step:
+def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
         and step.udf.inner.projectable
@@ -2574,15 +2561,7 @@ def _project_step(
         udf = attrs.evolve(
             step.udf, inner=projected, output=projected.output.to_udf_spec()
         )
-        narrow = attrs.evolve(step, udf=udf)
-        # Keep the read this chain already ran on, so the steps after it stay cached.
-        if (
-            checkpoints_enabled
-            and not _has_udf_checkpoint(narrow, hasher)
-            and _has_udf_checkpoint(step, hasher)
-        ):
-            return step
-        return narrow
+        return attrs.evolve(step, udf=udf)
     return step
 
 
@@ -2829,9 +2808,7 @@ class DatasetQuery:
         state = QueryState(self.catalog.warehouse)
         for i, step in enumerate(query.steps):
             hash_input = _hash
-            step = _project_step(
-                step, query.steps[i + 1 :], hasher, self.checkpoints_enabled
-            )
+            step = _project_step(step, query.steps[i + 1 :])
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash
