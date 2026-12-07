@@ -1258,8 +1258,9 @@ class DataChain:
         rule, a rerun with a different `batch` reuses completed results.
 
         With `settings(prefetch=N)`, up to N batches download at a time, the files
-        of each batch one after another, and up to 2N+T batches can be on local
-        disk per process, where T is `settings(threads=...)` (1 by default).
+        of each batch one after another, and the prefetch window holds up to 2N+T
+        batches on local disk per process, where T is `settings(threads=...)`
+        (1 by default); with `cache=True`, finished batches also stay on disk.
         `settings(batch_size=...)` sets database insert buffering, not the call
         size.
 
