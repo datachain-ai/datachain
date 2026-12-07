@@ -1270,6 +1270,32 @@ def test_delta_rejects_a_mutate_of_a_union_key_named_with_or_without_its_type(
         chain.mutate(**{target: "z"}).save("union_key_result")
 
 
+def test_delta_mutate_after_the_key_signal_becomes_a_union(test_session):
+    def parse(doc) -> ReorderedDeltaKey | IncompatibleDeltaKey:
+        return ReorderedDeltaKey(a=doc.a, b=doc.b)
+
+    dc.read_values(doc=[DeltaKey(a=1, b="x")], session=test_session).save(
+        "key_signal_source"
+    )
+    result = (
+        dc.read_dataset(
+            "key_signal_source",
+            delta=True,
+            delta_on="doc.a",
+            delta_result_on="id",
+            session=test_session,
+        )
+        .mutate(id=C("doc.a"))
+        .map(parsed=parse)
+        .select_except("doc")
+        .mutate(doc=C("parsed"))  # `doc.a` is now in both types
+        .mutate(n=1)
+        .save("key_signal_result")
+    )
+
+    assert result.to_list("id", "n") == [(1, 1)]
+
+
 def test_delta_gen_reports_the_key_column_that_changed(test_session):
     def generate(id, ts):
         yield id, ts + 1
