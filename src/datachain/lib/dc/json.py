@@ -1,13 +1,16 @@
+import copy
 import os
 import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cloudpickle
+from pydantic import create_model
 
 from datachain.lib import meta_formats
 from datachain.lib.data_model import DataType
 from datachain.lib.file import File, FileType
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import Generator
 
 if TYPE_CHECKING:
@@ -19,11 +22,47 @@ if TYPE_CHECKING:
 
 
 class _ReadJson(Generator):
-    def __init__(self, parse: Callable, prefetch_max_size: int | None):
+    def __init__(
+        self,
+        parse: Callable,
+        prefetch_max_size: int | None,
+        read_args: dict[str, Any] | None = None,
+    ):
         super().__init__()
         # The function's signature gives the step its params and output.
         self.process = parse  # type: ignore[method-assign]
         self.prefetch_max_size = prefetch_max_size
+        # read_meta() arguments, given for an inferred model the planner may narrow
+        self.read_args = read_args
+        self.projectable = read_args is not None
+
+    def project(self, names: set[str]) -> "_ReadJson | None":
+        """Return a copy building only the model fields that ``names`` use,
+        or None when nothing would be dropped.
+        """
+        if self.read_args is None or self.output is None:
+            return None
+        [(column, model)] = self.output.values.items()
+        # SQLite resolves column names case-insensitively.
+        used = {n.lower() for n in names}
+
+        def is_used(field: str) -> bool:
+            name = f"{column}__{field}".lower()
+            return any(u == name or u.startswith(f"{name}__") for u in used)
+
+        fields = model.model_fields
+        kept = [f for f in fields if is_used(f)] or [next(iter(fields))]
+        if len(kept) == len(fields):
+            return None
+        narrow = create_model(  # type: ignore[call-overload]
+            model.__name__,
+            __base__=model.__base__,
+            **{f: (fields[f].annotation, fields[f]) for f in kept},
+        )
+        projected = copy.copy(self)
+        projected.process = meta_formats.read_meta(spec=narrow, **self.read_args)  # type: ignore[method-assign]
+        projected.output = SignalSchema({column: narrow})
+        return projected
 
 
 def read_json(
@@ -91,8 +130,13 @@ def read_json(
         session=chain.session,
     )
     cloudpickle.register_pickle_by_value(meta_formats)
+    # an inferred model can be narrowed to the fields the chain uses
+    read_args = (
+        None if spec else {"format": format, "jmespath": jmespath, "nrows": nrows}
+    )
 
     # JSON is parsed whole, so only JSONL with nrows reads part of a file.
     partial = nrows and format == "jsonl"
     max_size = PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None
-    return chain.gen(params={"file": File}, **{column: _ReadJson(parse, max_size)})  # type: ignore[arg-type]
+    read = _ReadJson(parse, max_size, read_args)
+    return chain.gen(params={"file": File}, **{column: read})  # type: ignore[arg-type]
