@@ -463,7 +463,15 @@ def test_checked_read_of_a_version_the_server_does_not_answer_for(
 
 
 @pytest.mark.parametrize(
-    "etag,checked", [('"e1"', True), ("e1", True), ('W/"e1"', False), (None, False)]
+    "etag,checked",
+    [
+        ('"e1"', True),
+        ("e1", True),
+        ('W/"e1"', False),
+        (None, False),
+        ("", False),
+        ('""', False),
+    ],
 )
 def test_read_of_no_generation_is_left_to_gcsfs_without_the_etag_of_the_response(
     stub_client, stub_file, monkeypatch, mocker, etag, checked
@@ -516,7 +524,9 @@ def test_read_of_an_object_that_gcs_does_not_serve_as_stored_is_left_to_gcsfs(
 
 
 @pytest.mark.parametrize(
-    "stub_client", [{"headers": {"range": "bytes=0-"}}], indirect=True
+    "stub_client",
+    [{"headers": {"range": "bytes=0-"}}, {"headers": {"If-None-Match": '"e1"'}}],
+    indirect=True,
 )
 def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(stub_client):
     assert stub_client.read_checked(_STUB_FILE) is None

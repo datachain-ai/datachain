@@ -40,6 +40,15 @@ def _gcsfs_splits(fs: GCSFileSystem, size: int) -> bool:
     return len(split_range(size, concurrency, chunk)) > 1
 
 
+_CONDITIONS = {
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-unmodified-since",
+    "range",
+}
+
+
 class GCSClient(RangeListedClient):
     FS_CLASS = GCSFileSystem
     PREFIX = "gs://"
@@ -265,8 +274,9 @@ class GCSClient(RangeListedClient):
         # the answer for a file of no generation is taken only with the listed etag
         if not pinned and (file.version or not file.etag):
             return None
-        if any(h.lower() == "range" for h in fs.session_kwargs.get("headers") or ()):
-            return None  # a range of the caller's is for the requests of gcsfs
+        caller_headers = fs.session_kwargs.get("headers") or ()
+        if _CONDITIONS & {h.lower() for h in caller_headers}:
+            return None  # a condition or range of the caller's is for gcsfs
         path = self._path_with_generation(file.get_fs_path(), file.version)
         url = fs.url(path)
         if pinned and not url.endswith(f"&generation={file.version}"):
@@ -291,8 +301,8 @@ class GCSClient(RangeListedClient):
                         raise self._past_the_end(file, start)
                     if resp.status >= 400:
                         validate_response(resp.status, await resp.read(), url)
-                    etag = resp.headers.get("ETag", "W/")
-                    if not pinned and etag.startswith("W/"):
+                    etag = resp.headers.get("ETag", "")
+                    if not pinned and (not etag.strip('"') or etag.startswith("W/")):
                         return None  # no etag to compare with the listed one
                     stored = resp.headers.get("x-goog-stored-content-encoding", "")
                     served = resp.headers.get("Content-Encoding", "identity")

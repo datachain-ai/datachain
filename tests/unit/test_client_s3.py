@@ -891,6 +891,10 @@ _SIZED = {"sized": True}
         (("v1", ""), (0, 2), 206, "bytes 0-1/4", 2, b"m", {}, _INCOMPLETE),
         (("v1", ""), (0, 2), 206, "bytes 0-1/4", None, b"meo", {}, _INCOMPLETE),
         (("v1",), (0, None), 200, None, None, b"me", {}, _INCOMPLETE),
+        (("v1", ""), (0, None), 200, None, -1, b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, None), 200, None, "", b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", "2, 2", b"me", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-0/1", None, b"", {}, _UNEXPECTED),
     ],
 )
 def test_checked_body_is_the_bytes_asked_for_or_an_error_before_a_wrong_body_is_read(
@@ -904,7 +908,8 @@ def test_checked_body_is_the_bytes_asked_for_or_an_error_before_a_wrong_body_is_
     headers,
     result,
 ):
-    client = ClientS3("bucket", {"anon": True}, Cache(str(tmp_path), str(tmp_path)))
+    cache = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    client = ClientS3("bucket", {"anon": True}, cache)
     for version in versions:
         file = File(source="s3://bucket", path="cat", size=4, etag="e", version=version)
         read = AsyncMock(return_value=body)
@@ -930,12 +935,15 @@ def test_checked_body_is_the_bytes_asked_for_or_an_error_before_a_wrong_body_is_
 
 
 @pytest.mark.parametrize("kwargs", ["s3_additional_kwargs", "req_kw"])
+@pytest.mark.parametrize(
+    "option", [{"Range": "bytes=0-1"}, {"PartNumber": 1}, {"VersionId": "v1"}]
+)
 def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(
-    tmp_path, monkeypatch, kwargs
+    tmp_path, monkeypatch, kwargs, option
 ):
     cache = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
     client = ClientS3("bucket", {"anon": True, "skip_instance_cache": True}, cache)
-    monkeypatch.setattr(client.fs, kwargs, {"Range": "bytes=0-1"})
+    monkeypatch.setattr(client.fs, kwargs, option)
     file = File(source="s3://bucket", path="cat", size=4, etag="e")
 
     assert client.read_checked(file, 3) is None

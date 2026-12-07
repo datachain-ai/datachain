@@ -7,6 +7,7 @@ import aiohttp
 import pytest
 from botocore.exceptions import ClientError
 from fsspec.asyn import sync
+from fsspec.caching import caches
 from PIL import Image
 from s3fs import S3FileSystem
 
@@ -170,9 +171,22 @@ def test_image_header_read_through_open_is_one_request(
 @pytest.mark.parametrize("pinned", [True, False])
 @pytest.mark.parametrize("block_size", [None, 0, 1000])
 @pytest.mark.parametrize("size", [1, 5123])
+@pytest.mark.parametrize("cache_type", ["readahead", "adaptive"])
 def test_open_reads_seeks_and_tells_as_the_file_of_its_filesystem_does(
-    cloud_type, version_aware, client, listed, requests, pinned, block_size, size
+    cloud_type,
+    version_aware,
+    client,
+    listed,
+    requests,
+    monkeypatch,
+    pinned,
+    block_size,
+    size,
+    cache_type,
 ):
+    if cache_type not in caches:
+        pytest.skip(f"fsspec has no {cache_type} cache")
+    monkeypatch.setattr(client.fs, "default_cache_type", cache_type)
     rng = random.Random(size)  # noqa: S311
     data = bytes(rng.choice(b"ab\n") for _ in range(size))
     file = listed("lines", pinned=pinned, data=data)
@@ -280,6 +294,20 @@ def test_pickled_open_file_reads_on_from_the_file_it_was_opened_for(
         else:
             with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
                 copy.read()
+
+
+@s3_only
+def test_pickled_closed_open_file_reads_from_where_it_was_closed(
+    cloud_type, version_aware, client, listed
+):
+    file = listed("cat")
+
+    with client._open_remote(file, 2) as stream:
+        assert stream.read(1) == b"m"
+    copy = pickle.loads(pickle.dumps(stream))  # noqa: S301
+
+    with copy:
+        assert copy.read() == b"eow"
 
 
 @s3_only
@@ -557,6 +585,58 @@ def test_s3_unpinned_read_of_a_response_of_no_etag_heads_on_one_connection(
     assert [request[0] for request in requests] == ["GET", "HEAD"]
 
 
+@s3_only
+def test_s3_unpinned_read_of_a_response_of_no_etag_and_no_length_reads_no_body(
+    cloud_type, version_aware, listed, requests, monkeypatch
+):
+    file = listed("cat", pinned=False)
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        response = await call_s3(self, method, *args, **kwargs)
+        if method == "get_object":
+            del response["ETag"]
+            if "Range" not in kwargs:
+                del response["ContentLength"]
+        return response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+    assert file.read_bytes() == b"meow"
+    # the stream's range read checks the file with one HEAD
+    assert [(r[0], r[2].get("Range")) for r in requests] == [
+        ("GET", None),
+        ("GET", "bytes=0-3"),
+        ("HEAD", None),
+    ]
+
+
+@s3_only
+def test_s3_open_file_of_no_etag_heads_until_a_range_finds_its_version(
+    cloud_type, version_aware, listed, requests, monkeypatch
+):
+    data = random.Random(0).randbytes(5 * BLOCK)  # noqa: S311
+    file = listed("blocks", pinned=False, data=data)
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        response = await call_s3(self, method, *args, **kwargs)
+        if method == "get_object":
+            del response["ETag"]
+        return response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+    with file.open(block_size=BLOCK) as stream:
+        assert stream.read(BLOCK) == data[:BLOCK]
+        stream.seek(3 * BLOCK)
+        assert stream.read(1) == data[3 * BLOCK : 3 * BLOCK + 1]
+
+    methods = ["GET", "HEAD", "GET"] if version_aware else ["GET", "HEAD"] * 2
+    assert [r[0] for r in requests] == methods
+    assert ("If-Match" in requests[2][2]) != version_aware
+
+
 @both
 @pytest.mark.parametrize("path,size", [("cat", 2), ("cat", 7), ("empty", 7)])
 @pytest.mark.parametrize("pinned", [True, False])
@@ -594,7 +674,8 @@ def test_read_of_a_file_deleted_since_listed_fails(
     else:
         client.fs.rm(file.get_fs_path())
 
-    for read in [_stream_read, *(read for read, _, _ in READS)]:
+    reads = [_stream_read, lambda f: f.read_bytes(0), *(r for r, _, _ in READS)]
+    for read in reads:
         with pytest.raises(FileNotFoundError):
             read(file)
 

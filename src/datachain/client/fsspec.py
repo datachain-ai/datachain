@@ -98,7 +98,8 @@ class _CheckedFile(AbstractBufferedFile):
 
     def __reduce__(self):
         reopen = self._client._checked_file
-        return reopen, (self._file, self.cache.name, self.blocksize, self.loc)
+        cache_type = self.cache.name if self.cache else "none"
+        return reopen, (self._file, cache_type, self.blocksize, self.loc)
 
     def _fetch_range(self, start: int, end: int) -> bytes:
         data = sync(self.fs.loop, self._fetch, start, end)
@@ -108,7 +109,7 @@ class _CheckedFile(AbstractBufferedFile):
     def read(self, length=-1):
         data = super().read(length)
         # the listed size is the end of the file once a response agrees with it
-        if not data and length != 0 and not self._checked:
+        if not data and not self._checked:
             self._fetch_range(self.size - 1, self.size)
         return data
 
@@ -598,13 +599,16 @@ class Client(ABC):
         ``read`` gives the body, and is awaited only for a response whose status
         and headers are those of the file as listed. None for a body of no
         known size."""
-        declared = None if content_length is None else int(content_length)
+        declared = None  # -1 for a length that is not one
+        if content_length is not None:
+            length = str(content_length)
+            declared = int(length) if length.isdecimal() else -1
         span = _CONTENT_RANGE.fullmatch(content_range or "")
         if status == 206 and span and end is not None:
             first, last, size = map(int, span.groups())
             expected = last + 1 - first
             valid = (
-                first == start
+                first == start <= last
                 and last + 1 == min(end, size)
                 and declared in (None, expected)
             )
@@ -613,7 +617,7 @@ class Client(ABC):
             size = expected = (
                 declared if declared is not None else file.size if sized else -1
             )
-            valid = status == 200 and content_range is None
+            valid = status == 200 and content_range is None and declared != -1
             if valid and size < 0:
                 return None
         if not valid or (version and file.version and version != file.version):

@@ -418,7 +418,9 @@ _CONDITIONS = {
     "IfNoneMatch",
     "IfModifiedSince",
     "IfUnmodifiedSince",
+    "PartNumber",
     "Range",
+    "VersionId",
 }
 
 
@@ -598,23 +600,23 @@ class ClientS3(RangeListedClient):
             span = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}
 
             async def get() -> bytes | None:
+                nonlocal pinned
                 resp = await fs._call_s3(
                     "get_object", Bucket=bucket, Key=key, **kwargs, **span
                 )
                 read: Callable[[], Awaitable[bytes]] = resp["Body"].read
                 try:
                     etag = resp.get("ETag", "")
-                    if not pinned and (not etag or etag.startswith("W/")):
-                        # no etag to compare: the HEAD needs the connection the
-                        # body holds until it is read
-                        body = await read()
+                    if not pinned and (not etag.strip('"') or etag.startswith("W/")):
 
-                        async def read_body() -> bytes:
+                        async def read_then_head() -> bytes:
+                            # the HEAD needs the connection the body holds until
+                            # it is read
+                            body = await resp["Body"].read()
+                            await self._check_unchanged(file)
                             return body
 
-                        read = read_body
-                        await self._check_unchanged(file)
-                        etag = file.etag
+                        read, etag = read_then_head, file.etag
                     data = await self._checked_body(
                         file,
                         sized,
@@ -634,6 +636,8 @@ class ClientS3(RangeListedClient):
                 if sized and data and found and fs.version_aware and not file.version:
                     # a stream reads on from the version its first range found
                     file.version = kwargs["VersionId"] = found
+                    if pinned := self._is_pinned(file):
+                        del kwargs["IfMatch"]
                 return data
 
             try:
