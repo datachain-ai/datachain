@@ -514,6 +514,7 @@ def test_dotted_and_double_underscore_names_read_a_model_field(test_session, nam
     chain = dc.read_values(m=[Foo(a=1)], session=test_session)
     assert chain.to_values(name) == [1]
     assert chain.select(name).to_values(name) == [1]
+    assert chain.select_except(name).to_values("m.b") == [""]
 
 
 @pytest.mark.parametrize(

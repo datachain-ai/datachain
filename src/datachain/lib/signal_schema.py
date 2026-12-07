@@ -1663,12 +1663,13 @@ class SignalSchema:
                 raise SignalResolvingTypeError("select_except()", signal)
 
             root = self.multiarm_union_root(signal)
-            if root is not None and root != signal:
+            if root is not None and root != signal.replace(DEFAULT_DELIMITER, "."):
                 raise SignalRemoveError(
                     signal.split("."),
                     f"a Union is atomic; exclude the whole signal ({root!r}), "
                     "not one of its arms",
                 )
+            signal = self.resolve_arm_path(signal) or signal
 
             matches = {
                 s for s in leaf_signals if s == signal or s.startswith(f"{signal}.")
