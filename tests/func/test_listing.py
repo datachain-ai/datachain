@@ -323,6 +323,22 @@ def test_listing_creates_no_job(test_session, tmp_dir, mocker):
     create_job.assert_not_called()
 
 
+def test_listing_links_job_once(test_session, tmp_dir, mocker):
+    (tmp_dir / "a.txt").write_text("a")
+    metastore = test_session.catalog.metastore
+    job_id = test_session.get_or_create_job().id
+    link = mocker.spy(metastore, "link_dataset_version_to_job")
+
+    dc.read_storage(tmp_dir.as_uri(), session=test_session).exec()
+
+    name, *_ = get_listing(tmp_dir.as_uri(), test_session)
+    version = metastore.get_dataset_version_for_job_ancestry(
+        name, metastore.system_namespace_name, metastore.listing_project_name, job_id
+    )
+    assert version is not None
+    link.assert_called_once_with(version.id, job_id, is_creator=True)
+
+
 def test_unchanged_refresh_leaves_a_version_saved_meanwhile(test_session):
     uri = "s3://bucket/data/"
     name, _, _ = parse_listing_uri(uri)
