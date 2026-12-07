@@ -41,7 +41,7 @@ def _filter_fields(
             and (optional or not field.nullable)
             and not pa.types.is_null(col_type)
             and not pa.types.is_uint64(col_type)
-            # pyarrow<26 prunes row groups of a dictionary column's nulls
+            # pyarrow < 26 wrongly skips row groups with nulls in a dictionary column
             and not pa.types.is_dictionary(col_type)
         ):
             fields[name] = (raw, anno)

@@ -75,9 +75,17 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 ### Selecting and naming CSV, Parquet, and Lance columns
 
-When `columns` and `output` are omitted, DataChain keeps only the columns your chain actually uses. When you narrow columns with `select()`, `group_by()`, `count()`, or `gen()`, Parquet and Lance read only those columns from the file; CSV and JSON files are read in full, but only those columns are kept, which is faster (JSON read with `spec=` keeps the whole spec). You can place `filter()`, `order_by()`, and `mutate()` before `select()` in any order — DataChain keeps only the columns needed by those steps. Every column is read by a `map()` before the narrowing step, a join of chains that are not narrowed themselves, `column=`, and Parquet or Lance written by DataChain. Each narrowed chain reads the file again; to ask many questions of one file, `persist()` it first. Chains built from one file read it separately and don't share row identity: to split its rows at random into parts, or to join two of its chains back row by row, `persist()` the chain first and build the parts from it. `train_test_split()` does this for you.
+If your chain uses only some columns, for example after `select()` or `group_by()`, DataChain reads less. Parquet and Lance read only those columns. CSV and JSON read the whole file but store only those columns.
 
-When `columns` and `output` are omitted, Parquet and Lance also apply `filter()` conditions on `int`, `str`, `bool`, and `bytes` columns while reading the file, so only matching rows are read; results are unchanged. A filter is applied this way when only `filter()`, `select()`, and `order_by()` come between it and the read, and not for the reads above that read every column. Each different filter reads the file again; to filter one file many ways, `persist()` it first.
+All columns are read when:
+
+- you pass `output`, `column`, or a JSON `spec` (`columns` reads exactly the columns you list);
+- a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
+- the file was written by DataChain.
+
+Each such chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
+
+If your chain filters rows by a number, string, bool or bytes column, Parquet and Lance skip the rows that don't match while reading. This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 
 For `read_csv()`, `read_parquet()`, `read_lance()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 

@@ -2966,8 +2966,8 @@ class DataChain:
                 A list of names infers types. Fields map by position, with exactly one
                 field per column read. Use `columns` to select inputs by name.
                 Omit to infer names and types or restore a saved DataChain schema.
-                On Parquet or Lance exported by DataChain, each field takes one
-                picked signal, or one top-level signal without `columns`.
+                For Parquet or Lance written by DataChain, each field names a signal
+                from `columns`, or a top-level signal.
             column: Generated column name.
             model_name: Generated model name.
             source: Whether to include info about the source file. It is named

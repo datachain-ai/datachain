@@ -80,8 +80,8 @@ def read_lance(
 ) -> "DataChain":
     """Generate chain from Lance tables or standalone Lance v2 data files.
 
-    Supports column projection and filter pushdown on external tables and
-    standalone files.
+    Reads only the columns and rows the chain needs, unless DataChain wrote the
+    table.
 
     Parameters:
         path: Local path or storage URI (`s3://`, `gs://`, `az://`, or

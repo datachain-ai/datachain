@@ -2530,8 +2530,7 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
 
 
 def _used_columns(steps: Sequence[Step]) -> set[str] | None:
-    """Return the DB column names used before the first step that bounds
-    the input columns, or None when every column must be kept."""
+    """The DB columns read before the first `select`, or None to keep all."""
     if not any(s.bounds_columns for s in steps):
         return None
     used: set[str] = set()
