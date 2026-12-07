@@ -606,14 +606,17 @@ class DataChain:
                 it. On a failure, the process's running calls finish before the
                 error is raised; give blocking calls a timeout. DataChain's own
                 readers ignore it.
+            workers: Number of workers (machines) a UDF asks for in a Studio job.
+                Defaults to the number of workers the job starts with.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
-            min_task_size: Minimum number of rows per worker/process for parallel
-                processing by UDFs. Defaults to 1.
+            min_task_size: Minimum number of rows per task when Studio splits a UDF
+                across `workers`. Each worker can run several tasks. Applies to
+                distributed runs in Studio only. Defaults to 1.
             batch_size: Number of rows per insert by UDF to fine tune and balance speed
                 and memory usage. This might be useful when processing large rows
-                or when running into memory issues. Defaults to 10,000. It does not
-                set the number of rows per `batch_map()` call.
+                or when running into memory issues. Defaults to 10,000 (8,192 in
+                Studio). It does not set the number of rows per `batch_map()` call.
             ephemeral: If True, no persistent objects are created in the metastore
                 (no jobs, checkpoints, or datasets). UDF execution still uses
                 temporary tables. Calling .save() in ephemeral mode will raise
