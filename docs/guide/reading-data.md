@@ -77,7 +77,7 @@ If your chain uses only some columns, for example after `select()` or `group_by(
 
 All columns are read when:
 
-- you pass `output`, `column`, or a JSON `spec` (`columns` reads exactly the columns you list);
+- you pass `output` or `column` (`columns` reads exactly the columns you list);
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
 - the file was written by DataChain.
 
