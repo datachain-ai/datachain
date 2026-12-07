@@ -1,6 +1,16 @@
-from argparse import Action, ArgumentParser, ArgumentTypeError, HelpFormatter
+from argparse import (
+    SUPPRESS,
+    Action,
+    ArgumentParser,
+    ArgumentTypeError,
+    HelpFormatter,
+)
+from typing import TYPE_CHECKING
 
 from datachain.cli.utils import CommaSeparatedArgs
+
+if TYPE_CHECKING:
+    from argparse import Namespace, _SubParsersAction
 
 FIND_COLUMNS = ["du", "name", "path", "size", "type"]
 
@@ -16,12 +26,43 @@ class CustomHelpFormatter(HelpFormatter):
 
 
 class CustomArgumentParser(ArgumentParser):
+    subcommands: "_SubParsersAction[ArgumentParser] | None" = None
+
     def error(self, message):
         internal_commands = ["internal-run-udf", "internal-run-udf-worker"]
 
         hidden_portion = "".join(f"'{cmd}', " for cmd in internal_commands)
         message = message.replace(hidden_portion, "")
         super().error(message)
+
+    def add_subparsers(self, **kwargs):
+        kwargs.setdefault("title", "Available Commands")
+        metavar = kwargs.setdefault("metavar", "COMMAND")
+        placeholder = metavar or "COMMAND"
+        kwargs.setdefault(
+            "help",
+            f"Use `{self.prog} {placeholder} --help` for command-specific help",
+        )
+        subcommands = super().add_subparsers(**kwargs)
+        self.subcommands = subcommands
+        return subcommands
+
+    def missing_subcommand_parser(
+        self, args: "Namespace"
+    ) -> "CustomArgumentParser | None":
+        current: ArgumentParser = self
+        while (
+            isinstance(current, CustomArgumentParser)
+            and current.subcommands is not None
+        ):
+            dest = current.subcommands.dest
+            if dest in (None, "", SUPPRESS):
+                raise RuntimeError(f"Subparsers for `{current.prog}` must set dest")
+            name = getattr(args, dest)
+            if name is None:
+                return current
+            current = current.subcommands.choices[name]
+        return None
 
 
 def find_columns_type(
