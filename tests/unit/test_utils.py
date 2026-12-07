@@ -724,6 +724,17 @@ def test_worker_thread_env_caps_settings_at_the_worker_share(monkeypatch):
     assert utils.worker_thread_env(24)["NUMEXPR_NUM_THREADS"] == "1"
 
 
+def test_worker_thread_env_of_one_worker_keeps_library_defaults(monkeypatch):
+    for name in ("DATACHAIN_WORKER_THREADS", *utils._THREAD_ENVS):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MKL_NUM_THREADS", "16")
+    monkeypatch.setattr(utils, "usable_cpu_count", lambda: 8)
+
+    env = utils.worker_thread_env(1)
+
+    assert env == {"DATACHAIN_WORKER_THREADS": "8", "MKL_NUM_THREADS": "8"}
+
+
 @pytest.mark.parametrize(
     "value,expected", [(None, None), ("3", 3), ("0", 1), ("x", None)]
 )

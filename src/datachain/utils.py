@@ -519,6 +519,8 @@ def worker_thread_env(n_workers: int) -> dict[str, str]:
     # An unset library variable falls back to OMP_NUM_THREADS in these libraries.
     native_default = share
     for name in (WORKER_THREADS_ENV, *_THREAD_ENVS):
+        if n_workers == 1 and name != WORKER_THREADS_ENV and name not in os.environ:
+            continue  # one process: a library keeps its own default
         try:
             if name == "OMP_NUM_THREADS":
                 levels = [int(value) for value in os.environ[name].split(",")]
@@ -561,9 +563,8 @@ def worker_thread_limits(n_workers: int) -> Iterator[None]:
     for pool in controller.info():
         if pool["num_threads"] is None:
             continue
-        budget = int(
-            env[api_env.get(pool["internal_api"], WORKER_THREADS_ENV)].split(",")[0]
-        )
+        name = api_env.get(pool["internal_api"], WORKER_THREADS_ENV)
+        budget = int(env.get(name, env[WORKER_THREADS_ENV]).split(",")[0])
         prefix = pool["prefix"]
         limits[prefix] = min(limits.get(prefix, budget), budget, pool["num_threads"])
     saved = {name: os.environ.get(name) for name in env}

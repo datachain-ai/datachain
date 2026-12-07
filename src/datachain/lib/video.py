@@ -54,7 +54,10 @@ class _SeekLandedAfterStartError(Exception):
 
 def _display_matrix_rotation(frame) -> int:
     """Clockwise right-angle rotation, without creating PyAV side-data cycles."""
-    return round(-frame.rotation / 90) % 4 * 90
+    rotation = frame.rotation
+    if not -360 <= rotation <= 360:  # a degenerate matrix's NaN, cast to an int
+        return 0
+    return round(-rotation / 90) % 4 * 90
 
 
 def _frame_to_ndarray(frame) -> ndarray:

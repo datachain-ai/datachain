@@ -29,6 +29,13 @@ def test_display_matrix_rotation(rotation):
     assert _display_matrix_rotation(frame) == rotation
 
 
+@pytest.mark.parametrize("ccw", [-(2**31), 2**31 - 1])
+def test_display_matrix_rotation_of_a_degenerate_matrix_is_none(ccw):
+    frame = _FakeFrame(np.zeros((2, 3, 3), dtype=np.uint8))
+    frame.rotation = ccw  # NaN as PyAV casts it on x86-64
+    assert _display_matrix_rotation(frame) == 0
+
+
 def test_frame_to_ndarray_no_rotation_returns_decoded_array():
     array = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
     frame = _FakeFrame(array)
