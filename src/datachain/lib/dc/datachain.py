@@ -1477,8 +1477,8 @@ class DataChain:
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
         )
 
-    def _delta_key_specs(self) -> list[tuple[list[str], list[str]]]:
-        """Source and result key fields of each delta source, unless unsafe."""
+    def _delta_key_specs(self) -> list[tuple[list[str], list[str], SignalSchema]]:
+        """Source keys, result keys and schema of each delta source, unless unsafe."""
         if self.delta_unsafe:
             return []
         specs = []
@@ -1487,9 +1487,9 @@ class DataChain:
             assert spec is not None
             on = [spec.on] if isinstance(spec.on, str) else list(spec.on)
             result_on = spec.right_on or spec.on
-            specs.append(
-                (on, [result_on] if isinstance(result_on, str) else list(result_on))
-            )
+            result_on = [result_on] if isinstance(result_on, str) else list(result_on)
+            schema = SignalSchema.deserialize(source.feature_schema or {})
+            specs.append((on, result_on, schema))
         return specs
 
     def _delta_key_columns(
@@ -1498,7 +1498,7 @@ class DataChain:
         """Input/output key columns and optional-model presence a `gen` must keep."""
         pairs: list[tuple[str, str]] = []
         presence: list[tuple[KeyPresence, KeyPresence]] = []
-        for on, result_on in self._delta_key_specs():
+        for on, result_on, _ in self._delta_key_specs():
             for key in (on, result_on):  # the key may already be renamed
                 try:
                     columns, present = _paired_key_columns(
@@ -2102,13 +2102,17 @@ class DataChain:
         return resolved_kwargs
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
+        if not (specs := self._delta_key_specs()):
+            return
         protected: dict[str, set[str]] = {}
-        columns = self.signals_schema.db_signals()
-        for on, result_on in self._delta_key_specs():
+        for on, result_on, source_schema in specs:
+            source_columns = set(source_schema.db_signals())
             for key, result_key in zip(on, result_on, strict=True):
                 path, source = map(ColumnMeta.to_db_name, (result_key, key))
                 protected.setdefault(path, {path})
-                if path not in columns:  # the source key is read-only until copied
+                result_columns = set(self.signals_schema.db_signals(name=result_key))
+                # the source key is read-only until the chain copies it out
+                if result_columns <= source_columns:
                     protected.setdefault(source, {source})
                     protected[path].add(source)
         for name, value in kwargs.items():
