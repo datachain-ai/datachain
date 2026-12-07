@@ -168,6 +168,36 @@ def test_read_parquet_reuses_cached_full_read_before_projecting(
     assert arrow_reads == [["a", "b", "c"], ["a"]]
 
 
+def test_read_parquet_full_read_does_not_invalidate_narrow_map_checkpoint(
+    rows_parquet, test_session, arrow_reads
+):
+    calls = 0
+
+    def slow(a: int) -> int:
+        nonlocal calls
+        calls += 1
+        return a + 1
+
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    mapped = chain.select("a", "b").map(x=slow)
+    assert mapped.to_values("x") == [4, 3, 2, 2]
+    assert calls == 4
+    assert len(chain.to_list()) == 4
+    assert mapped.to_values("x") == [4, 3, 2, 2]
+    assert calls == 4
+    assert arrow_reads == [["a", "b"], ["a", "b", "c"]]
+
+
+def test_read_parquet_mutate_after_select_reuses_narrow_checkpoint(
+    rows_parquet, test_session, arrow_reads
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    mutated = chain.select("a").mutate(c=C("a") + 1)
+    assert mutated.to_list("a", "c") == [(3, 4), (2, 3), (1, 2), (1, 2)]
+    assert mutated.filter(C("c") > 2).to_list("a", "c") == [(3, 4), (2, 3)]
+    assert arrow_reads == [["a"]]
+
+
 def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
     rows_parquet, test_session, arrow_reads
 ):
@@ -397,6 +427,34 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
             id="select_then_order_by_dropped_column",
         ),
         pytest.param(
+            lambda c: (
+                c.select("a").mutate(c=C("a") + 1).filter(C("c") > 2).to_list("a", "c")
+            ),
+            [(3, 4), (2, 3)],
+            ["a"],
+            id="select_then_mutate_then_filter",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("a")
+                .mutate(x=sqlalchemy.literal_column("a + 1", type_=Int64()))
+                .to_values("x")
+            ),
+            [4, 3, 2, 2],
+            ["a"],
+            id="select_then_mutate_literal_column",
+        ),
+        pytest.param(
+            lambda c: (
+                c.setup(b=lambda: 100)
+                .gen(lambda a, b: [(a + b,)], params=["a", "b"], output={"d": int})
+                .to_values("d")
+            ),
+            [103, 102, 101, 101],
+            ["a"],
+            id="gen_with_setup_matching_column",
+        ),
+        pytest.param(
             lambda c: sorted(c._query.group_by([func.avg("b")], ["a"])),
             [(1, 10.0), (2, 20.0), (3, 30.0)],
             ["a", "b"],
@@ -587,3 +645,15 @@ def test_projected_read_has_its_own_pending_parts(rows_parquet, test_session):
     projected = reader.project({"a"})
     assert projected._parts is not reader._parts
     assert projected._parts_lock is not reader._parts_lock
+
+
+def test_row_generator_used_columns_includes_delta_key(test_session):
+    dc.read_values(id=[1, 2], a=[10, 20], session=test_session).save("delta_src")
+    chain = dc.read_dataset(
+        "delta_src",
+        delta=True,
+        delta_on="id",
+        delta_result_on="id",
+        session=test_session,
+    ).gen(lambda a: [(1, a + 1)], params=["a"], output={"id": int, "d": int})
+    assert chain._query.steps[-1].used_columns() == {"a", "id"}

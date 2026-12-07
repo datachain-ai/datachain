@@ -590,10 +590,9 @@ class UDFStep(Step, ABC):
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
     def used_columns(self) -> set[str] | None:
-        assert self.udf.inner.params is not None
         return _expr_columns(
             (
-                *self.udf.inner.params.db_signals(),
+                *self.udf.inner.read_columns(),
                 *ensure_sequence(self.partition_by or ()),
             )
         )
@@ -2539,14 +2538,12 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     for step in steps:
         if not bounded and isinstance(step, UDFSignal):
             return None
-        if bounded and not isinstance(step, SQLClause):
-            break  # a map, join or union: later steps see its rows
+        if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
+            break  # later steps sit behind a subquery boundary
         cols = step.used_columns()
         if cols is None:
             return None
-        if not bounded or isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
-            # Clauses without a subquery boundary still see columns the select dropped.
-            used |= cols
+        used |= cols
         if step.bounds_columns and not isinstance(step, SQLSelect):
             break  # later steps see this step's rows, not the read's columns
         bounded = bounded or step.bounds_columns
