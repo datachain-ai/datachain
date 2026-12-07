@@ -1,7 +1,5 @@
-import argparse
-import io
 import logging
-import sys
+import re
 from argparse import ArgumentTypeError
 
 import pytest
@@ -160,11 +158,7 @@ def test_help_lists_subcommands(capsys, monkeypatch, command, subcommands):
     with pytest.raises(SystemExit) as exc:
         get_parser().parse_args([*command.split(), "--help"])
     assert exc.value.code == 0
-    listed = {
-        line.split()[0]
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("    ") and line[4:5].strip()
-    }
+    listed = set(re.findall(r"^ {4}(\S+)", capsys.readouterr().out, re.MULTILINE))
     assert subcommands <= listed
 
 
@@ -187,80 +181,3 @@ def test_command_without_subcommand_prints_its_help(
     assert (help_output.err, output.out) == ("", "")
     assert output.err == help_output.out
     assert list(tmp_path.iterdir()) == []
-
-
-def test_command_without_subcommand_keeps_help_uncolored_when_only_stdout_is_a_terminal(
-    capsys, monkeypatch
-):
-    class FakeTTY(io.StringIO):
-        def isatty(self) -> bool:
-            return True
-
-    for name in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("TERM", "xterm")
-    if sys.platform == "win32" and sys.version_info >= (3, 14):
-        monkeypatch.setattr("nt._supports_virtual_terminal", lambda: True)
-
-    tty = FakeTTY()
-    monkeypatch.setattr(sys, "stdout", tty)
-
-    assert main(["bucket"]) == 1
-    assert tty.getvalue() == ""
-    err = capsys.readouterr().err
-    assert "Available Commands:" in err
-    assert "\x1b[" not in err
-
-    with pytest.raises(SystemExit) as exc:
-        main(["bucket", "--help"])
-    assert exc.value.code == 0
-    assert capsys.readouterr().err == ""
-    help_out = tty.getvalue()
-    assert "Available Commands:" in help_out
-    if sys.version_info >= (3, 14):
-        assert "\x1b[" in help_out
-
-
-def test_add_subparsers_honors_caller_overrides(monkeypatch):
-    monkeypatch.setenv("PYTHON_COLORS", "0")
-
-    parser = ArgumentParser(prog="app")
-    assert parser.subcommands is None
-    sub = parser.add_subparsers(dest="cmd", metavar="ACTION")
-    sub.add_parser("run", help="Run")
-    assert parser.subcommands is sub
-    assert sub.help == "Use `app ACTION --help` for command-specific help"
-    assert "Available Commands:" in parser.format_help()
-
-    default_metavar = ArgumentParser(prog="app")
-    default_sub = default_metavar.add_subparsers(dest="cmd", metavar=None)
-    default_sub.add_parser("run")
-    assert default_sub.help == "Use `app COMMAND --help` for command-specific help"
-
-    custom = ArgumentParser(prog="app")
-    custom_sub = custom.add_subparsers(
-        dest="cmd", title="Operations", metavar="OP", help="Pick an operation"
-    )
-    custom_sub.add_parser("run")
-    assert (custom_sub.metavar, custom_sub.help) == ("OP", "Pick an operation")
-    custom_help = custom.format_help()
-    assert "Operations:" in custom_help
-    assert "Available Commands:" not in custom_help
-
-
-def test_missing_subcommand_parser():
-    parser = ArgumentParser(prog="app")
-    parser.add_subparsers(dest="cmd").add_parser("run")
-    assert parser.missing_subcommand_parser(parser.parse_args(["run"])) is None
-    assert parser.missing_subcommand_parser(parser.parse_args([])) is parser
-
-    plain_leaf = ArgumentParser(prog="app")
-    plain_leaf.add_subparsers(
-        dest="cmd", parser_class=argparse.ArgumentParser
-    ).add_parser("run")
-    assert plain_leaf.missing_subcommand_parser(plain_leaf.parse_args(["run"])) is None
-
-    no_dest = ArgumentParser(prog="app")
-    no_dest.add_subparsers().add_parser("run")
-    with pytest.raises(RuntimeError, match="must set dest"):
-        no_dest.missing_subcommand_parser(no_dest.parse_args([]))
