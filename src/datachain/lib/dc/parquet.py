@@ -34,8 +34,8 @@ def read_parquet(
         output: Result names and Python types as a dictionary, assigned by
             insertion order with exactly one field per column read. Use `columns`
             to select inputs by name. Omit to infer names and types. For Parquet
-            written by DataChain, each field names a signal from `columns`, or a
-            top-level signal.
+            written by DataChain, each field takes one signal picked by `columns`,
+            or one top-level signal.
         column: Created column name.
         model_name: Generated model name.
         source: Whether to include info about the source file. It is named

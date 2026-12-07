@@ -77,11 +77,11 @@ If your chain uses only some columns, for example after `select()` or `group_by(
 
 All columns are read when:
 
-- you pass `output` or `column` (`columns` reads exactly the columns you list);
+- you pass `output`, or `column` to a CSV or Parquet read (`columns` reads exactly the columns you list);
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
 - the file was written by DataChain.
 
-Each such chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
+Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
 For `read_csv()`, `read_parquet()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 

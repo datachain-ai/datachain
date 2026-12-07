@@ -5,12 +5,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import cloudpickle
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel
 
 from datachain.lib import meta_formats
-from datachain.lib.data_model import DataModel, DataType
+from datachain.lib.data_model import DataType
 from datachain.lib.file import File, FileType
-from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import Generator
 
 if TYPE_CHECKING:
@@ -35,7 +34,7 @@ class _ReadJson(Generator):
         when nothing would be dropped. Rows are still validated by the whole model,
         so a narrowed read keeps the same rows.
         """
-        if self.output is None:
+        if self.output is None or self.delta_key:
             return None
         [(column, model)] = self.output.values.items()
         if not (isinstance(model, type) and issubclass(model, BaseModel)):
@@ -48,23 +47,20 @@ class _ReadJson(Generator):
             return any(u == name or u.startswith(f"{name}__") for u in used)
 
         fields = model.model_fields
-        kept = [f for f in fields if is_used(f)] or [next(iter(fields))]
+        kept = [f for f in fields if is_used(f)] or list(fields)[:1]
         if len(kept) == len(fields):
             return None
-        narrow = create_model(  # type: ignore[call-overload]
-            model.__name__,
-            __base__=DataModel,
-            **{f: (fields[f].annotation, fields[f]) for f in kept},
-        )
+        projected = copy.copy(self)
+        # a partial model keeps the full one registered under its own name
+        projected.output = self.output.to_partial(*(f"{column}.{f}" for f in kept))
+        narrow = projected.output.values[column]
         parse = self.process
 
         def process(file):
             for row in parse(file):
                 yield narrow.model_construct(**{f: getattr(row, f) for f in kept})
 
-        projected = copy.copy(self)
         projected.process = process  # type: ignore[method-assign]
-        projected.output = SignalSchema({column: narrow})
         return projected
 
 

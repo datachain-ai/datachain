@@ -3779,6 +3779,51 @@ def test_read_json_stores_only_the_fields_a_chain_uses(
     assert narrowed == [["user_id", "nested"]]  # the whole model is not narrowed
 
 
+def test_read_json_narrowed_keeps_the_spec_model_whole(tmp_dir, test_session):
+    class Rec(dc.DataModel):
+        id: int
+        value: int
+
+    dc.read_values(r=[Rec(id=1, value=10)], session=test_session).save("recs")
+    (tmp_dir / "t.jsonl").write_text(json.dumps({"id": 2, "value": 20}) + "\n")
+    chain = dc.read_json(
+        tmp_dir.as_uri(), format="jsonl", spec=Rec, session=test_session
+    )
+
+    assert chain.select("jsonl.id").to_values("jsonl.id") == [2]
+    assert dc.read_dataset("recs", session=test_session).to_values("r") == [
+        Rec(id=1, value=10)
+    ]
+
+
+def test_read_json_narrowed_with_a_delta_result_key(tmp_dir, test_session):
+    # the read keeps the file's path in `src`, the delta result key
+    (tmp_dir / "t.jsonl").write_text(json.dumps({"id": 1, "src": "t.jsonl"}) + "\n")
+    chain = dc.read_json(
+        tmp_dir.as_uri(),
+        format="jsonl",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="jsonl.src",
+        session=test_session,
+    )
+
+    assert chain.select("jsonl.id").to_values("jsonl.id") == [1]
+    assert chain.count() == 1
+
+
+def test_read_json_counts_a_model_without_fields(tmp_dir, test_session):
+    class Empty(dc.DataModel):
+        pass
+
+    (tmp_dir / "t.jsonl").write_text("{}\n{}\n")
+    chain = dc.read_json(
+        tmp_dir.as_uri(), format="jsonl", spec=Empty, session=test_session
+    )
+
+    assert chain.count() == 2
+
+
 @pytest.mark.parametrize("checkpoints", [True, False])
 @pytest.mark.parametrize("given_spec", [True, False])
 def test_read_json_narrowed_keeps_the_rows_a_full_read_keeps(
