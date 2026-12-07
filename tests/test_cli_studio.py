@@ -82,6 +82,7 @@ def test_studio_login_success(get_access_token):
         token_name=None,
         hostname=f"{STUDIO_URL}/",
         scopes=None,
+        role=None,
         team_names=None,
         expires_in_days=365,
         client_name="DataChain",
@@ -117,6 +118,7 @@ def test_studio_login_arguments(get_access_token):
         token_name="token_name",  # noqa: S106
         hostname="https://example.com/",
         scopes="experiments",
+        role=None,
         team_names=None,
         expires_in_days=365,
         client_name="DataChain",
@@ -147,6 +149,7 @@ def test_studio_login_with_teams(get_access_token):
         token_name=None,
         hostname=f"{STUDIO_URL}/",
         scopes=None,
+        role=None,
         team_names=["ml-team", "data-team"],  # Multiple teams
         expires_in_days=90,  # Custom expiration
         client_name="DataChain",
@@ -157,6 +160,21 @@ def test_studio_login_with_teams(get_access_token):
     [login] = load_logins()
     assert login.teams == ["ml-team", "data-team"]
     assert "token" not in Config().read().get("studio", {})
+
+
+def test_studio_login_role(get_access_token):
+    assert main(["auth", "login", "-s", "DATASETS,JOBS", "--role", "READ"]) == 0
+
+    assert get_access_token.call_args.kwargs["scopes"] == "DATASETS,JOBS"
+    assert get_access_token.call_args.kwargs["role"] == "read"
+
+
+def test_studio_login_unknown_role_is_rejected(get_access_token, capsys):
+    with pytest.raises(SystemExit):
+        main(["auth", "login", "--role", "owner"])
+
+    get_access_token.assert_not_called()
+    assert "invalid choice: 'owner'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", ["login", "logout"])

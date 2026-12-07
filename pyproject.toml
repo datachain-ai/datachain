@@ -54,7 +54,7 @@ dependencies = [
   "iterative-telemetry>=0.0.10",
   "platformdirs",
   "filelock",
-  "dvc-studio-client>=0.23.0,<1",
+  "dvc-studio-client>=0.24.0,<1",
   "tabulate",
   "websockets",
   "litellm>=1.103.1,<2"

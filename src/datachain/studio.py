@@ -252,6 +252,7 @@ def login(args: "Namespace"):
             # /workspace would be dropped.
             hostname=f"{hostname}/",
             scopes=scopes,
+            role=args.role,
             team_names=team_names,
             expires_in_days=expires_in_days,
             open_browser=open_browser,
