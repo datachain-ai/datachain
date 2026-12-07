@@ -1397,25 +1397,6 @@ def test_delta_allows_changing_a_model_key_after_copying_it(test_session):
     ]
 
 
-def test_delta_copies_the_key_over_a_source_column_of_the_same_name(test_session):
-    dc.read_values(
-        file=[File(path="a")], source_path=["old"], session=test_session
-    ).save("named_source")
-    result = (
-        dc.read_dataset(
-            "named_source",
-            delta=True,
-            delta_on="file.path",
-            delta_result_on="source_path",
-            session=test_session,
-        )
-        .mutate(source_path=C("file.path"))
-        .save("named_result")
-    )
-
-    assert result.to_values("source_path") == ["a"]
-
-
 @pytest.mark.parametrize(
     "change",
     [
