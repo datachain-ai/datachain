@@ -784,15 +784,6 @@ def test_a_throttled_or_failing_paths_info_is_retried(client, hub, monkeypatch):
     assert len(sleeps) == 2
 
 
-def _first_page(client, prefix):
-    async def first_page():
-        async with aclosing(client.scandir(prefix)) as pages:
-            async for page in pages:
-                return len(page)
-
-    return sync(get_loop(), first_page)
-
-
 def test_a_paused_listing_reads_a_bounded_number_of_pages(client, hub, monkeypatch):
     monkeypatch.setattr(HubListing, "PATHS", 50)
     hub.commit(NEW, {f"data/{i:05}.txt": b"x" for i in range(10_000)}, "main")
