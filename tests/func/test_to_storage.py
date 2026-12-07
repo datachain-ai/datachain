@@ -14,7 +14,7 @@ import pytest
 from PIL import Image
 
 import datachain as dc
-from datachain import DataModel, Session
+from datachain import C, DataModel, Session
 from datachain.lib.file import (
     AudioFile,
     AudioFragment,
@@ -683,6 +683,30 @@ def test_to_storage_skips_union_values_that_are_not_files(
     else:
         chain.to_storage(output, signal="value")
         assert [p.read_text() for p in output.rglob("*.txt")] == exported
+
+
+def test_to_storage_exports_the_rows_whose_tag_holds_a_file(test_session, tmp_path):
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_text(name)
+    chain = dc.read_values(
+        value=[File(source=tmp_path.as_uri(), path=p) for p in ("a.txt", "b.txt")],
+        tag=["File", "NamedError"],
+        output={"value": File | NamedError, "tag": str | None},
+        session=test_session,
+    ).mutate(value___type_tag=C("tag"))
+    chain.to_storage(tmp_path / "out", signal="value")
+    assert [p.read_text() for p in (tmp_path / "out").rglob("*.txt")] == ["a.txt"]
+
+
+def test_to_storage_raises_when_no_tag_holds_a_file(test_session, tmp_path):
+    chain = dc.read_values(
+        value=[File(source=tmp_path.as_uri(), path="a.txt")],
+        tag=["NamedError"],
+        output={"value": File | NamedError, "tag": str | None},
+        session=test_session,
+    ).mutate(value___type_tag=C("tag"))
+    with pytest.raises(DataChainParamsError, match="'value' contains no files"):
+        chain.to_storage(tmp_path / "out", signal="value")
 
 
 @pytest.mark.parametrize("other", [NamedError(path="a.txt"), NumberedError(path=1)])

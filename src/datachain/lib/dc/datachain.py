@@ -3568,20 +3568,21 @@ class DataChain:
             )
 
         chain = self.persist()
-        # a union keeps each type under its name; its columns are empty in other rows
+        # a union keeps each type under its name; the row's tag says which it holds
         at = [f"{name}.{arm_selector(t)}" for t in types] if len(arms) > 1 else [name]
-        paths = [schema.column(f"{s}.path") for s in at]
-        path = sqlalchemy.func.coalesce(*paths) if len(paths) > 1 else paths[0]
-        files = chain.filter(path.isnot(None))
+        held = [schema.present(s) for s in at if schema.tags(schema.to_db_col(s))]
+        query = chain._query.filter(sqlalchemy.or_(*held)) if held else chain._query
+        files = chain._evolve(query=query)
         count = files.count()
         if not count and chain._query.filter(schema.present(signal)).count():
             raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
         if not count:
             return
-        if placement == "filename" and (
-            files._query.distinct(pathfunc.name(path)).count() != count
-        ):
-            raise ValueError("Files with the same name found")
+        if placement == "filename":
+            paths = [schema.column(f"{s}.path") for s in at]
+            path = sqlalchemy.func.coalesce(*paths) if len(paths) > 1 else paths[0]
+            if files._query.distinct(pathfunc.name(path)).count() != count:
+                raise ValueError("Files with the same name found")
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
