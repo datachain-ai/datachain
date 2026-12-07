@@ -1,5 +1,7 @@
+import io
 import logging
 import re
+import sys
 from argparse import ArgumentTypeError
 
 import pytest
@@ -181,3 +183,55 @@ def test_command_without_subcommand_prints_its_help(
     assert (help_output.err, output.out) == ("", "")
     assert output.err == help_output.out
     assert list(tmp_path.iterdir()) == []
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def auto_color(monkeypatch):
+    for name in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    if sys.platform == "win32" and sys.version_info >= (3, 14):
+        monkeypatch.setattr("nt._supports_virtual_terminal", lambda: True)
+
+
+@pytest.mark.usefixtures("auto_color")
+def test_command_without_subcommand_keeps_help_uncolored_when_only_stdout_is_a_terminal(
+    capsys, monkeypatch
+):
+    tty = FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty)
+
+    assert main(["bucket"]) == 1
+    assert tty.getvalue() == ""
+    err = capsys.readouterr().err
+    assert "Available Commands:" in err
+    assert "\x1b[" not in err
+
+    with pytest.raises(SystemExit) as exc:
+        main(["bucket", "--help"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().err == ""
+    help_out = tty.getvalue()
+    assert "Available Commands:" in help_out
+    if sys.version_info >= (3, 14):
+        assert "\x1b[" in help_out
+
+
+@pytest.mark.usefixtures("auto_color")
+def test_command_without_subcommand_colors_help_when_both_streams_are_terminals(
+    monkeypatch,
+):
+    out, err = FakeTTY(), FakeTTY()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    assert main(["bucket"]) == 1
+    assert out.getvalue() == ""
+    assert "Available Commands:" in err.getvalue()
+    if sys.version_info >= (3, 14):
+        assert "\x1b[" in err.getvalue()
