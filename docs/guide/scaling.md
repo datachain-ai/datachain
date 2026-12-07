@@ -108,7 +108,7 @@ Datasets keep references to the files in your storage, not copies of them. A fil
 
 Prefetch downloads files before the operation needs them. By default, `map()` and `gen()` download up to 16 files ahead in each process, up to 512 MiB in total. At least 4 files stay ahead however large they are, so with large files the total can be higher.
 
-`prefetch=N` sets the number of files and removes the 512 MiB limit. `prefetch_bytes` sets the size limit; a file larger than it downloads alone. `prefetch=0` turns prefetch off.
+`prefetch=N` sets the number of files and removes the 512 MiB limit. `prefetch_bytes` sets the size limit; a file larger than it downloads alone, or one per UDF thread with `threads`. `prefetch=0` turns prefetch off.
 
 ```python
 import datachain as dc

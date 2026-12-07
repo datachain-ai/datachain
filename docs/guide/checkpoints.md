@@ -206,5 +206,5 @@ dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True).map(
 ## Limitations
 
 - **Script path matters:** DataChain links runs by the script's absolute path. Moving the script breaks checkpoint linking.
-- **Threading/multiprocessing:** Checkpoints are automatically disabled when Python threading or multiprocessing is detected. DataChain's built-in `parallel` setting for Python operations is not affected.
+- **Ephemeral mode:** Checkpoints are disabled only in ephemeral mode. Python threads, subprocesses, `parallel` and `threads` don't disable them, and changing `threads` keeps a step's checkpoint.
 - **Unhashable callables:** Built-in functions (`len`, `str`), C extensions, and `Mock` objects produce a different hash on each run, so checkpoints using these as Python operations will always recompute. Use regular `def` functions or lambdas instead.
