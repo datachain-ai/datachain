@@ -76,6 +76,8 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
             super()._open_connection()
         except EntryNotFoundError as e:  # a known size skips the lookup
             raise FileNotFoundError(self.path) from e
+        except RevisionNotFoundError as e:
+            raise _gone(self) from e
         self._take_size()
         if getattr(self.response, "status_code", None) == 200 and self.loc > 0:
             # a full body on resume: skip what was read

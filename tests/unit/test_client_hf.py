@@ -453,15 +453,19 @@ def test_a_revision_gone_after_a_read_asks_for_a_new_listing(client, hub):
         assert stream.read() == b"old!"
     del hub.commits[OLD]
 
-    reads = [partial(_read_one, client, block_size=b) for b in (None, 0)]
+    reads = [
+        partial(_read_one, client, block_size=b, count=n)
+        for b in (None, 0)
+        for n in (1, -1)
+    ]
     for read in (client.put_in_cache, *reads):
         with pytest.raises(FileNotFoundError, match="not available at revision"):
             read(file)
 
 
-def _read_one(client, file, block_size=None):
+def _read_one(client, file, block_size=None, count=1):
     with client.open_object(file, use_cache=False, block_size=block_size) as stream:
-        return stream.read(1)
+        return stream.read(count)
 
 
 @pytest.mark.parametrize("size", [0, 4])
