@@ -201,6 +201,21 @@ for batch in read_storage("s3://large-dataset/").batch(1000):
     print(f"Processed batch of {len(processed)} files")
 ```
 
+### Skipping a Job
+
+Raise `dc.SkipJob` to end a job early when it has nothing to do, for example when no new data arrived since the last run:
+
+```python
+import datachain as dc
+
+if not has_new_data():
+    raise dc.SkipJob("No new data since the last run")
+```
+
+The job completes instead of failing, and the message shows as the reason on the job and on its pipeline run. In a pipeline, the jobs after it are skipped and the run completes.
+
+A shell script does the same with `exit 99`.
+
 ## Troubleshooting
 
 ### Common Issues

@@ -102,6 +102,14 @@ class QueryScriptAbortError(QueryScriptRunError):
     """
 
 
+class SkipJob(Exception):  # noqa: N818
+    """Raised in a Studio job script to end the job and skip the jobs after it.
+
+    The job and its pipeline run complete instead of failing, and the message is
+    shown as the reason.
+    """
+
+
 class ClientError(RuntimeError):
     def __init__(self, message, error_code=None):
         super().__init__(message)

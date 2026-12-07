@@ -89,6 +89,8 @@ C("file.size") // 1024
 
 ::: datachain.lib.utils.DataChainError
 
+::: datachain.error.SkipJob
+
 ::: datachain.query.session.Session
 
 ::: datachain.lib.dc.Sys
