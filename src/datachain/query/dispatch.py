@@ -112,7 +112,8 @@ def guided_tasks(
 
 @worker_thread_limits(1)
 def udf_entrypoint() -> int:
-    """Run a UDF in its dedicated process, owning native limits even with one worker."""
+    """Run a UDF in its own process, which sets native thread limits even for one
+    worker."""
     if os.environ.pop("_DATACHAIN_UDF_SAFE_PATH", None):
         os.environ.pop("PYTHONSAFEPATH", None)
     # Load UDF info from stdin

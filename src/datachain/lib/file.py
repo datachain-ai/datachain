@@ -1925,11 +1925,9 @@ class VideoFrame(DataModel):
         frame (int): The frame number referencing a specific frame in the video file.
         video_stream_index (int): Zero-based index among video streams containing
             the frame.
-        timestamp (float): Frame timestamp in seconds. Frames returned by
-            ``VideoFile.get_frame()`` use FPS metadata. Frames yielded by
-            ``VideoFile.get_frames()`` use decoded frame timestamps when
-            available; ``VideoFile.sample_frames()`` also uses decoded timestamps,
-            including the stream start offset.
+        timestamp (float): Seconds: from FPS for ``get_frame()``, decoded for
+            ``get_frames()`` and ``sample_frames()`` (the latter with the stream's
+            start offset).
 
     Note:
         The decoded ``av.VideoFrame`` is cached in the ``_decoded`` instance

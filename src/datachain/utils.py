@@ -546,7 +546,7 @@ def worker_thread_limits(n_workers: int) -> Iterator[None]:
     kmp = os.environ.get("KMP_DUPLICATE_LIB_OK")
     from threadpoolctl import ThreadpoolController
 
-    # The import opts into duplicate OpenMP runtimes; do not change user policy.
+    # Importing threadpoolctl sets KMP_DUPLICATE_LIB_OK; undo it unless the user did.
     if kmp is None:
         os.environ.pop("KMP_DUPLICATE_LIB_OK", None)
 
