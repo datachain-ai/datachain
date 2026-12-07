@@ -105,7 +105,7 @@ chain.map(ext=lambda path: path.rsplit(".", 1)[-1], params=["file.path"])
 
 ## Setup for Expensive Resources
 
-When a Python function needs an expensive resource (model, tokenizer, API client), `.setup()` initializes it once per process:
+When a Python function needs an expensive resource (model, tokenizer, API client), `.setup()` initializes it once per process (in Studio, once per task in each process):
 
 ```python
 from transformers import Pipeline, pipeline
@@ -130,7 +130,7 @@ chain = (
 )
 ```
 
-The keyword argument name in `.setup()` must match the parameter name in the function. The lambda runs once per process at startup.
+The keyword argument name in `.setup()` must match the parameter name in the function. The lambda runs once per process at startup, and in Studio again for every task.
 
 Works the same for LLM API clients:
 
@@ -176,14 +176,14 @@ Use class-based operations sparingly; `.setup()` covers most cases.
 
 ## Execution and Scale
 
-By default, execution is single-threaded. Add `.settings(parallel=True)` for expensive Python functions:
+By default, Python operations run in one process. Add `.settings(parallel=True)` for expensive Python functions:
 
 ```python
 import datachain as dc
 
 chain = (
     dc.read_storage("s3://mybucket/dir1")
-    .settings(parallel=8, workers=60)  # 8 threads on 60 machines
+    .settings(parallel=8, workers=60)  # ask for 60 workers, up to 8 processes each
     .map(emb=image_to_embedding)
     .save("img_emb")
 )
