@@ -509,6 +509,20 @@ def test_field_in_several_arms_is_ambiguous_and_names_each_full_path():
         schema.to_db_col("v.value")
 
 
+@pytest.mark.parametrize("name", ["m.a", "m__a"])
+def test_dotted_and_double_underscore_names_read_a_model_field(test_session, name):
+    chain = dc.read_values(m=[Foo(a=1)], session=test_session)
+    assert chain.to_values(name) == [1]
+    assert chain.select(name).to_values(name) == [1]
+
+
+@pytest.mark.parametrize(
+    "db_col, tag", [("v", None), ("v___type_tag", None), ("v__Foo__a", "v___type_tag")]
+)
+def test_enclosing_type_tag_is_for_columns_under_a_union(db_col, tag):
+    assert SignalSchema({"v": Foo | Bar}).enclosing_type_tag(db_col) == tag
+
+
 def test_same_named_arms_answer_false_instead_of_raising():
     first = type("Dup", (DataModel,), {"__annotations__": {"a": int}, "a": 0})
     second = type("Dup", (DataModel,), {"__annotations__": {"b": int}, "b": 0})

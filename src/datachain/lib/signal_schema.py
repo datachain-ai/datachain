@@ -1356,35 +1356,27 @@ class SignalSchema:
             if has_subtree and (layout := union_layout(type_)) is not None
         }
 
-    @cached_property
-    def _tags(self) -> dict[str, tuple[Tag, ...]]:
-        return {}
-
     def tags(self, db_col: str) -> tuple[Tag, ...]:
         """The tags a row needs set to hold ``db_col``, outermost first: one for each
         union or Optional model above it, and its own when it is one."""
-        if (tags := self._tags.get(db_col)) is None:
-            parts = db_col.split(DEFAULT_DELIMITER)
-            found = []
-            for i in range(1, len(parts) + 1):
-                node = DEFAULT_DELIMITER.join(parts[:i])
-                if (layout := self._tagged_db_cols.get(node)) is not None:
-                    inner = parts[i] if i < len(parts) else TYPE_TAG_FIELD
-                    arm = (
-                        inner if layout.use_slots and inner != TYPE_TAG_FIELD else None
-                    )
-                    found.append(Tag(node, _tag_col(node), arm, layout))
-            tags = self._tags[db_col] = tuple(found)
-        return tags
+        if not self._tagged_db_cols:
+            return ()
+        parts = db_col.split(DEFAULT_DELIMITER)
+        found = []
+        for i in range(1, len(parts) + 1):
+            node = DEFAULT_DELIMITER.join(parts[:i])
+            if (layout := self._tagged_db_cols.get(node)) is not None:
+                inner = parts[i] if i < len(parts) else TYPE_TAG_FIELD
+                arm = inner if layout.use_slots and inner != TYPE_TAG_FIELD else None
+                found.append(Tag(node, _tag_col(node), arm, layout))
+        return tuple(found)
 
     def present(self, path: str, table: Any = None) -> Any:
         """SQL: the row's tags hold ``path``; a NULL optional scalar has no tag, so it
         counts. ``table`` is the table or subquery to test, if not the dataset's."""
         tags = self.tags(self.to_db_col(path))
-        return and_(
-            true(),
-            *(tag_holds(Column(t.column, _selectable=table), t.arm) for t in tags),
-        )
+        holds = [tag_holds(Column(t.column, _selectable=table), t.arm) for t in tags]
+        return and_(*holds) if holds else true()
 
     def column(self, path: str) -> Any:
         """The typed SQL column of ``path``."""
@@ -1399,7 +1391,7 @@ class SignalSchema:
             # the stored column comes first: the result takes its nullable type
             name: case((not_(self.present(name)), self.column(name)), else_=value)
             for name, value in columns.items()
-            if name in fields and C.is_nested(name) and self.enclosing_type_tag(name)
+            if name in fields and self.enclosing_type_tag(name)
         }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
@@ -1445,8 +1437,8 @@ class SignalSchema:
         ancestor of leaf ``db_col``, or None when ``db_col`` is not such a leaf (or is
         itself a discriminator).
         """
-        tags = self.tags(db_col)
-        return tags[-1].column if tags and tags[-1].column != db_col else None
+        tag = next(reversed(self.tags(db_col)), None)
+        return tag.column if tag and db_col not in (tag.node, tag.column) else None
 
     def tagged_parent(self, path: str) -> "tuple[str, UnionLayout, Any] | None":
         """The closest optional model or union holding ``path``, as its dotted name,
@@ -1504,36 +1496,35 @@ class SignalSchema:
                     " and never compare equal; key on another column",
                 )
 
-    def _full_paths(self, path: list[str], tree: dict, at: tuple = ()) -> list[str]:
-        """Full paths that ``path`` names below ``at``. It may leave out a union's arm
-        name, except where its next part names an arm of that union."""
+    def _full_paths(self, path: list[str], entry: tuple, at: tuple = ()) -> list[str]:
+        """Full paths ``path`` names below ``at``, whose (type, children) is ``entry``.
+        It may skip a union's arm name, unless its next part names an arm."""
+        node, tree = entry[0], entry[1] or {}
         if not path:
             return [".".join(at)]
         if path[0] in tree:
             arms, path = [path[0]], path[1:]
         else:
-            layout = self._tagged_db_cols.get(DEFAULT_DELIMITER.join(at))
-            union = layout is not None and layout.use_slots
+            union = (layout := union_layout(node)) is not None and layout.use_slots
             arms = [arm for arm in tree if arm != TYPE_TAG_FIELD] if union else []
         return [
             full
             for arm in arms
-            for full in self._full_paths(path, tree[arm][1] or {}, (*at, arm))
+            for full in self._full_paths(path, tree[arm], (*at, arm))
         ]
 
     def resolve_arm_path(self, path: str) -> str | None:
         """Full path for a readable one, e.g. ``block.name`` -> ``block.Text.name``
         (arms are stored under their type name). ``path`` may be dotted or
-        ``__``-joined. None when not under a union arm; raises on a field several
-        arms have."""
+        ``__``-joined. None when it names nothing; raises on a field several arms
+        have."""
         parts = path.split(".") if "." in path else path.split(DEFAULT_DELIMITER)
-        found = self._full_paths(parts, self.tree) if len(parts) > 1 else []
+        found = self._full_paths(parts, (None, self.tree)) if len(parts) > 1 else []
         if len(found) > 1:
             raise SignalResolvingError(
                 [path], f"is ambiguous across union arms: {', '.join(found)}"
             )
-        arm = found and any(t.arm for t in self.tags(ColumnMeta.to_db_name(found[0])))
-        return found[0] if arm else None
+        return found[0] if found else None
 
     def to_db_col(self, name: str) -> str:
         """Readable signal/arm path -> DB column name, e.g. ``block.name`` ->
