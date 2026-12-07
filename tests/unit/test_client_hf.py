@@ -992,6 +992,17 @@ def test_bucket_range_reads_go_through_the_sdk(catalog, hub):
         assert stream.read(8) == b"01234567"
 
 
+def test_a_bucket_file_gone_during_a_ranged_read_is_missing(catalog, hub):
+    hub.bucket["file"] = b"0123456789"
+    fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
+    with fs.open("buckets/org/bucket/file", "rb", block_size=4) as stream:
+        assert stream.read(4) == b"0123"
+        del hub.bucket["file"]
+        stream.seek(9)  # past the bytes read ahead
+        with pytest.raises(FileNotFoundError):
+            stream.read(1)
+
+
 def test_hf_filesystem_is_pickleable(catalog):
     fs = HfClient("datasets", {"token": False}, catalog.cache).fs.sync_fs
     restored = pickle.loads(pickle.dumps(fs))  # noqa: S301

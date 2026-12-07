@@ -118,8 +118,11 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
         )
 
     def _fetch_range(self, start: int, end: int) -> bytes:
-        if not getattr(self.resolved_path, "repo_id", None):
-            return super()._fetch_range(start, end)
+        if not getattr(self.resolved_path, "repo_id", None):  # a bucket
+            try:
+                return super()._fetch_range(start, end)
+            except EntryNotFoundError as e:
+                raise _gone(self) from e
         if resolved_url := self._resolved_url:
             try:
                 r = self._request_range(resolved_url, start, end, auth=False)
