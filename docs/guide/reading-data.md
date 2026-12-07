@@ -77,11 +77,11 @@ If your chain uses only some columns, for example after `select()` or `group_by(
 
 All columns are read when:
 
-- you pass `output` or `column` (`columns` reads exactly the columns you list);
+- you pass `output`, or `column` to a CSV or Parquet read (`columns` reads exactly the columns you list);
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
 - the file was written by DataChain.
 
-Each such chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
+Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
 If your chain filters rows by an integer, string, bool or bytes column, Parquet skips the rows that don't match while reading. This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls, and not when all columns are read (see above). Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 

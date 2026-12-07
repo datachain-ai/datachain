@@ -286,7 +286,7 @@ def filter_batches(
 ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
     """Yield the rows the filter keeps. A large row group is read in two passes:
     filter columns, then the rest of the matching rows. After two groups match,
-    groups are read whole, four at a time, until four in a row have no match."""
+    groups are read whole, four at a time, until a window of four has no match."""
     (frag,) = ds.get_fragments()
     schema, columns = ds.schema, kw.get("columns") or ds.schema.names
     keys = [c for c in filter_columns if c in schema.names]
