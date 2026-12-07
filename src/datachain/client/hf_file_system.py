@@ -1,8 +1,8 @@
 """Hugging Face filesystem support, imported only for HF clients."""
 
+import threading
 from collections.abc import Iterator
 from dataclasses import replace
-from itertools import chain, islice
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -72,12 +72,20 @@ class HubListing:
 
     PATHS = 999  # the Hub takes up to 999 paths and 1 MiB a request
 
-    def __init__(self, fs: HfFileSystem, uri: HfUri) -> None:
+    def __init__(
+        self,
+        fs: HfFileSystem,
+        uri: HfUri,
+        stop: threading.Event | None = None,
+    ) -> None:
         self.api = HfApi(endpoint=fs.endpoint, token=fs.token)
         self.uri = uri
         self.sha = ""
+        self.stop = stop or threading.Event()
 
     def batches(self) -> Iterator[list[RepoFile | BucketFile]]:
+        if self.stop.is_set():
+            return
         uri = self.uri
         tree: Iterator[Any]
         if uri.is_bucket:
@@ -93,6 +101,8 @@ class HubListing:
             if not (sha := info.get("sha")):
                 raise RuntimeError(f"No sha for {uri.to_uri()}")
             self.sha = sha
+            if self.stop.is_set():
+                return
             tree = iter(
                 self.api.list_repo_tree(
                     uri.id,
@@ -104,11 +114,27 @@ class HubListing:
             )
         try:
             first = next(tree)
-        except (EntryNotFoundError, StopIteration):  # a file, missing, or empty
+        except StopIteration:
             return
-        entries = chain([first], tree)
-        files = (e for e in entries if isinstance(e, RepoFile | BucketFile))
-        while batch := list(islice(files, self.PATHS)):
+        except EntryNotFoundError as e:
+            if uri.path_in_repo:
+                return
+            raise FileNotFoundError(f"{uri.to_uri()} ({type(e).__name__})") from e
+        entry: Any = first
+        batch: list[RepoFile | BucketFile] = []
+        while not self.stop.is_set():
+            if isinstance(entry, RepoFile | BucketFile):
+                batch.append(entry)
+                if len(batch) == self.PATHS:
+                    yield batch
+                    batch = []
+            if self.stop.is_set():
+                return
+            try:
+                entry = next(tree)
+            except StopIteration:
+                break
+        if batch and not self.stop.is_set():
             yield batch
 
     def expand(self, files: list[RepoFile | BucketFile]) -> list[RepoFile | BucketFile]:

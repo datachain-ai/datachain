@@ -652,6 +652,50 @@ def test_listing_a_gated_repository_raises_gated_repo_error(client, hub, endpoin
         _listing(client, "org/repo")
 
 
+def test_missing_and_file_probes_use_pinned_commit(catalog, client, hub):
+    hub.commit(OLD, {}, "main")
+
+    def add_at_new(request):
+        if "/tree/" in request.url.path:
+            hub.commit(NEW, {"data/a.txt": b"x"}, "main")
+
+    hub.intercept = add_at_new
+    with pytest.raises(FileNotFoundError):
+        _listing(client, "org/repo@main/data")
+    assert f"/api/datasets/org/repo/paths-info/{OLD}" in hub.requests
+    assert "/api/datasets/org/repo/paths-info/main" not in hub.requests
+
+    hub.requests.clear()
+    hub.commit(OLD, {"a.txt": b"old"}, "main")
+
+    def delete_at_new(request):
+        if "/tree/" in request.url.path:
+            hub.commit(NEW, {}, "main")
+
+    hub.intercept = delete_at_new
+    assert _listing(client, "org/repo@main/a.txt") == []
+    assert f"/api/datasets/org/repo/paths-info/{OLD}" in hub.requests
+
+    hub.intercept = None
+    bucket_client = HfClient("buckets", {"token": False}, catalog.cache)
+    with pytest.raises(FileNotFoundError):
+        _listing(bucket_client, "org/bucket/missing")
+
+
+@pytest.mark.parametrize(
+    "name,path", [("datasets", "org/repo"), ("buckets", "org/bucket")]
+)
+def test_root_tree_entry_not_found_raises_file_not_found(catalog, hub, name, path):
+    client = HfClient(name, {"token": False}, catalog.cache)
+    hub.intercept = lambda request: (
+        hub._error(404, "EntryNotFound")
+        if "/tree/" in request.url.path or request.url.path.endswith("/tree")
+        else None
+    )
+    with pytest.raises(FileNotFoundError):
+        _listing(client, path)
+
+
 def test_a_listing_asks_for_the_commit_once(client, hub):
     assert _listing(client, "org/repo")
     assert len([r for r in hub.requests if _is_repo_info(r)]) == 1
@@ -873,6 +917,70 @@ def test_recursive_listing_with_dot_segment_prefix_preserves_canonical_path(
     ]
     scoped = HfClient("datasets/org/repo/a", {"token": False}, catalog.cache)
     assert _listing(scoped, "../other") == []
+
+    dot_scoped = HfClient.from_source(
+        "hf://datasets/org/repo/a/./b", catalog.cache, token=False
+    )
+    assert _listing(dot_scoped, "") == [[("c.txt", 1, "blob-bbbb-a/b/c.txt", NEW)]]
+
+
+def test_scoped_client_at_dot_root_lists_files(catalog, hub):
+    scoped = HfClient.from_source(
+        "hf://datasets/org/repo/.", catalog.cache, token=False
+    )
+    assert _listing(scoped, "") == [[("a.txt", 6, "blob-bbbb-a.txt", NEW)]]
+
+
+@pytest.mark.parametrize("hold_on", ["/revision/", "/tree/"])
+def test_closing_listing_during_initial_fetch_stops_further_tree_gets(
+    client, hub, monkeypatch, hold_on
+):
+    hub.commit(NEW, {"a/b/c/d/e/f/g/h/i.txt": b"x"}, "main")
+    hub.page_size = 1
+    in_flight, release, worker_done = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    closed = threading.Event()
+    after_close: list[str] = []
+
+    to_thread = asyncio.to_thread
+
+    async def tracked_to_thread(func, *args, **kwargs):
+        def run():
+            try:
+                return func(*args, **kwargs)
+            finally:
+                worker_done.set()
+
+        return await to_thread(run)
+
+    monkeypatch.setattr(asyncio, "to_thread", tracked_to_thread)
+
+    def intercept(request):
+        if closed.is_set():
+            after_close.append(str(request.url))
+        if hold_on in request.url.path and not in_flight.is_set():
+            in_flight.set()
+            release.wait(5)
+
+    hub.intercept = intercept
+
+    async def cancel_and_close():
+        pages = aiter(client.scandir("org/repo"))
+        task = asyncio.create_task(anext(pages))
+        await to_thread(in_flight.wait, 5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await pages.aclose()
+        closed.set()
+        release.set()
+
+    sync(get_loop(), cancel_and_close)
+    assert worker_done.wait(5)
+    assert after_close == []
+    assert _tree_requests(hub) == (0 if hold_on == "/revision/" else 1)
 
 
 def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub, monkeypatch):

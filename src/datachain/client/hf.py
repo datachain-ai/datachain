@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import posixpath
+import threading
 from collections import deque
 from typing import Any
 
@@ -116,49 +117,50 @@ class HfClient(Client):
         path = f"{name}/{prefix}".rstrip("/")
         uri = parse_hf_uri(f"hf://{path}")
         root = path.removesuffix(f"/{uri.path_in_repo}") if uri.path_in_repo else path
-        name_prefix = f"{name}/"
+        scope = name
+        if not uri.is_bucket and name.startswith(f"{root}/"):
+            in_repo = posixpath.normpath(name.removeprefix(f"{root}/"))
+            scope = root if in_repo == "." else f"{root}/{in_repo}"
+        name_prefix = f"{scope}/"
         fs = self.fs.sync_fs
-        listing = HubListing(fs, uri)
+        stop = threading.Event()
+        listing = HubListing(fs, uri, stop=stop)
         batches = listing.batches()
-        try:
-            batch = await asyncio.to_thread(next, batches, None)
-        except GatedRepoError:
-            raise
-        except (
-            BucketNotFoundError,
-            RepositoryNotFoundError,
-            RevisionNotFoundError,
-        ) as e:
-            raise FileNotFoundError(f"{path} ({type(e).__name__})") from e
-        if batch is None:  # the path is a repository file, or nothing
-            if uri.path_in_repo:
-                try:
-                    await asyncio.to_thread(fs.info, path, refresh=True)  # a file
-                except FileNotFoundError:  # the SDK 1.x names the missing parent
-                    raise FileNotFoundError(path) from None
-            return
-
         pending: deque[asyncio.Task] = deque()
-        with tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False) as pbar:
-
-            async def emit_next() -> None:
-                entries = await pending[0]
-                pending.popleft()
-                rows = []
-                for e in entries:
-                    if not e.path or not self._is_valid_key(e.path):
-                        continue
-                    full = f"{root}/{e.path}"
-                    if not full.startswith(name_prefix):
-                        continue
-                    rows.append(
-                        self.info_to_file(vars(e), full.removeprefix(name_prefix))
-                    )
-                if rows:
-                    await result_queue.put(rows)
-                    pbar.update(len(rows))
-
+        try:
             try:
+                batch = await asyncio.to_thread(next, batches, None)
+            except GatedRepoError:
+                raise
+            except (
+                BucketNotFoundError,
+                RepositoryNotFoundError,
+                RevisionNotFoundError,
+            ) as e:
+                raise FileNotFoundError(f"{path} ({type(e).__name__})") from e
+            if batch is None:  # the path is a repository file, or nothing
+                if uri.path_in_repo:
+                    try:
+                        await asyncio.to_thread(
+                            fs.info,
+                            path,
+                            refresh=True,
+                            **self._version_kwargs(listing.sha),
+                        )
+                    except FileNotFoundError:  # the SDK 1.x names the missing parent
+                        raise FileNotFoundError(path) from None
+                return
+
+            with tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False) as pbar:
+
+                async def emit_next() -> None:
+                    entries = await pending[0]
+                    pending.popleft()
+                    rows = self._listing_rows(entries, root, name_prefix)
+                    if rows:
+                        await result_queue.put(rows)
+                        pbar.update(len(rows))
+
                 while batch:
                     expand = asyncio.to_thread(listing.expand, batch)
                     pending.append(asyncio.ensure_future(expand))
@@ -167,10 +169,22 @@ class HfClient(Client):
                     batch = await asyncio.to_thread(next, batches, None)
                 while pending:
                     await emit_next()
-            finally:
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            stop.set()
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _listing_rows(self, entries: list, root: str, name_prefix: str) -> list[File]:
+        rows = []
+        for e in entries:
+            if not e.path or not self._is_valid_key(e.path):
+                continue
+            full = f"{root}/{e.path}"
+            if not full.startswith(name_prefix):
+                continue
+            rows.append(self.info_to_file(vars(e), full.removeprefix(name_prefix)))
+        return rows
 
     def _open_remote(self, file: "File", block_size: int | None = None):
         from huggingface_hub.errors import RevisionNotFoundError
