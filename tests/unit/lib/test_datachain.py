@@ -3812,6 +3812,27 @@ def test_read_json_narrowed_with_a_delta_result_key(tmp_dir, test_session):
     assert chain.count() == 1
 
 
+def test_narrowed_json_reads_with_other_arguments_share_no_results(
+    tmp_dir, test_session
+):
+    class Rec(dc.DataModel):
+        id: int
+        value: int
+
+    rows = [{"id": i, "value": i, "a": {"id": 10 + i, "value": 0}} for i in range(3)]
+    (tmp_dir / "t.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def ids(**kwargs):
+        chain = dc.read_json(
+            tmp_dir.as_uri(), format="jsonl", spec=Rec, session=test_session, **kwargs
+        )
+        return sorted(chain.select("jsonl.id").to_values("jsonl.id"))
+
+    assert ids(nrows=1) == [0]
+    assert ids(nrows=3) == [0, 1, 2]
+    assert ids(jmespath="a", column="jsonl") == [10, 11, 12]
+
+
 def test_read_json_counts_a_model_without_fields(tmp_dir, test_session):
     class Empty(dc.DataModel):
         pass

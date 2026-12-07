@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import os
 import re
 from collections.abc import Callable
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING
 import cloudpickle
 from pydantic import BaseModel
 
+from datachain.hash_utils import hash_callable
 from datachain.lib import meta_formats
 from datachain.lib.data_model import DataType
 from datachain.lib.file import File, FileType
@@ -27,7 +29,14 @@ class _ReadJson(Generator):
         super().__init__()
         # The function's signature gives the step its params and output.
         self.process = parse  # type: ignore[method-assign]
+        self.parse = parse  # a narrowed read wraps it
         self.prefetch_max_size = prefetch_max_size
+
+    def hash(self, include_body: bool = True) -> str:
+        # A narrowed read runs a wrapper; the parse it wraps (spec, format,
+        # jmespath, nrows) decides its rows.
+        parse = hash_callable(self.parse, include_body=include_body)
+        return hashlib.sha256((super().hash(include_body) + parse).encode()).hexdigest()
 
     def project(self, names: set[str]) -> "_ReadJson | None":
         """Return a copy storing only the model fields that ``names`` use, or None
@@ -54,7 +63,7 @@ class _ReadJson(Generator):
         # a partial model keeps the full one registered under its own name
         projected.output = self.output.to_partial(*(f"{column}.{f}" for f in kept))
         narrow = projected.output.values[column]
-        parse = self.process
+        parse = self.parse
 
         def process(file):
             for row in parse(file):

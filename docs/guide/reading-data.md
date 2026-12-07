@@ -79,7 +79,8 @@ All columns are read when:
 
 - you pass `output`, or `column` to a CSV or Parquet read (`columns` reads exactly the columns you list);
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
-- the file was written by DataChain.
+- the file was written by DataChain;
+- the read is a delta update (`delta=True`).
 
 Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
