@@ -1445,7 +1445,7 @@ class SignalSchema:
         its layout and the arm ``path`` is in; None when there is none. ``path`` is
         present only when that parent's ``_type_tag`` selects the arm."""
         db_col = ColumnMeta.to_db_name(path)
-        tags = [t for t in self.tags(db_col) if t.node != db_col]
+        tags = [t for t in self.tags(db_col) if db_col not in (t.node, t.column)]
         if not tags:
             return None
         tag = tags[-1]
@@ -1534,7 +1534,7 @@ class SignalSchema:
     def multiarm_root_error(self, name: str) -> "DataChainColumnError | None":
         """Error for referencing a signal that has no single column — a multi-arm
         union or an Optional model — by its root name; None if ``name`` is fine."""
-        layout = self._tagged_db_cols.get(ColumnMeta.to_db_name(name))
+        layout = self._tagged_db_cols.get(self.to_db_col(name))
         if layout is None:
             return None
         if layout.use_slots:
@@ -1735,7 +1735,7 @@ class SignalSchema:
                 new_values[name] = value
 
             if C.is_nested(name):
-                widened = self.multiarm_union_root(name) is not None and (
+                widened = self.enclosing_type_tag(name) is not None and (
                     unwrap_optional(new_values[name])[0] == current_type
                 )
                 if current_type != new_values[name] and not widened:
