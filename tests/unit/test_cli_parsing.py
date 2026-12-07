@@ -155,7 +155,7 @@ def test_dataset_describe_parser():
     ],
 )
 def test_help_lists_subcommands(capsys, monkeypatch, command, subcommands):
-    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("PYTHON_COLORS", "0")
     with pytest.raises(SystemExit) as exc:
         get_parser().parse_args([*command.split(), "--help"])
     assert exc.value.code == 0
@@ -175,7 +175,7 @@ def test_command_without_subcommand_prints_its_help(
     capsys, monkeypatch, tmp_path, command
 ):
     args = command.split()
-    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("PYTHON_COLORS", "0")
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as exc:
         main([*args, "--help"])

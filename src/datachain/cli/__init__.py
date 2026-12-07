@@ -1,4 +1,3 @@
-import contextlib
 import logging
 import os
 import sys
@@ -82,9 +81,10 @@ def main(argv: list[str] | None = None) -> int:
     while subcommands := getattr(parser, "subcommands", None):
         name = getattr(args, subcommands.dest)
         if name is None:
-            # Python 3.14 argparse picks colors by stdout, so point stdout at stderr.
-            with contextlib.redirect_stdout(sys.stderr):
-                parser.print_help()
+            if sys.version_info[:2] == (3, 14):
+                # Python 3.14 argparse picks colors by stdout, even for stderr.
+                parser.color = False
+            parser.print_help(sys.stderr)
             return 1
         parser = subcommands.choices[name]
 
