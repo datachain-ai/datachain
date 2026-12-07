@@ -803,6 +803,32 @@ def test_parent_file_read_as_a_file_stays_for_its_virtual_files(
     assert res == [len(data), len(raw), 1, 1, 1, 1, len(data)]
 
 
+@pytest.mark.parametrize("first_shard", [True, False])
+def test_parent_file_in_a_batch_with_its_member_stays(
+    test_session, tmp_path, small_tar_member_data, first_shard
+):
+    data, raw = small_tar_member_data
+    member = _shards(tmp_path, raw, ["shard.tar"])[0]
+    shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
+    pair = [shard, member] if first_shard else [member, shard]
+    others = _write(tmp_path, 1, 1, 1, 1)
+
+    def read(file: list[File]) -> list[int]:
+        sizes = [len(f.read()) for f in file]
+        # a second download of the shard would fail
+        (tmp_path / "shard.tar").unlink(missing_ok=True)
+        return sizes
+
+    res = (
+        dc.read_values(file=[*pair, *others, member], session=test_session)
+        .settings(prefetch=1)
+        .batch_map(size=read, output=int, batch=2)
+        .to_values("size")
+    )
+    sizes = [len(raw), len(data)] if first_shard else [len(data), len(raw)]
+    assert res == [*sizes, 1, 1, 1, 1, len(data)]
+
+
 @pytest.fixture
 def slow_http(tmp_path):
     """Serve `tmp_path`; a GET of `slow` waits up to 5 s for a GET of `later`

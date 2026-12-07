@@ -714,9 +714,11 @@ class _PrefetchBudget:
         for target, evict in targets:
             oid = target.get_hash()
             size = self._target_size(target)
-            prev = by_oid.get(oid)
-            if prev is None or size > prev[1]:
-                by_oid[oid] = (target, size, evict)
+            if prev := by_oid.get(oid):
+                evict = evict and prev[2]  # a parent of a virtual file stays
+                if size <= prev[1]:
+                    target, size = prev[0], prev[1]
+            by_oid[oid] = (target, size, evict)
         return by_oid
 
     def _added_bytes(self, item: Mapping[str, _Target]) -> int:
