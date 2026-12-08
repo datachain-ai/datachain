@@ -282,7 +282,9 @@ _LANCE_PREFIX = {"s3": "aws_", "gs": "google_", "az": "azure_storage_"}
 _LANCE_ALIASES = {
     "s3": {
         "key": "aws_access_key_id",
+        "username": "aws_access_key_id",
         "secret": "aws_secret_access_key",
+        "password": "aws_secret_access_key",
         "token": "aws_session_token",
         "endpoint_url": "aws_endpoint",
         "region": "aws_region",

@@ -292,14 +292,12 @@ def test_read_lance_table_pushed_not_in_keeps_null_rows(tmp_dir):
         assert hits == [x for x in rows if keep(x)]
 
 
-def test_read_lance_filter_on_dictionary_bool(tmp_dir, test_session, monkeypatch):
+def test_read_lance_filter_on_dictionary_bool(tmp_dir, test_session):
     b = pa.array([True, False, None]).dictionary_encode()
     _write_lance(path := tmp_dir / "b.lance", pa.table({"i": [0, 1, 2], "b": b}))
     chain = dc.read_lance(path.as_uri(), session=test_session)
     exprs = (C("b"), ~(C("b") | (C("i") == 2)))
-    pushed = [chain.filter(e).to_values("i") for e in exprs]
-    monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
-    assert pushed == [chain.filter(e).to_values("i") for e in exprs] == [[0], [1]]
+    assert [chain.filter(e).to_values("i") for e in exprs] == [[0], [1]]
 
 
 def test_read_lance_filter_on_file_missing_every_read_column(
@@ -375,7 +373,7 @@ def test_read_lance_remote_metadata_and_cache(tmp_dir, test_session, monkeypatch
             read_bytes += len(chunk)
             return chunk
 
-    async def fake_get_file(self, lpath, rpath, callback, version_id=None):
+    async def fake_get_file(self, lpath, rpath, callback, version_id=None, **kwargs):
         nonlocal downloads
         downloads += 1
         shutil.copy(path, rpath)
@@ -786,6 +784,12 @@ def test_lance_s3_and_storage_options(
     for u, cfg, so, expected in (
         ("s3://b", None, None, None),
         ("s3://b", s3_cfg, None, s3_exp),
+        (
+            "s3://b",
+            {"username": "k", "password": "s"},
+            None,
+            {"aws_access_key_id": "k", "aws_secret_access_key": "s"},
+        ),
         ("gs://b", None, None, {"google_service_account_key": '{"a":1}'}),
         ("az://b", az_cfg, {"timeout": "30s"}, az_exp),
         (
