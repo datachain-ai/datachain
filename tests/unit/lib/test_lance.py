@@ -921,7 +921,18 @@ def test_read_lance_rejects_a_file_that_is_not_lance(tmp_dir, test_session):
         dc.read_lance(path, session=test_session).to_list()
 
 
-@pytest.mark.parametrize("replaced", [False, True])
+@pytest.mark.parametrize(
+    "replaced",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="Windows can't replace an open file"
+            ),
+        ),
+    ],
+)
 def test_a_failed_copy_removes_only_its_own_file(tmp_path, monkeypatch, replaced):
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.write_bytes(b"data")
