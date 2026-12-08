@@ -2555,7 +2555,11 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
     filters: list[Any] = []
     for step in steps:
         if isinstance(step, SQLFilter):
-            filters.extend(step.parse_cols(step.expressions))
+            parsed = step.parse_cols(step.expressions)
+            cols = _expr_columns(parsed)
+            if cols is None or any(c.lower().startswith("sys__") for c in cols):
+                return []  # sys values are assigned to the rows a read keeps
+            filters.extend(parsed)
         elif isinstance(step, SQLSelect):
             if not all(
                 isinstance(a, str) or (isinstance(a, ColumnClause) and not a.is_literal)

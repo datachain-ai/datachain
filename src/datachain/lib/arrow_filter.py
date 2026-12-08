@@ -110,6 +110,7 @@ def _arrow_predicate(
         return pc.field(field[0])
     if (
         isinstance(expr, BinaryExpression)
+        and not any(expr.modifiers.values())  # e.g. between(..., symmetric=True)
         and (field := _filter_field(expr.left, fields)) is not None
     ):
         return _compare(pc.field(field[0]), expr.operator, expr.right, field[1])

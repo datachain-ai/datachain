@@ -1167,3 +1167,44 @@ def test_row_generator_used_columns_includes_delta_key(test_session):
         session=test_session,
     ).gen(lambda a: [(1, a + 1)], params=["a"], output={"id": int, "d": int})
     assert chain._query.steps[-1].used_columns() == {"a", "id"}
+
+
+def test_read_parquet_pushes_no_filter_beside_one_on_sys(
+    rows_parquet, test_session, arrow_rows
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    first = chain.filter(C("sys.id") <= 2).filter(C("a") < 3)
+
+    # the first two rows read, then a < 3: as if no filter were pushed
+    assert first.to_values("a") == [2]
+    assert arrow_rows == [4]
+
+
+def test_read_parquet_reads_a_file_without_the_filter_column_unfiltered(
+    tmp_dir, test_session, arrow_rows
+):
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False), ("a", pa.int64())])
+    (tmp_dir / "d").mkdir()
+    pq.write_table(
+        pa.table({"x": [0, 1], "a": [1, 2]}, schema=schema), tmp_dir / "d/a.parquet"
+    )
+    pq.write_table(pa.table({"a": [3, 4]}), tmp_dir / "d/b.parquet")
+    chain = dc.read_parquet((tmp_dir / "d").as_uri(), session=test_session)
+
+    chain.filter(C("x") == 0).to_values("a")
+
+    # a file without `x` reads it as NULLs, which the warehouse may store as 0
+    assert sorted(arrow_rows) == [1, 2]
+
+
+def test_read_parquet_filters_a_hive_partition_column(tmp_dir, test_session):
+    for year, a in ((2024, 1), (2025, 2)):
+        (tmp_dir / "p" / f"year={year}").mkdir(parents=True)
+        pq.write_table(
+            pa.table({"a": [a]}), tmp_dir / "p" / f"year={year}" / "x.parquet"
+        )
+    chain = dc.read_parquet(
+        (tmp_dir / "p").as_uri(), partitioning="hive", session=test_session
+    )
+
+    assert chain.filter(C("year") == 2025).to_values("a") == [2]
