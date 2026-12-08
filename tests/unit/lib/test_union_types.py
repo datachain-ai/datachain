@@ -569,6 +569,16 @@ def test_tags_and_paths_handle_underscores_without_splitting():
     )
     assert dotted.to_values("a.b") == [Foo(a=1, b="x")]
 
+    assert SignalSchema({"a": Bar, "a__b": Foo}).db_signals(name="a__b__a") == [
+        "a__b__a"
+    ]
+    s_pref = SignalSchema({"a": int, "a__b": Foo | Bar})
+    assert s_pref.to_db_col("a__b__a") == "a__b__Foo__a"
+    assert s_pref.multiarm_union_root("a__b__a") == "a__b"
+    assert SignalSchema({"a": int, "a.b": Foo | Bar}).to_db_col("a.b.a") == (
+        "a__b__Foo__a"
+    )
+
 
 @pytest.mark.parametrize(
     "db_col, tag", [("v", None), ("v___type_tag", None), ("v__Foo__a", "v___type_tag")]

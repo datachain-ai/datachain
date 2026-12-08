@@ -1390,16 +1390,18 @@ class SignalSchema:
         """``columns`` to write, where each of ``fields`` that sits in a union or
         Optional model changes only in the rows that hold it. The other rows keep it
         empty, so its tag alone tells whether a value is there."""
-        for name in fields:
-            tags = self.tags(name)
-            if any(t.column in columns for t in tags if name not in (t.node, t.column)):
+        guarded = [n for n in fields if self.enclosing_type_tag(n)]
+        for name in guarded:
+            if any(t.column in columns or t.node in fields for t in self.tags(name)):
                 msg = "cannot mutate a union/Optional field with its parent"
                 raise DataChainColumnError(name, f"{msg}; chain two mutate() calls")
         return columns | {
             # the stored column comes first: the result takes its nullable type
-            name: case((not_(self.present(name)), self.column(name)), else_=value)
-            for name, value in columns.items()
-            if name in fields and self.enclosing_type_tag(name)
+            name: case(
+                (not_(self.present(name)), self.column(name)), else_=columns[name]
+            )
+            for name in guarded
+            if name in columns
         }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
@@ -1519,19 +1521,20 @@ class SignalSchema:
         if path in tree:
             return [(*at, *path.split("."))]
         h, sep, tail = path.partition(delim)
-        if sep and h in tree and (delim == "." or not tail.startswith("_")):
-            steps = [(h, tail)]
-        elif sep:
-            steps = []
-            for k in tree:
-                n = k if delim == "." else ColumnMeta.to_db_name(k)
-                if path == n:
-                    return [(*at, *k.split("."))]
-                if path.startswith(n + delim):
-                    steps.append((k, path.removeprefix(n + delim)))
-        else:
-            steps = []
-        if not steps and (ly := union_layout(node)) and ly.use_slots:
+        if (
+            sep
+            and h in tree
+            and (found := self._full_paths(tail, delim, tree[h], (*at, *h.split("."))))
+        ):
+            return found
+        steps = []
+        for k in tree if sep else ():
+            n = k if delim == "." else ColumnMeta.to_db_name(k)
+            if k != h and path == n:
+                return [(*at, *k.split("."))]
+            if k != h and path.startswith(n + delim):
+                steps.append((k, path.removeprefix(n + delim)))
+        if not steps and h not in tree and (ly := union_layout(node)) and ly.use_slots:
             steps = [(arm, path) for arm in tree if arm != TYPE_TAG_FIELD]
         return [
             p
@@ -1750,11 +1753,9 @@ class SignalSchema:
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
                 col_type = self.get_column_type(value.name, with_subtree=True)
-                nullable = (
-                    bool(target)
-                    and unwrap_optional(col_type)[0] in NULLABLE_SCALARS
-                    and self._col_nullable(value.name, target)
-                )
+                nullable = unwrap_optional(col_type)[
+                    0
+                ] in NULLABLE_SCALARS and self._col_nullable(value.name, target)
                 new_values[name] = self._optionalize(col_type, nullable)
             elif isinstance(value, Func):
                 # adding new signal with function
@@ -1779,7 +1780,8 @@ class SignalSchema:
                 new_values[name] = value
 
             if target:
-                if current_type != new_values[name]:
+                inner, is_opt = unwrap_optional(current_type)
+                if new_values[name] not in (current_type, inner if is_opt else ()):
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"
