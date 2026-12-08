@@ -61,6 +61,8 @@ for examples of how to create a chain.
 
 ::: datachain.lib.dc.utils.is_studio
 
+::: datachain.lib.dc.utils.skip_execution
+
 ::: datachain.lib.dc.utils.is_local
 
 
@@ -89,7 +91,7 @@ C("file.size") // 1024
 
 ::: datachain.lib.utils.DataChainError
 
-::: datachain.error.SkipJob
+::: datachain.error.DataChainSkipException
 
 ::: datachain.query.session.Session
 

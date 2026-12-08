@@ -102,12 +102,8 @@ class QueryScriptAbortError(QueryScriptRunError):
     """
 
 
-class SkipJob(Exception):  # noqa: N818
-    """Raised in a Studio job script to end the job and skip the jobs after it.
-
-    The job and its pipeline run complete instead of failing, and the message is
-    shown as the reason.
-    """
+class DataChainSkipException(Exception):  # noqa: N818
+    """Raised by `skip_execution` to end a Studio job early as complete."""
 
 
 class ClientError(RuntimeError):
