@@ -582,13 +582,23 @@ def _write_lance_file(
                     errno.EXDEV,
                 ):
                     raise
-                with open(staged, "rb") as src, open(dst, "xb") as out:
-                    try:
-                        shutil.copyfileobj(src, out)
-                    except BaseException:
-                        out.close()
-                        os.remove(dst)  # no partial file left behind
-                        raise
+                _copy_new(staged, dst)
+
+
+def _copy_new(src_path: str, dst: str) -> None:
+    """Copy to a new file, removing it if the copy fails: only while it is still
+    this copy's file, not one a concurrent overwrite put there."""
+    with open(src_path, "rb") as src:
+        out = open(dst, "xb")  # noqa: SIM115
+        stat = os.fstat(out.fileno())
+        try:
+            with out:
+                shutil.copyfileobj(src, out)
+        except BaseException:
+            with suppress(OSError):
+                if os.path.samestat(stat, os.stat(dst)):
+                    os.remove(dst)
+            raise
 
 
 def write_lance(

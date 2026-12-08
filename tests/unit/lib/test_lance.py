@@ -919,3 +919,22 @@ def test_read_lance_rejects_a_file_that_is_not_lance(tmp_dir, test_session):
         DatasetPrepareError, match=r"'bad\.lance' is not a Lance v2 file"
     ):
         dc.read_lance(path, session=test_session).to_list()
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_a_failed_copy_removes_only_its_own_file(tmp_path, monkeypatch, replaced):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_bytes(b"data")
+
+    def fail(_src, out):
+        out.write(b"da")
+        if replaced:  # a concurrent overwrite put its file there meanwhile
+            (tmp_path / "other").write_bytes(b"theirs")
+            os.replace(tmp_path / "other", dst)
+        raise OSError("no space left")
+
+    monkeypatch.setattr(arrow.shutil, "copyfileobj", fail)
+    with pytest.raises(OSError, match="no space"):
+        arrow._copy_new(str(src), str(dst))
+
+    assert (dst.read_bytes() == b"theirs") if replaced else not dst.exists()

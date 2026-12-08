@@ -2550,21 +2550,43 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
+def _plain_column(arg: Any) -> bool:
+    if isinstance(arg, ColumnClause):
+        return not arg.is_literal
+    return isinstance(arg, str)
+
+
+def _uses_sys(steps: Sequence[Step]) -> bool:
+    """Whether a step may read sys values, which a filtered read renumbers."""
+    for step in steps:
+        # kept rows' sys values keep the order they were read in
+        if isinstance(step, (SQLUnion, SQLOrderBy)):
+            continue
+        if isinstance(step, SQLSelectExcept):
+            continue
+        if isinstance(step, SQLSelect):  # carrying sys values selects no rows
+            cols = _expr_columns(a for a in step.args if not _plain_column(a))
+        elif isinstance(step, SQLJoin):
+            cols = _expr_columns(ensure_sequence(step.predicates))
+        elif isinstance(step, SQLGroupBy):
+            cols = _expr_columns((*step.cols, *step.group_by))
+        else:
+            cols = step.used_columns()
+        if cols is None or any(c.lower().startswith("sys__") for c in cols):
+            return True
+    return False
+
+
 def _read_filters(steps: Sequence[Step]) -> list[Any]:
     """Return the filters that apply to a read's rows as it emits them."""
+    if _uses_sys(steps):
+        return []  # sys values are assigned to the rows a read keeps
     filters: list[Any] = []
     for step in steps:
         if isinstance(step, SQLFilter):
-            parsed = step.parse_cols(step.expressions)
-            cols = _expr_columns(parsed)
-            if cols is None or any(c.lower().startswith("sys__") for c in cols):
-                return []  # sys values are assigned to the rows a read keeps
-            filters.extend(parsed)
+            filters.extend(step.parse_cols(step.expressions))
         elif isinstance(step, SQLSelect):
-            if not all(
-                isinstance(a, str) or (isinstance(a, ColumnClause) and not a.is_literal)
-                for a in step.args
-            ):
+            if not all(_plain_column(a) for a in step.args):
                 break
         elif not isinstance(step, SQLOrderBy):
             break
