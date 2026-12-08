@@ -1195,6 +1195,8 @@ def test_stream_file_close_releases_the_response(client, hub, count, data):
     ) as f:
         assert f.read(count) == data
     assert hub.closed == [200]
+    with pytest.raises(ValueError, match="closed file"):
+        f.read(1)
 
 
 def test_writing_a_file_commits_it(client, hub):
@@ -1255,12 +1257,16 @@ def test_cache_fill_of_a_branch_file_reads_past_a_stale_size(client, hub):
 
 
 # an unlisted size is looked up before the download
+@pytest.mark.parametrize("version", [OLD, "main"])
 @pytest.mark.parametrize("length,size", [("8", 8), ("8", -1), (None, 8), (None, -1)])
-def test_download_truncated_stream_raises_and_does_not_cache(client, hub, length, size):
+def test_download_truncated_stream_raises_and_does_not_cache(
+    client, hub, length, size, version
+):
     hub.commit(OLD, {"a.txt": b"01234567"})
+    hub.commit(NEW, {"a.txt": b"01234567"}, "main")
     headers = {"Content-Length": length} if length else {}
     hub.serve_file = lambda request, body: hub.response([body[:4]], headers=headers)
-    file = File(source=client.uri, path="org/repo/a.txt", size=size, version=OLD)
+    file = File(source=client.uri, path="org/repo/a.txt", size=size, version=version)
 
     with pytest.raises(OSError, match="Expected 8 bytes"):
         client.put_in_cache(file)

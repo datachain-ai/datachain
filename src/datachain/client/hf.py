@@ -272,8 +272,12 @@ class HfClient(Client):
             return
         revision = p.revision or ""
         if not COMMIT.fullmatch(revision):  # a resumed read stays on one commit
-            expected_size = None  # the listed size; a branch may have moved on
             revision = await asyncio.to_thread(fs.commit_of, p)
+            if expected_size is not None:  # the branch may have moved on
+                info = await asyncio.to_thread(
+                    fs.info, p.unresolve(), revision=revision
+                )
+                expected_size = info.get("size")
         stop = Event()
         task = asyncio.create_task(
             asyncio.to_thread(
