@@ -750,7 +750,8 @@ def test_to_storage_skips_null_rows_in_untagged_file(test_session, tmp_path, pla
     all_null.to_storage(tmp_path / "empty", placement=placement)
     assert not (tmp_path / "empty").exists()
 
-    # Promoting untagged File (with NULLs) via union() stamps _type_tag cleanly
+    # union() stamps _type_tag='File' even on NULL rows;
+    # to_storage() skips them via path IS NOT NULL
     empty_opt = dc.read_values(
         file=[None], output={"file": File | None}, session=test_session
     )

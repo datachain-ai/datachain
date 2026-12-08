@@ -3581,7 +3581,7 @@ class DataChain:
         count = files.count()
         if not count:
             if len(types) == len(arms) or not (
-                chain._query.filter(schema.present(signal)).count()
+                chain._query.filter(schema.present(name)).count()
             ):
                 return
             raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
@@ -3613,7 +3613,7 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(files.to_iter(signal)) as rows_iter:
+        with closing(files.to_iter(name)) as rows_iter:
             file_exporter.run(
                 (rows[0] for rows in rows_iter),
                 progress_bar,
