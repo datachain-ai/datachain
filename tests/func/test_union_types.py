@@ -673,10 +673,16 @@ def test_mutate_expr_on_optional_model_field(test_session):
     chain = dc.read_values(
         id=[1, 2],
         foo=[_Foo(a=10, b="old"), None],
-        output={"id": int, "foo": _Foo | None},
+        other=[None, _Foo(a=20, b="other")],
+        output={"id": int, "foo": _Foo | None, "other": _Foo | None},
         session=test_session,
-    ).mutate(foo__a=C("foo.a") + 1)
-    assert chain.order_by("id").to_values("foo.a") == [11, None]
+    )
+    assert chain.mutate(foo__a=C("foo.a") + 1).order_by("id").to_values("foo.a") == [
+        11,
+        None,
+    ]
+    with pytest.raises(ValueError, match="Altering nested column type"):
+        chain.mutate(foo__a=C("other.a") + 1)
 
 
 def test_group_by_nested_optional_model_keeps_outer_tag(test_session):
