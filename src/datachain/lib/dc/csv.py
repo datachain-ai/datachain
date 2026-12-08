@@ -53,8 +53,9 @@ def read_csv(
             `{"ZIP Code": "string"}` preserves leading zeros. Does not select columns.
         parse_options: Tells the parser how to process lines.
             See https://arrow.apache.org/docs/python/generated/pyarrow.csv.ParseOptions.html
-        columns: Input columns to read, in order; all if omitted. Accepts original
-            or normalized names, e.g. "ZIP Code" or "zip_code".
+        columns: Input columns to read, in order. Accepts original or normalized
+            names, e.g. "ZIP Code" or "zip_code". If omitted, the columns the
+            chain uses, or all of them when `output` or `column` is given.
 
     Example:
         Read a file or directory:
