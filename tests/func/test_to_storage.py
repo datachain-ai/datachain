@@ -625,21 +625,40 @@ class NumberedError(DataModel):
     path: int
 
 
+class MediaItem(DataModel):
+    media: ImageFile | VideoFile
+
+
+class MaybeFileItem(DataModel):
+    media: File | str
+
+
 @pytest.mark.parametrize(
     "signal,msg",
     [
-        ("frag", "'frag' is not a file; use signal='frag.video'"),
+        ("frag", "'frag' is not a file; did you mean signal='frag.video'?"),
         (
             "frags",
             (
-                "'frags' is not a file; use signal='frags.AudioFragment.audio'"
-                " or signal='frags.VideoFragment.video'"
+                "'frags' is not a file; did you mean signal='frags.AudioFragment.audio'"
+                " or signal='frags.VideoFragment.video'?"
             ),
         ),
-        ("pair", "'pair' is not a file; use signal='pair.file'"),
+        ("pair", "'pair' is not a file; did you mean signal='pair.file'?"),
         (
             "held.pair",
-            "'held.pair' is not a file; use signal='held.PairHolder.pair.file'",
+            (
+                "'held.pair' is not a file; "
+                "did you mean signal='held.PairHolder.pair.file'?"
+            ),
+        ),
+        (
+            "media_item",
+            "'media_item' is not a file; did you mean signal='media_item.media'?",
+        ),
+        (
+            "maybe_item",
+            "'maybe_item' is not a file; did you mean signal='maybe_item.media'?",
         ),
         ("files", "'files' is not a file"),
         ("mixed", "'mixed' is not a file"),
@@ -650,9 +669,22 @@ def test_to_storage_rejects_a_signal_without_files(test_session, tmp_path, signa
     fragment = VideoFragment(video=file, start=0, end=1)
     output = {"frag": VideoFragment, "frags": VideoFragment | AudioFragment}
     output |= {"pair": FilePair, "files": list[File], "mixed": int | str}
-    output |= {"held": PairHolder | int}
+    output |= {
+        "held": PairHolder | int,
+        "media_item": MediaItem,
+        "maybe_item": MaybeFileItem,
+    }
     pair = FilePair(file=file, n=1)
-    values = [fragment, fragment, pair, [file], 1, PairHolder(pair=pair)]
+    values = [
+        fragment,
+        fragment,
+        pair,
+        [file],
+        1,
+        PairHolder(pair=pair),
+        MediaItem(media=file),
+        MaybeFileItem(media=file),
+    ]
     chain = dc.read_values(
         **{k: [v] for k, v in zip(output, values, strict=True)},
         output=output,
@@ -791,3 +823,25 @@ def test_to_storage_filename_ignores_stale_inactive_arm_paths(
             "a.bin": b"image",
             "b.bin": b"video",
         }
+
+
+def test_to_storage_exports_union_signal_with_trailing_underscore(
+    test_session, tmp_path
+):
+    for path, data in (("left/a.bin", b"image"), ("right/b.bin", b"video")):
+        (tmp_path / path).parent.mkdir()
+        (tmp_path / path).write_bytes(data)
+    chain = dc.read_values(
+        file_=[
+            ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
+            VideoFile(source=tmp_path.as_uri(), path="right/b.bin"),
+        ],
+        output={"file_": ImageFile | VideoFile},
+        session=test_session,
+    )
+    output = tmp_path / "out"
+    chain.to_storage(output, signal="file_", placement="filename")
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == {
+        "a.bin": b"image",
+        "b.bin": b"video",
+    }

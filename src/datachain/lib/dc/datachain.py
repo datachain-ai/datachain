@@ -3549,10 +3549,17 @@ class DataChain:
         arms, _ = union_arms(anno)
         types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
         if not types:
-            inner = [s for s in schema.get_signals(File) if s.startswith(f"{name}.")]
+            inner = dict.fromkeys(
+                r
+                if (r := schema.multiarm_union_root(s)) and r.startswith(f"{name}.")
+                else s
+                for s in schema.get_signals(File)
+                if s.startswith(f"{name}.")
+            )
             use = " or ".join(f"signal='{s}'" for s in inner)
             raise DataChainParamsError(
-                f"to_storage(): '{signal}' is not a file" + (use and f"; use {use}")
+                f"to_storage(): '{signal}' is not a file"
+                + (use and f"; did you mean {use}?")
             )
 
         chain = self.persist()
