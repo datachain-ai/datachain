@@ -1645,7 +1645,7 @@ class SignalSchema:
 
     def under(self, target: str) -> "SignalSchema":
         """View of this schema inside rows holding ``target`` (its tags are assumed)."""
-        if not target or not (assumed := frozenset(self.tags(target))):
+        if not target or not (assumed := frozenset(self.tags(self.to_db_col(target)))):
             return self
         view = copy.copy(self)
         view._assumed_tags = self._assumed_tags | assumed
