@@ -633,6 +633,10 @@ class MaybeFileItem(DataModel):
     media: File | str
 
 
+class Clip(DataModel):
+    frag: VideoFragment | AudioFragment
+
+
 @pytest.mark.parametrize(
     "signal,msg",
     [
@@ -660,6 +664,21 @@ class MaybeFileItem(DataModel):
             "maybe_item",
             "'maybe_item' is not a file; did you mean signal='maybe_item.media'?",
         ),
+        (
+            "clip",
+            (
+                "'clip' is not a file; did you mean "
+                "signal='clip.frag.AudioFragment.audio' "
+                "or signal='clip.frag.VideoFragment.video'?"
+            ),
+        ),
+        (
+            "outer_media",
+            (
+                "'outer_media' is not a file; "
+                "did you mean signal='outer_media.MediaItem.media'?"
+            ),
+        ),
         ("files", "'files' is not a file"),
         ("mixed", "'mixed' is not a file"),
     ],
@@ -673,6 +692,8 @@ def test_to_storage_rejects_a_signal_without_files(test_session, tmp_path, signa
         "held": PairHolder | int,
         "media_item": MediaItem,
         "maybe_item": MaybeFileItem,
+        "clip": Clip,
+        "outer_media": MediaItem | int,
     }
     pair = FilePair(file=file, n=1)
     values = [
@@ -684,6 +705,8 @@ def test_to_storage_rejects_a_signal_without_files(test_session, tmp_path, signa
         PairHolder(pair=pair),
         MediaItem(media=file),
         MaybeFileItem(media=file),
+        Clip(frag=fragment),
+        MediaItem(media=file),
     ]
     chain = dc.read_values(
         **{k: [v] for k, v in zip(output, values, strict=True)},

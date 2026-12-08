@@ -3549,11 +3549,14 @@ class DataChain:
         arms, _ = union_arms(anno)
         types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
         if not types:
-            sub = f"{name}."
             inner = dict.fromkeys(
-                r if (r := schema.multiarm_union_root(s)) and r.startswith(sub) else s
+                p[0]
+                if (p := schema.tagged_parent(s))
+                and p[1].use_slots
+                and p[0] == s.rpartition(".")[0]
+                else s
                 for s in schema.get_signals(File)
-                if s.startswith(sub)
+                if s.startswith(f"{name}.")
             )
             use = " or ".join(f"signal='{s}'" for s in inner)
             hint = f"; did you mean {use}?" if use else ""
@@ -3563,8 +3566,11 @@ class DataChain:
         # a union keeps each type under its name; the row's tag says which it holds
         at = [f"{name}.{arm_selector(t)}" for t in types] if len(arms) > 1 else [name]
         held = [schema.present(s) for s in at if schema.tags(schema.to_db_col(s))]
-        query = chain._query.filter(sqlalchemy.or_(*held)) if held else chain._query
-        files = chain._evolve(query=query)
+        files = (
+            chain._evolve(query=chain._query.filter(sqlalchemy.or_(*held)))
+            if held
+            else chain
+        )
         count = files.count()
         if not count and chain._query.filter(schema.present(signal)).count():
             raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
