@@ -87,6 +87,8 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
             self.size = int(length)
 
     def _open_connection(self):
+        if self.closed:  # the SDK reconnects a stream without a response
+            raise ValueError("I/O operation on closed file.")
         try:
             super()._open_connection()
         except EntryNotFoundError as e:  # a known size skips the lookup
