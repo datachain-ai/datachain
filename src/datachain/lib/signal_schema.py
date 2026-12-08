@@ -1625,6 +1625,17 @@ class SignalSchema:
             for node in iterate(expr)
         )
 
+    def _nullable_only_with(self, expr: "ColumnExpr", target: str) -> bool:
+        """Whether every nullable column in ``expr`` is non-NULL whenever ``target``
+        is held: not ``Optional`` itself, and under a subset of ``target``'s tags."""
+        target_tags = set(self.tags(target))
+        return bool(target_tags) and all(
+            not unwrap_optional(self.get_column_type(node.name))[1]
+            and set(self.tags(node.name)) <= target_tags
+            for node in iterate(expr)
+            if isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
+        )
+
     def group_by(
         self, partition_by: Sequence[str], new_column: Sequence[Column]
     ) -> "SignalSchema":
@@ -1697,6 +1708,7 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
+            enriched = None
 
             if C.is_nested(name):
                 try:
@@ -1736,8 +1748,10 @@ class SignalSchema:
                 new_values[name] = value
 
             if C.is_nested(name):
-                widened = self.enclosing_type_tag(name) is not None and (
-                    unwrap_optional(new_values[name])[0] == current_type
+                widened = (
+                    enriched is not None
+                    and unwrap_optional(new_values[name])[0] == current_type
+                    and self._nullable_only_with(enriched, name)
                 )
                 if current_type != new_values[name] and not widened:
                     msg = (
