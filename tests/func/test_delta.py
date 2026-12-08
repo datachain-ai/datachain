@@ -1553,3 +1553,76 @@ def test_delta_gen_pairs_against_copied_result_key_after_source_mutates(test_ses
             lambda key, v: [(key, v * 10)],
             output={"src_key": str, "v": int},
         ).save("delta_gen_copy_bad")
+
+
+def test_delta_gen_partial_composite_key_copy(test_session):
+    dc.read_values(file=[File(path="a", etag="e1")], session=test_session).save(
+        "delta_comp_src"
+    )
+    copied = (
+        dc.read_dataset(
+            "delta_comp_src",
+            delta=True,
+            delta_on=("file.path", "file.etag"),
+            delta_result_on=("src_path", "src_etag"),
+            session=test_session,
+        )
+        .mutate(src_path=C("file.path"))
+        .mutate(file__path="mutated")
+    )
+    ok = (
+        copied.settings(prefetch=0)
+        .gen(
+            lambda src_path, file: [(src_path, file.etag)],
+            output={"src_path": str, "src_etag": str},
+        )
+        .save("delta_comp_ok")
+    )
+    assert ok.to_list("src_path", "src_etag") == [("a", "e1")]
+
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        copied.settings(prefetch=0).gen(
+            lambda file: [(file.path, file.etag)],
+            output={"src_path": str, "src_etag": str},
+        ).save("delta_comp_bad")
+
+    dc.read_values(a=[1, 2], b=["x", "y"], session=test_session).save("delta_top_src")
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        (
+            dc.read_dataset(
+                "delta_top_src",
+                delta=True,
+                delta_on=("a", "b"),
+                delta_result_on=("ra", "rb"),
+                session=test_session,
+            )
+            .mutate(ra=C("a"))
+            .gen(lambda ra, b: [(999, "bad")], output={"ra": int, "rb": str})
+            .save("delta_top_bad")
+        )
+
+
+def test_delta_gen_checks_source_key_before_later_copy(test_session):
+    dc.read_values(id=[1, 2], val=["a", "b"], session=test_session).save(
+        "delta_gen_pass_src"
+    )
+    chain = dc.read_dataset(
+        "delta_gen_pass_src",
+        delta=True,
+        delta_on="id",
+        delta_result_on="out_id",
+        session=test_session,
+    )
+    ok = (
+        chain.gen(lambda id, val: [(id, val)], output={"id": int, "val": str})
+        .mutate(out_id=C("id"))
+        .save("delta_gen_pass_ok")
+    )
+    assert sorted(ok.to_iter("out_id", "val")) == [(1, "a"), (2, "b")]
+
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        (
+            chain.gen(lambda id, val: [(id + 100, val)], output={"id": int, "val": str})
+            .mutate(out_id=C("id"))
+            .save("delta_gen_pass_bad")
+        )

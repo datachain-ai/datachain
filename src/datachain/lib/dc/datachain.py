@@ -1499,16 +1499,18 @@ class DataChain:
         pairs: list[tuple[str, str]] = []
         presence: list[tuple[KeyPresence, KeyPresence]] = []
         for on, result_on in self._delta_key_specs():
-            for key in (result_on, on):  # prefer the copied result key when both exist
-                try:
-                    columns, present = _paired_key_columns(
-                        self.signals_schema, key, output, result_on
-                    )
-                    pairs.extend(columns)
-                    presence.extend(present)
-                    break
-                except (SignalResolvingError, DataChainParamsError):
-                    continue
+            for src, dst in zip(on, result_on, strict=True):
+                in_key = dst if self.signals_schema.db_signals(name=dst) else src
+                for out_key in dict.fromkeys((dst, src)):
+                    try:
+                        columns, present = _paired_key_columns(
+                            self.signals_schema, [in_key], output, [out_key]
+                        )
+                        pairs.extend(columns)
+                        presence.extend(present)
+                        break
+                    except (SignalResolvingError, DataChainParamsError):
+                        continue
         return list(dict.fromkeys(pairs)), list(dict.fromkeys(presence))
 
     @delta_disabled
