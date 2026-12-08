@@ -1569,3 +1569,13 @@ def test_fs_get_file_reads_the_file_at_its_revision(client, hub, tmp_path):
     client.fs.sync_fs.get_file("datasets/org/repo/x", str(dst), revision=OLD)
 
     assert dst.read_bytes() == b"old"
+
+
+def test_cdn_errors_are_caught_under_a_custom_http_client(monkeypatch):
+    from datachain.client import hf_file_system as hffs
+
+    http = importlib.import_module(type(get_session()).__module__.partition(".")[0])
+    custom = type("Client", (http.Client,), {"__module__": "myapp.http"})
+    monkeypatch.setattr(hffs, "get_session", custom)
+
+    assert {OSError, http.HTTPError} <= set(hffs._http_errors())

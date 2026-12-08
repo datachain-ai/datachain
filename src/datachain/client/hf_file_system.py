@@ -108,8 +108,11 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
 
 def _http_errors() -> tuple[type[Exception], ...]:
     """Errors of the SDK's HTTP library, httpx or httpx2."""
-    module = sys.modules[type(get_session()).__module__.partition(".")[0]]
-    return (OSError, module.HTTPError)
+    errors: list[type[Exception]] = [OSError]
+    for name in ("httpx2", "httpx"):  # loaded by the SDK, even under a custom client
+        if (module := sys.modules.get(name)) is not None:
+            errors.append(module.HTTPError)
+    return tuple(errors)
 
 
 class PinnedHfFileSystemFile(HfFileSystemFile):
