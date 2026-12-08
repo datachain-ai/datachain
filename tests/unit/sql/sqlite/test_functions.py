@@ -41,8 +41,9 @@ INDEXES = [0, 1, 2, -1, -3]
         (-0.5, "-0"),
         (1e20, "1"),
         (b"ok.\xff", ERROR),
-        (b"", ERROR),
-        (b"a/b.c", ERROR),
+        (b"a/b.\xff", ERROR),
+        (b"", ""),
+        (b"a/b.c", "b"),
     ],
 )
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
@@ -200,6 +201,16 @@ def test_file_stem_of_number_is_stem_of_its_sqlite_text(sqlite_db, number):
         pathfunc.file_stem(sa.literal(number)), pathfunc.file_stem(sa.column("p"))
     ).select_from(sa.table("nums"))
     assert tuple(sqlite_db.execute(query)) == ((stem, stem),)
+
+
+def test_file_stem_of_real_ignores_python_float_adapters(sqlite_db):
+    sqlite_db.execute_str("CREATE TABLE nums AS SELECT 9.999 AS p")
+    sqlite3.register_adapter(float, lambda x: round(x, 2))
+    try:
+        query = select(pathfunc.file_stem(sa.column("p"))).select_from(sa.table("nums"))
+        assert tuple(sqlite_db.execute(query)) == (("9",),)
+    finally:
+        del sqlite3.adapters[float, sqlite3.PrepareProtocol]
 
 
 def python_split_element(value, sep, maxsplit, idx):
