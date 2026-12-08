@@ -618,15 +618,13 @@ class ClientS3(RangeListedClient):
                     raw = resp.get("ETag", "")
                     etag = raw.strip('"')
                     strong = bool(etag) and not raw.startswith("W/")
-                    # the listed etag checks a response that doesn't name the
-                    # version a stream reads on from
-                    by_etag = if_match and not (
-                        self._is_pinned(file) and found == file.version
-                    )
-                    if by_etag and self._is_pinned(file):
-                        # a HEAD of the version can't tell where this body is from
+                    reads_version = self._is_pinned(file)
+                    if reads_version and found != file.version:
+                        # a response that doesn't name the version is checked by
+                        # the listed etag; a HEAD of the version can't tell where
+                        # this body is from
                         self._check_etag(file, etag if strong else "")
-                    elif by_etag and not strong:
+                    elif not reads_version and not strong:
 
                         async def read_then_head() -> bytes:
                             # the HEAD needs the connection the body holds until

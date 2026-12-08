@@ -739,6 +739,24 @@ def test_s3_pickled_open_file_checks_the_listed_etag_as_the_open_file_does(
 
 @s3_only
 @pinned_only
+@pytest.mark.parametrize("pickled", [False, True])
+def test_s3_open_file_of_a_listed_version_fails_on_a_range_that_names_none(
+    cloud_type, version_aware, client, listed, monkeypatch, pickled
+):
+    file = listed("blocks", data=b"a" * (4 * BLOCK))
+
+    with client._open_remote(file, BLOCK) as stream:
+        assert stream.read(BLOCK) == b"a" * BLOCK
+        copy = pickle.loads(pickle.dumps(stream)) if pickled else stream  # noqa: S301
+        _ignoring_versions(monkeypatch, ["VersionId", "ETag"])
+        client.fs.pipe_file(file.get_fs_path(), b"C" * (4 * BLOCK))
+        copy.seek(3 * BLOCK)
+        with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
+            copy.read(1)
+
+
+@s3_only
+@pinned_only
 def test_s3_read_of_no_bytes_fails_on_a_head_of_another_version(
     cloud_type, version_aware, listed, monkeypatch
 ):
