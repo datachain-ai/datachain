@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Integer
-from sqlalchemy import cast as sa_cast
+from sqlalchemy import case as sql_case
 from sqlalchemy import func as sa_func
 
 from datachain.query.schema import Column, ColumnExpr
@@ -29,7 +29,7 @@ class _CountFunc(_TagAwareFunc):
 
     def _present_column(self, present: Any, label: str | None) -> Column:
         # COALESCE keeps count()'s 0-for-empty contract (SUM over zero rows is NULL).
-        func_col = sa_func.coalesce(sa_func.sum(sa_cast(present, Integer)), 0)
+        func_col = sa_func.coalesce(sa_func.sum(sql_case((present, 1), else_=0)), 0)
         return self._finalize_column(func_col, Integer, label)
 
 
