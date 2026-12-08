@@ -696,7 +696,7 @@ def test_mutate_rejects_overlapping_parent_and_field(test_session):
         lambda: chain.mutate(v=C("w"), v__int=5),
         lambda: chain.mutate(v__int=5, v=C("w")),
     ):
-        with pytest.raises(DataChainColumnError, match="same mutate"):
+        with pytest.raises(DataChainColumnError, match="chain two mutate"):
             call()
     assert chain.mutate(v=C("w")).mutate(v__int=5).order_by("id").to_values("v") == [
         "y",
