@@ -399,6 +399,7 @@ class UDFBase(AbstractUDF):
     _prefetch_bytes: int | None = None
     _prefetch_min_rows: int = 1
     _threads: int = 1
+    projectable = False  # whether the planner may narrow it with project()
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
@@ -408,6 +409,11 @@ class UDFBase(AbstractUDF):
         self.params: SignalSchema | None = None
         self.output = None
         self._func = None
+
+    def project(self, names: set[str]) -> "Self | None":
+        """Return a copy reading only the top-level signals used by ``names``,
+        or None when nothing would be dropped."""
+        return None
 
     def hash(self, include_body: bool = True) -> str:
         """The hash that checkpoints compare to reuse an earlier result: of the

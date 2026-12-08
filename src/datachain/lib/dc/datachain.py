@@ -3004,16 +3004,18 @@ class DataChain:
                 A list of names infers types. Fields map by position, with exactly one
                 field per column read. Use `columns` to select inputs by name.
                 Omit to infer names and types or restore a saved DataChain schema.
-                On Parquet exported by DataChain, each field takes one picked
-                signal, or one top-level signal without `columns`.
+                For Parquet written by DataChain, each field takes one signal
+                picked by `columns`, or one top-level signal.
             column: Generated column name.
             model_name: Generated model name.
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
-            columns: Input columns to read, in order; all if omitted. Accepts original
-                or normalized names, e.g. "ZIP Code" or "zip_code". For Parquet exported
-                by DataChain, it picks signals as `select()` does, e.g. "p.x".
+            columns: Input columns to read, in order. Accepts original or normalized
+                names, e.g. "ZIP Code" or "zip_code". For Parquet exported by DataChain,
+                it picks signals as `select()` does, e.g. "p.x". Omit to read only the
+                columns the chain uses; all are read with `output` or `column`, or
+                for Parquet exported by DataChain.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3113,6 +3115,7 @@ class DataChain:
 
         # Prefetch downloads whole files, so a partial read prefetches only small ones.
         partial = nrows or (columns is not None and is_parquet(format))
+        projectable = infer and not col_names and not column and columns is None
         return self._gen(
             ArrowGenerator(
                 schema,
@@ -3124,6 +3127,7 @@ class DataChain:
                 output_from_types=from_types,
                 parse_options=parse_options,
                 prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None,
+                projectable=projectable,
                 **kwargs,
             ),
             output=output,
