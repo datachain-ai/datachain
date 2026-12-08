@@ -6,7 +6,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import threading
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import MAXYEAR, MINYEAR, UTC, date, datetime
@@ -55,8 +54,6 @@ _compiler_hooks: dict[str, Callable] = {}
 sqlite_dialect = sqlite.dialect(paramstyle="named")
 
 setup_is_complete: bool = False
-
-_number_text = threading.local()
 
 MAX_INT64 = 2**64 - 1
 
@@ -233,19 +230,7 @@ def sqlite_path_name(path: str) -> str:
     return path.rpartition("/")[2]
 
 
-def sqlite_number_text(number: float) -> str:
-    """SQLite's text form of a number (its REAL format varies by SQLite version)."""
-    if isinstance(number, int):
-        return str(number)
-    conn = getattr(_number_text, "conn", None)
-    if conn is None:
-        conn = _number_text.conn = sqlite3.connect(":memory:")
-    return conn.execute("SELECT CAST(? AS TEXT)", (number,)).fetchone()[0]
-
-
-def sqlite_path_file_stem(path: str | float) -> str:
-    if isinstance(path, (int, float)):
-        path = sqlite_number_text(path)
+def sqlite_path_file_stem(path: str) -> str:
     name = path.rpartition("/")[2]
     stem, sep, _ = name.rpartition(".")
     return (stem if sep else name).rstrip(".")
@@ -501,7 +486,8 @@ def path_name(path):
 
 
 def path_file_stem(path):
-    return func.dc_path_file_stem(path)
+    # CAST gives a number SQLite's own text form and reads a BLOB as UTF-8 text.
+    return func.dc_path_file_stem(sa.cast(path, sa.Text))
 
 
 def path_file_ext(path):
