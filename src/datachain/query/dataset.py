@@ -22,15 +22,16 @@ from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
 from sqlalchemy import Column
 from sqlalchemy.sql import func as f
-from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label
+from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label, TextClause
 from sqlalchemy.sql.expression import label
+from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
     Select,
     SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
 from datachain.catalog import catalog as _catalog
@@ -262,6 +263,11 @@ class Step(ABC):
     """A query processing step (filtering, mutation, etc.)"""
 
     resets_query_state_after_apply: ClassVar[bool] = True
+    bounds_columns: ClassVar[bool] = False
+
+    def used_columns(self) -> set[str] | None:
+        """Names of the input columns this step reads, or None if unknown."""
+        return None
 
     @abstractmethod
     def apply(
@@ -582,6 +588,14 @@ class UDFStep(Step, ABC):
         ]
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(
+            (
+                *self.udf.inner.read_columns(),
+                *ensure_sequence(self.partition_by or ()),
+            )
+        )
 
     @abstractmethod
     def create_output_table(self, name: str) -> "Table":
@@ -1709,6 +1723,7 @@ class UDFSignal(UDFStep):
 class RowGenerator(UDFStep):
     """Extend dataset with new rows."""
 
+    bounds_columns: ClassVar[bool] = True
     udf: "UDFAdapter"
     session: "Session"
     partition_by: PartitionByType | None = None
@@ -1828,10 +1843,14 @@ class RegenerateSystemColumns(Step):
 
 @frozen
 class SQLSelect(SQLClause):
+    bounds_columns: ClassVar[bool] = True
     args: tuple[Function | ColumnElement, ...]
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query) -> Select:
         subquery = query.subquery()
@@ -1866,6 +1885,9 @@ class SQLMutate(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args)
+
     def apply_sql_clause(self, query: Select) -> Select:
         original_subquery = query.subquery()
         to_mutate = {c.name for c in self.args}
@@ -1898,6 +1920,9 @@ class SQLFilter(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.expressions)
 
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.expressions)
+
     def __and__(self, other):
         expressions = self.parse_cols(self.expressions)
         return self.__class__(expressions + other)
@@ -1924,6 +1949,9 @@ class SQLOrderBy(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args)
+
     def apply_sql_clause(self, query: Select) -> Select:
         args = self.parse_cols(self.args)
         return query.order_by(*_bind_shared_names(args, query))
@@ -1945,6 +1973,9 @@ class SQLLimit(SQLClause):
     def hash_inputs(self) -> str:
         return hashlib.sha256(str(self.n).encode()).hexdigest()
 
+    def used_columns(self) -> set[str]:
+        return set()
+
     def apply_sql_clause(self, query: Select) -> Select:
         return query.limit(self.n)
 
@@ -1964,6 +1995,9 @@ class SQLOffset(SQLClause):
     def hash_inputs(self) -> str:
         return hashlib.sha256(str(self.offset).encode()).hexdigest()
 
+    def used_columns(self) -> set[str]:
+        return set()
+
     def apply_sql_clause(self, query: GenerativeSelect) -> GenerativeSelect:
         return query.offset(self.offset)
 
@@ -1978,8 +2012,13 @@ class SQLOffset(SQLClause):
 
 @frozen
 class SQLCount(SQLClause):
+    bounds_columns: ClassVar[bool] = True
+
     def hash_inputs(self) -> str:
         return ""
+
+    def used_columns(self) -> set[str]:
+        return set()
 
     def apply_sql_clause(self, query):
         return sqlalchemy.select(f.count(1)).select_from(query.subquery())
@@ -1992,6 +2031,9 @@ class SQLDistinct(SQLClause):
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query):
         args = _bind_shared_names(self.args, query)
@@ -2345,6 +2387,7 @@ class SQLJoin(Step):
 
 @frozen
 class SQLGroupBy(SQLClause):
+    bounds_columns: ClassVar[bool] = True
     cols: Sequence[str | Function | ColumnElement]
     group_by: Sequence[str | Function | ColumnElement]
 
@@ -2354,6 +2397,9 @@ class SQLGroupBy(SQLClause):
                 hash_column_elements(self.cols) + hash_column_elements(self.group_by)
             )
         ).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns((*self.cols, *self.group_by))
 
     def apply_sql_clause(self, query) -> Select:
         if not self.cols:
@@ -2448,6 +2494,75 @@ class ResultIter:
     def close(self) -> None:
         if hasattr(self._row_iter, "close"):
             self._row_iter.close()  # type: ignore[attr-defined]
+
+
+def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
+    names: set[str] = set()
+    for expr in exprs:
+        if isinstance(expr, str):
+            names.add(expr)
+            continue
+        if isinstance(expr, Function):
+            expr = expr.get_column()
+        count_star: set[int] = set()
+        for elem in iterate(expr):
+            if isinstance(elem, sa_count):
+                # count(*) names no column.
+                count_star.update(
+                    id(c)
+                    for c in elem.clauses
+                    if isinstance(c, ColumnClause) and c.is_literal and c.name == "*"
+                )
+            # Safety guard: raw SQL text or literal clauses may reference any column.
+            if isinstance(elem, TextClause):
+                return None
+            if isinstance(elem, ColumnClause):
+                if id(elem) in count_star:
+                    continue
+                if elem.is_literal:
+                    return None
+                names.add(elem.name)
+            elif isinstance(name := getattr(elem, "element", None), str):
+                # Window partition_by / order_by specs wrap the column name in .element.
+                names.add(name)
+    return names
+
+
+def _used_columns(steps: Sequence[Step]) -> set[str] | None:
+    """The DB columns the steps read up to the first one that drops columns,
+    such as a `select`, or None to keep all."""
+    if not any(s.bounds_columns for s in steps):
+        return None
+    used: set[str] = set()
+    bounded = False
+    for step in steps:
+        if not bounded and isinstance(step, UDFSignal):
+            return None
+        if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
+            break  # later steps sit behind a subquery boundary
+        cols = step.used_columns()
+        if cols is None:
+            return None
+        used |= cols
+        if step.bounds_columns and not isinstance(step, SQLSelect):
+            break  # later steps see this step's rows, not the read's columns
+        bounded = bounded or step.bounds_columns
+    return used
+
+
+def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
+    if (
+        isinstance(step, RowGenerator)
+        and step.udf.inner.projectable
+        and (used := _used_columns(later_steps)) is not None
+        and (projected := step.udf.inner.project(used)) is not None
+    ):
+        assert projected.output is not None
+        udf = attrs.evolve(
+            step.udf, inner=projected, output=projected.output.to_udf_spec()
+        )
+        return attrs.evolve(step, udf=udf)
+    return step
 
 
 class DatasetQuery:
@@ -2691,8 +2806,9 @@ class DatasetQuery:
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
-        for step in query.steps:
+        for i, step in enumerate(query.steps):
             hash_input = _hash
+            step = _project_step(step, query.steps[i + 1 :])
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash

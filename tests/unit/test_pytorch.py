@@ -1,12 +1,16 @@
 import gc
+import io
 import os
+import tarfile
 
 import pytest
 
+import datachain as dc
 from datachain.cache import Cache
 from datachain.lib.file import File
 from datachain.lib.pytorch import PytorchDataset
 from datachain.lib.settings import Settings
+from datachain.lib.tar import build_tar_member
 
 
 @pytest.mark.parametrize(
@@ -70,6 +74,30 @@ def test_prefetched_files_are_removed_after_yield(tmp_dir, mocker, catalog, cach
 
         assert file._catalog.cache.contains(file)
         assert file.get_local_path()
+
+
+def test_pytorch_dataset_keeps_prefetched_parent_files(
+    tmp_path, test_session_tmpfile, small_tar_member_data
+):
+    data, raw = small_tar_member_data
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        info = tar.getmember("member.bin")
+    shards = []
+    for name in ("a.tar", "b.tar", "c.tar", "d.tar"):
+        (tmp_path / name).write_bytes(raw)
+        shards.append(File(source=tmp_path.as_uri(), path=name, size=len(raw)))
+    # each shard comes back after the read-ahead of prefetch=1 has left it
+    members = [build_tar_member(shard, info) for shard in shards * 2]
+    rows = iter(
+        dc.read_values(file=members, session=test_session_tmpfile)
+        .settings(prefetch=1)
+        .to_pytorch(remove_prefetched=True)
+    )
+
+    for member in members:
+        assert next(rows) == [data]
+        # a second download of this shard would fail
+        (tmp_path / member.path.split("/")[0]).unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("cache", [True, False])

@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 import regex as re
+import sqlalchemy as sa
 from PIL import Image
 
 import datachain as dc
@@ -13,6 +14,7 @@ from datachain.lib.dc import C
 from datachain.lib.file import File, FileRow, ImageFile
 from datachain.lib.utils import DataChainParamsError
 from datachain.toolkit import train_test_split
+from tests.utils import reset_session_job_state
 
 
 class DeltaKey(DataModel):
@@ -398,6 +400,35 @@ def test_delta_no_change_records_reused_output_access(test_session, monkeypatch)
     assert result.dataset.latest_version == "1.0.0"
     assert (source_name, "1.0.0") in accessed
     assert (output_name, "1.0.0") in accessed
+
+
+def test_delta_update_metastore_calls(test_session, mocker):
+    catalog = test_session.catalog
+
+    def delta_update():
+        return (
+            dc.read_dataset(
+                "calls_source", session=test_session, delta=True, delta_on="id"
+            )
+            .map(double=lambda id: id * 2, output=int)
+            .save("calls_output")
+        )
+
+    dc.read_values(id=list(range(10)), session=test_session).save("calls_source")
+    delta_update()
+    dc.read_values(id=list(range(15)), session=test_session).save("calls_source")
+
+    get_dataset = mocker.spy(catalog, "get_dataset")
+    get_project = mocker.spy(catalog.metastore, "get_project")
+    record_access = mocker.spy(catalog.metastore, "record_dataset_version_access")
+
+    result = delta_update()
+
+    assert get_dataset.call_count == 13
+    assert get_project.call_count == 0
+    assert record_access.call_count == 7
+    assert result.version == "1.0.1"
+    assert sorted(result.to_values("double")) == [i * 2 for i in range(15)]
 
 
 def test_delta_replay_regenerates_system_columns(test_session):
@@ -1388,3 +1419,36 @@ def test_delta_gen_without_delta_on_column_in_udf_params(test_session):
         .save("delta_gen_key_out")
     )
     assert sorted(chain.to_values("b")) == [10, 20]
+
+
+def test_delta_no_change_links_the_job_to_the_reused_version(test_session, monkeypatch):
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: False)
+    metastore = test_session.catalog.metastore
+    dc.read_values(id=[1, 2], session=test_session).save("delta_link_source")
+
+    def run():
+        reset_session_job_state()
+        result = dc.read_dataset(
+            "delta_link_source",
+            session=test_session,
+            delta=True,
+            delta_on="id",
+            delta_compare="id",
+        ).save("delta_link_output")
+        return result, test_session.get_or_create_job().id
+
+    _, creator_id = run()
+    result, job_id = run()
+
+    assert job_id != creator_id
+    assert result.version == "1.0.0"
+    links = metastore._dataset_version_jobs
+    rows = metastore.db.execute(
+        sa.select(links.c.job_id, links.c.is_creator).where(
+            links.c.dataset_version_id == result.dataset.get_version("1.0.0").id
+        )
+    )
+    assert sorted((job, bool(creator)) for job, creator in rows) == sorted(
+        [(creator_id, True), (job_id, False)]
+    )
+    assert result.dataset.get_version("1.0.0").job_id == creator_id

@@ -15,7 +15,7 @@ import datachain as dc
 
 (
     dc.read_storage("s3://bucket/images/", type="image")
-    .settings(parallel=8, workers=50)  # 8 threads on 50 machines
+    .settings(parallel=8, workers=50)  # ask for 50 workers, up to 8 processes each
     .map(emb=compute_embedding)
     .save("image_embeddings")
 )
@@ -25,7 +25,7 @@ Every primitive (parallel dispatch, prefetch, batching) is designed for Python f
 
 ## Parallel, Async, Distributed
 
-Per-row costs at AI scale leave no alternative. Sequential execution is economically impossible at dataset scale: a per-row LLM call at one cent over 500,000 documents is several thousand dollars and hours of wall-clock time, and that math compounds with every modality. Parallelism, prefetch, and batching exist because the economics demand it, not as optimisations on top of a sequential model. Threads handle CPU-bound steps; async I/O overlaps storage round-trips with compute; distributed dispatch fans the same chain across a Kubernetes cluster in Studio without changing the Python.
+Per-row costs at AI scale leave no alternative. Sequential execution is economically impossible at dataset scale: a per-row LLM call at one cent over 500,000 documents is several thousand dollars and hours of wall-clock time, and that math compounds with every modality. Parallelism, prefetch, and batching exist because the economics demand it, not as optimizations on top of a sequential model. Processes handle CPU-bound steps; async I/O overlaps storage round-trips with compute; distributed dispatch fans the same chain across a Kubernetes cluster in Studio without changing the Python.
 
 ## Checkpoints
 
@@ -65,6 +65,6 @@ The Compute Engine produces typed records; the [Dataset DB](dataset-db.md) persi
 | Aspect | Local | Studio |
 |---|---|---|
 | Dataset DB backend | SQLite | ClickHouse |
-| Python execution | Threads | Kubernetes clusters |
+| Python execution | Processes | Kubernetes clusters |
 | Scale | Single machine | 10-300 machines (BYOC) |
 | Transpiler | Automatic | Automatic (handles dialect differences) |

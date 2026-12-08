@@ -1561,9 +1561,13 @@ class _RangeHandler(_QuietHandler):
         return io.BytesIO(body)
 
 
+class _Server(socketserver.TCPServer):
+    request_queue_size = 64  # concurrent reads connect at once
+
+
 def _serve(directory, handler_class):
     handler = functools.partial(handler_class, directory=str(directory))
-    with socketserver.TCPServer(("127.0.0.1", 0), handler) as server:
+    with _Server(("127.0.0.1", 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
