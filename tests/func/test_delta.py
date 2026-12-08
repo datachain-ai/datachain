@@ -1359,20 +1359,24 @@ def test_delta_gen_preserves_presence_when_renaming_model_types(test_session):
 
 def test_delta_allows_changing_a_source_field_after_preserving_its_key(test_session):
     dc.read_values(file=[File(path="a")], session=test_session).save("renamed_source")
+    chain = dc.read_dataset(
+        "renamed_source",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="source_path",
+        session=test_session,
+    )
     result = (
-        dc.read_dataset(
-            "renamed_source",
-            delta=True,
-            delta_on="file.path",
-            delta_result_on="source_path",
-            session=test_session,
-        )
-        .mutate(source_path=C("file.path"))
+        chain.mutate(source_path=C("file.path"))
         .mutate(file__path="out/a")
         .save("renamed_result")
     )
-
     assert result.to_list("source_path", "file.path") == [("a", "out/a")]
+
+    single = chain.mutate(source_path=C("file.path"), file__path="out/a").save(
+        "renamed_single"
+    )
+    assert single.to_list("source_path", "file.path") == [("a", "out/a")]
 
 
 def test_delta_allows_changing_a_model_key_after_copying_it(test_session):
@@ -1398,17 +1402,22 @@ def test_delta_allows_changing_a_model_key_after_copying_it(test_session):
 
 
 @pytest.mark.parametrize(
-    "change",
+    "change,recopy",
     [
-        lambda chain: chain.mutate(file__path="out/a"),
-        lambda chain: chain.mutate(file=C("out")),
-        lambda chain: chain.mutate(source_path=C("file.path")).mutate(
-            file__path="out/a"
+        (lambda chain: chain.mutate(file__path="out/a"), False),
+        (lambda chain: chain.mutate(file=C("out")), False),
+        (
+            lambda chain: chain.mutate(source_path=C("file.path")).mutate(
+                file__path="out/a"
+            ),
+            True,
         ),
     ],
     ids=["field", "signal", "after_copy"],
 )
-def test_delta_rejects_copying_the_key_after_changing_its_source(test_session, change):
+def test_delta_rejects_copying_the_key_after_changing_its_source(
+    test_session, change, recopy
+):
     dc.read_values(
         file=[File(path="a")], out=[File(path="out/a")], session=test_session
     ).save("changed_source")
@@ -1420,8 +1429,13 @@ def test_delta_rejects_copying_the_key_after_changing_its_source(test_session, c
         session=test_session,
     )
 
-    with pytest.raises(DataChainParamsError, match="change delta key"):
-        change(chain).mutate(source_path=C("file.path"))
+    if recopy:
+        changed = change(chain)
+        with pytest.raises(DataChainParamsError, match="change delta key"):
+            changed.mutate(source_path=C("file.path"))
+    else:
+        with pytest.raises(DataChainParamsError, match="change delta key"):
+            change(chain)
 
 
 @pytest.mark.parametrize(
@@ -1586,20 +1600,11 @@ def test_delta_gen_partial_composite_key_copy(test_session):
             output={"src_path": str, "src_etag": str},
         ).save("delta_comp_bad")
 
-    dc.read_values(a=[1, 2], b=["x", "y"], session=test_session).save("delta_top_src")
-    with pytest.raises(DataChainParamsError, match="change delta key"):
-        (
-            dc.read_dataset(
-                "delta_top_src",
-                delta=True,
-                delta_on=("a", "b"),
-                delta_result_on=("ra", "rb"),
-                session=test_session,
-            )
-            .mutate(ra=C("a"))
-            .gen(lambda ra, b: [(999, "bad")], output={"ra": int, "rb": str})
-            .save("delta_top_bad")
-        )
+    with pytest.raises(DataChainParamsError, match="change delta key 'src_etag'"):
+        copied.settings(prefetch=0).gen(
+            lambda src_path: [(src_path, "bad")],
+            output={"src_path": str, "src_etag": str},
+        ).save("delta_comp_bad_uncopied")
 
 
 def test_delta_gen_checks_source_key_before_later_copy(test_session):

@@ -2104,17 +2104,17 @@ class DataChain:
         return resolved_kwargs
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        if not (specs := self._delta_key_specs()):
-            return
         protected: dict[str, set[str]] = {}
-        for on, result_on in specs:
+        for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
                 path, source = map(ColumnMeta.to_db_name, (result_key, key))
                 protected.setdefault(path, {path})
                 # the source key is read-only until the result key exists
                 if not self.signals_schema.db_signals(name=result_key):
-                    protected.setdefault(source, {source})
                     protected[path].add(source)
+                    val = kwargs.get(path, kwargs.get(result_key))
+                    if not (isinstance(val, Column) and val.name == source):
+                        protected.setdefault(source, {source})
         for name, value in kwargs.items():
             target = ColumnMeta.to_db_name(name)
             for key, sources in protected.items():
