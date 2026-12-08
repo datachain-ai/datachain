@@ -345,3 +345,25 @@ def test_concurrent_download_separate_event_loops_safe(cache):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(worker, range(2))) == [b"loop", b"loop"]
+
+
+def test_download_keeps_object_published_by_another_writer(cache):
+    file = File(source="s3://bucket", path="race.bin", etag="e1", size=4)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"race"}, delay=0)
+    orig_get = client.get_file
+    published: list[os.stat_result] = []
+
+    async def get_while_other_publishes(lpath, rpath, callback, version_id=None):
+        await orig_get(lpath, rpath, callback, version_id=version_id)
+        other = _FakeDownloadClient(cache, {file.get_fs_path(): b"race"}, delay=0)
+        await cache.download(file, other)
+        published.append(os.stat(cache.get_path(file)))
+
+    client.get_file = get_while_other_publishes  # type: ignore[method-assign]
+    asyncio.run(cache.download(file, client))
+
+    path = cache.get_path(file)
+    assert os.stat(path).st_ino == published[0].st_ino
+    assert Path(path).read_bytes() == b"race"
+    assert cache.odb.is_protected(path)
+    assert os.listdir(cache.tmp_dir) == []

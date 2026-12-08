@@ -143,12 +143,24 @@ class Cache:  # noqa: PLW1641
                 from_path, tmp_info, callback=cb, version_id=file.version
             )
             oid = file.get_hash()
-            self.odb.add(tmp_info, odb_fs, oid, hardlink=True)
+            self._publish(tmp_info, oid)
         finally:
             if not callback:
                 cb.close()
             remove(tmp_info)
         self.odb.protect(self.odb.oid_to_path(oid))
+
+    def _publish(self, tmp_path: str, oid: str) -> None:
+        # A concurrent writer of the same object may win; keep its file intact.
+        # dvc's Linux reflink opens an existing target with O_TRUNC, so link first.
+        path = self.odb.oid_to_path(oid)
+        self.odb.makedirs(os.path.dirname(path))
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            pass
+        except OSError:
+            self.odb.add(tmp_path, self.odb.fs, oid, hardlink=True)
 
     def store_data(self, file: "File", contents: bytes) -> None:
         self.odb.add_bytes(file.get_hash(), contents)
