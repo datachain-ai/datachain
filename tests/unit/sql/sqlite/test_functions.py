@@ -203,14 +203,17 @@ def test_file_stem_of_number_is_stem_of_its_sqlite_text(sqlite_db, number):
     assert tuple(sqlite_db.execute(query)) == ((stem, stem),)
 
 
-def test_file_stem_of_real_ignores_python_float_adapters(sqlite_db):
+def test_file_stem_of_real_ignores_python_float_adapters(sqlite_db, monkeypatch):
     sqlite_db.execute_str("CREATE TABLE nums AS SELECT 9.999 AS p")
-    sqlite3.register_adapter(float, lambda x: round(x, 2))
-    try:
-        query = select(pathfunc.file_stem(sa.column("p"))).select_from(sa.table("nums"))
-        assert tuple(sqlite_db.execute(query)) == (("9",),)
-    finally:
-        del sqlite3.adapters[float, sqlite3.PrepareProtocol]
+
+    def adapt(x):
+        return round(x, 2)
+
+    monkeypatch.setitem(sqlite3.adapters, (float, sqlite3.PrepareProtocol), adapt)
+    sqlite3.register_adapter(float, adapt)
+    assert sqlite_db.execute_str("SELECT ?", (9.999,)).fetchone() == (10.0,)
+    query = select(pathfunc.file_stem(sa.column("p"))).select_from(sa.table("nums"))
+    assert tuple(sqlite_db.execute(query)) == (("9",),)
 
 
 def python_split_element(value, sep, maxsplit, idx):
