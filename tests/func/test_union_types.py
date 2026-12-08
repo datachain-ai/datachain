@@ -21,7 +21,12 @@ import pytest
 import datachain as dc
 from datachain import C, func
 from datachain.lib.data_model import DataModel
-from datachain.lib.utils import DataChainColumnError, DataChainParamsError
+from datachain.lib.signal_schema import SignalResolvingError
+from datachain.lib.utils import (
+    DataChainColumnError,
+    DataChainError,
+    DataChainParamsError,
+)
 
 
 class _Foo(DataModel):
@@ -591,6 +596,14 @@ def test_group_by_an_arm_path_groups_the_whole_union(test_session):
     ]
     assert counts == [4, 4, 4]
 
+    grouped = dc.read_values(
+        id=[1, 2, 3],
+        v=[_Foo(a=1), _Bar(x=2.0), _Bar(x=3.0)],
+        output={"id": int, "v": _Foo | _Bar},
+        session=test_session,
+    ).group_by(n=func.count(), partition_by=C("v.a"))
+    assert len(grouped.to_records()) == 3
+
 
 def test_union_root_in_a_func_names_the_arms(test_session):
     chain = dc.read_values(
@@ -600,15 +613,44 @@ def test_union_root_in_a_func_names_the_arms(test_session):
         chain.group_by(t=func.sum("v"), partition_by="id").to_records()
 
 
+def test_ambiguous_union_field_names_arms(test_session):
+    chain = dc.read_values(
+        pet=[_Cat(name="tom")], output={"pet": _Cat | _Dog}, session=test_session
+    )
+    msg = r"ambiguous across union arms: pet\._Cat\.name, pet\._Dog\.name"
+    with pytest.raises(SignalResolvingError, match=msg):
+        chain.filter(C("pet.name") == "tom")
+
+
+def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(test_session):
+    chain = dc.read_values(m=[_Foo(a=1)], session=test_session)
+    assert chain.to_values("m.a") == [1]
+    assert chain.select("m.a").to_values("m.a") == [1]
+    assert chain.select_except("m.a").to_values("m.b") == [""]
+    assert chain.filter(C("m__a") == 1).count() == 1
+    assert chain.mutate(m__a=2).to_values("m.a") == [2]
+    for op in (
+        lambda: chain.select("m__a"),
+        lambda: chain.to_values("m__a"),
+        lambda: chain.select_except("m__a"),
+    ):
+        with pytest.raises(DataChainError):
+            op()
+
+
 def test_mutate_on_an_arm_column(test_session):
     chain = dc.read_values(
         id=[1, 2], v=[1, "a"], output={"id": int, "v": int | str}, session=test_session
     )
     rows = chain.mutate(v__int=C("v.int") + 1).order_by("id").to_records()
     assert [r["v__int"] for r in rows] == [2, None]
+    assert chain.mutate(x=C("v.int")).schema["x"] == int | None
+    assert chain.mutate(v__str=func.string.replace("v.str", "a", "A")).order_by(
+        "id"
+    ).to_values("v") == [1, "A"]
 
 
-def test_mutate_of_a_union_field_leaves_rows_that_hold_another_type(test_session):
+def test_mutate_union_arm_leaves_other_arms(test_session):
     chain = dc.read_values(
         id=[1, 2, 3],
         v=[1, "a", None],
@@ -620,7 +662,7 @@ def test_mutate_of_a_union_field_leaves_rows_that_hold_another_type(test_session
     assert chain.filter(C("v.int") == 5).count() == 1
 
 
-def test_mutate_of_an_optional_model_field_leaves_rows_without_the_model(test_session):
+def test_mutate_optional_model_leaves_none_rows(test_session):
     chain = dc.read_values(
         id=[1, 2],
         foo=[_Foo(a=1, b="old"), None],
@@ -631,9 +673,7 @@ def test_mutate_of_an_optional_model_field_leaves_rows_without_the_model(test_se
     assert chain.filter(C("foo.b") == "new").count() == 1
 
 
-def test_mutate_of_a_field_without_its_type_name_writes_the_rows_holding_that_type(
-    test_session,
-):
+def test_mutate_union_field_short_path(test_session):
     chain = dc.read_values(
         id=[1, 2],
         v=[_Foo(a=1), _Bar(x=2.0)],
@@ -641,12 +681,11 @@ def test_mutate_of_a_field_without_its_type_name_writes_the_rows_holding_that_ty
         session=test_session,
     ).mutate(v__a=5)
     assert chain.order_by("id").to_values("v.a") == [5, None]
+    assert chain.order_by("id").to_values("v") == [_Foo(a=5), _Bar(x=2.0)]
     assert chain.filter(C("v.a") == 5).count() == 1
 
 
-def test_isnone_and_count_of_a_union_in_an_arm_take_a_path_without_the_arm_name(
-    test_session,
-):
+def test_isnone_and_count_nested_union_short_path(test_session):
     chain = dc.read_values(
         id=[1, 2],
         holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
@@ -656,24 +695,21 @@ def test_isnone_and_count_of_a_union_in_an_arm_take_a_path_without_the_arm_name(
     missing = chain.mutate(missing=func.isnone("holder.pet"))
     assert missing.order_by("id").to_values("missing") == [False, True]
     assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
-
-
-def test_filter_on_short_nested_union_root_raises_column_error(test_session):
-    chain = dc.read_values(
-        holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
-        output={"holder": _PetHolder | _Foo},
-        session=test_session,
-    )
     with pytest.raises(DataChainColumnError, match="multi-arm Union"):
         chain.filter(C("holder.pet") == 1)
 
 
-def test_mutate_expr_on_optional_model_field(test_session):
+def test_mutate_optional_model_expressions(test_session):
+    class _Opt(DataModel):
+        a: int = 0
+        b: str = ""
+        opt: int | None = None
+
     chain = dc.read_values(
         id=[1, 2],
-        foo=[_Foo(a=10, b="old"), None],
+        foo=[_Opt(a=10, b="old"), None],
         other=[None, _Foo(a=20, b="other")],
-        output={"id": int, "foo": _Foo | None, "other": _Foo | None},
+        output={"id": int, "foo": _Opt | None, "other": _Foo | None},
         session=test_session,
     )
     assert chain.mutate(foo__a=C("foo.a") + 1).order_by("id").to_values("foo.a") == [
@@ -683,6 +719,12 @@ def test_mutate_expr_on_optional_model_field(test_session):
     assert chain.mutate(foo__b=func.string.replace("foo.b", "o", "O")).order_by(
         "id"
     ).to_values("foo.b") == ["Old", None]
+    assert chain.mutate(foo__opt=C("foo.a") + 1).order_by("id").to_values(
+        "foo.opt"
+    ) == [11, None]
+    assert chain.mutate(foo__opt=func.string.length("foo.b")).order_by("id").to_values(
+        "foo.opt"
+    ) == [3, None]
     for bad in (
         lambda: chain.mutate(foo__a=C("other.a") + 1),
         lambda: chain.mutate(foo__a=C("other.a")),
@@ -690,43 +732,6 @@ def test_mutate_expr_on_optional_model_field(test_session):
     ):
         with pytest.raises(ValueError, match="Altering nested column type"):
             bad()
-
-    u = dc.read_values(
-        id=[1, 2],
-        v=["hello", 42],
-        output={"id": int, "v": str | int},
-        session=test_session,
-    )
-    assert u.mutate(x=C("v.int")).schema["x"] == int | None
-    assert u.mutate(v__str=func.string.replace("v.str", "h", "H")).order_by(
-        "id"
-    ).to_values("v") == ["Hello", 42]
-
-    class _Opt(DataModel):
-        a: int = 0
-        b: str = ""
-        opt: int | None = None
-
-    opt_chain = dc.read_values(
-        id=[1, 2],
-        foo=[_Opt(a=10, b="abc"), None],
-        output={"id": int, "foo": _Opt | None},
-        session=test_session,
-    )
-    assert opt_chain.mutate(foo__opt=C("foo.a") + 1).order_by("id").to_values(
-        "foo.opt"
-    ) == [11, None]
-    assert opt_chain.mutate(foo__opt=func.string.length("foo.b")).order_by(
-        "id"
-    ).to_values("foo.opt") == [3, None]
-
-    grouped = dc.read_values(
-        id=[1, 2, 3],
-        v=[_Foo(a=1), _Bar(x=2.0), _Bar(x=3.0)],
-        output={"id": int, "v": _Foo | _Bar},
-        session=test_session,
-    ).group_by(n=func.count(), partition_by=C("v.a"))
-    assert len(grouped.to_records()) == 3
 
 
 def test_mutate_rejects_overlapping_parent_and_field(test_session):
@@ -753,17 +758,21 @@ def test_mutate_rejects_overlapping_parent_and_field(test_session):
 def test_union_signal_with_trailing_underscore(test_session):
     chain = dc.read_values(
         id=[1, 2],
+        file=[_Foo(a=1, b="f"), _Foo(a=2, b="f2")],
         file_=[_Foo(a=1, b="x"), _Bar(x=2.5)],
-        output={"id": int, "file_": _Foo | _Bar},
+        a__b=[10, 20],
+        output={"id": int, "file": _Foo, "file_": _Foo | _Bar, "a__b": int},
         session=test_session,
     )
+    assert dict(chain.select("file").schema) == {"file": _Foo}
     assert chain.filter(C("file_.a") == 1).to_values("id") == [1]
     assert chain.mutate(file___a=9).order_by("id").to_values("file_") == [
         _Foo(a=9, b="x"),
         _Bar(x=2.5),
     ]
+    assert chain.mutate(a__b=C("a__b") + 1).order_by("id").to_values("a__b") == [11, 21]
     roundtrip = dc.read_records(
-        chain.order_by("id").to_records(),
+        chain.select("id", "file_").order_by("id").to_records(),
         schema={"id": int, "file_": _Foo | _Bar},
         session=test_session,
     )
@@ -789,7 +798,7 @@ def test_group_by_nested_optional_model_keeps_outer_tag(test_session):
     )
     for key in ("o.inner", "o.inner.x"):
         grouped = chain.group_by(cnt=func.count(), partition_by=key)
-        assert sum(grouped.to_values("cnt")) == 3
+        assert sorted(grouped.to_values("cnt")) == [1, 1, 1]
 
 
 def test_union_cannot_be_a_diff_key(test_session):

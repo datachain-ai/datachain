@@ -1454,8 +1454,8 @@ class DataChain:
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
         )
 
-    def _delta_key_specs(self) -> list[tuple[list[str], list[str], SignalSchema]]:
-        """Source keys, result keys and schema of each delta source, unless unsafe."""
+    def _delta_key_specs(self) -> list[tuple[list[str], list[str]]]:
+        """Source and result key fields of each delta source, unless unsafe."""
         if self.delta_unsafe:
             return []
         specs = []
@@ -1464,9 +1464,9 @@ class DataChain:
             assert spec is not None
             on = [spec.on] if isinstance(spec.on, str) else list(spec.on)
             result_on = spec.right_on or spec.on
-            result_on = [result_on] if isinstance(result_on, str) else list(result_on)
-            schema = SignalSchema.deserialize(source.feature_schema or {})
-            specs.append((on, result_on, schema))
+            specs.append(
+                (on, [result_on] if isinstance(result_on, str) else list(result_on))
+            )
         return specs
 
     def _delta_key_columns(
@@ -1475,7 +1475,7 @@ class DataChain:
         """Input/output key columns and optional-model presence a `gen` must keep."""
         pairs: list[tuple[str, str]] = []
         presence: list[tuple[KeyPresence, KeyPresence]] = []
-        for on, result_on, _ in self._delta_key_specs():
+        for on, result_on in self._delta_key_specs():
             for key in (on, result_on):  # the key may already be renamed
                 try:
                     columns, present = _paired_key_columns(
@@ -2076,18 +2076,25 @@ class DataChain:
         }
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
+        def _to_db(col: str) -> str:
+            try:
+                return self.signals_schema.to_db_col(col)
+            except SignalResolvingError:
+                return ColumnMeta.to_db_name(col)
+
         protected: dict[str, set[str]] = {}
-        for on, result_on, source_schema in self._delta_key_specs():
+        for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
-                path = self.signals_schema.to_db_col(result_key)
-                protected.setdefault(path, {path}).add(source_schema.to_db_col(key))
+                path = _to_db(result_key)
+                protected.setdefault(path, {path}).add(_to_db(key))
         for name, value in kwargs.items():
             target = ColumnMeta.to_db_name(name)
             for key, sources in protected.items():
                 if key == target or key.startswith(target + DEFAULT_DELIMITER):
                     suffix = key[len(target) :]
                     unchanged = (
-                        isinstance(value, Column) and value.name + suffix in sources
+                        isinstance(value, Column)
+                        and _to_db(value.name + suffix) in sources
                     )
                 elif target.startswith(key + DEFAULT_DELIMITER):
                     suffix = target[len(key) :]

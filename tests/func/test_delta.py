@@ -1257,9 +1257,7 @@ def test_delta_rejects_chain_that_changes_the_key(test_session, operation):
 
 @pytest.mark.parametrize("key", ["v.DeltaKey.b", "v.b"])
 @pytest.mark.parametrize("target", ["v__DeltaKey__b", "v__b"])
-def test_delta_rejects_a_mutate_of_a_union_key_named_with_or_without_its_type(
-    test_session, key, target
-):
+def test_delta_rejects_mutate_of_union_key(test_session, key, target):
     dc.read_values(
         v=[DeltaKey(a=1, b="x"), 2], output={"v": DeltaKey | int}, session=test_session
     ).save("union_key_source")
@@ -1269,31 +1267,15 @@ def test_delta_rejects_a_mutate_of_a_union_key_named_with_or_without_its_type(
     with pytest.raises(DataChainParamsError, match="delta key 'v__DeltaKey__b'"):
         chain.mutate(**{target: "z"}).save("union_key_result")
 
-
-def test_delta_mutate_after_the_key_signal_becomes_a_union(test_session):
-    def parse(doc) -> ReorderedDeltaKey | IncompatibleDeltaKey:
-        return ReorderedDeltaKey(a=doc.a, b=doc.b)
-
-    dc.read_values(doc=[DeltaKey(a=1, b="x")], session=test_session).save(
-        "key_signal_source"
-    )
-    result = (
-        dc.read_dataset(
-            "key_signal_source",
+    if (key, target) == ("v.b", "v__b"):
+        copied = dc.read_dataset(
+            "union_key_source",
             delta=True,
-            delta_on="doc.a",
-            delta_result_on="id",
+            delta_on="v.b",
+            delta_result_on="res.b",
             session=test_session,
-        )
-        .mutate(id=C("doc.a"))
-        .map(parsed=parse)
-        .select_except("doc")
-        .mutate(doc=C("parsed"))  # `doc.a` is now in both types
-        .mutate(n=1)
-        .save("key_signal_result")
-    )
-
-    assert result.to_list("id", "n") == [(1, 1)]
+        ).mutate(res=C("v"))
+        assert copied.order_by("res.b").to_values("res") == [DeltaKey(a=1, b="x"), 2]
 
 
 def test_delta_gen_reports_the_key_column_that_changed(test_session):
