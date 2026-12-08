@@ -1,12 +1,15 @@
 import gc
+import os
 import re
+import sqlite3
 from weakref import ref
 
 import pytest
 
 import datachain as dc
 from datachain.catalog import Catalog, get_catalog
-from datachain.data_storage import JobQueryType, JobStatus
+from datachain.data_storage import JobQueryType, JobStatus, sqlite
+from datachain.data_storage.sqlite import SQLiteMetastore, SQLiteWarehouse
 from datachain.dataset import SESSION_DATASET_PREFIX, DatasetStatus
 from datachain.error import DataChainError, DatasetNotFoundError, TableMissingError
 from datachain.query import DatasetQuery
@@ -437,3 +440,78 @@ def test_session_stack_after_failed_cleanup_drops_the_session(catalog, monkeypat
             monkeypatch.setattr(session.catalog, "remove_dataset", fail)
 
     assert session not in Session.SESSION_CONTEXTS
+
+
+def _pragma(cat, q):
+    return cat.warehouse.db.execute_str(f"PRAGMA {q}").fetchone()[0]
+
+
+def _fresh_catalog(path):
+    return Catalog(SQLiteMetastore(db_file=path), SQLiteWarehouse(db_file=path))
+
+
+@skip_if_not_sqlite
+def test_sqlite_session_cleanup_reclaims_temp_dataset_pages(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite, "RECLAIM_BATCH_PAGES", 16)  # several batches
+    fresh = str(tmp_path / "fresh.db")
+    with _fresh_catalog(fresh) as cat:
+        assert _pragma(cat, "auto_vacuum") == 2
+        with Session("reclaim", catalog=cat) as s:
+            rows = [{"id": i, "s": "x" * 1000} for i in range(2000)]
+            dc.read_records(rows, schema={"id": int, "s": str}, session=s)
+            before = _pragma(cat, "page_count")
+            _pragma(cat, "wal_checkpoint(TRUNCATE)")
+            before_bytes = os.path.getsize(fresh)
+        assert _pragma(cat, "freelist_count") == 0
+        assert _pragma(cat, "page_count") < before
+    assert os.path.getsize(fresh) < before_bytes / 2
+    ddl = "CREATE TABLE meta(id INT PRIMARY KEY,schema_version INT)"
+    for mode in (0, 1):
+        p = str(tmp_path / f"m{mode}.db")
+        c = sqlite3.connect(p)
+        c.executescript(f"PRAGMA auto_vacuum={mode};{ddl}")
+        c.close()
+        with _fresh_catalog(p) as cat:
+            assert _pragma(cat, "auto_vacuum") == mode
+            with Session("existing", catalog=cat) as s:
+                dc.read_records([{"id": 1}], schema={"id": int}, session=s)
+
+
+@skip_if_not_sqlite
+def test_sqlite_reclaim_stops_at_time_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite, "RECLAIM_BATCH_PAGES", 16)
+    monkeypatch.setattr(sqlite, "RECLAIM_BUDGET_SEC", 0)
+    with _fresh_catalog(str(tmp_path / "budget.db")) as cat:
+        with Session("budget", catalog=cat) as s:
+            rows = [{"id": i, "s": "x" * 1000} for i in range(2000)]
+            dc.read_records(rows, schema={"id": int, "s": str}, session=s)
+        assert _pragma(cat, "freelist_count") > 0  # one batch only
+
+
+@skip_if_not_sqlite
+def test_sqlite_reclaim_skips_open_transaction_and_locked_db(tmp_path):
+    path = str(tmp_path / "locked.db")
+    with _fresh_catalog(path) as cat:
+        conn = cat.warehouse.db.db
+        conn.execute("CREATE TABLE t(s)")
+        conn.executemany("INSERT INTO t VALUES (?)", [("x" * 1000,)] * 2000)
+        conn.execute("DROP TABLE t")
+        free = _pragma(cat, "freelist_count")
+        assert free > 0
+
+        conn.execute("BEGIN")
+        conn.execute("CREATE TABLE u(x)")
+        cat.warehouse.reclaim_space()
+        assert conn.in_transaction  # not committed by the reclaim
+        conn.execute("ROLLBACK")
+
+        other = sqlite3.connect(path, isolation_level=None)
+        other.execute("BEGIN IMMEDIATE")
+        conn.execute("PRAGMA busy_timeout = 0")
+        cat.warehouse.reclaim_space()  # "database is locked" is skipped
+        other.execute("ROLLBACK")
+        other.close()
+        assert _pragma(cat, "freelist_count") == free
+
+        cat.warehouse.reclaim_space()
+        assert _pragma(cat, "freelist_count") == 0

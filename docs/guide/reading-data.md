@@ -73,6 +73,17 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 ### Selecting and naming CSV and Parquet columns
 
+Parquet reads only the columns your chain needs. CSV and JSON still read the whole file, but DataChain writes only the needed columns to its database.
+
+All columns are read when:
+
+- you pass `output`, or `column` to a CSV or Parquet read (`columns` reads exactly the columns you list);
+- a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
+- the file was written by DataChain;
+- the read is a delta update (`delta=True`).
+
+Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
+
 For `read_csv()`, `read_parquet()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 
 `output=` defines the result's names and Python types **by position**. A dictionary uses insertion order; CSV and `parse_tabular()` also accept a Pydantic model (field order) or a list of names (types inferred). Output names do not select or match input names. Supply exactly one output field for each column read: the selected columns if `columns` is provided, or all input columns if it is omitted. Omit `output` to infer names and types.
@@ -248,6 +259,8 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
+Files need a complete summary section. Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+
 ## LeRobot Datasets
 
 `dc.read_lerobot()` reads a [LeRobot](https://github.com/huggingface/lerobot) v3 dataset as a row per episode: its metadata (`episode_index`, `length`, `tasks`, ...) and, under `videos`, a `VideoFragment` per camera that points into the shared mp4. Only the metadata is read, so the rows are ready in seconds; the videos are not downloaded. Column names and camera keys are normalized like `read_parquet` columns, e.g. `observation.image` becomes `videos.observation_image`.
@@ -292,6 +305,8 @@ stuck = scored.filter(dc.C("motion") < 1.0)  # the scene barely changes
 ```
 
 Many episodes share one mp4. A function that takes a fragment seeks to that episode's span instead of reading the whole file; with `settings(cache=True)` each mp4 downloads once and is reused by the other episodes.
+
+Episodes with a camera file missing from storage are skipped with a warning, and the `stats/` columns are left out: `dc.read_parquet("<root>/meta/episodes/")` has every episode with its stats.
 
 ## SQL Databases
 
@@ -402,7 +417,7 @@ labeled = files.merge(labels, on="file.path", right_on="path")
 | AWS S3 | `s3://bucket-name/path/` |
 | Google Cloud Storage | `gs://bucket-name/path/` |
 | Azure Blob Storage | `az://container-name/path/` |
-| HuggingFace Hub | `hf://dataset-name` |
+| HuggingFace Hub | `hf://datasets/<org>/<name>/path/` |
 | Local Filesystem | `./path/to/data` or `file://path` |
 
 Each provider uses standard credential locations by default. For non-default configurations, use `client_config`:

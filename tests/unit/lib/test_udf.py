@@ -1,16 +1,24 @@
+import io
 import pickle
+import tarfile
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from cloudpickle import dumps, loads
 from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
 from pydantic import BaseModel
 
 import datachain as dc
-from datachain import Mapper
-from datachain.lib.file import File
+from datachain import Generator, Mapper
+from datachain.lib.data_model import DataModel
+from datachain.lib.file import ArrowRow, File
+from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.tar import build_tar_member
 from datachain.lib.udf import (
     JsonSerializationError,
     UDFBase,
@@ -519,3 +527,250 @@ def test_gen_reports_generated_rows_once_per_interval(
     generated = callbacks.spy_return
     reported = [c.args[1] for c in updates.call_args_list if c.args[0] is generated]
     assert (len(reported), sum(reported)) == (4, 7)
+
+
+MIN_HELD = 2 * DEFAULT_PREFETCH + 1  # rows prefetch=2 can hold
+
+
+def _write(tmp_path, *sizes):
+    files = []
+    for i, size in enumerate(sizes):
+        (tmp_path / f"f{i}").write_bytes(b"x" * size)
+        files.append(File(source=tmp_path.as_uri(), path=f"f{i}", size=size))
+    return files
+
+
+def _shards(tmp_path, raw, names, member="member.bin"):
+    """One tar member per shard; the shards are local files."""
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        info = tar.getmember(member)
+    members = []
+    for name in names:
+        (tmp_path / name).write_bytes(raw)
+        shard = File(source=tmp_path.as_uri(), path=name, size=len(raw))
+        members.append(build_tar_member(shard, info))
+    return members
+
+
+def test_default_prefetch_raises_a_failed_download(test_session, tmp_path):
+    files = _write(tmp_path, *[10] * 10)
+    (tmp_path / "f3").unlink()
+    chain = dc.read_values(file=files, session=test_session).map(
+        p=lambda file: file.path, output=str
+    )
+    with pytest.raises((FileNotFoundError, UdfRunError)):
+        chain.to_values("p")
+
+
+@pytest.mark.parametrize(
+    "method,settings,expected",
+    [
+        ("map", {}, (AUTO_PREFETCH, AUTO_PREFETCH_BYTES, MIN_HELD)),
+        ("gen", {}, (AUTO_PREFETCH, AUTO_PREFETCH_BYTES, MIN_HELD)),
+        ("map", {"prefetch": True}, (AUTO_PREFETCH, AUTO_PREFETCH_BYTES, MIN_HELD)),
+        ("map", {"prefetch": 2}, (2, None, 1)),
+        ("map", {"prefetch": 0}, (0, None, 1)),
+        ("map", {"prefetch_bytes": 1000}, (AUTO_PREFETCH, 1000, 1)),
+        ("map", {"prefetch": 1, "prefetch_bytes": 1000}, (1, 1000, 1)),
+        ("gen", {"prefetch": 4, "prefetch_bytes": 1000}, (4, 1000, 1)),
+        ("batch_map", {}, (DEFAULT_PREFETCH, None, 1)),
+        ("batch_map", {"prefetch_bytes": 1000}, (DEFAULT_PREFETCH, None, 1)),
+    ],
+)
+def test_prefetch_settings(test_session, method, settings, expected):
+    files = [File(path="a"), File(path="b")]
+    chain = dc.read_values(file=files, session=test_session).settings(**settings)
+    if method == "map":
+        chain = chain.map(y=lambda file: file.path, output=str)
+    elif method == "gen":
+        chain = chain.gen(y=lambda file: iter([file.path]), output=str)
+    else:
+        chain = chain.batch_map(
+            y=lambda file: [f.path for f in file], output=str, batch=2
+        )
+    udf = chain._query.steps[-1].udf.inner
+    assert (udf._prefetch, udf._prefetch_bytes, udf._prefetch_min_rows) == expected
+
+
+def test_default_prefetch_without_files(test_session):
+    chain = dc.read_values(x=[1, 2], session=test_session).map(
+        y=lambda x: x, output=int
+    )
+    udf = chain._query.steps[-1].udf.inner
+    assert (udf._prefetch, udf._prefetch_bytes) == (DEFAULT_PREFETCH, None)
+
+
+def _cached(file) -> str:
+    if isinstance(file, File):
+        return "cached" if file.get_local_path() else "streamed"
+    return file or "none"
+
+
+@pytest.mark.parametrize(
+    "file_type,other,expected",
+    [
+        (File | None, None, ["cached", "none", "cached"]),
+        (File | str, "skip", ["cached", "skip", "cached"]),
+    ],
+)
+def test_union_file_parameters_prefetch_only_the_file_arm(
+    test_session, tmp_path, file_type, other, expected
+):
+    a, b = _write(tmp_path, 10, 20)
+    chain = dc.read_values(
+        file=[a, other, b], output={"file": file_type}, session=test_session
+    ).map(y=_cached, params="file", output=str)
+    assert chain.order_by("sys.id").to_values("y") == expected
+
+
+def test_nested_data_model_file_parameters_do_not_enable_auto_prefetch(test_session):
+    class Holder(DataModel):
+        item: File
+
+    holder = Holder(item=File(source="s3://bucket", path="a", size=10))
+    chain = dc.read_values(holder=[holder], session=test_session)
+    mapped = chain.map(y=lambda holder: holder.item.path, params="holder", output=str)
+    udf = mapped._query.steps[-1].udf.inner
+    assert (udf._prefetch, udf._prefetch_bytes, udf._effective_prefetch) == (
+        DEFAULT_PREFETCH,
+        None,
+        0,
+    )
+    assert mapped.to_values("y") == ["a"]
+
+
+def test_explicit_prefetch_fetches_a_setup_file(test_session, tmp_path):
+    (ref,) = _write(tmp_path, 10)
+
+    def ref_cached(ref: File) -> str:
+        return _cached(ref)
+
+    res = (
+        dc.read_values(x=[1, 2], session=test_session)
+        .setup(ref=lambda: ref)
+        .settings(prefetch=2)
+        .map(y=ref_cached, output=str)
+        .to_values("y")
+    )
+    assert res == ["cached", "cached"]
+
+
+def test_a_prefetched_file_reads_its_cached_copy(test_session, tmp_path):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"a": [1, 2]}), path)
+    file = File(source=tmp_path.as_uri(), path="t.parquet", size=path.stat().st_size)
+
+    def read(file: File) -> int:
+        path.unlink()  # only the cached copy is left
+        return ArrowRow(file=file, index=1, kwargs={}).read()["a"]
+
+    res = (
+        dc.read_values(file=[file], session=test_session)
+        .settings(prefetch=2)
+        .map(a=read, output=int)
+        .to_values("a")
+    )
+    assert res == [2]
+
+
+@pytest.mark.parametrize(
+    "sizes,settings,ahead,listed",
+    [
+        # prefetch=1 holds 2*1+1 = 3 rows, though the bytes fit more
+        ([200] * 6, {"prefetch": 1, "prefetch_bytes": 1000}, 3, True),
+        # 1000 bytes hold three files of 300
+        ([300] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 3, True),
+        # a file over the budget still downloads, one at a time
+        ([2000] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1, True),
+        # an unsized file counts as over the budget
+        ([-1] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1, True),
+        # so does a size of 0 that was never listed
+        ([0] * 6, {"prefetch": 4, "prefetch_bytes": 1000}, 1, False),
+        # a listed empty file costs nothing; only the row count stops it
+        ([0] * 6, {"prefetch": 1, "prefetch_bytes": 1000}, 3, True),
+    ],
+)
+def test_prefetch_read_ahead_stops_at_the_budget(
+    test_session, tmp_path, sizes, settings, ahead, listed
+):
+    files = _write(tmp_path, *(max(s, 50) for s in sizes))
+    for file, size in zip(files, sizes, strict=True):
+        file.size = size
+        if listed:
+            file.last_modified = datetime(2024, 1, 1, tzinfo=UTC)
+    cache = test_session.catalog.cache
+    counted: list[File] = []
+
+    def held(file: File) -> int:
+        # rows arrive in download order: count on the first, before any give-back
+        if counted:
+            return 0
+        counted.append(file)
+        deadline = time.monotonic() + 5
+        while sum(map(cache.contains, files)) < ahead and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)  # time to overshoot, were the budget broken
+        return sum(map(cache.contains, files))
+
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(cache=True, **settings)
+        .map(n=held, output=int)
+        .to_values("n")
+    )
+    assert max(res) == ahead
+
+
+@pytest.mark.parametrize(
+    "method,settings",
+    [
+        ("map", {}),
+        ("map", {"prefetch": 1}),
+        ("map", {"prefetch": 2, "prefetch_bytes": 10000}),
+        ("batch_map", {}),
+    ],
+)
+def test_parent_file_downloads_once_per_run(
+    test_session, tmp_path, small_tar_member_data, method, settings
+):
+    data, raw = small_tar_member_data
+    # each shard comes back after the read-ahead has left it
+    members = _shards(tmp_path, raw, ["a.tar", "b.tar", "c.tar", "d.tar"]) * 3
+
+    def read(file: File) -> bytes:
+        content = file.read()
+        # a second download of this shard would fail
+        (tmp_path / file.path.split("/")[0]).unlink(missing_ok=True)
+        return content
+
+    chain = dc.read_values(file=members, session=test_session).settings(**settings)
+    if method == "map":
+        chain = chain.map(data=read, output=bytes)
+    else:
+        chain = chain.batch_map(
+            data=lambda file: [read(f) for f in file], output=bytes, batch=2
+        )
+    assert chain.to_values("data") == [data] * len(members)
+
+
+def test_prefetch_skips_parent_files_over_max_size(
+    test_session, tmp_path, small_tar_member_data
+):
+    _, raw = small_tar_member_data
+    members = _shards(tmp_path, raw, ["shard.tar"], member="prefix.bin")
+
+    class SmallOnlyGen(Generator):
+        prefetch_max_size = 100
+
+        def process(self, file: File) -> Iterator[int]:
+            yield file.size
+
+    res = (
+        dc.read_values(file=members, session=test_session)
+        .settings(cache=True)
+        .gen(sz=SmallOnlyGen(), output=int)
+        .to_values("sz")
+    )
+    assert res == [6]
+    shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
+    assert not test_session.catalog.cache.contains(shard)

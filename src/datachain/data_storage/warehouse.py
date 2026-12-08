@@ -1183,6 +1183,9 @@ class AbstractWarehouse(ABC, Serializable):
         for name in to_drop:
             self.db.drop_table(sa.Table(name, self.db.metadata), if_exists=True)
 
+    def reclaim_space(self) -> None:
+        """Reclaim freed storage pages when supported by the backend."""
+
 
 def _random_string(length: int) -> str:
     alphabet = string.ascii_letters + string.digits
