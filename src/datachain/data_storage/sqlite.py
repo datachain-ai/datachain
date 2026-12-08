@@ -846,6 +846,8 @@ class SQLiteWarehouse(AbstractWarehouse):
     This is currently used for the local cli.
     """
 
+    FULL_JOIN_VERSION = 1  # keeps duplicate rows
+
     db: SQLiteDatabaseEngine
 
     def __init__(

@@ -6,7 +6,7 @@ import sqlalchemy as sa
 
 from datachain.func import ifelse
 from datachain.lib.signal_schema import SignalSchema, generate_merge_root_mapping
-from datachain.lib.utils import unique_name
+from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import String
 
@@ -34,6 +34,27 @@ def _root(name: str) -> str:
 
 def _differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
     return sa.func.coalesce(left != right, left.is_(None) != right.is_(None))
+
+
+def _check_status_col(name: str | None, schema: SignalSchema) -> None:
+    if name and (
+        "." in name
+        or DEFAULT_DELIMITER in name
+        or name == "sys"
+        or schema.values.get(name, str) is not str
+    ):
+        raise DataChainColumnError(
+            name, "status_col must be a top-level str signal other than sys"
+        )
+
+
+def _default_compare(
+    cols: list[str], right_cols: list[str], on: list[str], right_on: list[str]
+) -> list[str] | None:
+    """Non-key columns to compare; None when the schemas differ, which makes
+    every matched row modified."""
+    compare = [c for c in cols if c not in on]
+    return compare if set(compare) == set(right_cols).difference(right_on) else None
 
 
 def _compare(  # noqa: C901
@@ -76,6 +97,7 @@ def _compare(  # noqa: C901
         raise ValueError("'compare' must be defined if 'right_compare' is defined")
     if compare and right_compare and len(compare) != len(right_compare):
         raise ValueError("'compare' and 'right_compare' must have the same length")
+    _check_status_col(status_col, left.signals_schema)
 
     cols = cast("list[str]", schema.db_signals())
     right_cols = cast(
@@ -93,11 +115,8 @@ def _compare(  # noqa: C901
             *(right_compare or compare)
         ).db_signals()  # type: ignore[assignment]
         compare = left.signals_schema.resolve(*compare).db_signals()  # type: ignore[assignment]
-    elif len(cols) != len(right_cols):
-        # Different schema widths make every matched row modified.
-        compare = right_compare = None
     else:
-        compare = right_compare = [c for c in cols if c in right_cols and c not in on]
+        compare = right_compare = _default_compare(cols, right_cols, on, right_on)  # type: ignore[arg-type]
 
     names = {_root(c) for c in (*cols, *right_cols)}
     inner = not added and not deleted

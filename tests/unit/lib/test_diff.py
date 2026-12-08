@@ -7,6 +7,7 @@ from pydantic import BaseModel
 import datachain as dc
 from datachain.diff import CompareStatus, compare_and_split
 from datachain.lib.file import File
+from datachain.lib.utils import DataChainColumnError
 from datachain.query.dataset import SQLJoin
 from tests.utils import sorted_dicts
 
@@ -102,24 +103,24 @@ def test_diff_flags_preserve_duplicate_and_null_keys(
 
     expected = []
 
+    for split in chains.values():
+        schema = split.signals_schema
+        assert schema.values == ds1.signals_schema.clone_without_sys_signals().values
+
     if modified:
-        assert "diff" not in chains[CompareStatus.MODIFIED].signals_schema.db_signals()
         expected.extend([(CompareStatus.MODIFIED, 1, "John1")] * 2)
 
     if added:
-        assert "diff" not in chains[CompareStatus.ADDED].signals_schema.db_signals()
         expected.extend(
             [(CompareStatus.ADDED, 2, "Doe"), (CompareStatus.ADDED, None, "left")]
         )
 
     if deleted:
-        assert "diff" not in chains[CompareStatus.DELETED].signals_schema.db_signals()
         expected.extend(
             [(CompareStatus.DELETED, 3, None), (CompareStatus.DELETED, None, None)]
         )
 
     if same:
-        assert "diff" not in chains[CompareStatus.SAME].signals_schema.db_signals()
         expected.extend([(CompareStatus.SAME, 1, "John1")] * 2)
         expected.append((CompareStatus.SAME, 4, "Andy"))
 
@@ -741,3 +742,28 @@ def test_diff_ops_see_restored_deleted_keys(test_session, status_col):
     split = compare_and_split(left, right, on="id")["D"]
     assert split.filter(dc.C("id") == 2).to_values("id") == [2]
     assert sorted(split.distinct("id").to_values("id")) == [2, 3]
+
+
+@pytest.mark.parametrize("status_col", ("sys", "id", "sys__id", "x__y", "x.y"))
+def test_diff_rejects_reserved_nested_or_non_str_status_col(test_session, status_col):
+    left = dc.read_values(id=[1], name=["a"], session=test_session)
+    right = dc.read_values(id=[2], name=["b"], session=test_session)
+    with pytest.raises(DataChainColumnError, match="status_col"):
+        left.diff(right, on="id", status_col=status_col)
+
+
+def test_diff_equal_width_schema_change_marks_matched_rows_modified(test_session):
+    left = dc.read_values(id=[1, 2], x=[4, 6], session=test_session)
+    right = dc.read_values(id=[1, 3], y=[5, 7], session=test_session)
+    assert sorted(left.diff(right, on="id", status_col="s").to_list("s", "id")) == [
+        ("A", 2),
+        ("D", 3),
+        ("M", 1),
+    ]
+
+
+def test_diff_renamed_key_with_same_other_columns_compares_them(test_session):
+    left = dc.read_values(id=[1, 2], x=[4, 6], session=test_session)
+    right = dc.read_values(rid=[1, 2], x=[4, 7], session=test_session)
+    diff = left.diff(right, on="id", right_on="rid", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "id")) == [("M", 2), ("S", 1)]

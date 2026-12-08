@@ -2172,6 +2172,8 @@ class SQLJoin(Step):
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
         ]
+        if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
+            parts.append(f"full_join_v{version}".encode())
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 

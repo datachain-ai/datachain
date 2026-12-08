@@ -66,6 +66,8 @@ class AbstractWarehouse(ABC, Serializable):
     TMP_TABLE_NAME_PREFIX = "tmp_"
     INSERT_BATCH_SIZE: int = 10_000
     INSERT_FLUSH_INTERVAL: float = 2.0
+    # Bumped when full join results change, so checkpoints of the old ones miss.
+    FULL_JOIN_VERSION: int = 0
 
     schema: "schema.Schema"
     db: "DatabaseEngine"
