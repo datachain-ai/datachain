@@ -868,3 +868,21 @@ def test_to_storage_exports_union_signal_with_trailing_underscore(
         "a.bin": b"image",
         "b.bin": b"video",
     }
+
+
+@pytest.mark.parametrize("placement", ["fullpath", "filename"])
+def test_to_storage_skips_null_rows_in_untagged_file(test_session, tmp_path, placement):
+    (tmp_path / "a.txt").write_text("hi")
+    f = File(source=tmp_path.as_uri(), path="a.txt")
+    chain = dc.read_values(
+        file=[f, None, None], output={"file": File}, session=test_session
+    )
+    out = tmp_path / "out"
+    chain.to_storage(out, placement=placement)
+    assert [p.read_text() for p in out.rglob("*.txt")] == ["hi"]
+
+    all_null = dc.read_values(
+        file=[None, None], output={"file": File}, session=test_session
+    )
+    all_null.to_storage(tmp_path / "empty", placement=placement)
+    assert not (tmp_path / "empty").exists()

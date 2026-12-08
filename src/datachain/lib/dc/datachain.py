@@ -3565,19 +3565,20 @@ class DataChain:
         chain = self.persist()
         # a union keeps each type under its name; the row's tag says which it holds
         at = [f"{name}.{arm_selector(t)}" for t in types] if len(arms) > 1 else [name]
-        held = [schema.present(s) for s in at if schema.tags(schema.to_db_col(s))]
-        files = (
-            chain._evolve(query=chain._query.filter(sqlalchemy.or_(*held)))
-            if held
-            else chain
-        )
+        paths = [schema.column(f"{s}.path") for s in at]
+        held = [
+            schema.present(s) if schema.tags(p.name) else p.is_not(None)
+            for s, p in zip(at, paths, strict=True)
+        ]
+        files = chain._evolve(query=chain._query.filter(sqlalchemy.or_(*held)))
         count = files.count()
-        if not count and chain._query.filter(schema.present(signal)).count():
-            raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
         if not count:
-            return
+            if len(types) == len(arms) or not (
+                chain._query.filter(schema.present(signal)).count()
+            ):
+                return
+            raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
         if placement == "filename":
-            paths = [schema.column(f"{s}.path") for s in at]
             path = (
                 sqlalchemy.case(*zip(held, paths, strict=True))
                 if len(paths) > 1
