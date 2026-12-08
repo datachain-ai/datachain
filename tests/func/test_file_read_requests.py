@@ -672,13 +672,8 @@ def test_s3_unpinned_read_of_a_response_of_an_empty_etag_heads_past_s3fs_listing
         assert [request[0] for request in requests] == ["GET", "HEAD"]
 
 
-@s3_only
-@pinned_only
-@pytest.mark.parametrize("ignores_condition", [False, True])
-def test_s3_open_file_fails_on_a_range_of_another_version_that_names_none(
-    cloud_type, version_aware, client, listed, requests, monkeypatch, ignores_condition
-):
-    file = listed("blocks", pinned=False, data=b"a" * (4 * BLOCK))
+def _ignoring_versions(monkeypatch, dropped):
+    """Answers a GET of a version with the current object, without ``dropped``."""
     call_s3 = S3FileSystem._call_s3
 
     async def s3(self, method, *args, **kwargs):
@@ -686,10 +681,29 @@ def test_s3_open_file_fails_on_a_range_of_another_version_that_names_none(
             return await call_s3(self, method, *args, **kwargs)
         kwargs.pop("VersionId")
         response = await call_s3(self, method, *args, **kwargs)
-        response.pop("VersionId", None)
+        for header in dropped:
+            response.pop(header, None)
         return response
 
     monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+
+@s3_only
+@pinned_only
+@pytest.mark.parametrize("ignores_condition", [False, True])
+@pytest.mark.parametrize("dropped", [["VersionId"], ["VersionId", "ETag"]])
+def test_s3_open_file_fails_on_a_range_of_another_version_that_names_none(
+    cloud_type,
+    version_aware,
+    client,
+    listed,
+    requests,
+    monkeypatch,
+    ignores_condition,
+    dropped,
+):
+    file = listed("blocks", pinned=False, data=b"a" * (4 * BLOCK))
+    _ignoring_versions(monkeypatch, dropped)
 
     with file.open(block_size=BLOCK) as stream:
         assert stream.read(BLOCK) == b"a" * BLOCK
@@ -699,6 +713,61 @@ def test_s3_open_file_fails_on_a_range_of_another_version_that_names_none(
         stream.seek(3 * BLOCK)
         with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
             stream.read(1)
+
+
+@s3_only
+@pinned_only
+@pytest.mark.parametrize("ignores_condition", [False, True])
+def test_s3_pickled_open_file_checks_the_listed_etag_as_the_open_file_does(
+    cloud_type, version_aware, client, listed, requests, monkeypatch, ignores_condition
+):
+    file = listed("blocks", pinned=False, data=b"a" * (4 * BLOCK))
+    _ignoring_versions(monkeypatch, ["VersionId"])
+
+    with client._open_remote(file, BLOCK) as stream:
+        assert stream.read(BLOCK) == b"a" * BLOCK
+        copy = pickle.loads(pickle.dumps(stream))  # noqa: S301
+    client.fs.pipe_file(file.get_fs_path(), b"C" * (4 * BLOCK))
+    if ignores_condition:
+        requests.replaced["If-Match"] = None
+
+    with copy:
+        copy.seek(3 * BLOCK)
+        with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
+            copy.read(1)
+
+
+@s3_only
+@pinned_only
+def test_s3_read_of_no_bytes_fails_on_a_head_of_another_version(
+    cloud_type, version_aware, listed, monkeypatch
+):
+    file = listed("cat")
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        response = await call_s3(self, method, *args, **kwargs)
+        return {**response, "VersionId": "v2"} if method == "head_object" else response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+    with pytest.raises(OSError, match=r"unexpected response .*version 'v2'") as error:
+        file.read_bytes(0)
+    assert not isinstance(error.value, FileNotFoundError)
+
+
+@s3_only
+@pinned_only
+def test_s3_open_file_reads_on_from_the_version_a_read_of_no_bytes_found(
+    cloud_type, version_aware, client, listed, requests
+):
+    file = listed("cat", pinned=False)
+
+    with file.open() as stream:
+        assert stream.read(0) == b""
+        client.fs.pipe_file(file.get_fs_path(), b"MEOW")
+        assert stream.read() == b"meow"
+    assert [request[0] for request in requests] == ["HEAD", "PUT", "GET"]
 
 
 @s3_only

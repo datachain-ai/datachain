@@ -592,47 +592,51 @@ class ClientS3(RangeListedClient):
             return None
         bucket, key, version = fs.split_path(file.get_fs_path())
         version = _coalesce_version_id(file.version or None, version)
-        kwargs = {**fs.req_kw, **version_id_kw(version)}  # requester_pays
-        if not pinned:
-            kwargs["IfMatch"] = f'"{file.etag}"'
+        # the listed etag checks the responses for a file not pinned when opened
+        if_match = {} if pinned else {"IfMatch": f'"{file.etag}"'}
 
-        async def head(version: str | None) -> None:
-            request = kwargs | version_id_kw(version)
-            await self._head_unchanged(file, sized, bucket, key, request)
+        def request(found: str | None = None) -> dict[str, Any]:
+            asked = version_id_kw(found or file.version or version)
+            return {**fs.req_kw, **asked, **if_match}  # requester_pays
 
         async def fetch(start: int, end: int | None) -> bytes | None:
             span = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}
 
             async def get() -> bytes | None:
                 if start == end:  # no bytes to read, so no GET that can send them all
-                    await head(None)
+                    found = await self._head_unchanged(
+                        file, sized, bucket, key, request()
+                    )
+                    self._read_on_from(file, sized, found)
                     return b""
                 resp = await fs._call_s3(
-                    "get_object", Bucket=bucket, Key=key, **kwargs, **span
+                    "get_object", Bucket=bucket, Key=key, **request(), **span
                 )
                 read: Callable[[], Awaitable[bytes]] = resp["Body"].read
                 found = resp.get("VersionId")
                 try:
                     raw = resp.get("ETag", "")
                     etag = raw.strip('"')
+                    strong = bool(etag) and not raw.startswith("W/")
                     # the listed etag checks a response that doesn't name the
                     # version a stream reads on from
-                    by_etag = "IfMatch" in kwargs and not (
+                    by_etag = if_match and not (
                         self._is_pinned(file) and found == file.version
                     )
-                    if by_etag and (not etag or raw.startswith("W/")):
+                    if by_etag and self._is_pinned(file):
+                        # a HEAD of the version can't tell where this body is from
+                        self._check_etag(file, etag if strong else "")
+                    elif by_etag and not strong:
 
                         async def read_then_head() -> bytes:
                             # the HEAD needs the connection the body holds until
                             # it is read
                             body = await resp["Body"].read()
-                            await head(found)
+                            kwargs = request(found)
+                            await self._head_unchanged(file, sized, bucket, key, kwargs)
                             return body
 
                         read, etag = read_then_head, file.etag
-                    elif by_etag and etag != file.etag and self._is_pinned(file):
-                        was, now = self.format_etag(file.etag), self.format_etag(etag)
-                        raise self._changed(file, f"etag was {was}, now {now}")
                     data = await self._checked_body(
                         file,
                         sized,
@@ -647,10 +651,8 @@ class ClientS3(RangeListedClient):
                     )
                 finally:
                     resp["Body"].close()
-                # a "null" version is still read by its id after an overwrite
-                if sized and data and found and fs.version_aware and not file.version:
-                    # a stream reads on from the version its first range found
-                    file.version = kwargs["VersionId"] = found
+                if data:
+                    self._read_on_from(file, sized, found)
                 return data
 
             try:
@@ -658,7 +660,7 @@ class ClientS3(RangeListedClient):
             except OSError as e:
                 response = getattr(e.__cause__, "response", None) or {}
                 status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-                if status == 412 and "IfMatch" in kwargs:
+                if status == 412 and if_match:
                     etag = self.format_etag(file.etag)
                     raise self._changed(file, f"etag was {etag}, now another") from e
                 if status == 416:
@@ -667,17 +669,36 @@ class ClientS3(RangeListedClient):
 
         return fetch
 
+    def _read_on_from(self, file: File, sized: bool, found: str | None) -> None:
+        # a stream reads on from the version its first response found; a "null"
+        # version is still read by its id after an overwrite
+        if sized and found and self.fs.version_aware and not file.version:
+            file.version = found
+
+    def _check_etag(self, file: File, etag: str) -> None:
+        if etag != file.etag:
+            now = self.format_etag(etag) if etag else "none"
+            raise self._changed(
+                file, f"etag was {self.format_etag(file.etag)}, now {now}"
+            )
+
     async def _head_unchanged(
         self, file: File, sized: bool, bucket: str, key: str, request: dict
-    ) -> None:
+    ) -> str | None:
+        """The version a HEAD finds the file at, as listed."""
         # s3fs would answer out of the listings it keeps
         info = await self.fs._call_s3("head_object", Bucket=bucket, Key=key, **request)
-        etag = info.get("ETag", "").strip('"')
-        if "IfMatch" in request and etag != file.etag:
-            was, now = self.format_etag(file.etag), self.format_etag(etag)
-            raise self._changed(file, f"etag was {was}, now {now}")
+        found = info.get("VersionId")
+        if found and request.get("VersionId", found) != found:
+            raise OSError(
+                f"{file.source}/{file.path}: unexpected response to a HEAD "
+                f"(version {found!r})"
+            )
+        if "IfMatch" in request:
+            self._check_etag(file, info.get("ETag", "").strip('"'))
         if sized and (size := info.get("ContentLength")) != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
+        return found
 
     def _lists_in_key_order(self) -> bool:
         # directory buckets and R2 don't list keys in code point order

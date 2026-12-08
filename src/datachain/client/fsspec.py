@@ -93,13 +93,18 @@ class _CheckedFile(AbstractBufferedFile):
 
     def __init__(self, client: "Client", file: "File", fetch, loc: int, **kwargs):
         self._client, self._file, self._fetch = client, file, fetch
+        self._listed_version = file.version
         super().__init__(client.fs, file.get_fs_path(), size=file.size, **kwargs)
         self.loc = loc
 
     def __reduce__(self):
         reopen = self._client._checked_file
         cache_type = self.cache.name if self.cache else "none"
-        return reopen, (self._file, cache_type, self.blocksize, self.loc)
+        # the file as listed, which tells how responses are checked, and the
+        # version the stream reads on from
+        listed = self._file.model_copy(update={"version": self._listed_version})
+        args = listed, cache_type, self.blocksize, self.loc, self._file.version
+        return reopen, args
 
     def _fetch_range(self, start: int, end: int) -> bytes:
         data = sync(self.fs.loop, self._fetch, start, end)
@@ -544,15 +549,19 @@ class Client(ABC):
         cache_type: str,
         block_size: int | None = None,
         loc: int = 0,
+        version: str = "",
     ) -> BinaryIO | None:
         """A stream of the file at ``loc`` that sends nothing until it is read, and
-        checks each response as ``check_unchanged`` checks the file. None for a
-        file to open with ``fs.open``."""
+        checks each response as ``check_unchanged`` checks the file. ``version``
+        is one to read on from that the file wasn't listed at. None for a file to
+        open with ``fs.open``."""
         file = file.model_copy()  # the caller's file can change while it is read
         if file.size <= 0 or cache_type not in _CHECKED_CACHES:
             return None
         fetch = sync(self.fs.loop, self._checked_fetch, file, True)
-        return fetch and _CheckedFile(
+        if not fetch:
+            return None
+        stream = _CheckedFile(
             self,
             file,
             fetch,
@@ -560,6 +569,8 @@ class Client(ABC):
             block_size=block_size or self.fs.default_block_size,
             cache_type=cache_type,
         )
+        file.version = version or file.version  # a fetch reads on from it
+        return stream
 
     def read_checked(self, file: "File", length: int = -1) -> bytes | None:
         """The first ``length`` bytes of the file, or all of it, read in one
