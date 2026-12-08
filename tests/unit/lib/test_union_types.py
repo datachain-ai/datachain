@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import datachain as dc
+from datachain import C
 from datachain.error import OutdatedDatasetFormatError
 from datachain.lib.convert.flatten import flatten, flatten_value
 from datachain.lib.convert.unflatten import unflatten_to_json_pos
@@ -33,7 +34,7 @@ from datachain.lib.signal_schema import (
     SignalSchema,
     SignalSchemaWarning,
 )
-from datachain.lib.utils import DataChainParamsError
+from datachain.lib.utils import DataChainError, DataChainParamsError
 from datachain.sql.types import Int64, String
 
 pytestmark = pytest.mark.usefixtures("empty_model_store")
@@ -509,12 +510,57 @@ def test_field_in_several_arms_is_ambiguous_and_names_each_full_path():
         schema.to_db_col("v.value")
 
 
-@pytest.mark.parametrize("name", ["m.a", "m__a"])
-def test_dotted_and_double_underscore_names_read_a_model_field(test_session, name):
+def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(test_session):
     chain = dc.read_values(m=[Foo(a=1)], session=test_session)
-    assert chain.to_values(name) == [1]
-    assert chain.select(name).to_values(name) == [1]
-    assert chain.select_except(name).to_values("m.b") == [""]
+    assert chain.to_values("m.a") == [1]
+    assert chain.select("m.a").to_values("m.a") == [1]
+    assert chain.select_except("m.a").to_values("m.b") == [""]
+    assert chain.filter(C("m__a") == 1).count() == 1
+    assert chain.mutate(m__a=2).to_values("m.a") == [2]
+    for op in (
+        lambda: chain.select("m__a"),
+        lambda: chain.to_values("m__a"),
+        lambda: chain.select_except("m__a"),
+    ):
+        with pytest.raises(DataChainError):
+            op()
+
+
+def test_tags_and_paths_handle_underscores_without_splitting():
+    class My__File(DataModel):  # noqa: N801
+        v: int = 0
+
+    class Sibling(DataModel):
+        a: Foo | Bar | None = None
+        a__b: int = 0
+
+    # Trailing underscore on union signal (`file_: Foo | Bar`)
+    s_trailing = SignalSchema({"file": Foo, "file_": Foo | Bar})
+    assert [t.path for t in s_trailing.tags("file___Foo__a")] == ["file_"]
+    assert s_trailing.tags("file___Foo__a")[0].arm == "Foo"
+    assert s_trailing.to_db_col("file_.a") == "file___Foo__a"
+    assert s_trailing.to_db_col("file___a") == "file___Foo__a"
+    assert s_trailing.db_signals(name="file") == ["file__a", "file__b"]
+    flat = {"file___Foo__a": 1}
+    s_trailing.infer_type_tags(flat)
+    assert flat["file____type_tag"] == "Foo"
+
+    # Double underscores in root name, arm class name, and sibling field
+    s_dunder = SignalSchema(
+        {"my__holder": My__File | Bar, "o": Sibling, "a": Foo, "a__b": str}
+    )
+    assert s_dunder.multiarm_union_root("my__holder.v") == "my__holder"
+    assert s_dunder.multiarm_union_root("my__holder__My__File__v") == "my__holder"
+    assert s_dunder.tagged_parent("my__holder.My__File.v")[:2] == (
+        "my__holder",
+        s_dunder.tags("my__holder")[0].layout,
+    )
+    assert s_dunder.tags("o__a__b") == ()
+    assert s_dunder.tags("o__a__Foo__a")[-1].path == "o.a"
+    assert s_dunder.tags("o__a__Foo__a")[-1].arm == "Foo"
+    assert s_dunder.resolve_arm_path("a__b") is None
+    assert s_dunder.to_db_col("a__b") == "a__b"
+    assert s_dunder.db_signals(name="a") == ["a__a", "a__b"]
 
 
 @pytest.mark.parametrize(
