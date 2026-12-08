@@ -2155,7 +2155,7 @@ class DataChain:
                     # such expressions keep their raw type uncoerced
                     if _is_coercible_sql_type(sql_type):
                         # nullable physical type so ClickHouse keeps the NULL
-                        if schema._expr_references_nullable(value):
+                        if schema._expr_nullable(value):
                             sql_type = SQLType.as_nullable(sql_type)
                         value = sqlalchemy.type_coerce(value, sql_type)
                     mutated[name] = value  # type: ignore[assignment]

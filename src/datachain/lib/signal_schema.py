@@ -1253,10 +1253,13 @@ class SignalSchema:
 
         prefix: tuple[str, ...] | None = None
         if name:
-            delim = "." if "." in name else DEFAULT_DELIMITER
-            prefix = self._resolve_path(name, delim)
-            if prefix is None:
-                return []
+            if name in self.tree:
+                prefix = (name,)
+            else:
+                delim = "." if "." in name else DEFAULT_DELIMITER
+                if (full := self.resolve_arm_path(name, _delim=delim)) is None:
+                    return []
+                prefix = tuple(full.split("."))
 
         return [  # type: ignore[return-value]
             DEFAULT_DELIMITER.join(path)
@@ -1342,34 +1345,29 @@ class SignalSchema:
     @cached_property
     def _tags(self) -> dict[str, tuple[Tag, ...]]:
         """DB name -> tags holding it (outermost first), for nodes at/under a tag."""
+        roots: dict[tuple[str, ...], Tag] = {}
         out: dict[str, tuple[Tag, ...]] = {}
-
-        def walk(
-            tree: dict[str, Any], path: tuple[str, ...], active: tuple[Tag, ...]
-        ) -> None:
-            for name, (type_, sub) in tree.items():
-                cur = (*path, name)
-                db = DEFAULT_DELIMITER.join(cur)
-                if sub and (layout := union_layout(type_)) is not None:
-                    tag = Tag(db, ".".join(cur), _tag_col(db), None, layout)
-                    out[db] = (*active, tag)
-                    for k, entry in sub.items():
-                        arm = k if layout.use_slots and k != TYPE_TAG_FIELD else None
-                        walk({k: entry}, cur, (*active, tag._replace(arm=arm)))
-                else:
-                    if active:
-                        out[db] = active
-                    if sub:
-                        walk(sub, cur, active)
-
-        walk(self.tree, (), ())
+        for path, type_, has_subtree, _ in self.get_flat_tree():
+            key = tuple(path)
+            db = DEFAULT_DELIMITER.join(key)
+            found = (
+                [
+                    t._replace(arm=path[i])
+                    if t.layout.use_slots and path[i] != TYPE_TAG_FIELD
+                    else t
+                    for i in range(1, len(key))
+                    if (t := roots.get(key[:i])) is not None
+                ]
+                if roots
+                else []
+            )
+            if has_subtree and (layout := union_layout(type_)) is not None:
+                tag = Tag(db, ".".join(key), _tag_col(db), None, layout)
+                roots[key] = tag
+                found.append(tag)
+            if found:
+                out[db] = tuple(found)
         return out
-
-    @property
-    def _tagged_db_cols(self) -> dict[str, "UnionLayout"]:
-        """DB-name -> layout for every node carrying a ``_type_tag`` discriminator:
-        an ``Optional[DataModel]`` (one model arm + None) or a multi-arm union."""
-        return {c: ts[-1].layout for c, ts in self._tags.items() if ts[-1].node == c}
 
     def tags(self, db_col: str) -> tuple[Tag, ...]:
         """The tags a row needs set to hold ``db_col``, outermost first: one for each
@@ -1393,16 +1391,10 @@ class SignalSchema:
         Optional model changes only in the rows that hold it. The other rows keep it
         empty, so its tag alone tells whether a value is there."""
         for name in fields:
-            if any(
-                t.column in columns
-                for t in self.tags(name)
-                if name not in (t.node, t.column)
-            ):
-                raise DataChainColumnError(
-                    name,
-                    "cannot mutate a union or Optional field in the same mutate() "
-                    "call as its parent; chain two mutate() calls instead",
-                )
+            tags = self.tags(name)
+            if any(t.column in columns for t in tags if name not in (t.node, t.column)):
+                msg = "cannot mutate a union/Optional field with its parent"
+                raise DataChainColumnError(name, f"{msg}; chain two mutate() calls")
         return columns | {
             # the stored column comes first: the result takes its nullable type
             name: case((not_(self.present(name)), self.column(name)), else_=value)
@@ -1414,12 +1406,14 @@ class SignalSchema:
         """Discriminator columns stored as a number: the layout written before arm
         names, which queries over this schema cannot read."""
         legacy = []
-        for prefix in self._tagged_db_cols:
-            tag = _tag_col(prefix)
-            stored = column_types.get(tag)
-            if stored is None:
+        for col, ts in self._tags.items():
+            if ts[-1].node != col:
                 continue
-            if not issubclass(stored if isclass(stored) else type(stored), String):
+            tag = ts[-1].column
+            stored = column_types.get(tag)
+            if stored is not None and not issubclass(
+                stored if isclass(stored) else type(stored), String
+            ):
                 legacy.append(tag)
         return legacy
 
@@ -1427,7 +1421,7 @@ class SignalSchema:
     def _tag_values(self) -> list[tuple[str, list[tuple[str, str]]]]:
         """Per column under a tag: the tag columns above it, each with the value it
         has in a row where the column holds a value."""
-        cols: list[str] = self.db_signals() if self._tagged_db_cols else []  # type: ignore[assignment]
+        cols: list[str] = self.db_signals() if self._tags else []  # type: ignore[assignment]
         return [
             (
                 col,
@@ -1473,17 +1467,13 @@ class SignalSchema:
         union is atomic, so group_by/select must carry all its columns, not one arm."""
         if not self._tags:
             return None
-        candidates = [ColumnMeta.to_db_name(col)]
-        if "." in col:
-            parts = col.split(".")
-            candidates.extend(
-                DEFAULT_DELIMITER.join(parts[:i]) for i in range(1, len(parts))
-            )
-        for db in candidates:
-            for t in self.tags(db):
-                if t.layout.use_slots:
-                    return t.path
-        return None
+        parts = col.split(".")
+        keys = [ColumnMeta.to_db_name(col)] + [
+            DEFAULT_DELIMITER.join(parts[:i]) for i in range(1, len(parts))
+        ]
+        return next(
+            (t.path for k in keys for t in self.tags(k) if t.layout.use_slots), None
+        )
 
     def key_columns(self, name: str) -> tuple[dict[str, str], set[str]]:
         """DB columns of key ``name`` by their path below it, and the paths of its
@@ -1493,9 +1483,9 @@ class SignalSchema:
         root = self.to_db_col(name)
         columns: list[str] = self.resolve(name).db_signals()  # type: ignore[assignment]
         optional = {
-            _tag_col(prefix): prefix
-            for prefix, layout in self._tagged_db_cols.items()
-            if not layout.use_slots
+            ts[-1].column: c
+            for c, ts in self._tags.items()
+            if ts[-1].node == c and not ts[-1].layout.use_slots
         }
         return (
             {col.removeprefix(root): col for col in columns if col not in optional},
@@ -1525,68 +1515,53 @@ class SignalSchema:
     def _full_paths(
         self, path: str, delim: str, entry: tuple, at: tuple[str, ...] = ()
     ) -> list[tuple[str, ...]]:
-        """Full path tuples ``path`` names below ``at``, whose (type, children) is
-        ``entry``. It may skip a union's arm name, unless its next part names an arm."""
+        """Full path tuples ``path`` names below ``at`` (may skip union arm names)."""
         node, tree = entry[0], entry[1] or {}
         if path in tree:
             return [(*at, path)]
-        head, sep, rest = path.partition(delim)
-        if sep and head in tree and (delim == "." or not rest.startswith("_")):
-            steps = [(head, rest)]
-        elif sep and delim != ".":
+        if delim == ".":
+            h, sep, tail = path.partition(".")
+            steps = [(h, tail)] if sep and h in tree else []
+        else:
             steps = [
                 (k, path.removeprefix(k + delim))
                 for k in tree
                 if path.startswith(k + delim)
             ]
-        else:
-            steps = []
-        if (
-            not steps
-            and (layout := union_layout(node)) is not None
-            and layout.use_slots
-        ):
+        if not steps and (ly := union_layout(node)) and ly.use_slots:
             steps = [(arm, path) for arm in tree if arm != TYPE_TAG_FIELD]
         return [
-            full
+            p
             for k, tail in steps
-            for full in self._full_paths(tail, delim, tree[k], (*at, k))
+            for p in self._full_paths(tail, delim, tree[k], (*at, k))
         ]
 
-    def _resolve_path(self, path: str, delim: str) -> tuple[str, ...] | None:
-        if path in self.tree:
-            return (path,)
-        if delim not in path:
+    def resolve_arm_path(self, path: str, *, _delim: str = ".") -> str | None:
+        """Full dotted path for a readable one, e.g. ``block.name`` ->
+        ``block.Text.name``; None when it names nothing, raises on ambiguity."""
+        if _delim not in path or path in self.tree:
             return None
-        found = self._full_paths(path, delim, (None, self.tree))
+        found = self._full_paths(path, _delim, (None, self.tree))
         if len(found) > 1:
             names = ", ".join(".".join(p) for p in found)
             raise SignalResolvingError(
                 [path], f"is ambiguous across union arms: {names}"
             )
-        return found[0] if found else None
-
-    def resolve_arm_path(self, path: str) -> str | None:
-        """Full dotted path for a readable one, e.g. ``block.name`` ->
-        ``block.Text.name`` (arms are stored under their type name). None when it
-        names nothing; raises on a field several arms have."""
-        found = self._resolve_path(path, ".") if "." in path else None
-        return ".".join(found) if found else None
+        return ".".join(found[0]) if found else None
 
     def to_db_col(self, name: str) -> str:
-        """Readable signal/arm path or DB column -> DB column name, e.g.
-        ``block.name`` or ``block__name`` -> ``block__Text__name``."""
+        """Readable path or DB column -> DB column name (arm-qualified)."""
         delim = "." if "." in name else DEFAULT_DELIMITER
-        if (found := self._resolve_path(name, delim)) is not None:
-            return ColumnMeta.to_db_name(DEFAULT_DELIMITER.join(found))
-        return ColumnMeta.to_db_name(name)
+        return ColumnMeta.to_db_name(self.resolve_arm_path(name, _delim=delim) or name)
 
     def multiarm_root_error(self, name: str) -> "DataChainColumnError | None":
         """Error for referencing a signal that has no single column — a multi-arm
         union or an Optional model — by its root name; None if ``name`` is fine."""
-        layout = self._tagged_db_cols.get(self.to_db_col(name))
-        if layout is None:
+        db = self.to_db_col(name)
+        ts = self.tags(db)
+        if not ts or ts[-1].node != db:
             return None
+        layout = ts[-1].layout
         if layout.use_slots:
             hint = (
                 "a multi-arm Union signal has no single column; reference "
@@ -1668,22 +1643,18 @@ class SignalSchema:
         NULL, so the persisted schema stays nullable and None round-trips."""
         return (py_type | None) if nullable else py_type  # type: ignore[return-value]
 
-    @staticmethod
-    def _expr_references_nullable(expr: "ColumnExpr") -> bool:
+    def _expr_nullable(self, expr: "ColumnExpr", target: str = "") -> bool:
+        """Whether ``expr`` can evaluate to NULL (when writing ``target``, non-Optional
+        columns under ``target``'s tags are non-NULL whenever ``target`` is held)."""
+        target_tags = set(self.tags(target)) if target else set()
         return any(
-            isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
-            for node in iterate(expr)
-        )
-
-    def _nullable_only_with(self, expr: "ColumnExpr", target: str) -> bool:
-        """Whether every nullable column in ``expr`` is non-NULL whenever ``target``
-        is held: not ``Optional`` itself, and under a subset of ``target``'s tags."""
-        target_tags = set(self.tags(target))
-        return bool(target_tags) and all(
-            not unwrap_optional(self.get_column_type(node.name))[1]
-            and set(self.tags(node.name)) <= target_tags
-            for node in iterate(expr)
-            if isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
+            not (
+                target_tags
+                and not unwrap_optional(self.get_column_type(n.name))[1]
+                and set(self.tags(n.name)) <= target_tags
+            )
+            for n in iterate(expr)
+            if isinstance(n, Column) and getattr(n.type, "dc_nullable", False)
         )
 
     def group_by(
@@ -1758,7 +1729,6 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
-            enriched = None
 
             if C.is_nested(name):
                 try:
@@ -1792,18 +1762,13 @@ class SignalSchema:
                 enriched = self.enrich_expr_types(value)
                 new_values[name] = self._optionalize(
                     sql_to_python(enriched),
-                    self._expr_references_nullable(enriched),
+                    self._expr_nullable(enriched, name if C.is_nested(name) else ""),
                 )
             else:
                 new_values[name] = value
 
             if C.is_nested(name):
-                widened = (
-                    enriched is not None
-                    and unwrap_optional(new_values[name])[0] == current_type
-                    and self._nullable_only_with(enriched, name)
-                )
-                if current_type != new_values[name] and not widened:
+                if current_type != new_values[name]:
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"
