@@ -65,6 +65,14 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
     def url(self) -> str:
         return _file_url(self)
 
+    def close(self) -> None:
+        # the SDK releases a response only on garbage collection
+        try:
+            super().close()
+        finally:
+            self._exit_stack.close()
+            self.response = None
+
     def _take_size(self) -> None:
         """The size a full, unencoded response announces."""
         if getattr(self.response, "status_code", None) != 200:
@@ -113,6 +121,12 @@ class PinnedHfFileSystem(HfFileSystem):
             return super().resolve_path(path)
         uri = replace(parse_hf_uri(f"hf://{path}"), revision=revision).to_uri()
         return super().resolve_path(uri, revision=revision)
+
+    def get_file(self, rpath: str, *args: Any, **kwargs: Any) -> None:
+        # the path carries the revision too, for fsspec's generic copy
+        if (revision := kwargs.get("revision")) is not None:
+            rpath = self.resolve_path(rpath, revision=revision).unresolve()
+        return super().get_file(rpath, *args, **kwargs)
 
     def _open(
         self,
