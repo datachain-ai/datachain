@@ -6,6 +6,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import MAXYEAR, MINYEAR, UTC, date, datetime
@@ -14,8 +15,7 @@ from types import MappingProxyType
 import sqlalchemy as sa
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.elements import Label, literal
-from sqlalchemy.sql.expression import case
+from sqlalchemy.sql.elements import Label
 from sqlalchemy.sql.functions import func
 
 from datachain import json
@@ -56,7 +56,7 @@ sqlite_dialect = sqlite.dialect(paramstyle="named")
 
 setup_is_complete: bool = False
 
-dot = literal(".")
+_number_text = threading.local()
 
 MAX_INT64 = 2**64 - 1
 
@@ -233,9 +233,19 @@ def sqlite_path_name(path: str) -> str:
     return path.rpartition("/")[2]
 
 
-def sqlite_path_file_stem(path: str | float) -> str | None:
+def sqlite_number_text(number: float) -> str:
+    """SQLite's text form of a number (its REAL format varies by SQLite version)."""
+    if isinstance(number, int):
+        return str(number)
+    conn = getattr(_number_text, "conn", None)
+    if conn is None:
+        conn = _number_text.conn = sqlite3.connect(":memory:")
+    return conn.execute("SELECT CAST(? AS TEXT)", (number,)).fetchone()[0]
+
+
+def sqlite_path_file_stem(path: str | float) -> str:
     if isinstance(path, (int, float)):
-        return None  # SQL takes the stem of SQLite's text form of a number
+        path = sqlite_number_text(path)
     name = path.rpartition("/")[2]
     stem, sep, _ = name.rpartition(".")
     return (stem if sep else name).rstrip(".")
@@ -491,11 +501,7 @@ def path_name(path):
 
 
 def path_file_stem(path):
-    # The callback is NULL for a number: its stem is SQLite's text form up to the dot.
-    number_stem = func.substr(path, 1, func.instr(path.concat(dot), dot) - 1)
-    return func.coalesce(
-        func.dc_path_file_stem(path), case((path.is_not(None), number_stem))
-    )
+    return func.dc_path_file_stem(path)
 
 
 def path_file_ext(path):
