@@ -144,7 +144,7 @@ class Cache:  # noqa: PLW1641
                 tmp_info,
                 callback=cb,
                 version_id=file.version,
-                expected_size=file.size if file.size > 0 else None,  # as listed
+                expected_size=size if size > 0 else None,  # as listed or looked up
             )
             oid = file.get_hash()
             self.odb.add(tmp_info, odb_fs, oid, hardlink=True)

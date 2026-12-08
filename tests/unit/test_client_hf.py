@@ -1228,11 +1228,12 @@ def test_anon_translates_to_token_false_and_credentials_detected():
     assert fs_override.sync_fs.token is False
 
 
-def test_stream_file_close_releases_the_response(client, hub):
+@pytest.mark.parametrize("count,data", [(-1, b"newer!"), (1, b"n")])
+def test_stream_file_close_releases_the_response(client, hub, count, data):
     with client.fs.sync_fs.open(
         "datasets/org/repo@main/a.txt", "rb", block_size=0
     ) as f:
-        assert f.read() == b"newer!"
+        assert f.read(count) == data
     assert hub.closed == [200]
 
 
@@ -1293,8 +1294,8 @@ def test_cache_fill_of_a_branch_file_reads_past_a_stale_size(client, hub):
         assert stream.read() == b"newer!"
 
 
-# an unknown size, and no Content-Length: nothing to compare
-@pytest.mark.parametrize("length,size", [("8", 8), ("8", -1), (None, 8)])
+# an unlisted size is looked up before the download
+@pytest.mark.parametrize("length,size", [("8", 8), ("8", -1), (None, 8), (None, -1)])
 def test_download_truncated_stream_raises_and_does_not_cache(client, hub, length, size):
     hub.commit(OLD, {"a.txt": b"01234567"})
     headers = {"Content-Length": length} if length else {}
@@ -1558,3 +1559,13 @@ def test_hf_filesystem_is_pickleable(catalog):
     restored = pickle.loads(pickle.dumps(fs))  # noqa: S301
     assert type(restored) is type(fs)
     assert restored.storage_options == fs.storage_options
+
+
+def test_fs_get_file_reads_the_file_at_its_revision(client, hub, tmp_path):
+    hub.commit(OLD, {"x": b"old"})
+    hub.commit(NEW, {"x/y": b"new"}, "main")  # x is a folder on main
+    dst = tmp_path / "x"
+
+    client.fs.sync_fs.get_file("datasets/org/repo/x", str(dst), revision=OLD)
+
+    assert dst.read_bytes() == b"old"
