@@ -186,6 +186,8 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
             )
         ):
             self._resolved_url = final
+        if r.status_code == 200:  # the whole file: the range was ignored
+            return r.content[start:end]
         return r.content
 
 

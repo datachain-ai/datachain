@@ -1528,6 +1528,12 @@ def test_a_cdn_url_failing_on_first_reuse_is_never_cached_again(ranged, hub, err
     ]
 
 
+def test_a_range_answered_with_the_whole_file_reads_only_the_range(ranged, hub):
+    client, file = ranged
+    hub.cdn_errors = [None, 200, 200]
+    assert _read(client, file, 3) == [b"0123", b"4567", b"89ab"]
+
+
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 410, 503])
 def test_an_expired_cdn_url_is_refreshed_once(ranged, hub, status):
     client, file = ranged
