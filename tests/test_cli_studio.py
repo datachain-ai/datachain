@@ -1367,7 +1367,7 @@ def test_studio_rm_dataset(studio_token):
 
 @pytest.mark.parametrize(
     "status, label",
-    [("FAILED", "Error"), ("CANCELED", "Error"), ("COMPLETED", "Message")],
+    [("FAILED", "Error"), ("CANCELED", "Error"), ("COMPLETED", "Note")],
     ids=["failed", "canceled", "completed"],
 )
 def test_studio_pipeline_status_labels_the_message_by_status(

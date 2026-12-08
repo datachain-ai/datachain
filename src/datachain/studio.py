@@ -1119,7 +1119,7 @@ def get_pipeline_status(name: str, team_name: str | None):
     print(f"Progress: {completed}/{total} jobs completed")
 
     if data.get("error_message"):
-        label = "Error" if data.get("status") in ("FAILED", "CANCELED") else "Message"
+        label = "Error" if data.get("status") in ("FAILED", "CANCELED") else "Note"
         print(f"{label}: {data.get('error_message')}")
 
     # Display job runs
