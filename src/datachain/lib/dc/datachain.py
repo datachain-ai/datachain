@@ -2068,14 +2068,12 @@ class DataChain:
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """``kwargs`` with arm paths arm-qualified in names and ``C()`` values."""
         schema = self.signals_schema
-        resolved_kwargs = {schema.to_db_col(name): e for name, e in kwargs.items()}
-        for col_name, expr in resolved_kwargs.items():
-            if (
-                isinstance(expr, Column)
-                and (resolved := schema.resolve_arm_path(expr.name)) is not None
-            ):
-                resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
-        return resolved_kwargs
+        return {
+            schema.to_db_col(name): (
+                Column(schema.to_db_col(e.name)) if isinstance(e, Column) else e
+            )
+            for name, e in kwargs.items()
+        }
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
         protected: dict[str, set[str]] = {}

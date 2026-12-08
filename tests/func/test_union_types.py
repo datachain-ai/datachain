@@ -684,6 +684,49 @@ def test_mutate_expr_on_optional_model_field(test_session):
         chain.mutate(foo__a=C("other.a") + 1)
 
 
+def test_mutate_rejects_overlapping_parent_and_field(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        v=[1, "x"],
+        w=["y", 2],
+        output={"id": int, "v": int | str, "w": int | str},
+        session=test_session,
+    )
+    for call in (
+        lambda: chain.mutate(v=C("w"), v__int=5),
+        lambda: chain.mutate(v__int=5, v=C("w")),
+    ):
+        with pytest.raises(DataChainColumnError, match="same mutate"):
+            call()
+    assert chain.mutate(v=C("w")).mutate(v__int=5).order_by("id").to_values("v") == [
+        "y",
+        5,
+    ]
+
+
+def test_union_signal_with_trailing_underscore(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        file_=[_Foo(a=1, b="x"), _Bar(x=2.5)],
+        output={"id": int, "file_": _Foo | _Bar},
+        session=test_session,
+    )
+    assert chain.filter(C("file_.a") == 1).to_values("id") == [1]
+    assert chain.mutate(file___a=9).order_by("id").to_values("file_") == [
+        _Foo(a=9, b="x"),
+        _Bar(x=2.5),
+    ]
+    roundtrip = dc.read_records(
+        chain.order_by("id").to_records(),
+        schema={"id": int, "file_": _Foo | _Bar},
+        session=test_session,
+    )
+    assert roundtrip.order_by("id").to_values("file_") == [
+        _Foo(a=1, b="x"),
+        _Bar(x=2.5),
+    ]
+
+
 def test_group_by_nested_optional_model_keeps_outer_tag(test_session):
     class _Inner(DataModel):
         x: int = 0

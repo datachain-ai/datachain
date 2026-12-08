@@ -516,11 +516,8 @@ class Func(Function):  # noqa: PLW1641
             return col.get_column(signals_schema, table=table)
 
         if isinstance(col, str) and not string_as_literal:
-            if (
-                signals_schema is not None
-                and (resolved := signals_schema.resolve_arm_path(col)) is not None
-            ):
-                col = ColumnMeta.to_db_name(resolved)
+            if signals_schema is not None:
+                col = signals_schema.to_db_col(col)
             column_sql_type = (
                 python_to_sql(signals_schema.get_column_type(col))
                 if signals_schema
