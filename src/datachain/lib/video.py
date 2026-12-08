@@ -154,20 +154,9 @@ def _video_info(
                     file.path,
                     "unable to extract metadata from video file",
                 )
-                fps = _video_fps(video_stream)
-                duration = _video_duration(container, video_stream)
-
-                width = int(video_stream.width or 0)
-                height = int(video_stream.height or 0)
-                # 90/270 rotation swaps the display dimensions, as get_np() does.
-                if include_rotation and _video_stream_rotation(
-                    container, video_stream
-                ) in (90, 270):
-                    width, height = height, width
-                frames = _stream_frames(container, video_stream, fps)
-
-                format_name = container.format.name or ""
-                codec_name = video_stream.codec_context.name or ""
+                return _stream_video_info(
+                    container, video_stream, include_rotation=include_rotation
+                )
     except FileError:
         raise
     except Exception as exc:
@@ -175,14 +164,27 @@ def _video_info(
             "unable to extract metadata from video file", file.source, file.path
         ) from exc
 
+
+def _stream_video_info(
+    container, video_stream, *, include_rotation: bool = False
+) -> Video:
+    fps = _video_fps(video_stream)
+    width = int(video_stream.width or 0)
+    height = int(video_stream.height or 0)
+    rotation = (
+        _video_stream_rotation(container, video_stream) if include_rotation else 0
+    )
+    # 90/270 rotation swaps the display dimensions, as get_np() does.
+    if rotation in (90, 270):
+        width, height = height, width
     return Video(
         width=width,
         height=height,
         fps=fps,
-        duration=duration,
-        frames=frames,
-        format=format_name,
-        codec=codec_name,
+        duration=_video_duration(container, video_stream),
+        frames=_stream_frames(container, video_stream, fps),
+        format=container.format.name or "",
+        codec=video_stream.codec_context.name or "",
     )
 
 
@@ -434,16 +436,10 @@ def _frames_block_size(
     """Small blocks for a short window from mid-file, where read-ahead is wasted."""
     if start == 0 or video.size <= 0:
         return None
-    file_id = video.get_hash()
-    if not any(
-        (file_id, video_stream_index, r) in video._video_info_cache
-        for r in (True, False)
-    ):
+    info = video._cached_stream_info(video_stream_index)
+    if info is None:
         return PARTIAL_READ_BLOCK_SIZE
-    try:
-        frames = video._get_stream_info(video_stream_index=video_stream_index).frames
-    except FileError:
-        return None
+    frames = info.frames
     if _needs_default_blocks(video, start, frames if end is None else end, frames):
         return None
     return PARTIAL_READ_BLOCK_SIZE
@@ -503,8 +499,11 @@ def _read_video_frames(
                 video.path,
                 "unable to read video frames",
             )
-            fps = _video_fps(video_stream)
-            frames = _stream_frames(input_container, video_stream, fps)
+            info = video._cached_stream_info(video_stream_index)
+            if info is None:
+                info = _stream_video_info(input_container, video_stream)
+                video._cache_stream_info(video_stream_index, info)
+            fps, frames = info.fps, info.frames
             if end is None:
                 end = frames
                 _validate_frame_end(start, end)

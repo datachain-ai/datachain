@@ -1461,24 +1461,39 @@ class VideoFile(File):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._video_info_cache: dict[tuple[str, int, bool], Any] = {}
+        # (file identity, {(stream index, with rotation): Video})
+        self._video_info_cache: tuple[str, dict[tuple[int, bool], Video]] | None = None
+
+    def _stream_info_cache(self) -> dict[tuple[int, bool], "Video"]:
+        file_id = self.get_hash()
+        if self._video_info_cache is None or self._video_info_cache[0] != file_id:
+            self._video_info_cache = (file_id, {})
+        return self._video_info_cache[1]
+
+    def _cached_stream_info(
+        self, video_stream_index: int = 0, *, rotation: bool = False
+    ) -> "Video | None":
+        cache = self._stream_info_cache()
+        info = cache.get((video_stream_index, True))
+        if info is None and not rotation:
+            info = cache.get((video_stream_index, False))
+        return info
+
+    def _cache_stream_info(self, video_stream_index: int, info: "Video") -> None:
+        self._stream_info_cache()[(video_stream_index, False)] = info
 
     def _get_stream_info(
         self, video_stream_index: int = 0, *, rotation: bool = False
     ) -> "Video":
-        from .video import _video_info
+        info = self._cached_stream_info(video_stream_index, rotation=rotation)
+        if info is None:
+            from .video import _video_info
 
-        file_id = self.get_hash()
-        if not rotation:
-            full = self._video_info_cache.get((file_id, video_stream_index, True))
-            if full is not None:
-                return full
-        key = (file_id, video_stream_index, rotation)
-        if key not in self._video_info_cache:
-            self._video_info_cache[key] = _video_info(
+            info = _video_info(
                 self, video_stream_index=video_stream_index, include_rotation=rotation
             )
-        return self._video_info_cache[key]
+            self._stream_info_cache()[(video_stream_index, rotation)] = info
+        return info
 
     def get_info(self, video_stream_index: int = 0) -> "Video":
         """

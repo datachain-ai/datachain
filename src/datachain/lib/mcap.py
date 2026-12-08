@@ -75,7 +75,20 @@ def _reader(stream, decoder_factories=()):
     return make_reader(stream, decoder_factories=decoder_factories)
 
 
+class _LargeSummaryError(Exception):
+    pass
+
+
+class _NoRangeSupportError(Exception):
+    pass
+
+
 def _read_summary(stream):
+    """Summary from exact ranges: the magic, the footer, then the summary section.
+
+    Raises `_LargeSummaryError` for a summary section over `PARTIAL_READ_BLOCK_SIZE`
+    and `_NoRangeSupportError` when the stream can't read the footer range.
+    """
     from mcap.data_stream import ReadDataStream
     from mcap.exceptions import McapError
     from mcap.reader import (
@@ -94,14 +107,19 @@ def _read_summary(stream):
     read_magic(ReadDataStream(io.BytesIO(magic), calculate_crc=False))
 
     tail_size = FOOTER_SIZE + MAGIC_SIZE
-    stream.seek(-tail_size, io.SEEK_END)
-    footer_pos = stream.tell()
-    tail = stream.read(tail_size)
+    try:
+        stream.seek(-tail_size, io.SEEK_END)
+        footer_pos = stream.tell()
+        tail = stream.read(tail_size)
+    except ValueError as exc:  # fsspec's HTTPFile when the server ignores ranges
+        raise _NoRangeSupportError from exc
     footer = next(StreamReader(io.BytesIO(tail), skip_magic=True).records, None)
     if not isinstance(footer, Footer):
         raise McapError(f"expected footer at end of MCAP file, found {type(footer)}")
     if footer.summary_start == 0:
         return None
+    if footer_pos - footer.summary_start > PARTIAL_READ_BLOCK_SIZE:
+        raise _LargeSummaryError
 
     stream.seek(footer.summary_start, io.SEEK_SET)
     summary_bytes = stream.read(footer_pos - footer.summary_start)
@@ -114,8 +132,7 @@ class McapFile(File):
     def summary(self, topics: str | Sequence[str] | None = None) -> McapSummary:
         """Read the summary section only, optionally counting just `topics`."""
         topics = _topic_list(topics)
-        with self._open_read(block_size=0, cache=False) as f:
-            s = _read_summary(f)
+        s = self._read_summary()
         st = s and s.statistics
         if st is None or (st.channel_count, st.schema_count) != (
             len(s.channels),
@@ -141,6 +158,17 @@ class McapFile(File):
             end=end,
             duration=(end - start) / 1e9,
         )
+
+    def _read_summary(self):
+        try:
+            with self._open_read(block_size=0, cache=False) as f:
+                return _read_summary(f)
+        except _LargeSummaryError:
+            with self._open_read(block_size=PARTIAL_READ_BLOCK_SIZE, cache=False) as f:
+                return _reader(f).get_summary()
+        except _NoRangeSupportError:
+            with self._open_read(cache=False) as f:
+                return _reader(io.BytesIO(f.read())).get_summary()
 
     def messages(
         self,

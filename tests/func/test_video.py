@@ -1448,25 +1448,15 @@ def test_get_frame_reopens_with_default_blocks_when_seek_lands_after_start(
     ]
 
 
-@pytest.mark.parametrize("metadata_error", [False, True])
-def test_get_frames_uses_default_blocks_without_frame_count(
-    video_file, mocker, metadata_error
-):
+def test_get_frames_uses_default_blocks_without_frame_count(video_file, mocker):
     video = video_file.as_video_file()
     info = video.get_info()
     expected = [frame.get_np() for frame in video.get_frames(100, 102)]
-    if metadata_error:
-        mocker.patch.object(
-            VideoFile,
-            "_get_stream_info",
-            side_effect=FileError("metadata unavailable", video.source, video.path),
-        )
-    else:
-        mocker.patch.object(
-            VideoFile,
-            "_get_stream_info",
-            return_value=info.model_copy(update={"frames": 0}),
-        )
+    mocker.patch.object(
+        VideoFile,
+        "_cached_stream_info",
+        return_value=info.model_copy(update={"frames": 0}),
+    )
     open_spy = mocker.spy(VideoFile, "open")
 
     frames = list(video.get_frames(100, 102))
@@ -1634,3 +1624,40 @@ def test_video_file_cache_keyed_by_identity(video_file, mpegts_video):
 
     orig.source, orig.path = other.source, other.path
     assert orig.get_frame(24).timestamp == pytest.approx(1.0)
+
+
+def test_repeated_long_windows_reuse_timing_from_first_open(video_file, av_open_spy):
+    video = video_file.as_video_file().model_copy(update={"size": 10**12})
+
+    for start in (10, 20, 30):
+        frames = list(video.get_frames(start, start + 150))
+        assert [frame.frame for frame in frames] == list(range(start, start + 150))
+
+    assert av_open_spy.opens == 4
+
+
+def test_video_copies_do_not_fill_the_original_cache(video_file):
+    from copy import deepcopy
+
+    template = video_file.as_video_file()
+    template.get_frame(10)
+    before = deepcopy(template.__dict__["_video_info_cache"])
+    data = template.read_bytes()
+
+    copies = []
+    for i in range(3):
+        uploaded = File.upload(data, f"copy{i}.mp4")
+        copies.append(
+            template.model_copy(
+                update={
+                    "path": uploaded.path,
+                    "etag": uploaded.etag,
+                    "last_modified": uploaded.last_modified,
+                }
+            )
+        )
+    for copied in copies:
+        assert copied.get_info().frames == 300
+        assert copied.get_frame(10).timestamp == pytest.approx(10 / 30)
+
+    assert template.__dict__["_video_info_cache"] == before

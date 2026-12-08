@@ -2,9 +2,11 @@ import io
 
 import pytest
 from mcap.exceptions import McapError
+from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
 
 import datachain as dc
+from datachain.cache import Cache
 from datachain.lib.file import FileError
 from datachain.lib.mcap import McapFile, McapSlice, _read_summary
 from datachain.lib.tar import process_tar
@@ -317,7 +319,7 @@ def test_read_mcap_summary_does_not_populate_cache(
 ):
     ctc = cloud_test_catalog
     (ctc.src / cloud_prefix / "ep.mcap").write_bytes(mcap_bytes())
-    download_spy = mocker.spy(ctc.session.catalog.cache, "download")
+    download_spy = mocker.spy(Cache, "download")
     chain = dc.read_mcap(
         f"{ctc.src_uri}/{cloud_prefix}",
         session=ctc.session,
@@ -339,7 +341,6 @@ def test_mcap_summary_reads_exact_magic_footer_and_summary_ranges(
 ):
     from fsspec.spec import AbstractBufferedFile
     from mcap.reader import FOOTER_SIZE, MAGIC_SIZE
-    from mcap.writer import CompressionType
 
     buf = io.BytesIO()
     w = McapWriter(buf, chunk_size=64 * 1024, compression=CompressionType.NONE)
@@ -395,3 +396,48 @@ def test_read_summary_without_summary_section_or_footer():
     data[footer] = 0x05
     with pytest.raises(McapError):
         _read_summary(io.BytesIO(bytes(data)))
+
+
+def payload_mcap_bytes(payload: bytes = b"", schema_data: bytes = b"") -> bytes:
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=1024, compression=CompressionType.NONE)
+    w.start()
+    ch = w.register_channel("/a", "raw", w.register_schema("A", "raw", schema_data))
+    w.add_message(ch, log_time=T0, data=payload, publish_time=T0)
+    w.finish()
+    return buf.getvalue()
+
+
+def test_read_mcap_from_http_server_without_range_support(
+    http_server_without_ranges, tmp_path, test_session
+):
+    data = payload_mcap_bytes(b"p" * 6 * 1024 * 1024)
+    assert len(data) > 6 * 1024 * 1024
+    (tmp_path / "big.mcap").write_bytes(data)
+
+    chain = dc.read_mcap(f"{http_server_without_ranges}/big.mcap", session=test_session)
+    [(mcap, summary)] = chain.to_list("mcap", "summary")
+
+    assert summary.messages == 1
+    assert mcap.summary("/a").messages == 1
+
+
+def test_summary_with_large_schema_keeps_one_copy_in_memory(tmp_dir, test_session):
+    import tracemalloc
+
+    schema_size = 8 * 1024 * 1024
+    (tmp_dir / "schema.mcap").write_bytes(
+        payload_mcap_bytes(schema_data=bytes(schema_size))
+    )
+    (file,) = dc.read_storage(tmp_dir.as_uri(), session=test_session).to_values("file")
+    mcap = as_mcap(file)
+
+    tracemalloc.start()
+    try:
+        summary = mcap.summary()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert summary.messages == 1
+    assert peak < 1.5 * schema_size
