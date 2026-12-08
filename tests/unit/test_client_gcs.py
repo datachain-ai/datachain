@@ -463,6 +463,22 @@ def test_checked_read_of_a_version_the_server_does_not_answer_for(
 
 
 @pytest.mark.parametrize(
+    "etag,changed", [('"e1"', False), ('"other"', True), (None, True), ("", True)]
+)
+def test_checked_read_of_a_response_of_no_generation_takes_only_the_listed_etag(
+    stub_client, monkeypatch, etag, changed
+):
+    monkeypatch.setitem(_MEDIA_HEADERS, "x-goog-generation", None)
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", etag)
+
+    if not changed:
+        assert stub_client.read_checked(_STUB_FILE) == _GZIPPED
+        return
+    with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
+        stub_client.read_checked(_STUB_FILE)
+
+
+@pytest.mark.parametrize(
     "etag,checked",
     [
         ('"e1"', True),

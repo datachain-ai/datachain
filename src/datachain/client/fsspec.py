@@ -98,13 +98,21 @@ class _CheckedFile(AbstractBufferedFile):
         self.loc = loc
 
     def __reduce__(self):
+        from datachain.lib.file import File
+
         reopen = self._client._checked_file
         cache_type = self.cache.name if self.cache else "none"
         # the file as listed, which tells how responses are checked, and the
         # version the stream reads on from
-        listed = self._file.model_copy(update={"version": self._listed_version})
-        args = listed, cache_type, self.blocksize, self.loc, self._file.version
-        return reopen, args
+        f = self._file
+        listed = File(
+            source=f.source,
+            path=f.path,
+            size=f.size,
+            etag=f.etag,
+            version=self._listed_version,
+        )
+        return reopen, (listed, cache_type, self.blocksize, self.loc, f.version)
 
     def _fetch_range(self, start: int, end: int) -> bytes:
         data = sync(self.fs.loop, self._fetch, start, end)
@@ -641,11 +649,9 @@ class Client(ABC):
                 f"{asked} (status {status}, Content-Range {content_range!r}, "
                 f"Content-Length {content_length!r}, version {version!r})"
             )
-        if not self._is_pinned(file) and etag != file.etag:
-            raise self._changed(
-                file,
-                f"etag was {self.format_etag(file.etag)}, now {self.format_etag(etag)}",
-            )
+        if not self._is_pinned(file) or not version:
+            # a response that doesn't name the version is the file's by its etag
+            self._check_etag(file, etag)
         if sized and size != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
         data = await read()
@@ -815,6 +821,13 @@ class Client(ABC):
 
         if change:
             raise self._changed(file, change)
+
+    def _check_etag(self, file: "File", etag: str) -> None:
+        """Fail unless ``etag``, the strong etag of a response, is the listed one."""
+        if not etag or etag != file.etag:
+            was = self.format_etag(file.etag)
+            now = self.format_etag(etag) if etag else "unknown (no strong etag)"
+            raise self._changed(file, f"etag was {was}, now {now}")
 
     def _is_pinned(self, file: "File") -> bool:
         return bool(

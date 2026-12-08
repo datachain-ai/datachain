@@ -1,6 +1,7 @@
 import io
 import pickle
 import random
+import threading
 from datetime import UTC, datetime
 
 import aiohttp
@@ -8,10 +9,12 @@ import pytest
 from botocore.exceptions import ClientError
 from fsspec.asyn import sync
 from fsspec.caching import caches
+from fsspec.callbacks import Callback
 from PIL import Image
 from s3fs import S3FileSystem
 
 from datachain.lib.dc import lerobot
+from datachain.lib.file import File
 
 TREE = {"cat": "meow", "empty": "", "dogs": {"dog1": "woof"}}
 BLOCK = 16 * 1024
@@ -644,12 +647,13 @@ def test_s3_read_of_an_empty_etag_heads_past_s3fs_listings(
         assert [request[0] for request in requests] == ["GET", "HEAD"]
 
 
-def _ignoring_versions(monkeypatch, dropped):
-    """Answers a GET of a version with the current object, without ``dropped``."""
+def _ignoring_versions(monkeypatch, dropped, request="get_object"):
+    """Answers a ``request`` of a version with the current object, without
+    ``dropped``."""
     call_s3 = S3FileSystem._call_s3
 
     async def s3(self, method, *args, **kwargs):
-        if method != "get_object" or "VersionId" not in kwargs:
+        if method != request or "VersionId" not in kwargs:
             return await call_s3(self, method, *args, **kwargs)
         kwargs.pop("VersionId")
         response = await call_s3(self, method, *args, **kwargs)
@@ -725,6 +729,80 @@ def test_s3_open_file_of_a_listed_version_fails_on_a_range_naming_none(
         copy.seek(3 * BLOCK)
         with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
             copy.read(1)
+
+
+@s3_only
+@pinned_only
+@pytest.mark.parametrize("changed", [False, True])
+def test_s3_pinned_read_of_a_response_naming_no_version_takes_only_the_listed_etag(
+    cloud_type, version_aware, client, listed, monkeypatch, changed
+):
+    file = listed("cat", etag="")
+    if changed:
+        client.fs.pipe_file(file.get_fs_path(), b"MEOW")
+    _ignoring_versions(monkeypatch, ["VersionId", "ETag"])
+
+    for read in [_stream_read, lambda f: f.read_bytes(), lambda f: f.read_bytes(2)]:
+        with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
+            read(file)
+
+
+@s3_only
+@pinned_only
+@pytest.mark.parametrize("changed", [False, True])
+def test_s3_read_of_no_bytes_takes_a_head_naming_no_version_by_the_listed_etag(
+    cloud_type, version_aware, client, listed, monkeypatch, changed
+):
+    file = listed("cat")
+    if changed:
+        client.fs.pipe_file(file.get_fs_path(), b"MEOW")
+    _ignoring_versions(monkeypatch, ["VersionId"], "head_object")
+
+    if not changed:
+        assert file.read_bytes(0) == b""
+        return
+    with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
+        file.read_bytes(0)
+
+
+@s3_only
+@pytest.mark.parametrize("pinned", [True, False])
+def test_s3_read_with_a_local_expiry_check_is_left_to_s3fs(
+    cloud_type, version_aware, client, listed, requests, monkeypatch, pinned
+):
+    file = listed("cat", pinned=pinned)
+    monkeypatch.setattr(client.fs, "local_expiry_check", True)
+
+    for read in [_stream_read, *(read for read, _, _ in READS)]:
+        requests.clear()
+        read(file)
+        assert requests[0][0] == "HEAD"
+
+
+class _LockedCallback(Callback):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+
+@s3_only
+@pinned_only
+def test_s3_pickled_open_file_keeps_only_what_reads_it(
+    cloud_type, version_aware, cloud_test_catalog, client, listed
+):
+    class Local(File):
+        pass
+
+    file = Local(**listed("cat", pinned=False).model_dump())
+    file._set_stream(cloud_test_catalog.catalog, download_cb=_LockedCallback())
+
+    with client._open_remote(file, 2) as stream:
+        assert stream.read(1) == b"m"
+        copy = pickle.loads(pickle.dumps(stream))  # noqa: S301
+    client.fs.pipe_file(file.get_fs_path(), b"MEOW")
+
+    with copy:
+        assert copy.read() == b"eow"
 
 
 @s3_only

@@ -582,13 +582,14 @@ class ClientS3(RangeListedClient):
     async def _checked_fetch(self, file: File, sized: bool):
         fs = self.fs
         pinned = self._is_pinned(file)
-        # the listed etag is sent as ``IfMatch``: not one that is missing or weak,
-        # and not to a store that s3fs is told to keep the header from
-        if not pinned and (not file.etag or '"' in file.etag or fs.local_expiry_check):
+        # the listed etag is sent as ``IfMatch``: not one that is missing or weak
+        if not pinned and (not file.etag or '"' in file.etag):
             return None
         # a condition or range of the caller's is for the requests of s3fs
         conditions = _CONDITIONS & {*fs.s3_additional_kwargs, *fs.req_kw}
-        if conditions or (file.version and not fs.version_aware):
+        if conditions or fs.local_expiry_check:
+            return None
+        if file.version and not fs.version_aware:
             return None
         bucket, key, version = fs.split_path(file.get_fs_path())
         version = _coalesce_version_id(file.version or None, version)
@@ -618,13 +619,9 @@ class ClientS3(RangeListedClient):
                     raw = resp.get("ETag", "")
                     etag = raw.strip('"')
                     strong = bool(etag) and not raw.startswith("W/")
-                    reads_version = self._is_pinned(file)
-                    if reads_version and found != file.version:
-                        # a response that doesn't name the version is checked by
-                        # the listed etag; a HEAD of the version can't tell where
-                        # this body is from
-                        self._check_etag(file, etag if strong else "")
-                    elif not reads_version and not strong:
+                    # a HEAD checks a response of no strong etag, but not for a
+                    # pinned file: a HEAD of its version can't tell where it's from
+                    if not self._is_pinned(file) and not strong:
 
                         async def read_then_head() -> bytes:
                             # the HEAD needs the connection the body holds until
@@ -673,26 +670,21 @@ class ClientS3(RangeListedClient):
         if sized and found and self.fs.version_aware and not file.version:
             file.version = found
 
-    def _check_etag(self, file: File, etag: str) -> None:
-        if etag != file.etag:
-            was = self.format_etag(file.etag)
-            now = self.format_etag(etag) if etag else "unknown (no strong etag)"
-            raise self._changed(file, f"etag was {was}, now {now}")
-
     async def _head_unchanged(
         self, file: File, sized: bool, bucket: str, key: str, request: dict
     ) -> str | None:
         """The version a HEAD finds the file at, as listed."""
         # s3fs would answer out of the listings it keeps
         info = await self.fs._call_s3("head_object", Bucket=bucket, Key=key, **request)
-        found = info.get("VersionId")
-        if found and request.get("VersionId", found) != found:
+        found, asked = info.get("VersionId"), request.get("VersionId")
+        if found and asked and found != asked:
             raise OSError(
                 f"{file.source}/{file.path}: unexpected response to a HEAD "
                 f"(version {found!r})"
             )
-        if "IfMatch" in request:
-            self._check_etag(file, info.get("ETag", "").strip('"'))
+        if "IfMatch" in request or (asked and not found):
+            etag = info.get("ETag", "")
+            self._check_etag(file, "" if etag.startswith("W/") else etag.strip('"'))
         if sized and (size := info.get("ContentLength")) != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
         return found
