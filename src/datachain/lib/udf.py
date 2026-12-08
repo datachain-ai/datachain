@@ -1067,7 +1067,12 @@ class Mapper(UDFBase):
 
         def _results(progress) -> Iterator[tuple]:
             for id_, *udf_args in inputs:
-                result = udf_args[0] if threaded else call(id_, *udf_args)
+                if threaded:
+                    result = udf_args[0]
+                elif batch_columns is None:
+                    result = self.process(*udf_args)
+                else:
+                    result = call(id_, *udf_args)
                 if batch_columns is None:
                     row = (*output_row(result), id_)
                     progress.add(1)
@@ -1447,7 +1452,10 @@ class Generator(UDFBase):
             _Progress(processed_cb) as progress,
         ):
             for row_id, *row in prepared_inputs:
-                yield row_id, _process_row(row_id, row)
+                part = _process_row(row_id, row)
+                del row
+                yield row_id, part
+                del part
                 progress.add(1)
 
 
@@ -1520,5 +1528,7 @@ class Aggregator(UDFBase):
         ):
             for (input_id, size), *udf_args in partitions:
                 output = _output(udf_args[0] if threaded else self.process(*udf_args))
+                del udf_args
                 processed_cb.relative_update(size)
                 yield input_id, output
+                del output

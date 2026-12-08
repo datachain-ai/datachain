@@ -27,25 +27,6 @@ def try_scandir(path):
         pass
 
 
-def _link_new(src: str, dst: str) -> None:
-    """Publish complete `src` at `dst` atomically, keeping an existing `dst`."""
-    try:
-        os.link(src, dst)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        if exc.errno == errno.EXDEV:
-            raise
-        # No hardlinks: a rename is atomic and only ever swaps in identical bytes.
-        if os.path.exists(dst):
-            return
-        try:
-            os.replace(src, dst)
-        except OSError:
-            if not os.path.isfile(dst):
-                raise
-
-
 def get_temp_cache(
     tmp_dir: str,
     prefix: str | None = None,
@@ -138,7 +119,9 @@ class Cache:  # noqa: PLW1641
     async def download(
         self, file: "File", client: "Client", callback: Callback | None = None
     ) -> None:
+        file = file.model_copy()
         from_path = file.get_fs_path()
+        path = self.odb.oid_to_path(file.get_hash())
         odb_fs = self.odb.fs
         tmp_info = odb_fs.join(self.odb.tmp_dir, tmp_fname())  # type: ignore[arg-type]
         size = file.size
@@ -157,40 +140,52 @@ class Cache:  # noqa: PLW1641
             tqdm_cls=tqdm,
             size=size,
         )
-        oid = file.get_hash()
-        published = False
         try:
             await client.get_file(
                 from_path, tmp_info, callback=cb, version_id=file.version
             )
-            self._publish(tmp_info, oid)
-            published = True
+            self._publish(tmp_info, path)
         finally:
             try:
                 if not callback:
                     cb.close()
                 remove(tmp_info)
             finally:
-                if published:
-                    self.odb.protect(self.odb.oid_to_path(oid))
+                # Any object at `path` is complete, whoever published it.
+                self.odb.protect(path)
 
-    def _publish(self, tmp_path: str, oid: str) -> None:
-        # Never write into an existing object: a concurrent writer may have won.
-        path = self.odb.oid_to_path(oid)
+    def _publish(self, tmp_path: str, path: str) -> None:
         shard = os.path.dirname(path)
         if not os.path.isdir(shard):
             self.odb.makedirs(shard)
         try:
-            _link_new(tmp_path, path)
+            self._place(tmp_path, path)
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise
             staged = os.path.join(shard, tmp_fname())
             try:
                 shutil.copyfile(tmp_path, staged)
-                _link_new(staged, path)
+                self._place(staged, path)
             finally:
                 remove(staged)
+
+    def _place(self, src: str, dst: str) -> None:
+        """Publish complete `src` at `dst` atomically; never replace an object."""
+        try:
+            os.link(src, dst)
+            return
+        except FileExistsError:
+            return
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                raise
+        from filelock import FileLock
+
+        # No hardlinks: serialize the existence check and the rename.
+        with FileLock(os.path.join(self.cache_dir, ".publish.lock")):
+            if not os.path.exists(dst):
+                os.replace(src, dst)
 
     def store_data(self, file: "File", contents: bytes) -> None:
         self.odb.add_bytes(file.get_hash(), contents)

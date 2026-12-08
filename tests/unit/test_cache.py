@@ -465,3 +465,75 @@ def test_download_protects_object_when_temp_cleanup_fails(cache, monkeypatch):
 
     assert cache.contains(file)
     assert cache.odb.is_protected(cache.get_path(file))
+
+
+def test_download_without_hardlinks_never_replaces_a_published_object(
+    cache, monkeypatch
+):
+    file = File(source="s3://bucket", path="no-etag.bin", size=4)
+    _patch_links(monkeypatch, cache, "no-hardlinks")
+    real_replace = os.replace
+    other_done = threading.Event()
+    others: list[threading.Thread] = []
+    seen_by_other: list[tuple[int, bytes]] = []
+
+    def other_writer():
+        client = _FakeDownloadClient(cache, {file.get_fs_path(): b"other"}, delay=0)
+        asyncio.run(cache.download(file, client))
+        path = cache.odb.oid_to_path(file.get_hash())
+        seen_by_other.append((os.stat(path).st_ino, Path(path).read_bytes()))
+        other_done.set()
+
+    def replace_racing_other_writer(src, dst):
+        if not others:
+            others.append(threading.Thread(target=other_writer))
+            others[0].start()
+            other_done.wait(0.5)
+        real_replace(src, dst)
+
+    monkeypatch.setattr("datachain.cache.os.replace", replace_racing_other_writer)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"ours"}, delay=0)
+    asyncio.run(cache.download(file, client))
+    others[0].join(3)
+
+    path = cache.get_path(file)
+    assert seen_by_other == [(os.stat(path).st_ino, Path(path).read_bytes())]
+    assert cache.odb.is_protected(path)
+
+
+def test_download_protects_staged_object_when_staging_cleanup_fails(cache, monkeypatch):
+    file = File(source="s3://bucket", path="staged.bin", etag="e1", size=6)
+    _patch_links(monkeypatch, cache, "cross-volume")
+    shard = os.path.dirname(cache.odb.oid_to_path(file.get_hash()))
+
+    def remove_except_staged(path):
+        if os.path.dirname(path) == shard:
+            raise PermissionError(errno.EACCES, "staged file is busy", path)
+        remove(path)
+
+    monkeypatch.setattr("datachain.cache.remove", remove_except_staged)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"staged"}, delay=0)
+    with pytest.raises(PermissionError, match="busy"):
+        asyncio.run(cache.download(file, client))
+
+    assert Path(cache.get_path(file)).read_bytes() == b"staged"
+    assert cache.odb.is_protected(cache.get_path(file))
+
+
+def test_download_snapshots_file_before_fetching_size(cache):
+    file = File(source="s3://bucket", path="old.bin", etag="e1", size=-1)
+    old = file.model_copy()
+
+    class Client:
+        async def get_size(self, f):
+            f.path, f.etag = "new.bin", "e2"
+            return 3
+
+        async def get_file(self, src, dst, callback, version_id=None):
+            Path(dst).write_bytes(b"new" if src.endswith("new.bin") else b"old")  # noqa: ASYNC240
+
+    os.makedirs(cache.tmp_dir)
+    asyncio.run(cache.download(file, Client()))
+
+    assert Path(cache.get_path(old)).read_bytes() == b"old"
+    assert not cache.contains(File(source="s3://bucket", path="new.bin", etag="e2"))

@@ -1,8 +1,11 @@
+import gc
 import io
 import pickle
 import tarfile
 import threading
 import time
+import weakref
+from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -1167,3 +1170,54 @@ def test_unthreaded_gen_streams_each_output_before_the_next(test_session):
     for row in part:
         taken.append(row)  # noqa: PERF402
     assert taken == [(1,), (-1,)]
+
+
+class _Payload(float):
+    pass
+
+
+def _bounded_outputs_udf(kind, threads, live_counts):
+    alive: weakref.WeakSet = weakref.WeakSet()
+    last_started = threading.Event()
+
+    def make(x):
+        payload = _Payload(x)
+        alive.add(payload)
+        gc.collect()
+        live_counts.append(len(alive))
+        if x == 1:
+            assert last_started.wait(3)
+        if x == 2:
+            last_started.set()
+        return payload
+
+    class Gen(Generator):
+        def process(self, x):
+            yield make(x)
+
+    class Agg(udf_module.Aggregator):
+        def process(self, x):
+            yield make(x[0])
+
+    cls, func = (Generator, Gen()) if kind == "gen" else (udf_module.Aggregator, Agg())
+    udf = cls._create(
+        get_sign(func=func, output={"y": float}), SignalSchema({"x": int})
+    )
+    udf._threads = threads
+    return udf
+
+
+@pytest.mark.parametrize("kind", ["gen", "agg"])
+def test_threaded_outputs_are_dropped_once_consumed(test_session, kind):
+    threads, live_counts = 2, []
+    udf = _bounded_outputs_udf(kind, threads, live_counts)
+    if kind == "gen":
+        rows = iter([(i, i) for i in range(3)])
+        outputs = udf.run(["sys__id", "x"], rows, test_session.catalog, False)
+    else:
+        batches = iter([[(i,)] for i in range(3)])
+        outputs = udf.run(["x"], batches, test_session.catalog, False)
+    for _, part in outputs:
+        deque(part, maxlen=0)
+    assert len(live_counts) == 3
+    assert max(live_counts) <= threads
