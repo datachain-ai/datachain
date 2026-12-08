@@ -681,8 +681,34 @@ def test_mutate_expr_on_optional_model_field(test_session):
         11,
         None,
     ]
-    with pytest.raises(ValueError, match="Altering nested column type"):
-        chain.mutate(foo__a=C("other.a") + 1)
+    assert chain.mutate(foo__b=func.string.replace("foo.b", "o", "O")).order_by(
+        "id"
+    ).to_values("foo.b") == ["Old", None]
+    for bad in (
+        lambda: chain.mutate(foo__a=C("other.a") + 1),
+        lambda: chain.mutate(foo__a=C("other.a")),
+        lambda: chain.mutate(foo__b=func.string.replace("other.b", "o", "O")),
+    ):
+        with pytest.raises(ValueError, match="Altering nested column type"):
+            bad()
+
+    u = dc.read_values(
+        id=[1, 2],
+        v=["hello", 42],
+        output={"id": int, "v": str | int},
+        session=test_session,
+    )
+    assert u.mutate(v__str=func.string.replace("v.str", "h", "H")).order_by(
+        "id"
+    ).to_values("v") == ["Hello", 42]
+
+    grouped = dc.read_values(
+        id=[1, 2, 3],
+        v=[_Foo(a=1), _Bar(x=2.0), _Bar(x=3.0)],
+        output={"id": int, "v": _Foo | _Bar},
+        session=test_session,
+    ).group_by(n=func.count(), partition_by=C("v.a"))
+    assert len(grouped.to_records()) == 3
 
 
 def test_mutate_rejects_overlapping_parent_and_field(test_session):

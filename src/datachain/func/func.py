@@ -50,7 +50,9 @@ def _referenced_column_names(expr: Any) -> list[str]:
     return names
 
 
-def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> bool:
+def _source_is_nullable(
+    col: ColT, signals_schema: "SignalSchema | None", target: str = ""
+) -> bool:
     """True when ``col`` resolves to a column that may hold NULL — a leaf under an
     ``Optional[DataModel]`` or an ``Optional[basic]`` column, a nullable ``Func``
     operand, or a ``ColumnExpr`` referencing a nullable column (so nullability
@@ -58,18 +60,14 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
     if signals_schema is None:
         return False
     if isinstance(col, Func):
-        return col.is_nullable_result(signals_schema)
+        return col.is_nullable_result(signals_schema, target=target)
     if not isinstance(col, str):
         # ColumnExpr operand: nullable if any referenced column is.
         return any(
-            _source_is_nullable(name, signals_schema)
+            _source_is_nullable(name, signals_schema, target)
             for name in _referenced_column_names(col)
         )
-    db_col = signals_schema.to_db_col(col)
-    if signals_schema.enclosing_type_tag(db_col) is not None:
-        return True
-    _, is_optional = unwrap_optional(signals_schema.get_column_type(db_col))
-    return is_optional
+    return signals_schema._col_nullable(signals_schema.to_db_col(col), target)
 
 
 class Func(Function):  # noqa: PLW1641
@@ -427,6 +425,7 @@ class Func(Function):  # noqa: PLW1641
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
+        target: str = "",
     ) -> bool:
         """Whether this func's result column may hold NULL: a result type in
         NULLABLE_SCALARS over a nullable source."""
@@ -436,7 +435,7 @@ class Func(Function):  # noqa: PLW1641
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
         return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self._db_cols
+            _source_is_nullable(c, signals_schema, target) for c in self._db_cols
         )
 
     def get_result_type(

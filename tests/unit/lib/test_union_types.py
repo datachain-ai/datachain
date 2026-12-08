@@ -562,6 +562,13 @@ def test_tags_and_paths_handle_underscores_without_splitting():
     assert s_dunder.to_db_col("a__b") == "a__b"
     assert s_dunder.db_signals(name="a") == ["a__a", "a__b"]
 
+    sub = SignalSchema({"o": Foo}).resolve("o.a")
+    assert sub.db_signals(name="o.a") == ["o__a"]
+    dotted = dc.read_records(
+        [{"a.b": Foo(a=1, b="x")}], schema={"a.b": Foo}, session=dc.Session.get()
+    )
+    assert dotted.to_values("a.b") == [Foo(a=1, b="x")]
+
 
 @pytest.mark.parametrize(
     "db_col, tag", [("v", None), ("v___type_tag", None), ("v__Foo__a", "v___type_tag")]

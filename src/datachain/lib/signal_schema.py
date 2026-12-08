@@ -1254,7 +1254,7 @@ class SignalSchema:
         prefix: tuple[str, ...] | None = None
         if name:
             if name in self.tree:
-                prefix = (name,)
+                prefix = tuple(name.split("."))
             else:
                 delim = "." if "." in name else DEFAULT_DELIMITER
                 if (full := self.resolve_arm_path(name, _delim=delim)) is None:
@@ -1467,13 +1467,12 @@ class SignalSchema:
         union is atomic, so group_by/select must carry all its columns, not one arm."""
         if not self._tags:
             return None
-        parts = col.split(".")
-        keys = [ColumnMeta.to_db_name(col)] + [
-            DEFAULT_DELIMITER.join(parts[:i]) for i in range(1, len(parts))
-        ]
-        return next(
-            (t.path for k in keys for t in self.tags(k) if t.layout.use_slots), None
-        )
+        if col not in self._tags:
+            delim = "." if "." in col else DEFAULT_DELIMITER
+            if not (found := self._full_paths(col, delim, (None, self.tree))):
+                return None
+            col = DEFAULT_DELIMITER.join(found[0])
+        return next((t.path for t in self.tags(col) if t.layout.use_slots), None)
 
     def key_columns(self, name: str) -> tuple[dict[str, str], set[str]]:
         """DB columns of key ``name`` by their path below it, and the paths of its
@@ -1518,22 +1517,26 @@ class SignalSchema:
         """Full path tuples ``path`` names below ``at`` (may skip union arm names)."""
         node, tree = entry[0], entry[1] or {}
         if path in tree:
-            return [(*at, path)]
-        if delim == ".":
-            h, sep, tail = path.partition(".")
-            steps = [(h, tail)] if sep and h in tree else []
+            return [(*at, *path.split("."))]
+        h, sep, tail = path.partition(delim)
+        if sep and h in tree and (delim == "." or not tail.startswith("_")):
+            steps = [(h, tail)]
+        elif sep:
+            steps = []
+            for k in tree:
+                n = k if delim == "." else ColumnMeta.to_db_name(k)
+                if path == n:
+                    return [(*at, *k.split("."))]
+                if path.startswith(n + delim):
+                    steps.append((k, path.removeprefix(n + delim)))
         else:
-            steps = [
-                (k, path.removeprefix(k + delim))
-                for k in tree
-                if path.startswith(k + delim)
-            ]
+            steps = []
         if not steps and (ly := union_layout(node)) and ly.use_slots:
             steps = [(arm, path) for arm in tree if arm != TYPE_TAG_FIELD]
         return [
             p
             for k, tail in steps
-            for p in self._full_paths(tail, delim, tree[k], (*at, k))
+            for p in self._full_paths(tail, delim, tree[k], (*at, *k.split(".")))
         ]
 
     def resolve_arm_path(self, path: str, *, _delim: str = ".") -> str | None:
@@ -1643,16 +1646,17 @@ class SignalSchema:
         NULL, so the persisted schema stays nullable and None round-trips."""
         return (py_type | None) if nullable else py_type  # type: ignore[return-value]
 
+    def _col_nullable(self, db_col: str, target: str = "") -> bool:
+        """Whether ``db_col`` can be NULL (in rows holding ``target``, when given)."""
+        return unwrap_optional(self.get_column_type(db_col))[1] or (
+            self.enclosing_type_tag(db_col) is not None
+            and not (target and set(self.tags(db_col)) <= set(self.tags(target)))
+        )
+
     def _expr_nullable(self, expr: "ColumnExpr", target: str = "") -> bool:
-        """Whether ``expr`` can evaluate to NULL (when writing ``target``, non-Optional
-        columns under ``target``'s tags are non-NULL whenever ``target`` is held)."""
-        target_tags = set(self.tags(target)) if target else set()
+        """Whether ``expr`` can evaluate to NULL (in rows holding ``target``)."""
         return any(
-            not (
-                target_tags
-                and not unwrap_optional(self.get_column_type(n.name))[1]
-                and set(self.tags(n.name)) <= target_tags
-            )
+            self._col_nullable(n.name, target)
             for n in iterate(expr)
             if isinstance(n, Column) and getattr(n.type, "dc_nullable", False)
         )
@@ -1701,7 +1705,6 @@ class SignalSchema:
                     f"a Union is atomic; exclude the whole signal ({root!r}), "
                     "not one of its arms",
                 )
-            signal = self.resolve_arm_path(signal) or signal
 
             matches = {
                 s for s in leaf_signals if s == signal or s.startswith(f"{signal}.")
@@ -1729,8 +1732,9 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
+            target = name if C.is_nested(name) else ""
 
-            if C.is_nested(name):
+            if target:
                 try:
                     current_type = self.get_column_type(name)
                 except SignalResolvingError as err:
@@ -1745,12 +1749,19 @@ class SignalSchema:
                 new_values[name] = self.values[value.name]
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
-                new_values[name] = self.get_column_type(value.name, with_subtree=True)
+                col_type = self.get_column_type(value.name, with_subtree=True)
+                nullable = (
+                    bool(target)
+                    and unwrap_optional(col_type)[0] in NULLABLE_SCALARS
+                    and self._col_nullable(value.name, target)
+                )
+                new_values[name] = self._optionalize(col_type, nullable)
             elif isinstance(value, Func):
                 # adding new signal with function
                 result_type = value.get_result_type(self)
                 new_values[name] = self._optionalize(
-                    result_type, value.is_nullable_result(self, result_type)
+                    result_type,
+                    value.is_nullable_result(self, result_type, target=target),
                 )
             elif isinstance(value, primitives):
                 # For primitives, store the type, not the value
@@ -1762,12 +1773,12 @@ class SignalSchema:
                 enriched = self.enrich_expr_types(value)
                 new_values[name] = self._optionalize(
                     sql_to_python(enriched),
-                    self._expr_nullable(enriched, name if C.is_nested(name) else ""),
+                    self._expr_nullable(enriched, target),
                 )
             else:
                 new_values[name] = value
 
-            if C.is_nested(name):
+            if target:
                 if current_type != new_values[name]:
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
