@@ -56,8 +56,6 @@ sqlite_dialect = sqlite.dialect(paramstyle="named")
 
 setup_is_complete: bool = False
 
-slash = literal("/")
-empty_str = literal("")
 dot = literal(".")
 
 MAX_INT64 = 2**64 - 1
@@ -189,7 +187,7 @@ def functions_exist(
 def _null_safe(fn):
     # NULL in -> NULL out, so a None from an Optional column can't crash the UDF.
     def wrapper(*args):
-        if any(a is None for a in args):
+        if None in args:
             return None
         return fn(*args)
 
@@ -235,14 +233,16 @@ def sqlite_path_name(path: str) -> str:
     return path.rpartition("/")[2]
 
 
-def sqlite_path_file_stem(path: str) -> str:
-    name = sqlite_path_name(path)
+def sqlite_path_file_stem(path: str | float) -> str | None:
+    if isinstance(path, (int, float)):
+        return None  # SQL takes the stem of SQLite's text form of a number
+    name = path.rpartition("/")[2]
     stem, sep, _ = name.rpartition(".")
     return (stem if sep else name).rstrip(".")
 
 
 def sqlite_path_file_ext(path: str) -> str:
-    _, sep, ext = sqlite_path_name(path).rpartition(".")
+    _, sep, ext = path.rpartition("/")[2].rpartition(".")
     return ext if sep else ""
 
 
@@ -403,6 +403,7 @@ def register_user_defined_sql_functions() -> None:
     def create_string_functions(conn):
         _create_function(conn, "split", 2, sqlite_string_split, deterministic=True)
         _create_function(conn, "split", 3, sqlite_string_split, deterministic=True)
+        # not null-safe-wrapped: an invalid split raises even when the index is NULL
         conn.create_function(
             "dc_split_element", 4, sqlite_split_element, deterministic=True
         )
@@ -489,20 +490,12 @@ def path_name(path):
     return func.dc_path_name(path)
 
 
-def name_file_ext_length(name):
-    expr = func.length(name) - func.length(
-        func.rtrim(name, func.replace(name, dot, empty_str))
-    )
-    return case((func.instr(name, dot) == 0, 0), else_=expr)
-
-
 def path_file_stem(path):
-    # The callback takes text; a number keeps SQLite's stem of its text form.
-    sqlite_stem = func.rtrim(
-        func.substr(path, 1, func.length(path) - name_file_ext_length(path)), dot
+    # The callback is NULL for a number: its stem is SQLite's text form up to the dot.
+    number_stem = func.substr(path, 1, func.instr(path.concat(dot), dot) - 1)
+    return func.coalesce(
+        func.dc_path_file_stem(path), case((path.is_not(None), number_stem))
     )
-    is_number = func.typeof(path).in_(["integer", "real"])
-    return case((is_number, sqlite_stem), else_=func.dc_path_file_stem(path))
 
 
 def path_file_ext(path):

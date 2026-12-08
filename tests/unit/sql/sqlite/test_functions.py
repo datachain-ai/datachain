@@ -34,7 +34,16 @@ INDEXES = [0, 1, 2, -1, -3]
 
 @pytest.mark.parametrize(
     "path,file_stem",
-    [(123, "123"), (1.5, "1"), (b"ok.\xff", ERROR), (b"", ERROR), (b"a/b.c", ERROR)],
+    [
+        (123, "123"),
+        (-7, "-7"),
+        (1.5, "1"),
+        (-0.5, "-0"),
+        (1e20, "1"),
+        (b"ok.\xff", ERROR),
+        (b"", ERROR),
+        (b"a/b.c", ERROR),
+    ],
 )
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_path_functions_of_non_text_path(sqlite_db, path, file_stem):
@@ -89,6 +98,26 @@ def test_path_functions_treat_nul_as_ordinary_character(
     assert tuple(sqlite_db.execute(query)) == ((name, file_stem, file_ext),)
 
 
+@pytest.mark.parametrize(
+    "operand,stems",
+    [
+        (lambda column: column, ["b", "z"]),
+        (pathfunc.parent, ["a", "y"]),
+        (pathfunc.file_stem, ["b", "z"]),
+    ],
+    ids=["column", "parent", "file_stem"],
+)
+def test_file_stem_evaluates_its_operand_once_per_text_row(sqlite_db, operand, stems):
+    calls = []
+    sqlite_db.db.create_function("track", 1, lambda v: calls.append(v) or v)
+    arg = operand(sa.func.track(sa.column("path")))
+    query = select(pathfunc.file_stem(pathfunc.file_stem(arg))).select_from(
+        values([("a/b.c.d",), ("x/y/z.tar.gz",)], ["path"])
+    )
+    assert [r[0] for r in sqlite_db.execute(query)] == stems
+    assert len(calls) == 2
+
+
 def python_split_element(value, sep, maxsplit, idx):
     if value is None:
         return None
@@ -100,7 +129,7 @@ def python_split_element(value, sep, maxsplit, idx):
 
 
 @pytest.mark.parametrize("literal_args", [True, False])
-@pytest.mark.parametrize("maxsplit", [None, -1, 0, 1, 2])
+@pytest.mark.parametrize("maxsplit", [None, -1, -2, 0, 1, 2])
 @pytest.mark.parametrize("sep", ["/", "::", "aa", "é"])
 def test_get_element_of_split_matches_python(sqlite_db, sep, maxsplit, literal_args):
     def arg(value, empty):
@@ -192,6 +221,9 @@ def test_get_element_of_split_keeps_arguments_bound(sqlalchemy_connection):
         ((b"a/b", b"/"), 5),
         ((b"a/b", b"/", 1), None),
         (("a/b", b"/"), 0),
+        (("a/b", 123), 0),
+        (("a/b", "/", 1.5), 0),
+        (("a/b", "/", "1"), 0),
     ],
 )
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
@@ -213,9 +245,20 @@ def test_get_element_of_split_raises_as_split_does(sqlite_db, split_args, idx):
         (("a/b", "/"), None),
         (("a/b", "/", 1), None),
         ((None, ""), None),
+        ((None, "/"), "bad"),
+        ((None, "/"), 1.5),
     ],
 )
 def test_get_element_of_split_null_argument(sqlite_db, split_args, idx):
     value, *args = split_args
     expr = array.get_element(string.split(sa.literal(value), *args), idx)
     assert tuple(sqlite_db.execute(sa.select(expr))) == ((None,),)
+
+
+@pytest.mark.parametrize("idx", [1.5, "0", b"0"])
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_get_element_of_split_with_non_integer_index_raises(sqlite_db, idx):
+    split = string.split(sa.literal("a/b"), "/")
+    for arr in (split, sa.literal('["a", "b"]')):
+        with pytest.raises(ERROR):
+            sqlite_db.execute(sa.select(array.get_element(arr, idx))).fetchall()
