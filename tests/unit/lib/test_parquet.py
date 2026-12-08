@@ -189,7 +189,7 @@ def test_read_parquet_reused_for_different_column_selections(
     assert arrow_reads == [["a"], ["c"], ["a", "b", "c"]]
 
 
-def test_read_parquet_reuses_cached_full_read_before_projecting(
+def test_read_parquet_projects_deterministically_after_full_read(
     rows_parquet, test_session, arrow_reads
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
@@ -200,10 +200,41 @@ def test_read_parquet_reuses_cached_full_read_before_projecting(
         (1, 10, 400),
     ]
     assert chain.to_values("a") == [3, 2, 1, 1]
+    assert chain.to_values("a") == [3, 2, 1, 1]
     assert chain.filter(C("b") > 10).count() == 2
-    assert arrow_reads == [["a", "b", "c"]]
+    assert arrow_reads == [["a", "b", "c"], ["a"], ["b"]]
     assert chain.settings(ephemeral=True).to_values("a") == [3, 2, 1, 1]
-    assert arrow_reads == [["a", "b", "c"], ["a"]]
+    assert arrow_reads == [["a", "b", "c"], ["a"], ["b"], ["a"]]
+
+
+def test_read_parquet_full_read_does_not_invalidate_narrow_map_checkpoint(
+    rows_parquet, test_session, arrow_reads
+):
+    calls = 0
+
+    def slow(a: int) -> int:
+        nonlocal calls
+        calls += 1
+        return a + 1
+
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    mapped = chain.select("a", "b").map(x=slow)
+    assert mapped.to_values("x") == [4, 3, 2, 2]
+    assert calls == 4
+    assert len(chain.to_list()) == 4
+    assert mapped.to_values("x") == [4, 3, 2, 2]
+    assert calls == 4
+    assert arrow_reads == [["a", "b"], ["a", "b", "c"]]
+
+
+def test_read_parquet_mutate_after_select_reuses_narrow_checkpoint(
+    rows_parquet, test_session, arrow_reads
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    mutated = chain.select("a").mutate(c=C("a") + 1)
+    assert mutated.to_list("a", "c") == [(3, 4), (2, 3), (1, 2), (1, 2)]
+    assert mutated.filter(C("c") > 2).to_list("a", "c") == [(3, 4), (2, 3)]
+    assert arrow_reads == [["a"]]
 
 
 def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
@@ -284,6 +315,36 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
         format="json"
     ).to_values("c") == [100, 200]
     assert arrow_reads == [["a", "b"], ["c"]]
+
+
+@pytest.mark.parametrize("preview_first", [True, False])
+def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
+    tmp_dir, test_session, preview_first
+):
+    path = tmp_dir / "rows.csv"
+    path.write_text("a,b\n1,10\n2,20\n3,30\n")
+    uri = path.as_uri()
+
+    preview = dc.read_csv(uri, nrows=1, session=test_session)
+    full = dc.read_csv(uri, source=False, session=test_session)
+    full_with_source = dc.read_csv(uri, source=True, session=test_session)
+
+    p_preview = preview._query.steps[-1].udf.inner.project({"a"})
+    p_full = full._query.steps[-1].udf.inner.project({"a"})
+    p_full_src = full_with_source._query.steps[-1].udf.inner.project({"a"})
+    assert p_preview is not None
+    assert p_full is not None
+    assert p_full_src is not None
+    for include_body in (True, False):
+        assert p_preview.hash(include_body) != p_full.hash(include_body)
+        assert p_full.hash(include_body) == p_full_src.hash(include_body)
+
+    if preview_first:
+        assert preview.to_values("a") == [1]
+        assert full.to_values("a") == [1, 2, 3]
+    else:
+        assert full.to_values("a") == [1, 2, 3]
+        assert preview.to_values("a") == [1]
 
 
 @pytest.mark.parametrize(
@@ -451,6 +512,34 @@ def test_read_csv_and_json_project_selected_columns(tmp_dir, test_session, arrow
             [1, 1],
             ["a", "b"],
             id="select_then_order_by_dropped_column",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("a").mutate(c=C("a") + 1).filter(C("c") > 2).to_list("a", "c")
+            ),
+            [(3, 4), (2, 3)],
+            ["a"],
+            id="select_then_mutate_then_filter",
+        ),
+        pytest.param(
+            lambda c: (
+                c.select("a")
+                .mutate(x=sqlalchemy.literal_column("a + 1", type_=Int64()))
+                .to_values("x")
+            ),
+            [4, 3, 2, 2],
+            ["a"],
+            id="select_then_mutate_literal_column",
+        ),
+        pytest.param(
+            lambda c: (
+                c.setup(b=lambda: 100)
+                .gen(lambda a, b: [(a + b,)], params=["a", "b"], output={"d": int})
+                .to_values("d")
+            ),
+            [103, 102, 101, 101],
+            ["a"],
+            id="gen_with_setup_matching_column",
         ),
         pytest.param(
             lambda c: sorted(c._query.group_by([func.avg("b")], ["a"])),
@@ -1144,3 +1233,56 @@ def test_projected_read_has_its_own_pending_parts(rows_parquet, test_session):
     projected = reader.project({"a"})
     assert projected._parts is not reader._parts
     assert projected._parts_lock is not reader._parts_lock
+
+
+def test_row_generator_used_columns_includes_delta_key(test_session):
+    dc.read_values(id=[1, 2], a=[10, 20], session=test_session).save("delta_src")
+    chain = dc.read_dataset(
+        "delta_src",
+        delta=True,
+        delta_on="id",
+        delta_result_on="id",
+        session=test_session,
+    ).gen(lambda a: [(1, a + 1)], params=["a"], output={"id": int, "d": int})
+    assert chain._query.steps[-1].used_columns() == {"a", "id"}
+
+
+def test_read_parquet_pushes_no_filter_beside_one_on_sys(
+    rows_parquet, test_session, arrow_rows
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    first = chain.filter(C("sys.id") <= 2).filter(C("a") < 3)
+
+    # the first two rows read, then a < 3: as if no filter were pushed
+    assert first.to_values("a") == [2]
+    assert arrow_rows == [4]
+
+
+def test_read_parquet_reads_a_file_without_the_filter_column_unfiltered(
+    tmp_dir, test_session, arrow_rows
+):
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False), ("a", pa.int64())])
+    (tmp_dir / "d").mkdir()
+    pq.write_table(
+        pa.table({"x": [0, 1], "a": [1, 2]}, schema=schema), tmp_dir / "d/a.parquet"
+    )
+    pq.write_table(pa.table({"a": [3, 4]}), tmp_dir / "d/b.parquet")
+    chain = dc.read_parquet((tmp_dir / "d").as_uri(), session=test_session)
+
+    chain.filter(C("x") == 0).to_values("a")
+
+    # a file without `x` reads it as NULLs, which the warehouse may store as 0
+    assert sorted(arrow_rows) == [1, 2]
+
+
+def test_read_parquet_filters_a_hive_partition_column(tmp_dir, test_session):
+    for year, a in ((2024, 1), (2025, 2)):
+        (tmp_dir / "p" / f"year={year}").mkdir(parents=True)
+        pq.write_table(
+            pa.table({"a": [a]}), tmp_dir / "p" / f"year={year}" / "x.parquet"
+        )
+    chain = dc.read_parquet(
+        (tmp_dir / "p").as_uri(), partitioning="hive", session=test_session
+    )
+
+    assert chain.filter(C("year") == 2025).to_values("a") == [2]

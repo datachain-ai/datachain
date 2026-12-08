@@ -3880,6 +3880,59 @@ def test_read_json_narrowed_keeps_the_rows_a_full_read_keeps(
     assert chain.to_values("jsonl.id") == [1]
 
 
+@pytest.mark.parametrize(
+    "order,expected",
+    [
+        (("ints", "strings"), ([1], [2])),
+        (("strings", "ints"), ([2], [1])),
+    ],
+)
+def test_read_json_narrowed_same_model_name_different_schemas(
+    tmp_dir, test_session, order, expected
+):
+    data_path = tmp_dir / "data.jsonl"
+    data_path.write_text('{"id":1,"v":42}\n{"id":2,"v":"text"}\n')
+    samples = {
+        "ints": tmp_dir / "ints.jsonl",
+        "strings": tmp_dir / "strings.jsonl",
+    }
+    samples["ints"].write_text('{"id":0,"v":1}\n')
+    samples["strings"].write_text('{"id":0,"v":"sample"}\n')
+
+    projected = {}
+    results = []
+    for key in order:
+        chain = dc.read_json(
+            data_path.as_uri(),
+            schema_from=samples[key].as_uri(),
+            format="jsonl",
+            model_name="Record",
+            session=test_session,
+        )
+        udf = chain._query.steps[-1].udf.inner.project({"jsonl__id"})
+        assert udf is not None
+        projected[key] = udf
+        results.append(chain.to_values("jsonl.id"))
+
+    assert tuple(results) == expected
+    for include_body in (True, False):
+        assert projected["ints"].hash(include_body) != projected["strings"].hash(
+            include_body
+        )
+
+    repeat = dc.read_json(
+        data_path.as_uri(),
+        schema_from=samples[order[0]].as_uri(),
+        format="jsonl",
+        model_name="Record",
+        session=test_session,
+    )
+    repeat_udf = repeat._query.steps[-1].udf.inner.project({"jsonl__id"})
+    assert repeat_udf is not None
+    for include_body in (True, False):
+        assert repeat_udf.hash(include_body) == projected[order[0]].hash(include_body)
+
+
 def test_read_parquet_columns_are_part_of_the_step(abc_parquet, test_session):
     def read(column):
         return dc.read_parquet(

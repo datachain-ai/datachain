@@ -24,7 +24,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from fsspec.implementations.local import LocalFileSystem
 from pyarrow._csv import ParseOptions
-from pyarrow.dataset import CsvFileFormat, Dataset, ParquetFileFormat, dataset
+from pyarrow.dataset import (
+    CsvFileFormat,
+    Dataset,
+    ParquetFileFormat,
+    dataset,
+    get_partition_keys,
+)
 from pyarrow.fs import FileInfo, FileType, FSSpecHandler, PyFileSystem
 
 from datachain import json
@@ -1193,10 +1199,10 @@ class ArrowGenerator(Generator):
             self._parts.clear()
 
     def hash(self, include_body: bool = True) -> str:
-        # The read schema, columns and pushed filter decide what is read, so reads
-        # that differ only in them must not reuse each other's results.
+        # The read schema, columns, row limit and pushed filter decide what is
+        # read, so reads that differ in them must not reuse each other's results.
         schema = self.input_schema.to_string() if self.input_schema else ""
-        read = schema + json.dumps(self.columns) + self.filter_hash
+        read = schema + json.dumps([self.columns, self.nrows]) + self.filter_hash
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
 
     def project(
@@ -1344,6 +1350,8 @@ class ArrowGenerator(Generator):
             fragment = ParquetFileFormat().make_fragment(
                 file.get_fs_path(), filesystem=fs
             )
+            if not self._holds(fragment.physical_schema.names):
+                return list(range(fragment.num_row_groups))
             subset = fragment.subset(self.filter, schema=self.input_schema)
             return [group.id for group in subset.row_groups]
 
@@ -1457,14 +1465,24 @@ class ArrowGenerator(Generator):
             return ds.scan_batches(self.filter, **kw)
         if self.filter is not None and self.nrows is None:
             if not isinstance(ds, _LanceDataset):
-                return filter_batches(ds, self.filter, self.filter_columns, **kw)
-            # an absent column reads as NULL, which the warehouse may store as a default
-            if set(self.filter_columns) <= set(ds._physical_schema.names):
+                if self._has_columns(ds):
+                    return filter_batches(ds, self.filter, self.filter_columns, **kw)
+            elif self._holds(ds._physical_schema.names):
                 columns = kw.get("columns") or ds.schema.names
                 return ds.filtered_batches(
                     self.filter, self.filter_columns, columns, kw["batch_size"]
                 )
         return read_batches(ds, self.nrows, **kw)
+
+    def _has_columns(self, ds: Dataset) -> bool:
+        fragment = next(ds.get_fragments())
+        partition = get_partition_keys(fragment.partition_expression)
+        return self._holds([*fragment.physical_schema.names, *partition])
+
+    def _holds(self, names: Iterable[str]) -> bool:
+        """Whether a file holds the filter's columns: Arrow reads an absent one
+        as NULLs, which the warehouse may store as a default."""
+        return set(names).issuperset(self.filter_columns)
 
     def _source_kwargs(self) -> dict[str, Any]:
         """Return the read options that each row's source keeps."""

@@ -590,10 +590,9 @@ class UDFStep(Step, ABC):
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
     def used_columns(self) -> set[str] | None:
-        assert self.udf.inner.params is not None
         return _expr_columns(
             (
-                *self.udf.inner.params.db_signals(),
+                *self.udf.inner.read_columns(),
                 *ensure_sequence(self.partition_by or ()),
             )
         )
@@ -2539,14 +2538,12 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     for step in steps:
         if not bounded and isinstance(step, UDFSignal):
             return None
-        if bounded and not isinstance(step, SQLClause):
-            break  # a map, join or union: later steps see its rows
+        if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
+            break  # later steps sit behind a subquery boundary
         cols = step.used_columns()
         if cols is None:
             return None
-        if not bounded or isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
-            # Clauses without a subquery boundary still see columns the select dropped.
-            used |= cols
+        used |= cols
         if step.bounds_columns and not isinstance(step, SQLSelect):
             break  # later steps see this step's rows, not the read's columns
         bounded = bounded or step.bounds_columns
@@ -2558,7 +2555,11 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
     filters: list[Any] = []
     for step in steps:
         if isinstance(step, SQLFilter):
-            filters.extend(step.parse_cols(step.expressions))
+            parsed = step.parse_cols(step.expressions)
+            cols = _expr_columns(parsed)
+            if cols is None or any(c.lower().startswith("sys__") for c in cols):
+                return []  # sys values are assigned to the rows a read keeps
+            filters.extend(parsed)
         elif isinstance(step, SQLSelect):
             if not all(
                 isinstance(a, str) or (isinstance(a, ColumnClause) and not a.is_literal)
@@ -2570,20 +2571,7 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
     return filters
 
 
-def _has_udf_checkpoint(step: RowGenerator, hasher: Any) -> bool:
-    h = hasher.copy()
-    h.update(step.hash().encode("utf-8"))
-    return bool(
-        step._find_udf_checkpoint(step.session.get_or_create_job(), h.hexdigest())
-    )
-
-
-def _project_step(
-    step: Step,
-    later_steps: Sequence[Step],
-    hasher: Any,
-    checkpoints_enabled: bool,
-) -> Step:
+def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
         and step.udf.inner.projectable
@@ -2599,15 +2587,7 @@ def _project_step(
         udf = attrs.evolve(
             step.udf, inner=projected, output=projected.output.to_udf_spec()
         )
-        narrow = attrs.evolve(step, udf=udf)
-        # Keep the read this chain already ran on, so the steps after it stay cached.
-        if (
-            checkpoints_enabled
-            and not _has_udf_checkpoint(narrow, hasher)
-            and _has_udf_checkpoint(step, hasher)
-        ):
-            return step
-        return narrow
+        return attrs.evolve(step, udf=udf)
     return step
 
 
@@ -2854,9 +2834,7 @@ class DatasetQuery:
         state = QueryState(self.catalog.warehouse)
         for i, step in enumerate(query.steps):
             hash_input = _hash
-            step = _project_step(
-                step, query.steps[i + 1 :], hasher, self.checkpoints_enabled
-            )
+            step = _project_step(step, query.steps[i + 1 :])
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash
