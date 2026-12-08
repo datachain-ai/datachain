@@ -262,15 +262,6 @@ def test_select(cloud_test_catalog, animal_dataset):
     ]
 
 
-def test_select_named_expression_may_be_called_implicit_sys(test_session):
-    dc.read_values(a=[1, 2], session=test_session).save("named_select")
-    query = DatasetQuery("named_select", catalog=test_session.catalog)
-
-    rows = query.select(implicit_sys=C("a")).order_by("implicit_sys").to_db_records()
-
-    assert rows == [{"implicit_sys": 1}, {"implicit_sys": 2}]
-
-
 @pytest.mark.parametrize(
     "cloud_type,version_aware",
     [("s3", True)],

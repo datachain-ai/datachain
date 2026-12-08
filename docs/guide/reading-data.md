@@ -73,7 +73,7 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 ### Selecting and naming CSV and Parquet columns
 
-If your chain uses only some columns, for example after `select()` or `group_by()`, DataChain reads less. Parquet reads only those columns. CSV and JSON read the whole file but store only those columns.
+Parquet reads only the columns your chain needs. CSV and JSON still read the whole file, but DataChain writes only the needed columns to its database.
 
 All columns are read when:
 

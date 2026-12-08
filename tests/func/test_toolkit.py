@@ -116,3 +116,52 @@ def test_split_of_a_dataset_reads_it_in_place(test_session, monkeypatch):
     train, test = train_test_split(chain, [0.5, 0.5])
 
     assert sorted(train.to_values("x") + test.to_values("x")) == list(range(3, 10))
+
+
+@pytest.mark.parametrize("checkpoints", [True, False])
+def test_split_of_a_dataset_with_map_stays_lazy(test_session, monkeypatch, checkpoints):
+    if not checkpoints:
+        monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "True")
+    n = 12
+    dc.read_values(x=list(range(n)), session=test_session).save("mapped_nums")
+    calls = 0
+
+    def slow(x: int) -> int:
+        nonlocal calls
+        calls += 1
+        return x * 10
+
+    chain = dc.read_dataset("mapped_nums", session=test_session).map(y=slow)
+    before = sorted(
+        dc.read_dataset("mapped_nums", session=test_session).to_list("x", "sys.id")
+    )
+    monkeypatch.setattr(dc.DataChain, "persist", Mock(side_effect=AssertionError))
+
+    train, test = train_test_split(chain, [0.5, 0.5])
+    assert calls == 0
+
+    train_rows = train.to_list("x", "y", "sys.id")
+    test_rows = test.to_list("x", "y", "sys.id")
+    assert calls == (n if checkpoints else 2 * n)
+    assert set(train_rows).isdisjoint(test_rows)
+    assert sorted((x, sid) for x, _, sid in train_rows + test_rows) == before
+    assert all(y == x * 10 for x, y, _ in train_rows + test_rows)
+
+
+@pytest.mark.parametrize("checkpoints", [True, False])
+def test_split_of_an_ordered_slice_preserves_sys_ids(
+    test_session, monkeypatch, checkpoints
+):
+    if not checkpoints:
+        monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "True")
+    dc.read_values(a=list(range(32)), session=test_session).save("rows")
+    sliced = (
+        dc.read_dataset("rows", session=test_session).order_by("a").offset(6).limit(4)
+    )
+    before = sorted(sliced.to_list("a", "sys.id"))
+    monkeypatch.setattr(dc.DataChain, "persist", Mock(side_effect=AssertionError))
+
+    parts = train_test_split(sliced, [0.5, 0.5])
+    after = sorted(row for part in parts for row in part.to_list("a", "sys.id"))
+
+    assert after == before
