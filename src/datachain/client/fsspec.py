@@ -590,9 +590,10 @@ class Client(ABC):
         self, file: "File", sized: bool
     ) -> Callable[[int, int | None], Awaitable[bytes | None]] | None:
         """What reads the bytes from ``start`` to ``end``, or to the last one, in
-        one checked request. ``start == end``, from a ``_CheckedFile``, checks the
-        file without reading it. ``sized`` is whether the file must be of the size
-        listed. None for a file whose requests cannot be checked."""
+        one checked request. ``sized`` is whether the file must be of the size
+        listed. None for a file whose requests cannot be checked. A client whose
+        ``_open_remote`` returns a ``_CheckedFile`` also checks the file without
+        reading it for ``start == end``."""
         raise NotImplementedError
 
     async def _checked_body(

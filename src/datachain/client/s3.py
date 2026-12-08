@@ -675,10 +675,9 @@ class ClientS3(RangeListedClient):
 
     def _check_etag(self, file: File, etag: str) -> None:
         if etag != file.etag:
-            now = self.format_etag(etag) if etag else "none"
-            raise self._changed(
-                file, f"etag was {self.format_etag(file.etag)}, now {now}"
-            )
+            was = self.format_etag(file.etag)
+            now = self.format_etag(etag) if etag else "unknown (no strong etag)"
+            raise self._changed(file, f"etag was {was}, now {now}")
 
     async def _head_unchanged(
         self, file: File, sized: bool, bucket: str, key: str, request: dict

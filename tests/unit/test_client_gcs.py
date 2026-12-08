@@ -544,7 +544,7 @@ def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(stub_client):
     ],
 )
 def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
-    monkeypatch, mocker, gcs_stub_url, tmp_path, kind, learned, checked
+    stub_client, monkeypatch, mocker, kind, learned, checked
 ):
     if not hasattr(extended_gcsfs, "BucketType"):
         pytest.skip("Legacy bucket-type cache")
@@ -558,18 +558,12 @@ def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
 
     monkeypatch.setattr(ExtendedGcsFileSystem, "_get_bucket_type", get_bucket_type)
     monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
-    config = {"endpoint_url": gcs_stub_url, "token": "anon", "skip_instance_cache": 1}
-    client = GCSClient("b", config, Cache(str(tmp_path / "c"), str(tmp_path / "t")))
-    fs = client.fs
+    fs = stub_client.fs
     if learned:
         fs._storage_layout_cache["b"] = bucket_type
     requests = mocker.spy(aiohttp.ClientSession, "_request")
 
-    try:
-        data = [client.read_checked(_STUB_FILE) for _ in range(3)]
-    finally:
-        if fs._session is not None:
-            sync(fs.loop, fs._session.close)
+    data = [stub_client.read_checked(_STUB_FILE) for _ in range(3)]
 
     assert data == [_GZIPPED if checked else None] * 3
     assert lookups == ([] if learned else ["b"])
