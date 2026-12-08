@@ -1400,6 +1400,19 @@ def test_delta_allows_changing_a_model_key_after_copying_it(test_session):
         (DeltaKey(a=1, b="x"), DeltaKey(a=2, b="y"))
     ]
 
+    single = (
+        dc.read_dataset(
+            "model_key_source",
+            delta=True,
+            delta_on="key.a",
+            delta_result_on="result_key.a",
+            session=test_session,
+        )
+        .mutate(result_key=C("key"), key=C("out"))
+        .save("model_key_single")
+    )
+    assert single.to_list("result_key.a", "key.a") == [(1, 2)]
+
 
 @pytest.mark.parametrize(
     "change,recopy",
@@ -1631,3 +1644,34 @@ def test_delta_gen_checks_source_key_before_later_copy(test_session):
             .mutate(out_id=C("id"))
             .save("delta_gen_pass_bad")
         )
+
+
+def test_delta_preexisting_result_key_keeps_basic_checks(test_session):
+    dc.read_values(a=[1, 2], b=[10, 20], session=test_session).save("preexist_src")
+    chain = dc.read_dataset(
+        "preexist_src",
+        delta=True,
+        delta_on="a",
+        delta_result_on="b",
+        session=test_session,
+    )
+
+    assert sorted(chain.mutate(b=C("a")).save("preexist_mutate").to_values("b")) == [
+        1,
+        2,
+    ]
+
+    with pytest.raises(DataChainParamsError, match="change delta key 'b'"):
+        chain.mutate(b=999)
+
+    with pytest.raises(DataChainParamsError, match="change delta key 'b'"):
+        chain.map(b=lambda a: a)
+
+    assert sorted(
+        chain.gen(lambda a: [(a,)], output={"b": int})
+        .save("preexist_gen_ok")
+        .to_values("b")
+    ) == [1, 2]
+
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        chain.gen(lambda b: [(b,)], output={"b": int}).save("preexist_gen_bad")

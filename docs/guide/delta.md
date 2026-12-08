@@ -94,7 +94,7 @@ By default, delta updates cannot be combined with the following methods:
 6. `distinct`
 7. `agg`
 8. `group_by`
-9. `mutate`, `select`, `map`, `batch_map` or `gen` that overwrites or drops delta keys
+9. `mutate`, `select`, `map`, `batch_map` or `gen` that overwrites delta keys
 
 These methods are restricted because they may produce **unexpected results** when used with delta processing. Delta runs the chain only on a subset of rows (new and changed records), while methods like `distinct`, `agg`, or `group_by` are designed to operate on the entire dataset.
 
