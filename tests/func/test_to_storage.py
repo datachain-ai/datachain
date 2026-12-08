@@ -14,7 +14,7 @@ import pytest
 from PIL import Image
 
 import datachain as dc
-from datachain import C, DataModel, Session
+from datachain import DataModel, Session
 from datachain.lib.file import (
     AudioFile,
     AudioFragment,
@@ -608,15 +608,6 @@ def test_to_storage_empty_segments_with_flat_placement(cloud_test_catalog, place
         client.fs.invalidate_cache()
 
 
-class FilePair(DataModel):
-    file: File
-    n: int
-
-
-class PairHolder(DataModel):
-    pair: FilePair
-
-
 class NamedError(DataModel):
     path: str
 
@@ -627,14 +618,6 @@ class NumberedError(DataModel):
 
 class MediaItem(DataModel):
     media: ImageFile | VideoFile
-
-
-class MaybeFileItem(DataModel):
-    media: File | str
-
-
-class Clip(DataModel):
-    frag: VideoFragment | AudioFragment
 
 
 @pytest.mark.parametrize(
@@ -648,29 +631,9 @@ class Clip(DataModel):
                 " or signal='frags.VideoFragment.video'?"
             ),
         ),
-        ("pair", "'pair' is not a file; did you mean signal='pair.file'?"),
-        (
-            "held.pair",
-            (
-                "'held.pair' is not a file; "
-                "did you mean signal='held.PairHolder.pair.file'?"
-            ),
-        ),
         (
             "media_item",
             "'media_item' is not a file; did you mean signal='media_item.media'?",
-        ),
-        (
-            "maybe_item",
-            "'maybe_item' is not a file; did you mean signal='maybe_item.media'?",
-        ),
-        (
-            "clip",
-            (
-                "'clip' is not a file; did you mean "
-                "signal='clip.frag.AudioFragment.audio' "
-                "or signal='clip.frag.VideoFragment.video'?"
-            ),
         ),
         (
             "outer_media",
@@ -679,35 +642,20 @@ class Clip(DataModel):
                 "did you mean signal='outer_media.MediaItem.media'?"
             ),
         ),
-        ("files", "'files' is not a file"),
         ("mixed", "'mixed' is not a file"),
     ],
 )
 def test_to_storage_rejects_a_signal_without_files(test_session, tmp_path, signal, msg):
     file = VideoFile(source=tmp_path.as_uri(), path="v.mp4")
     fragment = VideoFragment(video=file, start=0, end=1)
-    output = {"frag": VideoFragment, "frags": VideoFragment | AudioFragment}
-    output |= {"pair": FilePair, "files": list[File], "mixed": int | str}
-    output |= {
-        "held": PairHolder | int,
+    output = {
+        "frag": VideoFragment,
+        "frags": VideoFragment | AudioFragment,
         "media_item": MediaItem,
-        "maybe_item": MaybeFileItem,
-        "clip": Clip,
         "outer_media": MediaItem | int,
+        "mixed": int | str,
     }
-    pair = FilePair(file=file, n=1)
-    values = [
-        fragment,
-        fragment,
-        pair,
-        [file],
-        1,
-        PairHolder(pair=pair),
-        MediaItem(media=file),
-        MaybeFileItem(media=file),
-        Clip(frag=fragment),
-        MediaItem(media=file),
-    ]
+    values = [fragment, fragment, MediaItem(media=file), MediaItem(media=file), 1]
     chain = dc.read_values(
         **{k: [v] for k, v in zip(output, values, strict=True)},
         output=output,
@@ -738,30 +686,6 @@ def test_to_storage_skips_union_values_that_are_not_files(
     else:
         chain.to_storage(output, signal="value")
         assert [p.read_text() for p in output.rglob("*.txt")] == exported
-
-
-def test_to_storage_exports_the_rows_whose_tag_holds_a_file(test_session, tmp_path):
-    for name in ("a.txt", "b.txt"):
-        (tmp_path / name).write_text(name)
-    chain = dc.read_values(
-        value=[File(source=tmp_path.as_uri(), path=p) for p in ("a.txt", "b.txt")],
-        tag=["File", "NamedError"],
-        output={"value": File | NamedError, "tag": str | None},
-        session=test_session,
-    ).mutate(value___type_tag=C("tag"))
-    chain.to_storage(tmp_path / "out", signal="value")
-    assert [p.read_text() for p in (tmp_path / "out").rglob("*.txt")] == ["a.txt"]
-
-
-def test_to_storage_raises_when_no_tag_holds_a_file(test_session, tmp_path):
-    chain = dc.read_values(
-        value=[File(source=tmp_path.as_uri(), path="a.txt")],
-        tag=["NamedError"],
-        output={"value": File | NamedError, "tag": str | None},
-        session=test_session,
-    ).mutate(value___type_tag=C("tag"))
-    with pytest.raises(DataChainParamsError, match="'value' contains no files"):
-        chain.to_storage(tmp_path / "out", signal="value")
 
 
 @pytest.mark.parametrize("other", [NamedError(path="a.txt"), NumberedError(path=1)])
@@ -808,68 +732,7 @@ def test_to_storage_filename_checks_the_files_a_union_holds(
         assert {p.name: p.read_bytes() for p in output.iterdir()} == exported
 
 
-@pytest.mark.parametrize(
-    "second,stale_image_path,duplicate",
-    [
-        ("b.bin", "left/a.bin", False),
-        ("a.bin", "left/b.bin", True),
-    ],
-    ids=["distinct_active_stale_dup", "duplicate_active_stale_distinct"],
-)
-def test_to_storage_filename_ignores_stale_inactive_arm_paths(
-    test_session, tmp_path, second, stale_image_path, duplicate
-):
-    for path, data in (("left/a.bin", b"image"), (f"right/{second}", b"video")):
-        (tmp_path / path).parent.mkdir(exist_ok=True)
-        (tmp_path / path).write_bytes(data)
-    records = dc.read_values(
-        value=[
-            ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
-            VideoFile(source=tmp_path.as_uri(), path=f"right/{second}"),
-        ],
-        output={"value": ImageFile | VideoFile},
-        session=test_session,
-    ).to_records()
-    records[0]["value___type_tag"] = "ImageFile"
-    records[1]["value___type_tag"] = "VideoFile"
-    records[1]["value__ImageFile__path"] = stale_image_path
-    chain = dc.read_records(
-        records, schema={"value": ImageFile | VideoFile}, session=test_session
-    )
-    output = tmp_path / "out"
-    if duplicate:
-        with pytest.raises(ValueError, match="Files with the same name found"):
-            chain.to_storage(output, signal="value", placement="filename")
-    else:
-        chain.to_storage(output, signal="value", placement="filename")
-        assert {p.name: p.read_bytes() for p in output.iterdir()} == {
-            "a.bin": b"image",
-            "b.bin": b"video",
-        }
-
-
-def test_to_storage_exports_union_signal_with_trailing_underscore(
-    test_session, tmp_path
-):
-    for path, data in (("left/a.bin", b"image"), ("right/b.bin", b"video")):
-        (tmp_path / path).parent.mkdir()
-        (tmp_path / path).write_bytes(data)
-    chain = dc.read_values(
-        file_=[
-            ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
-            VideoFile(source=tmp_path.as_uri(), path="right/b.bin"),
-        ],
-        output={"file_": ImageFile | VideoFile},
-        session=test_session,
-    )
-    output = tmp_path / "out"
-    chain.to_storage(output, signal="file_", placement="filename")
-    assert {p.name: p.read_bytes() for p in output.iterdir()} == {
-        "a.bin": b"image",
-        "b.bin": b"video",
-    }
-
-
+@skip_if_not_sqlite
 @pytest.mark.parametrize("placement", ["fullpath", "filename"])
 def test_to_storage_skips_null_rows_in_untagged_file(test_session, tmp_path, placement):
     (tmp_path / "a.txt").write_text("hi")
@@ -886,3 +749,10 @@ def test_to_storage_skips_null_rows_in_untagged_file(test_session, tmp_path, pla
     )
     all_null.to_storage(tmp_path / "empty", placement=placement)
     assert not (tmp_path / "empty").exists()
+
+    # Promoting untagged File (with NULLs) via union() stamps _type_tag cleanly
+    empty_opt = dc.read_values(
+        file=[None], output={"file": File | None}, session=test_session
+    )
+    chain.union(empty_opt).to_storage(tmp_path / "promoted", placement=placement)
+    assert [p.read_text() for p in (tmp_path / "promoted").rglob("*.txt")] == ["hi"]

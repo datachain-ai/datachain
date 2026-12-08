@@ -3574,7 +3574,7 @@ class DataChain:
         at = [f"{name}.{arm_selector(t)}" for t in types] if len(arms) > 1 else [name]
         paths = [schema.column(f"{s}.path") for s in at]
         held = [
-            schema.present(s) if schema.tags(p.name) else p.is_not(None)
+            sqlalchemy.and_(schema.present(s), p.is_not(None))
             for s, p in zip(at, paths, strict=True)
         ]
         files = chain._evolve(query=chain._query.filter(sqlalchemy.or_(*held)))
