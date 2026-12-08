@@ -1197,7 +1197,9 @@ def test_read_parquet_reads_a_file_without_the_filter_column_unfiltered(
     assert sorted(arrow_rows) == [1, 2]
 
 
-def test_read_parquet_filters_a_hive_partition_column(tmp_dir, test_session):
+def test_read_parquet_filters_a_hive_partition_column(
+    tmp_dir, test_session, arrow_rows
+):
     for year, a in ((2024, 1), (2025, 2)):
         (tmp_dir / "p" / f"year={year}").mkdir(parents=True)
         pq.write_table(
@@ -1208,3 +1210,21 @@ def test_read_parquet_filters_a_hive_partition_column(tmp_dir, test_session):
     )
 
     assert chain.filter(C("year") == 2025).to_values("a") == [2]
+    assert sorted(arrow_rows) == [0, 1]  # 2024 read no rows
+
+
+@pytest.mark.parametrize(
+    "later,expected",
+    [
+        (lambda c: c.limit(2).filter(C("sys.id") == 2), [2]),
+        (lambda c: c.mutate(odd=C("sys.id") % 2).filter(C("odd") == 0), [1, 2]),
+    ],
+)
+def test_read_parquet_pushes_no_filter_a_later_sys_step_sees(
+    rows_parquet, test_session, arrow_rows, later, expected
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+
+    # rows a < 3 keep the sys.id they get when every row is read: 2, 3 and 4
+    assert sorted(later(chain.filter(C("a") < 3)).to_values("a")) == expected
+    assert arrow_rows == [4]

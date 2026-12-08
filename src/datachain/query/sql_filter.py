@@ -28,6 +28,9 @@ def literal(node: Any) -> Any:
         named = not isinstance(node.key, _anonymous_label)
         if node.callable or named or not _fits_type(node):
             return None
+        # SQLite reads bytes written into the SQL as text
+        if node.literal_execute and isinstance(node.value, bytes):
+            return None
         return node.value
     if isinstance(node, (True_, False_)):
         return isinstance(node, True_)

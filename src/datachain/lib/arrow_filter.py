@@ -50,7 +50,7 @@ def _filter_fields(
 def _filter_field(
     expr: Any, fields: dict[str, tuple[str, type]]
 ) -> tuple[str, type] | None:
-    if isinstance(expr, ColumnClause):
+    if isinstance(expr, ColumnClause) and expr.table is None:  # not another relation's
         return fields.get(expr.name)
     return None
 
