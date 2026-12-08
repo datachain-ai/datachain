@@ -118,6 +118,90 @@ def test_file_stem_evaluates_its_operand_once_per_text_row(sqlite_db, operand, s
     assert len(calls) == 2
 
 
+def test_file_stem_evaluates_its_operand_once_per_row(sqlite_db):
+    calls = []
+    sqlite_db.db.create_function("track", 1, lambda v: calls.append(v) or v)
+    rows = [("a/b.c",), (12,), (1.5,), (None,)]
+    query = select(pathfunc.file_stem(sa.func.track(sa.column("path")))).select_from(
+        values(rows, ["path"])
+    )
+    assert [r[0] for r in sqlite_db.execute(query)] == ["b", "12", "1", None]
+    assert len(calls) == len(rows)
+
+
+def test_file_stem_of_a_volatile_operand_uses_one_value(sqlite_db):
+    calls = []
+
+    def flip():
+        calls.append(None)
+        return None if len(calls) == 1 else "dir/a.txt"
+
+    sqlite_db.db.create_function("flip", 0, flip)
+    query = select(pathfunc.file_stem(sa.func.flip())).select_from(
+        values([(i,) for i in range(4)], ["i"])
+    )
+    assert {r[0] for r in sqlite_db.execute(query)} <= {None, "a"}
+
+
+@pytest.mark.parametrize(
+    "operand,file_stem",
+    [
+        (sa.literal(10**17) + 1, "100000000000000001"),
+        (sa.literal(10**17) * sa.literal(1.0) + 1, "1"),
+        (sa.literal(-7) - 3, "-10"),
+        (sa.literal(1e308) * 10, "Inf"),
+        (sa.literal(-1e308) * 10, "-Inf"),
+        (sa.literal(1) / 0, None),
+        (sa.text("'dir/cat.jpg'"), "cat"),
+        (sa.text("12.5"), "12"),
+        (sa.literal_column("'a.b'") + sa.literal_column("''"), "0"),
+    ],
+)
+def test_file_stem_of_computed_operand(sqlite_db, operand, file_stem):
+    assert tuple(sqlite_db.execute(select(pathfunc.file_stem(operand)))) == (
+        (file_stem,),
+    )
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        0,
+        -1,
+        2**63 - 1,
+        -(2**63),
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        1e20,
+        1e-5,
+        0.1 + 0.2,
+        1 / 3,
+        99999999999999.99,
+        999999999999999.5,
+        1234567890123456.7,
+        9.999999999999995e14,
+        1e15,
+        1e16,
+        5e-324,
+        1.7976931348623157e308,
+        float("inf"),
+        float("-inf"),
+    ],
+)
+def test_file_stem_of_number_is_stem_of_its_sqlite_text(sqlite_db, number):
+    text = sqlite_db.execute(sa.select(sa.cast(sa.literal(number), sa.Text)))
+    stem = next(iter(text))[0].partition(".")[0]
+    affinity = "REAL" if isinstance(number, float) else ""
+    sqlite_db.execute_str(f"CREATE TABLE nums (p {affinity})")
+    sqlite_db.execute_str("INSERT INTO nums VALUES (?)", (number,))
+    query = select(
+        pathfunc.file_stem(sa.literal(number)), pathfunc.file_stem(sa.column("p"))
+    ).select_from(sa.table("nums"))
+    assert tuple(sqlite_db.execute(query)) == ((stem, stem),)
+
+
 def python_split_element(value, sep, maxsplit, idx):
     if value is None:
         return None
