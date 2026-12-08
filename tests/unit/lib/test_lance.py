@@ -736,6 +736,12 @@ def test_lance_s3_and_storage_options(
     assert sorted(rl_opts(anon=False).to_values("v")) == [10, 20, 30]
     ((src, val),) = rl_opts(anon=False).filter(C("id") == 3).to_list("source", "v")
     assert (val, src.read()["v"]) == (30, 30)
+    # a merge reads the right side's table with its storage options
+    left = session_for(test_session, bad, False)
+    left.catalog.source_client_configs[ctc.src_uri] = bad
+    merged = dc.read_values(id=[3], session=left).merge(rl_opts(anon=False), on="id")
+    ((src, val),) = merged.to_list("source", "v")
+    assert (val, src.read()["v"]) == (30, 30)
     dc.read_values(id=[4], v=[40], session=s).to_lance(
         uri, mode="overwrite", storage_options=lance_opts
     )

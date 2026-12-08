@@ -583,7 +583,12 @@ def _write_lance_file(
                 ):
                     raise
                 with open(staged, "rb") as src, open(dst, "xb") as out:
-                    shutil.copyfileobj(src, out)
+                    try:
+                        shutil.copyfileobj(src, out)
+                    except BaseException:
+                        out.close()
+                        os.remove(dst)  # no partial file left behind
+                        raise
 
 
 def write_lance(
@@ -807,6 +812,7 @@ class _LanceDataset:
     ):
         self._tmp: list[Cache] = []
         self._base_reader: Any = None
+        self._readers: dict[tuple[str, ...], Any] = {}
         try:
             reader_cls = _lance_file_reader()
             self._path = _local_lance_path(file, self._tmp, metadata_only)
@@ -848,14 +854,19 @@ class _LanceDataset:
         """A reader of the physical columns `cols`."""
         if "" in cols or cols == self._physical_schema.names:
             return self._base_reader
-        escaped = [
-            ".".join(
-                f"`{p.replace('`', '``')}`"
-                for p in (c.split(".") if self._dc else (c,))
+        # one reader a column set: each one opens the file and parses its footer
+        if (reader := self._readers.get(key := tuple(cols))) is None:
+            escaped = [
+                ".".join(
+                    f"`{p.replace('`', '``')}`"
+                    for p in (c.split(".") if self._dc else (c,))
+                )
+                for c in cols
+            ]
+            reader = self._readers[key] = _lance_file_reader()(
+                self._path, columns=escaped
             )
-            for c in cols
-        ]
-        return _lance_file_reader()(self._path, columns=escaped)
+        return reader
 
     def _take_columns(self, columns: list[str], rows: list[int]) -> pa.Table:
         cols = [c for c in columns if c in self._physical_schema.names]
