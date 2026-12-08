@@ -50,9 +50,7 @@ def _referenced_column_names(expr: Any) -> list[str]:
     return names
 
 
-def _source_is_nullable(
-    col: ColT, signals_schema: "SignalSchema | None", target: str = ""
-) -> bool:
+def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> bool:
     """True when ``col`` resolves to a column that may hold NULL — a leaf under an
     ``Optional[DataModel]`` or an ``Optional[basic]`` column, a nullable ``Func``
     operand, or a ``ColumnExpr`` referencing a nullable column (so nullability
@@ -60,14 +58,14 @@ def _source_is_nullable(
     if signals_schema is None:
         return False
     if isinstance(col, Func):
-        return col.is_nullable_result(signals_schema, target=target)
+        return col.is_nullable_result(signals_schema)
     if not isinstance(col, str):
         # ColumnExpr operand: nullable if any referenced column is.
         return any(
-            _source_is_nullable(name, signals_schema, target)
+            _source_is_nullable(name, signals_schema)
             for name in _referenced_column_names(col)
         )
-    return signals_schema._col_nullable(signals_schema.to_db_col(col), target)
+    return signals_schema._col_nullable(col)
 
 
 class Func(Function):  # noqa: PLW1641
@@ -425,7 +423,6 @@ class Func(Function):  # noqa: PLW1641
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
-        target: str = "",
     ) -> bool:
         """Whether this func's result column may hold NULL: a result type in
         NULLABLE_SCALARS over a nullable source."""
@@ -435,7 +432,7 @@ class Func(Function):  # noqa: PLW1641
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
         return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema, target) for c in self._db_cols
+            _source_is_nullable(c, signals_schema) for c in self._db_cols
         )
 
     def get_result_type(
