@@ -212,7 +212,7 @@ if not has_new_data():
     dc.skip_execution("No new data since the last run")
 ```
 
-The rest of the script doesn't run, and the job completes instead of failing, with the message shown as the reason. Datasets the job saved before that are kept. Call it from the script itself: inside a UDF, or inside a `try` block that catches `Exception`, it doesn't skip the job.
+The rest of the script doesn't run, and the job completes instead of failing, with the message shown as the reason. Datasets the job saved before that are kept. Call it from the script itself, not from a UDF. Inside a `try` block that catches `Exception`, it doesn't skip the job.
 
 In a pipeline, every job that depends on the skipped job, directly or through other jobs, is skipped too, even if it also depends on jobs that completed. The other jobs keep running, and the run completes unless one of them fails or is canceled.
 
