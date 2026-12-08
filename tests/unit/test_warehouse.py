@@ -25,6 +25,7 @@ from datachain.data_storage.sqlite import SQLiteWarehouse
 from datachain.data_storage.warehouse import AbstractWarehouse
 from datachain.data_storage.writer import MAX_SEQ
 from datachain.error import TableMissingError
+from datachain.func.func import Func
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import JsonSerializationError, OutputRows, UdfError
@@ -546,6 +547,44 @@ def test_computed_join_evaluates_key_once_per_row_on_duplicates(test_session, di
 
 
 @skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("dc_func", [False, True])
+def test_computed_join_on_saved_datasets_evaluates_keys_once_per_row(
+    test_session, inner, dc_func
+):
+    calls = Counter()
+
+    def stem_key(path):
+        calls[path] += 1
+        return path.split("/")[-1].split(".")[0]
+
+    test_session.catalog.warehouse.db.db.create_function(
+        "test_stem_key", 1, stem_key, deterministic=True
+    )
+    dc.read_values(path=[f"a/{i}.jpg" for i in range(30)], session=test_session).save(
+        "stems_left"
+    )
+    dc.read_values(path=[f"b/{i}.png" for i in range(30)], session=test_session).save(
+        "stems_right"
+    )
+    left = dc.read_dataset("stems_left", session=test_session)
+    right = dc.read_dataset("stems_right", session=test_session)
+
+    def key(chain):
+        if dc_func:
+            return Func(
+                "stem", sa.func.test_stem_key, [chain.c("path")], result_type=str
+            )
+        return sa.func.test_stem_key(chain.c("path"), type_=sa.String())
+
+    rows = left.merge(right, on=key(left), right_on=key(right), inner=inner).to_list(
+        "path", "right_path"
+    )
+    assert sorted(rows) == sorted((f"a/{i}.jpg", f"b/{i}.png") for i in range(30))
+    assert max(calls.values()) <= 2
+
+
+@skip_if_not_sqlite
 def test_computed_join_indexes_against_cast_other_key(warehouse, numbers_table):
     calls = 0
 
@@ -822,19 +861,34 @@ def _table(sqlite_db, name, values, *columns):
 
 
 def _assert_matches_plain_join(
-    sqlite_db, left, right, on, columns, inner, nonempty=True
+    sqlite_db, left, right, on, columns, inner, nonempty=True, full=False
 ):
     query = SQLiteWarehouse(sqlite_db).join(
-        left, right, on, inner=inner, columns=columns
+        left, right, on, inner=inner, full=full, columns=columns
     )
     plain = sa.select(*columns).select_from(sa.join(left, right, on, isouter=not inner))
+    if full:
+        plain = sa.union(
+            plain,
+            sa.select(*columns).select_from(sa.join(right, left, on, isouter=True)),
+        )
     expected = sorted(sqlite_db.execute(plain), key=repr)
     assert expected or not nonempty
     assert sorted(sqlite_db.execute(query), key=repr) == expected
 
 
 @skip_if_not_sqlite
-@pytest.mark.parametrize("aggregate", [dc.func.max, dc.func.count])
+@pytest.mark.parametrize(
+    "aggregate",
+    [
+        dc.func.max,
+        dc.func.count,
+        dc.func.xor_agg,
+        dc.func.collect,
+        dc.func.concat,
+        dc.func.avg,
+    ],
+)
 def test_a_merge_on_an_aggregate_is_not_materialized(test_session, aggregate):
     left = dc.read_values(id=[1, 2, 3], session=test_session)
     right = dc.read_values(rid=[1, 2, 3], name=["a", "b", "c"], session=test_session)
@@ -1008,6 +1062,196 @@ def test_computed_join_evaluates_key_once_on_nonnumeric_values_in_numeric_column
     )
     assert sorted(sqlite_db.execute(query)) == [(i, i) for i in range(len(values))]
     assert calls == len(values)
+
+
+def _key_calls(sqlite_db, name, fn=lambda value: value):
+    calls = Counter()
+
+    def key(*args):
+        calls[name] += 1
+        return fn(*args)
+
+    sqlite_db.db.create_function(name, -1, key, deterministic=True)
+    return calls
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("kind", ["inner", "left", "full"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("key", ["function", "cast", "subquery"])
+def test_computed_join_keeps_reflected_column_collation(sqlite_db, kind, reverse, key):
+    sqlite_db.execute_str("CREATE TABLE reflected_left (k TEXT COLLATE NOCASE)")
+    sqlite_db.execute_str("INSERT INTO reflected_left VALUES ('A'), ('b')")
+    left = sqlite_db.get_table("reflected_left")
+    right = _table(
+        sqlite_db, "plain_right", [{"k": "a"}, {"k": "B"}], sa.Column("k", sa.String)
+    )
+    if key == "subquery":
+        left = sa.select(left.c.k).subquery()
+    right_key = sa.func.lower(right.c.k, type_=sa.String)
+    if key == "cast":
+        # The reflected NOCASE column is the computed key's operand.
+        left, right = right, left
+        right_key = sa.cast(right.c.k, sa.String)
+    on = right_key == left.c.k if reverse else left.c.k == right_key
+    columns = [left.c.k, right.c.k.label("right_k")]
+    inner = kind == "inner"
+    nonempty = not (inner and key == "cast" and not reverse)
+    _assert_matches_plain_join(
+        sqlite_db, left, right, on, columns, inner, nonempty, full=kind == "full"
+    )
+
+
+@skip_if_not_sqlite
+def test_computed_join_treats_multi_argument_max_as_scalar(sqlite_db):
+    calls = _key_calls(sqlite_db, "test_max_key")
+    values = [{"key": i} for i in range(60)]
+    left, right = (_table(sqlite_db, name, values) for name in ("max_l", "max_r"))
+    key = sa.func.max(sa.func.test_max_key(right.c.key), 0)
+    query = SQLiteWarehouse(sqlite_db).join(
+        left,
+        right,
+        left.c.key == key,
+        inner=False,
+        columns=[left.c.key, right.c.key.label("r")],
+    )
+    assert sorted(sqlite_db.execute(query)) == [(i, i) for i in range(60)]
+    assert calls["test_max_key"] <= 2 * 60
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("name", ["__DC_JOIN_KEY_0", "__dc_join_key_0"])
+@pytest.mark.parametrize("output", [False, True])
+def test_computed_join_helper_names_avoid_both_sides_and_outputs(
+    sqlite_db, name, output
+):
+    left = sa.select(
+        sa.literal(1).label("key"), sa.literal(7).label("left_value")
+    ).subquery()
+    if not output:
+        left = sa.select(left.c.key, left.c.left_value.label(name)).subquery()
+    right = _table(sqlite_db, "collide_right", [{"key": 1}])
+    value = left.c.left_value.label(name) if output else left.c[name]
+    query = SQLiteWarehouse(sqlite_db).join(
+        left,
+        right,
+        left.c.key == right.c.key + 0,
+        columns=[value, right.c.key.label("right_key")],
+    )
+    assert list(sqlite_db.execute(query.where(sa.column(name) == 7))) == [(7, 1)]
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("projection", ["correlated", "unbound", "star"])
+def test_computed_join_keeps_opaque_projections(sqlite_db, projection):
+    left = _table(sqlite_db, "opaque_left", [{"key": 1}, {"key": 2}])
+    right = _table(
+        sqlite_db,
+        "opaque_right",
+        [{"rkey": 1, "payload": 10}, {"rkey": 2, "payload": 20}],
+        sa.Column("rkey", sa.Integer),
+        sa.Column("payload", sa.Integer),
+    )
+    on = left.c.key == right.c.rkey + 0
+    if projection == "correlated":
+        column = (
+            sa.select(right.c.payload).correlate(right).scalar_subquery().label("v")
+        )
+    elif projection == "unbound":
+        column = sa.column("payload")
+    else:
+        column = sa.literal_column("*")
+    _assert_matches_plain_join(sqlite_db, left, right, on, [left.c.key, column], True)
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("index", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_computed_join_keeps_lookup_on_stored_column(sqlite_db, index, reverse):
+    n = 2000
+    calls = _key_calls(sqlite_db, "test_indexed_key", str)
+    stored = _table(
+        sqlite_db,
+        "indexed_stored",
+        [{"k": str(i)} for i in range(n)],
+        sa.Column("k", sa.String, index=index),
+    )
+    computed = _table(
+        sqlite_db,
+        "indexed_computed",
+        [{"id": i} for i in range(n)],
+        sa.Column("id", sa.Integer),
+    )
+    query = SQLiteWarehouse(sqlite_db).join(
+        *((stored, computed) if reverse else (computed, stored)),
+        sa.func.test_indexed_key(computed.c.id, type_=sa.String) == stored.c.k,
+        columns=[computed.c.id, stored.c.k],
+    )
+    assert len(list(sqlite_db.execute(query.limit(1)))) == 1
+    assert calls["test_indexed_key"] <= 2
+
+
+def _vm_steps(sqlite_db, query):
+    steps = 0
+
+    def count():
+        nonlocal steps
+        steps += 1
+
+    sqlite_db.db.set_progress_handler(count, 100)
+    try:
+        rows = list(sqlite_db.execute(query))
+    finally:
+        sqlite_db.db.set_progress_handler(None, 100)
+    return rows, steps
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+def test_computed_join_on_nonnumeric_keys_in_numeric_column_scales_linearly(
+    sqlite_db, inner
+):
+    warehouse = SQLiteWarehouse(sqlite_db)
+    _key_calls(sqlite_db, "test_text_key", lambda i: f"a{i}")
+    steps = []
+    for n in (512, 1024):
+        left = _table(
+            sqlite_db,
+            f"numeric_left_{n}",
+            [{"id": i, "key": f"a{i}"} for i in range(n)],
+            sa.Column("id", sa.Integer),
+            sa.Column("key", sa.Integer),
+        )
+        right = _table(
+            sqlite_db,
+            f"text_right_{n}",
+            [{"id": i} for i in range(n)],
+            sa.Column("id", sa.Integer),
+        )
+        query = warehouse.join(
+            left,
+            right,
+            left.c.key == sa.func.test_text_key(right.c.id, type_=sa.String),
+            inner=inner,
+            columns=[left.c.id, right.c.id.label("right_id")],
+        )
+        rows, work = _vm_steps(sqlite_db, query)
+        assert sorted(rows) == [(i, i) for i in range(n)]
+        steps.append(work)
+    assert steps[1] < 3 * steps[0]
+
+
+@skip_if_not_sqlite
+def test_computed_join_on_many_key_columns(sqlite_db):
+    names = [f"k{i}" for i in range(504)]
+    row = dict.fromkeys(names, 1)
+    left, right = (
+        _table(sqlite_db, name, [row], *(sa.Column(k, sa.Integer) for k in names))
+        for name in ("wide_left", "wide_right")
+    )
+    on = sa.and_(*(left.c[k] == right.c[k] + 0 for k in names))
+    columns = [left.c.k0, right.c.k1.label("right_k1")]
+    _assert_matches_plain_join(sqlite_db, left, right, on, columns, True)
 
 
 DATETIMES = [

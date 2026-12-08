@@ -32,11 +32,17 @@ from sqlalchemy.sql.elements import (
     ColumnClause,
     ColumnElement,
     Label,
+    TextClause,
     TypeCoerce,
 )
-from sqlalchemy.sql.expression import Over, cast
-from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.selectable import Join, Select
+from sqlalchemy.sql.expression import cast
+from sqlalchemy.sql.selectable import (
+    Join,
+    ScalarSelect,
+    Select,
+    SelectBase,
+    TableClause,
+)
 from sqlalchemy.sql.sqltypes import TupleType
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
@@ -173,19 +179,77 @@ def _is_computed(expression: "ColumnElement") -> bool:
     return any(not isinstance(p, (ColumnClause, Label)) for p in expression.proxy_set)
 
 
-# SQLite's aggregates: a probed key would fold the side into one row.
-_AGGREGATES = frozenset(
-    {"avg", "count", "group_concat", "json_group_array", "json_group_object"}
-    | {"max", "min", "string_agg", "sum", "total"}
-)
+# Above this many ON terms, the added index terms could exceed SQLite's
+# expression depth limit (1000).
+_MAX_JOIN_TERMS = 200
 
 
-def _aggregates(expression: "ColumnElement") -> bool:
-    return any(
-        isinstance(node, Over)
-        or (isinstance(node, FunctionElement) and node.name.lower() in _AGGREGATES)
-        for node in iterate(expression)
+def _is_opaque(element: object) -> bool:
+    # Nested SELECTs, raw SQL and unbound names resolve against the original FROM.
+    return isinstance(element, (SelectBase, ScalarSelect, TextClause)) or (
+        isinstance(element, ColumnClause)
+        and (element.table is None or element.is_literal)
     )
+
+
+def _tables(expression: "ClauseElement") -> set["FromClause"]:
+    return {
+        c.table
+        for c in iterate(expression)
+        if isinstance(c, ColumnClause) and c.table is not None
+    }
+
+
+def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bool:
+    # Reflection loses a column's collation, so check the stored DDL too.
+    tables: set[TableClause] = set()
+    for element in iterate(onclause):
+        for proxy in getattr(element, "proxy_set", (element,)):
+            for node in iterate(proxy):
+                if isinstance(node, CollationClause) or (
+                    isinstance(node, (ColumnClause, Label, BinaryExpression, Cast))
+                    and getattr(node.type, "collation", None)
+                ):
+                    return False
+                if isinstance(node, ColumnClause) and isinstance(
+                    node.table, TableClause
+                ):
+                    if node.table.schema:
+                        return False
+                    tables.add(node.table)
+    names = {table.name for table in tables}
+    if not names:
+        return True
+    placeholders = ", ".join("?" * len(names))
+    rows = db.execute_str(
+        f"SELECT name, sql FROM sqlite_master WHERE type = 'table'"  # noqa: S608
+        f" AND name IN ({placeholders}) UNION ALL"
+        f" SELECT name, sql FROM sqlite_temp_master WHERE type = 'table'"
+        f" AND name IN ({placeholders})",
+        [*names, *names],
+    ).fetchall()
+    ddl = dict(rows)
+    # A lightweight table missing from the schema names a subquery alias.
+    return all(
+        table.name in ddl or not isinstance(table, sqlalchemy.Table) for table in tables
+    ) and not any("COLLATE" in (sql or "").upper() for sql in ddl.values())
+
+
+def _scalar_keys(
+    db: "SQLiteDatabaseEngine", side: "FromClause", keys: "Sequence[ColumnElement]"
+) -> bool:
+    # SQLite rejects aggregate and window functions in WHERE, as it does in ON.
+    query = (
+        select(sqlalchemy.literal(1))
+        .select_from(side)
+        .where(*(key.is_(None) for key in keys))
+    )
+    sql, *params = db.compile_to_args(query)
+    try:
+        db.execute_str(f"EXPLAIN {sql}", *params)
+    except sqlite3.Error:
+        return False
+    return True
 
 
 def _has_affinity(expression: "ColumnElement") -> bool:
@@ -218,10 +282,23 @@ def _key_affinity(key: "ColumnElement", other: "ColumnElement") -> "TypeEngine |
     return None
 
 
+def _numeric_affinity(value: "ColumnElement") -> "ColumnElement":
+    # Unlike CAST, NUMERIC affinity keeps non-numeric text as it is.
+    number = cast(value, sqlalchemy.Numeric())
+    return sqlalchemy.case((number == value, number), else_=value)
+
+
+def _affinity_cast(value: "ColumnElement", affinity: "TypeEngine") -> "ColumnElement":
+    if isinstance(affinity, sqlalchemy.Numeric):
+        return _numeric_affinity(value)
+    return cast(value, affinity)
+
+
 def _probe_side(
     side: "FromClause",
     side_keys: dict["ColumnElement", tuple[BinaryExpression, "ColumnElement"]],
     needed: set[ColumnClause],
+    next_name: Callable[[], str],
 ) -> tuple[
     "FromClause",
     dict["ClauseElement", "ClauseElement"],
@@ -229,19 +306,9 @@ def _probe_side(
     list["ColumnElement"],
 ]:
     selected = [column for column in side.c if column in needed]
-    used_names = {column.name.lower() for column in side.c}
     raw_columns: list[ColumnElement] = list(selected)
     raw_keys: list[tuple[ColumnElement, int]] = []
     cast_specs: list = []
-
-    counter = itertools.count()
-
-    def next_name() -> str:
-        name = f"__dc_join_key_{next(counter)}"
-        while name in used_names:
-            name += "_"
-        used_names.add(name)
-        return name
 
     # Columns are addressed by position: a column's key may differ from its name.
     for key, (term, other) in side_keys.items():
@@ -261,7 +328,7 @@ def _probe_side(
         query = select(
             *raw,
             *(
-                cast(raw[position], affinity).label(next_name())
+                _affinity_cast(raw[position], affinity).label(next_name())
                 for position, _, _, _, affinity in cast_specs
             ),
         ).offset(0)
@@ -277,67 +344,122 @@ def _probe_side(
     index_terms: list[ColumnElement] = []
     for i, (_, term, key, other, affinity) in enumerate(cast_specs):
         column = columns[len(raw_columns) + i]
-        cast_other = other if isinstance(other, Cast) else cast(other, affinity)
+        cast_other = (
+            other if isinstance(other, Cast) else _affinity_cast(other, affinity)
+        )
         operands = (column, cast_other) if key is term.left else (cast_other, column)
         index_terms.append(term.operator(*operands))
     return values, replacements, key_replacements, index_terms
 
 
-def _probe_computed_keys(
-    join: Join, required: "Sequence[ClauseElement]", full: bool = False
-) -> tuple[Join, dict["ClauseElement", "ClauseElement"]]:
-    # Fence only probed computed keys. Affinity-cast copies make them indexable;
-    # the original comparisons preserve SQLite's runtime comparison semantics.
+def _join_keys(
+    join: Join,
+) -> tuple[dict["FromClause", dict], set["FromClause"]] | None:
     assert join.onclause is not None
-    if not all(isinstance(element, ColumnElement) for element in required):
-        return join, {}
-    # Materialized keys must not erase SQLite's collation precedence.
-    if any(
-        isinstance(node, CollationClause)
-        or (
-            isinstance(node, (ColumnClause, Label, BinaryExpression, Cast))
-            and getattr(node.type, "collation", None)
-        )
-        for element in iterate(join.onclause)
-        for proxy in getattr(element, "proxy_set", (element,))
-        for node in iterate(proxy)
-    ):
-        return join, {}
     keys: dict[FromClause, dict] = {join.left: {}, join.right: {}}
+    # A side with a stored key column gets an index lookup from SQLite itself.
+    indexable: set[FromClause] = set()
     terms = [join.onclause]
     if (
         isinstance(join.onclause, BooleanClauseList)
         and join.onclause.operator is operators.and_
     ):
         terms = list(join.onclause.clauses)
+    if len(terms) > _MAX_JOIN_TERMS:
+        return None
     for term in terms:
         if (
-            isinstance(term, BinaryExpression)
-            and term.operator in _EQUALITY
-            and not isinstance(term.left.type, TupleType)
-            and not isinstance(term.right.type, TupleType)
+            not isinstance(term, BinaryExpression)
+            or term.operator not in _EQUALITY
+            or isinstance(term.left.type, TupleType)
+            or isinstance(term.right.type, TupleType)
         ):
-            for key, other in ((term.left, term.right), (term.right, term.left)):
-                tables = {c.table for c in iterate(key) if isinstance(c, ColumnClause)}
-                for side, side_keys in keys.items():
-                    if (
-                        tables == {side}
-                        and _is_computed(key)
-                        and not _aggregates(key)
-                        and len(_python_types(key)) <= 1
-                    ):
+            continue
+        for key, other in ((term.left, term.right), (term.right, term.left)):
+            tables = _tables(key)
+            for side, side_keys in keys.items():
+                if tables != {side}:
+                    continue
+                if _is_computed(key):
+                    if len(_python_types(key)) <= 1:
                         side_keys[key] = (term, other)
+                elif isinstance(key, ColumnClause) and _tables(other) == (
+                    set(keys) - {side}
+                ):
+                    indexable.add(side)
+    return keys, indexable
+
+
+def _probed_sides(
+    join: Join,
+    keys: dict["FromClause", dict],
+    indexable: set["FromClause"],
+    full: bool,
+) -> list["FromClause"]:
+    # Only a side SQLite must scan per outer row needs its keys materialized.
     if full:
-        probed = [side for side in (join.left, join.right) if keys[side]]
-    elif join.isouter:
-        probed = [join.right] if keys[join.right] else []
-    else:
-        probed = (
-            [join.right]
-            if keys[join.right]
-            else ([join.left] if keys[join.left] else [])
-        )
-    if not probed:
+        return [
+            side
+            for side in (join.left, join.right)
+            if keys[side] and side not in indexable
+        ]
+    if join.isouter:
+        return [join.right] if keys[join.right] and join.right not in indexable else []
+    if indexable:
+        return []
+    if keys[join.right]:
+        return [join.right]
+    return [join.left] if keys[join.left] else []
+
+
+def _name_generator(
+    join: Join, required: "Sequence[ClauseElement]"
+) -> Callable[[], str]:
+    # SQLite resolves names case-insensitively, across both sides and output aliases.
+    used_names = {
+        column.name.lower() for side in (join.left, join.right) for column in side.c
+    } | {
+        name.lower()
+        for column in required
+        if isinstance(name := getattr(column, "name", None), str)
+    }
+    counter = itertools.count()
+
+    def next_name() -> str:
+        name = f"__dc_join_key_{next(counter)}"
+        while name in used_names:
+            name += "_"
+        used_names.add(name)
+        return name
+
+    return next_name
+
+
+def _probe_computed_keys(
+    db: "SQLiteDatabaseEngine",
+    join: Join,
+    required: "Sequence[ClauseElement]",
+    full: bool = False,
+) -> tuple[Join, dict["ClauseElement", "ClauseElement"]]:
+    # Fence only probed computed keys. Affinity-cast copies make them indexable;
+    # the original comparisons preserve SQLite's runtime comparison semantics.
+    assert join.onclause is not None
+    if not all(isinstance(element, ColumnElement) for element in required) or any(
+        _is_opaque(node)
+        for expression in (*required, join.onclause)
+        for node in iterate(expression)
+    ):
+        return join, {}
+    join_keys = _join_keys(join)
+    if join_keys is None:
+        return join, {}
+    keys, indexable = join_keys
+    probed = _probed_sides(join, keys, indexable, full)
+    if (
+        not probed
+        or not _collation_free(db, join.onclause)
+        or not all(_scalar_keys(db, side, list(keys[side])) for side in probed)
+    ):
         return join, {}
     needed = {
         element
@@ -345,13 +467,14 @@ def _probe_computed_keys(
         for element in iterate(expression)
         if isinstance(element, ColumnClause)
     }
+    next_name = _name_generator(join, required)
     sides: dict[FromClause, FromClause] = {}
     replacements: dict[ClauseElement, ClauseElement] = {}
     on_replacements: dict[ClauseElement, ClauseElement] = {}
     index_terms: list[ColumnElement] = []
     for side in probed:
         values, side_replacements, key_replacements, side_terms = _probe_side(
-            side, keys[side], needed
+            side, keys[side], needed, next_name
         )
         sides[side] = values
         replacements |= side_replacements
@@ -1233,7 +1356,10 @@ class SQLiteWarehouse(AbstractWarehouse):
         Join two tables together.
         """
         join_query, replacements = _probe_computed_keys(
-            sqlalchemy.join(left, right, onclause, isouter=not inner), columns, full
+            self.db,
+            sqlalchemy.join(left, right, onclause, isouter=not inner),
+            columns,
+            full,
         )
         if replacements:
             columns = [_replace(column, replacements) for column in columns]
@@ -1282,7 +1408,7 @@ class SQLiteWarehouse(AbstractWarehouse):
         assert isinstance(join, Join)
         assert query.whereclause is not None
         materialized_join, replacements = _probe_computed_keys(
-            join, [*query.selected_columns, query.whereclause]
+            self.db, join, [*query.selected_columns, query.whereclause]
         )
         if not replacements:
             return query
