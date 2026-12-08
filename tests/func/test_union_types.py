@@ -697,9 +697,28 @@ def test_mutate_expr_on_optional_model_field(test_session):
         output={"id": int, "v": str | int},
         session=test_session,
     )
+    assert u.mutate(x=C("v.int")).schema["x"] == int | None
     assert u.mutate(v__str=func.string.replace("v.str", "h", "H")).order_by(
         "id"
     ).to_values("v") == ["Hello", 42]
+
+    class _Opt(DataModel):
+        a: int = 0
+        b: str = ""
+        opt: int | None = None
+
+    opt_chain = dc.read_values(
+        id=[1, 2],
+        foo=[_Opt(a=10, b="abc"), None],
+        output={"id": int, "foo": _Opt | None},
+        session=test_session,
+    )
+    assert opt_chain.mutate(foo__opt=C("foo.a") + 1).order_by("id").to_values(
+        "foo.opt"
+    ) == [11, None]
+    assert opt_chain.mutate(foo__opt=func.string.length("foo.b")).order_by(
+        "id"
+    ).to_values("foo.opt") == [3, None]
 
     grouped = dc.read_values(
         id=[1, 2, 3],
@@ -721,6 +740,7 @@ def test_mutate_rejects_overlapping_parent_and_field(test_session):
     for call in (
         lambda: chain.mutate(v=C("w"), v__int=5),
         lambda: chain.mutate(v__int=5, v=C("w")),
+        lambda: chain.mutate(v=10, v__int=5),
     ):
         with pytest.raises(DataChainColumnError, match="chain two mutate"):
             call()
