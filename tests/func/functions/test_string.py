@@ -1,5 +1,6 @@
 import datachain as dc
 from datachain import func
+from datachain.sql.types import String
 
 
 def test_string_length(test_session):
@@ -33,6 +34,39 @@ def test_string_length(test_session):
         (5, 5, 13, 13, 5, 13, 0),
         (13, 13, 5, 5, 5, 13, 0),
         (0, 0, 0, 0, 5, 13, 0),
+    ]
+
+
+def test_get_element_of_string_split(test_session):
+    def element(index, limit=None):
+        return func.array.get_element(func.string.split("path", "/", limit), index)
+
+    ds = (
+        dc.read_values(
+            id=(1, 2),
+            path=("a/b/c.txt", "dir/sub dir/файл"),
+            n=(0, 5),
+            session=test_session,
+        )
+        .mutate(
+            first=element(0),
+            first_limited=element(0, limit=1),
+            second=element(1),
+            rest=element(1, limit=1),
+            last=element(-1),
+            missing=element(5),
+            by_column=element(dc.C("n")),
+        )
+        .order_by("id")
+        .to_list(
+            "first", "first_limited", "second", "rest", "last", "missing", "by_column"
+        )
+    )
+
+    missing = String.default_value(test_session.catalog.warehouse.db.dialect)
+    assert ds == [
+        ("a", "a", "b", "b/c.txt", "c.txt", missing, "a"),
+        ("dir", "dir", "sub dir", "sub dir/файл", "файл", missing, missing),
     ]
 
 

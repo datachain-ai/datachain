@@ -8,8 +8,6 @@ from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-import pyarrow as pa
-import pyarrow.compute as pc
 import sqlalchemy
 from sqlalchemy import (
     Column,
@@ -29,6 +27,7 @@ from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Select
 
 import datachain.sql.sqlite
+from datachain import json
 from datachain.data_storage import AbstractDBMetastore, AbstractWarehouse
 from datachain.data_storage.codec import (
     TypeCodec,
@@ -782,8 +781,6 @@ def decode_sqlite_datetime(value: Any) -> Any:
 
 
 def _decode_array(item: Callable[[Any], Any], value: Any) -> Any:
-    from datachain import json
-
     return item(json.loads(value) if isinstance(value, str) else value)
 
 
@@ -805,6 +802,9 @@ _MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
 def _encode_datetime_column(column: Any) -> Any:
     """An Arrow timestamp column as the text `adapt_datetime` stores; None for
     any other column."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
     if pa.types.is_null(column.type):
         return column.cast(pa.string())
     if not pa.types.is_timestamp(column.type):
@@ -831,6 +831,8 @@ def _encode_datetime_column(column: Any) -> Any:
 
 def _encode_scalar_column(python_type: type, column: Any) -> Any:
     """Only accept Arrow types whose Python values this scalar codec accepts."""
+    import pyarrow as pa
+
     target = {str: pa.string(), bytes: pa.binary(), float: pa.float64()}.get(
         python_type, pa.int64()
     )
