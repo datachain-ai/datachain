@@ -911,6 +911,7 @@ def _threaded_map(
                 # Skipped rows inherit the failure and release when input closes.
                 pending[index] = future = failed or pool.submit(run, row)
             future.add_done_callback(partial(finished, index))
+            del future  # keep no consumed result alive
             while len(pending) >= max_in_flight or not done.empty():
                 yield from result()
         while pending:

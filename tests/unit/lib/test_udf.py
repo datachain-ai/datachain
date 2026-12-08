@@ -1,11 +1,9 @@
-import gc
 import io
 import pickle
 import tarfile
 import threading
 import time
 import weakref
-from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -1176,19 +1174,19 @@ class _Payload(float):
     pass
 
 
-def _bounded_outputs_udf(kind, threads, live_counts):
-    alive: weakref.WeakSet = weakref.WeakSet()
-    last_started = threading.Event()
+@pytest.mark.parametrize("kind", ["gen", "agg"])
+def test_threaded_outputs_are_dropped_once_consumed(test_session, kind):
+    n = 8
+    consumed: list[int] = []
+    consumed_at_pull: dict[int, int] = {}
+    refs: dict[int, weakref.ref] = {}
+    leaked: list[int] = []
 
     def make(x):
         payload = _Payload(x)
-        alive.add(payload)
-        gc.collect()
-        live_counts.append(len(alive))
-        if x == 1:
-            assert last_started.wait(3)
-        if x == 2:
-            last_started.set()
+        refs[x] = weakref.ref(payload)
+        done = consumed[: consumed_at_pull[x]]
+        leaked.extend(v for v in done if refs[v]() is not None)
         return payload
 
     class Gen(Generator):
@@ -1199,25 +1197,18 @@ def _bounded_outputs_udf(kind, threads, live_counts):
         def process(self, x):
             yield make(x[0])
 
+    def inputs():
+        for i in range(n):
+            consumed_at_pull[i] = len(consumed)
+            yield (i, i) if kind == "gen" else [(i,)]
+
     cls, func = (Generator, Gen()) if kind == "gen" else (udf_module.Aggregator, Agg())
-    udf = cls._create(
-        get_sign(func=func, output={"y": float}), SignalSchema({"x": int})
-    )
-    udf._threads = threads
-    return udf
+    sign = get_sign(func=func, output={"y": float})
+    udf = cls._create(sign, SignalSchema({"x": int}))
+    udf._threads = 2
+    fields = ["sys__id", "x"] if kind == "gen" else ["x"]
+    for _, part in udf.run(fields, inputs(), test_session.catalog, False):
+        consumed.extend([int(row[0]) for row in part])
 
-
-@pytest.mark.parametrize("kind", ["gen", "agg"])
-def test_threaded_outputs_are_dropped_once_consumed(test_session, kind):
-    threads, live_counts = 2, []
-    udf = _bounded_outputs_udf(kind, threads, live_counts)
-    if kind == "gen":
-        rows = iter([(i, i) for i in range(3)])
-        outputs = udf.run(["sys__id", "x"], rows, test_session.catalog, False)
-    else:
-        batches = iter([[(i,)] for i in range(3)])
-        outputs = udf.run(["x"], batches, test_session.catalog, False)
-    for _, part in outputs:
-        deque(part, maxlen=0)
-    assert len(live_counts) == 3
-    assert max(live_counts) <= threads
+    assert sorted(consumed) == list(range(n))
+    assert leaked == []
