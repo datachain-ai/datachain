@@ -1306,3 +1306,14 @@ def test_read_parquet_pushes_no_filter_a_later_sys_step_sees(
     # rows a < 3 keep the sys.id they get when every row is read: 2, 3 and 4
     assert sorted(later(chain.filter(C("a") < 3)).to_values("a")) == expected
     assert arrow_rows == [4]
+
+
+@pytest.mark.filterwarnings("ignore:SELECT statement has a cartesian product")
+def test_read_parquet_pushes_no_filter_on_a_column_another_relation_selected(
+    tmp_dir, test_session
+):
+    pq.write_table(pa.table({"x": [10, 20, 30]}), path := tmp_dir / "x.parquet")
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    other = sqlalchemy.select(sqlalchemy.literal(20).label("x")).subquery()
+    query = chain._query.select(other.c.x).select(C("x")).filter(C("x") == 20)
+    assert [r["x"] for r in query.to_db_records()] == [20, 20, 20]
