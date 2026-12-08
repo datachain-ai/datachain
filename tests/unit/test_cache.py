@@ -347,23 +347,121 @@ def test_concurrent_download_separate_event_loops_safe(cache):
         assert list(pool.map(worker, range(2))) == [b"loop", b"loop"]
 
 
-def test_download_keeps_object_published_by_another_writer(cache):
+def _dvc_linux_reflink(src, dst):
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+    os.close(fd)
+    os.unlink(dst)
+    raise OSError(errno.ENOTSUP, "FICLONE unsupported")
+
+
+def _patch_links(monkeypatch, cache, mode):
+    real_link = os.link
+
+    def link(src, dst, *args, **kwargs):
+        if mode == "no-hardlinks":
+            raise OSError(errno.EPERM, "hardlinks unsupported")
+        if mode == "cross-volume" and str(src).startswith(cache.tmp_dir):
+            raise OSError(errno.EXDEV, "cross-device link")
+        return real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("datachain.cache.os.link", link)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX reflink and permission semantics"
+)
+@pytest.mark.parametrize("links", ["hardlinks", "cross-volume", "no-hardlinks"])
+def test_download_keeps_object_another_writer_publishes_first(
+    cache, monkeypatch, mocker, links
+):
     file = File(source="s3://bucket", path="race.bin", etag="e1", size=4)
-    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"race"}, delay=0)
-    orig_get = client.get_file
-    published: list[os.stat_result] = []
+    payloads = {file.get_fs_path(): b"race"}
+    mocker.patch.object(cache.odb.fs, "reflink", side_effect=_dvc_linux_reflink)
+    _patch_links(monkeypatch, cache, links)
+    real_makedirs = cache.odb.makedirs
+    raced = threading.Event()
+    winner: list[os.stat_result] = []
 
-    async def get_while_other_publishes(lpath, rpath, callback, version_id=None):
-        await orig_get(lpath, rpath, callback, version_id=version_id)
-        other = _FakeDownloadClient(cache, {file.get_fs_path(): b"race"}, delay=0)
-        await cache.download(file, other)
-        published.append(os.stat(cache.get_path(file)))
+    def makedirs_then_other_writer_wins(path):
+        real_makedirs(path)
+        if raced.is_set():
+            return
+        raced.set()
+        other = _FakeDownloadClient(cache, payloads, delay=0)
+        t = threading.Thread(target=asyncio.run, args=(cache.download(file, other),))
+        t.start()
+        t.join()
+        winner.append(os.stat(cache.odb.oid_to_path(file.get_hash())))
 
-    client.get_file = get_while_other_publishes  # type: ignore[method-assign]
+    monkeypatch.setattr(cache.odb, "makedirs", makedirs_then_other_writer_wins)
+    asyncio.run(cache.download(file, _FakeDownloadClient(cache, payloads, delay=0)))
+
+    path = cache.get_path(file)
+    assert os.stat(path).st_ino == winner[0].st_ino
+    assert Path(path).read_bytes() == b"race"
+    assert cache.odb.is_protected(path)
+    assert os.listdir(os.path.dirname(path)) == [os.path.basename(path)]
+    assert os.listdir(cache.tmp_dir) == []
+
+
+@pytest.mark.parametrize("links", ["cross-volume", "no-hardlinks"])
+def test_download_without_tmp_hardlink_publishes_protected_object(
+    cache, monkeypatch, links
+):
+    file = File(source="s3://bucket", path="vol.bin", etag="e1", size=3)
+    _patch_links(monkeypatch, cache, links)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"vol"}, delay=0)
     asyncio.run(cache.download(file, client))
 
     path = cache.get_path(file)
-    assert os.stat(path).st_ino == published[0].st_ino
-    assert Path(path).read_bytes() == b"race"
+    assert Path(path).read_bytes() == b"vol"
     assert cache.odb.is_protected(path)
+    assert os.listdir(os.path.dirname(path)) == [os.path.basename(path)]
     assert os.listdir(cache.tmp_dir) == []
+
+
+def test_download_across_volumes_cleans_partial_copy(cache, monkeypatch):
+    file = File(source="s3://bucket", path="full.bin", etag="e1", size=4)
+    _patch_links(monkeypatch, cache, "cross-volume")
+
+    def copy_until_disk_full(src, dst, *args, **kwargs):
+        Path(dst).write_bytes(b"pa")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("datachain.cache.shutil.copyfile", copy_until_disk_full)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"full"}, delay=0)
+    with pytest.raises(OSError, match="No space left"):
+        asyncio.run(cache.download(file, client))
+
+    assert not cache.contains(file)
+    shard = os.path.dirname(cache.odb.oid_to_path(file.get_hash()))
+    assert os.listdir(shard) == []
+    assert os.listdir(cache.tmp_dir) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory modes")
+def test_download_keeps_existing_shard_mode(cache):
+    file = File(source="s3://bucket", path="mode.bin", etag="e1", size=4)
+    shard = os.path.dirname(cache.odb.oid_to_path(file.get_hash()))
+    os.makedirs(shard)
+    os.chmod(shard, 0o2775)  # noqa: S103
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"mode"}, delay=0)
+    asyncio.run(cache.download(file, client))
+
+    assert stat.S_IMODE(os.stat(shard).st_mode) == 0o2775
+    assert Path(cache.get_path(file)).read_bytes() == b"mode"
+
+
+def test_download_protects_object_when_temp_cleanup_fails(cache, monkeypatch):
+    file = File(source="s3://bucket", path="stuck.bin", etag="e1", size=5)
+
+    def remove_fails(path):
+        raise PermissionError(errno.EACCES, "temp file is busy", path)
+
+    monkeypatch.setattr("datachain.cache.remove", remove_fails)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"stuck"}, delay=0)
+    with pytest.raises(PermissionError, match="busy"):
+        asyncio.run(cache.download(file, client))
+
+    assert cache.contains(file)
+    assert cache.odb.is_protected(cache.get_path(file))
