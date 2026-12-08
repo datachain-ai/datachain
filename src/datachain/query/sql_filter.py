@@ -3,6 +3,7 @@ from collections.abc import Iterable, Iterator
 from operator import and_
 from typing import Any
 
+import sqlalchemy as sa
 from sqlalchemy.sql.elements import (
     BindParameter,
     BooleanClauseList,
@@ -10,6 +11,8 @@ from sqlalchemy.sql.elements import (
     True_,
     _anonymous_label,
 )
+
+from datachain.sql import types as dt
 
 COMPARISONS = (
     operator.eq,
@@ -20,6 +23,22 @@ COMPARISONS = (
     operator.ge,
 )
 
+_EXACT_TYPES = (
+    sa.Integer,
+    sa.BigInteger,
+    sa.String,
+    sa.Boolean,
+    sa.LargeBinary,
+    dt.Int,
+    dt.Int32,
+    dt.UInt32,
+    dt.Int64,
+    dt.UInt64,
+    dt.String,
+    dt.Boolean,
+    dt.Binary,
+)
+
 
 def literal(node: Any) -> Any:
     """The value of a static literal, else None."""
@@ -28,8 +47,13 @@ def literal(node: Any) -> Any:
         named = not isinstance(node.key, _anonymous_label)
         if node.callable or named or not _fits_type(node):
             return None
-        # SQLite reads bytes written into the SQL as text
-        if node.literal_execute and isinstance(node.value, bytes):
+        # another type or a dialect variant may convert the value (e.g. an int as
+        # Float), and SQLite reads bytes written into the SQL as text
+        if (
+            type(node.type) not in _EXACT_TYPES
+            or node.type._variant_mapping
+            or (node.type.python_type is bytes and node.literal_execute)
+        ):
             return None
         return node.value
     if isinstance(node, (True_, False_)):
