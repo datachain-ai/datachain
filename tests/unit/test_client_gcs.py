@@ -345,7 +345,7 @@ def gcs_stub_url():
         return web.Response(
             status=206 if rng else 200,
             body=_GZIPPED[start : end + 1],
-            headers={k: v for k, v in headers.items() if v},
+            headers={k: v for k, v in headers.items() if v is not None},
         )
 
     app = web.Application()

@@ -592,12 +592,16 @@ def test_s3_unpinned_read_of_a_response_of_no_etag_and_no_length_reads_no_body(
     file = listed("cat", pinned=False)
     call_s3 = S3FileSystem._call_s3
 
+    async def unread():
+        raise AssertionError("a body of no length was read")
+
     async def s3(self, method, *args, **kwargs):
         response = await call_s3(self, method, *args, **kwargs)
         if method == "get_object":
             del response["ETag"]
             if "Range" not in kwargs:
                 del response["ContentLength"]
+                response["Body"].read = unread
         return response
 
     monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
@@ -634,7 +638,86 @@ def test_s3_open_file_of_no_etag_heads_until_a_range_finds_its_version(
 
     methods = ["GET", "HEAD", "GET"] if version_aware else ["GET", "HEAD"] * 2
     assert [r[0] for r in requests] == methods
-    assert ("If-Match" in requests[2][2]) != version_aware
+    assert "If-Match" in requests[2][2]
+
+
+@s3_only
+def test_s3_unpinned_read_of_a_response_of_an_empty_etag_heads_past_s3fs_listings(
+    cloud_type, version_aware, client, listed, requests, monkeypatch
+):
+    file = listed("cat", pinned=False)
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        response = await call_s3(self, method, *args, **kwargs)
+        if method == "get_object":
+            response["ETag"] = '""'
+        return response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+    listing = client.fs.ls(client.name, detail=True)
+    client.fs.call_s3("put_object", Bucket=client.name, Key="cat", Body=b"NEW!")
+    requests.replaced["If-Match"] = None
+    reads = [
+        lambda: client.read_checked(file),
+        lambda: client.read_checked(file, 2),
+        lambda: client._open_remote(file).read(),
+    ]
+
+    for read in reads:
+        client.fs.dircache[client.name] = listing  # s3fs keeps the listed etag
+        requests.clear()
+        with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
+            read()
+        assert [request[0] for request in requests] == ["GET", "HEAD"]
+
+
+@s3_only
+@pinned_only
+@pytest.mark.parametrize("ignores_condition", [False, True])
+def test_s3_open_file_fails_on_a_range_of_another_version_that_names_none(
+    cloud_type, version_aware, client, listed, requests, monkeypatch, ignores_condition
+):
+    file = listed("blocks", pinned=False, data=b"a" * (4 * BLOCK))
+    call_s3 = S3FileSystem._call_s3
+
+    async def s3(self, method, *args, **kwargs):
+        if method != "get_object" or "VersionId" not in kwargs:
+            return await call_s3(self, method, *args, **kwargs)
+        kwargs.pop("VersionId")
+        response = await call_s3(self, method, *args, **kwargs)
+        response.pop("VersionId", None)
+        return response
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", s3)
+
+    with file.open(block_size=BLOCK) as stream:
+        assert stream.read(BLOCK) == b"a" * BLOCK
+        client.fs.pipe_file(file.get_fs_path(), b"C" * (4 * BLOCK))
+        if ignores_condition:
+            requests.replaced["If-Match"] = None
+        stream.seek(3 * BLOCK)
+        with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):
+            stream.read(1)
+
+
+@s3_only
+@pytest.mark.parametrize("pinned", [True, False])
+def test_s3_read_of_no_bytes_checks_the_file_with_a_head(
+    cloud_type, version_aware, client, listed, requests, pinned
+):
+    file = listed("cat", pinned=pinned)
+    requests.replaced["Range"] = None  # a GET would read all of the file
+
+    assert file.read_bytes(0) == b""
+    assert [request[0] for request in requests] == ["HEAD"]
+
+    if file.version:
+        file.size = 7
+    else:
+        client.fs.pipe_file(file.get_fs_path(), b"MEOW")
+    with pytest.raises(FileNotFoundError, match=r"changed .* \((size|etag) was"):
+        file.read_bytes(0)
 
 
 @both

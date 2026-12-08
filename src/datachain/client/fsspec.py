@@ -110,7 +110,8 @@ class _CheckedFile(AbstractBufferedFile):
         data = super().read(length)
         # the listed size is the end of the file once a response agrees with it
         if not data and not self._checked:
-            self._fetch_range(self.size - 1, self.size)
+            # a read of no bytes checks the file without reading it
+            self._fetch_range(self.size if length == 0 else self.size - 1, self.size)
         return data
 
 
@@ -578,7 +579,8 @@ class Client(ABC):
         self, file: "File", sized: bool
     ) -> Callable[[int, int | None], Awaitable[bytes | None]] | None:
         """What reads the bytes from ``start`` to ``end``, or to the last one, in
-        one checked request. ``sized`` is whether the file must be of the size
+        one checked request. ``start == end``, from a ``_CheckedFile``, checks the
+        file without reading it. ``sized`` is whether the file must be of the size
         listed. None for a file whose requests cannot be checked."""
         raise NotImplementedError
 
