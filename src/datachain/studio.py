@@ -227,6 +227,7 @@ def login(args: "Namespace"):
     reject_empty("--hostname", args.hostname and normalize_url(args.hostname))
     for team_name in args.team or ():
         reject_empty("--team", team_name)
+    reject_empty("--scopes", args.scopes)
     current_url = get_studio_url()
     name = args.name
     hostname = normalize_url(args.hostname or current_url)

@@ -39,7 +39,7 @@ With `-H`, DataChain logs in to that Studio instance and uses it for later comma
 ## Options
 
 * `-H HOSTNAME`, `--hostname HOSTNAME` - The hostname of a self-hosted Studio instance to authenticate with.
-* `-s SCOPES`, `--scopes SCOPES` - Authentication token scopes. Allowed scopes: `EXPERIMENTS`, `DATASETS`, `MODELS`. Defaults to all available scopes.
+* `-s SCOPES`, `--scopes SCOPES` - Authentication token scopes. Allowed scopes: `DATASETS`, `JOBS`, `MANAGEMENT`, `EXPERIMENTS`. Defaults to all available scopes.
 * `--role {read,write,admin}` - Access level for the token's scopes: up to this role, limited by your role in each team. A `read` token can only read, even if you are a team admin; an `admin` token can't do more than your role allows. Defaults to `admin`.
 * `-n NAME`, `--name NAME` - The name of the authentication token. It will be used to identify the token shown in Studio profile. Defaults to a random name.
 * `--no-open` - Use code-based authentication without browser. You will be presented with a user code to enter in the browser. DataChain will also use this if it cannot launch the browser on your behalf.
