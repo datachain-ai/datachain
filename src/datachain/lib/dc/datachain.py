@@ -1499,7 +1499,7 @@ class DataChain:
         pairs: list[tuple[str, str]] = []
         presence: list[tuple[KeyPresence, KeyPresence]] = []
         for on, result_on in self._delta_key_specs():
-            for key in (on, result_on):  # the key may already be renamed
+            for key in (result_on, on):  # prefer the copied result key when both exist
                 try:
                     columns, present = _paired_key_columns(
                         self.signals_schema, key, output, result_on

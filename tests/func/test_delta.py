@@ -1525,3 +1525,31 @@ def test_delta_no_change_links_the_job_to_the_reused_version(test_session, monke
         [(creator_id, True), (job_id, False)]
     )
     assert result.dataset.get_version("1.0.0").job_id == creator_id
+
+
+def test_delta_gen_pairs_against_copied_result_key_after_source_mutates(test_session):
+    dc.read_values(key=["a", "b"], v=[1, 2], session=test_session).save(
+        "delta_gen_copy_src"
+    )
+    copied = (
+        dc.read_dataset(
+            "delta_gen_copy_src",
+            delta=True,
+            delta_on="key",
+            delta_result_on="src_key",
+            session=test_session,
+        )
+        .mutate(src_key=C("key"))
+        .mutate(key="mutated")
+    )
+    out = copied.gen(
+        lambda src_key, v: [(src_key, v * 10)],
+        output={"src_key": str, "v": int},
+    ).save("delta_gen_copy_out")
+    assert sorted(out.to_iter("src_key", "v")) == [("a", 10), ("b", 20)]
+
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        copied.gen(
+            lambda key, v: [(key, v * 10)],
+            output={"src_key": str, "v": int},
+        ).save("delta_gen_copy_bad")
