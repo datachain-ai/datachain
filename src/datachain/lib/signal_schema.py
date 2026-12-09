@@ -1218,25 +1218,14 @@ class SignalSchema:
             raise err
         raise SignalResolvingError([col_name], "is not found")
 
-    def is_source_nullable(self, col: str, anno: DataType | None = None) -> bool:
-        """Whether reading ``col`` can yield NULL (respecting ``under()`` tags)."""
-        db_col = self.to_db_col(col)
-        if anno is None:
-            anno = self.get_column_type(db_col)
-        inner, is_optional = unwrap_optional(anno)
-        return is_optional or (
-            inner in NULLABLE_SCALARS
-            and self.enclosing_type_tag(db_col) is not None
-            and not (set(self.tags(db_col)) <= self._assumed_tags)
-        )
-
     def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
         type default: its base type is in ``NULLABLE_SCALARS`` and it is either an
         ``Optional[scalar]`` or sits under an ``Optional[DataModel]`` ancestor."""
-        return unwrap_optional(anno)[0] in NULLABLE_SCALARS and self.is_source_nullable(
-            db_col, anno
-        )
+        inner, is_optional = unwrap_optional(anno)
+        if inner not in NULLABLE_SCALARS:
+            return False
+        return is_optional or self.enclosing_type_tag(db_col) is not None
 
     def _db_leaf_sql_type(self, path: list[str], anno: DataType) -> Any:
         """SQL type for a leaf at ``path``, marked ``dc_nullable`` per
@@ -1436,7 +1425,10 @@ class SignalSchema:
         ancestor of leaf ``db_col``, or None when ``db_col`` is not such a leaf (or is
         itself a discriminator).
         """
-        tag = next(reversed(self.tags(db_col)), None)
+        tag = next(
+            (t for t in reversed(self.tags(db_col)) if t not in self._assumed_tags),
+            None,
+        )
         return tag.column if tag and db_col not in (tag.node, tag.column) else None
 
     def tagged_parent(self, path: str) -> "tuple[str, UnionLayout, Any] | None":
@@ -1642,10 +1634,11 @@ class SignalSchema:
 
     @staticmethod
     def _expr_references_nullable(expr: "ColumnExpr") -> bool:
-        """Whether ``expr`` references a ``dc_nullable`` column and can yield NULL."""
+        """Whether any column referenced by ``expr`` is nullable (Optional[basic] or
+        inside an Optional[DataModel] / multi-arm Union)."""
         return any(
-            isinstance(n, Column) and getattr(n.type, "dc_nullable", False)
-            for n in iterate(expr)
+            isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
+            for node in iterate(expr)
         )
 
     def group_by(

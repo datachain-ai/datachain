@@ -65,7 +65,11 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
             _source_is_nullable(name, signals_schema)
             for name in _referenced_column_names(col)
         )
-    return signals_schema.is_source_nullable(col)
+    db_col = signals_schema.to_db_col(col)
+    if signals_schema.enclosing_type_tag(db_col) is not None:
+        return True
+    _, is_optional = unwrap_optional(signals_schema.get_column_type(db_col))
+    return is_optional
 
 
 class Func(Function):  # noqa: PLW1641

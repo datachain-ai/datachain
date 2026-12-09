@@ -2067,21 +2067,15 @@ class DataChain:
     def _resolve_arm_columns(
         self, kwargs: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, str]]:
-        """``kwargs`` with arm paths arm-qualified in names and ``C()`` values,
-        and ``{resolved: original}`` for error messages.
-        """
-        schema = self.signals_schema
+        """Arm-qualify ``kwargs`` names and ``C()`` values, keeping original names."""
+        to_db = self.signals_schema.to_db_col
         resolved: dict[str, Any] = {}
         orig: dict[str, str] = {}
         for name, e in kwargs.items():
-            key = schema.to_db_col(name)
-            if key in resolved:
-                raise DataChainColumnError(
-                    name, f"multiple arguments target the same column '{key}'"
-                )
-            resolved[key] = (
-                Column(schema.to_db_col(e.name)) if isinstance(e, Column) else e
-            )
+            key = to_db(name)
+            if key in orig:
+                raise DataChainColumnError(name, f"same column as '{orig[key]}'")
+            resolved[key] = Column(to_db(e.name)) if isinstance(e, Column) else e
             orig[key] = name
         return resolved, orig
 
@@ -2113,14 +2107,11 @@ class DataChain:
                 if not unchanged:
                     raise delta_key_changed_error((orig or {}).get(name, name), method)
 
-    @staticmethod
     def _guard_union_fields(
-        schema: SignalSchema,
-        mutated: dict[str, Any],
-        kwargs: dict[str, Any],
-        orig: dict[str, str],
+        self, mutated: dict[str, Any], kwargs: dict[str, Any], orig: dict[str, str]
     ) -> None:
         """Scope union/Optional field mutations to rows whose type tags hold them."""
+        schema = self.signals_schema
         parents = set(kwargs) | {
             v.name
             for v in kwargs.values()
@@ -2130,14 +2121,13 @@ class DataChain:
             if name not in mutated or not schema.enclosing_type_tag(name):
                 continue
             if any(
-                t.column in mutated
-                or t.node in parents
-                or t.path.partition(".")[0] in parents
+                t.column in mutated or {t.node, t.path.partition(".")[0]} & parents
                 for t in schema.tags(name)
             ):
-                msg = "cannot mutate a union/Optional field with its parent"
                 raise DataChainColumnError(
-                    orig.get(name, name), f"{msg}; chain two mutate() calls"
+                    orig.get(name, name),
+                    "cannot mutate a union/Optional field with its parent; "
+                    "chain two mutate() calls",
                 )
             col = schema.column(name)
             else_ = None if getattr(col.type, "dc_nullable", False) else col
@@ -2209,7 +2199,7 @@ class DataChain:
                     mutated[name] = value  # type: ignore[assignment]
 
             new_schema = schema.mutate(kwargs)
-            self._guard_union_fields(schema, mutated, kwargs, orig)
+            self._guard_union_fields(mutated, kwargs, orig)
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
