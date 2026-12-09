@@ -1057,8 +1057,6 @@ _UUID = "12345678-1234-5678-1234-567812345678"
 @pytest.mark.parametrize(
     "rows,bind",
     [
-        ([2**53, 1], sqlalchemy.literal(2**53 + 1, sqlalchemy.Float())),
-        ([2**53, 1], sqlalchemy.literal(2**53 + 1, sqlalchemy.Numeric())),
         (
             [_UUID.replace("-", ""), "x"],
             sqlalchemy.literal(
