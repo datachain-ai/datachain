@@ -16,10 +16,7 @@ def add_auth_parser(subparsers, parent_parser) -> None:
         help=auth_help,
         formatter_class=CustomHelpFormatter,
     )
-    auth_subparser = auth_parser.add_subparsers(
-        dest="cmd",
-        help="Use `datachain auth CMD --help` to display command-specific help",
-    )
+    auth_subparser = auth_parser.add_commands(dest="cmd")
 
     auth_login_help = "Authenticate with Studio"
     auth_login_description = (

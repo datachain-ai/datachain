@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
-from urllib.parse import quote, urlparse
+from typing import Any, BinaryIO, ClassVar, cast
+from urllib.parse import quote, urlsplit
 
 from fsspec.implementations.http import HTTPFileSystem
 
@@ -8,9 +8,6 @@ from datachain.dataset import StorageURI
 from datachain.lib.file import File
 
 from .fsspec import Client
-
-if TYPE_CHECKING:
-    from datachain.cache import Cache
 
 
 class HTTPClient(Client):
@@ -32,23 +29,9 @@ class HTTPClient(Client):
         return cast("HTTPFileSystem", fs)
 
     @classmethod
-    def from_name(
-        cls,
-        name: str,
-        cache: "Cache",
-        kwargs: dict[str, Any],
-    ) -> "HTTPClient":
-        parsed = urlparse(name)
-
-        if parsed.scheme:
-            name = parsed.netloc + parsed.path
-
-        return cls(name, kwargs, cache)
-
-    @classmethod
     def split_url(cls, url: str) -> tuple[str, str]:
         """Split HTTP/HTTPS URL into domain (bucket equivalent) and path."""
-        parsed = urlparse(url)
+        parsed = urlsplit(url)
         domain = parsed.netloc
         path = parsed.path.lstrip("/")
 
@@ -67,44 +50,22 @@ class HTTPClient(Client):
 
     @classmethod
     def is_root_url(cls, url: str) -> bool:
-        parsed = urlparse(url)
+        parsed = urlsplit(url)
         return parsed.path in ("", "/") and not parsed.query and not parsed.fragment
 
     def get_uri(self, rel_path: str) -> str:
-        if self.name.startswith(("http://", "https://")):
-            base_url = self.name
-        else:
-            if rel_path and "/" in rel_path:
-                first_part = rel_path.split("/", maxsplit=1)[0]
-                if "." in first_part and not first_part.startswith("."):
-                    return f"{self.protocol}://{rel_path}"
-
-            base_url = f"{self.protocol}://{self.name}"
-
-        if rel_path:
-            # `rel_path` may include query/fragment (see split_url). Only
-            # percent-encode the path portion; keep query/fragment intact.
-            path_part = rel_path
-            query_part = ""
-            fragment_part = ""
-            if "#" in path_part:
-                path_part, fragment_part = path_part.split("#", 1)
-                fragment_part = f"#{fragment_part}"
-            if "?" in path_part:
-                path_part, query_part = path_part.split("?", 1)
-                query_part = f"?{query_part}"
-
-            # Preserve '/' delimiters and existing percent-escapes.
-            path_part = quote(path_part, safe="/%")
-            rel_path = f"{path_part}{query_part}{fragment_part}"
-
-            if not base_url.endswith("/") and not rel_path.startswith("/"):
-                base_url += "/"
-            full_url = base_url + rel_path
-        else:
-            full_url = base_url
-
-        return full_url
+        base: str = self.uri
+        path, hash_mark, fragment = rel_path.partition("#")
+        path, question_mark, query = path.partition("?")
+        if base in ("http://", "https://"):
+            # A scheme-only source keeps the host in the path.
+            host, slash, path = path.partition("/")
+            base += host + slash
+        elif rel_path and not base.endswith("/") and not rel_path.startswith("/"):
+            base += "/"
+        # Keep valid path characters as File.read() sends them; encode the rest.
+        path = quote(path, safe="/%:@!$&'()*+,;=")
+        return f"{base}{path}{question_mark}{query}{hash_mark}{fragment}"
 
     def url(
         self,
