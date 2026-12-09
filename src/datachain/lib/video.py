@@ -83,6 +83,15 @@ def _video_stream_rotation(container, video_stream) -> int:
     return _display_matrix_rotation(frame)
 
 
+def _stream_frames(container, video_stream, fps: float) -> int:
+    frames = int(video_stream.frames or 0)
+    if frames <= 0 and fps > 0:
+        duration = _video_duration(container, video_stream)
+        if duration > 0:
+            frames = ceil(duration * fps)
+    return frames
+
+
 def video_info(file: File | VideoFile, video_stream_index: int = 0) -> Video:
     """
     Returns video file information.
@@ -94,6 +103,15 @@ def video_info(file: File | VideoFile, video_stream_index: int = 0) -> Video:
     Returns:
         Video: Video file information.
     """
+    return _video_info(file, video_stream_index=video_stream_index)
+
+
+def _video_info(
+    file: File | VideoFile,
+    video_stream_index: int = 0,
+    *,
+    include_rotation: bool = True,
+) -> Video:
     file = file.as_video_file()
     _validate_video_stream_index(video_stream_index)
 
@@ -108,20 +126,9 @@ def video_info(file: File | VideoFile, video_stream_index: int = 0) -> Video:
                     "unable to extract metadata from video file",
                 )
                 _set_decode_threads(video_stream, frame_threads=False)
-                fps = _video_fps(video_stream)
-                duration = _video_duration(container, video_stream)
-
-                width = int(video_stream.width or 0)
-                height = int(video_stream.height or 0)
-                # 90/270 rotation swaps the display dimensions, as get_np() does.
-                if _video_stream_rotation(container, video_stream) in (90, 270):
-                    width, height = height, width
-                frames = int(video_stream.frames or 0)
-                if frames <= 0 and duration > 0 and fps > 0:
-                    frames = ceil(duration * fps)
-
-                format_name = container.format.name or ""
-                codec_name = video_stream.codec_context.name or ""
+                return _stream_video_info(
+                    container, video_stream, include_rotation=include_rotation
+                )
     except FileError:
         raise
     except Exception as exc:
@@ -129,14 +136,27 @@ def video_info(file: File | VideoFile, video_stream_index: int = 0) -> Video:
             "unable to extract metadata from video file", file.source, file.path
         ) from exc
 
+
+def _stream_video_info(
+    container, video_stream, *, include_rotation: bool = False
+) -> Video:
+    fps = _video_fps(video_stream)
+    width = int(video_stream.width or 0)
+    height = int(video_stream.height or 0)
+    rotation = (
+        _video_stream_rotation(container, video_stream) if include_rotation else 0
+    )
+    # 90/270 rotation swaps the display dimensions, as get_np() does.
+    if rotation in (90, 270):
+        width, height = height, width
     return Video(
         width=width,
         height=height,
         fps=fps,
-        duration=duration,
-        frames=frames,
-        format=format_name,
-        codec=codec_name,
+        duration=_video_duration(container, video_stream),
+        frames=_stream_frames(container, video_stream, fps),
+        format=container.format.name or "",
+        codec=video_stream.codec_context.name or "",
     )
 
 
@@ -312,6 +332,29 @@ def video_frame_np(
     return _frame_to_ndarray(decoded_frame)
 
 
+class _FrameRangeError(ValueError):
+    pass
+
+
+def _validate_frame_end(start: int, end: int) -> None:
+    if end < 0:
+        raise _FrameRangeError("end_frame must be a non-negative integer.")
+    if start > end:
+        raise _FrameRangeError("start_frame must be less than or equal to end_frame.")
+
+
+def _validate_frame_bounds(
+    start: int, end: int | None, step: int, video_stream_index: int
+) -> None:
+    if start < 0:
+        raise ValueError("start_frame must be a non-negative integer.")
+    if step < 1:
+        raise ValueError("step must be a positive integer.")
+    _validate_video_stream_index(video_stream_index)
+    if end is not None:
+        _validate_frame_end(start, end)
+
+
 def validate_frame_range(
     video: VideoFile,
     start: int = 0,
@@ -332,19 +375,11 @@ def validate_frame_range(
     Returns:
         tuple[int, int, int]: Start frame index, end frame index, and step.
     """
-    if start < 0:
-        raise ValueError("start_frame must be a non-negative integer.")
-    if step < 1:
-        raise ValueError("step must be a positive integer.")
-    _validate_video_stream_index(video_stream_index)
+    _validate_frame_bounds(start, end, step, video_stream_index)
 
     if end is None:
-        end = video.get_info(video_stream_index=video_stream_index).frames
-
-    if end < 0:
-        raise ValueError("end_frame must be a non-negative integer.")
-    if start > end:
-        raise ValueError("start_frame must be less than or equal to end_frame.")
+        end = video._get_stream_info(video_stream_index=video_stream_index).frames
+        _validate_frame_end(start, end)
 
     return start, end, step
 
@@ -415,17 +450,23 @@ def sample_video_frames(
         ) from exc
 
 
+def _needs_default_blocks(video: VideoFile, start: int, end: int, frames: int) -> bool:
+    return (
+        frames <= 0 or video.size * (end - start) > SMALL_BLOCK_WINDOW_MAX_SIZE * frames
+    )
+
+
 def _frames_block_size(
-    video: VideoFile, start: int, end: int, video_stream_index: int
+    video: VideoFile, start: int, end: int | None, video_stream_index: int
 ) -> int | None:
     """Small blocks for a short window from mid-file, where read-ahead is wasted."""
     if start == 0 or video.size <= 0:
         return None
-    try:
-        frames = video.get_info(video_stream_index=video_stream_index).frames
-    except FileError:
-        return None
-    if frames <= 0 or video.size * (end - start) > SMALL_BLOCK_WINDOW_MAX_SIZE * frames:
+    info = video._cached_stream_info(video_stream_index)
+    if info is None:
+        return PARTIAL_READ_BLOCK_SIZE
+    frames = info.frames
+    if _needs_default_blocks(video, start, frames if end is None else end, frames):
         return None
     return PARTIAL_READ_BLOCK_SIZE
 
@@ -434,15 +475,19 @@ class _SequentialDecodeError(Exception):
     """Decoding has to start from frame 0, so small blocks would only slow it."""
 
 
+class _LargeWindowError(Exception):
+    """Window is large or frame count unknown, so default blocks fit better."""
+
+
 def video_frames(
     video: VideoFile,
     start: int,
-    end: int,
+    end: int | None,
     step: int,
     video_stream_index: int = 0,
 ) -> Iterator[VideoFrame]:
     """Yield video frames with decoded timestamps when available."""
-    _validate_video_stream_index(video_stream_index)
+    _validate_frame_bounds(start, end, step, video_stream_index)
 
     try:
         block_size = _frames_block_size(video, start, end, video_stream_index)
@@ -450,11 +495,11 @@ def video_frames(
             yield from _read_video_frames(
                 video, start, end, step, video_stream_index, block_size
             )
-        except _SequentialDecodeError:
+        except (_SequentialDecodeError, _LargeWindowError):
             yield from _read_video_frames(
                 video, start, end, step, video_stream_index, None
             )
-    except FileError:
+    except (FileError, _FrameRangeError):
         raise
     except Exception as exc:
         raise FileError(
@@ -465,11 +510,12 @@ def video_frames(
 def _read_video_frames(
     video: VideoFile,
     start: int,
-    end: int,
+    end: int | None,
     step: int,
     video_stream_index: int,
     block_size: int | None,
 ) -> Iterator[VideoFrame]:
+    cache = video._stream_info_cache()
     with video.open(block_size=block_size) as f:
         with av.open(f) as container:
             input_container: Any = container
@@ -482,6 +528,17 @@ def _read_video_frames(
             )
             _set_decode_threads(video_stream)
             fps = _video_fps(video_stream)
+            frames = _stream_frames(input_container, video_stream, fps)
+            if video._cached_stream_info(video_stream_index, cache=cache) is None:
+                info = _stream_video_info(input_container, video_stream)
+                cache[(video_stream_index, False)] = info
+            if end is None:
+                end = frames
+                _validate_frame_end(start, end)
+            if start == end:
+                return
+            if block_size and _needs_default_blocks(video, start, end, frames):
+                raise _LargeWindowError
             seeked = _seek_to_frame(input_container, f, video_stream, start, fps)
             if block_size and not seeked:
                 raise _SequentialDecodeError
@@ -529,7 +586,7 @@ def video_frame(
 ) -> VideoFrame:
     """Return one video frame reference with an FPS-derived timestamp."""
     _validate_video_stream_index(video_stream_index)
-    info = video.get_info(video_stream_index=video_stream_index)
+    info = video._get_stream_info(video_stream_index=video_stream_index)
     timestamp = frame / info.fps if info.fps > 0 else -1.0
     return VideoFrame(
         video=video,
