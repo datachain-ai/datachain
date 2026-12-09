@@ -1147,7 +1147,7 @@ def test_open_object_rejects_inconsistent_pinned_size(cloud_type, client, mocker
 
 @pytest.mark.parametrize(
     "cloud_type,metadata_calls",
-    [("s3", 0), ("gs", 1), ("azure", 2)],
+    [("s3", 0), ("gs", 1), ("azure", 0)],
     indirect=["cloud_type"],
 )
 @pytest.mark.parametrize("version_aware", [False, True], indirect=True)

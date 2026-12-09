@@ -569,12 +569,15 @@ class Client(ABC):
         fetch = sync(self.fs.loop, self._checked_fetch, file, True)
         if not fetch:
             return None
+        default_block_size = getattr(
+            self.fs, "default_block_size", getattr(self.fs, "blocksize", None)
+        )
         stream = _CheckedFile(
             self,
             file,
             fetch,
             loc,
-            block_size=block_size or self.fs.default_block_size,
+            block_size=block_size or default_block_size,
             cache_type=cache_type,
         )
         file.version = version or file.version  # a fetch reads on from it
