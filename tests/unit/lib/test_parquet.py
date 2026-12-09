@@ -1277,6 +1277,7 @@ def test_read_parquet_pushes_no_filter_on_a_column_another_relation_selected(
     assert [r["x"] for r in query.to_db_records()] == [20, 20, 20]
 
 
+@skip_if_not_sqlite  # ClickHouse rejects the outer reference to `null`
 def test_read_parquet_pushes_no_filter_across_an_unquoted_select(tmp_dir, test_session):
     pq.write_table(
         pa.table({"null": [10, 20], "id": [1, 2]}), path := tmp_dir / "x.parquet"
