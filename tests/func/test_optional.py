@@ -15,8 +15,10 @@ from typing import Optional
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
+from pydantic import Field
 
 import datachain as dc
+from datachain import C, func
 from datachain.lib.data_model import DataModel, unwrap_optional
 from datachain.lib.file import File
 from tests.utils import skip_if_not_sqlite
@@ -1587,4 +1589,56 @@ def test_outer_merge_typed_map_distinguishes_all_null_model_from_unmatched(
     assert merged.to_list("p", "absent") == [
         (_Payload(name=None), False),
         (None, True),
+    ]
+
+
+def test_func_nullability_propagates_through_containers_and_expr_args(test_session):
+    class _Doc(DataModel):
+        tags: list[str] = Field(default_factory=list)
+
+    chain = dc.read_values(
+        id=[1, 2],
+        g=[1, 1],
+        text=["a b", None],
+        score=[5, None],
+        doc=[None, _Doc(tags=["x", "y"])],
+        output={
+            "id": int,
+            "g": int,
+            "text": str | None,
+            "score": int | None,
+            "doc": _Doc | None,
+        },
+        session=test_session,
+    )
+    w = func.window(partition_by="g", order_by="id")
+    out = chain.mutate(
+        parts=func.string.split("text", " "),
+        first_word=func.array.get_element(func.string.split("text", " "), 0),
+        win_len=func.array.length(func.first("doc.tags").over(w)),
+        big=func.greatest(C("score") + 1, 0),
+        small=func.least(C("score") + 1, 10),
+        present=func.not_(func.isnone("text")),
+        flag=func.ifelse(func.isnone("text"), 0, 1),
+    )
+    assert out.schema["parts"] == list[str]
+    assert out.schema["first_word"] == str | None
+    assert out.schema["win_len"] == int | None
+    assert out.schema["big"] == int | None
+    assert out.schema["small"] == int | None
+    assert out.schema["present"] is bool
+    assert out.schema["flag"] is int
+
+    # Keep split out of NULL rows on SQLite (sqlite_string_split expects str).
+    out.select("id", "first_word", "win_len", "big", "small", "present", "flag").save(
+        "func_nullable_prop"
+    )
+    reloaded = dc.read_dataset("func_nullable_prop", session=test_session).order_by(
+        "id"
+    )
+    assert reloaded.to_list(
+        "first_word", "win_len", "big", "small", "present", "flag"
+    ) == [
+        ("a", None, 6, 6, True, 1),
+        (None, None, None, None, False, 0),
     ]

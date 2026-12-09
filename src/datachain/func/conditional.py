@@ -7,7 +7,6 @@ from sqlalchemy import or_ as sql_or
 from sqlalchemy import true as sql_true
 
 from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import conditional
@@ -26,6 +25,9 @@ CaseT = int | float | complex | bool | str | Func | ColumnExpr
 class _IsNoneFunc(_TagAwareFunc):
     """``isnone``: a tagged union is None when its ``_type_tag`` is NULL; any other
     column is plain ``col IS NULL``."""
+
+    def _can_return_null(self, signals_schema: "SignalSchema | None") -> bool:
+        return False
 
     def is_nullable_result(
         self,
@@ -50,6 +52,21 @@ class _IsNoneFunc(_TagAwareFunc):
 class _CaseFunc(Func):
     """``case`` preserves nullable return values and unmatched rows."""
 
+    def _can_return_null(self, signals_schema: "SignalSchema | None") -> bool:
+        if self.kwargs.get("else_") is None:
+            return True
+        if signals_schema is None:
+            return False
+        values = [
+            self.kwargs["else_"],
+            *(b[1] for b in self.cols if isinstance(b, tuple)),
+        ]
+        return any(
+            isinstance(value, (ColumnExpr, Func))
+            and _source_is_nullable(value, signals_schema)
+            for value in values
+        )
+
     def is_nullable_result(
         self,
         signals_schema: "SignalSchema | None",
@@ -57,34 +74,26 @@ class _CaseFunc(Func):
     ) -> bool:
         if self.kwargs.get("else_") is None:
             return True
-        if signals_schema is None:
-            return False
-        inner, _ = unwrap_optional(col_type or self.get_result_type(signals_schema))
-        values = [
-            self.kwargs["else_"],
-            *(b[1] for b in self.cols if isinstance(b, tuple)),
-        ]
-        return inner in NULLABLE_SCALARS and any(
-            isinstance(value, (ColumnExpr, Func))
-            and _source_is_nullable(value, signals_schema)
-            for value in values
-        )
+        return super().is_nullable_result(signals_schema, col_type)
 
 
 class _LogicalFunc(Func):
     """``and_``/``or_``/``not_`` are nullable when any operand is (three-valued
     logic). Operands may be ``ColumnExpr`` in ``args``, so check ``cols`` too."""
 
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
+    def _can_return_null(self, signals_schema: "SignalSchema | None") -> bool:
         if signals_schema is None:
             return False
         return any(
             _source_is_nullable(op, signals_schema) for op in (*self.cols, *self.args)
         )
+
+    def is_nullable_result(
+        self,
+        signals_schema: "SignalSchema | None",
+        col_type: "DataType | None" = None,
+    ) -> bool:
+        return self._can_return_null(signals_schema)
 
 
 class _GreatestLeastFunc(Func):

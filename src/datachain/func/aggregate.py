@@ -22,6 +22,9 @@ AggColT = str | Column | ColumnExpr | Func
 class _CountFunc(_TagAwareFunc):
     """``count`` of a tagged union counts present rows (``_type_tag`` not NULL)."""
 
+    def _can_return_null(self, signals_schema: "SignalSchema | None") -> bool:
+        return False
+
     def is_nullable_result(
         self,
         signals_schema: "SignalSchema | None",

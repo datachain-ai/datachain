@@ -58,7 +58,7 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
     if signals_schema is None:
         return False
     if isinstance(col, Func):
-        return col.is_nullable_result(signals_schema)
+        return col._can_return_null(signals_schema)
     if not isinstance(col, str):
         # ColumnExpr operand: nullable if any referenced column is.
         return any(
@@ -423,6 +423,19 @@ class Func(Function):  # noqa: PLW1641
                 return first_col.get_col_name()
         return self.name
 
+    def _can_return_null(self, signals_schema: "SignalSchema | None") -> bool:
+        """Whether this func expression can evaluate to NULL at runtime (even when
+        its own return type is a non-nullable container like ``list[T]``)."""
+        if signals_schema is None:
+            return False
+        return any(
+            _source_is_nullable(c, signals_schema) for c in self._db_cols
+        ) or any(
+            _source_is_nullable(a, signals_schema)
+            for a in self.args
+            if isinstance(a, (ColumnElement, Func))
+        )
+
     def is_nullable_result(
         self,
         signals_schema: "SignalSchema | None",
@@ -435,9 +448,7 @@ class Func(Function):  # noqa: PLW1641
         if col_type is None:
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
-        return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self._db_cols
-        )
+        return inner in NULLABLE_SCALARS and self._can_return_null(signals_schema)
 
     def get_result_type(
         self, signals_schema: "SignalSchema | None" = None
