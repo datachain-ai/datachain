@@ -1,8 +1,13 @@
+import asyncio
 import base64
 import importlib
 import json
 import pickle
+import posixpath
 import re
+import threading
+import time
+from contextlib import aclosing
 from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
@@ -13,13 +18,18 @@ from urllib.parse import parse_qs, unquote
 import pytest
 from fsspec.asyn import sync
 from huggingface_hub import hf_file_system
+from huggingface_hub.errors import (
+    EntryNotFoundError,
+    GatedRepoError,
+    HfHubHTTPError,
+)
 from huggingface_hub.hf_file_system import HfFileSystemFile
 from huggingface_hub.utils import _http, get_session
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
 from datachain.client.hf import HfClient
-from datachain.client.hf_file_system import PinnedHfFileSystem
+from datachain.client.hf_file_system import HubListing, PinnedHfFileSystem
 from datachain.lib.file import File
 
 if TYPE_CHECKING:
@@ -43,10 +53,20 @@ class FakeHub:
         self.bucket_hashes: dict[str, str] = {}  # Xet hashes other than xet-<path>
         self.page_size: int | None = None  # of a tree listing
         self.last_commits = True  # whether expanded entries name their commit
-        self.expand = False  # whether the current request expands entries
+        self._local = threading.local()  # per request, as requests run in parallel
         self.serve_file: Callable | None = None  # (request, body) -> Response
+        self.intercept: Callable | None = None  # request -> Response, or None
         self.requests: list[str] = []
         self.closed: list[str] = []
+
+    @property
+    def expand(self) -> bool:
+        """Whether the current request expands entries."""
+        return getattr(self._local, "expand", False)
+
+    @expand.setter
+    def expand(self, value: bool) -> None:
+        self._local.expand = value
 
     def commit(self, sha: str, files: dict[str, bytes], *refs: str) -> None:
         self.commits[sha] = files
@@ -103,6 +123,8 @@ class FakeHub:
     def _tree(self, request, files: dict[str, bytes], folder: str, sha: str = ""):
         recursive = request.url.params.get("recursive") in ("true", "True")
         prefix, names = f"{folder}/" if folder else "", set[str]()
+        if recursive and not sha:  # a bucket lists by key prefix, not by folder
+            names = {f for f in files if f.startswith(folder)}
         for f in files:
             if f.startswith(prefix):
                 parts = f[len(prefix) :].split("/")
@@ -196,8 +218,12 @@ class FakeHub:
         query = request.url.query + b"&" + request.content
         self.expand = "expand=true" in query.decode().lower()
         self.requests.append(path)
+        if self.intercept and (response := self.intercept(request)):
+            return response
         response = self._repo(request, path) or self._bucket(request, path)
-        if response is None and re.match(r"/(api/)?(datasets|models|spaces)/", path):
+        if response is None and re.match(
+            r"/(api/)?(datasets|models|spaces|buckets)/", path
+        ):
             return self._error(404, "RepoNotFound")
         return response
 
@@ -444,6 +470,8 @@ def test_a_relisting_reads_the_hubs_current_tree(client, hub):
     assert sync(get_loop(), versions) == [NEW]
     hub.commit("c" * 40, {"a.txt": b"newest"}, "main")
     assert sync(get_loop(), versions) == ["c" * 40]
+    file = client.get_file_info("org/repo/a.txt")
+    assert (file.etag, file.version) == ("blob-cccc-a.txt", "c" * 40)
 
 
 @pytest.mark.parametrize("version", [OLD, "main"])
@@ -560,6 +588,525 @@ def test_special_ref_path_matches_sdk_parsing(client, hub):
     resolved = client.fs.sync_fs.resolve_path(path, revision=OLD)
     assert resolved.path_in_repo == expected.path_in_repo
     assert resolved.revision == OLD
+
+
+def _listing(client, prefix):
+    async def pages():
+        return [
+            [(r.path, r.size, r.etag, r.version) for r in page]
+            async for page in client.scandir(prefix)
+        ]
+
+    return sync(get_loop(), pages)
+
+
+def _tree_requests(hub) -> int:
+    return len([r for r in hub.requests if "/tree/" in r])
+
+
+def test_recursive_listing_keeps_each_files_last_commit(client, hub):
+    hub.commit(OLD, {"data/a.json": b"a", "data/deep/b.json": b"b"})
+    hub.commit(NEW, {"data/a.json": b"a", "data/deep/b.json": b"new b"}, "main")
+
+    assert _listing(client, "org/repo@main/data") == [
+        [
+            ("org/repo@main/data/a.json", 1, "blob-aaaa-data/a.json", OLD),
+            ("org/repo@main/data/deep/b.json", 5, "blob-bbbb-data/deep/b.json", NEW),
+        ]
+    ]
+    assert _tree_requests(hub) == 1  # one recursive request, not one per directory
+
+
+@pytest.mark.parametrize("path", ["org/repo@main/a.txt", "org/repo@main/a.txt/"])
+def test_listing_a_file_lists_nothing(client, hub, path):
+    assert _listing(client, path) == []
+
+
+@pytest.mark.parametrize("path", ["missing", "missing/sub"])
+def test_recursive_listing_of_a_missing_path(client, hub, path):
+    with pytest.raises(FileNotFoundError, match=f"repo@main/{path}$"):
+        _listing(client, f"org/repo@main/{path}")
+
+
+@pytest.mark.parametrize(
+    "name,path,reason",
+    [
+        ("datasets", "org/nope", " (RepositoryNotFoundError)"),
+        ("datasets", "org/repo@nope", " (RevisionNotFoundError)"),
+        ("datasets", "org/repo@nope/sub", " (RevisionNotFoundError)"),
+        ("buckets", "org/nope/logs", " (BucketNotFoundError)"),
+    ],
+)
+def test_listing_a_missing_repo_revision_or_bucket(catalog, hub, name, path, reason):
+    client = HfClient(name, {"token": False}, catalog.cache)
+    with pytest.raises(FileNotFoundError, match=re.escape(f"{name}/{path}{reason}")):
+        _listing(client, path)
+
+
+@pytest.mark.parametrize("endpoint", ["/revision/", "/tree/", "/paths-info/"])
+def test_listing_a_gated_repository_raises_gated_repo_error(client, hub, endpoint):
+    hub.intercept = lambda request: (
+        hub._error(401, "GatedRepo") if endpoint in request.url.path else None
+    )
+    with pytest.raises(GatedRepoError):
+        _listing(client, "org/repo")
+
+
+def test_missing_and_file_probes_use_pinned_commit(catalog, client, hub):
+    hub.commit(OLD, {}, "main")
+
+    def add_at_new(request):
+        if "/tree/" in request.url.path:
+            hub.commit(NEW, {"data/a.txt": b"x"}, "main")
+
+    hub.intercept = add_at_new
+    with pytest.raises(FileNotFoundError):
+        _listing(client, "org/repo@main/data")
+    assert f"/api/datasets/org/repo/paths-info/{OLD}" in hub.requests
+    assert "/api/datasets/org/repo/paths-info/main" not in hub.requests
+
+    hub.requests.clear()
+    hub.commit(OLD, {"a.txt": b"old"}, "main")
+
+    def delete_at_new(request):
+        if "/tree/" in request.url.path:
+            hub.commit(NEW, {}, "main")
+
+    hub.intercept = delete_at_new
+    assert _listing(client, "org/repo@main/a.txt") == []
+    assert f"/api/datasets/org/repo/paths-info/{OLD}" in hub.requests
+
+    hub.intercept = None
+    bucket_client = HfClient("buckets", {"token": False}, catalog.cache)
+    with pytest.raises(FileNotFoundError):
+        _listing(bucket_client, "org/bucket/missing")
+
+
+@pytest.mark.parametrize(
+    "name,path", [("datasets", "org/repo"), ("buckets", "org/bucket")]
+)
+def test_root_tree_entry_not_found_raises_file_not_found(catalog, hub, name, path):
+    client = HfClient(name, {"token": False}, catalog.cache)
+    hub.intercept = lambda request: (
+        hub._error(404, "EntryNotFound")
+        if "/tree/" in request.url.path or request.url.path.endswith("/tree")
+        else None
+    )
+    with pytest.raises(FileNotFoundError):
+        _listing(client, path)
+
+
+def test_a_listing_asks_for_the_commit_once(client, hub):
+    assert _listing(client, "org/repo")
+    assert len([r for r in hub.requests if _is_repo_info(r)]) == 1
+
+
+def _paths_info(request) -> list[str] | None:
+    if request.method == "POST" and "/paths-info/" in request.url.path:
+        return parse_qs(request.content.decode())["paths"]
+    return None
+
+
+@pytest.mark.parametrize("revision", ["", f"@{NEW}"])
+def test_a_large_tree_lists_one_commit_in_batches_of_paths(
+    client, hub, monkeypatch, revision
+):
+    monkeypatch.setattr(HubListing, "PATHS", 50)
+    files = {f"d{i % 3}/f{i:03}": bytes(i) for i in range(120)}
+    first = dict(list(files.items())[:60])
+    hub.commit(OLD, first)
+    hub.commit(NEW, files, "main")
+    hub.page_size = 60
+    tree, batches = hub._tree, []
+
+    def moving_main(request, *args):
+        hub.commit("c" * 40, {}, "main")
+        return tree(request, *args)
+
+    def record(request):
+        if (paths := _paths_info(request)) is not None:
+            batches.append(paths)
+
+    hub._tree = moving_main
+    hub.intercept = record
+
+    rows = [row for page in _listing(client, f"org/repo{revision}") for row in page]
+
+    def last(path):
+        return OLD if path in first else NEW
+
+    assert sorted(rows) == [
+        (f"org/repo{revision}/{p}", len(data), f"blob-{last(p)[:4]}-{p}", last(p))
+        for p, data in sorted(files.items())
+    ]
+    assert sorted(p for batch in batches for p in batch) == sorted(files)
+    assert max(map(len, batches)) <= 50
+    assert _tree_requests(hub) > 1
+
+
+def test_a_large_folder_is_expanded_in_few_requests(client, hub):
+    hub.commit(NEW, {f"data/{i:04}.txt": b"x" for i in range(2000)}, "main")
+    hub.page_size = 1000
+
+    rows = [row for page in _listing(client, "org/repo") for row in page]
+
+    assert len(rows) == 2000
+    assert len([r for r in hub.requests if "/paths-info/" in r]) <= 5
+
+
+def test_a_failed_later_tree_page_fails_the_listing(client, hub):
+    hub.commit(NEW, {f"s{i:04}/data/f.bin": b"x" for i in range(600)}, "main")
+    hub.page_size = 1000  # 600 files and 1,200 folders: 2 pages
+    tree = hub._tree
+
+    def second_page_missing(request, *args):
+        if "cursor" in str(request.url):
+            return hub._error(404, "EntryNotFound")
+        return tree(request, *args)
+
+    hub._tree = second_page_missing
+
+    with pytest.raises(EntryNotFoundError):
+        _listing(client, "org/repo")
+
+
+def test_a_revision_with_slashes_is_quoted(client, hub):
+    hub.commit("c" * 40, {"p.parquet": b"x"}, "refs/convert/parquet")
+    raw: list[str] = []
+    hub.intercept = lambda request: raw.append(request.url.raw_path.decode())
+
+    rows = _listing(client, "org/repo@refs/convert/parquet")
+
+    assert rows == [
+        [
+            (
+                "org/repo@refs/convert/parquet/p.parquet",
+                1,
+                "blob-cccc-p.parquet",
+                "c" * 40,
+            )
+        ]
+    ]
+    assert any("/revision/refs%2Fconvert%2Fparquet" in r for r in raw)
+
+
+def test_an_incomplete_paths_info_reply_fails_the_listing(client, hub):
+    hub.commit(OLD, {f"f{i:02}": b"x" for i in range(60)})
+    edits = {
+        "f00": [],
+        "f01": [{"type": "directory", "path": "f01", "oid": "tree"}],
+        "f02": [{"type": "file", "path": "f02", "size": 1, "oid": "x"}] * 2,
+        "f03": [{"type": "file", "path": "f04", "size": 1, "oid": "x"}],
+    }
+
+    for path, edit in edits.items():
+
+        def reply(request, path=path, edit=edit):
+            if (paths := _paths_info(request)) is None:
+                return None
+            files = hub._entries(hub.commits[OLD], paths, OLD)
+            files = [e for e in files if e["path"] != path] + edit
+            return hub.http.Response(200, json=files)
+
+        hub.intercept = reply
+        with pytest.raises(RuntimeError, match=rf"{OLD} does not name the 60 files"):
+            _listing(client, f"org/repo@{OLD}")
+
+
+def _is_repo_info(path: str) -> bool:
+    return bool(re.fullmatch(r"/api/datasets/org/repo(/revision/[^/]+)?", path))
+
+
+def test_a_tree_at_a_commit_without_a_sha_fails(client, hub):
+    hub.intercept = lambda request: (
+        hub.http.Response(200, json={"id": "org/repo"})
+        if _is_repo_info(request.url.path)
+        else None
+    )
+    with pytest.raises(RuntimeError, match="No sha"):
+        _listing(client, "org/repo")
+
+
+def test_a_throttled_or_failing_paths_info_is_retried(client, hub, monkeypatch):
+    hub.commit(NEW, {f"f{i:02}": b"x" for i in range(60)}, "main")
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    errors = [
+        hub.http.Response(429, headers={"RateLimit": '"api";r=0;t=55'}),
+        hub.http.Response(503),
+    ]
+    hub.intercept = lambda request: (
+        errors.pop(0) if _paths_info(request) is not None and errors else None
+    )
+
+    rows = [row for page in _listing(client, "org/repo") for row in page]
+
+    assert len(rows) == 60
+    assert sleeps[0] == 56
+    assert len(sleeps) == 2
+
+
+def test_a_paused_listing_reads_a_bounded_number_of_pages(client, hub, monkeypatch):
+    monkeypatch.setattr(HubListing, "PATHS", 50)
+    hub.commit(NEW, {f"data/{i:05}.txt": b"x" for i in range(10_000)}, "main")
+    hub.page_size = 50  # 200 pages
+    paused = threading.Event()
+
+    async def first_page():
+        async with aclosing(client.scandir("org/repo/data")) as pages:
+            async for _ in pages:
+                await asyncio.sleep(0.5)  # the listing reads ahead meanwhile
+                paused.set()
+                return
+
+    sync(get_loop(), first_page)
+
+    assert paused.is_set()
+    assert len([r for r in hub.requests if "/paths-info/" in r]) < 100
+
+
+def test_recursive_listing_of_a_bucket_skips_siblings(catalog, hub):
+    hub.bucket.update({"logs/a.parquet": b"a" * 100, "logs_old/b.parquet": b"b"})
+    hub.bucket.update({f"logs_old/{i:03}": b"x" for i in range(500)})
+    hub.page_size = 50
+    client = HfClient("buckets", {"token": False}, catalog.cache)
+
+    assert _listing(client, "org/bucket/logs") == [
+        [("org/bucket/logs/a.parquet", 100, "xet-logs/a.parquet", "")]
+    ]
+    assert _tree_requests(hub) == 1
+
+
+def test_recursive_listing_of_a_bucket_skips_folder_markers(catalog, hub):
+    hub.bucket.update(
+        {
+            "logs/": b"",
+            "logs/a.parquet": b"a",
+            "logs/sub/": b"",
+            "logs/sub/b.parquet": b"bb",
+            "empty/": b"",
+        }
+    )
+    client = HfClient("buckets", {"token": False}, catalog.cache)
+
+    assert _listing(client, "org/bucket/logs") == [
+        [
+            ("org/bucket/logs/a.parquet", 1, "xet-logs/a.parquet", ""),
+            ("org/bucket/logs/sub/b.parquet", 2, "xet-logs/sub/b.parquet", ""),
+        ]
+    ]
+    assert _listing(client, "org/bucket/empty") == []
+
+
+def test_recursive_listing_with_dot_segment_prefix_preserves_canonical_path(
+    catalog, client, hub
+):
+    hub.commit(NEW, {"a/b/c.txt": b"c", "other/d.txt": b"d"}, "main")
+    tree = hub._tree
+
+    def normalized_tree(request, files, folder, sha=""):
+        if sha and folder:
+            norm = posixpath.normpath(folder)
+            folder = "" if norm == "." else norm
+        return tree(request, files, folder, sha)
+
+    hub._tree = normalized_tree
+
+    assert _listing(client, "org/repo/a/./b") == [
+        [("org/repo/a/b/c.txt", 1, "blob-bbbb-a/b/c.txt", NEW)]
+    ]
+    scoped = HfClient("datasets/org/repo/a", {"token": False}, catalog.cache)
+    assert _listing(scoped, "../other") == []
+
+    dot_scoped = HfClient.from_source(
+        "hf://datasets/org/repo/a/./b", catalog.cache, token=False
+    )
+    assert _listing(dot_scoped, "") == [[("c.txt", 1, "blob-bbbb-a/b/c.txt", NEW)]]
+
+
+def test_scoped_client_at_dot_root_lists_files(catalog, hub):
+    scoped = HfClient.from_source(
+        "hf://datasets/org/repo/.", catalog.cache, token=False
+    )
+    assert _listing(scoped, "") == [[("a.txt", 6, "blob-bbbb-a.txt", NEW)]]
+
+
+@pytest.mark.parametrize("hold_on", ["/revision/", "/tree/"])
+def test_closing_listing_during_initial_fetch_stops_further_tree_gets(
+    client, hub, monkeypatch, hold_on
+):
+    hub.commit(NEW, {"a/b/c/d/e/f/g/h/i.txt": b"x"}, "main")
+    hub.page_size = 1
+    in_flight, release, worker_done = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    closed = threading.Event()
+    after_close: list[str] = []
+
+    to_thread = asyncio.to_thread
+
+    async def tracked_to_thread(func, *args, **kwargs):
+        def run():
+            try:
+                return func(*args, **kwargs)
+            finally:
+                worker_done.set()
+
+        return await to_thread(run)
+
+    monkeypatch.setattr(asyncio, "to_thread", tracked_to_thread)
+
+    def intercept(request):
+        if closed.is_set():
+            after_close.append(str(request.url))
+        if hold_on in request.url.path and not in_flight.is_set():
+            in_flight.set()
+            release.wait(5)
+
+    hub.intercept = intercept
+
+    async def cancel_and_close():
+        pages = aiter(client.scandir("org/repo"))
+        task = asyncio.create_task(anext(pages))
+        await to_thread(in_flight.wait, 5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await pages.aclose()
+        closed.set()
+        release.set()
+
+    sync(get_loop(), cancel_and_close)
+    assert worker_done.wait(5)
+    assert after_close == []
+    assert _tree_requests(hub) == (0 if hold_on == "/revision/" else 1)
+
+
+def test_recursive_listing_streams_pages_and_stops_on_cancel(client, hub, monkeypatch):
+    monkeypatch.setattr(HubListing, "PATHS", 1)
+    hub.commit(NEW, {"a.txt": b"a", "b.txt": b"b", "c.txt": b"c"}, "main")
+    paths = [[row[0] for row in page] for page in _listing(client, "org/repo")]
+    assert paths == [["org/repo/a.txt"], ["org/repo/b.txt"], ["org/repo/c.txt"]]
+
+    async def cancel_after_first_page():
+        async with aclosing(client.scandir("org/repo")) as pages:
+            async for page in pages:
+                return [row.path for row in page]
+
+    assert sync(get_loop(), cancel_after_first_page) == ["org/repo/a.txt"]
+
+
+def test_a_413_halves_the_paths_sent(client, hub):
+    hub.commit(NEW, {f"f{i:03}": b"x" for i in range(200)}, "main")
+    sizes: list[int] = []
+
+    def limit(request):
+        if (paths := _paths_info(request)) is None:
+            return None
+        sizes.append(len(paths))
+        return hub.http.Response(413) if len(paths) > 100 else None
+
+    hub.intercept = limit
+
+    assert len([row for page in _listing(client, "org/repo") for row in page]) == 200
+    assert sizes == [200, 100, 100]
+
+
+@pytest.mark.parametrize("status", [403, 413])
+def test_paths_info_propagates_non_413_and_single_path_413_errors(client, hub, status):
+    hub.intercept = lambda request: (
+        hub.http.Response(status) if _paths_info(request) is not None else None
+    )
+
+    with pytest.raises(HfHubHTTPError) as exc:
+        _listing(client, "org/repo")
+    assert exc.value.response.status_code == status
+
+
+def test_pending_expand_tasks_are_cleaned_up_on_error(client, hub, monkeypatch):
+    monkeypatch.setattr(HubListing, "PATHS", 1)
+    hub.commit(NEW, {f"f{i}.txt": b"x" for i in range(6)}, "main")
+    hub.intercept = lambda request: (
+        hub.http.Response(403) if _paths_info(request) is not None else None
+    )
+    unretrieved: list[dict] = []
+    loop = get_loop()
+    orig_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unretrieved.append(ctx))
+    try:
+        with pytest.raises(HfHubHTTPError):
+            _listing(client, "org/repo")
+    finally:
+        loop.set_exception_handler(orig_handler)
+
+    assert unretrieved == []
+
+
+def test_model_and_repo_scoped_clients_list_and_resolve_rel_paths(catalog, hub):
+    models_client = HfClient("models", {"token": False}, catalog.cache)
+    assert models_client.rel_path("org/repo/a.txt") == "org/repo/a.txt"
+    assert models_client.rel_path("models/org/repo/a.txt") == "org/repo/a.txt"
+
+    async def nested_models():
+        return [
+            row.path
+            async for page in models_client.scandir("org/repo", method="nested")
+            for row in page
+        ]
+
+    assert sync(get_loop(), nested_models) == ["org/repo/a.txt"]
+
+    scoped_models = HfClient("models/org/repo", {"token": False}, catalog.cache)
+    assert scoped_models.rel_path("org/repo/a.txt") == "a.txt"
+
+    short_model = HfClient("org", {"token": False}, catalog.cache)
+    assert short_model.rel_path("models/org/repo/a.txt") == "repo/a.txt"
+    assert _listing(short_model, "repo") == [
+        [("repo/a.txt", 6, "blob-bbbb-a.txt", NEW)]
+    ]
+
+    scoped_dataset = HfClient("datasets/org/repo", {"token": False}, catalog.cache)
+    assert _listing(scoped_dataset, "") == [[("a.txt", 6, "blob-bbbb-a.txt", NEW)]]
+
+
+def test_a_nested_listing_lists_the_repository(client, hub):
+    async def rows():
+        return [
+            row.path
+            async for page in client.scandir("org/repo", method="nested")
+            for row in page
+        ]
+
+    assert sync(get_loop(), rows) == ["org/repo/a.txt"]
+
+
+def test_recursive_listing_rows_carry_source_and_commit_date(client, hub):
+    async def rows():
+        return [row async for page in client.scandir("org/repo") for row in page]
+
+    [row] = sync(get_loop(), rows)
+
+    assert row.source == "hf://datasets"
+    assert row.last_modified == datetime(2024, 10, 12, tzinfo=UTC)
+
+
+def test_listing_an_empty_repository(client, hub):
+    hub.commit(NEW, {}, "main")
+    assert _listing(client, "org/repo") == []
+
+
+def test_listing_a_folder_with_an_at_sign_in_its_name(client, hub):
+    hub.commit(NEW, {"a@b/c.txt": b"x"}, "main")
+    assert _listing(client, "org/repo/a@b") == [
+        [("org/repo/a@b/c.txt", 1, "blob-bbbb-a@b/c.txt", NEW)]
+    ]
+
+
+def test_recursive_listing_requires_last_commit(client, hub):
+    hub.last_commits = False
+    with pytest.raises(RuntimeError, match="without last_commit"):
+        _listing(client, "org/repo")
 
 
 def test_bucket_file_metadata(catalog):
