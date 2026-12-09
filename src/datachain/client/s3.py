@@ -356,6 +356,7 @@ def _handle_200_error(operation_model, response_dict, **kwargs) -> None:
 
 def _no_checksum_mode(params, model, **kwargs) -> None:
     if _NO_CHECKSUM.get() and model.name == "GetObject":
+        _NO_CHECKSUM.set(False)  # for this request only, not tasks it starts
         params.pop("ChecksumMode", None)
 
 
@@ -593,7 +594,7 @@ class ClientS3(RangeListedClient):
         fs = self.fs
         pinned = self._is_pinned(file)
         # the listed etag is sent as ``IfMatch``: not one that is missing or weak
-        if not pinned and (not file.etag or '"' in file.etag):
+        if not pinned and not self._strong_etag(file):
             return None
         # a condition or range of the caller's is for the requests of s3fs
         conditions = _CONDITIONS & {*fs.s3_additional_kwargs, *fs.req_kw}
@@ -633,8 +634,8 @@ class ClientS3(RangeListedClient):
                 found = resp.get("VersionId")
                 try:
                     raw = resp.get("ETag", "")
-                    etag = raw.strip('"')
-                    strong = bool(etag) and not raw.startswith("W/")
+                    strong = bool(raw.strip('"')) and not raw.startswith("W/")
+                    etag = raw.strip('"') if strong else ""
                     # a HEAD checks a response of no strong etag, but not for a
                     # pinned file: a HEAD of its version can't tell where it's from
                     if not self._is_pinned(file) and not strong:

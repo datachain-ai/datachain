@@ -310,6 +310,7 @@ class _Recording(dict):
 _PLAIN = b"hello world " * 400
 _GZIPPED = gzip.compress(_PLAIN)
 _MEDIA_HEADERS = {"ETag": '"e1"'}
+_METADATA = {"etag": "e1"}
 
 
 @pytest.fixture
@@ -326,6 +327,7 @@ def gcs_stub_url():
                 "contentEncoding": "gzip",
                 "updated": "2026-10-28T00:00:00Z",
             }
+            | _METADATA
         )
 
     async def media(request):
@@ -703,3 +705,11 @@ def test_gcs_small_reads_share_one_block_request(
         for _ in range(8):
             assert stream.read(16) == b"a" * 16
     assert fetched_bytes == [1040, 1]
+
+
+def test_read_of_a_weak_listed_etag_is_left_to_gcsfs(stub_file, monkeypatch):
+    monkeypatch.setitem(_METADATA, "etag", 'W/"e1"')
+    file = stub_file(version="", etag='W/"e1"')
+
+    assert file._catalog.get_client(file.source).read_checked(file, 2) is None
+    assert file.read_bytes(2) == _GZIPPED[:2]

@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import inspect
 import pickle
 import threading
@@ -903,6 +904,15 @@ _SIZED = {"sized": True}
         (("v1", ""), (2, 4), 206, "bytes 2-1/4", 0, b"", {}, _UNEXPECTED),
         (("v1", ""), (2, 4), 206, "bytes 1-0/1", 0, b"", {}, _UNEXPECTED),
         (("v1", ""), (0, 2), 206, "bytes 0--2/0", 0, b"", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "Bytes 0-1/4", 2, b"me", {}, b"me"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/*", 2, b"me", {}, b"me"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/*", None, b"me", {}, b"me"),
+        (("v1", ""), (2, 9), 206, "bytes 2-3/*", 2, b"ow", _SIZED, b"ow"),
+        (("v1", ""), (0, 4), 206, "bytes 0-1/*", 2, b"me", _SIZED, _CHANGED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/*", 0, b"", {}, _CHANGED),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/*", 3, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 1-2/*", 2, b"eo", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-2/*", 3, b"meo", {}, _UNEXPECTED),
     ],
 )
 def test_checked_body_is_the_bytes_asked_for_or_an_error_before_a_wrong_body_is_read(
@@ -1069,3 +1079,33 @@ def test_checked_stream_past_the_end_of_a_shorter_file_is_the_changed_error(
     ):
         stream.read(2)
     assert s3_answers["requests"][-1]["range"] == f"bytes={real_size}-{real_size + 1}"
+
+
+def test_checked_read_of_a_pinned_file_takes_no_weak_etag_for_its_version(s3_answers):
+    s3_answers["answer"] = (200, {"ETag": 'W/"json"'}, b"[ 1]")
+    config = s3_answers["config"] | {"version_aware": True}
+    client = ClientS3("bucket", config, s3_answers["cache"])
+    file = File(source="s3://bucket", path="cat", size=4, etag='W/"json', version="v1")
+
+    with pytest.raises(FileNotFoundError, match="no strong etag"):
+        client.read_checked(file)
+    assert s3_answers["requests"][-1]["method"] == "GET"
+
+
+def test_checked_read_asks_for_no_checksum_only_in_its_own_request(
+    s3_answers, monkeypatch
+):
+    s3_answers["answer"] = (200, {"ETag": '"e"'}, b"meow")
+    client = s3_answers["client"]
+    seen = []
+
+    def before_send(**kwargs):
+        seen.append(contextvars.copy_context()[s3_mod._NO_CHECKSUM])
+
+    client.fs.connect()
+    client.fs.s3.meta.events.register("before-send.s3.GetObject", before_send)
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) == b"meow"
+    assert seen == [False]
+    assert "x-amz-checksum-mode" not in s3_answers["requests"][-1]

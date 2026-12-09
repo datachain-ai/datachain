@@ -721,6 +721,11 @@ class File(DataModel):
             if client.READS_CHECKED:
                 file = self.model_copy()  # the caller's file can change during the read
             if not (length < 0 and file._caching_enabled):
+                checked = client.READS_CHECKED
+                if checked and (cached := client.cache.get_path(file)):
+                    with open(cached, "rb") as stream:
+                        yield stream
+                    return
                 data = client.read_checked(file, length)
                 if data is not None:
                     file._download_cb.relative_update(len(data))
@@ -741,6 +746,7 @@ class File(DataModel):
         )
         if not own or open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED):
             return None
+        io.TextIOWrapper(io.BytesIO(), **open_kwargs)  # its errors before a download
         with (
             self._open_checked_read() as f,
             self._wrap_text(f, "r", open_kwargs=open_kwargs) as stream,

@@ -51,7 +51,7 @@ DELIMITER = "/"  # Path delimiter.
 
 DATA_SOURCE_URI_PATTERN = re.compile(r"^[\w]+:\/\/.*$")
 CLOUD_STORAGE_PROTOCOLS = {"s3", "gs", "az", "hf"}
-_CONTENT_RANGE = re.compile(r"bytes (\d+)-(-?\d+)/(\d+)")
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-(-?\d+)/(\d+|\*)", re.IGNORECASE)
 # the fsspec caches that keep no bytes of a fetch that failed
 _CHECKED_CACHES = {"none", "readahead", "adaptive"}
 
@@ -584,9 +584,9 @@ class Client(ABC):
         """The first ``length`` bytes of the file, or all of it, read in one
         request whose response is checked as ``check_unchanged`` checks the file.
         None for a file to read with ``open_object``. The file must not change
-        during the call."""
+        during the call, nor be in the cache."""
         checked = self.READS_CHECKED and not file.location and file.size > 0 and length
-        if not checked or self.cache.get_path(file):
+        if not checked:
             return None
         return sync(self.fs.loop, self._read_checked, file, length)
 
@@ -627,14 +627,18 @@ class Client(ABC):
             declared = int(length) if length.isdecimal() else -1
         span = _CONTENT_RANGE.fullmatch(content_range or "")
         if status == 206 and span and end is not None:
-            first, last, size = map(int, span.groups())
+            first, last = int(span[1]), int(span[2])
             expected = last + 1 - first
+            # an unknown total (-1) is known only where the range stops short
+            size = -1 if last + 1 >= end else last + 1
+            size = int(span[3]) if span[3] != "*" else size
             # an empty 206 of a store that sends no 416 for a range past the end
-            if first == start >= size and expected == 0 and declared in (None, 0):
+            past_the_end = first == start >= size >= 0 and expected == 0
+            if past_the_end and declared in (None, 0):
                 raise self._past_the_end(file, start)
             valid = (
                 first == start <= last
-                and last + 1 == min(end, size)
+                and last + 1 == (end if size < 0 else min(end, size))
                 and declared in (None, expected)
             )
         else:
@@ -655,7 +659,7 @@ class Client(ABC):
         if not self._is_pinned(file) or not version:
             # a response that doesn't name the version is the file's by its etag
             self._check_etag(file, etag)
-        if sized and size != file.size:
+        if sized and size >= 0 and size != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
         data = await read()
         if len(data) != expected:
@@ -831,6 +835,13 @@ class Client(ABC):
             was = self.format_etag(file.etag)
             now = self.format_etag(etag) if etag else "unknown (no strong etag)"
             raise self._changed(file, f"etag was {was}, now {now}")
+
+    @staticmethod
+    def _strong_etag(file: "File") -> bool:
+        """Whether the listed etag is one that a response can be checked by."""
+        return (
+            bool(file.etag) and not file.etag.startswith("W/") and '"' not in file.etag
+        )
 
     def _is_pinned(self, file: "File") -> bool:
         return bool(

@@ -1297,9 +1297,10 @@ def test_read_text_of_checked_bytes_is_what_a_text_stream_reads(
             return stream.read()
 
     expected = outcome(stream_read)
+    options_fail = isinstance(expected, tuple) and expected[0] is not UnicodeDecodeError
 
     assert outcome(lambda: file.read_text(**kwargs)) == expected
-    assert read_checked.call_count == 1
+    assert read_checked.call_count == (0 if options_fail else 1)
 
 
 def test_read_of_a_file_with_its_own_open_is_read_through_it(tmp_path, checked_bytes):
@@ -1336,3 +1337,14 @@ def test_read_of_a_file_with_its_own_open_is_read_through_it(tmp_path, checked_b
     assert text.read() == text.read_text() == "view"
     assert (raw.opened, text.opened) == (2, 2)
     assert read_checked.call_count == 0
+
+
+def test_cached_partial_read_looks_its_cache_path_up_once(catalog, mocker):
+    data = b"cached bytes"
+    file = File(source="s3://bucket", path="cached.bin", size=len(data), etag="c1")
+    catalog.cache.store_data(file, data)
+    file._set_stream(catalog, caching_enabled=False)
+    get_path = mocker.spy(type(catalog.cache), "get_path")
+
+    assert file.read_bytes(6) == data[:6]
+    assert get_path.call_count == 1

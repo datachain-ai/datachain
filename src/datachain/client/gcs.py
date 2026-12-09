@@ -272,7 +272,7 @@ class GCSClient(RangeListedClient):
         fs = self.fs
         pinned = self._is_pinned(file)
         # the answer for a file of no generation is taken only with the listed etag
-        if not pinned and (file.version or not file.etag):
+        if not pinned and (file.version or not self._strong_etag(file)):
             return None
         caller_headers = fs.session_kwargs.get("headers") or ()
         if _CONDITIONS & {h.lower() for h in caller_headers}:
