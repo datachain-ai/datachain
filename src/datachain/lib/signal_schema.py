@@ -32,18 +32,7 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import (
-    and_,
-    asc,
-    case,
-    cast,
-    desc,
-    not_,
-    nulls_last,
-    or_,
-    true,
-    type_coerce,
-)
+from sqlalchemy import and_, asc, cast, desc, nulls_last, or_, true
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -344,11 +333,6 @@ class SignalReader(NamedTuple):
     columns: list[str]
 
 
-def _tag_col(prefix: str) -> str:
-    """DB name of the ``_type_tag`` discriminator under ``prefix``."""
-    return f"{prefix}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
-
-
 class Tag(NamedTuple):
     """A ``_type_tag`` a value depends on: the union or Optional model ``node`` (DB
     name) and dotted ``path``, its tag ``column``, and the ``arm`` holding the value
@@ -398,7 +382,6 @@ class SignalSchema:
 
         self.setup_func = setup or {}
         self.setup_values = None
-        self._assumed_tags: frozenset[Tag] = frozenset()
         for key, func in self.setup_func.items():
             if not callable(func):
                 raise SetupError(key, "value must be function or callable class")
@@ -1374,7 +1357,8 @@ class SignalSchema:
                 else []
             )
             if has_subtree and (layout := union_layout(type_)) is not None:
-                tag = Tag(db, ".".join(key), _tag_col(db), None, layout)
+                col = f"{db}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+                tag = Tag(db, ".".join(key), col, None, layout)
                 roots[key] = tag
                 found.append(tag)
             if found:
@@ -1398,40 +1382,16 @@ class SignalSchema:
         name = self.to_db_col(path)
         return Column(name, self._db_leaf_sql_type([name], self.get_column_type(name)))
 
-    def in_rows_holding(self, columns: dict, fields: Mapping[str, Any]) -> dict:
-        """``columns`` to write, where each of ``fields`` that sits in a union or
-        Optional model changes only in the rows that hold it. The other rows keep it
-        empty, so its tag alone tells whether a value is there."""
-        guarded = [n for n in fields if self.enclosing_type_tag(n)]
-        for name in guarded:
-            if any(t.column in columns or t.node in fields for t in self.tags(name)):
-                msg = "cannot mutate a union/Optional field with its parent"
-                raise DataChainColumnError(name, f"{msg}; chain two mutate() calls")
-        return columns | {
-            n: (
-                type_coerce(case((self.present(n), columns[n])), col.type)
-                if getattr(col.type, "dc_nullable", False)
-                else case((not_(self.present(n)), col), else_=columns[n])
-            )
-            for n in guarded
-            if n in columns
-            for col in (self.column(n),)
-        }
-
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
         """Discriminator columns stored as a number: the layout written before arm
         names, which queries over this schema cannot read."""
-        legacy = []
-        for col, ts in self._tags.items():
-            if ts[-1].node != col:
-                continue
-            tag = ts[-1].column
-            stored = column_types.get(tag)
-            if stored is not None and not issubclass(
-                stored if isclass(stored) else type(stored), String
-            ):
-                legacy.append(tag)
-        return legacy
+        return [
+            ts[-1].column
+            for col, ts in self._tags.items()
+            if ts[-1].node == col
+            and (stored := column_types.get(ts[-1].column)) is not None
+            and not issubclass(stored if isclass(stored) else type(stored), String)
+        ]
 
     @cached_property
     def _tag_values(self) -> list[tuple[str, list[tuple[str, str]]]]:
@@ -1576,17 +1536,13 @@ class SignalSchema:
         ts = self.tags(db)
         if not ts or ts[-1].node != db:
             return None
-        layout = ts[-1].layout
-        if layout.use_slots:
-            hint = (
-                "a multi-arm Union signal has no single column; reference "
-                "a specific arm (e.g. C('col.int')) or a scalar key instead"
-            )
-        else:
-            hint = (
-                "an Optional model signal has no single column; reference "
-                "a nested field (e.g. C('addr.city')) or use func.isnone"
-            )
+        hint = (
+            "a multi-arm Union signal has no single column; reference "
+            "a specific arm (e.g. C('col.int')) or a scalar key instead"
+            if ts[-1].layout.use_slots
+            else "an Optional model signal has no single column; reference "
+            "a nested field (e.g. C('addr.city')) or use func.isnone"
+        )
         return DataChainColumnError(name, hint)
 
     def order_by_column(
@@ -1658,28 +1614,13 @@ class SignalSchema:
         NULL, so the persisted schema stays nullable and None round-trips."""
         return (py_type | None) if nullable else py_type  # type: ignore[return-value]
 
-    def under(self, target: str) -> "SignalSchema":
-        """View of this schema inside rows holding ``target`` (its tags are assumed)."""
-        if not target or not (assumed := frozenset(self.tags(self.to_db_col(target)))):
-            return self
-        view = copy.copy(self)
-        view._assumed_tags = self._assumed_tags | assumed
-        return view
-
-    def _col_nullable(self, db_col: str) -> bool:
-        """Whether ``db_col`` can be NULL (under any tags assumed by ``under()``)."""
-        db_col = self.to_db_col(db_col)
-        return unwrap_optional(self.get_column_type(db_col))[1] or (
-            self.enclosing_type_tag(db_col) is not None
-            and not (set(self.tags(db_col)) <= self._assumed_tags)
-        )
-
-    def _expr_nullable(self, expr: "ColumnExpr") -> bool:
-        """Whether ``expr`` can evaluate to NULL."""
+    @staticmethod
+    def _expr_references_nullable(expr: "ColumnExpr") -> bool:
+        """Whether any column referenced by ``expr`` is nullable (Optional[basic] or
+        inside an Optional[DataModel] / multi-arm Union)."""
         return any(
-            self._col_nullable(n.name)
-            for n in iterate(expr)
-            if isinstance(n, Column) and getattr(n.type, "dc_nullable", False)
+            isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
+            for node in iterate(expr)
         )
 
     def group_by(
@@ -1753,16 +1694,15 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
-            target = name if C.is_nested(name) and name not in self.values else ""
+            is_nested = C.is_nested(name) and name not in self.values
 
-            if target:
+            if is_nested:
                 try:
                     current_type = self.get_column_type(name)
                 except SignalResolvingError as err:
                     msg = f"Creating new nested columns directly is not allowed: {name}"
                     raise ValueError(msg) from err
 
-            s = self.under(target)
             if isinstance(value, Column) and value.name in self.values:
                 # renaming existing signal
                 # Note: it won't touch nested signals here (e.g. file__path)
@@ -1771,16 +1711,12 @@ class SignalSchema:
                 new_values[name] = self.values[value.name]
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
-                t = s.get_column_type(value.name, with_subtree=True)
-                ok = unwrap_optional(t)[0] in NULLABLE_SCALARS
-                new_values[name] = self._optionalize(
-                    t, ok and s._col_nullable(value.name)
-                )
+                new_values[name] = self.get_column_type(value.name, with_subtree=True)
             elif isinstance(value, Func):
                 # adding new signal with function
-                result_type = value.get_result_type(s)
+                result_type = value.get_result_type(self)
                 new_values[name] = self._optionalize(
-                    result_type, value.is_nullable_result(s, result_type)
+                    result_type, value.is_nullable_result(self, result_type)
                 )
             elif isinstance(value, primitives):
                 # For primitives, store the type, not the value
@@ -1789,17 +1725,19 @@ class SignalSchema:
                 new_values[name] = sql_to_python(val)
             elif isinstance(value, ColumnExpr):
                 # adding new signal
-                enriched = s.enrich_expr_types(value)
+                enriched = self.enrich_expr_types(value)
                 new_values[name] = self._optionalize(
-                    sql_to_python(enriched), s._expr_nullable(enriched)
+                    sql_to_python(enriched),
+                    self._expr_references_nullable(enriched),
                 )
             else:
                 new_values[name] = value
 
-            if target:
-                inner, is_opt = unwrap_optional(current_type)
-                allow_inner = is_opt and bool(self.enclosing_type_tag(target))
-                if new_values[name] not in (current_type, inner if allow_inner else ()):
+            if is_nested:
+                widened = self.multiarm_union_root(name) is not None and (
+                    unwrap_optional(new_values[name])[0] == current_type
+                )
+                if current_type != new_values[name] and not widened:
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"

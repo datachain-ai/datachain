@@ -2065,35 +2065,26 @@ class DataChain:
         return self._mutate("mutate()", **kwargs)
 
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """``kwargs`` with arm paths arm-qualified in names and ``C()`` values."""
+        """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
         schema = self.signals_schema
         return {
-            schema.to_db_col(name): (
-                Column(schema.to_db_col(e.name)) if isinstance(e, Column) else e
-            )
-            for name, e in kwargs.items()
+            k: Column(schema.to_db_col(e.name)) if isinstance(e, Column) else e
+            for k, e in kwargs.items()
         }
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        def _to_db(col: str) -> str:
-            try:
-                return self.signals_schema.to_db_col(col)
-            except SignalResolvingError:
-                return ColumnMeta.to_db_name(col)
-
         protected: dict[str, set[str]] = {}
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
-                path = _to_db(result_key)
-                protected.setdefault(path, {path}).add(_to_db(key))
+                path = ColumnMeta.to_db_name(result_key)
+                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
         for name, value in kwargs.items():
             target = ColumnMeta.to_db_name(name)
             for key, sources in protected.items():
                 if key == target or key.startswith(target + DEFAULT_DELIMITER):
                     suffix = key[len(target) :]
                     unchanged = (
-                        isinstance(value, Column)
-                        and _to_db(value.name + suffix) in sources
+                        isinstance(value, Column) and value.name + suffix in sources
                     )
                 elif target.startswith(key + DEFAULT_DELIMITER):
                     suffix = target[len(key) :]
@@ -2108,11 +2099,12 @@ class DataChain:
     def _mutate(self, method: str, **kwargs) -> "Self":
         from sqlalchemy.sql.sqltypes import NullType
 
+        self._check_delta_key_mutation(method, kwargs)
+
         primitives = (bool, str, int, float)
 
         try:
             kwargs = self._resolve_arm_columns(kwargs)
-            self._check_delta_key_mutation(method, kwargs)
 
             for col_name, expr in kwargs.items():
                 if not isinstance(expr, (*primitives, Column, Func)):
@@ -2162,13 +2154,12 @@ class DataChain:
                     # such expressions keep their raw type uncoerced
                     if _is_coercible_sql_type(sql_type):
                         # nullable physical type so ClickHouse keeps the NULL
-                        if schema._expr_nullable(value):
+                        if schema._expr_references_nullable(value):
                             sql_type = SQLType.as_nullable(sql_type)
                         value = sqlalchemy.type_coerce(value, sql_type)
                     mutated[name] = value  # type: ignore[assignment]
 
             new_schema = schema.mutate(kwargs)
-            mutated = schema.in_rows_holding(mutated, kwargs)
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
