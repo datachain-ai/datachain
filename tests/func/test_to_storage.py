@@ -757,3 +757,51 @@ def test_to_storage_skips_null_rows_in_untagged_file(test_session, tmp_path, pla
     )
     chain.union(empty_opt).to_storage(tmp_path / "promoted", placement=placement)
     assert [p.read_text() for p in (tmp_path / "promoted").rglob("*.txt")] == ["hi"]
+
+
+def test_to_storage_nested_union_roundtrip_and_signal_errors(test_session, tmp_path):
+    from datachain.lib.signal_schema import SignalResolvingTypeError
+
+    (tmp_path / "a.bin").write_bytes(b"img")
+    (tmp_path / "b.mp4").write_bytes(b"vid")
+    img = ImageFile(source=tmp_path.as_uri(), path="a.bin")
+    vid = VideoFile(source=tmp_path.as_uri(), path="b.mp4")
+
+    invalid = dc.read_values(
+        v=[VideoFragment(video=vid, start=0, end=1)],
+        output={"v": ImageFile | VideoFragment},
+        session=test_session,
+    )
+    with pytest.raises(SignalResolvingTypeError, match=r"^to_storage\(\)"):
+        invalid.to_storage(tmp_path / "bad_type", signal=123)  # type: ignore[arg-type]
+    with pytest.raises(
+        DataChainParamsError,
+        match=r"did you mean signal='v\.VideoFragment\.video'",
+    ):
+        invalid.to_storage(tmp_path / "mixed_no_files", signal="v")
+
+    dc.read_values(file=[img], session=test_session).to_storage(
+        tmp_path / "col_ref", signal=dc.C("file"), placement="filename"
+    )
+    assert [p.name for p in (tmp_path / "col_ref").iterdir()] == ["a.bin"]
+
+    chain = dc.read_values(
+        outer=[MediaItem(media=img), None, MediaItem(media=vid)],
+        media=[img, None, vid],
+        output={"outer": MediaItem | None, "media": ImageFile | VideoFile | None},
+        session=test_session,
+    )
+    chain.save("saved_media_union")
+    reloaded = dc.read_dataset("saved_media_union", session=test_session)
+
+    reloaded.to_storage(tmp_path / "nested", signal="outer.media", placement="filename")
+    assert {p.name: p.read_bytes() for p in (tmp_path / "nested").iterdir()} == {
+        "a.bin": b"img",
+        "b.mp4": b"vid",
+    }
+
+    reloaded.to_storage(tmp_path / "nullable", signal="media", placement="filename")
+    assert {p.name: p.read_bytes() for p in (tmp_path / "nullable").iterdir()} == {
+        "a.bin": b"img",
+        "b.mp4": b"vid",
+    }

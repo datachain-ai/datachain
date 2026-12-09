@@ -3506,7 +3506,7 @@ class DataChain:
     def to_storage(
         self,
         output: str | os.PathLike[str],
-        signal: str = "file",
+        signal: str | Column = "file",
         placement: FileExportPlacement = "fullpath",
         link_type: Literal["copy", "symlink"] = "copy",
         num_threads: int | None = EXPORT_FILES_MAX_THREADS,
@@ -3553,12 +3553,14 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
+        signal_name = self._signal_names((signal,), "to_storage()")[0]
         schema = self.signals_schema
-        ((resolved_signal, anno),) = schema.resolve(signal).values.items()
+        ((resolved_signal, anno),) = schema.resolve(signal_name).values.items()
         layout = union_layout(anno)
         arms = list(layout.arms) if layout is not None else [anno]
         file_types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
-        if not file_types:
+
+        def _suggestions(exclude: Sequence[str] | set[str] = ()) -> str:
             candidates: list[str] = []
             prefix = f"{resolved_signal}."
             for candidate in schema.get_signals(File):
@@ -3566,24 +3568,27 @@ class DataChain:
                     continue
                 # Collapse a direct arm of a File union (m.media.ImageFile -> m.media)
                 # while keeping Files nested inside non-File union arms.
-                tags = schema.tags(schema.to_db_col(candidate))
                 if (
-                    tags
-                    and tags[-1].arm
-                    and f"{tags[-1].path}.{tags[-1].arm}" == candidate
+                    (parent := schema.tagged_parent(candidate)) is not None
+                    and parent[1].use_slots
+                    and f"{parent[0]}.{arm_selector(parent[2])}" == candidate
                 ):
-                    candidate = tags[-1].path
-                if candidate not in candidates:
+                    candidate = parent[0]
+                if candidate not in exclude and candidate not in candidates:
                     candidates.append(candidate)
-            suggestions = " or ".join(f"signal='{s}'" for s in candidates)
-            hint = f"; did you mean {suggestions}?" if suggestions else ""
-            raise DataChainParamsError(f"to_storage(): '{signal}' is not a file{hint}")
+            hint = " or ".join(f"signal='{s}'" for s in candidates)
+            return f"; did you mean {hint}?" if hint else ""
+
+        if not file_types:
+            raise DataChainParamsError(
+                f"to_storage(): '{signal_name}' is not a file{_suggestions()}"
+            )
 
         chain = self.persist()
         # a union keeps each type under its name; the row's tag says which it holds
         file_signals = (
             [f"{resolved_signal}.{arm_selector(t)}" for t in file_types]
-            if len(arms) > 1
+            if layout is not None and layout.use_slots
             else [resolved_signal]
         )
         paths = [schema.column(f"{s}.path") for s in file_signals]
@@ -3600,8 +3605,9 @@ class DataChain:
                 len(file_types) < len(arms)
                 and chain._query.filter(schema.present(resolved_signal)).count()
             ):
+                hint = _suggestions(exclude={resolved_signal, *file_signals})
                 raise DataChainParamsError(
-                    f"to_storage(): '{signal}' contains no files"
+                    f"to_storage(): '{signal_name}' contains no files{hint}"
                 )
             return
         if placement == "filename":
