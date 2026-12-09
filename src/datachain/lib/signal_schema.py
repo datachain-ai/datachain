@@ -709,7 +709,7 @@ class SignalSchema:
                 continue
             if not has_subtree:
                 db_name = DEFAULT_DELIMITER.join(path)
-                res[db_name] = self._db_leaf_sql_type(path, type_)
+                res[db_name] = self._db_leaf_sql_type(db_name, type_)
         return res
 
     @cached_property
@@ -1209,11 +1209,11 @@ class SignalSchema:
                 path
             ) == col_name:
                 return _type
+        if not with_subtree and (err := self.multiarm_root_error(col_name)) is not None:
+            raise err
         db = self.to_db_col(col_name)
         if db != col_name:
             return self.get_column_type(db, with_subtree=with_subtree)
-        if (err := self.multiarm_root_error(col_name)) is not None:
-            raise err
         raise SignalResolvingError([col_name], "is not found")
 
     def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
@@ -1225,12 +1225,12 @@ class SignalSchema:
             return False
         return is_optional or self.enclosing_type_tag(db_col) is not None
 
-    def _db_leaf_sql_type(self, path: list[str], anno: DataType) -> Any:
-        """SQL type for a leaf at ``path``, marked ``dc_nullable`` per
+    def _db_leaf_sql_type(self, db_col: str, anno: DataType) -> Any:
+        """SQL type for leaf ``db_col``, marked ``dc_nullable`` per
         ``is_nullable_column`` so the backend stores real NULL, not the type
         default."""
         sql_type = python_to_sql(anno)
-        if self.is_nullable_column(DEFAULT_DELIMITER.join(path), anno):
+        if self.is_nullable_column(db_col, anno):
             sql_type = SQLType.as_nullable(sql_type)
         return sql_type
 
@@ -1257,16 +1257,15 @@ class SignalSchema:
                 prefix = tuple(full.split("."))
 
         return [  # type: ignore[return-value]
-            DEFAULT_DELIMITER.join(path)
+            db_col
             if not as_columns
-            else Column(
-                DEFAULT_DELIMITER.join(path), self._db_leaf_sql_type(path, _type)
-            )
+            else Column(db_col, self._db_leaf_sql_type(db_col, _type))
             for path, _type, has_subtree, _ in self.get_flat_tree(
                 include_hidden=include_hidden, include_sentinels=include_sentinels
             )
             if not has_subtree
             and (prefix is None or tuple(path[: len(prefix)]) == prefix)
+            for db_col in (DEFAULT_DELIMITER.join(path),)
         ]
 
     def user_signals(
@@ -1388,8 +1387,9 @@ class SignalSchema:
 
     def column(self, path: str) -> Any:
         """The typed SQL column of ``path``."""
+        anno = self.get_column_type(path)
         name = self.to_db_col(path)
-        return Column(name, self._db_leaf_sql_type([name], self.get_column_type(name)))
+        return Column(name, self._db_leaf_sql_type(name, anno))
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
         """Discriminator columns stored as a number: the layout written before arm
@@ -1406,7 +1406,9 @@ class SignalSchema:
     def _tag_values(self) -> list[tuple[str, list[tuple[str, str]]]]:
         """Per column under a tag: the tag columns above it, each with the value it
         has in a row where the column holds a value."""
-        cols: list[str] = self.db_signals() if self._tags else []  # type: ignore[assignment]
+        cols: list[str] = (
+            self.db_signals(include_sentinels=False) if self._tags else []  # type: ignore[assignment]
+        )
         return [
             (
                 col,
@@ -1416,7 +1418,7 @@ class SignalSchema:
                 ],
             )
             for col in cols
-            if self.enclosing_type_tag(col)
+            if col in self._tags
         ]
 
     def infer_type_tags(self, flat: dict[str, Any]) -> None:
@@ -1544,8 +1546,9 @@ class SignalSchema:
         return walk(path, None, self.tree, ())
 
     def resolve_arm_path(self, path: str, *, _delim: str = ".") -> str | None:
-        """Full dotted path for a readable one, e.g. ``block.name`` ->
-        ``block.Text.name``; None when it names nothing, raises on ambiguity."""
+        """Full dotted path for a multi-segment path (e.g. ``block.name`` ->
+        ``block.Text.name`` or ``file.path`` -> ``file.path``); None if absent,
+        raises on ambiguity."""
         if _delim not in path or path in self.tree:
             return None
         found = self._full_paths(path, _delim)

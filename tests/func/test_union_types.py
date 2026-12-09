@@ -602,7 +602,9 @@ def test_group_by_an_arm_path_groups_the_whole_union(test_session):
         output={"id": int, "v": _Foo | _Bar},
         session=test_session,
     ).group_by(n=func.count(), partition_by=C("v.a"))
-    assert len(grouped.to_records()) == 3
+    assert sorted(grouped.to_list("v", "n"), key=repr) == sorted(
+        [(_Foo(a=1), 1), (_Bar(x=2.0), 1), (_Bar(x=3.0), 1)], key=repr
+    )
 
 
 def test_union_root_in_a_func_names_the_arms(test_session):
@@ -656,8 +658,13 @@ def test_isnone_and_count_nested_union_short_path(test_session):
     missing = chain.mutate(missing=func.isnone("holder.pet"))
     assert missing.order_by("id").to_values("missing") == [False, True]
     assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
+    assert chain.filter(C("id") < 0).group_by(n=func.count("holder.pet")).to_values(
+        "n"
+    ) == [0]
     with pytest.raises(DataChainColumnError, match="multi-arm Union"):
         chain.filter(C("holder.pet") == 1)
+    with pytest.raises(DataChainColumnError, match=r"Error for column holder\.pet"):
+        chain.column("holder.pet")
 
 
 def test_union_signal_with_trailing_underscore(test_session):
@@ -713,7 +720,10 @@ def test_group_by_nested_optional_model_keeps_outer_tag(test_session):
     )
     for key in ("o.inner", "o.inner.x"):
         grouped = chain.group_by(cnt=func.count(), partition_by=key)
-        assert sorted(grouped.to_values("cnt")) == [1, 1, 1]
+        assert {
+            (o is None, None if o is None or o.inner is None else o.inner.x, cnt)
+            for o, cnt in grouped.to_list("o", "cnt")
+        } == {(True, None, 1), (False, None, 1), (False, 1, 1)}
 
 
 def test_union_cannot_be_a_diff_key(test_session):

@@ -424,11 +424,11 @@ class DataChain:
         """Returns Column instance with a type if name is found in current schema,
         otherwise raises an exception.
         """
-        # Resolve first so arm-ambiguity SignalResolvingError propagates directly.
-        self.signals_schema.to_db_col(name)
         try:
             return self.signals_schema.column(name)
         except SignalResolvingError as err:
+            if "ambiguous" in str(err):
+                raise
             raise ValueError(
                 f"Column with name {name} not found in the schema"
             ) from err
@@ -1905,21 +1905,13 @@ class DataChain:
                 except ValueError:
                     pass
 
-        # a union is atomic, and C('v.int') means the same as 'v.int' here
-        partition_by = [
-            root
-            if isinstance(col, Column)
-            and (root := self.signals_schema.multiarm_union_root(col.name)) is not None
-            else col
-            for col in partition_by
-        ]
-
         for col in partition_by:
+            # a union is atomic: partition by the whole union, not one arm
+            if isinstance(col, Column):
+                col = self.signals_schema.multiarm_union_root(col.name) or col
+            elif isinstance(col, str):
+                col = self.signals_schema.multiarm_union_root(col) or col
             if isinstance(col, str):
-                # a union is atomic: partition by the whole union, not one arm
-                union_root = self.signals_schema.multiarm_union_root(col)
-                if union_root is not None:
-                    col = union_root
                 columns = self.signals_schema.db_signals(name=col, as_columns=True)
                 if not columns:
                     raise SignalResolvingError([col], "is not found")
