@@ -182,7 +182,7 @@ table = dc.read_lance("s3://bucket/events.lance", version=2)
 tagged = dc.read_lance("s3://bucket/events.lance", version="v1_release")
 ```
 
-- Pass one path per table; glob patterns match standalone `.lance` files only. A single `read_lance()` call cannot mix tables and standalone files — read each and `union()` them.
+- Pass one path per table; a glob reads every file it matches as a standalone `.lance` file, so use `*.lance`. A single `read_lance()` call cannot mix tables and standalone files — read each and `union()` them.
 - Lance tables are read via range reads and are never cached. Remote standalone `.lance` files are downloaded in full, or cached with `settings(cache=True)`.
 - For table rows, `source.index` is Lance's row id and `source.file` is the fragment file under `data/`.
 - `client_config` takes fsspec option names; `storage_options` takes Lance option names and overrides translated keys.

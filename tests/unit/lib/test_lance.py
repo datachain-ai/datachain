@@ -1026,3 +1026,27 @@ def test_read_lance_table_with_nested_lance_extension(tmp_dir, test_session):
     assert rl().to_list("id", "img", "imgs") == [
         (7, "file:///a.png", ["file:///a.png"])
     ]
+
+
+def test_read_lance_columns_skip_a_nested_arrow_extension(tmp_dir, test_session):
+    import lance
+
+    uuids = pa.ExtensionArray.from_storage(
+        pa.uuid(), pa.array([b"\0" * 16] * 2, pa.binary(16))
+    )
+    tensor = pa.fixed_shape_tensor(pa.int32(), [2])
+    tensors = pa.ExtensionArray.from_storage(
+        tensor, pa.array([[1, 2], [3, 4]], pa.list_(pa.int32(), 2))
+    )
+    table = pa.table(
+        {
+            "id": [1, 2],
+            "u": pa.ListArray.from_arrays([0, 1, 2], uuids),
+            "t": pa.ListArray.from_arrays([0, 1, 2], tensors),
+        }
+    )
+    lance.write_dataset(table, tmp_dir / "ext.lance")
+    chain = dc.read_lance(
+        tmp_dir.joinpath("ext.lance").as_uri(), columns=["id"], session=test_session
+    )
+    assert chain.order_by("id").to_values("id") == [1, 2]

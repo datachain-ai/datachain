@@ -85,9 +85,9 @@ def read_lance(
 
     Parameters:
         path: Local path or storage URI (`s3://`, `gs://`, `az://`, or
-            `http(s)://`/`hf://` for standalone files), or list of paths. Glob
-            patterns match standalone `.lance` files only; pass one path per
-            Lance table.
+            `http(s)://`/`hf://` for standalone files), or list of paths. A glob
+            reads every file it matches as a standalone `.lance` file (use
+            `*.lance`); pass one path per Lance table.
         output: Dictionary mapping result column names to Python types.
         column: Created column name.
         model_name: Generated model name.

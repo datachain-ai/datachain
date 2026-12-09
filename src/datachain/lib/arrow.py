@@ -552,9 +552,22 @@ def _storage_field(f: pa.Field) -> pa.Field:
     return f
 
 
+def _flat_fields(
+    fields: Iterable[pa.Field], prefix: str = "", nullable: bool = False
+) -> Iterator[pa.Field]:
+    """The leaf fields of nested structs, as Table.flatten makes them."""
+    for f in fields:
+        if pa.types.is_struct(f.type):
+            yield from _flat_fields(
+                f.type, f"{prefix}{f.name}.", nullable or f.nullable
+            )
+        else:
+            yield f.with_name(prefix + f.name).with_nullable(nullable or f.nullable)
+
+
 def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
     schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
-    flat = _flatten_structs(pa.Table.from_pylist([], schema=schema)).schema
+    flat = pa.schema(_flat_fields(schema))
     if (signal_schema := _get_datachain_schema(schema)) is not None:
         if not dc_read and flat.names != export_schema(signal_schema).names:
             meta = {
