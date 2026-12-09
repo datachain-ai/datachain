@@ -1373,6 +1373,11 @@ def test_delta_allows_changing_a_source_field_after_preserving_its_key(test_sess
     )
     assert result.to_list("source_path", "file.path") == [("a", "out/a")]
 
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        chain.mutate(source_path=C("file.path")).mutate(file__path="out/a").mutate(
+            source_path=C("file.path")
+        )
+
     with pytest.raises(DataChainParamsError, match="change delta key 'file__path'"):
         chain.mutate(source_path=C("file.path"), file__path="out/a")
 
@@ -1409,22 +1414,14 @@ def test_delta_allows_changing_a_model_key_after_copying_it(test_session):
 
 
 @pytest.mark.parametrize(
-    "change,recopy",
+    "change",
     [
-        (lambda chain: chain.mutate(file__path="out/a"), False),
-        (lambda chain: chain.mutate(file=C("out")), False),
-        (
-            lambda chain: chain.mutate(source_path=C("file.path")).mutate(
-                file__path="out/a"
-            ),
-            True,
-        ),
+        lambda chain: chain.mutate(file__path="out/a"),
+        lambda chain: chain.mutate(file=C("out")),
     ],
-    ids=["field", "signal", "after_copy"],
+    ids=["field", "signal"],
 )
-def test_delta_rejects_copying_the_key_after_changing_its_source(
-    test_session, change, recopy
-):
+def test_delta_rejects_copying_the_key_after_changing_its_source(test_session, change):
     dc.read_values(
         file=[File(path="a")], out=[File(path="out/a")], session=test_session
     ).save("changed_source")
@@ -1436,13 +1433,8 @@ def test_delta_rejects_copying_the_key_after_changing_its_source(
         session=test_session,
     )
 
-    if recopy:
-        changed = change(chain)
-        with pytest.raises(DataChainParamsError, match="change delta key"):
-            changed.mutate(source_path=C("file.path"))
-    else:
-        with pytest.raises(DataChainParamsError, match="change delta key"):
-            change(chain)
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        change(chain)
 
 
 @pytest.mark.parametrize(
@@ -1590,25 +1582,22 @@ def test_delta_gen_partial_composite_key_copy(test_session):
         )
         .mutate(src_path=C("file.path"))
         .mutate(file__path="mutated")
+        .settings(prefetch=0)
     )
-    ok = (
-        copied.settings(prefetch=0)
-        .gen(
-            lambda src_path, file: [(src_path, file.etag)],
-            output={"src_path": str, "src_etag": str},
-        )
-        .save("delta_comp_ok")
-    )
+    ok = copied.gen(
+        lambda src_path, file: [(src_path, file.etag)],
+        output={"src_path": str, "src_etag": str},
+    ).save("delta_comp_ok")
     assert ok.to_list("src_path", "src_etag") == [("a", "e1")]
 
     with pytest.raises(DataChainParamsError, match="change delta key"):
-        copied.settings(prefetch=0).gen(
+        copied.gen(
             lambda file: [(file.path, file.etag)],
             output={"src_path": str, "src_etag": str},
         ).save("delta_comp_bad")
 
     with pytest.raises(DataChainParamsError, match="change delta key 'src_etag'"):
-        copied.settings(prefetch=0).gen(
+        copied.gen(
             lambda src_path: [(src_path, "bad")],
             output={"src_path": str, "src_etag": str},
         ).save("delta_comp_bad_uncopied")
@@ -1669,3 +1658,32 @@ def test_delta_preexisting_result_key_keeps_basic_checks(test_session):
 
     with pytest.raises(DataChainParamsError, match="change delta key"):
         chain.gen(lambda b: [(b,)], output={"b": int}).save("preexist_gen_bad")
+
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        chain.mutate(b=C("a"), a=999)
+    assert sorted(
+        chain.mutate(b=C("a")).mutate(a=999).save("preexist_two_step").to_values("b")
+    ) == [1, 2]
+
+
+def test_delta_overlapping_composite_keys_and_dropped_source(test_session):
+    dc.read_values(
+        file=[File(path="p1", etag="e1")], val=[10], session=test_session
+    ).save("delta_overlap_src")
+    chain = dc.read_dataset(
+        "delta_overlap_src",
+        delta=True,
+        delta_on=("file.path", "file.etag"),
+        delta_result_on=("file.etag", "out_etag"),
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        chain.mutate(file__etag=C("file.path"))
+    assert chain.mutate(out_etag=C("file.etag")).mutate(
+        file__etag=C("file.path")
+    ).to_list("file.etag", "out_etag") == [("p1", "e1")]
+
+    with pytest.raises(DataChainParamsError, match="change delta key"):
+        chain.select("val").gen(lambda val: [("evil",)], output={"out_etag": str}).save(
+            "delta_dropped_src_bad"
+        )

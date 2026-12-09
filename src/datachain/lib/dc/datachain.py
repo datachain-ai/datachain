@@ -1480,32 +1480,34 @@ class DataChain:
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
         )
 
-    def _delta_key_specs(
-        self,
-    ) -> list[tuple[list[str], list[str], SignalSchema]]:
-        """Source/result key fields and source schema of each delta source."""
+    def _delta_key_pairs(self) -> list[tuple[str, str, bool]]:
+        """Return ``(src, dst, preexisting)`` for each delta key field."""
         if self.delta_unsafe:
             return []
-        specs = []
+        pairs: list[tuple[str, str, bool]] = []
         for source in self._query.delta_sources():
             spec = source.delta_spec
             assert spec is not None
             on = [spec.on] if isinstance(spec.on, str) else list(spec.on)
-            result_on = spec.right_on or spec.on
-            if source.feature_schema:
+            right = spec.right_on or spec.on
+            result_on = [right] if isinstance(right, str) else list(right)
+            zipped = list(zip(on, result_on, strict=True))
+            if not any(src != dst for src, dst in zipped):
+                src_schema = None
+            elif source.feature_schema:
                 src_schema = SignalSchema.deserialize(source.feature_schema)
             elif source.column_types:
                 src_schema = SignalSchema.from_column_types(source.column_types)
             else:
                 src_schema = SignalSchema({"file": File} if source.list_ds_name else {})
-            specs.append(
-                (
-                    on,
-                    [result_on] if isinstance(result_on, str) else list(result_on),
-                    src_schema,
+            for src, dst in zipped:
+                preexisting = (
+                    src != dst
+                    and src_schema is not None
+                    and bool(src_schema.db_signals(name=dst))
                 )
-            )
-        return specs
+                pairs.append((src, dst, preexisting))
+        return pairs
 
     def _delta_key_columns(
         self, output: SignalSchema
@@ -1513,28 +1515,32 @@ class DataChain:
         """Input/output key columns and optional-model presence a `gen` must keep."""
         pairs: list[tuple[str, str]] = []
         presence: list[tuple[KeyPresence, KeyPresence]] = []
-        for on, result_on, src_schema in self._delta_key_specs():
-            for src, dst in zip(on, result_on, strict=True):
-                preexisting = src != dst and bool(src_schema.db_signals(name=dst))
-                in_keys: tuple[str, ...] = (
-                    tuple(dict.fromkeys((src, dst)))
-                    if preexisting
-                    else (dst if self.signals_schema.db_signals(name=dst) else src,)
-                )
-                for in_key in in_keys:
-                    for out_key in dict.fromkeys((dst, src)):
-                        try:
-                            columns, present = _paired_key_columns(
-                                self.signals_schema, [in_key], output, [out_key]
-                            )
-                            pairs.extend(columns)
-                            presence.extend(present)
-                            break
-                        except (SignalResolvingError, DataChainParamsError):
-                            continue
-                    else:
-                        continue
+        for src, dst, preexisting in self._delta_key_pairs():
+            if preexisting:
+                in_keys: tuple[str, ...] = (src, dst)
+            elif self.signals_schema.db_signals(name=dst):
+                in_keys = (dst,)
+            else:
+                in_keys = (src,)
+            out_keys: tuple[str, ...] = (dst,) if src == dst else (dst, src)
+
+            matched = False
+            for in_key, out_key in ((i, o) for i in in_keys for o in out_keys):
+                try:
+                    paired = _paired_key(self.signals_schema, in_key, output, out_key)
+                except SignalResolvingError:
+                    continue
+                if paired is not None:
+                    pairs.extend(paired[0])
+                    presence.extend(paired[1])
+                    matched = True
                     break
+            if not matched and not any(
+                self.signals_schema.db_signals(name=k) for k in in_keys
+            ):
+                for out_key in out_keys:
+                    if output.db_signals(name=out_key):
+                        raise delta_key_changed_error(out_key, "gen()")
         return list(dict.fromkeys(pairs)), list(dict.fromkeys(presence))
 
     @delta_disabled
@@ -2128,34 +2134,66 @@ class DataChain:
         return resolved_kwargs
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
+        """Reject writes that overwrite a delta key; ``None`` values always fail."""
+        key_pairs = self._delta_key_pairs()
+        if not key_pairs:
+            return
+
+        # Map each protected db column to the Column db names that preserve its value.
         protected: dict[str, set[str]] = {}
-        for on, result_on, src_schema in self._delta_key_specs():
-            for key, result_key in zip(on, result_on, strict=True):
-                path, source = map(ColumnMeta.to_db_name, (result_key, key))
-                protected.setdefault(path, {path})
-                if key != result_key and src_schema.db_signals(name=result_key):
-                    protected[path].add(source)
-                elif not self.signals_schema.db_signals(name=result_key):
-                    # the source key is read-only until the result key exists
-                    protected[path].add(source)
-                    protected.setdefault(source, {source})
+
+        def _protect(col: str, allowed: set[str]) -> None:
+            if col in protected:
+                protected[col] &= allowed
+            else:
+                protected[col] = set(allowed)
+
+        for src, dst, preexisting in key_pairs:
+            src_db, dst_db = ColumnMeta.to_db_name(src), ColumnMeta.to_db_name(dst)
+            can_copy = preexisting or not self.signals_schema.db_signals(name=dst)
+            _protect(dst_db, {dst_db, src_db} if can_copy else {dst_db})
+            if not preexisting and not self.signals_schema.db_signals(name=dst):
+                # Before dst exists, src is read-only and may be copied into dst.
+                _protect(src_db, {src_db})
+
+        def _overlaps(a: str, b: str) -> bool:
+            return (
+                a == b
+                or a.startswith(b + DEFAULT_DELIMITER)
+                or b.startswith(a + DEFAULT_DELIMITER)
+            )
+
+        written = {ColumnMeta.to_db_name(n): n for n in kwargs}
         for name, value in kwargs.items():
             target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
-                if key == target or key.startswith(target + DEFAULT_DELIMITER):
-                    suffix = key[len(target) :]
-                    unchanged = (
-                        isinstance(value, Column) and value.name + suffix in sources
+            for protected_col, allowed_sources in protected.items():
+                if protected_col == target or protected_col.startswith(
+                    target + DEFAULT_DELIMITER
+                ):
+                    suffix = protected_col[len(target) :]
+                    src_col = (
+                        value.name + suffix
+                        if isinstance(value, Column)
+                        and value.name + suffix in allowed_sources
+                        else None
                     )
-                elif target.startswith(key + DEFAULT_DELIMITER):
-                    suffix = target[len(key) :]
-                    unchanged = isinstance(value, Column) and any(
-                        value.name == source + suffix for source in sources
+                elif target.startswith(protected_col + DEFAULT_DELIMITER):
+                    suffix = target[len(protected_col) :]
+                    src_col = (
+                        value.name[: -len(suffix)]
+                        if isinstance(value, Column)
+                        and value.name.endswith(suffix)
+                        and value.name[: -len(suffix)] in allowed_sources
+                        else None
                     )
                 else:
                     continue
-                if not unchanged:
+                if src_col is None:
                     raise delta_key_changed_error(name, method)
+                if src_col != protected_col:
+                    for other_db, other_name in written.items():
+                        if other_db != target and _overlaps(src_col, other_db):
+                            raise delta_key_changed_error(other_name, method)
 
     def _mutate(self, method: str, **kwargs) -> "Self":
         from sqlalchemy.sql.sqltypes import NullType
