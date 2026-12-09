@@ -412,6 +412,7 @@ def hf_archive_client(catalog, monkeypatch, small_tar_member_data):
     )
     monkeypatch.setattr(fs, "info", lambda *a, **kw: {"size": len(raw), "type": "file"})
     monkeypatch.setattr(fs, "commit_of", lambda resolved: "f" * 40)
+    monkeypatch.setattr(fs, "size_at", lambda resolved, commit: len(raw))
     return client
 
 
@@ -1253,11 +1254,23 @@ def test_a_closed_buffered_file_reads_nothing(client, hub):
     [("org/repo/a.txt", "main"), ("org/repo@main/a.txt", ""), ("org/repo/a.txt", "")],
 )
 def test_a_buffered_branch_read_stays_on_one_commit(client, hub, path, version):
+    hub.commit(NEW, {"a.txt": b"newer!", "s.txt": b""}, "main")
     file = File(source=client.uri, path=path, size=-1, version=version)
     with client.open_object(file, use_cache=False, block_size=2) as f:
         first = f.read(2)
         hub.commit("c" * 40, {"a.txt": b"XXXXXXXXXX"}, "main")
         assert first + f.read() == b"newer!"
+    assert not [r for r in hub.requests if "/tree/" in r]  # no folder listing
+
+
+@pytest.mark.parametrize("block_size", [2, 0])
+def test_a_read_at_a_commit_in_the_path_resolves_no_branch(client, hub, block_size):
+    file = File(source=client.uri, path=f"org/repo@{OLD}/a.txt", size=-1)
+    for _ in range(2):  # the SDK checks a revision once
+        hub.requests.clear()
+        with client.open_object(file, use_cache=False, block_size=block_size) as f:
+            assert f.read() == b"old!"
+    assert not [r for r in hub.requests if "/revision/" in r or "/tree/" in r]
 
 
 @pytest.mark.parametrize("size", [6, -1])
