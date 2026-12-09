@@ -278,6 +278,16 @@ def _lance_file_reader():
     return _require_lance().file.LanceFileReader
 
 
+_LANCE_SECRETS = (
+    "access_key_id",
+    "secret_access_key",
+    "session_token",
+    "service_account",
+    "service_account_key",
+    "account_key",
+    "sas_key",
+    "client_secret",
+)
 _LANCE_PREFIX = {"s3": "aws_", "gs": "google_", "az": "azure_storage_"}
 _LANCE_ALIASES = {
     "s3": {
@@ -366,6 +376,9 @@ def _lance_storage_options(
     if ep.startswith("http://"):
         opts["allow_http"] = "true"
     if storage_options:
+        if any(k.endswith(_LANCE_SECRETS) for k in storage_options):
+            # requests signed with credentials of their own, even on a public bucket
+            opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
         opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
     return opts or None
 

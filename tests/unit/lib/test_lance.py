@@ -793,6 +793,18 @@ def test_lance_s3_and_storage_options(
         ("gs://b", None, None, {"google_service_account_key": '{"a":1}'}),
         ("az://b", az_cfg, {"timeout": "30s"}, az_exp),
         (
+            "s3://b",
+            {"anon": True},
+            {"aws_access_key_id": "k", "aws_secret_access_key": "s"},
+            {"aws_access_key_id": "k", "aws_secret_access_key": "s"},
+        ),
+        (
+            "s3://b",
+            {"anon": True},
+            {"timeout": "30s"},
+            {"aws_skip_signature": "true", "timeout": "30s"},
+        ),
+        (
             "az://b",
             {"client_id": "c", "client_secret": "s", "tenant_id": "t"},
             None,
