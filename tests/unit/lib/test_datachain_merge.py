@@ -1,4 +1,5 @@
 import fnmatch
+import itertools
 import math
 from collections import Counter
 
@@ -717,6 +718,29 @@ def test_sqlite_full_join_with_null_safe_predicate(test_session):
         (1, None): 1,
         (None, 2): 2,
     }
+
+
+@skip_if_not_sqlite
+def test_sqlite_nested_full_joins_grow_linearly(test_session):
+    warehouse = test_session.catalog.warehouse
+    table = sa.table("t", sa.column("id"), sa.column("v"))
+
+    def nested(k):
+        query = sa.select(table.c.id, table.c.v)
+        for _ in range(k):
+            left, right = query.subquery(), sa.select(table).subquery()
+            query = warehouse.join(
+                left,
+                right,
+                left.c.id == right.c.id,
+                full=True,
+                columns=[left.c.id, left.c.v],
+            )
+        return len(str(query.compile(dialect=warehouse.db.dialect)))
+
+    sizes = [nested(k) for k in range(1, 6)]
+    steps = {b - a for a, b in itertools.pairwise(sizes)}
+    assert max(steps) - min(steps) < 64, sizes
 
 
 @skip_if_not_sqlite

@@ -833,3 +833,17 @@ def test_diff_right_compare_on_merge_generated_column(test_session):
         merged, on="id", compare="t", right_compare="right__1", status_col="s"
     )
     assert diff.to_list("s", "id") == [("M", 1)]
+
+
+@pytest.mark.parametrize("deleted", (False, True))
+def test_diff_fieldless_signal_before_renamed_column(test_session, deleted):
+    def chain(ids, t):
+        return dc.read_values(
+            id=ids, i=[Marker()] * len(ids), t=t, session=test_session
+        )
+
+    diff = chain([1, 2], [1, 2]).diff(
+        chain([1, 3], [5, 3]), on="id", deleted=deleted, status_col="s"
+    )
+    expected = [("A", 2, 2), ("M", 1, 1)] + ([("D", 3, None)] if deleted else [])
+    assert sorted(diff.to_list("s", "id", "t")) == sorted(expected)

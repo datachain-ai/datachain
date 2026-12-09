@@ -24,7 +24,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
 from sqlalchemy.sql import func
 from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Select
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 import datachain.sql.sqlite
 from datachain import json
@@ -1026,10 +1026,18 @@ class SQLiteWarehouse(AbstractWarehouse):
 
         # SQLite can build an automatic lookup index for each LEFT JOIN.
         marker = unique_name("__dc_present", {c.name.lower() for c in joined.left.c})
+        on_ids = {id(e) for e in iterate(joined.onclause)}
+        keys = [c for c in joined.left.c if id(c) in on_ids]
         marked_left = sqlalchemy.select(
-            joined.left, sqlalchemy.literal(1).label(marker)
+            *keys, sqlalchemy.literal(1).label(marker)
         ).subquery()
-        replacements = dict(zip(joined.left.c, marked_left.c, strict=False))
+        # Right-only rows match no left row, so other left columns are NULL.
+        replacements = {
+            c: marked_left.c[c.name]
+            if id(c) in on_ids
+            else sqlalchemy.type_coerce(sqlalchemy.null(), c.type)
+            for c in joined.left.c
+        }
 
         def rebind(expr):
             return replacement_traverse(expr, {}, replacements.get)
@@ -1038,13 +1046,13 @@ class SQLiteWarehouse(AbstractWarehouse):
             sqlalchemy.select(*(rebind(c) for c in columns))
             .select_from(
                 sqlalchemy.join(
-                    right, marked_left, rebind(joined.onclause), isouter=True
+                    joined.right, marked_left, rebind(joined.onclause), isouter=True
                 )
             )
             .where(marked_left.c[marker].is_(None))
         )
-        rows = left_rows.union_all(right_only).subquery()
-        return sqlalchemy.select(*rows.c)
+        rows = left_rows.union_all(right_only).cte()
+        return sqlalchemy.select(*rows.c).select_from(rows)
 
     def _system_row_number_expr(self):
         return func.row_number().over()

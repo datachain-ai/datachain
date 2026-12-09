@@ -96,6 +96,18 @@ def _pair_leaves(
     return lcols, rcols
 
 
+def _status(
+    branches: list, modified_cond: sa.ColumnElement, same: bool, modified: bool
+) -> sa.ColumnElement:
+    # The diff filter leaves matched rows of one status unless both are kept.
+    matched: sa.ColumnElement = sa.literal(
+        CompareStatus.SAME if same else CompareStatus.MODIFIED
+    )
+    if same and modified:
+        matched = sa.case((modified_cond, CompareStatus.MODIFIED), else_=matched)
+    return sa.case(*branches, else_=matched) if branches else matched
+
+
 def _compare(  # noqa: C901
     left: "DataChain",
     right: "DataChain",
@@ -215,18 +227,16 @@ def _compare(  # noqa: C901
             for lc, rc in zip(on, right_on, strict=False)  # type: ignore[arg-type]
         }
     if status_col:
-        status = sa.case(
-            *branches, (modified_cond, CompareStatus.MODIFIED), else_=CompareStatus.SAME
-        )
+        status = _status(branches, modified_cond, same, modified)
         projection[status_col] = sa.type_coerce(status, String()).label(status_col)
         schema = SignalSchema({status_col: str}) | schema
 
-    return dc_diff._evolve(
-        query=query.select(
-            *(projection.get(c, c) for c in cast("list[str]", schema.db_signals()))
-        ).select(),  # later clauses see restored keys, not the sources they shadow
-        signal_schema=schema,
+    query = query.select(
+        *(projection.get(c, c) for c in cast("list[str]", schema.db_signals()))
     )
+    if projection:
+        query = query.select()  # later clauses see the projection, not its sources
+    return dc_diff._evolve(query=query, signal_schema=schema)
 
 
 def compare_and_split(
