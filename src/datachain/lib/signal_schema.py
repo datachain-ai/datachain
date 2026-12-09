@@ -209,13 +209,12 @@ def generate_merge_root_mapping(
 def rename_merged_column(name: str, root_mapping: Mapping[str, str]) -> str | None:
     """New DB name of right-side column ``name`` under ``root_mapping``, matching
     the longest root (a root can itself contain the delimiter)."""
-    roots = (
-        root
-        for root in root_mapping
-        if name == root or name.startswith(root + DEFAULT_DELIMITER)
-    )
-    root = max(roots, key=len, default=None)
-    return None if root is None else root_mapping[root] + name[len(root) :]
+    parts = name.split(DEFAULT_DELIMITER)
+    for i in range(len(parts), 0, -1):
+        root = DEFAULT_DELIMITER.join(parts[:i])
+        if root in root_mapping:
+            return root_mapping[root] + name[len(root) :]
+    return None
 
 
 def is_suffixed_rename(root: str, target: str, prefix: str) -> bool:

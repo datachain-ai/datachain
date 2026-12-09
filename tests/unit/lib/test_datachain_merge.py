@@ -720,6 +720,13 @@ def test_sqlite_full_join_with_null_safe_predicate(test_session):
     }
 
 
+def test_full_merge_on_constant_left_key_keeps_unmatched_right_rows(test_session):
+    left = dc.read_values(id=[1], session=test_session).limit(0)
+    right = dc.read_values(region=["US", "GB"], session=test_session)
+    merged = left.merge(right, on=dc.func.literal("US"), right_on="region", full=True)
+    assert sorted(merged.to_values("region")) == ["GB", "US"]
+
+
 @skip_if_not_sqlite
 def test_sqlite_nested_full_joins_grow_linearly(test_session):
     warehouse = test_session.catalog.warehouse

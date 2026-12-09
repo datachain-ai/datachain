@@ -1028,9 +1028,11 @@ class SQLiteWarehouse(AbstractWarehouse):
         marker = unique_name("__dc_present", {c.name.lower() for c in joined.left.c})
         on_ids = {id(e) for e in iterate(joined.onclause)}
         keys = [c for c in joined.left.c if id(c) in on_ids]
-        marked_left = sqlalchemy.select(
-            *keys, sqlalchemy.literal(1).label(marker)
-        ).subquery()
+        marked_left = (
+            sqlalchemy.select(*keys, sqlalchemy.literal(1).label(marker))
+            .select_from(joined.left)
+            .subquery()
+        )
         # Right-only rows match no left row, so other left columns are NULL.
         replacements = {
             c: marked_left.c[c.name]

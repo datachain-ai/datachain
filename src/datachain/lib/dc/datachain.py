@@ -66,6 +66,8 @@ from datachain.lib.signal_schema import (
     SignalResolvingTypeError,
     SignalSchema,
     generate_merge_root_mapping,
+    is_suffixed_rename,
+    rename_merged_column,
 )
 from datachain.lib.udf import (
     Aggregator,
@@ -169,6 +171,28 @@ def _is_coercible_sql_type(sql_type: Any) -> bool:
 
     item_type = getattr(sql_type, "item_type", None)
     return item_type is None or _is_coercible_sql_type(item_type)
+
+
+def _renames_differ_from_sql(
+    renames: dict[str, str], left: SignalSchema, right: SignalSchema, rname: str
+) -> bool:
+    """Whether SQL column names alone could rename the right columns otherwise.
+
+    They miss fieldless models and depend on column order.
+    """
+    if any(is_suffixed_rename(r, t, rname) for r, t in renames.items()):
+        return True
+    right_cols = cast("list[str]", right.db_signals())
+    by_sql = generate_merge_root_mapping(
+        cast("list[str]", left.db_signals()),
+        right_cols,
+        extract_root=lambda name: name.split(DEFAULT_DELIMITER, 1)[0],
+        prefix=rname,
+    )
+    return any(
+        rename_merged_column(c, renames) != rename_merged_column(c, by_sql)
+        for c in right_cols
+    )
 
 
 class DataChainSchema(dict[str, DataType]):
@@ -2517,6 +2541,12 @@ class DataChain:
                 if ModelStore.is_pydantic(v)
             )
 
+        renames = generate_merge_root_mapping(
+            signals_schema.values,
+            list(right_signals_schema.values),
+            extract_root=SignalSchema._extract_root,
+            prefix=rname,
+        )
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
@@ -2525,13 +2555,9 @@ class DataChain:
             rname,
             left_tags=_model_tags(signals_schema) if full else (),
             right_tags=_model_tags(right_signals_schema) if not inner else (),
-            right_renames=tuple(
-                generate_merge_root_mapping(
-                    signals_schema.values,
-                    list(right_signals_schema.values),
-                    extract_root=SignalSchema._extract_root,
-                    prefix=rname,
-                ).items()
+            right_renames=tuple(renames.items()),
+            hash_renames=_renames_differ_from_sql(
+                renames, signals_schema, right_signals_schema, rname
             ),
         )
         query.feature_schema = None

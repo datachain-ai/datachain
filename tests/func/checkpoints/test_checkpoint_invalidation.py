@@ -335,3 +335,32 @@ def test_sqlite_full_merge_ignores_checkpoint_of_deduplicating_join(
 
     reset_session_job_state()
     assert run().count() == 2
+
+
+class Marker(dc.DataModel):
+    pass
+
+
+def test_merge_ignores_checkpoint_of_sql_derived_renames(test_session, monkeypatch):
+    from datachain.query.dataset import DatasetQuery
+
+    dc.read_values(id=[1], reviewed=[Marker()], session=test_session).save("left")
+    dc.read_values(id=[1], reviewed=["pass"], session=test_session).save("right")
+
+    def run():
+        right = dc.read_dataset("right", session=test_session)
+        left = dc.read_dataset("left", session=test_session)
+        return left.merge(right, "id").save("merged")
+
+    join = DatasetQuery.join
+    with monkeypatch.context() as m:
+        m.setattr(
+            DatasetQuery,
+            "join",
+            lambda *a, right_renames=(), **kw: join(*a, **kw),
+        )
+        reset_session_job_state()
+        run()
+
+    reset_session_job_state()
+    assert run().to_list("right_reviewed") == [("pass",)]

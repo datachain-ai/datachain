@@ -73,26 +73,45 @@ def _default_compare(
     return [c for c in cast("list[str]", left.db_signals()) if c not in on]
 
 
+def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool]]:
+    """Each node under ``name`` by its DB path relative to ``name``: its DB name
+    and whether it is a model node."""
+    prefix = schema.to_db_col(name)
+    nodes = (
+        (DEFAULT_DELIMITER.join(path), sub)
+        for path, _, sub, _ in schema.resolve(name).get_flat_tree(include_sys=False)
+    )
+    return {db.removeprefix(prefix): (db, sub) for db, sub in nodes}
+
+
 def _pair_leaves(
     left: SignalSchema, right: SignalSchema, names: list[str], right_names: list[str]
 ) -> tuple[list[str] | None, list[str] | None]:
     """DB columns of each compared pair, matched by their path under it; None when
-    the shapes differ, which makes every matched row modified."""
+    the shapes differ."""
+    lpaths = [_paths(left, name) for name in names]
+    rpaths = [_paths(right, name) for name in right_names]
     lcols: list[str] = []
     rcols: list[str] = []
-    for name, right_name in zip(names, right_names, strict=True):
-        lprefix, rprefix = left.to_db_col(name), right.to_db_col(right_name)
-        by_path = {
-            c.removeprefix(rprefix): c
-            for c in cast("list[str]", right.resolve(right_name).db_signals())
-        }
-        for col in cast("list[str]", left.resolve(name).db_signals()):
-            if (rcol := by_path.pop(col.removeprefix(lprefix), None)) is None:
-                return None, None
-            lcols.append(col)
-            rcols.append(rcol)
-        if by_path:
+    for lp, rp in zip(lpaths, rpaths, strict=True):
+        if {(k, sub) for k, (_, sub) in lp.items()} != {
+            (k, sub) for k, (_, sub) in rp.items()
+        }:
             return None, None
+        for path, (col, sub) in lp.items():
+            if not sub:
+                lcols.append(col)
+                rcols.append(rp[path][0])
+    return lcols, rcols
+
+
+def _pair_keys(
+    left: SignalSchema, right: SignalSchema, on: list[str], right_on: list[str] | None
+) -> tuple[list[str], list[str]]:
+    lcols, rcols = _pair_leaves(left, right, on, right_on or on)
+    if lcols is None or rcols is None:  # differently shaped keys pair positionally
+        lcols = cast("list[str]", left.resolve(*on).db_signals())
+        rcols = cast("list[str]", right.resolve(*(right_on or on)).db_signals())
     return lcols, rcols
 
 
@@ -158,8 +177,7 @@ def _compare(  # noqa: C901
     left.signals_schema.reject_union_keys("diff", *on)
     right.signals_schema.reject_union_keys("diff", *(right_on or on))
 
-    right_on = right.signals_schema.resolve(*(right_on or on)).db_signals()  # type: ignore[assignment]
-    on = left.signals_schema.resolve(*on).db_signals()  # type: ignore[assignment]
+    on, right_on = _pair_keys(left.signals_schema, right.signals_schema, on, right_on)  # type: ignore[arg-type]
 
     if compare:
         compare, right_compare = _pair_leaves(

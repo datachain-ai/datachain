@@ -7,6 +7,7 @@ from pydantic import BaseModel
 import datachain as dc
 from datachain.diff import CompareStatus, compare_and_split
 from datachain.lib.file import File
+from datachain.lib.signal_schema import SignalResolvingError
 from datachain.lib.utils import DataChainColumnError
 from datachain.query.dataset import SQLJoin
 from tests.utils import sorted_dicts
@@ -847,3 +848,44 @@ def test_diff_fieldless_signal_before_renamed_column(test_session, deleted):
     )
     expected = [("A", 2, 2), ("M", 1, 1)] + ([("D", 3, None)] if deleted else [])
     assert sorted(diff.to_list("s", "id", "t")) == sorted(expected)
+
+
+def test_diff_on_model_key_with_reordered_fields(test_session):
+    left = dc.read_values(key=[Point(x=1, y=2)], v=[1], session=test_session)
+    right = dc.read_values(
+        key=[PointYX(x=1, y=2), PointYX(x=3, y=4)], v=[1, 2], session=test_session
+    )
+    diff = left.diff(right, on="key", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "key.x", "key.y")) == [("D", 3, 4), ("S", 1, 2)]
+
+
+class Payload(BaseModel):
+    value: int
+
+
+class VerifiedPayload(BaseModel):
+    value: int
+    verified: Marker
+
+
+def test_diff_explicit_model_compare_sees_new_fieldless_child(test_session):
+    left = dc.read_values(id=[1], payload=[Payload(value=5)], session=test_session)
+    right = dc.read_values(
+        id=[1],
+        payload=[VerifiedPayload(value=5, verified=Marker())],
+        session=test_session,
+    )
+    diff = left.diff(right, on="id", compare="payload", status_col="s")
+    assert diff.to_list("s", "id") == [("M", 1)]
+
+
+class Num(BaseModel):
+    n: int
+
+
+@pytest.mark.parametrize("compare", (["num", "checksum"], ["checksum", "num"]))
+def test_diff_compare_rejects_missing_column_in_any_order(test_session, compare):
+    left = dc.read_values(id=[1], num=[1], checksum=["a"], session=test_session)
+    right = dc.read_values(id=[1], num=[Num(n=1)], session=test_session)
+    with pytest.raises(SignalResolvingError):
+        left.diff(right, on="id", compare=compare)

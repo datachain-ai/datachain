@@ -32,6 +32,10 @@ from datachain.query.dataset import (
 )
 
 
+class Marker(dc.DataModel):
+    pass
+
+
 class CustomFeature(BaseModel):
     sqrt: float
     my_name: str
@@ -256,27 +260,35 @@ def test_join_hash(test_session, numbers_dataset):
     assert len({h1, h2, h3}) == 3
 
 
-def test_join_hash_covers_numbered_renames_only(test_session):
-    query = dc.read_values(i=[1], t=[2], session=test_session)._query
-
-    def _join(renames):
-        return SQLJoin(
-            test_session.catalog,
-            query,
-            query,
-            "i",
-            False,
-            False,
-            "right_",
-            right_renames=renames,
-        ).hash()
-
-    plain = _join(())
-    assert _join((("id", "right_id"), ("x", "right_x"), ("y", "y"))) == plain
-    assert _join((("i", "right_"),)) == plain
-    numbered = _join((("i", "right_"), ("t", "right__1")))
-    assert numbered != plain
-    assert numbered != _join((("t", "right_"), ("i", "right__1")))
+@pytest.mark.parametrize(
+    "left,right,hashed",
+    [
+        ({"id": [1], "x": [1]}, {"id": [1], "x": [2]}, False),
+        ({"i": [1], "t": [2]}, {"i": [1], "t": [2]}, True),
+        ({"id": [1], "m": [Marker()]}, {"id": [1], "m": ["a"]}, True),
+    ],
+    ids=["plain", "numbered", "fieldless"],
+)
+def test_merge_hashes_renames_sql_names_could_change(test_session, left, right, hashed):
+    left_chain = dc.read_values(**left, session=test_session)
+    right_chain = dc.read_values(**right, session=test_session)
+    key = next(iter(left))
+    join = left_chain.merge(right_chain, key)._query.steps[-1]
+    assert isinstance(join, SQLJoin)
+    assert join.hash_renames is hashed
+    unhashed = SQLJoin(
+        test_session.catalog,
+        join.query1,
+        join.query2,
+        join.predicates,
+        join.inner,
+        join.full,
+        join.rname,
+        join.left_tags,
+        join.right_tags,
+        join.right_renames,
+    )
+    assert (join.hash() != unhashed.hash()) is hashed
 
 
 def test_group_by_hash():

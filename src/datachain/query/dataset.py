@@ -66,7 +66,6 @@ from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
     generate_merge_root_mapping,
-    is_suffixed_rename,
     rename_merged_column,
 )
 from datachain.lib.udf import _get_cache, _Progress
@@ -2149,6 +2148,8 @@ class SQLJoin(Step):
     right_tags: tuple[tuple[str, str], ...] = ()
     # Right root renames of the merged signal schema; SQL columns follow them.
     right_renames: tuple[tuple[str, str], ...] = ()
+    # Set when the renames differ from what SQL column names alone would give.
+    hash_renames: bool = False
 
     @staticmethod
     def _split_db_name(name: str) -> tuple[str, str]:
@@ -2176,7 +2177,7 @@ class SQLJoin(Step):
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
         ]
-        if any(is_suffixed_rename(r, t, self.rname) for r, t in self.right_renames):
+        if self.hash_renames:
             parts.append(repr(self.right_renames).encode())
         if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
             parts.append(f"full_join_v{version}".encode())
@@ -3148,6 +3149,7 @@ class DatasetQuery:
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
         right_renames: tuple[tuple[str, str], ...] = (),
+        hash_renames: bool = False,
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3176,6 +3178,7 @@ class DatasetQuery:
                     left_tags,
                     right_tags,
                     right_renames,
+                    hash_renames,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,
