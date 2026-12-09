@@ -31,7 +31,7 @@ class NodesFetcher(NodesThreadPool):
 
         for node in chunk:
             file = node.to_file(self.client.uri)
-            if self.cache.contains(file) or not self.client.put_in_cache(
+            if self.cache.contains(file) or not self.client.download(
                 file, callback=_CB()
             ):
                 self.increase_counter(node.size)

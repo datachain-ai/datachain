@@ -904,14 +904,18 @@ def _threaded_map(
         finally:
             releases.pop(index)()
 
+    from datachain.query.session import Session
+
     pool = ThreadPoolExecutor(max_workers=threads)
     try:
         for index, (row, give_back) in enumerate(rows):
             releases[index] = give_back
             with lock:
                 # Skipped rows inherit the failure and release when input closes.
-                # Calls see the caller's context variables (e.g. the decimal context).
+                # Calls see the caller's context variables (e.g. the decimal context)
+                # and the sessions entered so far, but enter sessions of their own.
                 ctx = contextvars.copy_context()
+                ctx.run(Session.scope_contexts)
                 pending[index] = future = failed or pool.submit(ctx.run, run, row)
             future.add_done_callback(partial(finished, index))
             del future  # keep no consumed result alive

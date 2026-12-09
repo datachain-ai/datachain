@@ -107,15 +107,6 @@ class Cache:  # noqa: PLW1641
             return self._fallback.contains(file)
         return False
 
-    def cached_size(self, file: "File") -> int | None:
-        """Size of the cached copy of `file`, or None on a miss."""
-        try:
-            return os.stat(self.odb.oid_to_path(file.get_hash())).st_size
-        except OSError:
-            if self._fallback is not None:
-                return self._fallback.cached_size(file)
-            return None
-
     def path_from_checksum(self, checksum: str) -> str:
         assert checksum
         return self.odb.oid_to_path(checksum)

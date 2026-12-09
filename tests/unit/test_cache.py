@@ -207,9 +207,11 @@ def test_concurrent_mixed_put_in_cache_and_download_deduplicated(cache):
         results = list(pool.map(worker, range(8)))
 
     assert [data for _, data in results] == [b"payload"] * 8
-    assert sum(fetched is True for fetched, _ in results) <= 1
+    assert sum(fetched is True for fetched, _ in results) == 1
     assert client.get_files == [file.get_fs_path()]
-    assert client.checks == [file.path]
+    # every put_in_cache() checks the source; download() only when it fetches
+    fetched_by_download = any(results[i][0] for i in range(1, 8, 2))
+    assert client.checks == [file.path] * (4 + fetched_by_download)
 
 
 def test_concurrent_download_different_oids_parallel(cache):
@@ -562,20 +564,20 @@ def test_put_in_cache_hit_still_checks_a_mismatched_pinned_size(cache):
         client.put_in_cache(file.model_copy(update={"size": 1}))
 
 
-def test_put_in_cache_warm_pinned_hit_stats_the_object_once(cache, monkeypatch):
-    file = File(source="s3://bucket", path="w.bin", version="v1", etag="e1", size=4)
-    client = _PinnedClient(cache, {file.get_fs_path(): b"warm"}, delay=0)
+class _EtagClient(_FakeDownloadClient):
+    _check_unchanged = Client._check_unchanged
+    source_etag = "e1"
+
+    async def get_current_etag(self, file):
+        return self.source_etag
+
+
+def test_put_in_cache_hit_checks_the_source_and_download_hit_does_not(cache):
+    file = File(source="s3://bucket", path="u.bin", etag="e1", size=4)
+    client = _EtagClient(cache, {file.get_fs_path(): b"data"}, delay=0)
     assert client.put_in_cache(file) is True
-    path = cache.get_path(file)
-    real_stat, stats = os.stat, []
+    client.source_etag = "e2"
 
-    def counting_stat(p, *args, **kwargs):
-        if os.fspath(p) == path:
-            stats.append(p)
-        return real_stat(p, *args, **kwargs)
-
-    monkeypatch.setattr("os.stat", counting_stat)
-    assert client.put_in_cache(file.model_copy()) is False
-    assert len(stats) == 1
-    assert cache.cached_size(file) == 4
-    assert cache.cached_size(file.model_copy(update={"etag": "e2"})) is None
+    assert client.download(file) is False
+    with pytest.raises(FileNotFoundError, match="changed on the source"):
+        client.put_in_cache(file)

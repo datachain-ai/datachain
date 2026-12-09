@@ -4,8 +4,9 @@ import os
 import re
 import sys
 import traceback
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from copy import copy
 from typing import TYPE_CHECKING, ClassVar
 from uuid import uuid4
@@ -23,6 +24,11 @@ if TYPE_CHECKING:
     from datachain.job import Job
 
 logger = logging.getLogger("datachain")
+
+# Set in a threaded UDF call's context: its own stack of entered sessions.
+_SCOPED_CONTEXTS: ContextVar["tuple[Session, ...] | None"] = ContextVar(
+    "datachain_session_contexts", default=None
+)
 
 
 def is_script_run() -> bool:
@@ -136,7 +142,7 @@ class Session:
             self._parent is not None
             or self is Session.GLOBAL_SESSION_CTX
             or self is Session.IN_MEMORY_SESSION
-            or self in Session.SESSION_CONTEXTS
+            or self in Session._contexts()
         ):
             # Exiting closes the session, so enter only one this code owns.
             raise RuntimeError(
@@ -144,7 +150,11 @@ class Session:
                 "a session already entered; open one with `with dc.Session(name)`"
             )
         # Push the current context onto the stack
-        Session.SESSION_CONTEXTS.append(self)
+        scoped = _SCOPED_CONTEXTS.get()
+        if scoped is None:
+            Session.SESSION_CONTEXTS.append(self)
+        else:
+            _SCOPED_CONTEXTS.set((*scoped, self))
 
         return self
 
@@ -152,8 +162,22 @@ class Session:
         try:
             self._close()
         finally:
-            if Session.SESSION_CONTEXTS:
+            scoped = _SCOPED_CONTEXTS.get()
+            if scoped is not None:
+                _SCOPED_CONTEXTS.set(scoped[:-1])
+            elif Session.SESSION_CONTEXTS:
                 Session.SESSION_CONTEXTS.pop()
+
+    @classmethod
+    def _contexts(cls) -> Sequence["Session"]:
+        scoped = _SCOPED_CONTEXTS.get()
+        return cls.SESSION_CONTEXTS if scoped is None else scoped
+
+    @classmethod
+    @internal
+    def scope_contexts(cls) -> None:
+        """Give the current context its own copy of the entered-session stack."""
+        _SCOPED_CONTEXTS.set(tuple(cls._contexts()))
 
     def _close(self) -> None:
         """Clean up this scope without changing the active session stack."""
@@ -411,8 +435,8 @@ class Session:
     def active(cls) -> "Session | None":
         """The session ``get()`` returns without arguments, without creating
         one: None when no session exists yet."""
-        if cls.SESSION_CONTEXTS:
-            return cls.SESSION_CONTEXTS[-1]
+        if contexts := cls._contexts():
+            return contexts[-1]
         return cls.GLOBAL_SESSION_CTX
 
     @classmethod
@@ -456,8 +480,8 @@ class Session:
             session = cls.IN_MEMORY_SESSION
 
         # Access the active (most recent) context from the stack
-        elif cls.SESSION_CONTEXTS:
-            session = cls.SESSION_CONTEXTS[-1]
+        elif contexts := cls._contexts():
+            session = contexts[-1]
 
         elif cls.GLOBAL_SESSION_CTX is None:
             cls.GLOBAL_SESSION_CTX = Session(cls.GLOBAL_SESSION_NAME, catalog)

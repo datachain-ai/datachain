@@ -611,38 +611,35 @@ class Client(ABC):
         cfg.reject_write_options()
         return {}
 
-    def download(self, file: "File", *, callback: Callback = DEFAULT_CALLBACK) -> None:
-        sync(get_loop(), functools.partial(self._download, file, callback=callback))
+    def download(self, file: "File", *, callback: Callback = DEFAULT_CALLBACK) -> bool:
+        """Download `file` into the cache unless cached; False on a cache hit."""
+        return sync(
+            get_loop(), functools.partial(self._download, file, callback=callback)
+        )
 
-    async def _download(self, file: "File", *, callback: "Callback" = None) -> bool:
+    async def _download(
+        self, file: "File", *, callback: "Callback" = None, check_hit: bool = False
+    ) -> bool:
         file = file.model_copy()
         async with self.cache._download_lock(file):
-            if self._is_pinned(file) and file.size >= 0:
-                # One stat answers both the hit and the pinned-size check.
-                cached_size = self.cache.cached_size(file)
-                if cached_size is not None:
-                    if cached_size != file.size:
-                        await self._check_unchanged(file)
-                    return False
-            elif self.cache.contains(file):
+            if self.cache.contains(file):
+                if check_hit:
+                    await self._check_unchanged(file)
                 return False
             await self._put_in_cache(file, callback=callback)
             return True
 
     def put_in_cache(self, file: "File", *, callback: "Callback" = None) -> bool:
+        """Like `download()`, but a cache hit is checked against the source too."""
         return sync(
-            get_loop(), functools.partial(self._download, file, callback=callback)
+            get_loop(),
+            functools.partial(self._download, file, callback=callback, check_hit=True),
         )
 
     async def _put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
         assert not file.location
         await self._check_unchanged(file)
         await self.cache.download(file, self, callback=callback)
-
-    def _is_pinned(self, file: "File") -> bool:
-        return bool(
-            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
-        )
 
     def check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
@@ -656,7 +653,9 @@ class Client(ABC):
         # Metadata updates can change a pinned file's etag without changing its
         # bytes, so compare its size instead, which still catches appends. A negative
         # size means it's unknown, so nothing is compared.
-        pinned = self._is_pinned(file)
+        pinned = (
+            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
+        )
 
         change = ""
         if pinned and file.size >= 0:

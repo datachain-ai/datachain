@@ -1272,3 +1272,28 @@ def test_threaded_map_input_error_keeps_the_failed_call_error():
     finally:
         udf_module.logger.removeHandler(handler)
     assert isinstance(exc_info.value.__context__, OSError)
+
+
+def test_threaded_calls_enter_sessions_of_their_own(test_session):
+    from datachain.query.session import Session
+
+    both_inside = threading.Barrier(2)
+
+    def active():
+        return Session.active().name.split("_")[0]
+
+    def process(i):
+        if i == 2:
+            return active()
+        with Session(f"call{i}", client_config={"anon": True}):
+            both_inside.wait()
+            name = active()
+            both_inside.wait()
+        return name, active()
+
+    rows = (((i,), noop) for i in range(3))
+    with Session("outer", catalog=test_session.catalog) as outer:
+        results = dict(_threaded_map(process, rows, 2, 4))
+        assert Session.active() is outer
+
+    assert results == {0: ("call0", "outer"), 1: ("call1", "outer"), 2: "outer"}
