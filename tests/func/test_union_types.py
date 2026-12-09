@@ -622,6 +622,10 @@ def test_ambiguous_union_field_names_arms(test_session):
     msg = r"ambiguous across union arms: pet\._Cat\.name, pet\._Dog\.name"
     with pytest.raises(SignalResolvingError, match=msg):
         chain.filter(C("pet.name") == "tom")
+    with pytest.raises(SignalResolvingError, match=msg):
+        chain.column("pet.name")
+    with pytest.raises(ValueError, match="not found"):
+        chain.column("ambiguous_missing")
 
 
 def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(test_session):
@@ -666,6 +670,30 @@ def test_isnone_and_count_nested_union_short_path(test_session):
     with pytest.raises(DataChainColumnError, match=r"Error for column holder\.pet"):
         chain.column("holder.pet")
 
+    class _OptPetHolder(DataModel):
+        pet: _Cat | _Dog | None = None
+
+    opt = dc.read_values(
+        id=[1, 2, 3, 4],
+        holder=[
+            _OptPetHolder(pet=_Cat(name="tom")),
+            _OptPetHolder(pet=None),
+            _Foo(a=1),
+            None,
+        ],
+        output={"id": int, "holder": _OptPetHolder | _Foo | None},
+        session=test_session,
+    )
+    assert opt.mutate(missing=func.isnone("holder.pet")).order_by("id").to_values(
+        "missing"
+    ) == [False, True, True, True]
+    assert opt.filter(func.isnone("holder.pet")).order_by("id").to_values("id") == [
+        2,
+        3,
+        4,
+    ]
+    assert opt.group_by(n=func.count("holder.pet")).to_values("n") == [1]
+
 
 def test_union_signal_with_trailing_underscore(test_session):
     chain = dc.read_values(
@@ -677,6 +705,13 @@ def test_union_signal_with_trailing_underscore(test_session):
         session=test_session,
     )
     assert dict(chain.select("file").schema) == {"file": _Foo}
+    assert chain.group_by(n=func.count(), partition_by="file").order_by(
+        "file.a"
+    ).to_list("file.a", "n") == [(1, 1), (2, 1)]
+    assert chain.mutate(f=C("file")).order_by("id").to_values("f") == [
+        _Foo(a=1, b="f"),
+        _Foo(a=2, b="f2"),
+    ]
     assert chain.filter(C("file_.a") == 1).to_values("id") == [1]
     assert chain.mutate(a__b=C("a__b") + 1).order_by("id").to_values("a__b") == [11, 21]
     roundtrip = dc.read_records(
