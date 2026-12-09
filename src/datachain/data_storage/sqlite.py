@@ -1,6 +1,7 @@
 import itertools
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
@@ -201,23 +202,38 @@ def _tables(expression: "ClauseElement") -> set["FromClause"]:
     }
 
 
+# Quoted names, string literals and comments, then the COLLATE keyword.
+_DDL_COLLATE = re.compile(
+    r"""'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]|--[^\n]*|/\*.*?\*/|\b(COLLATE)\b""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _declares_collation(ddl: str | None) -> bool:
+    return any(match.group(1) for match in _DDL_COLLATE.finditer(ddl or ""))
+
+
 def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bool:
     # Reflection loses a column's collation, so check the stored DDL too.
     tables: set[TableClause] = set()
-    for element in iterate(onclause):
-        for proxy in getattr(element, "proxy_set", (element,)):
-            for node in iterate(proxy):
-                if isinstance(node, CollationClause) or (
-                    isinstance(node, (ColumnClause, Label, BinaryExpression, Cast))
-                    and getattr(node.type, "collation", None)
-                ):
-                    return False
-                if isinstance(node, ColumnClause) and isinstance(
-                    node.table, TableClause
-                ):
-                    if node.table.schema:
-                        return False
-                    tables.add(node.table)
+    seen: set[int] = set()
+    pending: list = list(iterate(onclause))
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, CollationClause) or (
+            isinstance(node, (ColumnClause, Label, BinaryExpression, Cast))
+            and getattr(node.type, "collation", None)
+        ):
+            return False
+        if isinstance(node, ColumnClause) and isinstance(node.table, TableClause):
+            if node.table.schema:
+                return False
+            tables.add(node.table)
+        for proxy in getattr(node, "proxy_set", ()):
+            pending.extend(iterate(proxy))
     names = {table.name for table in tables}
     if not names:
         return True
@@ -233,7 +249,7 @@ def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bo
     # A lightweight table missing from the schema names a subquery alias.
     return all(
         table.name in ddl or not isinstance(table, sqlalchemy.Table) for table in tables
-    ) and not any("COLLATE" in (sql or "").upper() for sql in ddl.values())
+    ) and not any(_declares_collation(sql) for sql in ddl.values())
 
 
 def _scalar_keys(
@@ -375,7 +391,7 @@ def _join_keys(
 ) -> tuple[dict["FromClause", dict], set["FromClause"]] | None:
     assert join.onclause is not None
     keys: dict[FromClause, dict] = {join.left: {}, join.right: {}}
-    # A side with a stored key column gets an index lookup from SQLite itself.
+    # Sides with a stored key column that SQLite could index itself.
     indexable: set[FromClause] = set()
     terms = _terms(join.onclause)
     if len(terms) > _MAX_JOIN_TERMS:
@@ -396,11 +412,30 @@ def _join_keys(
                 if _is_computed(key):
                     if len(_python_types(key)) <= 1:
                         side_keys[key] = (term, other)
-                elif isinstance(key, ColumnClause) and _tables(other) == (
-                    set(keys) - {side}
+                elif (
+                    isinstance(key, ColumnClause)
+                    and _tables(other) == set(keys) - {side}
+                    and _keeps_affinity(key, other)
                 ):
                     indexable.add(side)
     return keys, indexable
+
+
+def _affinity_kind(expression: "ColumnElement") -> str:
+    types = _python_types(expression)
+    if types and types <= {int, float, bool, Decimal}:
+        return "numeric"
+    return "text" if types == {str} else "other"
+
+
+def _keeps_affinity(stored: "ColumnElement", other: "ColumnElement") -> bool:
+    # An index on the stored column serves the comparison unless SQLite must
+    # convert the stored values to the other operand's affinity.
+    return (
+        not _has_affinity(other)
+        or _affinity_kind(stored) == "numeric"
+        or _affinity_kind(stored) == _affinity_kind(other)
+    )
 
 
 def _probed_sides(
@@ -410,15 +445,18 @@ def _probed_sides(
     full: bool,
 ) -> list["FromClause"]:
     # Only a side SQLite must scan per outer row needs its keys materialized.
+    # A side whose keys are all stored columns gets SQLite's own index lookup.
+    lookup = {side for side in indexable if not keys[side]}
     if full:
         return [
             side
             for side in (join.left, join.right)
-            if keys[side] and side not in indexable
+            if keys[side] and side not in lookup
         ]
     if join.isouter:
-        return [join.right] if keys[join.right] and join.right not in indexable else []
-    if indexable:
+        return [join.right] if keys[join.right] and join.right not in lookup else []
+    # An inner join can still loop the wrong way if both sides offer a lookup.
+    if any(side in lookup and not indexable - {side} for side in keys):
         return []
     if keys[join.right]:
         return [join.right]
@@ -480,18 +518,24 @@ def _probe_computed_keys(
             for node in iterate(key)
         )
     ]
-    if (
-        not probed
-        or not _collation_free(db, join.onclause)
-        or not all(_scalar_keys(db, side, list(keys[side])) for side in probed)
-    ):
-        return join, {}
     needed = {
         element
         for expression in (*required, join.onclause)
         for element in iterate(expression)
         if isinstance(element, ColumnClause)
     }
+    max_columns = db.db.getlimit(sqlite3.SQLITE_LIMIT_COLUMN)
+    if (
+        not probed
+        or any(
+            sum(column in needed for column in side.c) + 2 * len(keys[side])
+            > max_columns
+            for side in probed
+        )
+        or not _collation_free(db, join.onclause)
+        or not all(_scalar_keys(db, side, list(keys[side])) for side in probed)
+    ):
+        return join, {}
     next_name = _name_generator(join, required)
     sides: dict[FromClause, FromClause] = {}
     replacements: dict[ClauseElement, ClauseElement] = {}
