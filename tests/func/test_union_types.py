@@ -725,10 +725,22 @@ def test_mutate_optional_model_expressions(test_session):
     assert chain.mutate(foo__opt=func.string.length("foo.b")).order_by("id").to_values(
         "foo.opt"
     ) == [3, None]
+    w = func.window(partition_by="id", order_by="id")
+    assert chain.mutate(foo__opt=func.first("foo.a").over(w)).order_by("id").to_values(
+        "foo.opt"
+    ) == [10, None]
+    plain = dc.read_values(
+        id=[1],
+        foo=[_Opt(a=10, b="old", opt=1)],
+        output={"id": int, "foo": _Opt},
+        session=test_session,
+    )
     for bad in (
         lambda: chain.mutate(foo__a=C("other.a") + 1),
         lambda: chain.mutate(foo__a=C("other.a")),
         lambda: chain.mutate(foo__b=func.string.replace("other.b", "o", "O")),
+        lambda: chain.mutate(foo__a=func.first("foo.a").over(w)),
+        lambda: plain.mutate(foo__opt=5),
     ):
         with pytest.raises(ValueError, match="Altering nested column type"):
             bad()

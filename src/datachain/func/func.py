@@ -431,6 +431,9 @@ class Func(Function):  # noqa: PLW1641
         if col_type is None:
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
+        if self.is_window and signals_schema._assumed_tags:
+            signals_schema = copy.copy(signals_schema)
+            signals_schema._assumed_tags = frozenset()
         return inner in NULLABLE_SCALARS and any(
             _source_is_nullable(c, signals_schema) for c in self._db_cols
         )
