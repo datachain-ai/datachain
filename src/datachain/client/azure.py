@@ -300,7 +300,13 @@ class AzureClient(RangeListedClient):
             or getattr(sc, "key_resolver_function", None) is not None
         ):
             return None
-        container, blob, path_version = fs.split_path(file.get_fs_path())
+        fs_path = file.get_fs_path()
+        if fs_path.startswith(self.PREFIX):
+            container, blob = self.split_url(fs_path)
+            blob, _, raw_version = blob.partition("?versionid=")
+            path_version = raw_version if fs.version_aware and raw_version else None
+        else:
+            container, blob, path_version = fs.split_path(fs_path)
         if not container or not blob:
             return None
         if path_version and file.version and path_version != file.version:

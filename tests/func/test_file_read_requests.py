@@ -5,6 +5,7 @@ import random
 import tarfile
 import threading
 from datetime import UTC, datetime
+from urllib.parse import unquote
 
 import aiohttp
 import pytest
@@ -137,7 +138,7 @@ def test_read_of_a_listed_file_is_one_request(
 
     [request] = requests
     assert _is_get_of("cat", request)
-    assert file.version in request[1]
+    assert file.version in unquote(request[1])
     assert _range_header(request[2]) == byte_range
 
 
@@ -155,7 +156,7 @@ def test_open_sends_nothing_and_each_block_read_is_one_request(
         assert stream.read(BLOCK) == data[:BLOCK]
         [request] = requests
         assert _is_get_of("blocks", request)
-        assert file.version in request[1]
+        assert file.version in unquote(request[1])
         if block_size:
             assert _range_header(request[2]) == f"bytes=0-{2 * BLOCK - 1}"
             stream.seek(3 * BLOCK)
@@ -1019,10 +1020,26 @@ def test_azure_prefixed_source_partial_read_with_caching_is_one_request(
 
 
 @azure_only
+@pytest.mark.parametrize("blob_name", ["dir/a #b.txt", "dir/a ?#b.txt", "?"])
 def test_azure_special_character_blob_name_is_one_request(
-    cloud_type, version_aware, listed, requests
+    cloud_type, version_aware, cloud_test_catalog, client, requests, blob_name
 ):
-    file = listed("dir/a ?#b.txt", pinned=False, data=b"special!")
+    async def upload():
+        async with client.fs.service_client.get_blob_client(
+            client.name, blob_name
+        ) as bc:
+            return await bc.upload_blob(b"special!", overwrite=True)
+
+    res = sync(client.fs.loop, upload)
+    file = File(
+        source=client.uri,
+        path=blob_name,
+        size=8,
+        etag=res["etag"].strip('"'),
+        version=(res.get("version_id") or "") if version_aware else "",
+    )
+    file._set_stream(cloud_test_catalog.catalog, caching_enabled=False)
+    requests.clear()
 
     assert file.read_bytes() == b"special!"
     assert len(requests) == 1

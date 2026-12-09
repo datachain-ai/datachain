@@ -516,6 +516,23 @@ def test_checked_read_versioned_sends_version_if_match_and_no_decompress():
     assert responses[0].closed
 
 
+@pytest.mark.parametrize("blob_name", ["?", "dir/a ?#b.txt"])
+def test_checked_read_preserves_question_mark_in_blob_name(blob_name):
+    client, service_client, _ = _make_checked_client(
+        download_fn=_download_answer(b"meow", headers={"x-ms-version-id": _VER}),
+    )
+    file = File(
+        source="az://mycontainer",
+        path=blob_name,
+        size=4,
+        etag="abc123",
+        version=_VER,
+    )
+
+    assert client.read_checked(file) == b"meow"
+    service_client.get_blob_client.assert_called_once_with("mycontainer", blob_name)
+
+
 @pytest.mark.parametrize(
     "failure,match",
     [
