@@ -370,11 +370,13 @@ def _probe_side(
 
 def _join_keys(
     join: Join,
-) -> tuple[dict["FromClause", dict], set["FromClause"]] | None:
+) -> tuple[dict["FromClause", dict], set["FromClause"], set["FromClause"]] | None:
     assert join.onclause is not None
     keys: dict[FromClause, dict] = {join.left: {}, join.right: {}}
-    # Sides with a stored key column that SQLite could index itself.
+    # Sides with a stored key column that SQLite could index itself, and those
+    # whose stored column equals a stored column of the other side.
     indexable: set[FromClause] = set()
+    paired: set[FromClause] = set()
     terms = [join.onclause]
     if (
         isinstance(join.onclause, BooleanClauseList)
@@ -405,7 +407,9 @@ def _join_keys(
                     and _keeps_affinity(key, other)
                 ):
                     indexable.add(side)
-    return keys, indexable
+                    if isinstance(other, ColumnClause) and not _is_computed(other):
+                        paired.add(side)
+    return keys, indexable, paired
 
 
 def _affinity_kind(expression: "ColumnElement") -> str:
@@ -429,11 +433,13 @@ def _probed_sides(
     join: Join,
     keys: dict["FromClause", dict],
     indexable: set["FromClause"],
+    paired: set["FromClause"],
     full: bool,
 ) -> list["FromClause"]:
     # Only a side SQLite must scan per outer row needs its keys materialized.
-    # A side whose keys are all stored columns gets SQLite's own index lookup.
-    lookup = {side for side in indexable if not keys[side]}
+    # A side whose keys are all stored columns gets SQLite's own index lookup,
+    # and a stored column pair narrows candidates before computed terms run.
+    lookup = {side for side in indexable if not keys[side]} | paired
     if full:
         return [
             side
@@ -443,7 +449,7 @@ def _probed_sides(
     if join.isouter:
         return [join.right] if keys[join.right] and join.right not in lookup else []
     # An inner join can still loop the wrong way if both sides offer a lookup.
-    if any(side in lookup and not indexable - {side} for side in keys):
+    if paired or any(side in lookup and not indexable - {side} for side in keys):
         return []
     if keys[join.right]:
         return [join.right]
@@ -491,8 +497,8 @@ def _probe_computed_keys(
     join_keys = _join_keys(join)
     if join_keys is None:
         return join, {}
-    keys, indexable = join_keys
-    probed = _probed_sides(join, keys, indexable, full)
+    keys, indexable, paired = join_keys
+    probed = _probed_sides(join, keys, indexable, paired, full)
     needed = {
         element
         for expression in (*required, join.onclause)

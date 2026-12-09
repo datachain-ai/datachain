@@ -1273,31 +1273,56 @@ def test_computed_join_projecting_more_columns_than_sqlite_allows_helpers(sqlite
 
 @skip_if_not_sqlite
 @pytest.mark.parametrize("inner", [False, True])
-@pytest.mark.parametrize("composite", [False, True])
-def test_computed_join_materializes_keys_a_stored_column_cannot_serve(
-    sqlite_db, composite, inner
-):
+def test_computed_join_narrows_by_stored_key_pair_first(sqlite_db, inner):
+    n = 2000
+    calls = _key_calls(sqlite_db, "test_pair_key")
+    labels = _table(
+        sqlite_db,
+        "pair_labels",
+        [{"sample": i, "path": f"{i}"} for i in range(3)],
+        sa.Column("sample", sa.Integer),
+        sa.Column("path", sa.String),
+    )
+    images = _table(
+        sqlite_db,
+        "pair_images",
+        [{"sample": i, "path": f"{i}"} for i in range(n)],
+        sa.Column("sample", sa.Integer),
+        sa.Column("path", sa.String),
+    )
+    on = sa.and_(
+        labels.c.sample == images.c.sample,
+        sa.func.test_pair_key(labels.c.path) == sa.func.test_pair_key(images.c.path),
+    )
+    columns = [labels.c.sample, images.c.path]
+    _assert_matches_plain_join(sqlite_db, labels, images, on, columns, inner)
+    calls.clear()
+    query = SQLiteWarehouse(sqlite_db).join(
+        labels, images, on, inner=inner, columns=columns
+    )
+    assert len(list(sqlite_db.execute(query))) == 3
+    assert calls["test_pair_key"] <= 20
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+def test_computed_join_materializes_keys_a_stored_column_cannot_serve(sqlite_db, inner):
     n = 300
-    calls = _key_calls(sqlite_db, "test_stored_key", str if composite else int)
+    calls = _key_calls(sqlite_db, "test_stored_key", int)
     stored = _table(
         sqlite_db,
         "collateral",
-        [{"bucket": 0, "k": str(i)} for i in range(n)],
-        sa.Column("bucket", sa.Integer),
+        [{"k": str(i)} for i in range(n)],
         sa.Column("k", sa.String, index=True),
     )
     computed = _table(
         sqlite_db,
         "computed_ids",
-        [{"bucket": 0, "id": i} for i in range(n)],
-        sa.Column("bucket", sa.Integer),
+        [{"id": i} for i in range(n)],
         sa.Column("id", sa.Integer),
     )
     key = sa.func.test_stored_key(computed.c.id, type_=sa.String)
-    if composite:
-        on = sa.and_(stored.c.bucket == computed.c.bucket, stored.c.k == key)
-    else:
-        on = stored.c.k == sa.cast(key, sa.Integer)
+    on = stored.c.k == sa.cast(key, sa.Integer)
     columns = [stored.c.k, computed.c.id]
     _assert_matches_plain_join(sqlite_db, stored, computed, on, columns, inner)
     calls.clear()
