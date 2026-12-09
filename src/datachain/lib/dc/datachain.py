@@ -65,6 +65,7 @@ from datachain.lib.signal_schema import (
     SignalResolvingError,
     SignalResolvingTypeError,
     SignalSchema,
+    generate_merge_root_mapping,
 )
 from datachain.lib.udf import (
     Aggregator,
@@ -2524,6 +2525,14 @@ class DataChain:
             rname,
             left_tags=_model_tags(signals_schema) if full else (),
             right_tags=_model_tags(right_signals_schema) if not inner else (),
+            right_renames=tuple(
+                generate_merge_root_mapping(
+                    signals_schema.values,
+                    list(right_signals_schema.values),
+                    extract_root=SignalSchema._extract_root,
+                    prefix=rname,
+                ).items()
+            ),
         )
         query.feature_schema = None
         ds = self._evolve(query=query)

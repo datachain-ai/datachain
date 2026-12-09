@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING, cast
 import sqlalchemy as sa
 
 from datachain.func import ifelse
-from datachain.lib.signal_schema import SignalSchema, generate_merge_root_mapping
+from datachain.lib.signal_schema import (
+    SignalSchema,
+    generate_merge_root_mapping,
+    rename_merged_column,
+)
 from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import String
@@ -54,19 +58,42 @@ def _default_compare(
     """Non-key columns to compare; None when the schemas differ, which makes
     every matched row modified."""
 
-    def nodes(schema: SignalSchema, keys: list[str]) -> set[str]:
+    def nodes(schema: SignalSchema, keys: list[str]) -> set[tuple[str, bool]]:
         tree = schema.get_flat_tree(include_sys=False)
-        names = {DEFAULT_DELIMITER.join(path) for path, *_ in tree}
+        names = {(DEFAULT_DELIMITER.join(p), sub) for p, _, sub, _ in tree}
         # Skip keys and their parent models; the parents' other fields stay.
         return {
-            n
-            for n in names
+            (n, sub)
+            for n, sub in names
             if not any(k == n or k.startswith(n + DEFAULT_DELIMITER) for k in keys)
         }
 
     if nodes(left, on) != nodes(right, right_on):
         return None
     return [c for c in cast("list[str]", left.db_signals()) if c not in on]
+
+
+def _pair_leaves(
+    left: SignalSchema, right: SignalSchema, names: list[str], right_names: list[str]
+) -> tuple[list[str] | None, list[str] | None]:
+    """DB columns of each compared pair, matched by their path under it; None when
+    the shapes differ, which makes every matched row modified."""
+    lcols: list[str] = []
+    rcols: list[str] = []
+    for name, right_name in zip(names, right_names, strict=True):
+        lprefix, rprefix = left.to_db_col(name), right.to_db_col(right_name)
+        by_path = {
+            c.removeprefix(rprefix): c
+            for c in cast("list[str]", right.resolve(right_name).db_signals())
+        }
+        for col in cast("list[str]", left.resolve(name).db_signals()):
+            if (rcol := by_path.pop(col.removeprefix(lprefix), None)) is None:
+                return None, None
+            lcols.append(col)
+            rcols.append(rcol)
+        if by_path:
+            return None, None
+    return lcols, rcols
 
 
 def _compare(  # noqa: C901
@@ -123,10 +150,9 @@ def _compare(  # noqa: C901
     on = left.signals_schema.resolve(*on).db_signals()  # type: ignore[assignment]
 
     if compare:
-        right_compare = right.signals_schema.resolve(
-            *(right_compare or compare)
-        ).db_signals()  # type: ignore[assignment]
-        compare = left.signals_schema.resolve(*compare).db_signals()  # type: ignore[assignment]
+        compare, right_compare = _pair_leaves(
+            left.signals_schema, right.signals_schema, compare, right_compare or compare
+        )
     else:
         compare = right_compare = _default_compare(
             schema,
@@ -156,8 +182,7 @@ def _compare(  # noqa: C901
     )
 
     def right_column(name: str) -> Column:
-        root, delimiter, tail = name.partition(DEFAULT_DELIMITER)
-        return C(right_roots[root] + delimiter + tail)
+        return C(cast("str", rename_merged_column(name, right_roots)))
 
     modified_cond = (
         sa.or_(

@@ -66,6 +66,8 @@ from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
     generate_merge_root_mapping,
+    is_suffixed_rename,
+    rename_merged_column,
 )
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.progress import (
@@ -2145,6 +2147,8 @@ class SQLJoin(Step):
     rname: str
     left_tags: tuple[tuple[str, str], ...] = ()
     right_tags: tuple[tuple[str, str], ...] = ()
+    # Right root renames of the merged signal schema; SQL columns follow them.
+    right_renames: tuple[tuple[str, str], ...] = ()
 
     @staticmethod
     def _split_db_name(name: str) -> tuple[str, str]:
@@ -2172,6 +2176,8 @@ class SQLJoin(Step):
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
         ]
+        if any(is_suffixed_rename(r, t, self.rname) for r, t in self.right_renames):
+            parts.append(repr(self.right_renames).encode())
         if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
             parts.append(f"full_join_v{version}".encode())
 
@@ -2273,19 +2279,11 @@ class SQLJoin(Step):
     def _map_right_columns(
         self,
         right_columns: "list[KeyedColumnElement[Any]]",
-        root_mapping: dict[str, str],
+        new_names: list[str],
         nullable: bool,
     ) -> "list[KeyedColumnElement[Any]]":
         mapped: list[KeyedColumnElement[Any]] = []
-        for column in right_columns:
-            original_name = column.name
-            column_root, column_tail = self._split_db_name(original_name)
-            mapped_root = root_mapping[column_root]
-            new_name = (
-                mapped_root
-                if not column_tail
-                else DEFAULT_DELIMITER.join([mapped_root, column_tail])
-            )
+        for column, new_name in zip(right_columns, new_names, strict=True):
             if nullable:
                 column = _as_nullable_scalar(column)
             if column.name != new_name:
@@ -2313,16 +2311,24 @@ class SQLJoin(Step):
             right_columns.append(column)
             right_column_names.append(column.name)
 
-        root_mapping = generate_merge_root_mapping(
-            existing_column_names,
-            right_column_names,
-            extract_root=self._root_name,
-            prefix=self.rname,
-        )
+        renames = dict(self.right_renames)
+        new_names = [rename_merged_column(n, renames) for n in right_column_names]
+        if not renames or None in new_names:
+            root_mapping = generate_merge_root_mapping(
+                existing_column_names,
+                right_column_names,
+                extract_root=self._root_name,
+                prefix=self.rname,
+            )
+            new_names = [
+                rename_merged_column(n, root_mapping) for n in right_column_names
+            ]
 
         # right side nullable for a left join, both sides for a full join
         q2_columns = self._map_right_columns(
-            right_columns, root_mapping, nullable=not self.inner
+            right_columns,
+            cast("list[str]", new_names),
+            nullable=not self.inner,
         )
         if self.full:
             q1_columns = [_as_nullable_scalar(c) for c in q1_columns]
@@ -3141,6 +3147,7 @@ class DatasetQuery:
         rname="right_",
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
+        right_renames: tuple[tuple[str, str], ...] = (),
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3168,6 +3175,7 @@ class DatasetQuery:
                     rname,
                     left_tags,
                     right_tags,
+                    right_renames,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,

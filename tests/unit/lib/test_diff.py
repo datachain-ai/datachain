@@ -795,3 +795,41 @@ def test_diff_on_renamed_model_key_compares_remaining_columns(test_session):
     )
     diff = left.diff(right, on="key", right_on="other", same=True, status_col="s")
     assert sorted(diff.to_list("s", "x")) == [("M", 2), ("S", 1)]
+
+
+class Point(BaseModel):
+    x: int
+    y: int
+
+
+class PointYX(BaseModel):
+    y: int
+    x: int
+
+
+def test_diff_compare_model_pairs_leaves_by_name(test_session):
+    left = dc.read_values(id=[1], point=[Point(x=1, y=2)], session=test_session)
+    right = dc.read_values(id=[1], point=[PointYX(x=2, y=1)], session=test_session)
+    diff = left.diff(right, on="id", compare="point", status_col="s")
+    assert diff.to_list("s", "id") == [("M", 1)]
+
+
+@pytest.mark.parametrize("swap", (False, True))
+def test_diff_leaf_turned_fieldless_model_marks_modified(test_session, swap):
+    left = dc.read_values(id=[1], passed=[True], session=test_session)
+    right = dc.read_values(id=[1], passed=[Marker()], session=test_session)
+    if swap:
+        left, right = right, left
+    assert left.diff(right, on="id", status_col="s").to_list("s", "id") == [("M", 1)]
+
+
+def test_diff_right_compare_on_merge_generated_column(test_session):
+    def snapshot(t):
+        return dc.read_values(id=[1], i=[1], t=[t], session=test_session)
+
+    merged = snapshot(100).merge(snapshot(200), "id").save("merged")
+    assert merged.to_list("right__1") == [(200,)]
+    diff = snapshot(201).diff(
+        merged, on="id", compare="t", right_compare="right__1", status_col="s"
+    )
+    assert diff.to_list("s", "id") == [("M", 1)]

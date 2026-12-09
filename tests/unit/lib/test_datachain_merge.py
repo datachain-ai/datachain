@@ -325,6 +325,14 @@ def test_merge_roots_inside_rname_match_schema_after_mutate(test_session, full):
     )
 
 
+def test_merge_roots_inside_rname_keep_signal_order_names(test_session):
+    left = dc.read_values(i=[1], t=[98], session=test_session)
+    right = dc.read_values(t=[99], i=[1], session=test_session)
+    merged = left.merge(right, "i")
+    assert list(merged.signals_schema.values) == ["i", "t", "right_", "right__1"]
+    assert merged.to_list("right_", "right__1") == [(99, 1)]
+
+
 def test_merge_rename_collides_with_existing_column_matches_schema(test_session):
     class ItemFloat(DataModel):
         score: float

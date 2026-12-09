@@ -256,6 +256,29 @@ def test_join_hash(test_session, numbers_dataset):
     assert len({h1, h2, h3}) == 3
 
 
+def test_join_hash_covers_numbered_renames_only(test_session):
+    query = dc.read_values(i=[1], t=[2], session=test_session)._query
+
+    def _join(renames):
+        return SQLJoin(
+            test_session.catalog,
+            query,
+            query,
+            "i",
+            False,
+            False,
+            "right_",
+            right_renames=renames,
+        ).hash()
+
+    plain = _join(())
+    assert _join((("id", "right_id"), ("x", "right_x"), ("y", "y"))) == plain
+    assert _join((("i", "right_"),)) == plain
+    numbered = _join((("i", "right_"), ("t", "right__1")))
+    assert numbered != plain
+    assert numbered != _join((("t", "right_"), ("i", "right__1")))
+
+
 def test_group_by_hash():
     schema = SignalSchema({"id": int})
 
