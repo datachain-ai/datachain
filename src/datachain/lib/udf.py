@@ -1416,8 +1416,8 @@ class Generator(UDFBase):
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":
-            pa = sys.modules.get("pyarrow")  # batches come only from arrow readers
             for result_obj in result_objs:
+                pa = sys.modules.get("pyarrow")  # a batch implies pyarrow is loaded
                 if pa is not None and isinstance(result_obj, pa.RecordBatch):
                     if key is not None:
                         columns = (c.to_pylist() for c in result_obj.columns)
