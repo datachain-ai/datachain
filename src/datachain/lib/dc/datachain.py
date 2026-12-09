@@ -427,7 +427,7 @@ class DataChain:
         try:
             return self.signals_schema.column(name)
         except SignalResolvingError as err:
-            if "ambiguous" in str(err):
+            if "ambiguous" in err._msg:
                 raise
             raise ValueError(
                 f"Column with name {name} not found in the schema"
