@@ -196,9 +196,10 @@ class HfClient(Client):
         self.check_unchanged(file)
         version = file.version
         try:
-            if version and not COMMIT.fullmatch(version):  # each range at one commit
+            # each range at one commit, also of a branch named in the path or default
+            if not COMMIT.fullmatch(version) and not self._is_bucket():
                 fs = self.fs.sync_fs
-                resolved = fs.resolve_path(file.get_fs_path(), revision=version)
+                resolved = fs.resolve_path(file.get_fs_path(), revision=version or None)
                 if getattr(resolved, "repo_id", None):
                     version = fs.commit_of(resolved)
             return self.fs.open(
@@ -245,6 +246,21 @@ class HfClient(Client):
         )
 
     CHUNK_SIZE = 8 * 1024 * 1024
+
+    async def get_size(self, file: "File") -> int:
+        if self._is_bucket():
+            return await super().get_size(file)
+        from huggingface_hub.constants import DEFAULT_REVISION
+
+        # paths-info for the one file: the SDK's info lists its whole folder
+        fs = self.fs.sync_fs
+        p = await asyncio.to_thread(
+            fs.resolve_path, file.get_fs_path(), **self._version_kwargs(file.version)
+        )
+        size = await asyncio.to_thread(fs.size_at, p, p.revision or DEFAULT_REVISION)
+        if size is None:
+            raise FileNotFoundError(file.get_fs_path())
+        return size
 
     async def get_file(
         self,

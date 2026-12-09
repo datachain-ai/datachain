@@ -371,6 +371,7 @@ def hf_archive_client(catalog, monkeypatch, small_tar_member_data):
         ),
     )
     monkeypatch.setattr(fs, "info", lambda *a, **kw: {"size": len(raw), "type": "file"})
+    monkeypatch.setattr(fs, "commit_of", lambda resolved: "f" * 40)
     return client
 
 
@@ -1207,21 +1208,27 @@ def test_a_closed_buffered_file_reads_nothing(client, hub):
         f.read()
 
 
-def test_a_buffered_branch_read_stays_on_one_commit(client, hub):
-    file = File(source=client.uri, path="org/repo/a.txt", size=-1, version="main")
+@pytest.mark.parametrize(
+    "path,version",
+    [("org/repo/a.txt", "main"), ("org/repo@main/a.txt", ""), ("org/repo/a.txt", "")],
+)
+def test_a_buffered_branch_read_stays_on_one_commit(client, hub, path, version):
+    file = File(source=client.uri, path=path, size=-1, version=version)
     with client.open_object(file, use_cache=False, block_size=2) as f:
         first = f.read(2)
         hub.commit("c" * 40, {"a.txt": b"XXXXXXXXXX"}, "main")
         assert first + f.read() == b"newer!"
 
 
-def test_a_branch_download_looks_up_only_its_file(client, hub):
+@pytest.mark.parametrize("size", [6, -1])
+def test_a_branch_download_looks_up_only_its_file(client, hub, size):
     hub.commit(
         NEW, {"a.txt": b"newer!", **{f"s{i}.txt": b"" for i in range(5)}}, "main"
     )
-    file = File(source=client.uri, path="org/repo/a.txt", size=6, version="main")
+    file = File(source=client.uri, path="org/repo/a.txt", size=size, version="main")
     client.put_in_cache(file)
     assert not [r for r in hub.requests if "/tree/" in r]
+    assert client.cache.contains(file)
 
 
 def test_writing_a_file_commits_it(client, hub):
