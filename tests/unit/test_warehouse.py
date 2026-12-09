@@ -1078,7 +1078,7 @@ def _key_calls(sqlite_db, name, fn=lambda value: value):
 @skip_if_not_sqlite
 @pytest.mark.parametrize("kind", ["inner", "left", "full"])
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("key", ["function", "cast", "subquery"])
+@pytest.mark.parametrize("key", ["function", "cast", "subquery", "alias_cast"])
 def test_computed_join_keeps_reflected_column_collation(sqlite_db, kind, reverse, key):
     sqlite_db.execute_str("CREATE TABLE reflected_left (k TEXT COLLATE NOCASE)")
     sqlite_db.execute_str("INSERT INTO reflected_left VALUES ('A'), ('b')")
@@ -1088,6 +1088,8 @@ def test_computed_join_keeps_reflected_column_collation(sqlite_db, kind, reverse
     )
     if key == "subquery":
         left = sa.select(left.c.k).subquery()
+    elif key == "alias_cast":
+        left = sa.select(sa.cast(left.alias().c.k, sa.Text).label("k")).subquery()
     right_key = sa.func.lower(right.c.k, type_=sa.String)
     if key == "cast":
         # The reflected NOCASE column is the computed key's operand.
@@ -1161,7 +1163,7 @@ def test_computed_join_keeps_opaque_projections(sqlite_db, projection):
         column = sa.column("payload")
     else:
         column = sa.literal_column("*")
-    _assert_matches_plain_join(sqlite_db, left, right, on, [left.c.key, column], True)
+    _assert_matches_plain_join(sqlite_db, left, right, on, [left.c.key, column], False)
 
 
 @skip_if_not_sqlite
@@ -1251,7 +1253,59 @@ def test_computed_join_on_many_key_columns(sqlite_db):
     )
     on = sa.and_(*(left.c[k] == right.c[k] + 0 for k in names))
     columns = [left.c.k0, right.c.k1.label("right_k1")]
-    _assert_matches_plain_join(sqlite_db, left, right, on, columns, True)
+    _assert_matches_plain_join(sqlite_db, left, right, on, columns, False)
+
+
+@skip_if_not_sqlite
+def test_computed_join_projecting_more_columns_than_sqlite_allows_helpers(sqlite_db):
+    names = [f"c{i}" for i in range(1999)]
+    left = _table(sqlite_db, "narrow_left", [{"key": 1}])
+    right = _table(
+        sqlite_db,
+        "wide_right",
+        [{"key": 1, **dict.fromkeys(names, 2)}],
+        sa.Column("key", sa.Integer),
+        *(sa.Column(name, sa.Integer) for name in names),
+    )
+    on = left.c.key == right.c.key + 0
+    _assert_matches_plain_join(sqlite_db, left, right, on, [*right.c], False)
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("composite", [False, True])
+def test_computed_join_materializes_keys_a_stored_column_cannot_serve(
+    sqlite_db, composite, inner
+):
+    n = 300
+    calls = _key_calls(sqlite_db, "test_stored_key", str if composite else int)
+    stored = _table(
+        sqlite_db,
+        "collateral",
+        [{"bucket": 0, "k": str(i)} for i in range(n)],
+        sa.Column("bucket", sa.Integer),
+        sa.Column("k", sa.String, index=True),
+    )
+    computed = _table(
+        sqlite_db,
+        "computed_ids",
+        [{"bucket": 0, "id": i} for i in range(n)],
+        sa.Column("bucket", sa.Integer),
+        sa.Column("id", sa.Integer),
+    )
+    key = sa.func.test_stored_key(computed.c.id, type_=sa.String)
+    if composite:
+        on = sa.and_(stored.c.bucket == computed.c.bucket, stored.c.k == key)
+    else:
+        on = stored.c.k == sa.cast(key, sa.Integer)
+    columns = [stored.c.k, computed.c.id]
+    _assert_matches_plain_join(sqlite_db, stored, computed, on, columns, inner)
+    calls.clear()
+    query = SQLiteWarehouse(sqlite_db).join(
+        stored, computed, on, inner=inner, columns=columns
+    )
+    assert len(list(sqlite_db.execute(query))) == n
+    assert calls["test_stored_key"] <= 2 * n
 
 
 DATETIMES = [
