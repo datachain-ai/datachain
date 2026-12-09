@@ -54,6 +54,11 @@ class _PinnedFile(HfFileSystemFile):
     def url(self) -> str:
         return _file_url(self)
 
+    def read(self, length: int = -1) -> bytes:
+        if self.closed:  # the SDK streams a whole read without this check
+            raise ValueError("I/O operation on closed file.")
+        return super().read(length)
+
     def _fetch_range(self, start: int, end: int) -> bytes:
         try:
             return super()._fetch_range(start, end)
@@ -156,6 +161,18 @@ class PinnedHfFileSystem(HfFileSystem):
             repo_type=resolved.repo_type,
         )
         return info.sha or resolved.revision
+
+    def size_at(
+        self, resolved: HfFileSystemResolvedRepositoryPath, commit: str
+    ) -> int | None:
+        """The size of ``resolved``'s file at ``commit``, without listing its folder."""
+        entries = self._api.get_paths_info(
+            resolved.repo_id,
+            [resolved.path_in_repo],
+            revision=commit,
+            repo_type=resolved.repo_type,
+        )
+        return next((e.size for e in entries if isinstance(e, RepoFile)), None)
 
     def ls(
         self,

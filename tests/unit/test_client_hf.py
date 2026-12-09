@@ -1199,6 +1199,31 @@ def test_stream_file_close_releases_the_response(client, hub, count, data):
         f.read(1)
 
 
+def test_a_closed_buffered_file_reads_nothing(client, hub):
+    file = File(source=client.uri, path="org/repo/a.txt", size=4, version=OLD)
+    f = client.open_object(file, use_cache=False)
+    f.close()
+    with pytest.raises(ValueError, match="closed file"):
+        f.read()
+
+
+def test_a_buffered_branch_read_stays_on_one_commit(client, hub):
+    file = File(source=client.uri, path="org/repo/a.txt", size=-1, version="main")
+    with client.open_object(file, use_cache=False, block_size=2) as f:
+        first = f.read(2)
+        hub.commit("c" * 40, {"a.txt": b"XXXXXXXXXX"}, "main")
+        assert first + f.read() == b"newer!"
+
+
+def test_a_branch_download_looks_up_only_its_file(client, hub):
+    hub.commit(
+        NEW, {"a.txt": b"newer!", **{f"s{i}.txt": b"" for i in range(5)}}, "main"
+    )
+    file = File(source=client.uri, path="org/repo/a.txt", size=6, version="main")
+    client.put_in_cache(file)
+    assert not [r for r in hub.requests if "/tree/" in r]
+
+
 def test_writing_a_file_commits_it(client, hub):
     with client.fs.sync_fs.open("datasets/org/repo/b.txt", "wb") as f:
         f.write(b"written")
