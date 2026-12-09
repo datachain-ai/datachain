@@ -3548,10 +3548,10 @@ class DataChain:
         types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
         if not types:
             inner = dict.fromkeys(
-                p[0]
-                if (p := schema.tagged_parent(s))
-                and p[1].use_slots
-                and p[0] == s.rpartition(".")[0]
+                ts[-1].path
+                if (ts := schema.tags(schema.to_db_col(s)))
+                and ts[-1].arm
+                and f"{ts[-1].path}.{ts[-1].arm}" == s
                 else s
                 for s in schema.get_signals(File)
                 if s.startswith(f"{name}.")
@@ -3571,11 +3571,14 @@ class DataChain:
         files = chain._evolve(query=chain._query.filter(sqlalchemy.or_(*held)))
         count = files.count()
         if not count:
-            if len(types) == len(arms) or not (
-                chain._query.filter(schema.present(name)).count()
+            if (
+                len(types) < len(arms)
+                and chain._query.filter(schema.present(name)).count()
             ):
-                return
-            raise DataChainParamsError(f"to_storage(): '{signal}' contains no files")
+                raise DataChainParamsError(
+                    f"to_storage(): '{signal}' contains no files"
+                )
+            return
         if placement == "filename":
             path = (
                 sqlalchemy.case(*zip(held, paths, strict=True))
