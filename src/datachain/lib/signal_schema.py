@@ -1783,7 +1783,8 @@ class SignalSchema:
 
             if target:
                 inner, is_opt = unwrap_optional(current_type)
-                if new_values[name] not in (current_type, inner if is_opt else ()):
+                allow_inner = is_opt and bool(self.enclosing_type_tag(target))
+                if new_values[name] not in (current_type, inner if allow_inner else ()):
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"
