@@ -201,6 +201,23 @@ for batch in read_storage("s3://large-dataset/").batch(1000):
     print(f"Processed batch of {len(processed)} files")
 ```
 
+### Skipping Execution
+
+Call `dc.skip_execution()` to end a job early when it has nothing to do, for example when no new data arrived since the last run:
+
+```python
+import datachain as dc
+
+if not has_new_data():
+    dc.skip_execution("No new data since the last run")
+```
+
+The rest of the script doesn't run, and the job completes instead of failing, with the message shown as the reason. Datasets the job saved before that are kept. Call it from the script itself, not from a UDF. Inside a `try` block that catches `Exception`, it doesn't skip the job.
+
+In a pipeline, every job that depends on the skipped job, directly or through other jobs, is skipped too, even if it also depends on jobs that completed. The other jobs keep running, and the run completes unless one of them fails or is canceled.
+
+`dc.skip_execution()` raises `dc.DataChainSkipException`. A script can do the same by exiting with code 99, for example `exit 99` in a shell script.
+
 ## Troubleshooting
 
 ### Common Issues

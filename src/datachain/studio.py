@@ -206,10 +206,19 @@ def login(args: "Namespace"):
     reject_empty("--hostname", args.hostname and normalize_url(args.hostname))
     for team_name in args.team or ():
         reject_empty("--team", team_name)
+    reject_empty("--scopes", args.scopes)
     current_url = get_studio_url()
     name = args.name
     hostname = normalize_url(args.hostname or current_url)
     scopes = args.scopes
+    if scopes is not None:
+        parts = [part.strip() for part in scopes.split(",")]
+        if not all(parts):
+            raise DataChainError(
+                "--scopes can't contain blank items "
+                "(use a comma-separated list like DATASETS,JOBS)."
+            )
+        scopes = ",".join(parts)
     # `--team a --team a` is one team.
     team_names = list(dict.fromkeys(args.team)) if args.team else None
     expires_in_days = args.expires_in
@@ -231,6 +240,7 @@ def login(args: "Namespace"):
             # /workspace would be dropped.
             hostname=f"{hostname}/",
             scopes=scopes,
+            role=args.role,
             team_names=team_names,
             expires_in_days=expires_in_days,
             open_browser=open_browser,
@@ -1098,7 +1108,8 @@ def get_pipeline_status(name: str, team_name: str | None):
     print(f"Progress: {completed}/{total} jobs completed")
 
     if data.get("error_message"):
-        print(f"Error: {data.get('error_message')}")
+        label = "Error" if data.get("status") in ("FAILED", "CANCELED") else "Note"
+        print(f"{label}: {data.get('error_message')}")
 
     # Display job runs
     job_runs = data.get("job_runs", [])
