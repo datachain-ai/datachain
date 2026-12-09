@@ -53,6 +53,8 @@ total = sum(
 
 `read_storage()` reuses a listing from `save()` made with the same `versions`, on S3, GCS and Azure even when the bucket has no versioning. Local files, Hugging Face and HTTP storages have one kind of listing, and `versions` changes nothing there.
 
+Hugging Face repository files are read at the commit recorded in their listing, so later pushes do not change them; `update=True` re-lists to pick up new commits.
+
 ## Credentials
 
 `dc.list_storage()` takes `anon` and `client_config` as `read_storage()` does. With `anon=None`, the default, a bucket that needs no credentials is detected and read anonymously. Files from `to_objects()` read with the credentials of their listing:

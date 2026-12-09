@@ -19,7 +19,11 @@ def _get_encoder(model: Any, type: Literal["image", "text"]) -> Callable:
         hasattr(model, method_name) and inspect.ismethod(getattr(model, method_name))
     ):
         method = getattr(model, method_name)
-        return lambda x: method(torch.as_tensor(x).clone().detach())
+        # transformers 5 returns the projected embeddings as pooler_output;
+        # return_dict=True holds for a model whose config sets it to False
+        return lambda x: (
+            method(torch.as_tensor(x).clone().detach(), return_dict=True).pooler_output
+        )
 
     # Check for model from clip or open_clip library
     method_name = f"encode_{type}"
