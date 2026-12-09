@@ -87,7 +87,7 @@ def _read_summary(stream):
     """Summary from exact ranges: the magic, the footer, then the summary section.
 
     Raises `_LargeSummaryError` for a summary section over `PARTIAL_READ_BLOCK_SIZE`
-    and `_NoRangeSupportError` when the stream can't read the footer range.
+    and `_NoRangeSupportError` when the stream can't read these ranges.
     """
     from mcap.data_stream import ReadDataStream
     from mcap.exceptions import McapError
@@ -103,16 +103,15 @@ def _read_summary(stream):
     if not stream.seekable():
         return _reader(stream).get_summary()
 
-    magic = stream.read(MAGIC_SIZE)
-    read_magic(ReadDataStream(io.BytesIO(magic), calculate_crc=False))
-
     tail_size = FOOTER_SIZE + MAGIC_SIZE
     try:
+        magic = stream.read(MAGIC_SIZE)
         stream.seek(-tail_size, io.SEEK_END)
         footer_pos = stream.tell()
         tail = stream.read(tail_size)
     except ValueError as exc:  # fsspec's HTTPFile when the server ignores ranges
         raise _NoRangeSupportError from exc
+    read_magic(ReadDataStream(io.BytesIO(magic), calculate_crc=False))
     footer = next(StreamReader(io.BytesIO(tail), skip_magic=True).records, None)
     if not isinstance(footer, Footer):
         raise McapError(f"expected footer at end of MCAP file, found {type(footer)}")
@@ -167,8 +166,20 @@ class McapFile(File):
             with self._open_read(block_size=PARTIAL_READ_BLOCK_SIZE, cache=False) as f:
                 return _reader(f).get_summary()
         except _NoRangeSupportError:
+            return self._read_summary_from_start()
+
+    def _read_summary_from_start(self):
+        from mcap.reader import NonSeekingReader
+
+        # Read the whole file, or the whole archive up to a member's end
+        if not self.location:
             with self._open_read(cache=False) as f:
-                return _reader(io.BytesIO(f.read())).get_summary()
+                return NonSeekingReader(io.BytesIO(f.read())).get_summary()
+        loc = self.location[0]
+        with self._prefetch_target()._open_read(cache=False) as f:
+            stream = io.BytesIO(f.read(loc["offset"] + loc["size"]))
+        stream.seek(loc["offset"])
+        return NonSeekingReader(stream).get_summary()
 
     def messages(
         self,

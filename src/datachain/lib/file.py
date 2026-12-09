@@ -160,7 +160,7 @@ class TarVFile(VFile):
         ``_caching_enabled`` only governs whether a miss is also persisted.
         Read-ahead defaults to 5 MiB, capped at the member size.
         Explicit ``block_size`` values are forwarded unchanged.
-        HTTP(S) clients ignore this setting.
+        HTTP(S) clients ignore it, except for exact reads (``block_size=0``).
         """
         tar_file = cls.parent(file, location)
 
@@ -1462,37 +1462,47 @@ class VideoFile(File):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # (file identity, {(stream index, with rotation): Video})
-        self._video_info_cache: tuple[str, dict[tuple[int, bool], Video]] | None = None
+        self._video_info_cache: tuple[Any, dict[tuple[int, bool], Video]] | None = None
 
     def _stream_info_cache(self) -> dict[tuple[int, bool], "Video"]:
-        file_id = self.get_hash()
-        if self._video_info_cache is None or self._video_info_cache[0] != file_id:
-            self._video_info_cache = (file_id, {})
-        return self._video_info_cache[1]
+        identity = (
+            self.get_hash()
+            if self.location
+            else (self.source, self.path, self.version, self.etag)
+        )
+        cache = self.__dict__.get("_video_info_cache")
+        if not isinstance(cache, tuple) or cache[0] != identity:
+            cache = self._video_info_cache = (identity, {})
+        return cache[1]
 
     def _cached_stream_info(
-        self, video_stream_index: int = 0, *, rotation: bool = False
+        self,
+        video_stream_index: int = 0,
+        *,
+        rotation: bool = False,
+        cache: dict[tuple[int, bool], "Video"] | None = None,
     ) -> "Video | None":
-        cache = self._stream_info_cache()
+        if cache is None:
+            cache = self._stream_info_cache()
         info = cache.get((video_stream_index, True))
         if info is None and not rotation:
             info = cache.get((video_stream_index, False))
         return info
 
-    def _cache_stream_info(self, video_stream_index: int, info: "Video") -> None:
-        self._stream_info_cache()[(video_stream_index, False)] = info
-
     def _get_stream_info(
         self, video_stream_index: int = 0, *, rotation: bool = False
     ) -> "Video":
-        info = self._cached_stream_info(video_stream_index, rotation=rotation)
+        cache = self._stream_info_cache()
+        info = self._cached_stream_info(
+            video_stream_index, rotation=rotation, cache=cache
+        )
         if info is None:
             from .video import _video_info
 
             info = _video_info(
                 self, video_stream_index=video_stream_index, include_rotation=rotation
             )
-            self._stream_info_cache()[(video_stream_index, rotation)] = info
+            cache[(video_stream_index, rotation)] = info
         return info
 
     def get_info(self, video_stream_index: int = 0) -> "Video":

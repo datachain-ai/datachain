@@ -7,7 +7,7 @@ from mcap.writer import Writer as McapWriter
 
 import datachain as dc
 from datachain.cache import Cache
-from datachain.lib.file import FileError
+from datachain.lib.file import File, FileError
 from datachain.lib.mcap import McapFile, McapSlice, _read_summary
 from datachain.lib.tar import process_tar
 from tests.utils import make_tar
@@ -441,3 +441,65 @@ def test_summary_with_large_schema_keeps_one_copy_in_memory(tmp_dir, test_sessio
 
     assert summary.messages == 1
     assert peak < 1.5 * schema_size
+
+
+@pytest.fixture
+def http_fetched_bytes(monkeypatch):
+    from fsspec.implementations.http import HTTPFile
+
+    fetched = []
+    fetch_range = HTTPFile._fetch_range
+
+    def counting_fetch_range(self, start, end):
+        data = fetch_range(self, start, end)
+        fetched.append(len(data))
+        return data
+
+    monkeypatch.setattr(HTTPFile, "_fetch_range", counting_fetch_range)
+    return fetched
+
+
+def test_summary_over_http_reads_exact_ranges(
+    http_server, tmp_path, catalog, http_fetched_bytes
+):
+    data = payload_mcap_bytes(b"p" * 6 * 1024 * 1024)
+    (tmp_path / "big.mcap").write_bytes(data)
+    mcap = McapFile(source=http_server, path="big.mcap", size=len(data))
+    mcap._set_stream(catalog, caching_enabled=False)
+
+    assert mcap.summary().messages == 1
+    assert len(http_fetched_bytes) == 3
+    assert sum(http_fetched_bytes) < 4096
+
+
+def tar_member_mcap(tmp_path, catalog, source) -> McapFile:
+    import tarfile
+
+    raw = make_tar({"pad.bin": bytes(6 * 1024 * 1024), "ep.mcap": mcap_bytes()})
+    (tmp_path / "logs.tar").write_bytes(raw)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        info = archive.getmember("ep.mcap")
+    parent = File(source=source, path="logs.tar", size=len(raw))
+    mcap = McapFile(
+        source=source,
+        path="logs.tar/ep.mcap",
+        size=info.size,
+        location=[
+            {
+                "vtype": "tar",
+                "parent": parent.model_dump(),
+                "offset": info.offset_data,
+                "size": info.size,
+            }
+        ],
+    )
+    mcap._set_stream(catalog, caching_enabled=False)
+    return mcap
+
+
+def test_summary_of_tar_member_over_http_without_range_support(
+    http_server_without_ranges, tmp_path, catalog
+):
+    mcap = tar_member_mcap(tmp_path, catalog, http_server_without_ranges)
+
+    assert mcap.summary().messages == 14

@@ -1661,3 +1661,53 @@ def test_video_copies_do_not_fill_the_original_cache(video_file):
         assert copied.get_frame(10).timestamp == pytest.approx(10 / 30)
 
     assert template.__dict__["_video_info_cache"] == before
+
+
+def test_get_frames_decodes_with_the_open_stream_fps_after_contents_change(tmp_path):
+    first, second = tmp_path / "30.mp4", tmp_path / "15.mp4"
+    shade = {"pixel_value": lambda i: i * 6}
+    _write_single_stream_video(first, codec="mpeg4", fps=30, frame_count=40, **shade)
+    _write_single_stream_video(second, codec="mpeg4", fps=15, frame_count=40, **shade)
+    video = VideoFile.upload(first.read_bytes(), "changing.mp4")
+    video.etag = ""
+    assert video.get_info().fps == 30
+    Path(video.get_fs_path()).write_bytes(second.read_bytes())
+    fresh = VideoFile(**video.model_dump())
+    fresh._set_stream(video._catalog)
+
+    (frame,) = video.get_frames(30, 31)
+
+    assert frame.timestamp == pytest.approx(2.0)
+    np.testing.assert_array_equal(frame.get_np(), video_frame_np(fresh, 30))
+
+
+def test_get_info_publishes_metadata_for_the_identity_it_read(
+    video_file, mpegts_video, mocker
+):
+    from datachain.lib import video as video_module
+
+    video = video_file.as_video_file()
+    other = mpegts_video.file
+    real_video_info = video_module._video_info
+
+    def change_path_mid_read(file, *args, **kwargs):
+        info = real_video_info(file, *args, **kwargs)
+        file.source, file.path, file.etag = other.source, other.path, other.etag
+        return info
+
+    mocker.patch.object(video_module, "_video_info", side_effect=change_path_mid_read)
+    assert video.get_info().fps == pytest.approx(30.0)
+    mocker.stopall()
+
+    assert video.get_info().fps == pytest.approx(24.0)
+
+
+def test_video_file_pickled_with_a_dict_cache_reads_info(video_file, catalog):
+    import pickle
+
+    video = video_file.as_video_file()
+    video.__dict__["_video_info_cache"] = {}
+    restored = pickle.loads(pickle.dumps(video))  # noqa: S301
+    restored._set_stream(catalog)
+
+    assert restored.get_info().frames == 300

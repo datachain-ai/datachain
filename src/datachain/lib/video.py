@@ -489,6 +489,7 @@ def _read_video_frames(
     video_stream_index: int,
     block_size: int | None,
 ) -> Iterator[VideoFrame]:
+    cache = video._stream_info_cache()
     with video.open(block_size=block_size) as f:
         with av.open(f) as container:
             input_container: Any = container
@@ -499,11 +500,11 @@ def _read_video_frames(
                 video.path,
                 "unable to read video frames",
             )
-            info = video._cached_stream_info(video_stream_index)
-            if info is None:
+            fps = _video_fps(video_stream)
+            frames = _stream_frames(input_container, video_stream, fps)
+            if video._cached_stream_info(video_stream_index, cache=cache) is None:
                 info = _stream_video_info(input_container, video_stream)
-                video._cache_stream_info(video_stream_index, info)
-            fps, frames = info.fps, info.frames
+                cache[(video_stream_index, False)] = info
             if end is None:
                 end = frames
                 _validate_frame_end(start, end)
