@@ -232,6 +232,14 @@ def login(args: "Namespace"):
     name = args.name
     hostname = normalize_url(args.hostname or current_url)
     scopes = args.scopes
+    if scopes is not None:
+        parts = [part.strip() for part in scopes.split(",")]
+        if not all(parts):
+            raise DataChainError(
+                "--scopes can't contain blank items "
+                "(use a comma-separated list like DATASETS,JOBS)."
+            )
+        scopes = ",".join(parts)
     # `--team a --team a` is one team.
     team_names = list(dict.fromkeys(args.team)) if args.team else None
     expires_in_days = args.expires_in

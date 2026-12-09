@@ -114,6 +114,7 @@ def test_studio_login_arguments(get_access_token):
         == 0
     )
 
+    get_access_token.assert_called_once()
     kwargs = get_access_token.call_args.kwargs
     assert kwargs["token_name"] == "token_name"  # noqa: S105
     assert kwargs["hostname"] == "https://example.com/"
@@ -139,6 +140,7 @@ def test_studio_login_with_teams(get_access_token):
         == 0
     )
 
+    get_access_token.assert_called_once()
     kwargs = get_access_token.call_args.kwargs
     assert kwargs["team_names"] == ["ml-team", "data-team"]
     assert kwargs["expires_in_days"] == 90
@@ -146,13 +148,6 @@ def test_studio_login_with_teams(get_access_token):
     [login] = load_logins()
     assert login.teams == ["ml-team", "data-team"]
     assert "token" not in Config().read().get("studio", {})
-
-
-def test_studio_login_role(get_access_token):
-    assert main(["auth", "login", "-s", "DATASETS,JOBS", "--role", "READ"]) == 0
-
-    assert get_access_token.call_args.kwargs["scopes"] == "DATASETS,JOBS"
-    assert get_access_token.call_args.kwargs["role"] == "read"
 
 
 @pytest.mark.parametrize("role", ["owner", ""])
@@ -185,6 +180,14 @@ def test_studio_login_empty_option_is_rejected(get_access_token, capsys, option)
     get_access_token.assert_not_called()
     assert f"{option} can't be empty." in capsys.readouterr().err
     assert "studio" not in Config().read()
+
+
+@pytest.mark.parametrize("scopes", [" ", ",", "DATASETS,"])
+def test_studio_login_blank_scope_is_rejected(get_access_token, capsys, scopes):
+    assert main(["auth", "login", "--scopes", scopes]) == 1
+
+    get_access_token.assert_not_called()
+    assert "like DATASETS,JOBS" in capsys.readouterr().err
 
 
 def test_studio_login_single_team_sets_default(get_access_token, capsys):
@@ -322,7 +325,7 @@ def test_studio_login_keeps_the_path_of_a_self_hosted_studio():
     [
         ([], {}),
         (
-            ["-s", "DATASETS,JOBS", "--role", "read"],
+            ["-s", "DATASETS, JOBS", "--role", "READ"],
             {"scopes": ["DATASETS", "JOBS"], "role": "read"},
         ),
     ],

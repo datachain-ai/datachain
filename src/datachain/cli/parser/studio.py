@@ -48,7 +48,10 @@ def add_auth_parser(subparsers, parent_parser) -> None:
         "--scopes",
         action="store",
         default=None,
-        help=f"Authentication token scopes. Allowed scopes: {allowed_scopes}",
+        help=(
+            "Comma-separated authentication token scopes. "
+            f"Allowed scopes: {allowed_scopes} (default: all)"
+        ),
     )
     login_parser.add_argument(
         "--role",
