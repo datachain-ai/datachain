@@ -814,6 +814,12 @@ def test_lance_s3_and_storage_options(
             {"aws_skip_signature": "true", "timeout": "30s"},
         ),
         (
+            "s3://b",
+            {"anon": True},
+            {"aws_session_token": None, "timeout": "30s"},
+            {"aws_skip_signature": "true", "timeout": "30s"},
+        ),
+        (
             "az://b",
             {"client_id": "c", "client_secret": "s", "tenant_id": "t"},
             None,
@@ -1003,3 +1009,20 @@ class _LanceExt(pa.ExtensionType):
 )
 def test_lance_extension_types_read_as_storage_when_nested(make, expected):
     assert arrow._storage_field(pa.field("a", make(_LanceExt()))).type == expected
+
+
+def test_read_lance_table_with_nested_lance_extension(tmp_dir, test_session):
+    import lance.arrow
+
+    uris = lance.arrow.ImageURIArray.from_uris(["file:///a.png"])
+    table = pa.table(
+        {"id": [7], "img": uris, "imgs": pa.ListArray.from_arrays([0, 1], uris)}
+    )
+    lance.write_dataset(table, tmp_dir / "ext.lance")
+    rl = partial(
+        dc.read_lance, tmp_dir.joinpath("ext.lance").as_uri(), session=test_session
+    )
+    assert rl(columns=["id"]).to_values("id") == [7]
+    assert rl().to_list("id", "img", "imgs") == [
+        (7, "file:///a.png", ["file:///a.png"])
+    ]

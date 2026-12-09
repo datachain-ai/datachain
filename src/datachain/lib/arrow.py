@@ -376,7 +376,10 @@ def _lance_storage_options(
     if ep.startswith("http://"):
         opts["allow_http"] = "true"
     if storage_options:
-        if any(k.endswith(_LANCE_SECRETS) for k in storage_options):
+        if any(
+            k.endswith(_LANCE_SECRETS) and v is not None
+            for k, v in storage_options.items()
+        ):
             # requests signed with credentials of their own, even on a public bucket
             opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
         opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
@@ -550,8 +553,7 @@ def _storage_field(f: pa.Field) -> pa.Field:
 
 
 def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
-    if next(_find_lance_unsupported(list(schema)), None):
-        schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
+    schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
     flat = _flatten_structs(pa.Table.from_pylist([], schema=schema)).schema
     if (signal_schema := _get_datachain_schema(schema)) is not None:
         if not dc_read and flat.names != export_schema(signal_schema).names:
