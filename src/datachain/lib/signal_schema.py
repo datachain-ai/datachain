@@ -1375,8 +1375,11 @@ class SignalSchema:
     def present(self, path: str, table: Any = None) -> Any:
         """SQL: the row's tags hold ``path``; a NULL optional scalar has no tag, so it
         counts. ``table`` is the table or subquery to test, if not the dataset's."""
-        tags = self.tags(self.to_db_col(path))
-        holds = [tag_holds(Column(t.column, _selectable=table), t.arm) for t in tags]
+        holds = []
+        for t in self.tags(self.to_db_col(path)):
+            col = Column(t.column)
+            col.table = table
+            holds.append(tag_holds(col, t.arm))
         return and_(*holds) if holds else true()
 
     def column(self, path: str) -> Any:
@@ -1452,7 +1455,7 @@ class SignalSchema:
             delim = "." if "." in col else DEFAULT_DELIMITER
             if not (found := self._full_paths(col, delim, (None, self.tree))):
                 return None
-            col = DEFAULT_DELIMITER.join(found[0])
+            col = ColumnMeta.to_db_name(".".join(found[0]))
         return next((t.path for t in self.tags(col) if t.layout.use_slots), None)
 
     def key_columns(self, name: str) -> tuple[dict[str, str], set[str]]:
@@ -1499,14 +1502,19 @@ class SignalSchema:
         node, tree = entry[0], entry[1] or {}
         if path in tree:
             return [(*at, path)]
+        if delim != ".":
+            for k in tree:
+                if k.replace(".", delim) == path:
+                    return [(*at, k)]
         h, sep, tail = path.partition(delim)
         sub = tree.get(h) if sep else None
         if sub and (found := self._full_paths(tail, delim, sub, (*at, h))):
             return found
         steps = [
-            (k, path.removeprefix(k + delim))
+            (k, path.removeprefix(kn + delim))
             for k in (tree if sep else ())
-            if k != h and path.startswith(k + delim)
+            for kn in (k.replace(".", delim),)
+            if kn != h and path.startswith(kn + delim)
         ]
         if not steps and h not in tree and (ly := union_layout(node)) and ly.use_slots:
             steps = [(arm, path) for arm in tree if arm != TYPE_TAG_FIELD]

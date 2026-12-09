@@ -824,6 +824,20 @@ def test_union_signal_with_trailing_underscore(test_session):
     ]
 
 
+def test_dotted_top_level_signals_with_unions(test_session):
+    scalar = dc.read_values(id=[1], session=test_session).map(
+        lambda id: 10, output={"a.b": int}
+    )
+    assert scalar.mutate(x=C("a.b")).to_values("x") == [10]
+
+    union = dc.read_values(id=[1, 2], session=test_session).map(
+        lambda id: 1 if id == 1 else "s", output={"a.u": int | str}
+    )
+    with pytest.raises(DataChainError, match="atomic"):
+        union.select_except("a.u.int")
+    assert union.distinct("a.u.int").count() == 2
+
+
 def test_group_by_nested_optional_model_keeps_outer_tag(test_session):
     class _Inner(DataModel):
         x: int = 0
