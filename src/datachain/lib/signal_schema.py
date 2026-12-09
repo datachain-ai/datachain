@@ -32,7 +32,18 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import and_, asc, case, cast, desc, not_, nulls_last, or_, true
+from sqlalchemy import (
+    and_,
+    asc,
+    case,
+    cast,
+    desc,
+    not_,
+    nulls_last,
+    or_,
+    true,
+    type_coerce,
+)
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -1397,10 +1408,14 @@ class SignalSchema:
                 msg = "cannot mutate a union/Optional field with its parent"
                 raise DataChainColumnError(name, f"{msg}; chain two mutate() calls")
         return columns | {
-            # the stored column comes first: the result takes its nullable type
-            n: case((not_(self.present(n)), self.column(n)), else_=columns[n])
+            n: (
+                type_coerce(case((self.present(n), columns[n])), col.type)
+                if getattr(col.type, "dc_nullable", False)
+                else case((not_(self.present(n)), col), else_=columns[n])
+            )
             for n in guarded
             if n in columns
+            for col in (self.column(n),)
         }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
