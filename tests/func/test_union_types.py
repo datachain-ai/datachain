@@ -797,6 +797,40 @@ def test_mutate_rejects_overlapping_parent_and_field(test_session):
     ]
 
 
+def test_mutate_rejects_copying_model_or_union_out_of_tagged_parent(test_session):
+    class _Outer(DataModel):
+        inner: _Foo = Field(default_factory=_Foo)
+
+    chain = dc.read_values(
+        id=[1, 2],
+        v=[_Foo(a=1), _Bar(x=2.0)],
+        o=[_Outer(inner=_Foo(a=3)), None],
+        h=[_Holder(id=1, payload=10), None],
+        output={
+            "id": int,
+            "v": _Foo | _Bar,
+            "o": _Outer | None,
+            "h": _Holder | None,
+        },
+        session=test_session,
+    )
+    for call in (
+        lambda: chain.mutate(f=C("v._Foo")),
+        lambda: chain.mutate(f=C("o.inner")),
+        lambda: chain.mutate(u=C("h.payload")),
+    ):
+        with pytest.raises(DataChainColumnError, match="copy its scalar fields"):
+            call()
+
+    plain = dc.read_values(
+        id=[1],
+        o=[_Outer(inner=_Foo(a=3))],
+        output={"id": int, "o": _Outer},
+        session=test_session,
+    )
+    assert plain.mutate(f=C("o.inner")).to_values("f") == [_Foo(a=3)]
+
+
 def test_union_signal_with_trailing_underscore(test_session):
     chain = dc.read_values(
         id=[1, 2],

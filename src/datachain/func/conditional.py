@@ -29,6 +29,7 @@ class _IsNoneFunc(_TagAwareFunc):
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
+        assumed_tags: frozenset = frozenset(),
     ) -> bool:
         # isnone is always True/False, never NULL.
         return False
@@ -45,6 +46,7 @@ class _CaseFunc(Func):
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
+        assumed_tags: frozenset = frozenset(),
     ) -> bool:
         if self.kwargs.get("else_") is None:
             return True
@@ -57,7 +59,7 @@ class _CaseFunc(Func):
         ]
         return inner in NULLABLE_SCALARS and any(
             isinstance(value, (ColumnExpr, Func))
-            and _source_is_nullable(value, signals_schema)
+            and _source_is_nullable(value, signals_schema, assumed_tags)
             for value in values
         )
 
@@ -70,11 +72,13 @@ class _LogicalFunc(Func):
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
+        assumed_tags: frozenset = frozenset(),
     ) -> bool:
         if signals_schema is None:
             return False
         return any(
-            _source_is_nullable(op, signals_schema) for op in (*self.cols, *self.args)
+            _source_is_nullable(op, signals_schema, assumed_tags)
+            for op in (*self.cols, *self.args)
         )
 
 

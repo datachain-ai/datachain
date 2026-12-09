@@ -24,6 +24,7 @@ class _CountFunc(_TagAwareFunc):
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
+        assumed_tags: frozenset = frozenset(),
     ) -> bool:
         return False
 

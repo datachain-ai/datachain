@@ -382,8 +382,6 @@ class SignalSchema:
 
         self.setup_func = setup or {}
         self.setup_values = None
-        self._assumed_tags: frozenset[Tag] = frozenset()
-        self._base: SignalSchema | None = None
         for key, func in self.setup_func.items():
             if not callable(func):
                 raise SetupError(key, "value must be function or callable class")
@@ -1218,14 +1216,29 @@ class SignalSchema:
             raise err
         raise SignalResolvingError([col_name], "is not found")
 
-    def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
+    def has_unassumed_tag(
+        self, db_col: str, assumed_tags: frozenset[Tag] = frozenset()
+    ) -> bool:
+        """Whether ``db_col`` sits under any enclosing tag not in ``assumed_tags``."""
+        return any(
+            t not in assumed_tags
+            for t in self.tags(db_col)
+            if db_col not in (t.node, t.column)
+        )
+
+    def is_nullable_column(
+        self,
+        db_col: str,
+        anno: DataType,
+        assumed_tags: frozenset[Tag] = frozenset(),
+    ) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
         type default: its base type is in ``NULLABLE_SCALARS`` and it is either an
         ``Optional[scalar]`` or sits under an ``Optional[DataModel]`` ancestor."""
         inner, is_optional = unwrap_optional(anno)
         if inner not in NULLABLE_SCALARS:
             return False
-        return is_optional or self.enclosing_type_tag(db_col) is not None
+        return is_optional or self.has_unassumed_tag(db_col, assumed_tags)
 
     def _db_leaf_sql_type(self, path: list[str], anno: DataType) -> Any:
         """SQL type for a leaf at ``path``, marked ``dc_nullable`` per
@@ -1434,11 +1447,8 @@ class SignalSchema:
         ancestor of leaf ``db_col``, or None when ``db_col`` is not such a leaf (or is
         itself a discriminator).
         """
-        tags = self.tags(db_col)
-        if not tags or db_col in (tags[-1].node, tags[-1].column):
-            return None
-        tag = next((t for t in reversed(tags) if t not in self._assumed_tags), None)
-        return tag.column if tag else None
+        tag = next(reversed(self.tags(db_col)), None)
+        return tag.column if tag and db_col not in (tag.node, tag.column) else None
 
     def tagged_parent(self, path: str) -> "tuple[str, UnionLayout, Any] | None":
         """The closest optional model or union holding ``path``, as its dotted name,
@@ -1650,28 +1660,25 @@ class SignalSchema:
         NULL, so the persisted schema stays nullable and None round-trips."""
         return (py_type | None) if nullable else py_type  # type: ignore[return-value]
 
-    def under(self, target: str) -> "SignalSchema":
-        """View of this schema inside rows holding ``target`` (its tags are assumed)."""
-        tags = self.tags(self.to_db_col(target)) if target else ()
-        if not tags:
-            return self
-        view = copy.copy(self)
-        view._assumed_tags = self._assumed_tags | frozenset(tags)
-        view._base = self._base or self
-        return view
-
-    def unscoped(self) -> "SignalSchema":
-        """Schema with assumed row tags cleared (for cross-row window ops)."""
-        return self._base or self
-
-    @staticmethod
-    def _expr_references_nullable(expr: "ColumnExpr") -> bool:
+    def _expr_references_nullable(
+        self, expr: "ColumnExpr", assumed_tags: frozenset[Tag] = frozenset()
+    ) -> bool:
         """Whether any column referenced by ``expr`` is nullable (Optional[basic] or
-        inside an Optional[DataModel] / multi-arm Union)."""
-        return any(
-            isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
-            for node in iterate(expr)
-        )
+        inside an Optional[DataModel] / multi-arm Union), ignoring ``assumed_tags``.
+        """
+        for node in iterate(expr):
+            if not (
+                isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
+            ):
+                continue
+            if not assumed_tags:
+                return True
+            db_col = self.to_db_col(node.name)
+            if self.is_nullable_column(
+                db_col, self.get_column_type(db_col), assumed_tags
+            ):
+                return True
+        return False
 
     def group_by(
         self, partition_by: Sequence[str], new_column: Sequence[Column]
@@ -1755,10 +1762,10 @@ class SignalSchema:
 
             # Assume enclosing tags for non-optional nested targets so sibling fields
             # stay non-NULL; optional targets keep them unassumed to match Optional[T].
-            expr_schema = (
-                self.under(name)
+            assumed_tags = (
+                frozenset(self.tags(self.to_db_col(name)))
                 if is_nested and not unwrap_optional(current_type)[1]
-                else self
+                else frozenset()
             )
             if isinstance(value, Column) and value.name in self.values:
                 # renaming existing signal
@@ -1768,15 +1775,27 @@ class SignalSchema:
                 new_values[name] = self.values[value.name]
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
-                col_type = expr_schema.get_column_type(value.name, with_subtree=True)
+                col_type = self.get_column_type(value.name, with_subtree=True)
+                db_src = self.to_db_col(value.name)
+                inner_type, _ = unwrap_optional(col_type)
+                if (
+                    ModelStore.is_pydantic(inner_type)
+                    or union_layout(col_type) is not None
+                ) and self.has_unassumed_tag(db_src, assumed_tags):
+                    raise DataChainColumnError(
+                        name,
+                        f"cannot copy model/union '{value.name}' out of an enclosing "
+                        "union/Optional parent; copy its scalar fields instead",
+                    )
                 new_values[name] = self._optionalize(
-                    col_type, expr_schema.is_nullable_column(value.name, col_type)
+                    col_type, self.is_nullable_column(db_src, col_type, assumed_tags)
                 )
             elif isinstance(value, Func):
                 # adding new signal with function
-                result_type = value.get_result_type(expr_schema)
+                result_type = value.get_result_type(self)
                 new_values[name] = self._optionalize(
-                    result_type, value.is_nullable_result(expr_schema, result_type)
+                    result_type,
+                    value.is_nullable_result(self, result_type, assumed_tags),
                 )
             elif isinstance(value, primitives):
                 # For primitives, store the type, not the value
@@ -1785,9 +1804,10 @@ class SignalSchema:
                 new_values[name] = sql_to_python(val)
             elif isinstance(value, ColumnExpr):
                 # adding new signal
-                enriched = expr_schema.enrich_expr_types(value)
+                enriched = self.enrich_expr_types(value)
                 new_values[name] = self._optionalize(
-                    sql_to_python(enriched), self._expr_references_nullable(enriched)
+                    sql_to_python(enriched),
+                    self._expr_references_nullable(enriched, assumed_tags),
                 )
             else:
                 new_values[name] = value
