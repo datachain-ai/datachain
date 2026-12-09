@@ -53,7 +53,6 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
-    union_arms,
     union_layout,
     unwrap_optional,
 )
@@ -3544,10 +3543,11 @@ class DataChain:
             ```
         """
         schema = self.signals_schema
-        ((name, anno),) = schema.resolve(signal).values.items()
-        arms, _ = union_arms(anno)
-        types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
-        if not types:
+        ((resolved_signal, anno),) = schema.resolve(signal).values.items()
+        layout = union_layout(anno)
+        arms = list(layout.arms) if layout is not None else [anno]
+        file_types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
+        if not file_types:
             inner = dict.fromkeys(
                 ts[-1].path
                 if (ts := schema.tags(schema.to_db_col(s)))
@@ -3555,7 +3555,7 @@ class DataChain:
                 and f"{ts[-1].path}.{ts[-1].arm}" == s
                 else s
                 for s in schema.get_signals(File)
-                if s.startswith(f"{name}.")
+                if s.startswith(f"{resolved_signal}.")
             )
             use = " or ".join(f"signal='{s}'" for s in inner)
             hint = f"; did you mean {use}?" if use else ""
@@ -3563,18 +3563,24 @@ class DataChain:
 
         chain = self.persist()
         # a union keeps each type under its name; the row's tag says which it holds
-        at = [f"{name}.{arm_selector(t)}" for t in types] if len(arms) > 1 else [name]
-        paths = [schema.column(f"{s}.path") for s in at]
-        held = [
+        file_signals = (
+            [f"{resolved_signal}.{arm_selector(t)}" for t in file_types]
+            if len(arms) > 1
+            else [resolved_signal]
+        )
+        paths = [schema.column(f"{s}.path") for s in file_signals]
+        # p.is_not(None) filters untagged NULLs and union()-promoted File|None NULLs.
+        has_file = [
             sqlalchemy.and_(schema.present(s), p.is_not(None))
-            for s, p in zip(at, paths, strict=True)
+            for s, p in zip(file_signals, paths, strict=True)
         ]
-        files = chain._evolve(query=chain._query.filter(sqlalchemy.or_(*held)))
+        files = chain._evolve(query=chain._query.filter(sqlalchemy.or_(*has_file)))
         count = files.count()
         if not count:
+            # Empty/all-None is a no-op; raise only when non-File values are present.
             if (
-                len(types) < len(arms)
-                and chain._query.filter(schema.present(name)).count()
+                len(file_types) < len(arms)
+                and chain._query.filter(schema.present(resolved_signal)).count()
             ):
                 raise DataChainParamsError(
                     f"to_storage(): '{signal}' contains no files"
@@ -3582,7 +3588,7 @@ class DataChain:
             return
         if placement == "filename":
             path = (
-                sqlalchemy.case(*zip(held, paths, strict=True))
+                sqlalchemy.case(*zip(has_file, paths, strict=True))
                 if len(paths) > 1
                 else paths[0]
             )
@@ -3608,7 +3614,7 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(files.to_iter(name)) as rows_iter:
+        with closing(files.to_iter(resolved_signal)) as rows_iter:
             file_exporter.run(
                 (rows[0] for rows in rows_iter),
                 progress_bar,
