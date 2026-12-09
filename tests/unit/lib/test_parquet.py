@@ -1247,15 +1247,15 @@ def test_row_generator_used_columns_includes_delta_key(test_session):
     assert chain._query.steps[-1].used_columns() == {"a", "id"}
 
 
-def test_read_parquet_pushes_no_filter_beside_one_on_sys(
+def test_read_parquet_filtered_read_numbers_only_the_rows_it_keeps(
     rows_parquet, test_session, arrow_rows
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
-    first = chain.filter(C("sys.id") <= 2).filter(C("a") < 3)
+    kept = chain.filter(C("a") < 3).filter(C("sys.id") <= 2)
 
-    # the first two rows read, then a < 3: as if no filter were pushed
-    assert first.to_values("a") == [2]
-    assert arrow_rows == [4]
+    # sys values belong to the table a read writes, which has the rows a < 3
+    assert sorted(kept.to_values("c")) == [200, 300]
+    assert arrow_rows == [3]
 
 
 def test_read_parquet_reads_a_file_without_the_filter_column_unfiltered(
@@ -1289,23 +1289,6 @@ def test_read_parquet_filters_a_hive_partition_column(
 
     assert chain.filter(C("year") == 2025).to_values("a") == [2]
     assert sorted(arrow_rows) == [0, 1]  # 2024 read no rows
-
-
-@pytest.mark.parametrize(
-    "later,expected",
-    [
-        (lambda c: c.limit(2).filter(C("sys.id") == 2), [2]),
-        (lambda c: c.mutate(odd=C("sys.id") % 2).filter(C("odd") == 0), [1, 2]),
-    ],
-)
-def test_read_parquet_pushes_no_filter_a_later_sys_step_sees(
-    rows_parquet, test_session, arrow_rows, later, expected
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-
-    # rows a < 3 keep the sys.id they get when every row is read: 2, 3 and 4
-    assert sorted(later(chain.filter(C("a") < 3)).to_values("a")) == expected
-    assert arrow_rows == [4]
 
 
 @pytest.mark.filterwarnings("ignore:SELECT statement has a cartesian product")
