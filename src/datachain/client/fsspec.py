@@ -617,7 +617,9 @@ class Client(ABC):
     async def _download(self, file: "File", *, callback: "Callback" = None) -> bool:
         file = file.model_copy()
         async with self.cache._download_lock(file):
-            if self.cache.contains(file):
+            if path := self.cache.get_path(file):
+                if self._is_pinned(file) and 0 <= file.size != os.stat(path).st_size:
+                    await self._check_unchanged(file)
                 return False
             await self._put_in_cache(file, callback=callback)
             return True
@@ -632,6 +634,11 @@ class Client(ABC):
         await self._check_unchanged(file)
         await self.cache.download(file, self, callback=callback)
 
+    def _is_pinned(self, file: "File") -> bool:
+        return bool(
+            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
+        )
+
     def check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
     ) -> None:
@@ -644,9 +651,7 @@ class Client(ABC):
         # Metadata updates can change a pinned file's etag without changing its
         # bytes, so compare its size instead, which still catches appends. A negative
         # size means it's unknown, so nothing is compared.
-        pinned = (
-            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
-        )
+        pinned = self._is_pinned(file)
 
         change = ""
         if pinned and file.size >= 0:

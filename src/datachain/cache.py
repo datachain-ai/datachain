@@ -120,7 +120,7 @@ class Cache:  # noqa: PLW1641
         self, file: "File", client: "Client", callback: Callback | None = None
     ) -> None:
         file = file.model_copy()
-        from_path = file.get_fs_path()
+        from_path, version = file.get_fs_path(), file.version
         path = self.odb.oid_to_path(file.get_hash())
         odb_fs = self.odb.fs
         tmp_info = odb_fs.join(self.odb.tmp_dir, tmp_fname())  # type: ignore[arg-type]
@@ -141,9 +141,7 @@ class Cache:  # noqa: PLW1641
             size=size,
         )
         try:
-            await client.get_file(
-                from_path, tmp_info, callback=cb, version_id=file.version
-            )
+            await client.get_file(from_path, tmp_info, callback=cb, version_id=version)
             self._publish(tmp_info, path)
         finally:
             try:

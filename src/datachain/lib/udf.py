@@ -916,6 +916,11 @@ def _threaded_map(
                 yield from result()
         while pending:
             yield from result()
+    except Exception as exc:
+        # An input error after a call failed must not hide that failure.
+        if failed is not None and failed.exception() is not exc:
+            failed.result()
+        raise
     finally:
         stopping = True
         try:
@@ -1074,10 +1079,13 @@ class Mapper(UDFBase):
                     result = self.process(*udf_args)
                 else:
                     result = call(id_, *udf_args)
+                del udf_args
                 if batch_columns is None:
                     row = (*output_row(result), id_)
+                    del result
                     progress.add(1)
                     yield row
+                    del row
                     continue
                 progress.add(len(result))
                 # lazy: rows encoded before an invalid one are still written

@@ -1,4 +1,5 @@
 import io
+import logging
 import pickle
 import tarfile
 import threading
@@ -1174,8 +1175,10 @@ class _Payload(float):
     pass
 
 
-@pytest.mark.parametrize("kind", ["gen", "agg"])
-def test_threaded_outputs_are_dropped_once_consumed(test_session, kind):
+@pytest.mark.parametrize(
+    "kind,threads", [("map", 1), ("map", 2), ("gen", 2), ("agg", 2)]
+)
+def test_outputs_are_dropped_once_consumed(test_session, kind, threads):
     n = 8
     consumed: list[int] = []
     consumed_at_pull: dict[int, int] = {}
@@ -1189,6 +1192,10 @@ def test_threaded_outputs_are_dropped_once_consumed(test_session, kind):
         leaked.extend(v for v in done if refs[v]() is not None)
         return payload
 
+    class Map(Mapper):
+        def process(self, x):
+            return make(x)
+
     class Gen(Generator):
         def process(self, x):
             yield make(x)
@@ -1200,15 +1207,49 @@ def test_threaded_outputs_are_dropped_once_consumed(test_session, kind):
     def inputs():
         for i in range(n):
             consumed_at_pull[i] = len(consumed)
-            yield (i, i) if kind == "gen" else [(i,)]
+            yield [(i,)] if kind == "agg" else (i, i)
 
-    cls, func = (Generator, Gen()) if kind == "gen" else (udf_module.Aggregator, Agg())
+    cls, func = {
+        "map": (Mapper, Map()),
+        "gen": (Generator, Gen()),
+        "agg": (udf_module.Aggregator, Agg()),
+    }[kind]
     sign = get_sign(func=func, output={"y": float})
     udf = cls._create(sign, SignalSchema({"x": int}))
-    udf._threads = 2
-    fields = ["sys__id", "x"] if kind == "gen" else ["x"]
-    for _, part in udf.run(fields, inputs(), test_session.catalog, False):
-        consumed.extend([int(row[0]) for row in part])
+    udf._threads = threads
+    fields = ["x"] if kind == "agg" else ["sys__id", "x"]
+    for part in udf.run(fields, inputs(), test_session.catalog, False):
+        rows = part[1] if kind != "map" else part
+        for row in rows:
+            consumed.append(int(row[0]))
+            del row
 
     assert sorted(consumed) == list(range(n))
     assert leaked == []
+
+
+def test_threaded_map_input_error_keeps_the_failed_call_error():
+    pulled, failed = threading.Event(), threading.Event()
+
+    class OnFailure(logging.Handler):
+        def emit(self, record):
+            failed.set()
+
+    def rows():
+        yield (0,), noop
+        pulled.set()
+        failed.wait()
+        raise OSError("input broke")
+
+    def process(_):
+        pulled.wait()
+        raise ValueError("call broke")
+
+    handler = OnFailure(level=logging.ERROR)
+    udf_module.logger.addHandler(handler)
+    try:
+        with pytest.raises(ValueError, match="call broke") as exc_info:
+            list(_threaded_map(process, rows(), 2, 4))
+    finally:
+        udf_module.logger.removeHandler(handler)
+    assert isinstance(exc_info.value.__context__, OSError)

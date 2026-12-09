@@ -445,10 +445,11 @@ def test_download_keeps_existing_shard_mode(cache):
     shard = os.path.dirname(cache.odb.oid_to_path(file.get_hash()))
     os.makedirs(shard)
     os.chmod(shard, 0o2775)  # noqa: S103
+    mode = os.stat(shard).st_mode  # setgid is dropped outside the dir's group
     client = _FakeDownloadClient(cache, {file.get_fs_path(): b"mode"}, delay=0)
     asyncio.run(cache.download(file, client))
 
-    assert stat.S_IMODE(os.stat(shard).st_mode) == 0o2775
+    assert os.stat(shard).st_mode == mode
     assert Path(cache.get_path(file)).read_bytes() == b"mode"
 
 
@@ -521,19 +522,41 @@ def test_download_protects_staged_object_when_staging_cleanup_fails(cache, monke
 
 
 def test_download_snapshots_file_before_fetching_size(cache):
-    file = File(source="s3://bucket", path="old.bin", etag="e1", size=-1)
+    file = File(source="s3://bucket", path="old.bin", version="v1", etag="e1", size=-1)
     old = file.model_copy()
+    requested: list[tuple[str, str | None]] = []
 
     class Client:
         async def get_size(self, f):
-            f.path, f.etag = "new.bin", "e2"
+            f.path, f.version, f.etag = "new.bin", "v2", "e2"
             return 3
 
         async def get_file(self, src, dst, callback, version_id=None):
+            requested.append((src, version_id))
             Path(dst).write_bytes(b"new" if src.endswith("new.bin") else b"old")  # noqa: ASYNC240
 
     os.makedirs(cache.tmp_dir)
     asyncio.run(cache.download(file, Client()))
 
+    assert requested == [(old.get_fs_path(), "v1")]
     assert Path(cache.get_path(old)).read_bytes() == b"old"
-    assert not cache.contains(File(source="s3://bucket", path="new.bin", etag="e2"))
+    new = File(source="s3://bucket", path="new.bin", version="v2", etag="e2")
+    assert not cache.contains(new)
+
+
+class _PinnedClient(_FakeDownloadClient):
+    PINNED_VERSION_IS_IMMUTABLE = True
+    _check_unchanged = Client._check_unchanged
+
+    async def get_size(self, file):
+        return len(self.payloads[file.get_fs_path()])
+
+
+def test_put_in_cache_hit_still_checks_a_mismatched_pinned_size(cache):
+    file = File(source="s3://bucket", path="p.bin", version="v1", etag="e1", size=4)
+    client = _PinnedClient(cache, {file.get_fs_path(): b"data"}, delay=0)
+    assert client.put_in_cache(file) is True
+    assert client.put_in_cache(file.model_copy()) is False
+
+    with pytest.raises(FileNotFoundError, match="size was 1, now 4"):
+        client.put_in_cache(file.model_copy(update={"size": 1}))
