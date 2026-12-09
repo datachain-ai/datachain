@@ -65,19 +65,22 @@ Select the Python version for your job environment:
 - Python 3.12
 - Python 3.11
 
-### Workers
+### Max Workers
 
-Set the number of parallel workers for data processing:
-- **1 worker**: Sequential processing (default)
-- **2-10 workers**: Parallel processing for larger datasets
-- More workers increase throughput but consume more resources
+The largest number of workers (machines) the job can use while it runs.
+
+A job starts on one worker, unless its script header or the `DATACHAIN_JOB_WORKERS` environment variable sets a different start count. When a Python operation asks for more with `settings(workers=...)`, the job adds workers up to this number, as far as the cluster has room.
+
+With the field empty, the job keeps the workers it started with. The value cannot be higher than the worker limit of the compute cluster.
+
+See [Distributed Execution](../../../guide/scaling.md#distributed-execution) for how workers, tasks and `parallel` work together.
 
 ### Priority
 
 Set job queue priority:
-- **1-10**: Higher numbers = higher priority in the job queue
+- **0-5**: Lower numbers run first when several jobs are queued; 0 is the highest priority
 - **5**: Default priority
-- Use higher priority for time-sensitive jobs
+- Use a lower number for time-sensitive jobs
 
 ### Requirements.txt
 
@@ -117,7 +120,7 @@ Upload additional files needed by your job (currently disabled in standard plan)
 
 1. Write your DataChain script in the editor
 2. Click the run settings button (gear icon)
-3. Configure Python version, workers, and priority
+3. Configure Python version, max workers, and priority
 4. Add any required packages or environment variables
 5. Click `Apply settings`
 6. Click the run button to execute
@@ -128,7 +131,7 @@ Your job will be queued and executed with the specified configuration.
 
 1. **QUEUED**: Job enters the execution queue based on priority
 2. **INIT**: Python environment is set up with specified version and requirements
-3. **RUNNING**: Your DataChain script executes with configured workers
+3. **RUNNING**: Your DataChain script executes on its workers
 4. **COMPLETE**: Results are saved and available in the data table
 
 ## Viewing Results
@@ -198,6 +201,23 @@ for batch in read_storage("s3://large-dataset/").batch(1000):
     print(f"Processed batch of {len(processed)} files")
 ```
 
+### Skipping Execution
+
+Call `dc.skip_execution()` to end a job early when it has nothing to do, for example when no new data arrived since the last run:
+
+```python
+import datachain as dc
+
+if not has_new_data():
+    dc.skip_execution("No new data since the last run")
+```
+
+The rest of the script doesn't run, and the job completes instead of failing, with the message shown as the reason. Datasets the job saved before that are kept. Call it from the script itself, not from a UDF. Inside a `try` block that catches `Exception`, it doesn't skip the job.
+
+In a pipeline, every job that depends on the skipped job, directly or through other jobs, is skipped too, even if it also depends on jobs that completed. The other jobs keep running, and the run completes unless one of them fails or is canceled.
+
+`dc.skip_execution()` raises `dc.DataChainSkipException`. A script can do the same by exiting with code 99, for example `exit 99` in a shell script.
+
 ## Troubleshooting
 
 ### Common Issues
@@ -214,7 +234,7 @@ for batch in read_storage("s3://large-dataset/").batch(1000):
 
 #### Memory Errors
 - Reduce batch size in your processing
-- Increase number of workers to distribute load
+- Ask for more workers with `settings(workers=...)` to spread the load
 - Process data in smaller chunks
 
 #### Timeout Errors

@@ -51,11 +51,11 @@ dependencies = [
   "Pillow>=13.0.0,<14",
   "msgpack>=1.0.4,<2",
   "psutil",
-  "huggingface_hub",
+  "huggingface_hub>=1.16",
   "iterative-telemetry>=0.0.10",
   "platformdirs",
   "filelock",
-  "dvc-studio-client>=0.23.0,<1",
+  "dvc-studio-client>=0.24.0,<1",
   "tabulate",
   "websockets",
   "litellm>=1.103.1,<2"
@@ -75,7 +75,7 @@ docs = [
 torch = [
   "torch>=2.1.0",
   "torchvision",
-  "transformers>=4.36.0"
+  "transformers>=5.0.0"
 ]
 audio = [
   "soundfile"

@@ -18,7 +18,7 @@ Jobs in DataChain Studio let you execute data processing workflows:
 
 ### Configurable Compute
 - Select Python version for your environment
-- Configure number of workers for parallel processing
+- Configure max workers for distributed processing
 - Set job priority for queue management
 - Specify custom requirements and environment variables
 
@@ -28,7 +28,7 @@ Jobs in DataChain Studio let you execute data processing workflows:
 Write your DataChain code in the Studio editor using connected storage sources.
 
 ### 2. Configure Settings
-Set Python version, workers, priority, and any required dependencies or environment variables.
+Set Python version, max workers, priority, and any required dependencies or environment variables.
 
 ### 3. Execute
 Submit the job to run on Studio's compute infrastructure with your specified configuration.
@@ -52,7 +52,7 @@ Access processed data through the Studio interface, with datasets saved automati
 
 1. Connect your storage sources (S3, GCS, Azure)
 2. Write DataChain code in the Studio editor
-3. Configure job settings (Python version, workers, priority)
+3. Configure job settings (Python version, max workers, priority)
 4. Run your job and monitor execution
 5. View results in the data table
 

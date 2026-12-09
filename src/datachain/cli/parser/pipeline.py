@@ -11,10 +11,7 @@ def add_pipeline_parser(subparsers, parent_parser) -> None:
         help=pipeline_helper,
         formatter_class=CustomHelpFormatter,
     )
-    pipeline_subparser = pipeline_parser.add_subparsers(
-        dest="cmd",
-        help="Use `datachain pipeline CMD --help` to display command-specific help",
-    )
+    pipeline_subparser = pipeline_parser.add_commands(dest="cmd")
 
     pipeline_create_help = "Create a pipeline to update datasets in Studio"
     pipeline_create_description = (
