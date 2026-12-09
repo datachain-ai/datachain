@@ -2,6 +2,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import sqlalchemy
+from sqlalchemy.sql.elements import quoted_name
 
 import datachain as dc
 from datachain import func
@@ -1298,3 +1299,17 @@ def test_read_parquet_pushes_no_filter_on_a_column_another_relation_selected(
     other = sqlalchemy.select(sqlalchemy.literal(20).label("x")).subquery()
     query = chain._query.select(other.c.x).select(C("x")).filter(C("x") == 20)
     assert [r["x"] for r in query.to_db_records()] == [20, 20, 20]
+
+
+def test_read_parquet_pushes_no_filter_across_an_unquoted_select(tmp_dir, test_session):
+    pq.write_table(
+        pa.table({"null": [10, 20], "id": [1, 2]}), path := tmp_dir / "x.parquet"
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    unquoted = sqlalchemy.column(quoted_name("null", False))  # SQL NULL
+    query = (
+        chain._query.select(unquoted, C("id"))
+        .select(C("id"))
+        .filter(C("null").is_(None))
+    )
+    assert sorted(r["id"] for r in query.to_db_records()) == [1, 2]

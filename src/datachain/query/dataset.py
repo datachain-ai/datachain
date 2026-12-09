@@ -2552,7 +2552,13 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
 
 def _plain_column(arg: Any) -> bool:
     if isinstance(arg, ColumnClause):
-        return not arg.is_literal and arg.table is None  # not another relation's
+        # not SQL text, a name written unquoted (it may be a keyword), or another
+        # relation's column
+        return (
+            not arg.is_literal
+            and getattr(arg.name, "quote", None) is not False
+            and arg.table is None
+        )
     return isinstance(arg, str)
 
 
