@@ -45,7 +45,7 @@ def literal(node: Any) -> Any:
     if isinstance(node, BindParameter):
         # a callable's or a named parameter's value is known only at execution
         named = not isinstance(node.key, _anonymous_label)
-        if node.callable or named or not _fits_type(node):
+        if node.callable or named:
             return None
         # another type or a dialect variant may convert the value (e.g. an int as
         # Float), and SQLite reads bytes written into the SQL as text
@@ -53,6 +53,7 @@ def literal(node: Any) -> Any:
             type(node.type) not in _EXACT_TYPES
             or node.type._variant_mapping
             or (node.type.python_type is bytes and node.literal_execute)
+            or not _fits_type(node)
         ):
             return None
         return node.value
@@ -63,10 +64,7 @@ def literal(node: Any) -> Any:
 
 def _fits_type(node: BindParameter) -> bool:
     """Whether the bind's value is of its declared type, which SQL converts it to."""
-    try:
-        python_type = node.type.python_type
-    except NotImplementedError:  # an untyped bind takes the value as it is
-        return True
+    python_type = node.type.python_type
     values = (node.value or []) if node.expanding else [node.value]
     return all(isinstance(v, python_type) for v in values if v is not None)
 
