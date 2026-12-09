@@ -425,9 +425,10 @@ class DataChain:
         """Returns Column instance with a type if name is found in current schema,
         otherwise raises an exception.
         """
-        db = self.signals_schema.to_db_col(name)
+        # Resolve first so arm-ambiguity SignalResolvingError propagates directly.
+        self.signals_schema.to_db_col(name)
         try:
-            return self.signals_schema.column(db)
+            return self.signals_schema.column(name)
         except SignalResolvingError as err:
             raise ValueError(
                 f"Column with name {name} not found in the schema"
