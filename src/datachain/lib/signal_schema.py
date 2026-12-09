@@ -1345,20 +1345,21 @@ class SignalSchema:
         for path, type_, has_subtree, _ in self.get_flat_tree():
             key = tuple(path)
             db = DEFAULT_DELIMITER.join(key)
-            found = (
-                [
-                    t._replace(arm=path[i])
-                    if t.layout.use_slots and path[i] != TYPE_TAG_FIELD
-                    else t
-                    for i in range(1, len(key))
-                    if (t := roots.get(key[:i])) is not None
-                ]
-                if roots
-                else []
-            )
+            found: list[Tag] = []
+            if roots:
+                for i in range(1, len(key)):
+                    if (tag := roots.get(key[:i])) is not None:
+                        if tag.layout.use_slots and path[i] != TYPE_TAG_FIELD:
+                            tag = tag._replace(arm=path[i])
+                        found.append(tag)
             if has_subtree and (layout := union_layout(type_)) is not None:
-                col = f"{db}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
-                tag = Tag(db, ".".join(key), col, None, layout)
+                tag = Tag(
+                    node=db,
+                    path=".".join(key),
+                    column=f"{db}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}",
+                    arm=None,
+                    layout=layout,
+                )
                 roots[key] = tag
                 found.append(tag)
             if found:
@@ -1369,6 +1370,11 @@ class SignalSchema:
         """The tags a row needs set to hold ``db_col``, outermost first: one for each
         union or Optional model above it, and its own when it is one."""
         return self._tags.get(db_col, ())
+
+    def own_tag(self, db_col: str) -> Tag | None:
+        """This node's own Tag if ``db_col`` is itself a union or Optional model."""
+        tags = self.tags(db_col)
+        return tags[-1] if tags and tags[-1].node == db_col else None
 
     def present(self, path: str, table: Any = None) -> Any:
         """SQL: the row's tags hold ``path``; a NULL optional scalar has no tag, so it
@@ -1389,10 +1395,10 @@ class SignalSchema:
         """Discriminator columns stored as a number: the layout written before arm
         names, which queries over this schema cannot read."""
         return [
-            ts[-1].column
-            for col, ts in self._tags.items()
-            if ts[-1].node == col
-            and (stored := column_types.get(ts[-1].column)) is not None
+            tag.column
+            for col in self._tags
+            if (tag := self.own_tag(col)) is not None
+            and (stored := column_types.get(tag.column)) is not None
             and not issubclass(stored if isclass(stored) else type(stored), String)
         ]
 
@@ -1448,7 +1454,7 @@ class SignalSchema:
             return None
         if col not in self._tags:
             delim = "." if "." in col else DEFAULT_DELIMITER
-            if not (found := self._full_paths(col, delim, (None, self.tree))):
+            if not (found := self._full_paths(col, delim)):
                 return None
             col = ColumnMeta.to_db_name(".".join(found[0]))
         return next((t.path for t in self.tags(col) if t.layout.use_slots), None)
@@ -1461,9 +1467,9 @@ class SignalSchema:
         root = self.to_db_col(name)
         columns: list[str] = self.resolve(name).db_signals()  # type: ignore[assignment]
         optional = {
-            ts[-1].column: c
-            for c, ts in self._tags.items()
-            if ts[-1].node == c and not ts[-1].layout.use_slots
+            tag.column: col
+            for col in self._tags
+            if (tag := self.own_tag(col)) is not None and not tag.layout.use_slots
         }
         return (
             {col.removeprefix(root): col for col in columns if col not in optional},
@@ -1490,41 +1496,59 @@ class SignalSchema:
                     " and never compare equal; key on another column",
                 )
 
-    def _full_paths(
-        self, path: str, delim: str, entry: tuple, at: tuple[str, ...] = ()
-    ) -> list[tuple[str, ...]]:
-        """Full path tuples ``path`` names below ``at`` (may skip union arm names)."""
-        node, tree = entry[0], entry[1] or {}
-        if path in tree:
-            return [(*at, path)]
-        if delim != ".":
-            for k in tree:
-                if k.replace(".", delim) == path:
-                    return [(*at, k)]
-        h, sep, tail = path.partition(delim)
-        sub = tree.get(h) if sep else None
-        if sub and (found := self._full_paths(tail, delim, sub, (*at, h))):
-            return found
-        steps = [
-            (k, path.removeprefix(kn + delim))
-            for k in (tree if sep else ())
-            for kn in (k.replace(".", delim),)
-            if kn != h and path.startswith(kn + delim)
-        ]
-        if not steps and h not in tree and (ly := union_layout(node)) and ly.use_slots:
-            steps = [(arm, path) for arm in tree if arm != TYPE_TAG_FIELD]
-        return [
-            p
-            for k, tail in steps
-            for p in self._full_paths(tail, delim, tree[k], (*at, k))
-        ]
+    def _full_paths(self, path: str, delim: str) -> list[tuple[str, ...]]:
+        """Full path tuples ``path`` names in ``self.tree`` (may skip union arms)."""
+
+        def walk(
+            rem: str,
+            node: DataType | None,
+            subtree: dict[str, Any],
+            at: tuple[str, ...],
+        ) -> list[tuple[str, ...]]:
+            if rem in subtree:
+                return [(*at, rem)]
+            if delim != ".":
+                for key in subtree:
+                    if key.replace(".", delim) == rem:
+                        return [(*at, key)]
+            head, sep, tail = rem.partition(delim)
+            if (
+                sep
+                and (child := subtree.get(head)) is not None
+                and (found := walk(tail, child[0], child[1] or {}, (*at, head)))
+            ):
+                return found
+            # Fallback for keys with `delim`, dots, or trailing `_` (e.g. `file___a`).
+            steps = [
+                (key, rem.removeprefix(norm + delim))
+                for key in (subtree if sep else ())
+                for norm in (key.replace(".", delim),)
+                if norm != head and rem.startswith(norm + delim)
+            ]
+            # Omitted union arm name: step into every arm unless `head` named one.
+            if (
+                not steps
+                and head not in subtree
+                and (layout := union_layout(node))
+                and layout.use_slots
+            ):
+                steps = [(arm, rem) for arm in subtree if arm != TYPE_TAG_FIELD]
+            return [
+                match
+                for key, next_rem in steps
+                for match in walk(
+                    next_rem, subtree[key][0], subtree[key][1] or {}, (*at, key)
+                )
+            ]
+
+        return walk(path, None, self.tree, ())
 
     def resolve_arm_path(self, path: str, *, _delim: str = ".") -> str | None:
         """Full dotted path for a readable one, e.g. ``block.name`` ->
         ``block.Text.name``; None when it names nothing, raises on ambiguity."""
         if _delim not in path or path in self.tree:
             return None
-        found = self._full_paths(path, _delim, (None, self.tree))
+        found = self._full_paths(path, _delim)
         if len(found) > 1:
             names = ", ".join(".".join(p) for p in found)
             raise SignalResolvingError(
@@ -1541,13 +1565,12 @@ class SignalSchema:
         """Error for referencing a signal that has no single column — a multi-arm
         union or an Optional model — by its root name; None if ``name`` is fine."""
         db = self.to_db_col(name)
-        ts = self.tags(db)
-        if not ts or ts[-1].node != db:
+        if (tag := self.own_tag(db)) is None:
             return None
         hint = (
             "a multi-arm Union signal has no single column; reference "
             "a specific arm (e.g. C('col.int')) or a scalar key instead"
-            if ts[-1].layout.use_slots
+            if tag.layout.use_slots
             else "an Optional model signal has no single column; reference "
             "a nested field (e.g. C('addr.city')) or use func.isnone"
         )
