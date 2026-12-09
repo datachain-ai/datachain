@@ -56,12 +56,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         help=argparse.SUPPRESS,
     )
 
-    subp = parser.add_subparsers(
-        title="Available Commands",
-        metavar="command",
-        dest="command",
-        help=f"Use `{parser.prog} command --help` for command-specific help",
-    )
+    subp = parser.add_commands(dest="command")
     parse_cp = subp.add_parser(
         "cp",
         parents=[parent_parser],
@@ -150,10 +145,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         formatter_class=CustomHelpFormatter,
     )
     add_anon_arg(datasets_parser)
-    datasets_subparser = datasets_parser.add_subparsers(
-        dest="datasets_cmd",
-        help="Use `datachain dataset CMD --help` to display command-specific help",
-    )
+    datasets_subparser = datasets_parser.add_commands(dest="datasets_cmd")
 
     parse_pull = datasets_subparser.add_parser(
         "pull",
@@ -537,12 +529,10 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         "bucket",
         parents=[parent_parser],
         description="Commands for cloud storage buckets.",
+        help="Manage cloud storage buckets",
         formatter_class=CustomHelpFormatter,
     )
-    bucket_subparsers = parse_bucket.add_subparsers(
-        dest="bucket_cmd",
-        help="Use `datachain bucket CMD --help` for command-specific help",
-    )
+    bucket_subparsers = parse_bucket.add_commands(dest="bucket_cmd")
 
     parse_bucket_status = bucket_subparsers.add_parser(
         "status",
@@ -550,6 +540,7 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         description=(
             "Check existence and access level of a bucket without listing objects."
         ),
+        help="Check that a bucket exists and how it can be accessed",
         formatter_class=CustomHelpFormatter,
     )
     parse_bucket_status.add_argument(

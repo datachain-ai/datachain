@@ -273,13 +273,12 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
 
 7. PREFETCH FOR FILE-READING UDFs: Prefetch downloads whole files, never
    attributes such as file.path and file.size. For partial reads (get_info(),
-   read_bytes(n) with n > 0), set prefetch=0. For whole-file scalar UDFs, start
-   with 16 for small files (under about 1 MB), the default 2 otherwise, or 1 for
-   large files; tune to memory and service limits. For batch_map, prefetch counts
-   batches: start with 1 or 2 and budget their combined file sizes. Up to
-   2 × prefetch + 1 batches can be on local disk per process. UDFs receiving only
-   file.path and/or file.size through params= download nothing. Respect explicit
-   settings.
+   read_bytes(n) with n > 0), set prefetch=0. For map() and gen() reading whole
+   files, keep the default (prefetch=16, 512 MiB read-ahead target); set 1 for
+   very large files. For batch_map, prefetch counts batches: start with 1 or 2 and budget
+   their combined file sizes. Up to 2 × prefetch + 1 batches can be on local
+   disk per process. UDFs receiving only file.path and/or file.size through
+   params= download nothing. Respect explicit settings.
 
 8. CACHE ONLY WHEN NEEDED: Do not add cache=True by default. Use only when the
    same files are read multiple times (multi-stage pipelines), or the user asks.
@@ -456,6 +455,10 @@ dc.read_csv("s3://bucket/data.csv")
 dc.read_json("s3://bucket/ann.json", jmespath="images")
 dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
+# a row per MCAP file; duration=10: a row per 10 s window
+dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
+# LeRobot v3: a row per episode, a VideoFragment per camera
+dc.read_lerobot("s3://bucket/dataset/")
 dc.read_pandas(df)
 dc.read_values(scores=[1.2, 3.4])
 dc.read_records([{"a": 1}], schema={"a": int})
