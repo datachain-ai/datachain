@@ -195,23 +195,28 @@ class HfClient(Client):
 
         self.check_unchanged(file)
         version = file.version
+        # the size holds at a commit; a branch may have moved on
+        size = file.size if file.size > 0 and COMMIT.fullmatch(version) else None
+        # each range at one commit, also of a branch named in the path or default;
+        # a known size spares the SDK listing the file's folder, a stream takes it
+        # from the response
+        pin = not COMMIT.fullmatch(version)
+        look_up_size = size is None and block_size != 0
         try:
-            # each range at one commit, also of a branch named in the path or default
-            if not COMMIT.fullmatch(version) and not self._is_bucket():
+            if (pin or look_up_size) and not self._is_bucket():
                 fs = self.fs.sync_fs
                 resolved = fs.resolve_path(file.get_fs_path(), revision=version or None)
                 if getattr(resolved, "repo_id", None):
-                    version = fs.commit_of(resolved)
+                    version = resolved.revision or ""
+                    if not COMMIT.fullmatch(version):
+                        version = fs.commit_of(resolved)
+                    if look_up_size and (size := fs.size_at(resolved, version)) is None:
+                        raise FileNotFoundError(file.get_fs_path())
             return self.fs.open(
                 file.get_fs_path(),
                 **self._block_size_kwargs(block_size),
                 **self._version_kwargs(version),
-                # the size holds at a commit; a branch may have moved on
-                **(
-                    {"size": file.size}
-                    if file.size > 0 and COMMIT.fullmatch(file.version)
-                    else {}
-                ),
+                **({"size": size} if size is not None else {}),
             )
         except (FileNotFoundError, RevisionNotFoundError) as e:
             raise _unavailable(e, file.get_fs_path(), file.version) from e
