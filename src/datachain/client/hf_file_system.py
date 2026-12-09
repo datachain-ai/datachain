@@ -157,7 +157,9 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
                 return super()._fetch_range(start, end)
             except EntryNotFoundError as e:
                 raise _gone(self) from e
-        if resolved_url := self._resolved_url:
+        session = get_session()
+        # a session that gained credentials meanwhile must not send them to the CDN
+        if (resolved_url := self._resolved_url) and not _authorizes(session):
             try:
                 r = self._request_range(resolved_url, start, end, auth=False)
             except _http_errors():
@@ -176,15 +178,11 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
         except (EntryNotFoundError, RevisionNotFoundError) as e:
             raise _gone(self) from e
         final = str(r.url)
-        session = get_session()
         if (
             self._can_cache_url
-            and session.auth is None
+            and not _authorizes(session)
             and urlparse(final).hostname != urlparse(url).hostname
-            and all(
-                key.lower() != "authorization"
-                for key in (*r.request.headers, *session.headers)
-            )
+            and all(key.lower() != "authorization" for key in r.request.headers)
             and not any(
                 "range" in key.lower()
                 for key, _ in parse_qsl(urlparse(final).query, keep_blank_values=True)
@@ -194,6 +192,12 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
         if r.status_code == 200:  # the whole file: the range was ignored
             return r.content[start:end]
         return r.content
+
+
+def _authorizes(session: Any) -> bool:
+    return session.auth is not None or any(
+        key.lower() == "authorization" for key in session.headers
+    )
 
 
 class PinnedHfFileSystem(HfFileSystem):

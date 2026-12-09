@@ -1551,6 +1551,19 @@ def test_range_reads_never_reuse_a_url_when_the_session_has_credentials(
     assert len([s for s in hub.seen if s[0] == RESOLVE_URL]) == 2
 
 
+def test_a_cdn_url_is_not_reused_once_the_session_has_credentials(ranged, hub):
+    client, file = ranged
+    session = get_session()
+    with client.open_object(file, use_cache=False, block_size=0) as stream:
+        assert stream.read(4) == b"0123"
+        session.headers["Authorization"] = "Bearer later"
+        try:
+            assert stream.read(4) == b"4567"
+        finally:
+            del session.headers["Authorization"]
+    assert not [s for s in _reads(hub) if "cdn" in s[0] and s[2]]
+
+
 def test_each_open_file_asks_the_hub_for_its_own_url(ranged, hub):
     client, file = ranged
     for _ in range(2):
