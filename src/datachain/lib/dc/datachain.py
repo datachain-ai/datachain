@@ -3567,17 +3567,24 @@ class DataChain:
         arms = list(layout.arms) if layout is not None else [anno]
         file_types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
         if not file_types:
-            inner = dict.fromkeys(
-                ts[-1].path
-                if (ts := schema.tags(schema.to_db_col(s)))
-                and ts[-1].arm
-                and f"{ts[-1].path}.{ts[-1].arm}" == s
-                else s
-                for s in schema.get_signals(File)
-                if s.startswith(f"{resolved_signal}.")
-            )
-            use = " or ".join(f"signal='{s}'" for s in inner)
-            hint = f"; did you mean {use}?" if use else ""
+            candidates: list[str] = []
+            prefix = f"{resolved_signal}."
+            for candidate in schema.get_signals(File):
+                if not candidate.startswith(prefix):
+                    continue
+                # Collapse a direct arm of a File union (m.media.ImageFile -> m.media)
+                # while keeping Files nested inside non-File union arms.
+                tags = schema.tags(schema.to_db_col(candidate))
+                if (
+                    tags
+                    and tags[-1].arm
+                    and f"{tags[-1].path}.{tags[-1].arm}" == candidate
+                ):
+                    candidate = tags[-1].path
+                if candidate not in candidates:
+                    candidates.append(candidate)
+            suggestions = " or ".join(f"signal='{s}'" for s in candidates)
+            hint = f"; did you mean {suggestions}?" if suggestions else ""
             raise DataChainParamsError(f"to_storage(): '{signal}' is not a file{hint}")
 
         chain = self.persist()
