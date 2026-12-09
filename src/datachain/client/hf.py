@@ -194,11 +194,17 @@ class HfClient(Client):
         from huggingface_hub.errors import RevisionNotFoundError
 
         self.check_unchanged(file)
+        version = file.version
         try:
+            if version and not COMMIT.fullmatch(version):  # each range at one commit
+                fs = self.fs.sync_fs
+                resolved = fs.resolve_path(file.get_fs_path(), revision=version)
+                if getattr(resolved, "repo_id", None):
+                    version = fs.commit_of(resolved)
             return self.fs.open(
                 file.get_fs_path(),
                 **self._block_size_kwargs(block_size),
-                **self._version_kwargs(file.version),
+                **self._version_kwargs(version),
                 # the size holds at a commit; a branch may have moved on
                 **(
                     {"size": file.size}
@@ -274,10 +280,7 @@ class HfClient(Client):
         if not COMMIT.fullmatch(revision):  # a resumed read stays on one commit
             revision = await asyncio.to_thread(fs.commit_of, p)
             if expected_size is not None:  # the branch may have moved on
-                info = await asyncio.to_thread(
-                    fs.info, p.unresolve(), revision=revision
-                )
-                expected_size = info.get("size")
+                expected_size = await asyncio.to_thread(fs.size_at, p, revision)
         stop = Event()
         task = asyncio.create_task(
             asyncio.to_thread(
