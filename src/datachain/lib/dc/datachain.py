@@ -96,7 +96,7 @@ from datachain.query.dataset import (
     RegenerateSystemColumns,
     UnionSchemaMismatchError,
 )
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import (
@@ -2097,16 +2097,16 @@ class DataChain:
                 path = to_db(result_key)
                 protected.setdefault(path, {path}).add(to_db(key))
         for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
             for key, sources in protected.items():
-                if key == target or key.startswith(target + DEFAULT_DELIMITER):
-                    suffix = key[len(target) :]
+                if key == name or key.startswith(name + DEFAULT_DELIMITER):
+                    suffix = key[len(name) :]
                     unchanged = (
                         isinstance(value, Column)
+                        # Resolve short arm paths when delta_result_on is a new signal.
                         and to_db(value.name + suffix) in sources
                     )
-                elif target.startswith(key + DEFAULT_DELIMITER):
-                    suffix = target[len(key) :]
+                elif name.startswith(key + DEFAULT_DELIMITER):
+                    suffix = name[len(key) :]
                     unchanged = isinstance(value, Column) and any(
                         value.name == source + suffix for source in sources
                     )
@@ -2166,14 +2166,14 @@ class DataChain:
                 if not isinstance(expr, (*primitives, Column, Func)):
                     if not isinstance(expr, ColumnExpr):
                         raise DataChainColumnError(
-                            col_name,
+                            original_names.get(col_name, col_name),
                             f"{method} value has type {type(expr)} but expected "
                             "bool, str, int, float, Column, Func, or ColumnExpr",
                         )
                     expr = self.signals_schema.enrich_expr_types(expr)
                     if isinstance(expr.type, NullType):
                         raise DataChainColumnError(
-                            col_name,
+                            original_names.get(col_name, col_name),
                             f"{method} cannot infer type for expression {expr}",
                         )
                     kwargs[col_name] = expr

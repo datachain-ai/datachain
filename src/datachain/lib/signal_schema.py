@@ -1721,20 +1721,20 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
-            target = name if C.is_nested(name) and name not in self.values else ""
+            is_nested = C.is_nested(name) and name not in self.values
 
-            if target:
+            if is_nested:
                 try:
                     current_type = self.get_column_type(name)
                 except SignalResolvingError as err:
                     msg = f"Creating new nested columns directly is not allowed: {name}"
                     raise ValueError(msg) from err
 
-            # Inside rows holding a non-optional nested target, sibling fields under
-            # the same union/Optional parent are guaranteed present (non-NULL).
+            # Assume enclosing tags for non-optional nested targets so sibling fields
+            # stay non-NULL; optional targets keep them unassumed to match Optional[T].
             expr_schema = (
-                self.under(target)
-                if target and not unwrap_optional(current_type)[1]
+                self.under(name)
+                if is_nested and not unwrap_optional(current_type)[1]
                 else self
             )
             if isinstance(value, Column) and value.name in self.values:
@@ -1769,7 +1769,7 @@ class SignalSchema:
             else:
                 new_values[name] = value
 
-            if target:
+            if is_nested:
                 if current_type != new_values[name]:
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
