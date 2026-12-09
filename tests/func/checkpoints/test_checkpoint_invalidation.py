@@ -353,12 +353,12 @@ def test_merge_ignores_checkpoint_of_sql_derived_renames(test_session, monkeypat
         return left.merge(right, "id").save("merged")
 
     join = DatasetQuery.join
+
+    def join_without_renames(*args, right_renames=(), **kwargs):
+        return join(*args, **kwargs)
+
     with monkeypatch.context() as m:
-        m.setattr(
-            DatasetQuery,
-            "join",
-            lambda *a, right_renames=(), **kw: join(*a, **kw),
-        )
+        m.setattr(DatasetQuery, "join", join_without_renames)
         reset_session_job_state()
         run()
 

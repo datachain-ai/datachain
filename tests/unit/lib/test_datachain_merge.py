@@ -720,6 +720,7 @@ def test_sqlite_full_join_with_null_safe_predicate(test_session):
     }
 
 
+@skip_if_not_sqlite  # ClickHouse can't join on a constant key
 def test_full_merge_on_constant_left_key_keeps_unmatched_right_rows(test_session):
     left = dc.read_values(id=[1], session=test_session).limit(0)
     right = dc.read_values(region=["US", "GB"], session=test_session)
