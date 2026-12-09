@@ -4,7 +4,7 @@ from datachain.cli.parser.utils import CustomHelpFormatter
 
 
 def add_auth_parser(subparsers, parent_parser) -> None:
-    from dvc_studio_client.auth import AVAILABLE_SCOPES
+    from dvc_studio_client.auth import AVAILABLE_ROLES, AVAILABLE_SCOPES
 
     auth_help = "Manage Studio authentication"
     auth_description = "Manage authentication and settings for Studio. "
@@ -45,7 +45,20 @@ def add_auth_parser(subparsers, parent_parser) -> None:
         "--scopes",
         action="store",
         default=None,
-        help=f"Authentication token scopes. Allowed scopes: {allowed_scopes}",
+        help=(
+            "Comma-separated authentication token scopes. "
+            f"Allowed scopes: {allowed_scopes} (default: all)"
+        ),
+    )
+    login_parser.add_argument(
+        "--role",
+        choices=AVAILABLE_ROLES,
+        type=str.lower,
+        default=None,
+        help=(
+            "Access level for the token's scopes: up to this role, limited by "
+            "your role in each team (default: admin)"
+        ),
     )
 
     login_parser.add_argument(
