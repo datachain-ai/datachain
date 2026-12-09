@@ -234,21 +234,23 @@ def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bo
             tables.add(node.table)
         for proxy in getattr(node, "proxy_set", ()):
             pending.extend(iterate(proxy))
-    names = {table.name for table in tables}
+    # SQLite resolves table names case-insensitively.
+    names = {table.name.lower() for table in tables}
     if not names:
         return True
     placeholders = ", ".join("?" * len(names))
     rows = db.execute_str(
         f"SELECT name, sql FROM sqlite_master WHERE type = 'table'"  # noqa: S608
-        f" AND name IN ({placeholders}) UNION ALL"
+        f" AND lower(name) IN ({placeholders}) UNION ALL"
         f" SELECT name, sql FROM sqlite_temp_master WHERE type = 'table'"
-        f" AND name IN ({placeholders})",
+        f" AND lower(name) IN ({placeholders})",
         [*names, *names],
     ).fetchall()
-    ddl = dict(rows)
+    ddl = {name.lower(): sql for name, sql in rows}
     # A lightweight table missing from the schema names a subquery alias.
     return all(
-        table.name in ddl or not isinstance(table, sqlalchemy.Table) for table in tables
+        table.name.lower() in ddl or not isinstance(table, sqlalchemy.Table)
+        for table in tables
     ) and not any(_declares_collation(sql) for sql in ddl.values())
 
 
@@ -378,6 +380,19 @@ _VOLATILE = {
     "total_changes",
     "last_insert_rowid",
 }
+_SQLITE_DETERMINISTIC = 0x800
+
+
+def _volatile_functions(db: "SQLiteDatabaseEngine") -> set[str]:
+    """Names of functions that may return another value on each call."""
+    try:
+        rows = db.execute_str(
+            "SELECT name FROM pragma_function_list WHERE type = 's' AND flags & ? = 0",
+            [_SQLITE_DETERMINISTIC],
+        ).fetchall()
+    except sqlite3.Error:  # SQLite without the flags column
+        return _VOLATILE
+    return _VOLATILE | {name.lower() for (name,) in rows}
 
 
 def _terms(onclause: "ClauseElement") -> list["ClauseElement"]:
@@ -506,6 +521,7 @@ def _probe_computed_keys(
         return join, {}
     keys, indexable = join_keys
     terms = _terms(join.onclause)
+    volatile = _volatile_functions(db)
     probed = [
         side
         for side in _probed_sides(join, keys, indexable, full)
@@ -513,7 +529,7 @@ def _probe_computed_keys(
         if not any(_tables(term) == {side} for term in terms)
         and not any(
             isinstance(node, FunctionElement)
-            and getattr(node, "name", "").lower() in _VOLATILE
+            and getattr(node, "name", "").lower() in volatile
             for key in keys[side]
             for node in iterate(key)
         )

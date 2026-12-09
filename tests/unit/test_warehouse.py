@@ -1614,3 +1614,27 @@ def test_computed_join_evaluates_a_random_key_per_row(sqlite_db):
     )
     sql = str(query.compile(dialect=sqlite_db.dialect))
     assert "__dc_join_key" not in sql
+
+
+@skip_if_not_sqlite
+def test_computed_join_evaluates_a_nondeterministic_function_key_per_row(sqlite_db):
+    sqlite_db.db.create_function("flip", 1, lambda x: x)  # not deterministic
+    left = _table(sqlite_db, "flip_left", [{"key": 1}, {"key": 2}])
+    right = _table(sqlite_db, "flip_right", [{"key": 1}])
+    on = left.c.key == sa.func.flip(right.c.key)
+    query = SQLiteWarehouse(sqlite_db).join(
+        left, right, on, inner=False, columns=[left.c.key, right.c.key]
+    )
+    assert "__dc_join_key" not in str(query.compile(dialect=sqlite_db.dialect))
+
+
+@skip_if_not_sqlite
+def test_computed_join_finds_collation_of_a_table_named_in_another_case(sqlite_db):
+    sqlite_db.execute_str("CREATE TABLE MixedLeft (k TEXT COLLATE NOCASE)")
+    sqlite_db.execute_str("INSERT INTO MixedLeft VALUES ('A')")
+    left = sa.table("mixedleft", sa.column("k", sa.String))
+    right = _table(sqlite_db, "case_right", [{"k": "a"}], sa.Column("k", sa.String))
+    on = sa.func.lower(right.c.k, type_=sa.String) == left.c.k
+    _assert_matches_plain_join(
+        sqlite_db, left, right, on, [left.c.k, right.c.k.label("right_k")], False
+    )
