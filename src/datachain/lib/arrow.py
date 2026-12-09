@@ -1007,7 +1007,9 @@ def _scan_groups(
     rgs = iter(groups)
     start = left = 0
     with safe_closing(
-        part.to_batches(schema=schema, columns=columns, batch_size=batch_size)
+        part.to_batches(
+            schema=schema, columns=columns, batch_size=batch_size, batch_readahead=1
+        )
     ) as batches:
         for batch in batches:
             if not batch.num_rows:
@@ -1016,6 +1018,7 @@ def _scan_groups(
                 rg = next(rgs)
                 start, left = int(starts[rg.id]), rg.num_rows
             indices = pa.arange(start, start + batch.num_rows)
+            assert batch.num_rows <= left, "a batch spans row groups"
             start += batch.num_rows
             left -= batch.num_rows
             pbar.update(batch.num_rows)
@@ -1035,7 +1038,9 @@ def _probe_group(
     """The rows of a row group that the filter keeps, and their positions."""
     hits, offset = [], 0
     with safe_closing(
-        part.to_batches(schema=schema, columns=keys, batch_size=batch_size)
+        part.to_batches(
+            schema=schema, columns=keys, batch_size=batch_size, batch_readahead=1
+        )
     ) as batches:
         for batch in batches:
             n = batch.num_rows
@@ -1063,7 +1068,9 @@ def _scan_group_rest(
     indices = pc.add(hits[index], start).combine_chunks()
     pos = hits[index].to_numpy()
     with safe_closing(
-        part.to_batches(schema=schema, columns=rest, batch_size=batch_size)
+        part.to_batches(
+            schema=schema, columns=rest, batch_size=batch_size, batch_readahead=1
+        )
     ) as batches:
         offset = lo = 0
         while lo < len(pos):

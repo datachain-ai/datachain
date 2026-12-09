@@ -708,7 +708,8 @@ def cloud_server(
         _moto_lists_after_key_marker(monkeypatch)
         # Avoid 6-char global random() bucket collisions in pytest-servers.
         monkeypatch.setattr(
-            "pytest_servers.factory.random_string", lambda: uuid.uuid4().hex
+            "pytest_servers.factory.random_string",
+            lambda *_args, **_kw: uuid.uuid4().hex,
         )
     if cloud_type == "azure" and version_aware:
         if conn_str := request.config.getoption("--azure-connection-string"):
