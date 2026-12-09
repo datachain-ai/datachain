@@ -1,5 +1,6 @@
 import pyarrow as pa
 import sqlalchemy as sa
+from sqlalchemy.sql.elements import quoted_name
 
 import datachain as dc
 from datachain.lib.arrow_filter import to_arrow_filter
@@ -31,5 +32,6 @@ def test_a_column_of_another_relation_is_left_to_sql():
 
 def test_sql_text_is_left_to_sql():
     schema = pa.schema([pa.field("null", pa.int64())])
-    expr = sa.literal_column("null").is_(None)
-    assert to_arrow_filter([expr], schema, {"null": int | None}) is None
+    for column in (sa.literal_column("null"), sa.column(quoted_name("null", False))):
+        expr = column.is_(None)
+        assert to_arrow_filter([expr], schema, {"null": int | None}) is None
