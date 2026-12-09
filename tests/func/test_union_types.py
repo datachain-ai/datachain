@@ -728,18 +728,21 @@ def test_mutate_optional_model_expressions(test_session):
         None,
         _Opt(a=11, b="Old", opt=99),
     ]
+
     assert chain.mutate(foo__opt=C("foo.a") + 1).order_by("id").to_values(
         "foo.opt"
     ) == [None, 11]
     assert chain.mutate(foo__opt=func.string.length("foo.b")).order_by("id").to_values(
         "foo.opt"
     ) == [None, 3]
+
     w = func.window(partition_by="g", order_by="id")
     win = chain.mutate(foo__opt=func.first("foo.a").over(w))
     win.save("u_mutate_opt_win")
     assert dc.read_dataset("u_mutate_opt_win", session=test_session).order_by(
         "id"
     ).to_values("foo") == [None, _Opt(a=10, b="old", opt=None)]
+
     plain = dc.read_values(
         id=[1],
         foo=[_Opt(a=10, b="old", opt=1)],

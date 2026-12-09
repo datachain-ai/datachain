@@ -1425,11 +1425,11 @@ class SignalSchema:
         ancestor of leaf ``db_col``, or None when ``db_col`` is not such a leaf (or is
         itself a discriminator).
         """
-        tag = next(
-            (t for t in reversed(self.tags(db_col)) if t not in self._assumed_tags),
-            None,
-        )
-        return tag.column if tag and db_col not in (tag.node, tag.column) else None
+        tags = self.tags(db_col)
+        if not tags or db_col in (tags[-1].node, tags[-1].column):
+            return None
+        tag = next((t for t in reversed(tags) if t not in self._assumed_tags), None)
+        return tag.column if tag else None
 
     def tagged_parent(self, path: str) -> "tuple[str, UnionLayout, Any] | None":
         """The closest optional model or union holding ``path``, as its dotted name,
@@ -1621,10 +1621,11 @@ class SignalSchema:
 
     def under(self, target: str) -> "SignalSchema":
         """View of this schema inside rows holding ``target`` (its tags are assumed)."""
-        if not target or not (assumed := frozenset(self.tags(self.to_db_col(target)))):
+        tags = self.tags(self.to_db_col(target)) if target else ()
+        if not tags:
             return self
         view = copy.copy(self)
-        view._assumed_tags = self._assumed_tags | assumed
+        view._assumed_tags = self._assumed_tags | frozenset(tags)
         view._base = self._base or self
         return view
 
@@ -1721,7 +1722,9 @@ class SignalSchema:
                     msg = f"Creating new nested columns directly is not allowed: {name}"
                     raise ValueError(msg) from err
 
-            s = (
+            # Inside rows holding a non-optional nested target, sibling fields under
+            # the same union/Optional parent are guaranteed present (non-NULL).
+            expr_schema = (
                 self.under(target)
                 if target and not unwrap_optional(current_type)[1]
                 else self
@@ -1734,15 +1737,15 @@ class SignalSchema:
                 new_values[name] = self.values[value.name]
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
-                t = s.get_column_type(value.name, with_subtree=True)
+                col_type = expr_schema.get_column_type(value.name, with_subtree=True)
                 new_values[name] = self._optionalize(
-                    t, s.is_nullable_column(value.name, t)
+                    col_type, expr_schema.is_nullable_column(value.name, col_type)
                 )
             elif isinstance(value, Func):
                 # adding new signal with function
-                result_type = value.get_result_type(s)
+                result_type = value.get_result_type(expr_schema)
                 new_values[name] = self._optionalize(
-                    result_type, value.is_nullable_result(s, result_type)
+                    result_type, value.is_nullable_result(expr_schema, result_type)
                 )
             elif isinstance(value, primitives):
                 # For primitives, store the type, not the value
@@ -1751,7 +1754,7 @@ class SignalSchema:
                 new_values[name] = sql_to_python(val)
             elif isinstance(value, ColumnExpr):
                 # adding new signal
-                enriched = s.enrich_expr_types(value)
+                enriched = expr_schema.enrich_expr_types(value)
                 new_values[name] = self._optionalize(
                     sql_to_python(enriched), self._expr_references_nullable(enriched)
                 )

@@ -436,6 +436,7 @@ class Func(Function):  # noqa: PLW1641
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
         if self.is_window:
+            # Window partitions span rows where an Optional/union parent may be absent.
             signals_schema = signals_schema.unscoped()
         return inner in NULLABLE_SCALARS and any(
             _source_is_nullable(c, signals_schema) for c in self._db_cols

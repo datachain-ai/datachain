@@ -2070,17 +2070,24 @@ class DataChain:
         """Arm-qualify ``kwargs`` names and ``C()`` values, keeping original names."""
         to_db = self.signals_schema.to_db_col
         resolved: dict[str, Any] = {}
-        orig: dict[str, str] = {}
-        for name, e in kwargs.items():
+        original_names: dict[str, str] = {}
+        for name, value in kwargs.items():
             key = to_db(name)
-            if key in orig:
-                raise DataChainColumnError(name, f"same column as '{orig[key]}'")
-            resolved[key] = Column(to_db(e.name)) if isinstance(e, Column) else e
-            orig[key] = name
-        return resolved, orig
+            if key in original_names:
+                raise DataChainColumnError(
+                    name, f"targets the same column as '{original_names[key]}'"
+                )
+            resolved[key] = (
+                Column(to_db(value.name)) if isinstance(value, Column) else value
+            )
+            original_names[key] = name
+        return resolved, original_names
 
     def _check_delta_key_mutation(
-        self, method: str, kwargs: dict[str, Any], orig: dict[str, str] | None = None
+        self,
+        method: str,
+        kwargs: dict[str, Any],
+        original_names: dict[str, str] | None = None,
     ) -> None:
         to_db = self.signals_schema.to_db_col
         protected: dict[str, set[str]] = {}
@@ -2105,14 +2112,20 @@ class DataChain:
                 else:
                     continue
                 if not unchanged:
-                    raise delta_key_changed_error((orig or {}).get(name, name), method)
+                    raise delta_key_changed_error(
+                        (original_names or {}).get(name, name), method
+                    )
 
     def _guard_union_fields(
-        self, mutated: dict[str, Any], kwargs: dict[str, Any], orig: dict[str, str]
+        self,
+        mutated: dict[str, Any],
+        kwargs: dict[str, Any],
+        original_names: dict[str, str],
     ) -> None:
         """Scope union/Optional field mutations to rows whose type tags hold them."""
         schema = self.signals_schema
-        parents = set(kwargs) | {
+        # Include top-level signals renamed away (e.g. x=C("v")) alongside targets.
+        modified = set(kwargs) | {
             v.name
             for v in kwargs.values()
             if isinstance(v, Column) and v.name in schema.values
@@ -2121,15 +2134,18 @@ class DataChain:
             if name not in mutated or not schema.enclosing_type_tag(name):
                 continue
             if any(
-                t.column in mutated or {t.node, t.path.partition(".")[0]} & parents
+                t.column in mutated
+                or t.node in modified
+                or t.path.partition(".")[0] in modified
                 for t in schema.tags(name)
             ):
                 raise DataChainColumnError(
-                    orig.get(name, name),
+                    original_names.get(name, name),
                     "cannot mutate a union/Optional field with its parent; "
                     "chain two mutate() calls",
                 )
             col = schema.column(name)
+            # Nullable leaves take NULL in non-matching rows; others keep their value.
             else_ = None if getattr(col.type, "dc_nullable", False) else col
             mutated[name] = sqlalchemy.type_coerce(
                 sqlalchemy.case((schema.present(name), mutated[name]), else_=else_),
@@ -2142,8 +2158,8 @@ class DataChain:
         primitives = (bool, str, int, float)
 
         try:
-            kwargs, orig = self._resolve_arm_columns(kwargs)
-            self._check_delta_key_mutation(method, kwargs, orig)
+            kwargs, original_names = self._resolve_arm_columns(kwargs)
+            self._check_delta_key_mutation(method, kwargs, original_names)
 
             for col_name, expr in kwargs.items():
                 if not isinstance(expr, (*primitives, Column, Func)):
@@ -2199,7 +2215,7 @@ class DataChain:
                     mutated[name] = value  # type: ignore[assignment]
 
             new_schema = schema.mutate(kwargs)
-            self._guard_union_fields(mutated, kwargs, orig)
+            self._guard_union_fields(mutated, kwargs, original_names)
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
