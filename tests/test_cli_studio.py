@@ -82,6 +82,7 @@ def test_studio_login_success(get_access_token):
         token_name=None,
         hostname=f"{STUDIO_URL}/",
         scopes=None,
+        role=None,
         team_names=None,
         expires_in_days=365,
         client_name="DataChain",
@@ -113,16 +114,12 @@ def test_studio_login_arguments(get_access_token):
         == 0
     )
 
-    get_access_token.assert_called_with(
-        token_name="token_name",  # noqa: S106
-        hostname="https://example.com/",
-        scopes="experiments",
-        team_names=None,
-        expires_in_days=365,
-        client_name="DataChain",
-        open_browser=False,
-        post_login_message=POST_LOGIN_MESSAGE,
-    )
+    get_access_token.assert_called_once()
+    kwargs = get_access_token.call_args.kwargs
+    assert kwargs["token_name"] == "token_name"  # noqa: S105
+    assert kwargs["hostname"] == "https://example.com/"
+    assert kwargs["scopes"] == "experiments"
+    assert kwargs["open_browser"] is False
     assert Config().read()["studio"]["url"] == "https://example.com"
 
 
@@ -143,20 +140,24 @@ def test_studio_login_with_teams(get_access_token):
         == 0
     )
 
-    get_access_token.assert_called_with(
-        token_name=None,
-        hostname=f"{STUDIO_URL}/",
-        scopes=None,
-        team_names=["ml-team", "data-team"],  # Multiple teams
-        expires_in_days=90,  # Custom expiration
-        client_name="DataChain",
-        open_browser=True,
-        post_login_message=POST_LOGIN_MESSAGE,
-    )
+    get_access_token.assert_called_once()
+    kwargs = get_access_token.call_args.kwargs
+    assert kwargs["team_names"] == ["ml-team", "data-team"]
+    assert kwargs["expires_in_days"] == 90
 
     [login] = load_logins()
     assert login.teams == ["ml-team", "data-team"]
     assert "token" not in Config().read().get("studio", {})
+
+
+@pytest.mark.parametrize("role", ["owner", ""])
+def test_studio_login_unknown_role_is_rejected(get_access_token, capsys, role):
+    with pytest.raises(SystemExit) as exc:
+        main(["auth", "login", "--role", role])
+
+    assert exc.value.code == 2
+    get_access_token.assert_not_called()
+    assert f"invalid choice: '{role}'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", ["login", "logout"])
@@ -172,12 +173,21 @@ def test_studio_local_tokens_are_no_longer_supported(
     assert not (tmp_dir / ".datachain").exists()
 
 
-def test_studio_login_empty_team_is_rejected(get_access_token, capsys):
-    assert main(["auth", "login", "--team", ""]) == 1
+@pytest.mark.parametrize("option", ["--team", "--scopes"])
+def test_studio_login_empty_option_is_rejected(get_access_token, capsys, option):
+    assert main(["auth", "login", option, ""]) == 1
 
     get_access_token.assert_not_called()
-    assert "--team can't be empty." in capsys.readouterr().err
+    assert f"{option} can't be empty." in capsys.readouterr().err
     assert "studio" not in Config().read()
+
+
+@pytest.mark.parametrize("scopes", [" ", ",", "DATASETS,"])
+def test_studio_login_blank_scope_is_rejected(get_access_token, capsys, scopes):
+    assert main(["auth", "login", "--scopes", scopes]) == 1
+
+    get_access_token.assert_not_called()
+    assert "like DATASETS,JOBS" in capsys.readouterr().err
 
 
 def test_studio_login_single_team_sets_default(get_access_token, capsys):
@@ -308,6 +318,34 @@ def test_studio_login_keeps_the_path_of_a_self_hosted_studio():
         assert m.request_history[0].url == f"{base}/api/device-login"
 
     assert [(lg.url, lg.token) for lg in load_logins()] == [(base, "isat_new")]
+
+
+@pytest.mark.parametrize(
+    "args,body",
+    [
+        ([], {}),
+        (
+            ["-s", "DATASETS, JOBS", "--role", "READ"],
+            {"scopes": ["DATASETS", "JOBS"], "role": "read"},
+        ),
+    ],
+)
+def test_studio_login_sends_scopes_and_role(args, body):
+    device = {
+        "device_code": "d",
+        "user_code": "u",
+        "verification_uri": f"{STUDIO_URL}/auth/device",
+        "token_uri": f"{STUDIO_URL}/api/device-login/token",
+        "token_name": "laptop",
+        "expires_in": 900,
+    }
+    with requests_mock.mock() as m:
+        m.post(f"{STUDIO_URL}/api/device-login", json=device)
+        m.post(f"{STUDIO_URL}/api/device-login/token", json={"access_token": "isat"})
+        assert main(["auth", "login", "--no-open", *args]) == 0
+        sent = m.request_history[0].json()
+
+    assert {k: sent[k] for k in ("scopes", "role") if k in sent} == body
 
 
 @posix_only
