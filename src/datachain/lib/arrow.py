@@ -291,10 +291,10 @@ _LANCE_SECRETS = (
 _LANCE_PREFIX = {"s3": "aws_", "gs": "google_", "az": "azure_storage_"}
 _LANCE_ALIASES = {
     "s3": {
-        "key": "aws_access_key_id",
-        "username": "aws_access_key_id",
-        "secret": "aws_secret_access_key",
+        "username": "aws_access_key_id",  # s3fs aliases, below its own names
         "password": "aws_secret_access_key",
+        "key": "aws_access_key_id",
+        "secret": "aws_secret_access_key",
         "token": "aws_session_token",
         "endpoint_url": "aws_endpoint",
         "region": "aws_region",
@@ -534,9 +534,18 @@ def _storage_field(f: pa.Field) -> pa.Field:
     """The field with Lance extension types, such as blobs, as their storage."""
     if getattr(f.type, "extension_name", "").startswith("lance."):
         return f.with_type(f.type.storage_type)
-    if pa.types.is_struct(f.type):
-        children = [_storage_field(f.type.field(i)) for i in range(f.type.num_fields)]
+    t = f.type
+    if pa.types.is_struct(t):
+        children = [_storage_field(t.field(i)) for i in range(t.num_fields)]
         return f.with_type(pa.struct(children))
+    if pa.types.is_fixed_size_list(t):
+        return f.with_type(pa.list_(_storage_field(t.value_field), t.list_size))
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        make = pa.large_list if pa.types.is_large_list(t) else pa.list_
+        return f.with_type(make(_storage_field(t.value_field)))
+    if pa.types.is_map(t):
+        key, item = _storage_field(t.key_field), _storage_field(t.item_field)
+        return f.with_type(pa.map_(key, item, t.keys_sorted))
     return f
 
 
@@ -956,6 +965,7 @@ class _LanceDataset:
 
     def close(self) -> None:
         self._base_reader = None
+        self._readers.clear()
         for tmp_cache in self._tmp:
             tmp_cache.destroy()
         self._tmp.clear()

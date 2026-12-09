@@ -71,6 +71,9 @@ def test_read_lance_select_and_filter_pushdown(
     assert rv.parse_tabular(format="lance").to_values("b") == [30, 20, 10, 10]
     with safe_closing(arrow._LanceDataset(source.file)) as ds:
         assert ds.take([2, 0, 2]).to_pydict()["payload"] == ["p2", "p0", "p2"]
+        assert ds._take_columns(["payload"], [1]).to_pydict() == {"payload": ["p1"]}
+        assert ds._readers
+    assert not ds._readers
     with pytest.raises(IndexError, match="out of range"):
         ArrowRow(file=source.file, index=99, kwargs=source.kwargs).read()
 
@@ -790,6 +793,12 @@ def test_lance_s3_and_storage_options(
             None,
             {"aws_access_key_id": "k", "aws_secret_access_key": "s"},
         ),
+        (
+            "s3://b",
+            {"key": "k", "secret": "s", "username": "u", "password": "p"},
+            None,
+            {"aws_access_key_id": "k", "aws_secret_access_key": "s"},
+        ),
         ("gs://b", None, None, {"google_service_account_key": '{"a":1}'}),
         ("az://b", az_cfg, {"timeout": "30s"}, az_exp),
         (
@@ -965,3 +974,32 @@ def test_a_failed_copy_removes_only_its_own_file(tmp_path, monkeypatch, replaced
         arrow._copy_new(str(src), str(dst))
 
     assert (dst.read_bytes() == b"theirs") if replaced else not dst.exists()
+
+
+class _LanceExt(pa.ExtensionType):
+    def __init__(self):
+        super().__init__(pa.binary(), "lance.test")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls()
+
+
+@pytest.mark.parametrize(
+    "make,expected",
+    [
+        (pa.list_, pa.list_(pa.binary())),
+        (pa.large_list, pa.large_list(pa.binary())),
+        (lambda t: pa.list_(t, 2), pa.list_(pa.binary(), 2)),
+        (
+            lambda t: pa.struct([("b", pa.list_(t))]),
+            pa.struct([("b", pa.list_(pa.binary()))]),
+        ),
+        (lambda t: pa.map_(pa.string(), t), pa.map_(pa.string(), pa.binary())),
+    ],
+)
+def test_lance_extension_types_read_as_storage_when_nested(make, expected):
+    assert arrow._storage_field(pa.field("a", make(_LanceExt()))).type == expected
