@@ -102,6 +102,10 @@ class QueryScriptAbortError(QueryScriptRunError):
     """
 
 
+class DataChainSkipException(Exception):  # noqa: N818
+    """Raised by `skip_execution` to end a Studio job early as complete."""
+
+
 class ClientError(RuntimeError):
     def __init__(self, message, error_code=None):
         super().__init__(message)
