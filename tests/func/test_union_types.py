@@ -644,6 +644,45 @@ def test_mutate_on_an_arm_column(test_session):
     )
     rows = chain.mutate(v__int=C("v.int") + 1).order_by("id").to_records()
     assert [r["v__int"] for r in rows] == [2, None]
+    assert chain.mutate(x=C("v.int")).schema["x"] == int | None
+    assert chain.mutate(v__str=func.string.replace("v.str", "a", "A")).order_by(
+        "id"
+    ).to_values("v") == [1, "A"]
+
+
+def test_mutate_union_arm_leaves_other_arms(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        v=[1, "a", None],
+        output={"id": int, "v": int | str | None},
+        session=test_session,
+    ).mutate(v__int=5)
+    assert chain.order_by("id").to_values("v") == [5, "a", None]
+    assert chain.order_by("id").to_values("v.int") == [5, None, None]
+    assert chain.filter(C("v.int") == 5).count() == 1
+
+
+def test_mutate_optional_model_leaves_none_rows(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        foo=[_Foo(a=1, b="old"), None],
+        output={"id": int, "foo": _Foo | None},
+        session=test_session,
+    ).mutate(foo__b="new")
+    assert [f and f.b for f in chain.order_by("id").to_values("foo")] == ["new", None]
+    assert chain.filter(C("foo.b") == "new").count() == 1
+
+
+def test_mutate_union_field_short_path(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        v=[_Foo(a=1), _Bar(x=2.0)],
+        output={"id": int, "v": _Foo | _Bar},
+        session=test_session,
+    ).mutate(v__a=5)
+    assert chain.order_by("id").to_values("v.a") == [5, None]
+    assert chain.order_by("id").to_values("v") == [_Foo(a=5), _Bar(x=2.0)]
+    assert chain.filter(C("v.a") == 5).count() == 1
 
 
 def test_isnone_and_count_nested_union_short_path(test_session):
@@ -660,6 +699,74 @@ def test_isnone_and_count_nested_union_short_path(test_session):
         chain.filter(C("holder.pet") == 1)
 
 
+def test_mutate_optional_model_expressions(test_session):
+    class _Opt(DataModel):
+        a: int = 0
+        b: str = ""
+        opt: int | None = None
+
+    chain = dc.read_values(
+        id=[1, 2],
+        foo=[_Opt(a=10, b="old"), None],
+        other=[None, _Foo(a=20, b="other")],
+        output={"id": int, "foo": _Opt | None, "other": _Foo | None},
+        session=test_session,
+    )
+    assert chain.mutate(foo__a=C("foo.a") + 1).order_by("id").to_values("foo.a") == [
+        11,
+        None,
+    ]
+    assert chain.mutate(foo__b=func.string.replace("foo.b", "o", "O")).order_by(
+        "id"
+    ).to_values("foo.b") == ["Old", None]
+    assert chain.mutate(foo__opt=C("foo.a") + 1).order_by("id").to_values(
+        "foo.opt"
+    ) == [11, None]
+    assert chain.mutate(foo__opt=func.string.length("foo.b")).order_by("id").to_values(
+        "foo.opt"
+    ) == [3, None]
+    w = func.window(partition_by="id", order_by="id")
+    assert chain.mutate(foo__opt=func.first("foo.a").over(w)).order_by("id").to_values(
+        "foo.opt"
+    ) == [10, None]
+    plain = dc.read_values(
+        id=[1],
+        foo=[_Opt(a=10, b="old", opt=1)],
+        output={"id": int, "foo": _Opt},
+        session=test_session,
+    )
+    for bad in (
+        lambda: chain.mutate(foo__a=C("other.a") + 1),
+        lambda: chain.mutate(foo__a=C("other.a")),
+        lambda: chain.mutate(foo__b=func.string.replace("other.b", "o", "O")),
+        lambda: chain.mutate(foo__a=func.first("foo.a").over(w)),
+        lambda: plain.mutate(foo__opt=5),
+    ):
+        with pytest.raises(ValueError, match="Altering nested column type"):
+            bad()
+
+
+def test_mutate_rejects_overlapping_parent_and_field(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        v=[1, "x"],
+        w=["y", 2],
+        output={"id": int, "v": int | str, "w": int | str},
+        session=test_session,
+    )
+    for call in (
+        lambda: chain.mutate(v=C("w"), v__int=5),
+        lambda: chain.mutate(v__int=5, v=C("w")),
+        lambda: chain.mutate(v=10, v__int=5),
+    ):
+        with pytest.raises(DataChainColumnError, match="chain two mutate"):
+            call()
+    assert chain.mutate(v=C("w")).mutate(v__int=5).order_by("id").to_values("v") == [
+        "y",
+        5,
+    ]
+
+
 def test_union_signal_with_trailing_underscore(test_session):
     chain = dc.read_values(
         id=[1, 2],
@@ -671,6 +778,10 @@ def test_union_signal_with_trailing_underscore(test_session):
     )
     assert dict(chain.select("file").schema) == {"file": _Foo}
     assert chain.filter(C("file_.a") == 1).to_values("id") == [1]
+    assert chain.mutate(file___a=9).order_by("id").to_values("file_") == [
+        _Foo(a=9, b="x"),
+        _Bar(x=2.5),
+    ]
     assert chain.mutate(a__b=C("a__b") + 1).order_by("id").to_values("a__b") == [11, 21]
     roundtrip = dc.read_records(
         chain.select("id", "file_").order_by("id").to_records(),
