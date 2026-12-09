@@ -472,10 +472,11 @@ def test_summary_over_http_reads_exact_ranges(
     assert sum(http_fetched_bytes) < 4096
 
 
-def tar_member_mcap(tmp_path, catalog, source) -> McapFile:
+def tar_member_mcap(tmp_path, catalog, source, data: bytes | None = None) -> McapFile:
     import tarfile
 
-    raw = make_tar({"pad.bin": bytes(6 * 1024 * 1024), "ep.mcap": mcap_bytes()})
+    data = mcap_bytes() if data is None else data
+    raw = make_tar({"pad.bin": bytes(6 * 1024 * 1024), "ep.mcap": data})
     (tmp_path / "logs.tar").write_bytes(raw)
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         info = archive.getmember("ep.mcap")
@@ -503,3 +504,23 @@ def test_summary_of_tar_member_over_http_without_range_support(
     mcap = tar_member_mcap(tmp_path, catalog, http_server_without_ranges)
 
     assert mcap.summary().messages == 14
+
+
+@pytest.mark.parametrize("in_tar", [False, True])
+@pytest.mark.parametrize(
+    "options", [{"use_statistics": False}, {"repeat_channels": False}]
+)
+def test_summary_over_http_without_range_support_needs_complete_summary_section(
+    http_server_without_ranges, tmp_path, catalog, options, in_tar
+):
+    if in_tar:
+        mcap = tar_member_mcap(
+            tmp_path, catalog, http_server_without_ranges, mcap_bytes(**options)
+        )
+    else:
+        (tmp_path / "bare.mcap").write_bytes(mcap_bytes(**options))
+        mcap = McapFile(source=http_server_without_ranges, path="bare.mcap")
+        mcap._set_stream(catalog, caching_enabled=False)
+
+    with pytest.raises(FileError, match="no complete summary"):
+        mcap.summary()

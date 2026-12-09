@@ -169,17 +169,17 @@ class McapFile(File):
             return self._read_summary_from_start()
 
     def _read_summary_from_start(self):
-        from mcap.reader import NonSeekingReader
+        from datachain.client.fileslice import FileSlice
 
         # Read the whole file, or the whole archive up to a member's end
         if not self.location:
             with self._open_read(cache=False) as f:
-                return NonSeekingReader(io.BytesIO(f.read())).get_summary()
+                return _reader(io.BytesIO(f.read())).get_summary()
         loc = self.location[0]
         with self._prefetch_target()._open_read(cache=False) as f:
-            stream = io.BytesIO(f.read(loc["offset"] + loc["size"]))
-        stream.seek(loc["offset"])
-        return NonSeekingReader(stream).get_summary()
+            archive = io.BytesIO(f.read(loc["offset"] + loc["size"]))
+        member = FileSlice(archive, loc["offset"], loc["size"], self.name)
+        return _reader(member).get_summary()
 
     def messages(
         self,
