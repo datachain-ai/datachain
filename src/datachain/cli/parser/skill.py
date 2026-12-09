@@ -16,10 +16,7 @@ def add_skill_parser(subparsers, parent_parser) -> None:
         help=skill_help,
         formatter_class=CustomHelpFormatter,
     )
-    skill_subparser = skill_parser.add_subparsers(
-        dest="skill_cmd",
-        help="Use `datachain skill CMD --help` to display command-specific help",
-    )
+    skill_subparser = skill_parser.add_commands(dest="skill_cmd")
 
     install_help = "Install DataChain skills into an AI coding tool"
     install_description = (

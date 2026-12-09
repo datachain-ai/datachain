@@ -596,14 +596,17 @@ class DataChain:
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
                 If True, all available CPUs are used. Defaults to 1.
+            workers: Number of workers (machines) a UDF asks for in a Studio job.
+                Defaults to the number of workers the job starts with.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
-            min_task_size: Minimum number of rows per worker/process for parallel
-                processing by UDFs. Defaults to 1.
+            min_task_size: Minimum number of rows per task when Studio splits a UDF
+                across `workers`. Each worker can run several tasks. Applies to
+                distributed runs in Studio only. Defaults to 1.
             batch_size: Number of rows per insert by UDF to fine tune and balance speed
                 and memory usage. This might be useful when processing large rows
-                or when running into memory issues. Defaults to 10,000. It does not
-                set the number of rows per `batch_map()` call.
+                or when running into memory issues. Defaults to 10,000 (8,192 in
+                Studio). It does not set the number of rows per `batch_map()` call.
             ephemeral: If True, no persistent objects are created in the metastore
                 (no jobs, checkpoints, or datasets). UDF execution still uses
                 temporary tables. Calling .save() in ephemeral mode will raise
@@ -2965,16 +2968,18 @@ class DataChain:
                 A list of names infers types. Fields map by position, with exactly one
                 field per column read. Use `columns` to select inputs by name.
                 Omit to infer names and types or restore a saved DataChain schema.
-                On Parquet exported by DataChain, each field takes one picked
-                signal, or one top-level signal without `columns`.
+                For Parquet written by DataChain, each field takes one signal
+                picked by `columns`, or one top-level signal.
             column: Generated column name.
             model_name: Generated model name.
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
-            columns: Input columns to read, in order; all if omitted. Accepts original
-                or normalized names, e.g. "ZIP Code" or "zip_code". For Parquet exported
-                by DataChain, it picks signals as `select()` does, e.g. "p.x".
+            columns: Input columns to read, in order. Accepts original or normalized
+                names, e.g. "ZIP Code" or "zip_code". For Parquet exported by DataChain,
+                it picks signals as `select()` does, e.g. "p.x". Omit to read only the
+                columns the chain uses; all are read with `output` or `column`, or
+                for Parquet exported by DataChain.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3074,6 +3079,7 @@ class DataChain:
 
         # Prefetch downloads whole files, so a partial read prefetches only small ones.
         partial = nrows or (columns is not None and is_parquet(format))
+        projectable = infer and not col_names and not column and columns is None
         return self.gen(  # type: ignore[arg-type]
             ArrowGenerator(
                 schema,
@@ -3085,6 +3091,7 @@ class DataChain:
                 output_from_types=from_types,
                 parse_options=parse_options,
                 prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None,
+                projectable=projectable,
                 **kwargs,
             ),
             output=output,

@@ -73,6 +73,17 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 ### Selecting and naming CSV and Parquet columns
 
+Parquet reads only the columns your chain needs. CSV and JSON still read the whole file, but DataChain writes only the needed columns to its database.
+
+All columns are read when:
+
+- you pass `output`, or `column` to a CSV or Parquet read (`columns` reads exactly the columns you list);
+- a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
+- the file was written by DataChain;
+- the read is a delta update (`delta=True`).
+
+Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
+
 For `read_csv()`, `read_parquet()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 
 `output=` defines the result's names and Python types **by position**. A dictionary uses insertion order; CSV and `parse_tabular()` also accept a Pydantic model (field order) or a list of names (types inferred). Output names do not select or match input names. Supply exactly one output field for each column read: the selected columns if `columns` is provided, or all input columns if it is omitted. Omit `output` to infer names and types.
@@ -406,7 +417,7 @@ labeled = files.merge(labels, on="file.path", right_on="path")
 | AWS S3 | `s3://bucket-name/path/` |
 | Google Cloud Storage | `gs://bucket-name/path/` |
 | Azure Blob Storage | `az://container-name/path/` |
-| HuggingFace Hub | `hf://dataset-name` |
+| HuggingFace Hub | `hf://datasets/<org>/<name>/path/` |
 | Local Filesystem | `./path/to/data` or `file://path` |
 
 Each provider uses standard credential locations by default. For non-default configurations, use `client_config`:
