@@ -65,7 +65,7 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
             _source_is_nullable(name, signals_schema)
             for name in _referenced_column_names(col)
         )
-    return signals_schema._col_nullable(col)
+    return signals_schema.is_source_nullable(col)
 
 
 class Func(Function):  # noqa: PLW1641
@@ -431,9 +431,8 @@ class Func(Function):  # noqa: PLW1641
         if col_type is None:
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
-        if self.is_window and signals_schema._assumed_tags:
-            signals_schema = copy.copy(signals_schema)
-            signals_schema._assumed_tags = frozenset()
+        if self.is_window:
+            signals_schema = signals_schema.unscoped()
         return inner in NULLABLE_SCALARS and any(
             _source_is_nullable(c, signals_schema) for c in self._db_cols
         )

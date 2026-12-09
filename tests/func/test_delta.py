@@ -1264,18 +1264,22 @@ def test_delta_rejects_mutate_of_union_key(test_session, key, target):
     chain = dc.read_dataset(
         "union_key_source", delta=True, delta_on=key, session=test_session
     )
-    with pytest.raises(DataChainParamsError, match="delta key 'v__DeltaKey__b'"):
+    with pytest.raises(DataChainParamsError, match=f"delta key '{target}'"):
         chain.mutate(**{target: "z"}).save("union_key_result")
 
-    if (key, target) == ("v.b", "v__b"):
-        copied = dc.read_dataset(
-            "union_key_source",
-            delta=True,
-            delta_on="v.b",
-            delta_result_on="res.b",
-            session=test_session,
-        ).mutate(res=C("v"))
-        assert copied.order_by("res.b").to_values("res") == [DeltaKey(a=1, b="x"), 2]
+
+def test_delta_copies_union_key_via_parent(test_session):
+    dc.read_values(
+        v=[DeltaKey(a=1, b="x"), 2], output={"v": DeltaKey | int}, session=test_session
+    ).save("union_key_copy_source")
+    copied = dc.read_dataset(
+        "union_key_copy_source",
+        delta=True,
+        delta_on="v.b",
+        delta_result_on="res.b",
+        session=test_session,
+    ).mutate(res=C("v"))
+    assert copied.order_by("res.b").to_values("res") == [DeltaKey(a=1, b="x"), 2]
 
 
 def test_delta_gen_reports_the_key_column_that_changed(test_session):

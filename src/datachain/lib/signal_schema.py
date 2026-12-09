@@ -32,18 +32,7 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import (
-    and_,
-    asc,
-    case,
-    cast,
-    desc,
-    not_,
-    nulls_last,
-    or_,
-    true,
-    type_coerce,
-)
+from sqlalchemy import and_, asc, cast, desc, nulls_last, or_, true
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -394,6 +383,7 @@ class SignalSchema:
         self.setup_func = setup or {}
         self.setup_values = None
         self._assumed_tags: frozenset[Tag] = frozenset()
+        self._base: SignalSchema | None = None
         for key, func in self.setup_func.items():
             if not callable(func):
                 raise SetupError(key, "value must be function or callable class")
@@ -1228,14 +1218,25 @@ class SignalSchema:
             raise err
         raise SignalResolvingError([col_name], "is not found")
 
+    def is_source_nullable(self, col: str, anno: DataType | None = None) -> bool:
+        """Whether reading ``col`` can yield NULL (respecting ``under()`` tags)."""
+        db_col = self.to_db_col(col)
+        if anno is None:
+            anno = self.get_column_type(db_col)
+        inner, is_optional = unwrap_optional(anno)
+        return is_optional or (
+            inner in NULLABLE_SCALARS
+            and self.enclosing_type_tag(db_col) is not None
+            and not (set(self.tags(db_col)) <= self._assumed_tags)
+        )
+
     def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
         type default: its base type is in ``NULLABLE_SCALARS`` and it is either an
         ``Optional[scalar]`` or sits under an ``Optional[DataModel]`` ancestor."""
-        inner, is_optional = unwrap_optional(anno)
-        if inner not in NULLABLE_SCALARS:
-            return False
-        return is_optional or self.enclosing_type_tag(db_col) is not None
+        return unwrap_optional(anno)[0] in NULLABLE_SCALARS and self.is_source_nullable(
+            db_col, anno
+        )
 
     def _db_leaf_sql_type(self, path: list[str], anno: DataType) -> Any:
         """SQL type for a leaf at ``path``, marked ``dc_nullable`` per
@@ -1393,26 +1394,6 @@ class SignalSchema:
         """The typed SQL column of ``path``."""
         name = self.to_db_col(path)
         return Column(name, self._db_leaf_sql_type([name], self.get_column_type(name)))
-
-    def in_rows_holding(self, columns: dict, fields: Mapping[str, Any]) -> dict:
-        """``columns`` to write, where each of ``fields`` that sits in a union or
-        Optional model changes only in the rows that hold it. The other rows keep it
-        empty, so its tag alone tells whether a value is there."""
-        guarded = [n for n in fields if self.enclosing_type_tag(n)]
-        for name in guarded:
-            if any(t.column in columns or t.node in fields for t in self.tags(name)):
-                msg = "cannot mutate a union/Optional field with its parent"
-                raise DataChainColumnError(name, f"{msg}; chain two mutate() calls")
-        return columns | {
-            n: (
-                type_coerce(case((self.present(n), columns[n])), col.type)
-                if getattr(col.type, "dc_nullable", False)
-                else case((not_(self.present(n)), col), else_=columns[n])
-            )
-            for n in guarded
-            if n in columns
-            for col in (self.column(n),)
-        }
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
         """Discriminator columns stored as a number: the layout written before arm
@@ -1652,22 +1633,19 @@ class SignalSchema:
             return self
         view = copy.copy(self)
         view._assumed_tags = self._assumed_tags | assumed
+        view._base = self._base or self
         return view
 
-    def _col_nullable(self, db_col: str) -> bool:
-        """Whether ``db_col`` can be NULL (under any tags assumed by ``under()``)."""
-        db_col = self.to_db_col(db_col)
-        return unwrap_optional(self.get_column_type(db_col))[1] or (
-            self.enclosing_type_tag(db_col) is not None
-            and not (set(self.tags(db_col)) <= self._assumed_tags)
-        )
+    def unscoped(self) -> "SignalSchema":
+        """Schema with assumed row tags cleared (for cross-row window ops)."""
+        return self._base or self
 
-    def _expr_nullable(self, expr: "ColumnExpr") -> bool:
-        """Whether ``expr`` can evaluate to NULL."""
+    @staticmethod
+    def _expr_references_nullable(expr: "ColumnExpr") -> bool:
+        """Whether ``expr`` references a ``dc_nullable`` column and can yield NULL."""
         return any(
-            self._col_nullable(n.name)
+            isinstance(n, Column) and getattr(n.type, "dc_nullable", False)
             for n in iterate(expr)
-            if isinstance(n, Column) and getattr(n.type, "dc_nullable", False)
         )
 
     def group_by(
@@ -1750,7 +1728,11 @@ class SignalSchema:
                     msg = f"Creating new nested columns directly is not allowed: {name}"
                     raise ValueError(msg) from err
 
-            s = self.under(target)
+            s = (
+                self.under(target)
+                if target and not unwrap_optional(current_type)[1]
+                else self
+            )
             if isinstance(value, Column) and value.name in self.values:
                 # renaming existing signal
                 # Note: it won't touch nested signals here (e.g. file__path)
@@ -1760,9 +1742,8 @@ class SignalSchema:
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
                 t = s.get_column_type(value.name, with_subtree=True)
-                ok = unwrap_optional(t)[0] in NULLABLE_SCALARS
                 new_values[name] = self._optionalize(
-                    t, ok and s._col_nullable(value.name)
+                    t, s.is_nullable_column(value.name, t)
                 )
             elif isinstance(value, Func):
                 # adding new signal with function
@@ -1779,15 +1760,13 @@ class SignalSchema:
                 # adding new signal
                 enriched = s.enrich_expr_types(value)
                 new_values[name] = self._optionalize(
-                    sql_to_python(enriched), s._expr_nullable(enriched)
+                    sql_to_python(enriched), self._expr_references_nullable(enriched)
                 )
             else:
                 new_values[name] = value
 
             if target:
-                inner, is_opt = unwrap_optional(current_type)
-                allow_inner = is_opt and bool(self.enclosing_type_tag(target))
-                if new_values[name] not in (current_type, inner if allow_inner else ()):
+                if current_type != new_values[name]:
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"

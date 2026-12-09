@@ -17,6 +17,7 @@ import json
 from typing import Literal, Union
 
 import pytest
+from pydantic import Field
 
 import datachain as dc
 from datachain import C, func
@@ -638,39 +639,44 @@ def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(test_se
             op()
 
 
-def test_mutate_on_an_arm_column(test_session):
-    chain = dc.read_values(
-        id=[1, 2], v=[1, "a"], output={"id": int, "v": int | str}, session=test_session
-    )
-    rows = chain.mutate(v__int=C("v.int") + 1).order_by("id").to_records()
-    assert [r["v__int"] for r in rows] == [2, None]
-    assert chain.mutate(x=C("v.int")).schema["x"] == int | None
-    assert chain.mutate(v__str=func.string.replace("v.str", "a", "A")).order_by(
-        "id"
-    ).to_values("v") == [1, "A"]
-
-
-def test_mutate_union_arm_leaves_other_arms(test_session):
+def test_mutate_union_arms(test_session):
     chain = dc.read_values(
         id=[1, 2, 3],
         v=[1, "a", None],
         output={"id": int, "v": int | str | None},
         session=test_session,
-    ).mutate(v__int=5)
-    assert chain.order_by("id").to_values("v") == [5, "a", None]
-    assert chain.order_by("id").to_values("v.int") == [5, None, None]
-    assert chain.filter(C("v.int") == 5).count() == 1
+    )
+    assert chain.mutate(x=C("v.int")).schema["x"] == int | None
+    updated = chain.mutate(
+        v__int=C("v.int") + 4,
+        v__str=func.string.replace("v.str", "a", "A"),
+    )
+    updated.save("u_mutate_arms")
+    reloaded = dc.read_dataset("u_mutate_arms", session=test_session)
+    assert reloaded.order_by("id").to_values("v") == [5, "A", None]
+    assert reloaded.order_by("id").to_values("v.int") == [5, None, None]
+    assert reloaded.filter(C("v.int") == 5).count() == 1
 
 
 def test_mutate_optional_model_leaves_none_rows(test_session):
+    class _WithTags(DataModel):
+        b: str = ""
+        tags: list[str] = Field(default_factory=list)
+
     chain = dc.read_values(
         id=[1, 2],
-        foo=[_Foo(a=1, b="old"), None],
-        output={"id": int, "foo": _Foo | None},
+        foo=[_WithTags(b="old", tags=["x"]), None],
+        new_tags=[["y"], ["z"]],
+        output={"id": int, "foo": _WithTags | None, "new_tags": list[str]},
         session=test_session,
-    ).mutate(foo__b="new")
-    assert [f and f.b for f in chain.order_by("id").to_values("foo")] == ["new", None]
-    assert chain.filter(C("foo.b") == "new").count() == 1
+    ).mutate(foo__b="new", foo__tags=C("new_tags"))
+    chain.save("u_mutate_opt_model")
+    reloaded = dc.read_dataset("u_mutate_opt_model", session=test_session)
+    assert reloaded.order_by("id").to_values("foo") == [
+        _WithTags(b="new", tags=["y"]),
+        None,
+    ]
+    assert reloaded.filter(C("foo.b") == "new").count() == 1
 
 
 def test_mutate_union_field_short_path(test_session):
@@ -707,28 +713,33 @@ def test_mutate_optional_model_expressions(test_session):
 
     chain = dc.read_values(
         id=[1, 2],
-        foo=[_Opt(a=10, b="old"), None],
-        other=[None, _Foo(a=20, b="other")],
-        output={"id": int, "foo": _Opt | None, "other": _Foo | None},
+        g=[1, 1],
+        foo=[None, _Opt(a=10, b="old", opt=99)],
+        other=[_Foo(a=20, b="other"), None],
+        output={"id": int, "g": int, "foo": _Opt | None, "other": _Foo | None},
         session=test_session,
     )
-    assert chain.mutate(foo__a=C("foo.a") + 1).order_by("id").to_values("foo.a") == [
-        11,
+    chain.mutate(
+        foo__a=C("foo.a") + 1,
+        foo__b=func.string.replace("foo.b", "o", "O"),
+    ).save("u_mutate_opt_expr")
+    reloaded = dc.read_dataset("u_mutate_opt_expr", session=test_session)
+    assert reloaded.order_by("id").to_values("foo") == [
         None,
+        _Opt(a=11, b="Old", opt=99),
     ]
-    assert chain.mutate(foo__b=func.string.replace("foo.b", "o", "O")).order_by(
-        "id"
-    ).to_values("foo.b") == ["Old", None]
     assert chain.mutate(foo__opt=C("foo.a") + 1).order_by("id").to_values(
         "foo.opt"
-    ) == [11, None]
+    ) == [None, 11]
     assert chain.mutate(foo__opt=func.string.length("foo.b")).order_by("id").to_values(
         "foo.opt"
-    ) == [3, None]
-    w = func.window(partition_by="id", order_by="id")
-    assert chain.mutate(foo__opt=func.first("foo.a").over(w)).order_by("id").to_values(
-        "foo.opt"
-    ) == [10, None]
+    ) == [None, 3]
+    w = func.window(partition_by="g", order_by="id")
+    win = chain.mutate(foo__opt=func.first("foo.a").over(w))
+    win.save("u_mutate_opt_win")
+    assert dc.read_dataset("u_mutate_opt_win", session=test_session).order_by(
+        "id"
+    ).to_values("foo") == [None, _Opt(a=10, b="old", opt=None)]
     plain = dc.read_values(
         id=[1],
         foo=[_Opt(a=10, b="old", opt=1)],
@@ -740,6 +751,7 @@ def test_mutate_optional_model_expressions(test_session):
         lambda: chain.mutate(foo__a=C("other.a")),
         lambda: chain.mutate(foo__b=func.string.replace("other.b", "o", "O")),
         lambda: chain.mutate(foo__a=func.first("foo.a").over(w)),
+        lambda: chain.mutate(foo__opt=5),
         lambda: plain.mutate(foo__opt=5),
     ):
         with pytest.raises(ValueError, match="Altering nested column type"):
@@ -747,20 +759,35 @@ def test_mutate_optional_model_expressions(test_session):
 
 
 def test_mutate_rejects_overlapping_parent_and_field(test_session):
+    class _Outer(DataModel):
+        inner: _Foo | None = None
+
     chain = dc.read_values(
         id=[1, 2],
         v=[1, "x"],
         w=["y", 2],
-        output={"id": int, "v": int | str, "w": int | str},
+        o=[_Outer(inner=_Foo(a=1)), _Outer()],
+        u=[_Foo(a=1), _Bar(x=2.0)],
+        output={
+            "id": int,
+            "v": int | str,
+            "w": int | str,
+            "o": _Outer,
+            "u": _Foo | _Bar,
+        },
         session=test_session,
     )
     for call in (
         lambda: chain.mutate(v=C("w"), v__int=5),
         lambda: chain.mutate(v__int=5, v=C("w")),
         lambda: chain.mutate(v=10, v__int=5),
+        lambda: chain.mutate(x=C("v"), v__int=5),
+        lambda: chain.mutate(o=10, o__inner__a=5),
     ):
         with pytest.raises(DataChainColumnError, match="chain two mutate"):
             call()
+    with pytest.raises(DataChainColumnError, match="same column"):
+        chain.mutate(u__a=1, u___Foo__a=2)
     assert chain.mutate(v=C("w")).mutate(v__int=5).order_by("id").to_values("v") == [
         "y",
         5,
