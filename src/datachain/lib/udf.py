@@ -1,3 +1,4 @@
+import contextvars
 import hashlib
 import inspect
 import logging
@@ -909,7 +910,9 @@ def _threaded_map(
             releases[index] = give_back
             with lock:
                 # Skipped rows inherit the failure and release when input closes.
-                pending[index] = future = failed or pool.submit(run, row)
+                # Calls see the caller's context variables (e.g. the decimal context).
+                ctx = contextvars.copy_context()
+                pending[index] = future = failed or pool.submit(ctx.run, run, row)
             future.add_done_callback(partial(finished, index))
             del future  # keep no consumed result alive
             while len(pending) >= max_in_flight or not done.empty():

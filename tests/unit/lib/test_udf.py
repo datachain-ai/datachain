@@ -1,3 +1,4 @@
+import decimal
 import io
 import logging
 import pickle
@@ -928,9 +929,9 @@ def test_interrupted_submit_closes_input_before_cancelling_and_joining(
     interrupt = KeyboardInterrupt("stop map")
     submit = ThreadPoolExecutor.submit
 
-    def interrupt_submit(pool, run, row):
-        future = submit(pool, run, row)
-        if row[0] == 3:
+    def interrupt_submit(pool, *args):
+        future = submit(pool, *args)
+        if args[-1][0] == 3:
             started.wait(timeout=3)
             raise interrupt
         return future
@@ -981,6 +982,24 @@ def _apply_per_row(chain, verb, udf):
     if verb == "agg":
         kwargs = {"partition_by": "value"}
     return getattr(chain, verb)(out=udf, output=int, **kwargs)
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("verb", list(UDF_CLASSES))
+def test_threaded_calls_see_the_callers_context_variables(
+    test_session, monkeypatch, verb, threads
+):
+    monkeypatch.delenv("DATACHAIN_DISTRIBUTED", raising=False)
+
+    def body(value):
+        return len(str(decimal.Decimal(100) / 3))
+
+    chain = dc.read_values(value=list(range(4)), session=test_session)
+    chain = chain.settings(parallel=1, threads=threads)
+    with decimal.localcontext(prec=4):
+        res = _apply_per_row(chain, verb, _threaded_udf(verb, body)).to_values("out")
+    expected = [5] * 4 + ([-v for v in range(4)] if verb == "gen" else [])
+    assert sorted(res) == sorted(expected)
 
 
 @pytest.mark.parametrize("verb", list(UDF_CLASSES))

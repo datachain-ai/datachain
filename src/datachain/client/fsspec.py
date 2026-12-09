@@ -617,8 +617,8 @@ class Client(ABC):
     async def _download(self, file: "File", *, callback: "Callback" = None) -> bool:
         file = file.model_copy()
         async with self.cache._download_lock(file):
-            if path := self.cache.get_path(file):
-                if self._is_pinned(file) and 0 <= file.size != os.stat(path).st_size:
+            if (cached_size := self.cache.cached_size(file)) is not None:
+                if self._is_pinned(file) and 0 <= file.size != cached_size:
                     await self._check_unchanged(file)
                 return False
             await self._put_in_cache(file, callback=callback)
