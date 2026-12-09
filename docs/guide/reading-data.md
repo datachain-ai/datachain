@@ -86,7 +86,7 @@ All columns are read when:
 
 Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
-If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and dictionary-encoded columns). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. It doesn't apply when you pass `columns`, `output` or `column`, to files written by DataChain, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
+If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and categorical columns). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. It doesn't apply when you pass `columns`, `output` or `column`, to files written by DataChain, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 
 For `read_csv()`, `read_parquet()`, `read_lance()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 

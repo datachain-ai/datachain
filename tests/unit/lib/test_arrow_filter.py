@@ -27,3 +27,9 @@ def test_a_column_of_another_relation_is_left_to_sql():
     schema = pa.schema([pa.field("a", pa.int64(), nullable=False)])
     other = sa.select(sa.literal(2).label("a")).subquery()
     assert to_arrow_filter([other.c.a == 2], schema, {"a": int}) is None
+
+
+def test_sql_text_is_left_to_sql():
+    schema = pa.schema([pa.field("null", pa.int64())])
+    expr = sa.literal_column("null").is_(None)
+    assert to_arrow_filter([expr], schema, {"null": int | None}) is None
