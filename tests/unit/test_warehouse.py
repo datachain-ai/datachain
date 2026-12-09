@@ -1530,3 +1530,33 @@ def test_append_arrow_raises_when_writer_runs_out_of_ids(warehouse_tmpfile):
                 writer.append_arrow(pa.record_batch([[1]], names=["x"]))
     finally:
         warehouse.db.drop_table(table)
+
+
+@skip_if_not_sqlite
+def test_computed_join_keeps_a_guard_before_its_key(sqlite_db):
+    left = _table(sqlite_db, "guard_left", [{"id": 1}], sa.Column("id", sa.Integer))
+    right = _table(
+        sqlite_db,
+        "guard_right",
+        [{"txt": "garbage"}, {"txt": "[1]"}],
+        sa.Column("txt", sa.String),
+    )
+    on = sa.and_(
+        sa.func.json_valid(right.c.txt) == 1,
+        left.c.id == sa.func.json_extract(right.c.txt, "$[0]"),
+    )
+    _assert_matches_plain_join(
+        sqlite_db, left, right, on, [left.c.id, right.c.txt], inner=False
+    )
+
+
+@skip_if_not_sqlite
+def test_computed_join_evaluates_a_random_key_per_row(sqlite_db):
+    left = _table(sqlite_db, "rand_left", [{"key": 1}, {"key": 2}] * 20)
+    right = _table(sqlite_db, "rand_right", [{"key": 1}])
+    on = left.c.key == sa.func.abs(sa.func.random() % 2) + right.c.key
+    query = SQLiteWarehouse(sqlite_db).join(
+        left, right, on, inner=False, columns=[left.c.key, right.c.key]
+    )
+    sql = str(query.compile(dialect=sqlite_db.dialect))
+    assert "__dc_join_key" not in sql

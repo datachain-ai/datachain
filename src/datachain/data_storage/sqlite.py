@@ -36,6 +36,7 @@ from sqlalchemy.sql.elements import (
     TypeCoerce,
 )
 from sqlalchemy.sql.expression import cast
+from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import (
     Join,
     ScalarSelect,
@@ -352,6 +353,23 @@ def _probe_side(
     return values, replacements, key_replacements, index_terms
 
 
+# SQLite's built-in functions whose value may change from one call to the next
+_VOLATILE = {
+    "rand",  # DataChain's, compiled to random()
+    "random",
+    "randomblob",
+    "changes",
+    "total_changes",
+    "last_insert_rowid",
+}
+
+
+def _terms(onclause: "ClauseElement") -> list["ClauseElement"]:
+    if isinstance(onclause, BooleanClauseList) and onclause.operator is operators.and_:
+        return list(onclause.clauses)
+    return [onclause]
+
+
 def _join_keys(
     join: Join,
 ) -> tuple[dict["FromClause", dict], set["FromClause"]] | None:
@@ -359,12 +377,7 @@ def _join_keys(
     keys: dict[FromClause, dict] = {join.left: {}, join.right: {}}
     # A side with a stored key column gets an index lookup from SQLite itself.
     indexable: set[FromClause] = set()
-    terms = [join.onclause]
-    if (
-        isinstance(join.onclause, BooleanClauseList)
-        and join.onclause.operator is operators.and_
-    ):
-        terms = list(join.onclause.clauses)
+    terms = _terms(join.onclause)
     if len(terms) > _MAX_JOIN_TERMS:
         return None
     for term in terms:
@@ -454,7 +467,19 @@ def _probe_computed_keys(
     if join_keys is None:
         return join, {}
     keys, indexable = join_keys
-    probed = _probed_sides(join, keys, indexable, full)
+    terms = _terms(join.onclause)
+    probed = [
+        side
+        for side in _probed_sides(join, keys, indexable, full)
+        # a term on this side alone may guard which rows a key can be computed for
+        if not any(_tables(term) == {side} for term in terms)
+        and not any(
+            isinstance(node, FunctionElement)
+            and getattr(node, "name", "").lower() in _VOLATILE
+            for key in keys[side]
+            for node in iterate(key)
+        )
+    ]
     if (
         not probed
         or not _collation_free(db, join.onclause)
