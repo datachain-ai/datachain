@@ -2144,6 +2144,7 @@ class SQLJoin(Step):
     rname: str
     left_tags: tuple[tuple[str, str], ...] = ()
     right_tags: tuple[tuple[str, str], ...] = ()
+    right_column_map: tuple[tuple[str, str], ...] = ()
 
     @staticmethod
     def _split_db_name(name: str) -> tuple[str, str]:
@@ -2170,6 +2171,7 @@ class SQLJoin(Step):
             self.rname.encode("utf-8"),
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
+            repr(self.right_column_map).encode("utf-8"),
         ]
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
@@ -2273,16 +2275,18 @@ class SQLJoin(Step):
         root_mapping: dict[str, str],
         nullable: bool,
     ) -> "list[KeyedColumnElement[Any]]":
+        col_map = dict(self.right_column_map)
         mapped: list[KeyedColumnElement[Any]] = []
         for column in right_columns:
             original_name = column.name
-            column_root, column_tail = self._split_db_name(original_name)
-            mapped_root = root_mapping[column_root]
-            new_name = (
-                mapped_root
-                if not column_tail
-                else DEFAULT_DELIMITER.join([mapped_root, column_tail])
-            )
+            if (new_name := col_map.get(original_name)) is None:
+                column_root, column_tail = self._split_db_name(original_name)
+                mapped_root = root_mapping[column_root]
+                new_name = (
+                    mapped_root
+                    if not column_tail
+                    else DEFAULT_DELIMITER.join([mapped_root, column_tail])
+                )
             if nullable:
                 column = _as_nullable_scalar(column)
             if column.name != new_name:
@@ -3138,6 +3142,7 @@ class DatasetQuery:
         rname="right_",
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
+        right_column_map: tuple[tuple[str, str], ...] = (),
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3165,6 +3170,7 @@ class DatasetQuery:
                     rname,
                     left_tags,
                     right_tags,
+                    right_column_map,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,

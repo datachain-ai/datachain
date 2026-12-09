@@ -3,7 +3,7 @@ import hashlib
 import os
 import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import cloudpickle
 from pydantic import BaseModel
@@ -57,8 +57,9 @@ class _ReadJson(Generator):
         used = {n.lower() for n in names}
 
         def is_used(field: str) -> bool:
-            name = f"{column}__{field}".lower()
-            return any(u == name or u.startswith(f"{name}__") for u in used)
+            assert self.output is not None
+            cols = cast("list[str]", self.output.db_signals(name=f"{column}.{field}"))
+            return any(c.lower() in used for c in cols)
 
         fields = model.model_fields
         kept = [f for f in fields if is_used(f)] or list(fields)[:1]

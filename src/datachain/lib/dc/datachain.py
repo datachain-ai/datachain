@@ -96,7 +96,7 @@ from datachain.query.dataset import (
     RegenerateSystemColumns,
     UnionSchemaMismatchError,
 )
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import (
@@ -448,14 +448,13 @@ class DataChain:
             f"e.g. `{example}`"
         )
 
-    @staticmethod
     def _signal_names(
-        names: Sequence[object], method: str, *, named_expressions: bool = False
+        self, names: Sequence[object], method: str, *, named_expressions: bool = False
     ) -> tuple[str, ...]:
         signal_names: list[str] = []
         for name in names:
             if isinstance(name, Column):
-                signal_names.append(name.name.replace(DEFAULT_DELIMITER, "."))
+                signal_names.append(self.signals_schema.to_signal_name(name.name))
             elif isinstance(name, str):
                 signal_names.append(name)
             elif named_expressions and isinstance(name, (Func, ColumnExpr)):
@@ -2089,23 +2088,27 @@ class DataChain:
         }
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        protected: dict[str, set[str]] = {}
+        schema = self.signals_schema
+        protected: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
-                path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
+                path = schema.path_tuple(result_key)
+                protected.setdefault(path, {path}).add(schema.path_tuple(key))
         for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
-                if key == target or key.startswith(target + DEFAULT_DELIMITER):
-                    suffix = key[len(target) :]
+            target = schema.path_tuple(name)
+            value_path = (
+                schema.path_tuple(value.name) if isinstance(value, Column) else None
+            )
+            for key_path, sources in protected.items():
+                if key_path[: len(target)] == target:
+                    suffix = key_path[len(target) :]
                     unchanged = (
-                        isinstance(value, Column) and value.name + suffix in sources
+                        value_path is not None and (value_path + suffix) in sources
                     )
-                elif target.startswith(key + DEFAULT_DELIMITER):
-                    suffix = target[len(key) :]
-                    unchanged = isinstance(value, Column) and any(
-                        value.name == source + suffix for source in sources
+                elif target[: len(key_path)] == key_path:
+                    suffix = target[len(key_path) :]
+                    unchanged = value_path is not None and any(
+                        value_path == source + suffix for source in sources
                     )
                 else:
                     continue
@@ -2503,6 +2506,9 @@ class DataChain:
                 if ModelStore.is_pydantic(v)
             )
 
+        right_column_map = signals_schema.merge_right_column_map(
+            right_signals_schema, rname, include_model_tags=not inner
+        )
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
@@ -2511,6 +2517,7 @@ class DataChain:
             rname,
             left_tags=_model_tags(signals_schema) if full else (),
             right_tags=_model_tags(right_signals_schema) if not inner else (),
+            right_column_map=right_column_map,
         )
         query.feature_schema = None
         ds = self._evolve(query=query)
