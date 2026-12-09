@@ -2125,7 +2125,6 @@ class DataChain:
         return resolved_kwargs
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        targets = [(ColumnMeta.to_db_name(k), v) for k, v in kwargs.items()]
         protected: dict[str, set[str]] = {}
         for on, result_on, src_schema in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
@@ -2136,14 +2135,7 @@ class DataChain:
                 elif not self.signals_schema.db_signals(name=result_key):
                     # the source key is read-only until the result key exists
                     protected[path].add(source)
-                    copied = any(
-                        isinstance(val, Column)
-                        and (path == tgt or path.startswith(tgt + DEFAULT_DELIMITER))
-                        and val.name + path[len(tgt) :] == source
-                        for tgt, val in targets
-                    )
-                    if not copied:
-                        protected.setdefault(source, {source})
+                    protected.setdefault(source, {source})
         for name, value in kwargs.items():
             target = ColumnMeta.to_db_name(name)
             for key, sources in protected.items():

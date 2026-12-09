@@ -1373,10 +1373,8 @@ def test_delta_allows_changing_a_source_field_after_preserving_its_key(test_sess
     )
     assert result.to_list("source_path", "file.path") == [("a", "out/a")]
 
-    single = chain.mutate(source_path=C("file.path"), file__path="out/a").save(
-        "renamed_single"
-    )
-    assert single.to_list("source_path", "file.path") == [("a", "out/a")]
+    with pytest.raises(DataChainParamsError, match="change delta key 'file__path'"):
+        chain.mutate(source_path=C("file.path"), file__path="out/a")
 
 
 def test_delta_allows_changing_a_model_key_after_copying_it(test_session):
@@ -1400,18 +1398,14 @@ def test_delta_allows_changing_a_model_key_after_copying_it(test_session):
         (DeltaKey(a=1, b="x"), DeltaKey(a=2, b="y"))
     ]
 
-    single = (
+    with pytest.raises(DataChainParamsError, match="change delta key 'key'"):
         dc.read_dataset(
             "model_key_source",
             delta=True,
             delta_on="key.a",
             delta_result_on="result_key.a",
             session=test_session,
-        )
-        .mutate(result_key=C("key"), key=C("out"))
-        .save("model_key_single")
-    )
-    assert single.to_list("result_key.a", "key.a") == [(1, 2)]
+        ).mutate(result_key=C("key"), key=C("out"))
 
 
 @pytest.mark.parametrize(
