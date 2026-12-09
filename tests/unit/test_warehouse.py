@@ -1663,3 +1663,55 @@ def test_computed_join_finds_collation_of_a_table_named_in_another_case(sqlite_d
     _assert_matches_plain_join(
         sqlite_db, left, right, on, [left.c.k, right.c.k.label("right_k")], False
     )
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("where", ["other_operand", "subquery_column"])
+def test_computed_join_evaluates_a_nondeterministic_function_anywhere_per_row(
+    sqlite_db, where
+):
+    sqlite_db.db.create_function("flip", 1, lambda x: x)  # not deterministic
+    left = _table(sqlite_db, f"flip_left_{where}", [{"key": 1}, {"key": 2}])
+    right = _table(sqlite_db, f"flip_right_{where}", [{"key": 1}])
+    if where == "other_operand":
+        on = sa.func.flip(left.c.key, type_=sa.Integer) == right.c.key + 0
+    else:
+        right = sa.select(
+            sa.func.flip(right.c.key, type_=sa.Integer).label("key")
+        ).subquery()
+        on = left.c.key == right.c.key + 0
+    query = SQLiteWarehouse(sqlite_db).join(
+        left, right, on, inner=False, columns=[left.c.key, right.c.key]
+    )
+    assert "__dc_join_key" not in str(query.compile(dialect=sqlite_db.dialect))
+
+
+@skip_if_not_sqlite
+def test_computed_join_keeps_a_guard_on_both_sides(sqlite_db):
+    left = _table(sqlite_db, "mixed_guard_left", [{"key": 1}])
+    right = _table(
+        sqlite_db,
+        "mixed_guard_right",
+        [{"start": 0, "doc": "[1]"}, {"start": 2, "doc": "garbage"}],
+        sa.Column("start", sa.Integer),
+        sa.Column("doc", sa.String),
+    )
+    on = sa.and_(
+        right.c.start <= left.c.key,
+        left.c.key == sa.func.json_extract(right.c.doc, "$[0]", type_=sa.Integer),
+    )
+    _assert_matches_plain_join(
+        sqlite_db, left, right, on, [left.c.key, right.c.doc], False
+    )
+
+
+@skip_if_not_sqlite
+def test_computed_join_finds_collation_of_a_table_named_in_non_ascii(sqlite_db):
+    sqlite_db.execute_str('CREATE TABLE "ÜLEFT" (k TEXT COLLATE NOCASE)')
+    sqlite_db.execute_str("INSERT INTO \"ÜLEFT\" VALUES ('A')")
+    left = sa.table("ÜLEFT", sa.column("k", sa.String))
+    right = _table(sqlite_db, "uml_right", [{"k": "a"}], sa.Column("k", sa.String))
+    on = sa.func.lower(right.c.k, type_=sa.String) == left.c.k
+    _assert_matches_plain_join(
+        sqlite_db, left, right, on, [left.c.k, right.c.k.label("right_k")], False
+    )

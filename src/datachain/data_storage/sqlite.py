@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import sqlite3
+import string
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from decimal import Decimal
@@ -213,6 +214,13 @@ def _declares_collation(ddl: str | None) -> bool:
     return any(match.group(1) for match in _DDL_COLLATE.finditer(ddl or ""))
 
 
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _ascii_lower(name: str) -> str:
+    return name.translate(_ASCII_LOWER)
+
+
 def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bool:
     # Reflection loses a column's collation, so check the stored DDL too.
     tables: set[TableClause] = set()
@@ -234,8 +242,8 @@ def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bo
             tables.add(node.table)
         for proxy in getattr(node, "proxy_set", ()):
             pending.extend(iterate(proxy))
-    # SQLite resolves table names case-insensitively.
-    names = {table.name.lower() for table in tables}
+    # SQLite resolves table names case-insensitively, in ASCII only.
+    names = {_ascii_lower(table.name) for table in tables}
     if not names:
         return True
     placeholders = ", ".join("?" * len(names))
@@ -246,10 +254,10 @@ def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bo
         f" AND lower(name) IN ({placeholders})",
         [*names, *names],
     ).fetchall()
-    ddl = {name.lower(): sql for name, sql in rows}
+    ddl = {_ascii_lower(name): sql for name, sql in rows}
     # A lightweight table missing from the schema names a subquery alias.
     return all(
-        table.name.lower() in ddl or not isinstance(table, sqlalchemy.Table)
+        _ascii_lower(table.name) in ddl or not isinstance(table, sqlalchemy.Table)
         for table in tables
     ) and not any(_declares_collation(sql) for sql in ddl.values())
 
@@ -395,6 +403,25 @@ def _volatile_functions(db: "SQLiteDatabaseEngine") -> set[str]:
     return _VOLATILE | {name.lower() for (name,) in rows}
 
 
+def _calls(expression: "ClauseElement", functions: set[str]) -> bool:
+    """Whether the expression, or a subquery column it reads, calls one of them."""
+    seen: set[int] = set()
+    pending: list = list(iterate(expression))
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if (
+            isinstance(node, FunctionElement)
+            and getattr(node, "name", "").lower() in functions
+        ):
+            return True
+        for proxy in getattr(node, "proxy_set", ()):
+            pending.extend(iterate(proxy))
+    return False
+
+
 def _terms(onclause: "ClauseElement") -> list["ClauseElement"]:
     if isinstance(onclause, BooleanClauseList) and onclause.operator is operators.and_:
         return list(onclause.clauses)
@@ -526,19 +553,23 @@ def _probe_computed_keys(
     if join_keys is None:
         return join, {}
     keys, indexable, paired = join_keys
+    if _calls(join.onclause, _volatile_functions(db)):
+        return join, {}  # computed once, a key would not change from row to row
     terms = _terms(join.onclause)
-    volatile = _volatile_functions(db)
+
+    def guarded(side: "FromClause") -> bool:
+        # a term on this side other than its keys may guard which rows a key can
+        # be computed for
+        joins = [t for t, other in keys[side].values() if _tables(other) - {side}]
+        return any(
+            side in _tables(term) and all(term is not t for t in joins)
+            for term in terms
+        )
+
     probed = [
         side
         for side in _probed_sides(join, keys, indexable, paired, full)
-        # a term on this side alone may guard which rows a key can be computed for
-        if not any(_tables(term) == {side} for term in terms)
-        and not any(
-            isinstance(node, FunctionElement)
-            and getattr(node, "name", "").lower() in volatile
-            for key in keys[side]
-            for node in iterate(key)
-        )
+        if not guarded(side)
     ]
     needed = {
         element
