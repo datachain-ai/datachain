@@ -49,12 +49,24 @@ def _check_status_col(name: str | None, schema: SignalSchema) -> None:
 
 
 def _default_compare(
-    cols: list[str], right_cols: list[str], on: list[str], right_on: list[str]
+    left: SignalSchema, right: SignalSchema, on: list[str], right_on: list[str]
 ) -> list[str] | None:
     """Non-key columns to compare; None when the schemas differ, which makes
     every matched row modified."""
-    compare = [c for c in cols if c not in on]
-    return compare if set(compare) == set(right_cols).difference(right_on) else None
+
+    def nodes(schema: SignalSchema, keys: list[str]) -> set[str]:
+        tree = schema.get_flat_tree(include_sys=False)
+        names = {DEFAULT_DELIMITER.join(path) for path, *_ in tree}
+        # Skip keys and their parent models; the parents' other fields stay.
+        return {
+            n
+            for n in names
+            if not any(k == n or k.startswith(n + DEFAULT_DELIMITER) for k in keys)
+        }
+
+    if nodes(left, on) != nodes(right, right_on):
+        return None
+    return [c for c in cast("list[str]", left.db_signals()) if c not in on]
 
 
 def _compare(  # noqa: C901
@@ -116,7 +128,12 @@ def _compare(  # noqa: C901
         ).db_signals()  # type: ignore[assignment]
         compare = left.signals_schema.resolve(*compare).db_signals()  # type: ignore[assignment]
     else:
-        compare = right_compare = _default_compare(cols, right_cols, on, right_on)  # type: ignore[arg-type]
+        compare = right_compare = _default_compare(
+            schema,
+            right.signals_schema.clone_without_sys_signals(),
+            on,  # type: ignore[arg-type]
+            right_on,  # type: ignore[arg-type]
+        )
 
     names = {_root(c) for c in (*cols, *right_cols)}
     inner = not added and not deleted
@@ -132,7 +149,10 @@ def _compare(  # noqa: C901
         branches.append((C(right_presence).is_(None), CompareStatus.ADDED))
     dc_diff = left.merge(right, on, right_on, inner=inner, full=deleted, rname=rname)
     right_roots = generate_merge_root_mapping(
-        cols, right_cols, extract_root=_root, prefix=rname
+        left.signals_schema.clone_without_sys_signals().values,
+        list(right.signals_schema.clone_without_sys_signals().values),
+        extract_root=SignalSchema._extract_root,
+        prefix=rname,
     )
 
     def right_column(name: str) -> Column:

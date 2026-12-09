@@ -315,6 +315,16 @@ def test_merge_prefixed_root_suffix_matches_schema(test_session):
     ]
 
 
+@pytest.mark.parametrize("full", (False, True))
+def test_merge_roots_inside_rname_match_schema_after_mutate(test_session, full):
+    left = dc.read_values(i=[10], t=[100], session=test_session)
+    right = dc.read_values(i=[10, 30], t=[100, 300], session=test_session)
+    merged = left.merge(right.mutate(i=C("i") + 0), "i", full=full)
+    assert sorted(merged.to_list("i", "right_", "right__1"), key=str) == (
+        [(10, 10, 100), (None, 30, 300)] if full else [(10, 10, 100)]
+    )
+
+
 def test_merge_rename_collides_with_existing_column_matches_schema(test_session):
     class ItemFloat(DataModel):
         score: float

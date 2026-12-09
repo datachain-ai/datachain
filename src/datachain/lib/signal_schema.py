@@ -166,28 +166,21 @@ def generate_merge_root_mapping(
 ) -> dict[str, str]:
     """Compute root renames for schema merges.
 
-    Returns a mapping from each right-side root to the target root name while
-    preserving the order in which right-side roots first appear. The mapping
-    avoids collisions with roots already present on the left side and among
-    the right-side roots themselves. When a conflict is detected, the
+    Returns a mapping from each right-side root to the target root name. The
+    mapping avoids collisions with roots already present on the left side and
+    among the right-side roots themselves. When a conflict is detected, the
     ``prefix`` string is used to derive candidate root names until a unique
-    one is found.
+    one is found. Roots are assigned in sorted order, so the schema and the SQL
+    columns, which can list them in different orders, get the same names.
     """
 
     existing_roots = {extract_root(name) for name in left_names}
-
-    right_root_order: list[str] = []
-    right_roots: set[str] = set()
-    for name in right_names:
-        root = extract_root(name)
-        if root not in right_roots:
-            right_roots.add(root)
-            right_root_order.append(root)
+    right_roots = {extract_root(name) for name in right_names}
 
     used_roots = set(existing_roots)
     root_mapping: dict[str, str] = {}
 
-    for root in right_root_order:
+    for root in sorted(right_roots):
         if root not in used_roots:
             root_mapping[root] = root
             used_roots.add(root)

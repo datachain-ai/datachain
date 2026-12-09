@@ -767,3 +767,31 @@ def test_diff_renamed_key_with_same_other_columns_compares_them(test_session):
     right = dc.read_values(rid=[1, 2], x=[4, 7], session=test_session)
     diff = left.diff(right, on="id", right_on="rid", same=True, status_col="s")
     assert sorted(diff.to_list("s", "id")) == [("M", 2), ("S", 1)]
+
+
+def test_diff_mutated_key_on_right_keeps_aliases(test_session):
+    left = dc.read_values(i=[10], t=[100], session=test_session)
+    right = dc.read_values(i=[10, 30], t=[100, 300], session=test_session)
+    diff = left.diff(right.mutate(i=dc.C("i") + 0), on="i", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "i")) == [("D", 30), ("S", 10)]
+
+
+class Marker(dc.DataModel):
+    pass
+
+
+def test_diff_fieldless_signal_rename_marks_matched_rows_modified(test_session):
+    left = dc.read_values(id=[1], passed=[Marker()], session=test_session)
+    right = dc.read_values(id=[1], failed=[Marker()], session=test_session)
+    assert left.diff(right, on="id", status_col="s").to_list("s", "id") == [("M", 1)]
+
+
+def test_diff_on_renamed_model_key_compares_remaining_columns(test_session):
+    left = dc.read_values(
+        key=[DiffKey(a=1, b="1"), DiffKey(a=2, b="2")], x=[1, 2], session=test_session
+    )
+    right = dc.read_values(
+        other=[DiffKey(a=1, b="1"), DiffKey(a=2, b="2")], x=[1, 3], session=test_session
+    )
+    diff = left.diff(right, on="key", right_on="other", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "x")) == [("M", 2), ("S", 1)]
