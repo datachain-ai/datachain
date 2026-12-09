@@ -273,6 +273,9 @@ def _split_page(body: bytes, versions: bool) -> tuple[list[Element], str, list] 
 
 # While ClientS3._list_page waits for a page, the source its rows are listed from
 _ROWS_OF: ContextVar[str | None] = ContextVar("_ROWS_OF", default=None)
+# While set, a GetObject asks for no checksum of its response: botocore can't parse
+# an error response that carries the checksum headers it was asked for
+_NO_CHECKSUM: ContextVar[bool] = ContextVar("_NO_CHECKSUM", default=False)
 
 
 def _decode_url(text: str) -> str:
@@ -351,6 +354,11 @@ def _handle_200_error(operation_model, response_dict, **kwargs) -> None:
         handlers._handle_200_error(operation_model, response_dict, **kwargs)
 
 
+def _no_checksum_mode(params, model, **kwargs) -> None:
+    if _NO_CHECKSUM.get() and model.name == "GetObject":
+        params.pop("ChecksumMode", None)
+
+
 class _ListingSession(AioSession):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -359,6 +367,8 @@ class _ListingSession(AioSession):
         self.register_component("response_parser_factory", factory)
         self.unregister("before-parse.s3.*", handlers._handle_200_error)
         self.register("before-parse.s3.*", _handle_200_error)
+        # after the builtin handler of this event that sets ``ChecksumMode``
+        self.register("before-parameter-build", _no_checksum_mode)
 
 
 class _S3FileSystem(S3FileSystem):
@@ -591,6 +601,8 @@ class ClientS3(RangeListedClient):
             return None
         if file.version and not fs.version_aware:
             return None
+        if not isinstance(fs.session, _ListingSession | None):  # one of the caller's
+            return None
         bucket, key, version = fs.split_path(file.get_fs_path())
         version = _coalesce_version_id(file.version or None, version)
         # the listed etag checks the responses for a file not pinned when opened
@@ -610,9 +622,13 @@ class ClientS3(RangeListedClient):
                     )
                     self._read_on_from(file, sized, found)
                     return b""
-                resp = await fs._call_s3(
-                    "get_object", Bucket=bucket, Key=key, **request(), **span
-                )
+                no_checksum = _NO_CHECKSUM.set(True)
+                try:
+                    resp = await fs._call_s3(
+                        "get_object", Bucket=bucket, Key=key, **request(), **span
+                    )
+                finally:
+                    _NO_CHECKSUM.reset(no_checksum)
                 read: Callable[[], Awaitable[bytes]] = resp["Body"].read
                 found = resp.get("VersionId")
                 try:

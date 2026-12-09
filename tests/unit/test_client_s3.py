@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import botocore.session
 import pytest
 from aiobotocore.awsrequest import AioAWSResponse
+from aiobotocore.session import AioSession
 from botocore.exceptions import ClientError
 from botocore.utils import parse_timestamp
 from fsspec.asyn import get_loop, sync
@@ -895,6 +896,13 @@ _SIZED = {"sized": True}
         (("v1", ""), (0, None), 200, None, "", b"meow", {}, _UNEXPECTED),
         (("v1", ""), (0, 2), 206, "bytes 0-1/4", "2, 2", b"me", {}, _UNEXPECTED),
         (("v1", ""), (2, 4), 206, "bytes 2-0/1", None, b"", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/2", 0, b"", {}, _CHANGED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/2", None, b"", {}, _CHANGED),
+        (("v1", ""), (0, 2), 206, "bytes 0--1/0", 0, b"", {}, _CHANGED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/2", 1, b"o", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/4", 0, b"", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 1-0/1", 0, b"", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0--2/0", 0, b"", {}, _UNEXPECTED),
     ],
 )
 def test_checked_body_is_the_bytes_asked_for_or_an_error_before_a_wrong_body_is_read(
@@ -947,3 +955,117 @@ def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(
     file = File(source="s3://bucket", path="cat", size=4, etag="e")
 
     assert client.read_checked(file, 3) is None
+
+
+_PRECONDITION_FAILED = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>PreconditionFailed</Code>'
+    b"<Message>At least one of the preconditions you specified did not hold."
+    b"</Message></Error>"
+)
+_INVALID_RANGE = b"<Error><Code>InvalidRange</Code><Message>No.</Message></Error>"
+
+
+@pytest.fixture
+def s3_answers(tmp_path):
+    """An S3 endpoint that answers each GET with ``answer`` and keeps its headers."""
+    state: dict = {"answer": (200, {}, b""), "requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.do_GET(send_body=False)
+
+        def do_GET(self, send_body=True):
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            state["requests"].append({"method": self.command, **headers})
+            status, headers, body = state["answer"]
+            self.send_response(status)
+            for name, value in {"Content-Length": len(body), **headers}.items():
+                self.send_header(name, str(value))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    config = {
+        "key": "k",
+        "secret": "s",
+        "client_kwargs": {
+            "endpoint_url": f"http://127.0.0.1:{server.server_port}",
+            "region_name": "us-east-1",
+        },
+        "config_kwargs": {"retries": {"mode": "legacy", "max_attempts": 1}},
+        "skip_instance_cache": True,
+    }
+    state["config"] = config
+    state["cache"] = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    state["client"] = ClientS3("bucket", config, state["cache"])
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize(
+    "length,status,headers,body",
+    [
+        (-1, 412, {"ETag": '"other"'}, _PRECONDITION_FAILED),
+        (2, 412, {"ETag": '"other"'}, _PRECONDITION_FAILED),
+        (2, 416, {"Content-Range": "bytes */0"}, _INVALID_RANGE),
+    ],
+)
+def test_checked_read_of_a_changed_file_is_the_changed_error_despite_checksums(
+    s3_answers, length, status, headers, body
+):
+    checksums = {
+        "X-Amz-Checksum-Crc32": "ihBq/g==",
+        "X-Amz-Checksum-Type": "FULL_OBJECT",
+    }
+    s3_answers["answer"] = (status, headers | checksums, body)
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    with pytest.raises(FileNotFoundError, match="bucket/cat changed on the source"):
+        s3_answers["client"].read_checked(file, length)
+    assert "x-amz-checksum-mode" not in s3_answers["requests"][-1]
+
+
+def test_only_checked_reads_leave_out_the_checksum_mode(s3_answers):
+    client = s3_answers["client"]
+    s3_answers["answer"] = (200, {"ETag": '"e"'}, b"meow")
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) == b"meow"
+    assert client.fs.cat_file("bucket/cat") == b"meow"
+    checked, *_, native = s3_answers["requests"]
+    assert native["method"] == checked["method"] == "GET"
+    assert "x-amz-checksum-mode" not in checked
+    assert checked["if-match"] == '"e"'
+    assert native["x-amz-checksum-mode"] == "ENABLED"
+
+
+def test_checked_read_leaves_a_session_of_its_caller_to_the_stream(s3_answers):
+    config = s3_answers["config"] | {"session": AioSession()}
+    client = ClientS3("bucket", config, s3_answers["cache"])
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) is None
+    assert s3_answers["requests"] == []
+
+
+@pytest.mark.parametrize(
+    "real_size,content_range", [(0, "bytes 0--1/0"), (2, "bytes 2-1/2")]
+)
+def test_checked_stream_past_the_end_of_a_shorter_file_is_the_changed_error(
+    s3_answers, real_size, content_range
+):
+    s3_answers["answer"] = (206, {"ETag": '"e"', "Content-Range": content_range}, b"")
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+    stream = s3_answers["client"]._checked_file(file, "none", loc=real_size)
+
+    with pytest.raises(
+        FileNotFoundError, match=f"size was 4, now (at most )?{real_size}\\)"
+    ):
+        stream.read(2)
+    assert s3_answers["requests"][-1]["range"] == f"bytes={real_size}-{real_size + 1}"

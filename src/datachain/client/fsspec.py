@@ -51,7 +51,7 @@ DELIMITER = "/"  # Path delimiter.
 
 DATA_SOURCE_URI_PATTERN = re.compile(r"^[\w]+:\/\/.*$")
 CLOUD_STORAGE_PROTOCOLS = {"s3", "gs", "az", "hf"}
-_CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-(-?\d+)/(\d+)")
 # the fsspec caches that keep no bytes of a fetch that failed
 _CHECKED_CACHES = {"none", "readahead", "adaptive"}
 
@@ -629,6 +629,9 @@ class Client(ABC):
         if status == 206 and span and end is not None:
             first, last, size = map(int, span.groups())
             expected = last + 1 - first
+            # an empty 206 of a store that sends no 416 for a range past the end
+            if first == start >= size and expected == 0 and declared in (None, 0):
+                raise self._past_the_end(file, start)
             valid = (
                 first == start <= last
                 and last + 1 == min(end, size)
