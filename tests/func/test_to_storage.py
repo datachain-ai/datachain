@@ -805,3 +805,44 @@ def test_to_storage_nested_union_roundtrip_and_signal_errors(test_session, tmp_p
         "a.bin": b"img",
         "b.mp4": b"vid",
     }
+
+    # Nested Column ref, Optional[Model] wrapping plain File, and omitted union arm.
+    reloaded.to_storage(
+        tmp_path / "nested_col", signal=dc.C("outer.media"), placement="filename"
+    )
+    assert {p.name: p.read_bytes() for p in (tmp_path / "nested_col").iterdir()} == {
+        "a.bin": b"img",
+        "b.mp4": b"vid",
+    }
+
+    mixed = dc.read_values(
+        v=[img, VideoFragment(video=vid, start=0, end=1)],
+        frag=[VideoFragment(video=vid, start=0, end=1), None],
+        output={"v": ImageFile | VideoFragment, "frag": VideoFragment | None},
+        session=test_session,
+    )
+    mixed.to_storage(tmp_path / "omitted_arm", signal="v.video", placement="filename")
+    assert [p.name for p in (tmp_path / "omitted_arm").iterdir()] == ["b.mp4"]
+    mixed.to_storage(tmp_path / "opt_plain", signal="frag.video", placement="filename")
+    assert [p.name for p in (tmp_path / "opt_plain").iterdir()] == ["b.mp4"]
+
+    # Silent no-ops for all-None File | None and absent arm in File | File.
+    dc.read_values(
+        file=[None], output={"file": File | None}, session=test_session
+    ).to_storage(tmp_path / "all_none_opt", placement="filename")
+    assert not (tmp_path / "all_none_opt").exists()
+
+    dc.read_values(
+        media=[img], output={"media": ImageFile | VideoFile}, session=test_session
+    ).to_storage(
+        tmp_path / "absent_arm", signal="media.VideoFile", placement="filename"
+    )
+    assert not (tmp_path / "absent_arm").exists()
+
+    class DocFile(File):
+        thumbnail: ImageFile
+
+    no_files = dc.read_values(v=[1], output={"v": DocFile | int}, session=test_session)
+    with pytest.raises(DataChainParamsError, match="contains no files") as exc_info:
+        no_files.to_storage(tmp_path / "doc_empty", signal="v")
+    assert "thumbnail" not in str(exc_info.value)

@@ -3518,7 +3518,8 @@ class DataChain:
 
         Args:
             output: Path to the target directory for exporting files.
-            signal: Name of the signal to export files from.
+            signal: Name or plain ``Column`` (``C("...")``) reference of the signal
+                to export files from.
             placement: The method to use for naming exported files.
                 The possible values are: "filename", "etag", "fullpath",
                 "filepath", and "checksum".
@@ -3560,11 +3561,16 @@ class DataChain:
         arms = list(layout.arms) if layout is not None else [anno]
         file_types = [a for a in arms if inspect.isclass(a) and issubclass(a, File)]
 
-        def _suggestions(exclude: Sequence[str] | set[str] = ()) -> str:
+        def _suggestions(
+            exclude: Sequence[str] | set[str] = (),
+            exclude_prefixes: Sequence[str] = (),
+        ) -> str:
             candidates: list[str] = []
             prefix = f"{resolved_signal}."
             for candidate in schema.get_signals(File):
-                if not candidate.startswith(prefix):
+                if not candidate.startswith(prefix) or any(
+                    candidate.startswith(f"{p}.") for p in exclude_prefixes
+                ):
                     continue
                 # Collapse a direct arm of a File union (m.media.ImageFile -> m.media)
                 # while keeping Files nested inside non-File union arms.
@@ -3605,7 +3611,9 @@ class DataChain:
                 len(file_types) < len(arms)
                 and chain._query.filter(schema.present(resolved_signal)).count()
             ):
-                hint = _suggestions(exclude={resolved_signal, *file_signals})
+                hint = _suggestions(
+                    exclude={resolved_signal}, exclude_prefixes=file_signals
+                )
                 raise DataChainParamsError(
                     f"to_storage(): '{signal_name}' contains no files{hint}"
                 )
