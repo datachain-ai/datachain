@@ -273,9 +273,12 @@ def _split_page(body: bytes, versions: bool) -> tuple[list[Element], str, list] 
 
 # While ClientS3._list_page waits for a page, the source its rows are listed from
 _ROWS_OF: ContextVar[str | None] = ContextVar("_ROWS_OF", default=None)
-# While set, a GetObject asks for no checksum of its response: botocore can't parse
-# an error response that carries the checksum headers it was asked for
-_NO_CHECKSUM: ContextVar[bool] = ContextVar("_NO_CHECKSUM", default=False)
+# The object whose GetObject asks for no checksum of its response while it is set:
+# botocore can't parse an error response that carries the checksum headers it
+# was asked for
+_NO_CHECKSUM: ContextVar[dict[str, str] | None] = ContextVar(
+    "_NO_CHECKSUM", default=None
+)
 
 
 def _decode_url(text: str) -> str:
@@ -355,8 +358,8 @@ def _handle_200_error(operation_model, response_dict, **kwargs) -> None:
 
 
 def _no_checksum_mode(params, model, **kwargs) -> None:
-    if _NO_CHECKSUM.get() and model.name == "GetObject":
-        _NO_CHECKSUM.set(False)  # for this request only, not tasks it starts
+    checked = _NO_CHECKSUM.get()
+    if checked and model.name == "GetObject" and checked.items() <= params.items():
         params.pop("ChecksumMode", None)
 
 
@@ -623,12 +626,15 @@ class ClientS3(RangeListedClient):
                     )
                     self._read_on_from(file, sized, found)
                     return b""
-                no_checksum = _NO_CHECKSUM.set(True)
+                # every attempt of this call, and no request after it
+                checked = {"Bucket": bucket, "Key": key}
+                no_checksum = _NO_CHECKSUM.set(checked)
                 try:
                     resp = await fs._call_s3(
                         "get_object", Bucket=bucket, Key=key, **request(), **span
                     )
                 finally:
+                    checked.clear()  # also for the tasks the call started
                     _NO_CHECKSUM.reset(no_checksum)
                 read: Callable[[], Awaitable[bytes]] = resp["Body"].read
                 found = resp.get("VersionId")

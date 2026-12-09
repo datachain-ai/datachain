@@ -176,6 +176,12 @@ class TarVFile(VFile):
         if block_size is None:
             block_size = min(size, TAR_READ_BLOCK_SIZE)
         fd = client.open_object(tar_file, use_cache=True, block_size=block_size)
+        if not size:
+            try:
+                fd.read(0)  # checks the archive, which no read of the slice does
+            except BaseException:
+                fd.close()
+                raise
         return fileslice.FileSlice(fd, offset, size, file.name)
 
     @classmethod

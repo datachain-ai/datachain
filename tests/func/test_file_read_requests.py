@@ -1,6 +1,7 @@
 import io
 import pickle
 import random
+import tarfile
 import threading
 from datetime import UTC, datetime
 
@@ -15,6 +16,7 @@ from s3fs import S3FileSystem
 
 from datachain.lib.dc import lerobot
 from datachain.lib.file import File
+from datachain.lib.tar import process_tar
 
 TREE = {"cat": "meow", "empty": "", "dogs": {"dog1": "woof"}}
 BLOCK = 16 * 1024
@@ -985,3 +987,31 @@ def test_read_reads_the_file_it_was_asked_for(
     monkeypatch.setattr(type(client), "_read_checked", change_then_read)
 
     assert file.read_bytes(2) == b"me"
+
+
+def _tar(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+@both
+@pytest.mark.parametrize("pinned", [True, False])
+def test_read_of_an_empty_tar_member_checks_its_archive(
+    cloud_type, version_aware, cloud_test_catalog, client, listed, pinned
+):
+    archive = listed("a.tar", data=_tar({"_SUCCESS": b"", "x": b"x"}), pinned=pinned)
+    members = {member.name: member for member in process_tar(archive)}
+    for member in members.values():
+        member._set_stream(cloud_test_catalog.catalog, caching_enabled=False)
+    client.fs.pipe_file(client.get_uri("a.tar"), _tar({"x": b"y"}))
+
+    if pinned and version_aware:
+        assert members["_SUCCESS"].read() == b""
+        return
+    with pytest.raises(FileNotFoundError, match=r"a\.tar"):
+        members["_SUCCESS"].read()

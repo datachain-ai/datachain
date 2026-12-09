@@ -4,6 +4,7 @@ import inspect
 import pickle
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import botocore.session
@@ -973,12 +974,13 @@ _PRECONDITION_FAILED = (
     b"</Message></Error>"
 )
 _INVALID_RANGE = b"<Error><Code>InvalidRange</Code><Message>No.</Message></Error>"
+_SLOW_DOWN = b"<Error><Code>SlowDown</Code><Message>Slow down.</Message></Error>"
 
 
 @pytest.fixture
 def s3_answers(tmp_path):
     """An S3 endpoint that answers each GET with ``answer`` and keeps its headers."""
-    state: dict = {"answer": (200, {}, b""), "requests": []}
+    state: dict = {"answer": (200, {}, b""), "answers": [], "requests": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_HEAD(self):
@@ -987,7 +989,8 @@ def s3_answers(tmp_path):
         def do_GET(self, send_body=True):
             headers = {k.lower(): v for k, v in self.headers.items()}
             state["requests"].append({"method": self.command, **headers})
-            status, headers, body = state["answer"]
+            answers = state["answers"]
+            status, headers, body = answers.pop(0) if answers else state["answer"]
             self.send_response(status)
             for name, value in {"Content-Length": len(body), **headers}.items():
                 self.send_header(name, str(value))
@@ -1007,7 +1010,7 @@ def s3_answers(tmp_path):
             "endpoint_url": f"http://127.0.0.1:{server.server_port}",
             "region_name": "us-east-1",
         },
-        "config_kwargs": {"retries": {"mode": "legacy", "max_attempts": 1}},
+        "config_kwargs": {"retries": {"mode": "legacy", "total_max_attempts": 1}},
         "skip_instance_cache": True,
     }
     state["config"] = config
@@ -1092,20 +1095,47 @@ def test_checked_read_of_a_pinned_file_takes_no_weak_etag_for_its_version(s3_ans
     assert s3_answers["requests"][-1]["method"] == "GET"
 
 
-def test_checked_read_asks_for_no_checksum_only_in_its_own_request(
-    s3_answers, monkeypatch
-):
+def test_checked_read_asks_for_no_checksum_only_in_its_own_request(s3_answers):
+    s3_answers["answers"] = [(503, {}, _SLOW_DOWN)]
     s3_answers["answer"] = (200, {"ETag": '"e"'}, b"meow")
     client = s3_answers["client"]
-    seen = []
+    contexts = []
 
     def before_send(**kwargs):
-        seen.append(contextvars.copy_context()[s3_mod._NO_CHECKSUM])
+        contexts.append(contextvars.copy_context())
 
     client.fs.connect()
     client.fs.s3.meta.events.register("before-send.s3.GetObject", before_send)
     file = File(source="s3://bucket", path="cat", size=4, etag="e")
 
     assert client.read_checked(file) == b"meow"
-    assert seen == [False]
-    assert "x-amz-checksum-mode" not in s3_answers["requests"][-1]
+    assert all("x-amz-checksum-mode" not in r for r in s3_answers["requests"])
+    # a task the request started, sending after it
+    assert contexts[-1].run(client.fs.cat_file, "bucket/cat") == b"meow"
+    assert s3_answers["requests"][-1]["x-amz-checksum-mode"] == "ENABLED"
+
+
+def test_checked_read_asks_for_no_checksum_only_for_its_object():
+    def mode(key):
+        params = {"Bucket": "bucket", "Key": key, "ChecksumMode": "ENABLED"}
+        s3_mod._no_checksum_mode(params, SimpleNamespace(name="GetObject"))
+        return params.get("ChecksumMode")
+
+    checked = s3_mod._NO_CHECKSUM.set({"Bucket": "bucket", "Key": "cat"})
+    try:
+        assert (mode("cat"), mode("dog")) == (None, "ENABLED")
+    finally:
+        s3_mod._NO_CHECKSUM.reset(checked)
+    assert mode("cat") == "ENABLED"
+
+
+def test_checked_read_retried_by_s3fs_asks_for_no_checksum_again(s3_answers):
+    checksums = {"X-Amz-Checksum-Crc32": "ihBq/g==", "ETag": '"other"'}
+    s3_answers["answers"] = [(503, {}, _SLOW_DOWN)]
+    s3_answers["answer"] = (412, checksums, _PRECONDITION_FAILED)
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    with pytest.raises(FileNotFoundError, match="bucket/cat changed on the source"):
+        s3_answers["client"].read_checked(file)
+    assert len(s3_answers["requests"]) == 2
+    assert all("x-amz-checksum-mode" not in r for r in s3_answers["requests"])
