@@ -1365,6 +1365,33 @@ def test_studio_rm_dataset(studio_token):
         }
 
 
+@pytest.mark.parametrize(
+    "status, label",
+    [("FAILED", "Error"), ("CANCELED", "Error"), ("COMPLETED", "Note")],
+    ids=["failed", "canceled", "completed"],
+)
+def test_studio_pipeline_status_labels_the_message_by_status(
+    capsys, studio_token, status, label
+):
+    with requests_mock.mock() as m:
+        m.get(
+            re.compile(rf"^{re.escape(STUDIO_URL)}/api/datachain/pipeline/status"),
+            json={
+                "name": "nightly",
+                "status": status,
+                "completed": 1,
+                "total": 2,
+                "error_message": "Skipped by ingest.py: No new data",
+                "job_runs": [],
+            },
+        )
+
+        assert main(["pipeline", "status", "nightly"]) == 0
+
+    out = capsys.readouterr().out
+    assert f"{label}: Skipped by ingest.py: No new data" in out
+
+
 def test_studio_list_jobs(capsys, studio_token):
     with requests_mock.mock() as m:
         m.get(

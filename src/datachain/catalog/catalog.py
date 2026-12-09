@@ -87,6 +87,8 @@ INDEX_INTERNAL_ERROR_MESSAGE = "Internal error on indexing"
 QUERY_SCRIPT_CANCELED_EXIT_CODE = 11
 # exit code we use if the job is already in a terminal state (failed/canceled elsewhere)
 QUERY_SCRIPT_ABORTED_EXIT_CODE = 12
+# exit code we use if the query script skipped its execution (see skip_execution)
+QUERY_SCRIPT_SKIPPED_EXIT_CODE = 99
 QUERY_SCRIPT_SIGTERM_EXIT_CODE = -15  # if query script was terminated by SIGTERM
 
 # dataset pull

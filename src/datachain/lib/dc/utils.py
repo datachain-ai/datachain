@@ -1,10 +1,12 @@
 from collections.abc import Sequence
 from functools import wraps
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
 import sqlalchemy
 from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
+
+from datachain.error import DataChainSkipException
 
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
 from datachain.func import base
@@ -35,6 +37,15 @@ def is_studio() -> bool:
 def is_local() -> bool:
     """Check if the runtime environment is local (not Studio)."""
     return not is_studio()
+
+
+def skip_execution(reason: str) -> NoReturn:
+    """End a Studio job early as complete and skip the pipeline jobs that depend on it.
+
+    Args:
+        reason: Why the job has nothing to do, shown on the job and its run.
+    """
+    raise DataChainSkipException(reason)
 
 
 def resolve_columns(

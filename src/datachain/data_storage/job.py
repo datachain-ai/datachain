@@ -15,10 +15,11 @@ class JobStatus(int, Enum):
     CANCELING_SCHEDULED = 9
     TASK = 11
     PENDING = 13
+    SKIPPED = 14
 
     @classmethod
     def finished(cls) -> tuple[int, ...]:
-        return cls.COMPLETE, cls.FAILED, cls.CANCELED, cls.TASK
+        return cls.COMPLETE, cls.FAILED, cls.CANCELED, cls.SKIPPED, cls.TASK
 
 
 class JobQueryType(int, Enum):

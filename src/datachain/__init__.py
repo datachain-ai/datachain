@@ -7,6 +7,7 @@ from datachain.lazy import lazy_exports
 if TYPE_CHECKING:
     from datachain import func, llm
     from datachain.client import BucketStatus, bucket_status
+    from datachain.error import DataChainSkipException
     from datachain.lib.data_model import DataModel, DataType, is_chain_type
     from datachain.lib.dataset_description import DatasetDescription
     from datachain.lib.dc import (
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
         read_values,
         read_webdataset,
         read_zarr,
+        skip_execution,
     )
 
     # Also submodule names in `datachain.lib.dc`; mypy binds the module otherwise.
@@ -86,6 +88,7 @@ _LAZY = {
     "DataChain": "datachain.lib.dc:DataChain",
     "DataChainError": "datachain.lib.utils:DataChainError",
     "DataChainSchema": "datachain.lib.dc:DataChainSchema",
+    "DataChainSkipException": "datachain.error:DataChainSkipException",
     "DataModel": "datachain.lib.data_model:DataModel",
     "DataType": "datachain.lib.data_model:DataType",
     "DatasetDescription": "datachain.lib.dataset_description:DatasetDescription",
@@ -138,6 +141,7 @@ _LAZY = {
     "read_values": "datachain.lib.dc:read_values",
     "read_webdataset": "datachain.lib.dc:read_webdataset",
     "read_zarr": "datachain.lib.dc:read_zarr",
+    "skip_execution": "datachain.lib.dc:skip_execution",
 }
 
 __all__ = [
@@ -155,6 +159,7 @@ __all__ = [
     "DataChain",
     "DataChainError",
     "DataChainSchema",
+    "DataChainSkipException",
     "DataModel",
     "DataType",
     "DatasetDescription",
@@ -207,6 +212,7 @@ __all__ = [
     "read_values",
     "read_webdataset",
     "read_zarr",
+    "skip_execution",
 ]
 
 
