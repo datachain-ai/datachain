@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote
 
 import pytest
 from fsspec.asyn import sync
-from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.callbacks import DEFAULT_CALLBACK, Callback
 from huggingface_hub import hf_file_system
 from huggingface_hub.errors import (
     EntryNotFoundError,
@@ -1221,6 +1221,17 @@ def test_bucket_paths_resolve_without_a_revision(catalog, hub):
     assert resolved.bucket_id == "org/bucket"
 
 
+def test_bucket_download_uses_the_filesystem(catalog, hub, mocker):
+    hub.bucket["a.txt"] = b"bucket data"
+    client = HfClient("buckets", {"token": False}, catalog.cache)
+    file = File(source=client.uri, path="org/bucket/a.txt", size=11)
+    get_file = mocker.spy(client.fs, "_get_file")
+    client.put_in_cache(file, callback=Callback())
+    get_file.assert_awaited_once()
+    with client.open_object(file) as stream:
+        assert stream.read() == b"bucket data"
+
+
 def test_anon_translates_to_token_false_and_credentials_detected():
     assert HfClient.has_explicit_credentials({"token": "hf_secret"})
     assert not HfClient.has_explicit_credentials({"anon": True})
@@ -1280,6 +1291,9 @@ def test_a_branch_download_looks_up_only_its_file(client, hub, size):
     )
     file = File(source=client.uri, path="org/repo/a.txt", size=size, version="main")
     client.put_in_cache(file)
+    assert [r for r in hub.requests if _is_repo_info(r)] == [
+        "/api/datasets/org/repo/revision/main"
+    ]
     assert not [r for r in hub.requests if "/tree/" in r]
     assert client.cache.contains(file)
 
@@ -1332,11 +1346,23 @@ def test_download_missing_file_raises_file_not_found(client, hub, read):
         read(client, file)
 
 
-def test_cache_fill_of_a_branch_file_reads_past_a_stale_size(client, hub):
-    file = File(source=client.uri, path="org/repo/a.txt", size=1, version="main")
+def test_branch_download_retries_the_sha_lookup(client, hub, monkeypatch):
+    hub.refs["refs/pr/1"] = NEW
+    file = File(source=client.uri, path="org/repo/a.txt", size=6, version="refs/pr/1")
+    requests = []
+    statuses = iter([429, 503])
+    monkeypatch.setattr(time, "sleep", lambda _: None)
 
+    def throttle(request):
+        if "/revision/" in request.url.path:
+            requests.append(request.url.raw_path)
+            if status := next(statuses, None):
+                return hub.http.Response(status)
+
+    hub.intercept = throttle
     client.put_in_cache(file)
 
+    assert requests == [b"/api/datasets/org/repo/revision/refs%2Fpr%2F1?expand=sha"] * 3
     with client.open_object(file) as stream:
         assert stream.read() == b"newer!"
 
