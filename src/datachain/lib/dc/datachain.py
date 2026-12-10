@@ -46,6 +46,7 @@ from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
     TYPE_TAG_FIELD,
     DataModel,
     DataType,
@@ -3635,6 +3636,37 @@ class DataChain:
             multiple workers will draw samples with replacement.
         """
         return self._evolve(query=self._query.sample(n))
+
+    def trace(self, *uids: object, on: str = "uid") -> "DataChain":
+        """Trace matching rows back to their source files and saved dataset ancestors.
+
+        Runs with `prefetch=0` and never downloads files. Walks saved dataset
+        ancestors across all branches (including merges, unions, and `persist()`).
+        Each file found emits one row; a matched row with no files emits one row
+        with an empty `signal`. Row order is not guaranteed.
+
+        Args:
+            *uids: One or more scalar IDs to match (in the type of column `on`).
+                Output `uid` values are always converted to strings.
+            on: Column name to match against (default `"uid"`).
+
+        Returns:
+            DataChain with columns `uid`, `signal`, `uri`, `version`, `etag`,
+            `size`, `span`, and `lineage`.
+
+        Example:
+            ```py
+            dc.trace("ep-001", "ep-002").show()
+            dc.trace(42, on="episode_id").show()
+            ```
+        """
+        from .trace import trace_rows
+
+        if not uids:
+            raise ValueError("trace() requires at least one uid")
+        if any(not isinstance(uid, NULLABLE_SCALARS) for uid in uids):
+            raise ValueError("trace() requires scalar uids")
+        return trace_rows(self, on, uids)
 
     @resolve_columns
     def filter(self, *args: Any) -> "Self":

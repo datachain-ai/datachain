@@ -1802,13 +1802,15 @@ class Catalog:
         namespace_name: str | None = None,
         project_name: str | None = None,
         indirect=False,
+        *,
+        include_incomplete: bool = False,
     ) -> list[DatasetDependency | None]:
         dataset = self.get_dataset(
             name,
             namespace_name=namespace_name,
             project_name=project_name,
             versions=[version],
-            include_incomplete=False,
+            include_incomplete=include_incomplete,
         )
         dataset_version = dataset.get_version(version)
         dataset_id = dataset.id
