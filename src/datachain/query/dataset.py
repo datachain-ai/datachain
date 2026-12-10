@@ -647,7 +647,7 @@ class UDFStep(Step, ABC):
     @abstractmethod
     def create_result_query(
         self, udf_table: "Table", query: Select
-    ) -> tuple[QueryGeneratorFunc, list["sqlalchemy.Column"]]:
+    ) -> tuple[QueryGeneratorFunc, Sequence[ColumnElement]]:
         """
         Method that should return query to fetch results from udf and columns
         to select
@@ -1631,6 +1631,21 @@ class UDFStep(Step, ABC):
         )
 
 
+def _check_udf_column_conflicts(original_names: set[str], new_names: set[str]) -> None:
+    if overlap := original_names & new_names:
+        raise ValueError(
+            "Column already exists or added in the previous steps: "
+            + ", ".join(sorted(overlap))
+        )
+    existing_roots = {name.split(DEFAULT_DELIMITER, 1)[0] for name in original_names}
+    new_roots = {name.split(DEFAULT_DELIMITER, 1)[0] for name in new_names}
+    if root_conflicts := existing_roots & new_roots:
+        raise ValueError(
+            "Signals already exist in the previous steps: "
+            + ", ".join(sorted(root_conflicts))
+        )
+
+
 @frozen
 class UDFSignal(UDFStep):
     udf: "UDFAdapter"
@@ -1666,27 +1681,9 @@ class UDFSignal(UDFStep):
         signal_name_cols = {c.name: c for c in signal_cols}
         cols = signal_cols
 
-        original_names = {c.name for c in original_cols}
-        new_names = {c.name for c in cols}
-
-        overlap = original_names & new_names
-        if overlap:
-            raise ValueError(
-                "Column already exists or added in the previous steps: "
-                + ", ".join(sorted(overlap))
-            )
-
-        def _root(name: str) -> str:
-            return name.split(DEFAULT_DELIMITER, 1)[0]
-
-        existing_roots = {_root(name) for name in original_names}
-        new_roots = {_root(name) for name in new_names}
-        root_conflicts = existing_roots & new_roots
-        if root_conflicts:
-            raise ValueError(
-                "Signals already exist in the previous steps: "
-                + ", ".join(sorted(root_conflicts))
-            )
+        _check_udf_column_conflicts(
+            {c.name for c in original_cols}, {c.name for c in cols}
+        )
 
         def q(*columns):
             cols1 = []
@@ -1765,6 +1762,53 @@ class RowGenerator(UDFStep):
             return sqlalchemy.select(*cols).select_from(udf_table_query)
 
         return q, list(udf_table_query.columns)
+
+
+@frozen
+class FlatMapStep(UDFStep):
+    """Expand parent rows 1:N via a generator UDF and SQL-join parent columns."""
+
+    is_generator = True
+
+    @property
+    def _step_type(self) -> CheckpointStepType:
+        return CheckpointStepType.UDF_GEN
+
+    def create_output_table(self, name: str) -> "Table":
+        parent_id_col = self.udf.parent_id_col or "sys__parent_id"
+        columns = [
+            sqlalchemy.Column(col_name, col_type, index=(col_name == parent_id_col))
+            for col_name, col_type in self.udf.output.items()
+        ]
+        return self.warehouse.create_udf_table(columns, name=name)
+
+    def create_result_query(
+        self, udf_table, query: Select
+    ) -> tuple[QueryGeneratorFunc, list[ColumnElement]]:
+        subq = query.subquery()
+        sys_names = ("sys__id", "sys__rand")
+        parent_id_col = self.udf.parent_id_col or "sys__parent_id"
+        parent_cols = [
+            c.label(c.name)
+            for c in subq.c
+            if c.name not in partition_col_names and c.name not in sys_names
+        ]
+        sys_cols = [c.label(c.name) for c in udf_table.c if c.name in sys_names]
+        new_cols = [
+            c.label(c.name)
+            for c in udf_table.c
+            if c.name not in sys_names and c.name != parent_id_col
+        ]
+        _check_udf_column_conflicts(
+            {c.name for c in parent_cols}, {c.name for c in new_cols}
+        )
+        all_cols: list[ColumnElement] = [*sys_cols, *parent_cols, *new_cols]
+
+        def q(*columns):
+            joined = udf_table.join(subq, subq.c.sys__id == udf_table.c[parent_id_col])
+            return sqlalchemy.select(*(columns or all_cols)).select_from(joined)
+
+        return q, all_cols
 
 
 @frozen
@@ -2517,7 +2561,7 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     used: set[str] = set()
     bounded = False
     for step in steps:
-        if not bounded and isinstance(step, UDFSignal):
+        if not bounded and isinstance(step, (UDFSignal, FlatMapStep)):
             return None
         if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
             break  # later steps sit behind a subquery boundary
@@ -3292,6 +3336,19 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+            )
+        )
+        return query
+
+    @detach
+    def flat_map(self, udf: "UDFAdapter", **kwargs: Any) -> "Self":
+        query = self.clone()
+        step_keys = ("cache", "parallel", "workers", "min_task_size", "batch_size")
+        query.steps.append(
+            FlatMapStep(
+                udf,
+                self.session,
+                **{k: kwargs[k] for k in step_keys if k in kwargs},
             )
         )
         return query

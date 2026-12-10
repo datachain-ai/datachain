@@ -7,7 +7,7 @@ import os
 import os.path
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from collections.abc import Generator as IteratorGenerator
 from contextlib import closing
 from typing import (
@@ -1272,20 +1272,17 @@ class DataChain:
             raise DataChainParamsError("batch_map() batch must be a positive integer")
         return self._map(func, params, output, signal_map, batch=batch)
 
-    def _map(
-        self,
-        func: Callable | None,
-        params: str | Sequence[str] | None,
-        output: OutputType,
+    @staticmethod
+    def _validate_signal_map_entries(
+        method: str,
         signal_map: dict[str, Any],
-        batch: int | None = None,
-    ) -> "Self":
-        target_class = BatchMapper if batch is not None else Mapper
-        method = "batch_map" if batch is not None else "map"
+        *,
+        allow_batch: bool = True,
+    ) -> None:
         for name, fn in signal_map.items():
             if callable(fn) or isinstance(fn, (UDFBase, BoundSpec)):
                 continue
-            if name == "batch" and batch is None:
+            if allow_batch and name == "batch":
                 hint = "Use batch_map(..., batch=N) for batched calls."
             elif name == "batch_size":
                 hint = (
@@ -1299,6 +1296,18 @@ class DataChain:
             raise DataChainParamsError(
                 f"{method}() entry {name!r} is not callable. {hint}"
             )
+
+    def _map(
+        self,
+        func: Callable | None,
+        params: str | Sequence[str] | None,
+        output: OutputType,
+        signal_map: dict[str, Any],
+        batch: int | None = None,
+    ) -> "Self":
+        target_class = BatchMapper if batch is not None else Mapper
+        method = "batch_map" if batch is not None else "map"
+        self._validate_signal_map_entries(method, signal_map, allow_batch=batch is None)
         for fn in (func, *signal_map.values()):
             if (
                 isinstance(fn, Mapper) and fn.is_input_batched != (batch is not None)
@@ -1377,14 +1386,14 @@ class DataChain:
                         "with output={...} to name all columns"
                     )
 
+        target_class = BatchMapper if batch is not None else Mapper
+        ctx = BindContext(self._settings, target_class, self.signals_schema)
+        bound_signal_map: dict[str, Callable | UDFBase] = {}
         bound_columns: dict[str, list[str]] = {}
         for k, v in signal_map.items():
-            if isinstance(v, BoundSpec):
-                bound_columns[k] = v.input_columns()
-        bound_signal_map: dict[str, Callable | UDFBase] = {
-            k: self._bind_udf_settings(v, BatchMapper if batch is not None else Mapper)
-            for k, v in signal_map.items()
-        }
+            bound_signal_map[k], cols = self._bind_udf(v, ctx)
+            if cols is not None:
+                bound_columns[k] = cols
         multi_mapper = _MultiSignalMapper(
             bound_signal_map, bound_columns=bound_columns, batched=batch is not None
         )
@@ -1436,9 +1445,192 @@ class DataChain:
                 is_batch=True,
             )
 
+    def _validate_flat_map_columns(
+        self, output_schema: SignalSchema, index: str | None
+    ) -> str:
+        def _root(name: str) -> str:
+            return name.split(".", 1)[0].split(DEFAULT_DELIMITER, 1)[0]
+
+        def _is_sys(name: str) -> bool:
+            cf = name.casefold()
+            return cf == "sys" or cf.startswith(("sys.", f"sys{DEFAULT_DELIMITER}"))
+
+        existing_roots = {
+            r.casefold(): r
+            for r in ("sys", *(_root(k) for k in self.signals_schema.values))
+        }
+        existing_phys = {
+            str(c).casefold(): str(c) for c in self.signals_schema.db_signals()
+        }
+
+        def _check(
+            names: Iterable[str],
+            existing: dict[str, str],
+            *,
+            by_root: bool = False,
+        ) -> set[str]:
+            seen: dict[str, str] = {}
+            for name in names:
+                if not name.strip() or name != name.strip():
+                    raise DataChainColumnError(
+                        name, f"Invalid output column name '{name}'"
+                    )
+                if _is_sys(name):
+                    raise DataChainColumnError(
+                        name,
+                        f"Output column name '{name}' is reserved for system columns",
+                    )
+                key = _root(name) if by_root else name
+                cf = key.casefold()
+                if cf in existing:
+                    raise DataChainColumnError(
+                        name,
+                        f"Output column '{name}' conflicts with existing column "
+                        f"'{existing[cf]}'",
+                    )
+                if cf in seen and (not by_root or seen[cf] != key):
+                    raise DataChainColumnError(
+                        name, f"Output column '{name}' conflicts with '{seen[cf]}'"
+                    )
+                seen[cf] = key
+            return set(seen)
+
+        new_roots = _check(output_schema.values, existing_roots, by_root=True)
+        new_phys = _check((str(c) for c in output_schema.db_signals()), existing_phys)
+
+        if index is not None:
+            if (
+                not isinstance(index, str)
+                or not index.strip()
+                or index != index.strip()
+                or "." in index
+                or (DEFAULT_DELIMITER in index and not _is_sys(index))
+            ):
+                raise DataChainParamsError(
+                    f"Invalid index column name for flat_map(): {index!r}"
+                )
+            if _is_sys(index):
+                raise DataChainColumnError(
+                    index,
+                    f"Index column name '{index}' is reserved for system columns",
+                )
+            idx_cf = index.casefold()
+            if idx_cf in existing_roots or idx_cf in existing_phys:
+                raise DataChainColumnError(
+                    index, f"Index column '{index}' already exists"
+                )
+            if idx_cf in new_roots or idx_cf in new_phys:
+                raise DataChainColumnError(
+                    index, f"Index column '{index}' conflicts with output column"
+                )
+
+        col, n = "sys__parent_id", 1
+        while col in existing_phys:
+            col, n = f"sys__parent_id_{n}", n + 1
+        return col
+
+    def flat_map(
+        self,
+        func: Callable | Generator | BoundSpec | None = None,
+        params: str | Sequence[str] | None = None,
+        output: OutputType = None,
+        *,
+        keep_empty: bool = False,
+        index: str | None = None,
+        **signal_map: Any,
+    ) -> "Self":
+        """Expand each row 1:N with a generator UDF while keeping parent columns
+        (unlike :meth:`gen`, which drops parent columns).
+
+        Parameters:
+            func: Generator callable, :class:`Generator`, or ``BoundSpec``
+                yielding items per row. Cannot be combined with ``signal_map``.
+            params: Input column name(s) passed to ``func``. Defaults to the
+                function's parameter names.
+            output: Output type or ``{name: type}`` schema mapping. Defaults to
+                the return annotation; pass a single type when naming one signal
+                with ``**signal_map``.
+            keep_empty: Keep parent rows that emit zero items (fills outputs
+                with ``None`` and makes them ``Optional``; recommended for
+                ``delta=True`` pipelines).
+            index: Optional column name for the 0-based item index per parent row.
+            **signal_map: Single ``name=func`` entry to name the output column
+                (chain ``.flat_map(...)`` calls for multiple generators).
+
+        Example:
+            Simple generator UDF:
+            ```py
+            def split_words(text: str) -> Iterator[str]:
+                yield from text.split()
+
+            chain = chain.flat_map(word=split_words)
+            ```
+
+            Keep empty parent rows and record the per-row item index:
+            ```py
+            chain = chain.flat_map(
+                word=split_words, index="step", keep_empty=True
+            )
+            ```
+        """
+        if not isinstance(keep_empty, bool):
+            raise DataChainParamsError(
+                f"flat_map() keep_empty must be a bool, got {type(keep_empty).__name__}"
+            )
+        self._validate_signal_map_entries("flat_map", signal_map)
+        if len(signal_map) > 1:
+            keys = ", ".join(signal_map)
+            raise DataChainParamsError(
+                f"flat_map() does not support multiple generators in a single call "
+                f"({keys}); chain .flat_map(...) calls instead, e.g. "
+                ".flat_map(a=f1).flat_map(b=f2)"
+            )
+        if func is not None and signal_map:
+            raise DataChainParamsError(
+                "flat_map() can't combine 'func' with named signal kwargs"
+            )
+        for fn in (func, *signal_map.values()):
+            if isinstance(fn, UDFBase) and not isinstance(fn, Generator):
+                raise DataChainParamsError(
+                    f"flat_map() requires a Generator instance; got {type(fn).__name__}"
+                )
+
+        udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
+        if keep_empty:
+            udf_obj.declared_output = udf_obj.output
+            udf_obj.output = SignalSchema(
+                {
+                    k: SignalSchema._optionalize(v, True)
+                    for k, v in udf_obj.output.values.items()
+                }
+            )
+        parent_id_col = self._validate_flat_map_columns(udf_obj.output, index)
+
+        udf_adapter = udf_obj.to_udf_wrapper(
+            self._settings.batch_size,
+            settings=self._settings,
+            parent_id_col=parent_id_col,
+            index_col=index,
+            keep_empty=keep_empty,
+        )
+        extra = (
+            SignalSchema({index: SignalSchema._optionalize(int, keep_empty)})
+            if index is not None
+            else SignalSchema({})
+        )
+        return self._evolve(
+            query=self._query.flat_map(udf_adapter, **self._settings.to_dict()),
+            signal_schema=(
+                SignalSchema({"sys": Sys})
+                | self.signals_schema
+                | udf_obj.output
+                | extra
+            ),
+        )
+
     def gen(
         self,
-        func: Callable | Generator | None = None,
+        func: Callable | Generator | BoundSpec | None = None,
         params: str | Sequence[str] | None = None,
         output: OutputType = None,
         **signal_map,
@@ -1655,26 +1847,29 @@ class DataChain:
     def _udf_to_obj(
         self,
         target_class: type[UDFObjT],
-        func: Callable | UDFObjT | None,
+        func: Callable | BoundSpec | UDFObjT | None,
         params: str | Sequence[str] | None,
         output: OutputType,
-        signal_map: dict[str, Callable],
+        signal_map: dict[str, Any],
     ) -> UDFObjT:
         is_batch = target_class.is_input_batched
         is_generator = target_class.is_output_batched
         name = self.name or ""
 
+        ctx = BindContext(self._settings, target_class, self.signals_schema)
+        bound_func, spec_cols = self._bind_udf(func, ctx)
+        bound_signal_map: dict[str, Any] = {}
+        for k, v in signal_map.items():
+            bound_signal_map[k], cols = self._bind_udf(v, ctx)
+            if spec_cols is None and cols is not None:
+                spec_cols = cols
         if params is None:
-            params = self._bound_udf_params(func, signal_map)
-        func = self._bind_udf_settings(func, target_class)
-        signal_map = {
-            k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
-        }
+            params = spec_cols
 
         sign = UdfSignature.parse(
             name,
-            signal_map,
-            func,
+            bound_signal_map,
+            bound_func,
             params,
             output,
             is_generator,
@@ -1688,28 +1883,18 @@ class DataChain:
 
         return target_class._create(sign, params_schema)
 
-    def _bind_udf_settings(self, func, target_class):
-        """Resolve a `BoundSpec` (e.g. a `datachain.llm` operation) into a concrete
-        callable, handing it the chain settings and target verb via a `BindContext`
-        so it can pick up `settings(llm=...)` and choose its shape from the verb.
-        A UDF instance is copied, so each chain configures its own instance.
+    @staticmethod
+    def _bind_udf(func: Any, ctx: BindContext) -> tuple[Any, list[str] | None]:
+        """Bind a `BoundSpec` against `ctx` (returning its bound callable and input
+        columns) or shallow-copy a `UDFBase` so each chain owns its instance.
         """
         if isinstance(func, BoundSpec):
-            return func.bind(BindContext(settings=self._settings, target=target_class))
-        if isinstance(func, UDFBase):
-            return copy.copy(func)
-        return func
-
-    @staticmethod
-    def _bound_udf_params(func, signal_map) -> "Sequence[str] | None":
-        """Input columns declared by a BoundSpec (e.g. `datachain.llm`), used when
-        the verb is called without an explicit ``params=``. Lets a spec consume
-        nested/dotted columns that can't be expressed as signature names.
-        """
-        for spec in (func, *signal_map.values()):
-            if isinstance(spec, BoundSpec):
-                return spec.input_columns()
-        return None
+            bound = func.bind(ctx)
+            cols = getattr(bound, "_dc_input_columns", None)
+            return bound, (
+                list(cols) if cols is not None else func.resolve_input_columns(ctx)
+            )
+        return (copy.copy(func) if isinstance(func, UDFBase) else func), None
 
     def _extend_to_data_model(self, method_name, *args, **kwargs):
         query_func = getattr(self._query, method_name)
