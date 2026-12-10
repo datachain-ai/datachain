@@ -279,3 +279,42 @@ def test_conditional_funcs_disallow_complex_object_greatest(test_session):
 
     with pytest.raises(DataChainParamsError, match="doesn't support complex object"):
         ds.mutate(t=func.greatest("rec", 1))
+
+
+def test_conditional_mixed_int_and_float_promote_to_float(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        ir=[0, 3],
+        flt=[1.5, 2.5],
+        opt_i=[None, 4],
+        output={"id": int, "ir": int, "flt": float, "opt_i": int | None},
+        session=test_session,
+    ).mutate(
+        case_col_lit=func.case((dc.C("ir") > 2, dc.C("flt")), else_=0),
+        case_two_cols=func.case((dc.C("ir") == 0, dc.C("ir")), else_=dc.C("flt")),
+        case_opt=func.case((dc.C("ir") > 2, dc.C("opt_i")), else_=dc.C("flt")),
+        least_lit=func.least("ir", 0.5),
+        least_cols=func.least("ir", "flt"),
+        greatest_cols=func.greatest("ir", "flt"),
+    )
+
+    assert chain.schema["case_col_lit"] is float
+    assert chain.schema["case_two_cols"] is float
+    assert chain.schema["case_opt"] == float | None
+    assert chain.schema["least_lit"] is float
+    assert chain.schema["least_cols"] is float
+    assert chain.schema["greatest_cols"] is float
+
+    rows = chain.order_by("id").to_list(
+        "case_col_lit",
+        "case_two_cols",
+        "case_opt",
+        "least_lit",
+        "least_cols",
+        "greatest_cols",
+    )
+    assert rows == [
+        (0.0, 0.0, 1.5, 0.0, 0.0, 1.5),
+        (2.5, 2.5, 4.0, 0.5, 2.5, 3.0),
+    ]
+    assert all(v is None or type(v) is float for row in rows for v in row)

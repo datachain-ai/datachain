@@ -140,6 +140,7 @@ nav:
               - Aggregate: references/functions/aggregate.md
               - Array: references/functions/array.md
               - Conditional: references/functions/conditional.md
+              - JSON: references/functions/json.md
               - Numeric: references/functions/numeric.md
               - Path: references/functions/path.md
               - Random: references/functions/random.md

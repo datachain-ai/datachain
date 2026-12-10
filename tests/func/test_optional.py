@@ -1060,6 +1060,33 @@ def test_count_optional_datamodel_empty_is_zero(test_session):
     assert rows == [{"present": 0}]
 
 
+def test_count_optional_datamodel_window(test_session):
+    from datachain import func
+
+    def maybe(score: int) -> _Inner | None:
+        return _Inner(score=score, label="ok") if score > 0 else None
+
+    w_cum = func.window(partition_by="grp", order_by="step", rows=(None, 0))
+    w_prev = func.window(partition_by="grp", order_by="step", rows=(-2, -1))
+    chain = dc.read_values(
+        grp=["a", "a", "a"],
+        step=[1, 2, 3],
+        score=[1, 0, 2],
+        session=test_session,
+    ).map(item=maybe)
+    ds = chain.mutate(
+        cum_present=func.count("item").over(w_cum),
+        prev_present=func.count("item").over(w_prev),
+    )
+    assert ds.schema["cum_present"] is int
+    assert ds.schema["prev_present"] is int
+    assert sorted(ds.to_list("step", "cum_present", "prev_present")) == [
+        (1, 1, 0),
+        (2, 1, 1),
+        (3, 2, 1),
+    ]
+
+
 def test_aggregates_over_optional_datamodel_leaf(test_session):
     """SUM/AVG/MIN/MAX on a leaf under ``Optional[DataModel]`` skip absent
     rows on both SQLite and ClickHouse: the leaf is genuinely Nullable, so an
