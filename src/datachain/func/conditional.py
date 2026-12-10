@@ -1,10 +1,12 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_ as sql_and
 from sqlalchemy import case as sql_case
+from sqlalchemy import literal as sql_literal
 from sqlalchemy import not_ as sql_not
 from sqlalchemy import or_ as sql_or
 from sqlalchemy import true as sql_true
+from sqlalchemy.sql import func as sa_func
 
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
@@ -420,4 +422,32 @@ def not_(arg: ColumnExpr | Func) -> Func:
 
     return _LogicalFunc(
         "not", inner=sql_not, cols=cols, args=func_args, result_type=bool
+    )
+
+
+class _CoalesceFunc(Func):
+    """``coalesce(col, default)``: replaces SQL NULL with a non-null literal default."""
+
+    def is_nullable_result(
+        self,
+        signals_schema: "SignalSchema | None",
+        col_type: "DataType | None" = None,
+    ) -> bool:
+        return False
+
+
+def _coalesce_literal(
+    col: str | Column,
+    default: Any,
+    result_type: "DataType",
+) -> Func:
+    """SQL ``COALESCE(col, literal(default))`` with non-nullable ``result_type``."""
+    lit = sql_literal(default)
+    lit.type = python_to_sql(result_type)()
+    return _CoalesceFunc(
+        "coalesce",
+        inner=sa_func.coalesce,
+        cols=[col],
+        args=[lit],
+        result_type=result_type,
     )
