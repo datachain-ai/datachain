@@ -223,7 +223,7 @@ def _ascii_lower(name: str) -> str:
 
 def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bool:
     # Reflection loses a column's collation, so check the stored DDL too.
-    tables: set[TableClause] = set()
+    names: set[str] = set()
     seen: set[int] = set()
     pending: list = list(iterate(onclause))
     while pending:
@@ -233,33 +233,32 @@ def _collation_free(db: "SQLiteDatabaseEngine", onclause: "ClauseElement") -> bo
         seen.add(id(node))
         if isinstance(node, CollationClause) or (
             isinstance(node, (ColumnClause, Label, BinaryExpression, Cast))
-            and getattr(node.type, "collation", None)
+            and getattr(node.type.dialect_impl(db.dialect), "collation", None)
         ):
             return False
-        if isinstance(node, ColumnClause) and isinstance(node.table, TableClause):
+        # Labels expose their bound expression as a child. Their proxies can be stale.
+        if not isinstance(node, ColumnClause):
+            continue
+        if isinstance(node.table, TableClause):
             if node.table.schema:
                 return False
-            tables.add(node.table)
-        for proxy in getattr(node, "proxy_set", ()):
+            names.add(_ascii_lower(node.table.name))
+        for proxy in node.proxy_set:
             pending.extend(iterate(proxy))
-    # SQLite resolves table names case-insensitively, in ASCII only.
-    names = {_ascii_lower(table.name) for table in tables}
     if not names:
         return True
     placeholders = ", ".join("?" * len(names))
     rows = db.execute_str(
-        f"SELECT name, sql FROM sqlite_master WHERE type = 'table'"  # noqa: S608
-        f" AND lower(name) IN ({placeholders}) UNION ALL"
-        f" SELECT name, sql FROM sqlite_temp_master WHERE type = 'table'"
-        f" AND lower(name) IN ({placeholders})",
-        [*names, *names],
+        f"SELECT name, type, sql FROM ("  # noqa: S608
+        f" SELECT name, type, sql FROM sqlite_master UNION ALL"
+        f" SELECT name, type, sql FROM sqlite_temp_master"
+        f") WHERE type IN ('table', 'view') AND lower(name) IN ({placeholders})",
+        list(names),
     ).fetchall()
-    ddl = {_ascii_lower(name): sql for name, sql in rows}
-    # A lightweight table missing from the schema names a subquery alias.
-    return all(
-        _ascii_lower(table.name) in ddl or not isinstance(table, sqlalchemy.Table)
-        for table in tables
-    ) and not any(_declares_collation(sql) for sql in ddl.values())
+    # Views can inherit collations, and unresolved names can refer to attached DBs.
+    return names == {_ascii_lower(name) for name, _, _ in rows} and all(
+        kind == "table" and not _declares_collation(sql) for _, kind, sql in rows
+    )
 
 
 def _scalar_keys(
@@ -273,7 +272,7 @@ def _scalar_keys(
     )
     sql, *params = db.compile_to_args(query)
     try:
-        db.execute_str(f"EXPLAIN {sql}", *params)
+        db.execute_str(f"EXPLAIN {sql}", *params).close()
     except sqlite3.Error:
         return False
     return True
@@ -323,7 +322,7 @@ def _affinity_cast(value: "ColumnElement", affinity: "TypeEngine") -> "ColumnEle
 
 def _probe_side(
     side: "FromClause",
-    side_keys: dict["ColumnElement", tuple[BinaryExpression, "ColumnElement"]],
+    side_keys: dict["ColumnElement", list[tuple[BinaryExpression, "ColumnElement"]]],
     needed: set[ColumnClause],
     next_name: Callable[[], str],
 ) -> tuple[
@@ -338,16 +337,17 @@ def _probe_side(
     cast_specs: list = []
 
     # Columns are addressed by position: a column's key may differ from its name.
-    for key, (term, other) in side_keys.items():
-        affinity = _key_affinity(key, other)
+    for key, pairs in side_keys.items():
         if isinstance(key, ColumnClause):
             position = next(i for i, column in enumerate(selected) if column is key)
         else:
             position = len(raw_columns)
             raw_columns.append(key.label(next_name()))
             raw_keys.append((key, position))
-        if affinity is not None:
-            cast_specs.append((position, term, key, other, affinity))
+        for term, other in pairs:
+            affinity = _key_affinity(key, other)
+            if affinity is not None:
+                cast_specs.append((position, term, key, other, affinity))
 
     query = select(*raw_columns).offset(0)
     if cast_specs:
@@ -372,7 +372,9 @@ def _probe_side(
     for i, (_, term, key, other, affinity) in enumerate(cast_specs):
         column = columns[len(raw_columns) + i]
         cast_other = (
-            other if isinstance(other, Cast) else _affinity_cast(other, affinity)
+            other
+            if isinstance(other, Cast) and isinstance(affinity, sqlalchemy.String)
+            else _affinity_cast(other, affinity)
         )
         operands = (column, cast_other) if key is term.left else (cast_other, column)
         index_terms.append(term.operator(*operands))
@@ -455,7 +457,7 @@ def _join_keys(
                     continue
                 if _is_computed(key):
                     if len(_python_types(key)) <= 1:
-                        side_keys[key] = (term, other)
+                        side_keys.setdefault(key, []).append((term, other))
                 elif (
                     isinstance(key, ColumnClause)
                     and _tables(other) == set(keys) - {side}
@@ -553,24 +555,28 @@ def _probe_computed_keys(
     if join_keys is None:
         return join, {}
     keys, indexable, paired = join_keys
-    if _calls(join.onclause, _volatile_functions(db)):
-        return join, {}  # computed once, a key would not change from row to row
     terms = _terms(join.onclause)
 
     def guarded(side: "FromClause") -> bool:
         # a term on this side other than its keys may guard which rows a key can
         # be computed for
-        joins = [t for t, other in keys[side].values() if _tables(other) - {side}]
-        return any(
-            side in _tables(term) and all(term is not t for t in joins)
-            for term in terms
-        )
+        joins = {
+            term
+            for pairs in keys[side].values()
+            for term, other in pairs
+            if _tables(other) - {side}
+        }
+        return any(term not in joins and side in _tables(term) for term in terms)
 
     probed = [
         side
         for side in _probed_sides(join, keys, indexable, paired, full)
         if not guarded(side)
     ]
+    if not probed:
+        return join, {}
+    if db.is_closed:
+        db._reconnect()
     needed = {
         element
         for expression in (*required, join.onclause)
@@ -579,12 +585,14 @@ def _probe_computed_keys(
     }
     max_columns = db.db.getlimit(sqlite3.SQLITE_LIMIT_COLUMN)
     if (
-        not probed
-        or any(
-            sum(column in needed for column in side.c) + 2 * len(keys[side])
+        any(
+            sum(column in needed for column in side.c)
+            + len(keys[side])
+            + sum(map(len, keys[side].values()))
             > max_columns
             for side in probed
         )
+        or _calls(join.onclause, _volatile_functions(db))
         or not _collation_free(db, join.onclause)
         or not all(_scalar_keys(db, side, list(keys[side])) for side in probed)
     ):

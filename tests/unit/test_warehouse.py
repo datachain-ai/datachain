@@ -21,7 +21,7 @@ from datachain.data_storage.codec import (
     check_value,
 )
 from datachain.data_storage.serializer import deserialize
-from datachain.data_storage.sqlite import SQLiteWarehouse
+from datachain.data_storage.sqlite import SQLiteWarehouse, _scalar_keys
 from datachain.data_storage.warehouse import AbstractWarehouse
 from datachain.data_storage.writer import MAX_SEQ
 from datachain.error import TableMissingError
@@ -922,9 +922,17 @@ def test_computed_join_keeps_matches_across_union_arm_affinities(sqlite_db, inne
 
 @skip_if_not_sqlite
 @pytest.mark.parametrize("inner", [False, True])
-@pytest.mark.parametrize("cast_key", [False, True])
+@pytest.mark.parametrize(
+    "cast_type",
+    [
+        None,
+        sa.String(collation="NOCASE"),
+        sa.String().with_variant(sa.String(collation="NOCASE"), "sqlite"),
+    ],
+    ids=["collate", "cast", "variant"],
+)
 def test_computed_join_keeps_explicit_collation_on_untyped_key(
-    sqlite_db, inner, cast_key
+    sqlite_db, inner, cast_type
 ):
     left = _table(
         sqlite_db, "collate_left", [{"key": "A"}], sa.Column("key", sa.String)
@@ -933,8 +941,8 @@ def test_computed_join_keeps_explicit_collation_on_untyped_key(
         sqlite_db, "collate_right", [{"key": "a"}], sa.Column("key", sa.String)
     )
     key = sa.func.lower(right.c.key)
-    if cast_key:
-        key = sa.cast(key, sa.String(collation="NOCASE"))
+    if cast_type is not None:
+        key = sa.cast(key, cast_type)
     else:
         key = key.collate("NOCASE")
     on = left.c.key == key
@@ -1073,6 +1081,60 @@ def _key_calls(sqlite_db, name, fn=lambda value: value):
 
     sqlite_db.db.create_function(name, -1, key, deterministic=True)
     return calls
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("inner", [False, True])
+@pytest.mark.parametrize("cast_type", [sa.Integer, sa.Float, sa.Numeric])
+def test_direct_numeric_cast_indexes_computed_join_key(sqlite_db, inner, cast_type):
+    values = [{"key": i} for i in range(20)]
+    left, right = (_table(sqlite_db, name, values) for name in ("cast_l", "cast_r"))
+    calls = _key_calls(sqlite_db, "cast_key", str)
+    query = SQLiteWarehouse(sqlite_db).join(
+        left,
+        right,
+        sa.cast(left.c.key, cast_type) == sa.func.cast_key(right.c.key),
+        inner=inner,
+        columns=[left.c.key, right.c.key.label("r")],
+    )
+    assert sorted(sqlite_db.execute(query)) == [(i, i) for i in range(20)]
+    assert calls["cast_key"] == len(values)
+    assert not _nested_scans(sqlite_db, query)
+
+
+@skip_if_not_sqlite
+def test_repeated_computed_join_key_uses_index(sqlite_db):
+    left = _table(
+        sqlite_db,
+        "repeated_l",
+        [{"i": i, "s": str(i)} for i in range(20)],
+        sa.Column("i", sa.Integer),
+        sa.Column("s", sa.String),
+    )
+    right = _table(sqlite_db, "repeated_r", [{"key": i} for i in range(20)])
+    calls = _key_calls(sqlite_db, "repeated_key", str)
+    key = sa.func.repeated_key(right.c.key)
+    query = SQLiteWarehouse(sqlite_db).join(
+        left,
+        right,
+        sa.and_(left.c.i == key, left.c.s == key),
+        inner=False,
+        columns=[left.c.i, right.c.key],
+    )
+    assert sorted(sqlite_db.execute(query)) == [(i, i) for i in range(20)]
+    assert calls["repeated_key"] == 20
+    assert not _nested_scans(sqlite_db, query)
+
+
+@skip_if_not_sqlite
+def test_repeated_computed_join_key_respects_column_limit(sqlite_db):
+    left, right = (
+        _table(sqlite_db, name, [{"key": 1}]) for name in ("limit_l", "limit_r")
+    )
+    key = right.c.key + 0
+    on = sa.and_(*(left.c.key == key for _ in range(8)))
+    sqlite_db.db.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 8)
+    _assert_matches_plain_join(sqlite_db, left, right, on, [left.c.key], inner=False)
 
 
 @skip_if_not_sqlite
@@ -1663,6 +1725,77 @@ def test_computed_join_finds_collation_of_a_table_named_in_another_case(sqlite_d
     _assert_matches_plain_join(
         sqlite_db, left, right, on, [left.c.k, right.c.k.label("right_k")], False
     )
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("source", ["view", "temp_view", "attached"])
+def test_computed_join_keeps_collation_from_resolved_source(sqlite_db, source, request):
+    if source == "attached":
+        sqlite_db.execute_str("ATTACH ':memory:' AS aux")
+        sqlite_db.execute_str("CREATE TABLE aux.join_source (k TEXT COLLATE NOCASE)")
+        sqlite_db.execute_str("INSERT INTO aux.join_source VALUES ('A')")
+    else:
+        sqlite_db.execute_str("CREATE TABLE base (k TEXT COLLATE NOCASE)")
+        sqlite_db.execute_str("INSERT INTO base VALUES ('A')")
+        if source == "temp_view":
+            sqlite_db.execute_str("CREATE TABLE join_source (k TEXT)")
+            sqlite_db.execute_str("CREATE TEMP VIEW join_source AS SELECT k FROM base")
+        else:
+            sqlite_db.execute_str("CREATE VIEW join_source AS SELECT k FROM base")
+        request.addfinalizer(lambda: sqlite_db.execute_str("DROP VIEW join_source"))
+    left = sa.table("join_source", sa.column("k", sa.String))
+    right = _table(sqlite_db, "source_r", [{"k": "a"}], sa.Column("k", sa.String))
+    query = SQLiteWarehouse(sqlite_db).join(
+        left,
+        right,
+        sa.func.lower(right.c.k, type_=sa.String) == left.c.k,
+        inner=False,
+        columns=[left.c.k, right.c.k],
+    )
+    assert list(sqlite_db.execute(query)) == [("A", "a")]
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize("operation", ["join", "subtract"])
+@pytest.mark.parametrize("computed", ["neither", "left", "right"])
+def test_closed_join_builders_connect_only_to_probe(
+    warehouse_tmpfile, operation, computed
+):
+    db = warehouse_tmpfile.db
+    left = _table(db, "closed_l", [{"key": 1}, {"key": 2}])
+    right = _table(db, "closed_r", [{"key": 1}])
+    left_key = left.c.key + 0 if computed == "left" else left.c.key
+    right_key = right.c.key + 0 if computed == "right" else right.c.key
+    db.close()
+    with patch.object(db, "execute_str", wraps=db.execute_str) as execute_str:
+        if operation == "join":
+            query = warehouse_tmpfile.join(
+                left,
+                right,
+                left_key == right_key,
+                inner=False,
+                columns=[left.c.key, right.c.key],
+            )
+            expected = [(1, 1), (2, None)]
+        else:
+            query = warehouse_tmpfile.subtract_query(
+                sa.select(left_key.label("k")),
+                sa.select(right_key.label("k")),
+                [("k", "k")],
+            )
+            expected = [(2,)]
+        if computed != "right":
+            execute_str.assert_not_called()
+        assert db.is_closed == (computed != "right")
+    assert sorted(db.execute(query)) == expected
+
+
+def test_scalar_key_probe_closes_explain_cursor(sqlite_db, mocker):
+    table = _table(sqlite_db, "probe_cursor", [{"key": 1}])
+    execute_str = mocker.spy(sqlite_db, "execute_str")
+    assert _scalar_keys(sqlite_db, table, [table.c.key + 0])
+    with pytest.raises(sqlite3.ProgrammingError, match="closed cursor"):
+        execute_str.spy_return.fetchone()
 
 
 @skip_if_not_sqlite
