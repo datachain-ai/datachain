@@ -10,6 +10,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Generator as IteratorGenerator
 from contextlib import closing
+from datetime import timedelta
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -709,6 +710,148 @@ class DataChain:
             column = f"{col}_expl"
 
         return self.map(json_to_model, params=col, output={column: model})
+
+    @delta_disabled  # type: ignore[arg-type]
+    def unnest(
+        self,
+        col: str,
+        *,
+        output: str | None = None,
+        index: str | None = None,
+        keep_empty: bool = False,
+    ) -> "Self":
+        """Expand a list or sequence column into one row per element.
+
+        Unlike :meth:`explode` (which flattens a mapping column using a Python
+        UDF), ``unnest`` expands a sequence column directly in the query engine
+        with no Python UDF overhead.
+
+        Args:
+            col: Name of the list or sequence column to unnest (e.g.
+                ``"tags"`` or ``"doc.tags"``).
+            output: Optional name for the unnested output column. Defaults to
+                ``col`` for top-level columns (replacing the sequence column).
+                Required when ``col`` is a nested field (e.g. ``"doc.tags"``).
+            index: Optional column name for the 0-based element index
+                (``int``, or ``int | None`` when ``keep_empty=True``).
+            keep_empty: If ``True``, rows with empty sequences or ``None`` are
+                preserved with ``None`` for the unnested column (and ``index``).
+                On backends without nullable array columns (such as ClickHouse),
+                unnesting a nested sequence (e.g. ``list[list[T]]``) preserves
+                empty rows with ``[]`` instead of ``None`` for the unnested
+                value while ``index`` is still ``None``. Defaults to ``False``.
+
+        Returns:
+            DataChain: A new DataChain with one row per sequence element.
+
+        Example:
+            ```py
+            import datachain as dc
+
+            chain = dc.read_values(id=[1, 2], tags=[["a", "b"], ["c"]])
+            unnested = chain.unnest("tags", output="tag", index="idx")
+            unnested.order_by("id", "idx").to_list()
+            # [(1, "a", 0), (1, "b", 1), (2, "c", 0)]
+            ```
+        """
+        from .unnest import unnest_chain
+
+        return unnest_chain(
+            self, col, output=output, index=index, keep_empty=keep_empty
+        )
+
+    @delta_disabled  # type: ignore[arg-type]
+    def group_runs(
+        self,
+        *conditions: str | ColumnExpr | Func | Function,
+        time: str | Column | None = None,
+        partition_by: str | Column | Sequence[str | Column] | None = None,
+        order_by: (
+            str | ColumnExpr | Function | Sequence[str | ColumnExpr | Function] | None
+        ) = None,
+        max_gap: float | timedelta | None = None,
+        index: str | None = None,
+        **aggregates: Func,
+    ) -> "Self":
+        """Collapse contiguous matching rows into one summary row per run.
+
+        Runs are detected directly in the query engine with no Python UDF
+        overhead within each ``partition_by`` group (or across the whole chain
+        when ``partition_by=None``). Multiple ``*conditions`` are combined
+        with logical AND, and rows where any condition evaluates to ``False``
+        or ``None`` break runs.
+
+        When ``time`` is provided, rows with ``time=None`` are excluded before
+        run detection, and each run reports the closed interval
+        ``[start, end]`` (a single-row run has ``duration == 0`` and
+        ``count == 1``). ``duration`` is expressed in ``time`` units for
+        numeric columns, or ``float`` seconds for ``datetime`` columns.
+        When ``time`` is ``None``, ``order_by`` is required and ``start``,
+        ``end``, and ``duration`` are omitted from the output.
+
+        Args:
+            *conditions: One or more boolean predicates (``ColumnExpr``,
+                scalar ``Func``, or ``bool`` column name). Multiple predicates
+                are AND-combined, and ``None`` breaks runs.
+            time: Optional numeric (``int``, ``float``) or ``datetime`` column
+                used to compute ``start``, ``end``, and ``duration``. Rows
+                where ``time`` is ``None`` are excluded before run detection.
+            partition_by: Optional partition key column name(s) or ``Column``
+                reference(s). If ``None`` or empty, the entire chain is treated
+                as a single partition.
+            order_by: Ordering column(s) or expression(s) within each
+                partition. Defaults to ``time`` ascending when ``time`` is
+                provided; required when ``time`` is ``None``. Include a
+                deterministic tie-breaker column if ``order_by`` can have ties.
+            max_gap: Optional non-negative threshold along ``time``. Splits a
+                matching run whenever the gap between consecutive matching rows
+                exceeds ``max_gap`` (it does not bridge ``False`` rows).
+                ``timedelta`` is supported when ``time`` is a ``datetime``
+                column.
+            index: Optional column name for a 0-based run index per partition
+                (assigned before any subsequent ``.filter()``). Omitted by
+                default.
+            **aggregates: Named aggregate ``Func`` expressions (such as
+                ``func.max("speed")`` or ``func.avg("score")``) evaluated on
+                the matching rows in each run.
+
+        Returns:
+            DataChain: A new DataChain with columns
+            ``*partition_by, [index,] [start, end, duration,] count, **aggregates``.
+
+        Example:
+            ```py
+            import datachain as dc
+            from datachain import C, func
+
+            chain = dc.read_values(
+                id=["a"] * 4,
+                t=[1, 2, 3, 4],
+                speed=[12, 15, 2, 14],
+            )
+            runs = chain.group_runs(
+                C("speed") > 10,
+                time="t",
+                partition_by="id",
+                index="run_idx",
+                peak_speed=func.max("speed"),
+            )
+            runs.order_by("run_idx").to_list()
+            # [("a", 0, 1, 2, 1, 2, 15), ("a", 1, 4, 4, 0, 1, 14)]
+            ```
+        """
+        from .group_runs import group_runs_chain
+
+        return group_runs_chain(
+            self,
+            *conditions,
+            time=time,
+            partition_by=partition_by,
+            order_by=order_by,
+            max_gap=max_gap,
+            index=index,
+            **aggregates,
+        )
 
     @property
     def namespace_name(self) -> str:

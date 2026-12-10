@@ -39,6 +39,7 @@ from datachain.data_storage.codec import (
 )
 from datachain.data_storage.db_engine import DatabaseEngine
 from datachain.data_storage.schema import DefaultSchema
+from datachain.data_storage.warehouse import UnnestColumnSpec
 from datachain.data_storage.writer import ID_BITS, LEDGER_COLUMNS
 from datachain.dataset import DatasetRecord, StorageURI
 from datachain.error import (
@@ -56,7 +57,7 @@ from datachain.sql.sqlite.base import (
     load_usearch_extension,
 )
 from datachain.sql.sqlite.types import adapt_array
-from datachain.sql.types import Array, DateTime
+from datachain.sql.types import Array, Binary, DateTime, String
 from datachain.utils import DataChainDir
 
 if TYPE_CHECKING:
@@ -1057,6 +1058,78 @@ class SQLiteWarehouse(AbstractWarehouse):
 
     def _system_random_expr(self):
         return self._system_row_number_expr() * 1103515245 + 12345
+
+    def unnest_query(
+        self,
+        query: "Select",
+        source_col: str,
+        output_columns: Sequence[UnnestColumnSpec],
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> "Select":
+        src = query.subquery()
+        je = (
+            func.json_each(src.c[source_col])
+            .table_valued("key", "value")
+            .alias("__dc_unnest")
+        )
+        joined = src.join(je, sqlalchemy.true(), isouter=keep_empty)
+
+        drop_names = {c.name for c in output_columns}
+        if drop_source:
+            drop_names.add(source_col)
+        if index_col is not None:
+            drop_names.add(index_col[0])
+
+        select_cols: list[Any] = [
+            c
+            for c in src.c
+            if c.name not in drop_names and not c.name.startswith("sys__")
+        ]
+
+        for spec in output_columns:
+            json_path = "$." + ".".join(spec.field_path) if spec.field_path else None
+            if spec.type_tag is not None:
+                check_expr = (
+                    je.c.value
+                    if json_path is None
+                    else func.json_extract(je.c.value, json_path)
+                )
+                raw_expr: Any = sqlalchemy.case(
+                    (check_expr.is_not(None), sqlalchemy.literal(spec.type_tag)),
+                    else_=sqlalchemy.null(),
+                )
+            elif json_path is not None:
+                raw_expr = func.json_extract(je.c.value, json_path)
+            else:
+                raw_expr = je.c.value
+
+            # Normalize JSON ISO-8601 datetime strings (e.g. "...T...Z" or "+02:00")
+            # to SQLite's native storage format ("YYYY-MM-DD HH:MM:SS[.ffffff]")
+            # so SQL comparisons, ORDER BY, and group_runs() match native columns.
+            if spec.type_tag is None:
+                if isinstance(spec.sql_type, DateTime) or spec.sql_type is DateTime:
+                    raw_expr = func.dt_cast(raw_expr)
+                elif isinstance(spec.sql_type, Binary) or spec.sql_type is Binary:
+                    # json_extract returns UTF-8 TEXT for Pydantic-dumped bytes;
+                    # cast to LargeBinary (SQLite BLOB) so SQL ops match native columns.
+                    raw_expr = sqlalchemy.cast(raw_expr, sqlalchemy.LargeBinary)
+
+            spec_sql_type = String() if spec.sql_type is str else spec.sql_type
+            select_cols.append(
+                sqlalchemy.type_coerce(raw_expr, spec_sql_type).label(spec.name)
+            )
+
+        if index_col is not None:
+            idx_name, idx_sql_type = index_col
+            select_cols.append(
+                sqlalchemy.type_coerce(je.c.key, idx_sql_type).label(idx_name)
+            )
+
+        inner = sqlalchemy.select(*select_cols).select_from(joined).subquery()
+        return sqlalchemy.select(*inner.c).select_from(inner)
 
     def create_pre_udf_table(self, query: "Select", name: str) -> "Table":
         """

@@ -99,6 +99,7 @@ if TYPE_CHECKING:
 
     from datachain.catalog import Catalog
     from datachain.data_storage import AbstractWarehouse
+    from datachain.data_storage.warehouse import UnnestColumnSpec
     from datachain.dataset import DatasetRecord
     from datachain.lib.udf import UDFAdapter, UDFPart, UDFResult
 
@@ -3126,6 +3127,66 @@ class DatasetQuery:
     ) -> "Self":
         query = self.clone()
         query.steps.append(SQLGroupBy(cols, group_by))
+        return query
+
+    @detach
+    def unnest(
+        self,
+        source_col: str,
+        output_columns: "Sequence[UnnestColumnSpec]",
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> "Self":
+        from .unnest import SQLUnnest
+
+        query = self.clone()
+        query.steps.append(
+            SQLUnnest(
+                source_col=source_col,
+                output_columns=tuple(output_columns),
+                drop_source=drop_source,
+                index_col=index_col,
+                keep_empty=keep_empty,
+            )
+        )
+        return query
+
+    @detach
+    def group_runs(
+        self,
+        *,
+        where: ColumnElement,
+        partition_cols: Sequence[str],
+        order_by: Sequence[ColumnElement],
+        time_col: str | None = None,
+        time_sql_type: Any = None,
+        duration_sql_type: Any = None,
+        is_datetime_time: bool = False,
+        max_gap: float | None = None,
+        index_col: str | None = None,
+        aggregates: Sequence[Label] = (),
+        agg_input_cols: Sequence[str] = (),
+    ) -> "Self":
+        from .group_runs import SQLGroupRuns
+
+        query = self.clone()
+        query.steps.append(
+            SQLGroupRuns(
+                where=where,
+                partition_cols=tuple(partition_cols),
+                order_by=tuple(order_by),
+                time_col=time_col,
+                time_sql_type=time_sql_type,
+                duration_sql_type=duration_sql_type,
+                is_datetime_time=is_datetime_time,
+                max_gap=max_gap,
+                index_col=index_col,
+                aggregates=tuple(aggregates),
+                agg_input_cols=tuple(agg_input_cols),
+            )
+        )
         return query
 
     def _check_same_database(self, other: "DatasetQuery") -> None:
