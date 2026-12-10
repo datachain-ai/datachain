@@ -1639,7 +1639,7 @@ class SignalSchema:
                     return rebuild(node.left).operate(
                         node.operator,
                         *[rebuild(c) for c in node.right.clauses],
-                        **node.modifiers,
+                        symmetric=bool(node.modifiers.get("symmetric")),
                     )
                 return rebuild(node.left).operate(node.operator, rebuild(node.right))
             if isinstance(node, BooleanClauseList):

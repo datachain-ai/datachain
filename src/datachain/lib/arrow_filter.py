@@ -19,7 +19,7 @@ from sqlalchemy.sql.visitors import iterate
 from datachain.hash_utils import hash_column_elements
 from datachain.lib.data_model import unwrap_optional
 from datachain.lib.utils import normalize_col_names
-from datachain.query.sql_filter import COMPARISONS, conjuncts, literal
+from datachain.query.sql_filter import COMPARISONS, conjuncts, literal, plain_column
 
 _NOT = (sa_op.inv, sa_op.is_false, sa_op.is_true)
 
@@ -51,16 +51,7 @@ def _filter_fields(
 def _filter_field(
     expr: Any, fields: dict[str, tuple[str, type]]
 ) -> tuple[str, type] | None:
-    # not SQL text, a name written unquoted (it may be a keyword), or another
-    # relation's column
-    if (
-        isinstance(expr, ColumnClause)
-        and not expr.is_literal
-        and getattr(expr.name, "quote", None) is not False
-        and expr.table is None
-    ):
-        return fields.get(expr.name)
-    return None
+    return fields.get(expr.name) if plain_column(expr) else None
 
 
 def _compare(
@@ -121,7 +112,8 @@ def _arrow_predicate(
         return pc.field(field[0]) == True  # noqa: E712
     if (
         isinstance(expr, BinaryExpression)
-        and not any(expr.modifiers.values())  # e.g. between(..., symmetric=True)
+        # e.g. between(..., symmetric=True); "_" keys are SQLAlchemy internals
+        and not any(v for k, v in expr.modifiers.items() if not k.startswith("_"))
         and (field := _filter_field(expr.left, fields)) is not None
     ):
         return _compare(pc.field(field[0]), expr.operator, expr.right, field[1])

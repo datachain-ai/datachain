@@ -1079,8 +1079,6 @@ def _scan_group_rest(
     batch_size: int,
     index: str,
 ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
-    key_cols = {c: hits[c].combine_chunks() for c in keys}
-    indices = pc.add(hits[index], start).combine_chunks()
     pos = hits[index].to_numpy()
     with safe_closing(
         part.to_batches(
@@ -1096,11 +1094,11 @@ def _scan_group_rest(
                 n = hi - lo
                 data = data.take(pa.array(pos[lo:hi] - offset))
                 read = {
-                    **{c: col.slice(lo, n) for c, col in key_cols.items()},
+                    **{c: hits[c].slice(lo, n).combine_chunks() for c in keys},
                     **dict(zip(rest, data.columns, strict=True)),
                 }
                 yield (
-                    indices.slice(lo, n),
+                    pa.array(pos[lo:hi] + start, pa.int64()),
                     pa.RecordBatch.from_arrays(
                         [read[c] for c in columns], names=columns
                     ),

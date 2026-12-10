@@ -7,6 +7,7 @@ import sqlalchemy as sa
 from sqlalchemy.sql.elements import (
     BindParameter,
     BooleanClauseList,
+    ColumnClause,
     False_,
     True_,
     _anonymous_label,
@@ -67,6 +68,17 @@ def _fits_type(node: BindParameter) -> bool:
     python_type = node.type.python_type
     values = (node.value or []) if node.expanding else [node.value]
     return all(isinstance(v, python_type) for v in values if v is not None)
+
+
+def plain_column(expr: Any) -> bool:
+    """A column of the relation read: not SQL text, a name written unquoted (it may
+    be a keyword), or another relation's column."""
+    return (
+        isinstance(expr, ColumnClause)
+        and not expr.is_literal
+        and getattr(expr.name, "quote", None) is not False
+        and expr.table is None
+    )
 
 
 def conjuncts(exprs: Iterable[Any]) -> Iterator[Any]:
