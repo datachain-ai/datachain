@@ -69,12 +69,14 @@ from datachain.lib.data_model import (
     annotation_parts,
     arm_selector,
     compute_model_fingerprint,
+    field_annotation,
     is_mapping_annotation,
     is_sequence_annotation,
     is_tuple_annotation,
     key_needs_json_decode,
     skip_optional_promotion,
     union_layout,
+    unwrap_annotated,
     unwrap_optional,
 )
 from datachain.lib.file import File
@@ -895,6 +897,7 @@ class SignalSchema:
 
     @classmethod
     def _requires_row_conversion(cls, annotation: DataType) -> bool:
+        annotation = unwrap_annotated(annotation)
         if ModelStore.is_pydantic(annotation):
             return True
 
@@ -919,6 +922,7 @@ class SignalSchema:
         """Whether a value declared as `annotation` could contain a `target`."""
 
         def contains(current: Any, seen: set[type]) -> bool:
+            current = unwrap_annotated(current)
             if isclass(current) and issubclass(current, target):
                 return True
 
@@ -1009,6 +1013,7 @@ class SignalSchema:
                 schema[param] = schema_type
                 continue
 
+            param_type = unwrap_annotated(param_type)
             param_origin = get_origin(param_type)
 
             # Strip a trailing None arm (Optional) from both sides, but keep a
@@ -1037,8 +1042,11 @@ class SignalSchema:
                 if param_type is Any:
                     schema[param] = schema_type
                     continue
-                if schema_opt:
-                    param_type = unwrap_optional(param_type)[0]
+                param_type = (
+                    unwrap_optional(param_type)[0]
+                    if schema_opt
+                    else unwrap_annotated(param_type)
+                )
 
             if param_type == schema_inner or (
                 isclass(param_type)
@@ -1066,6 +1074,7 @@ class SignalSchema:
             return None
 
         result = value
+        annotation = unwrap_annotated(annotation)
         origin = get_origin(annotation)
 
         if origin in (Union, types.UnionType):
@@ -1929,10 +1938,13 @@ class SignalSchema:
             col_type = SignalSchema._type_to_str(type_)
             print(col_name, col_type, sep=": ", file=file)
 
-            if get_origin(type_) is list:
-                args = get_args(type_)
-                if len(args) > 0 and ModelStore.is_pydantic(args[0]):
-                    sub_schema = SignalSchema({"* list of": args[0]})
+            unwrapped_type = unwrap_annotated(type_)
+            if get_origin(unwrapped_type) is list:
+                args = get_args(unwrapped_type)
+                if len(args) > 0 and ModelStore.is_pydantic(
+                    elem := unwrap_annotated(args[0])
+                ):
+                    sub_schema = SignalSchema({"* list of": elem})
                     sub_schema.print_tree(
                         indent=indent,
                         start_at=total_indent + indent,
@@ -2195,7 +2207,7 @@ class SignalSchema:
                     "Selection should match existing model fields"
                 )
                 field_info = model.model_fields[field_name]
-                field_type = field_info.annotation
+                field_type = field_annotation(field_info)
                 assert field_type is not None, "Model fields must be typed"
                 partial_type = _build_partial_type(
                     field_type, sub_selection, [*path, field_name]

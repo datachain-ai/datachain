@@ -3,10 +3,11 @@ import copy
 import hashlib
 import sys
 import threading
+import types
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, Union, get_args, get_origin
 
 import numpy as np
 import pyarrow as pa
@@ -20,7 +21,11 @@ from datachain import json
 from datachain.data_storage.codec import to_json_text
 from datachain.fs.reference import ReferenceFileSystem
 from datachain.lib import parquet_ranges
-from datachain.lib.convert.flatten import classify_field, flatten, iter_field_columns
+from datachain.lib.convert.flatten import (
+    classify_field,
+    flatten,
+    iter_field_column_types,
+)
 from datachain.lib.convert.unflatten import ABSENT, unflatten_to_json_pos
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
@@ -28,7 +33,11 @@ from datachain.lib.data_model import (
     arm_for_tag,
     arm_selector,
     dict_to_data_model,
+    field_annotation,
+    is_bare_dict_json_shape,
+    is_opaque_json_type,
     union_layout,
+    unwrap_annotated,
     unwrap_optional,
 )
 from datachain.lib.file import ArrowRow, File
@@ -537,10 +546,17 @@ class ArrowGenerator(Generator):
             signal_schema := _get_datachain_schema(schema)
         ):
             parents = _parent_tags(signal_schema, schema.names, paths)
-        names = [
-            ".".join(column)
+        col_types = [
+            (".".join(column), anno)
             for info, path in zip(model.model_fields.values(), paths, strict=True)
-            for column in iter_field_columns(info.annotation, (path,))
+            for column, anno in iter_field_column_types(field_annotation(info), (path,))
+        ]
+        names = [name for name, _ in col_types]
+        decode_cols = [
+            (name, anno)
+            for name, anno in col_types
+            if (idx := schema.get_field_index(name)) >= 0
+            and has_opaque_json(anno, schema.field(idx).type)
         ]
         wanted = {*names, *(tag for tag, _, _ in parents.values())}
         kw["columns"] = [c for c in schema.names if c in wanted]
@@ -550,6 +566,12 @@ class ArrowGenerator(Generator):
                 name: column.to_pylist(maps_as_pydicts="strict")
                 for name, column in zip(batch.schema.names, batch.columns, strict=True)
             }
+            for name, anno in decode_cols:
+                if name in values:
+                    arrow_type = batch.schema.field(name).type
+                    values[name] = [
+                        transform_opaque_json(v, anno, arrow_type) for v in values[name]
+                    ]
             for path, (tag, layout, arm) in parents.items():
                 # The parent's tag stands in for the path's own, set where it
                 # selects the arm holding the path.
@@ -596,8 +618,10 @@ class ArrowGenerator(Generator):
                 from datachain.lib.hf import convert_feature
 
                 value = convert_feature(value, feat, anno)
-            elif value is not None and ModelStore.is_pydantic(anno):
-                value = anno(**value)  # type: ignore[misc]
+            elif value is not None and (
+                fr := ModelStore.to_pydantic(unwrap_annotated(anno))
+            ):
+                value = fr(**value)
             values[field] = value
         return self.output_schema(**values)
 
@@ -703,7 +727,7 @@ def read_columns(
         for (field, info), (path, stored) in zip(
             model.model_fields.items(), signals.items(), strict=True
         ):
-            _check_output_shape(field, info.annotation, path, stored)
+            _check_output_shape(field, field_annotation(info), path, stored)
         return list(signals), _picked_schema([schema], list(signals))
 
     if columns is not None:
@@ -838,7 +862,7 @@ def _check_output_shape(field: str, anno: Any, path: str, stored: Any) -> None:
         if name in fields:
             _check_output_shape(
                 f"{field}.{name}",
-                info.annotation,
+                field_annotation(info),
                 f"{path}.{name}",
                 fields[name].annotation,
             )
@@ -1029,6 +1053,237 @@ def _json_text(value: Any) -> Any:
     if not isinstance(value, (dict, list)):
         return value
     return to_json_text(value)
+
+
+def _is_arrow_str(t: Any) -> bool:
+    return bool(pa.types.is_string(t) or pa.types.is_large_string(t))
+
+
+def _is_arrow_list(t: Any) -> bool:
+    return bool(pa.types.is_list(t) or pa.types.is_large_list(t))
+
+
+def _unwrap_dict_arrow(t: Any) -> Any:
+    while t is not None and pa.types.is_dictionary(t):
+        t = t.value_type
+    return t
+
+
+def _model_arm_matches_dict(
+    value: dict[str, Any], fr: type["BaseModel"], *, for_decode: bool
+) -> bool:
+    fields = fr.model_fields
+    if not for_decode and not (set(value) <= set(fields)):
+        return False
+    for name, f_info in fields.items():
+        inner, is_opt = unwrap_optional(f_info.annotation)
+        lit = get_args(inner) if get_origin(inner) is Literal else None
+        if for_decode:
+            val = value.get(name)
+            if (not is_opt and val is None) or (
+                lit is not None and val is not None and val not in lit
+            ):
+                return False
+        elif (
+            (f_info.is_required() and name not in value)
+            or (not is_opt and name in value and value[name] is None)
+            or (
+                name in value
+                and value[name] is not None
+                and lit is not None
+                and value[name] not in lit
+            )
+        ):
+            return False
+    return True
+
+
+def _matching_model_arms(
+    value: dict[str, Any], arms: list[Any], *, for_decode: bool
+) -> list[type["BaseModel"]]:
+    models = [
+        fr
+        for arm in arms
+        if (fr := ModelStore.to_pydantic(unwrap_annotated(arm))) is not None
+    ]
+    if not models:
+        return []
+    return [
+        fr for fr in models if _model_arm_matches_dict(value, fr, for_decode=for_decode)
+    ] or models
+
+
+_is_bare_dict_json_shape = is_bare_dict_json_shape
+
+
+def _is_opaque_leaf(py_type: Any, arrow_type: Any) -> bool:
+    is_opaque = is_opaque_json_type(py_type) or _is_bare_dict_json_shape(py_type)
+    if arrow_type is None:
+        return is_opaque
+    return _is_arrow_str(arrow_type) and is_opaque
+
+
+def _container_child(
+    origin: Any, args: tuple[Any, ...], arrow_type: Any
+) -> tuple[type, Any, Any] | None:
+    if origin is list and args and (arrow_type is None or _is_arrow_list(arrow_type)):
+        return list, args[0], None if arrow_type is None else arrow_type.value_type
+    if (
+        origin is dict
+        and len(args) == 2
+        and (arrow_type is None or pa.types.is_map(arrow_type))
+    ):
+        return dict, args[1], None if arrow_type is None else arrow_type.item_type
+    return None
+
+
+def _iter_opaque_fields(
+    fr: type["BaseModel"], arrow_type: Any, seen: set[type] | None = None
+) -> Iterator[tuple[str, Any, Any]]:
+    for name, f_info in fr.model_fields.items():
+        if arrow_type is None:
+            f_arrow = None
+        elif (idx := arrow_type.get_field_index(name)) >= 0:
+            f_arrow = arrow_type.field(idx).type
+        else:
+            continue
+        f_anno = field_annotation(f_info)
+        if has_opaque_json(f_anno, f_arrow, seen):
+            yield name, f_anno, f_arrow
+
+
+def has_opaque_json(
+    py_type: Any, arrow_type: Any = None, _seen: set[type] | None = None
+) -> bool:
+    """Whether ``py_type`` contains an opaque JSON field to encode or decode."""
+    arrow_type = _unwrap_dict_arrow(arrow_type)
+    if _is_opaque_leaf(py_type, arrow_type):
+        return True
+    base, _ = unwrap_optional(py_type)
+    origin, args = get_origin(base), get_args(base)
+    if origin in (Union, types.UnionType):
+        return any(
+            has_opaque_json(a, arrow_type, _seen) for a in args if a is not type(None)
+        )
+    if (child := _container_child(origin, args, arrow_type)) is not None:
+        return has_opaque_json(child[1], child[2], _seen)
+    if (fr := ModelStore.to_pydantic(base)) is not None and (
+        arrow_type is None or pa.types.is_struct(arrow_type)
+    ):
+        seen = set() if _seen is None else _seen
+        if fr not in seen:
+            seen.add(fr)
+            try:
+                return next(_iter_opaque_fields(fr, arrow_type, seen), None) is not None
+            finally:
+                seen.discard(fr)
+    return False
+
+
+def _decode_scalar(value: Any, *, is_optional: bool, is_list: bool = False) -> Any:
+    if not isinstance(value, str):
+        return value
+    if value == "":
+        return None if is_optional else ([] if is_list else {})
+    return json.loads(value)
+
+
+def _transform_model_dict(
+    value: dict[str, Any], models: list[type["BaseModel"]], arrow_type: Any
+) -> dict[str, Any]:
+    out = dict(value)
+    done: set[str] = set()
+    for fr in models:
+        for name, f_anno, f_arrow in _iter_opaque_fields(fr, arrow_type):
+            if name in out and name not in done:
+                out[name] = transform_opaque_json(out[name], f_anno, f_arrow)
+                done.add(name)
+    return out
+
+
+def _first_opaque_arm(arms: list[Any], expected: type, arrow_type: Any) -> Any | None:
+    return next(
+        (
+            a
+            for a in arms
+            if get_origin(unwrap_optional(a)[0]) is expected
+            and has_opaque_json(a, arrow_type)
+        ),
+        None,
+    )
+
+
+def _transform_opaque_union(
+    value: Any, arms: list[Any], arrow_type: Any, *, is_opt: bool
+) -> Any:
+    if (
+        arrow_type is not None
+        and _is_arrow_str(arrow_type)
+        and any(is_opaque_json_type(a) or _is_bare_dict_json_shape(a) for a in arms)
+    ):
+        return _decode_scalar(
+            value,
+            is_optional=is_opt or any(unwrap_optional(a)[1] for a in arms),
+            is_list=all(get_origin(unwrap_optional(a)[0]) is list for a in arms),
+        )
+    if isinstance(value, list) and (arrow_type is None or _is_arrow_list(arrow_type)):
+        arm = _first_opaque_arm(arms, list, arrow_type)
+        return (
+            transform_opaque_json(value, arm, arrow_type) if arm is not None else value
+        )
+    if isinstance(value, dict):
+        if (arrow_type is None or pa.types.is_struct(arrow_type)) and (
+            matched := _matching_model_arms(
+                value, arms, for_decode=arrow_type is not None
+            )
+        ):
+            return _transform_model_dict(value, matched, arrow_type)
+        if arrow_type is None and any(
+            is_opaque_json_type(a) or _is_bare_dict_json_shape(a) for a in arms
+        ):
+            return to_json_text(value)
+        if (arrow_type is None or pa.types.is_map(arrow_type)) and (
+            arm := _first_opaque_arm(arms, dict, arrow_type)
+        ) is not None:
+            return transform_opaque_json(value, arm, arrow_type)
+    return value
+
+
+def transform_opaque_json(value: Any, py_type: Any, arrow_type: Any = None) -> Any:
+    """Encode (``arrow_type=None``) or decode opaque JSON fields recursively."""
+    if value is None:
+        return None
+    arrow_type = _unwrap_dict_arrow(arrow_type)
+    base, is_opt = unwrap_optional(py_type)
+    if _is_opaque_leaf(py_type, arrow_type):
+        if arrow_type is None:
+            return value if isinstance(value, str) else to_json_text(value)
+        return _decode_scalar(
+            value, is_optional=is_opt, is_list=get_origin(base) is list
+        )
+    origin, args = get_origin(base), get_args(base)
+    result = value
+    if origin in (Union, types.UnionType):
+        arms = [a for a in args if a is not type(None)]
+        result = _transform_opaque_union(value, arms, arrow_type, is_opt=is_opt)
+    elif (child := _container_child(origin, args, arrow_type)) is not None:
+        kind, child_py, child_arrow = child
+        if kind is list and isinstance(value, list):
+            result = [
+                transform_opaque_json(item, child_py, child_arrow) for item in value
+            ]
+        elif kind is dict and isinstance(value, dict):
+            result = {
+                k: transform_opaque_json(v, child_py, child_arrow)
+                for k, v in value.items()
+            }
+    elif (
+        (fr := ModelStore.to_pydantic(base)) is not None
+        and isinstance(value, dict)
+        and (arrow_type is None or pa.types.is_struct(arrow_type))
+    ):
+        result = _transform_model_dict(value, [fr], arrow_type)
+    return result
 
 
 def _get_hf_schema(

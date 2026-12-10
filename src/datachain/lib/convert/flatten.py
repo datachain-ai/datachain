@@ -10,7 +10,9 @@ from datachain.lib.data_model import (
     TYPE_TAG_FIELD,
     UnionLayout,
     arm_selector,
+    field_annotation,
     union_layout,
+    unwrap_annotated,
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
@@ -37,8 +39,10 @@ def classify_field(annotation: Any) -> FieldKind:
 
 @lru_cache(maxsize=1024)
 def _classify_field(annotation: Any) -> FieldKind:
-    inner, is_optional = unwrap_optional(annotation)
-    return FieldKind(inner, is_optional, ModelStore.is_pydantic(inner))
+    inner, is_optional = unwrap_optional(annotation, strip_annotated=False)
+    base = unwrap_annotated(inner)
+    is_model = ModelStore.is_pydantic(base)
+    return FieldKind(base if is_model else inner, is_optional, is_model)
 
 
 def _field_kinds(
@@ -64,25 +68,40 @@ def iter_flat_columns(
 ) -> Iterator[tuple[str, ...]]:
     """Paths of the flat columns ``model`` emits, in storage order; a tagged-union
     node yields its ``_type_tag`` first, then its arms."""
-    for name, f_info in model.model_fields.items():
-        yield from iter_field_columns(f_info.annotation, (*_prefix, name))
+    for col, _ in iter_flat_column_types(model, _prefix):
+        yield col
 
 
 def iter_field_columns(anno: Any, path: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
+    for col, _ in iter_field_column_types(anno, path):
+        yield col
+
+
+def iter_flat_column_types(
+    model: type[BaseModel], _prefix: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], Any]]:
+    """``(path, annotation)`` for each flat column ``model`` emits, in storage order."""
+    for name, f_info in model.model_fields.items():
+        yield from iter_field_column_types(field_annotation(f_info), (*_prefix, name))
+
+
+def iter_field_column_types(
+    anno: Any, path: tuple[str, ...]
+) -> Iterator[tuple[tuple[str, ...], Any]]:
     if (layout := union_layout(anno)) is not None:
-        yield (*path, TYPE_TAG_FIELD)
+        yield (*path, TYPE_TAG_FIELD), str | None
         for arm in layout.arms:
             arm_path = (*path, arm_selector(arm)) if layout.use_slots else path
             if (fr := ModelStore.to_pydantic(arm)) is not None:
-                yield from iter_flat_columns(fr, arm_path)
+                yield from iter_flat_column_types(fr, arm_path)
             else:
-                yield arm_path
+                yield arm_path, arm
         return
     inner, _ = unwrap_optional(anno)
     if (fr := ModelStore.to_pydantic(inner)) is not None:
-        yield from iter_flat_columns(fr, path)
+        yield from iter_flat_column_types(fr, path)
     else:
-        yield path
+        yield path, anno
 
 
 def flatten(obj: BaseModel) -> tuple:

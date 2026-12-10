@@ -4,7 +4,6 @@ import inspect
 import io
 import logging
 import os
-import os.path
 import sys
 import warnings
 from collections.abc import Callable, Iterator, Sequence
@@ -53,6 +52,7 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
+    field_annotation,
     union_layout,
     unwrap_optional,
 )
@@ -108,6 +108,7 @@ from datachain.utils import (
 )
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
+from .parquet import DEFAULT_PARQUET_CHUNK_SIZE
 from .utils import (
     DatasetMergeError,
     DatasetPrepareError,
@@ -126,8 +127,6 @@ C = Column
 
 _T = TypeVar("_T")
 UDFObjT = TypeVar("UDFObjT", bound=UDFBase)
-
-DEFAULT_PARQUET_CHUNK_SIZE = 100_000
 
 # Frozen name for the temp similarity-score column (must be deterministic
 # across runs so chain hashes stay stable for checkpoint reuse).
@@ -2226,6 +2225,7 @@ class DataChain:
         self,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         include_sentinels: bool = False,
+        max_row_group_bytes: int | None = None,
     ) -> tuple[list[str], Iterator[list[list[Any]]]]:
         """Returns column names and the results as an iterator that provides chunks,
         with each chunk containing a list of columns, where each column contains a
@@ -2235,6 +2235,14 @@ class DataChain:
         ``include_sentinels`` keeps the ``_type_tag`` discriminator, which round-trip
         formats (parquet) need to reconstruct a multi-arm union.
         """
+        from .parquet import _estimate_value_bytes, _validate_positive_int
+
+        chunk_size = _validate_positive_int("chunk_size", chunk_size)
+        if max_row_group_bytes is not None:
+            max_row_group_bytes = _validate_positive_int(
+                "max_row_group_bytes", max_row_group_bytes
+            )
+
         headers, _ = self._effective_signals_schema.get_headers_with_length(
             include_sentinels=include_sentinels
         )
@@ -2242,15 +2250,29 @@ class DataChain:
 
         results_iter = self._leaf_values(include_sentinels=include_sentinels)
 
-        def column_chunks() -> Iterator[list[list[Any]]]:
-            for chunk in batched(results_iter, chunk_size):
-                yield (
-                    [list(col) for col in zip(*chunk, strict=True)]
-                    if column_names
-                    else []
-                )
+        def _row_batches() -> Iterator[Sequence[tuple[Any, ...]]]:
+            if max_row_group_bytes is None:
+                yield from batched(results_iter, chunk_size)
+                return
+            batch: list[tuple[Any, ...]] = []
+            batch_bytes = 0
+            for row in results_iter:
+                row_bytes = sum(_estimate_value_bytes(v) for v in row)
+                if batch and (
+                    len(batch) >= chunk_size
+                    or batch_bytes + row_bytes > max_row_group_bytes
+                ):
+                    yield batch
+                    batch, batch_bytes = [], 0
+                batch.append(row)
+                batch_bytes += row_bytes
+            if batch:
+                yield batch
 
-        return column_names, column_chunks()
+        return column_names, (
+            [list(col) for col in zip(*chunk, strict=True)] if column_names else []
+            for chunk in _row_batches()
+        )
 
     @overload
     def results(self) -> list[tuple[Any, ...]]: ...
@@ -3068,7 +3090,7 @@ class DataChain:
             output = {column: model}  # type: ignore[dict-item]
         else:
             output = {
-                name: info.annotation  # type: ignore[misc]
+                name: field_annotation(info)  # type: ignore[misc]
                 for name, info in model.model_fields.items()
             }
 
@@ -3103,102 +3125,56 @@ class DataChain:
         partition_cols: Sequence[str] | None = None,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         fs_kwargs: dict[str, Any] | None = None,
+        *,
+        max_row_group_bytes: int | None = None,
+        max_shard_bytes: int | None = None,
         **kwargs,
     ) -> None:
-        """Save chain to parquet file with SignalSchema metadata.
+        """Save chain to parquet file or sharded parquet directory with SignalSchema.
 
         Parameters:
-            path: Path or a file-like binary object to save the file. This supports
-                local paths as well as remote paths, such as s3:// or hf:// with fsspec.
+            path: Path, directory (when ``max_shard_bytes`` is set), or file-like
+                binary object to save the file. Supports local paths as well as
+                remote paths, such as s3:// or hf:// with fsspec.
             partition_cols: Column names by which to partition the dataset.
-            chunk_size: The chunk size of results to read and convert to columnar
-                data, to avoid running out of memory.
+            chunk_size: Maximum number of rows per chunk/row group to read and
+                convert to columnar data, to avoid running out of memory.
             fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
                 when writing (e.g., s3://, gs://, hf://), fsspec-specific options
                 are supported.
+            max_row_group_bytes: Optional approximate byte limit per buffered chunk /
+                row group. When set, flushes a chunk before adding a row that would
+                exceed this byte budget (always yielding at least 1 row per chunk).
+            max_shard_bytes: Optional soft target (Arrow in-memory byte budget) per
+                output shard file. A single row exceeding this budget still gets its
+                own shard, and Parquet footer metadata (including ``SignalSchema``) is
+                not counted, so written file sizes can exceed ``max_shard_bytes``.
+                When set, treats ``path`` as a directory and writes
+                ``part-00000.parquet``, ``part-00001.parquet``, ... Cannot be combined
+                with ``partition_cols`` or a file-like binary object.
 
         A `Union` signal is written with its `_type_tag` column, which names the arm
         each value holds. Dropping that column loses the arm types on read-back.
+
+        Example:
+            ```py
+            chain.to_parquet("out.parquet", max_row_group_bytes=64 * 1024 * 1024)
+            # Soft target per shard (writes part-00000.parquet, ...)
+            chain.to_parquet("shards/", max_shard_bytes=256 * 1024 * 1024)
+            ```
         """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        from .parquet import to_parquet_chain
 
-        from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-
-        fsspec_fs = None
-
-        if isinstance(path, str) and "://" in path:
-            from datachain.client.fsspec import Client
-
-            client = Client.get_implementation(path)
-            storage = client.storage_uri(client.split_url(path)[0])
-            fs_kwargs = {
-                **self._query.catalog.client_config_for(storage),
-                **(fs_kwargs or {}),
-            }
-
-            if path.startswith("file://"):
-                # pyarrow does not handle file:// uris, and needs a direct path instead.
-                from urllib.parse import urlparse
-
-                path = urlparse(path).path
-                if sys.platform == "win32":
-                    path = os.path.normpath(path.lstrip("/"))
-
-            fsspec_fs = client.create_fs(**fs_kwargs)
-
-        _partition_cols = list(partition_cols) if partition_cols else None
-        signal_schema_metadata = json.dumps(
-            self._effective_signals_schema.serialize(), ensure_ascii=False
-        ).encode("utf-8")
-
-        column_names, column_chunks = self.to_columnar_data_with_names(
-            chunk_size, include_sentinels=True
+        to_parquet_chain(
+            self,
+            path,
+            partition_cols=partition_cols,
+            chunk_size=chunk_size,
+            fs_kwargs=fs_kwargs,
+            max_row_group_bytes=max_row_group_bytes,
+            max_shard_bytes=max_shard_bytes,
+            **kwargs,
         )
-
-        parquet_schema = None
-        parquet_writer = None
-        first_chunk = True
-
-        for chunk in column_chunks:
-            # pyarrow infers the best parquet schema from the python types of
-            # the input data.
-            table = pa.Table.from_pydict(
-                dict(zip(column_names, chunk, strict=False)),
-                schema=parquet_schema,
-            )
-
-            # Preserve any existing metadata, and add the DataChain SignalSchema.
-            existing_metadata = table.schema.metadata or {}
-            merged_metadata = {
-                **existing_metadata,
-                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY: signal_schema_metadata,
-            }
-            table = table.replace_schema_metadata(merged_metadata)
-            parquet_schema = table.schema
-
-            if _partition_cols:
-                # Write to a partitioned parquet dataset.
-                pq.write_to_dataset(
-                    table,
-                    root_path=path,
-                    partition_cols=_partition_cols,
-                    filesystem=fsspec_fs,
-                    **kwargs,
-                )
-            else:
-                if first_chunk:
-                    # Write to a single parquet file.
-                    parquet_writer = pq.ParquetWriter(
-                        path, parquet_schema, filesystem=fsspec_fs, **kwargs
-                    )
-                    first_chunk = False
-
-                assert parquet_writer
-                parquet_writer.write_table(table)
-
-        if parquet_writer:
-            parquet_writer.close()
 
     def to_csv(
         self,
