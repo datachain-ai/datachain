@@ -1,3 +1,5 @@
+import threading
+
 from fsspec import Callback
 from fsspec.callbacks import TqdmCallback
 from tqdm.auto import tqdm as _tqdm
@@ -35,11 +37,27 @@ class CombinedDownloadCallback(Callback):
 
 
 class TqdmCombinedDownloadCallback(CombinedDownloadCallback, TqdmCallback):
+    """Thread-safe: UDF worker threads share one download callback."""
+
     def __init__(self, tqdm_kwargs=None, *args, **kwargs):
+        self._lock = threading.Lock()
         self.files_count = 0
         super().__init__(tqdm_kwargs, *args, **kwargs)
 
+    def relative_update(self, inc=1):
+        with self._lock:
+            super().relative_update(inc)
+
+    def absolute_update(self, value):
+        with self._lock:
+            super().absolute_update(value)
+
     def increment_file_count(self, n: int = 1) -> None:
-        self.files_count += n
-        if self.tqdm is not None:
-            self.tqdm.postfix = f"{self.files_count} files"
+        with self._lock:
+            self.files_count += n
+            if self.tqdm is not None:
+                self.tqdm.postfix = f"{self.files_count} files"
+
+    def close(self):
+        with self._lock:
+            super().close()

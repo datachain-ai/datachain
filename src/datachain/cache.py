@@ -142,15 +142,28 @@ class Cache:  # noqa: PLW1641
         )
         try:
             await client.get_file(from_path, tmp_info, callback=cb, version_id=version)
-            self._publish(tmp_info, path)
+        except BaseException:
+            self._discard(tmp_info, path)
+            raise
         finally:
-            try:
-                if not callback:
-                    cb.close()
-                remove(tmp_info)
-            finally:
-                # Any object at `path` is complete, whoever published it.
-                self.odb.protect(path)
+            if not callback:
+                cb.close()
+        # The publish fallback may copy or lock, so it runs off the event loop;
+        # the thread cleans up tmp_info even if this task is cancelled.
+        await asyncio.to_thread(self._commit, tmp_info, path)
+
+    def _commit(self, tmp_path: str, path: str) -> None:
+        try:
+            self._publish(tmp_path, path)
+        finally:
+            self._discard(tmp_path, path)
+
+    def _discard(self, tmp_path: str, path: str) -> None:
+        try:
+            remove(tmp_path)
+        finally:
+            # Any object at `path` is complete, whoever published it.
+            self.odb.protect(path)
 
     def _publish(self, tmp_path: str, path: str) -> None:
         shard = os.path.dirname(path)

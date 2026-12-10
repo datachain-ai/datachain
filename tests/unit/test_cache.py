@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import os
+import shutil
 import stat
 import sys
 import threading
@@ -581,3 +582,60 @@ def test_put_in_cache_hit_checks_the_source_and_download_hit_does_not(cache):
     assert client.download(file) is False
     with pytest.raises(FileNotFoundError, match="changed on the source"):
         client.put_in_cache(file)
+
+
+def test_download_publishes_off_the_event_loop(cache, monkeypatch):
+    file = File(source="s3://bucket", path="loop.bin", etag="e1", size=4)
+    _patch_links(monkeypatch, cache, "cross-volume")
+    real_copyfile = shutil.copyfile
+    copy_threads: list[int] = []
+
+    def copyfile(src, dst, *args, **kwargs):
+        copy_threads.append(threading.get_ident())
+        return real_copyfile(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("datachain.cache.shutil.copyfile", copyfile)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"loop"}, delay=0)
+
+    async def download():
+        await cache.download(file, client)
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(download())
+
+    assert copy_threads
+    assert loop_thread not in copy_threads
+    assert Path(cache.get_path(file)).read_bytes() == b"loop"
+
+
+def test_download_cancelled_during_publish_still_publishes_and_cleans_up(
+    cache, monkeypatch
+):
+    file = File(source="s3://bucket", path="cancel.bin", etag="e1", size=6)
+    real_publish = cache._publish
+    started, release = threading.Event(), threading.Event()
+    done: list[str] = []
+
+    def slow_publish(tmp_path, path):
+        started.set()
+        assert release.wait(3)
+        real_publish(tmp_path, path)
+        done.append(path)
+
+    monkeypatch.setattr(cache, "_publish", slow_publish)
+    client = _FakeDownloadClient(cache, {file.get_fs_path(): b"cancel"}, delay=0)
+
+    async def cancel_while_publishing():
+        task = asyncio.create_task(cache.download(file, client))
+        await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+
+    asyncio.run(cancel_while_publishing())
+
+    assert done
+    assert Path(cache.get_path(file)).read_bytes() == b"cancel"
+    assert cache.odb.is_protected(cache.get_path(file))
+    assert os.listdir(cache.tmp_dir) == []
