@@ -1,3 +1,4 @@
+import logging
 import re
 import warnings
 from collections.abc import Callable, Iterator
@@ -8,11 +9,24 @@ from pydantic import BaseModel
 
 from datachain.lib.udf import BindContext, BoundSpec
 from datachain.llm import engine
-from datachain.llm.content import MEDIA_VALUES, Media, build_messages, to_text
+from datachain.llm.content import (
+    DEFAULT_FRAMES,
+    DEFAULT_MAX_EDGE,
+    MEDIA_VALUES,
+    Media,
+    build_messages,
+    to_text,
+    validate_sampling,
+)
 from datachain.llm.types import Usage
 
 if TYPE_CHECKING:
     from datachain.lib.settings import Settings
+
+logger = logging.getLogger("datachain")
+
+OnError = Literal["raise", "null"]
+ON_ERROR_VALUES = get_args(OnError)
 
 
 class LLMConfigError(engine.LLMError):
@@ -90,6 +104,9 @@ class LLMSpec(BoundSpec):
     retries: int = 1
     fallback: str | list[str] | None = None
     include_usage: bool = False
+    frames: int = DEFAULT_FRAMES
+    max_edge: int = DEFAULT_MAX_EDGE
+    on_error: OnError = "raise"
     params: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -117,6 +134,11 @@ class LLMSpec(BoundSpec):
             )
         if self.retries < 0:
             raise ValueError(f"retries must be >= 0, got {self.retries}")
+        validate_sampling(self.frames, self.max_edge)
+        if self.on_error not in ON_ERROR_VALUES:
+            raise ValueError(
+                f"on_error must be 'raise' or 'null', got {self.on_error!r}"
+            )
         if self.fallback is not None and not (
             isinstance(self.fallback, str)
             or (
@@ -177,7 +199,10 @@ class LLMSpec(BoundSpec):
         captured here. Well-known credential keys are stripped so secrets never
         enter the key. ``retries`` and ``fallback`` are excluded (reliability
         policy, not part of the request) so changing them resumes from the
-        checkpoint instead of re-running primary-answered rows.
+        checkpoint instead of re-running primary-answered rows. ``frames``,
+        ``max_edge``, and ``on_error`` enter the key only when changed from their
+        defaults, so keys of existing specs stay stable while separating
+        ``on_error="null"`` checkpoints from ``on_error="raise"``.
         """
         schema_repr: Any = None
         if self.schema is not None:
@@ -190,7 +215,7 @@ class LLMSpec(BoundSpec):
         if isinstance(llm_params, dict):
             params = {**llm_params, **self.params}
         params = _without_secrets(params)
-        return (
+        key: tuple = (
             self.kind,
             model,
             self.prompt,
@@ -202,6 +227,11 @@ class LLMSpec(BoundSpec):
             self.include_usage,
             _canonical(params),
         )
+        if (self.frames, self.max_edge) != (DEFAULT_FRAMES, DEFAULT_MAX_EDGE):
+            key += (("frames", self.frames), ("max_edge", self.max_edge))
+        if self.on_error != "raise":
+            key += (("on_error", self.on_error),)
+        return key
 
     def _resolve_model(self, settings: "Settings") -> str:
         model = self.llm or settings.llm
@@ -231,18 +261,33 @@ class LLMSpec(BoundSpec):
         to_many: bool,
     ) -> Any:
         if value is None:  # no input, no model call: propagate None (empty in .gen())
-            if to_many:
-                return []
-            return (None, Usage()) if self.include_usage else None
-        result, usage = self._call(model, params, value, context)
+            return self._empty(to_many)
+        try:
+            result, usage = self._call(model, params, value, context)
+        except ImportError:
+            raise
+        except Exception as exc:
+            if self.on_error != "null":
+                raise
+            logger.warning(
+                "llm.%s failed for a row, storing None (on_error='null'): %s: %s",
+                self.kind,
+                type(exc).__name__,
+                exc,
+            )
+            return self._empty(to_many)
         if to_many:  # .gen(): fan the list out, one row per item
             if not self.include_usage:
                 return result
-            # per-call usage on the first row, zero on the rest, so a sum counts it once
-            return [
-                (item, usage if i == 0 else Usage()) for i, item in enumerate(result)
-            ]
+            # per-call tokens on the first row, zero on the rest, so a sum counts once
+            rest = Usage(model=usage.model)
+            return [(item, usage if i == 0 else rest) for i, item in enumerate(result)]
         return (result, usage) if self.include_usage else result
+
+    def _empty(self, to_many: bool) -> Any:
+        if to_many:
+            return []
+        return (None, Usage()) if self.include_usage else None
 
     def _call(
         self, model: str, params: dict[str, Any], value: Any, context: Any
@@ -254,7 +299,14 @@ class LLMSpec(BoundSpec):
                 model, to_text(value), self.retries, self.fallback, params
             )
 
-        messages = build_messages(self._build_prompt(), value, self.type, context)
+        messages = build_messages(
+            self._build_prompt(),
+            value,
+            self.type,
+            context,
+            frames=self.frames,
+            max_edge=self.max_edge,
+        )
         if self.kind == "classify":
             return engine.classify(
                 model,

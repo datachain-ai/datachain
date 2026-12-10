@@ -1,9 +1,9 @@
 from collections.abc import Sequence
 from typing import Any
 
-from datachain.llm.content import Media
+from datachain.llm.content import DEFAULT_FRAMES, DEFAULT_MAX_EDGE, Media
 from datachain.llm.engine import LLMError
-from datachain.llm.spec import LLMConfigError, LLMSpec
+from datachain.llm.spec import LLMConfigError, LLMSpec, OnError
 from datachain.llm.types import Usage
 
 
@@ -18,6 +18,9 @@ def complete(
     retries: int = 1,
     fallback: str | list[str] | None = None,
     include_usage: bool = False,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+    on_error: OnError = "raise",
     **params: Any,
 ) -> LLMSpec:
     """Generate text or extract a structured object from a column.
@@ -46,7 +49,14 @@ def complete(
         include_usage (bool): When True, the call returns a tuple
             ``(value, dc.llm.Usage)``, used with the multi-output form that names
             both columns:
-            ``.map(llm.complete(...), output={"res": Scene, "tok": dc.llm.Usage})``.
+            ``.map(llm.complete(...), output={"res": Scene | None, "tok": Usage})``
+            (or ``output=["res", "tok"]`` to infer types).
+        frames (int): Frames sampled from a ``VideoFragment`` input (or passed to
+            an ``__llm_content__`` hook).
+        max_edge (int): Longest side, in pixels, of each sampled video frame.
+        on_error ("raise" | "null"): ``"null"`` stores ``None`` for a row whose
+            input cannot be read or whose model call fails (no rows in
+            ``.gen()``) and logs a warning, instead of failing the whole job.
         params (Any): Extra arguments forwarded to the underlying model call.
 
     Returns:
@@ -69,6 +79,9 @@ def complete(
         retries=retries,
         fallback=fallback,
         include_usage=include_usage,
+        frames=frames,
+        max_edge=max_edge,
+        on_error=on_error,
         params=params,
     )
 
@@ -84,6 +97,9 @@ def classify(
     retries: int = 1,
     fallback: str | list[str] | None = None,
     include_usage: bool = False,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+    on_error: OnError = "raise",
     **params: Any,
 ) -> LLMSpec:
     """Categorize a column into exactly one of the given labels.
@@ -98,8 +114,8 @@ def classify(
         llm (str | None): Per-call model override.
         retries (int): Transient and schema-validation retry budget.
         fallback (str | list[str] | None): Model string(s) tried on failure.
-        include_usage (bool): Also emit a ``dc.llm.Usage`` column (see ``complete``).
-        params (Any): Extra arguments forwarded to the underlying model call.
+        include_usage (bool): Also emit a ``dc.llm.Usage`` column.
+            See ``complete`` for ``frames``, ``max_edge``, ``on_error``, and ``params``.
 
     Returns:
         LLMSpec: A spec whose output type is ``str``.
@@ -119,6 +135,9 @@ def classify(
         retries=retries,
         fallback=fallback,
         include_usage=include_usage,
+        frames=frames,
+        max_edge=max_edge,
+        on_error=on_error,
         params=params,
     )
 
@@ -133,6 +152,9 @@ def score(
     retries: int = 1,
     fallback: str | list[str] | None = None,
     include_usage: bool = False,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+    on_error: OnError = "raise",
     **params: Any,
 ) -> LLMSpec:
     """Numeric scoring of a column against a prompt.
@@ -146,8 +168,8 @@ def score(
         llm (str | None): Per-call model override.
         retries (int): Transient and schema-validation retry budget.
         fallback (str | list[str] | None): Model string(s) tried on failure.
-        include_usage (bool): Also emit a ``dc.llm.Usage`` column (see ``complete``).
-        params (Any): Extra arguments forwarded to the underlying model call.
+        include_usage (bool): Also emit a ``dc.llm.Usage`` column.
+            See ``complete`` for ``frames``, ``max_edge``, ``on_error``, and ``params``.
 
     Returns:
         LLMSpec: A spec whose output type is ``float``.
@@ -162,6 +184,9 @@ def score(
         retries=retries,
         fallback=fallback,
         include_usage=include_usage,
+        frames=frames,
+        max_edge=max_edge,
+        on_error=on_error,
         params=params,
     )
 
@@ -173,6 +198,7 @@ def embed(
     retries: int = 1,
     fallback: str | list[str] | None = None,
     include_usage: bool = False,
+    on_error: OnError = "raise",
     **params: Any,
 ) -> LLMSpec:
     """Embed a column into a vector.
@@ -184,7 +210,7 @@ def embed(
         fallback (str | list[str] | None): Model string(s) tried on failure.
         include_usage (bool): Also emit a ``dc.llm.Usage`` column (see ``complete``).
             Embeddings report no output tokens, so ``output_tokens`` stays 0.
-        params (Any): Extra arguments forwarded to the underlying model call.
+            See ``complete`` for ``on_error`` and ``params``.
 
     Returns:
         LLMSpec: A spec whose output type is ``list[float]``.
@@ -196,6 +222,7 @@ def embed(
         retries=retries,
         fallback=fallback,
         include_usage=include_usage,
+        on_error=on_error,
         params=params,
     )
 

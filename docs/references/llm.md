@@ -1,7 +1,7 @@
 # LLM Operations
 
 `datachain.llm` provides named LLM operations over chain columns, parallel to
-[`datachain.func`](func.md). Where `func` transpiles to SQL, `llm` calls a model:
+[`datachain.func`](func.md). Where `func` runs directly in the query engine, `llm` calls a model:
 each operation runs one (expensive) model call per row and materializes the result
 as a typed, cached, lineage-tracked column.
 
@@ -44,9 +44,10 @@ matching `read_storage(type=...)` is usually all you need:
 | `str`, Pydantic model | text (a model → JSON) |
 | `TextFile` (`type="text"`) | text |
 | `ImageFile` (`type="image"`), video frame | image (needs a vision model) |
+| `VideoFragment` | `frames` sampled images, each after a `[path t=1.25s]` label |
 | `File` (untyped) | text (`read_text`; errors if the bytes are binary) |
 | `bytes` | text (errors if not UTF-8) |
-| `AudioFile` / `VideoFile` | error; decode first (extract frames or a transcript) |
+| `AudioFile` / `VideoFile` | error; decode first (a fragment, frames, or a transcript) |
 
 ```python
 # ImageFile is encoded as an image automatically; no type= needed:
@@ -76,6 +77,42 @@ Rules to keep in mind:
 - A `None` (missing) input skips the model call and yields `None`, so an `llm.*`
   output column is always optional. In `.gen()` a `None` input emits no rows.
 
+A `VideoFragment` is sampled at `frames` evenly spaced times across
+`[start, end)` (default 8). Each frame is resized to `max_edge` pixels on its
+longest side (default 768) and sent as JPEG. Frames are located by presentation
+timestamp, so variable frame rates and non-zero start times work. Duplicate
+frames are skipped:
+
+```python
+.map(verdict=llm.classify("clip", into=["ok", "unsafe"], frames=16))
+```
+
+### Custom rendering hooks
+
+A model can control how it is sent by defining either hook:
+
+- `__llm_text__(self) -> str`: its text form, used wherever the value is sent as
+  text (the input column, `context=`, `embed`).
+- `__llm_content__(self, *, frames=8, max_edge=768) -> list[Content]`: any mix of
+  `Text`, `Image` and `Document` parts from `datachain.llm.content`. It wins over
+  `__llm_text__` for the input column unless `type=` is set. `video_content()`
+  renders one fragment, so a multi-camera model can label each camera:
+
+```python
+from datachain.llm.content import video_content
+
+
+class Cameras(dc.DataModel):
+    top: dc.VideoFragment
+    wrist: dc.VideoFragment
+
+    def __llm_content__(self, *, frames=8, max_edge=768):
+        return [
+            *video_content(self.top, frames=frames, max_edge=max_edge, label="top"),
+            *video_content(self.wrist, frames=frames, max_edge=max_edge, label="wrist"),
+        ]
+```
+
 `embed` takes text only (`str`, `TextFile`, or a model); embedding an image or
 document raises. Embed a text column or a caption you generated, then vector-search:
 
@@ -100,20 +137,24 @@ output-affecting params in the dict form or in per-call keyword arguments.
 
 Pass `include_usage=True` to capture token counts for a call. The function then
 returns a tuple `(value, dc.llm.Usage)`, so you name both columns with the
-multi-output form (the value column keeps its plain type, no wrapper):
+multi-output form (use `Scene | None` or `output=["res", "tok"]` when inputs
+can be `None` or `on_error="null"` is set):
 
 ```python
 .map(
     llm.complete("file", schema=Scene, include_usage=True),
-    output={"res": Scene, "tok": dc.llm.Usage},
+    output={"res": Scene | None, "tok": dc.llm.Usage},
 )
-# res: Scene   (res.risk works),  tok: Usage
+# res: Scene | None   (or output=["res", "tok"]),  tok: Usage
 ```
 
-`Usage` has `input_tokens` and `output_tokens`. Aggregate on it afterwards:
+`Usage` records `input_tokens`, `output_tokens`, and `model` (the provider's
+reported model, showing when a `fallback` answered). Aggregate on it afterwards:
 
 ```python
-chain.agg(in_tok=dc.func.sum("tok.input_tokens"))
+chain.sum("tok.input_tokens")
+# or per group:
+chain.group_by(in_tok=dc.func.sum("tok.input_tokens"), partition_by="group")
 ```
 
 Notes:
@@ -137,11 +178,16 @@ Reliability is layered:
   calls), caches them, and retries transient fetch errors; tune with
   `.settings(prefetch=N)`.
 - **Model calls**: guarded per call with `retries=` and `fallback=`.
+- **Rows**: with `on_error="null"`, a row whose input cannot be read (e.g. a
+  missing video) or whose call still fails stores `None` (no rows in `.gen()`)
+  and logs a warning, so one bad row does not fail a long job. The default
+  `"raise"` fails the job; switching between `"null"` and `"raise"` invalidates
+  the cache so `None` error rows are not reused under `"raise"`.
 
 Materialized `llm.*` columns are cached and versioned, so re-running a chain reads
 the stored result instead of re-calling the model; the cache invalidates when any
 output-affecting input changes (model, prompt, schema, the input column, `type`,
-params, ...).
+`frames`, `max_edge`, `on_error`, params, ...).
 
 ## No fused predicate
 
@@ -164,3 +210,5 @@ hard boolean so re-thresholding stays free:
 ::: datachain.llm.score
 
 ::: datachain.llm.embed
+
+::: datachain.llm.Usage

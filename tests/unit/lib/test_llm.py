@@ -854,3 +854,207 @@ def test_content_raises_on_no_message():
 
 def test_finish_reason_empty_on_no_choices():
     assert engine._finish_reason(types.SimpleNamespace(choices=[])) == ""
+
+
+class Trajectory(BaseModel):
+    steps: list[str]
+
+    def __llm_text__(self) -> str:
+        return " -> ".join(self.steps)
+
+
+class Clip(BaseModel):
+    name: str
+
+    def __llm_text__(self) -> str:
+        return f"clip {self.name}"
+
+    def __llm_content__(self, *, frames: int = 8, max_edge: int = 768) -> list:
+        label = f"{self.name} frames={frames} edge={max_edge}"
+        return [Text(label), Image(b"J", "x/y")]
+
+
+class BadTextHook(BaseModel):
+    def __llm_text__(self):
+        return 42
+
+
+def test_llm_text_hook_used_for_input_context_and_embed(fake_llm):
+    traj = Trajectory(steps=["plan", "act"])
+    assert resolve(traj) == Text("plan -> act")
+    assert to_text(traj) == "plan -> act"
+    msgs = build_messages("p", "v", context=traj)
+    assert "Context:\nplan -> act" in msgs[0]["content"]
+    bind(llm.embed("t"), llm="m")(traj)
+    assert fake_llm.embedding_calls[-1]["input"] == ["plan -> act"]
+
+
+def test_llm_text_hook_must_return_str():
+    with pytest.raises(engine.LLMError, match=r"__llm_text__\(\) must return str"):
+        to_text(BadTextHook())
+
+
+def test_llm_content_hook_receives_frames_and_max_edge(fake_llm):
+    bind(llm.complete("c", "p", frames=3, max_edge=99), llm="m")(Clip(name="a"))
+    content = fake_llm.calls[-1]["messages"][0]["content"]
+    assert content[0] == {"type": "text", "text": "p"}
+    assert content[1] == {"type": "text", "text": "a frames=3 edge=99"}
+    assert content[2]["type"] == "image_url"
+
+
+def test_llm_content_hook_wins_over_text_hook_unless_type_is_set():
+    parts = build_messages(None, Clip(name="a"))[0]["content"]
+    assert [p["type"] for p in parts] == ["text", "image_url"]
+    as_text = build_messages(None, Clip(name="a"), type_="text")[0]["content"]
+    assert as_text == "clip a"
+
+
+@pytest.mark.parametrize(
+    ("bad_return", "match"),
+    [
+        ([{"type": "text", "text": "raw dict"}], "must return Text, Image or Document"),
+        ([], "empty message"),
+        (None, "must return an iterable"),
+        (42, "must return an iterable"),
+        ("raw text", "must return an iterable"),
+        (b"raw bytes", "must return an iterable"),
+        (Text("x"), "must return an iterable"),
+    ],
+)
+def test_llm_content_hook_rejects_invalid_returns(bad_return, match):
+    class BadContent(BaseModel):
+        def __llm_content__(self, *, frames: int = 8, max_edge: int = 768):
+            return bad_return
+
+    with pytest.raises(engine.LLMError, match=match):
+        build_messages(None, BadContent())
+
+
+def test_video_file_error_points_to_video_fragment():
+    with pytest.raises(engine.LLMError, match="VideoFragment"):
+        resolve(VideoFile(path="v.mp4", source="s3://x"))
+
+
+@pytest.mark.parametrize("field", ["frames", "max_edge"])
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "8"])
+def test_frames_and_max_edge_validated(field, bad):
+    with pytest.raises(ValueError, match=f"{field} must be a positive int"):
+        llm.complete("c", **{field: bad})
+
+
+def test_on_error_validated():
+    with pytest.raises(ValueError, match="on_error must be"):
+        llm.complete("c", on_error="skip")  # type: ignore[arg-type]
+
+
+def test_default_video_and_error_options_keep_identity_stable():
+    expected = ("complete", "m", "p", None, None, "t", None, None, False, ())
+    assert llm.complete("t", "p").identity("m") == expected
+    assert llm.complete("t", "p", frames=8, max_edge=768).identity("m") == expected
+    assert llm.complete("t", "p", on_error="raise").identity("m") == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"frames": 4}, {"max_edge": 512}, {"on_error": "null"}]
+)
+def test_non_default_video_and_error_options_change_identity(kwargs):
+    base = llm.complete("t", "p").identity("m")
+    assert llm.complete("t", "p", **kwargs).identity("m") != base
+
+
+def test_on_error_null_handles_row_failures_and_continues(fake_llm, caplog):
+    fake_llm.fail_models = {"m"}
+    with caplog.at_level("WARNING", logger="datachain"):
+        assert (
+            bind(llm.complete("c", schema=Scene, on_error="null"), llm="m")("x") is None
+        )
+    assert "llm.complete failed for a row" in caplog.text
+    assert "RuntimeError: model m failed" in caplog.text
+    assert bind(llm.complete("c", include_usage=True, on_error="null"), llm="m")(
+        "x"
+    ) == (None, Usage())
+    assert (
+        bind(
+            llm.complete("c", schema=list[Chunk], on_error="null"), target=GEN, llm="m"
+        )("x")
+        == []
+    )
+    fake_llm.fail_models.clear()
+
+    f = bind(llm.classify("c", into=["a", "b"], on_error="null"), llm="m")
+    fake_llm.fatal_status = 500
+    assert f("x") is None
+    fake_llm.fatal_status = None
+    assert f("y") == "a"
+
+    fake_llm.invalid_json_attempts = 1
+    assert bind(llm.score("c", on_error="null"), llm="m")("x") is None
+
+    fake_llm.calls.clear()
+    assert bind(llm.complete("c", on_error="null"), llm="m")(b"\xff\xfe binary") is None
+    assert fake_llm.calls == []
+    assert bind(llm.embed("c", on_error="null"), llm="m")(b"\xff") is None
+    assert fake_llm.embedding_calls == []
+
+
+def test_on_error_raises_default_and_config_or_import_errors(fake_llm, monkeypatch):
+    fake_llm.fail_models = {"m"}
+    with pytest.raises(RuntimeError, match="model m failed"):
+        bind(llm.complete("c"), llm="m")("x")
+
+    with pytest.raises(LLMConfigError, match="no model configured"):
+        bind(llm.complete("c", on_error="null"))
+
+    def missing_litellm():
+        raise ImportError("No module named 'litellm'")
+
+    monkeypatch.setattr(engine, "_litellm", missing_litellm)
+    with pytest.raises(ImportError, match="litellm"):
+        bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+
+def test_usage_reports_response_model(fake_llm):
+    _, usage_empty = bind(llm.complete("c", include_usage=True), llm="m")("x")
+    assert usage_empty.model == ""
+    assert (
+        engine._usage(types.SimpleNamespace(model=mock.Mock(), usage=None)).model == ""
+    )
+
+    fake_llm.response_model = "backup/m-2026"
+    _, usage = bind(llm.complete("c", include_usage=True), llm="m")("x")
+    assert usage == Usage(input_tokens=11, output_tokens=7, model="backup/m-2026")
+    _, emb_usage = bind(llm.embed("c", include_usage=True), llm="m")("x")
+    assert emb_usage.model == "backup/m-2026"
+
+
+def test_include_usage_gen_reports_model_on_every_row(fake_llm):
+    fake_llm.response_model = "m-1"
+    fake_llm.structured_overrides["LLMListOutput"] = (
+        '{"items": [{"objects": [], "risk": 0.1}, {"objects": [], "risk": 0.2}]}'
+    )
+    spec = llm.complete("c", schema=list[Scene], include_usage=True)
+    (_, u0), (_, u1) = bind(spec, target=GEN, llm="m")("x")
+    assert (u0.input_tokens, u0.model) == (11, "m-1")
+    assert (u1.input_tokens, u1.output_tokens, u1.model) == (0, 0, "m-1")
+
+
+def test_usage_v1_preserves_old_v0_signal_schema_deserialization():
+    from datachain.lib.model_store import ModelStore
+    from datachain.lib.signal_schema import SignalSchema
+
+    old_usage = create_model("Usage", input_tokens=(int, 0), output_tokens=(int, 0))
+    saved_v0 = ModelStore.store.get("Usage", {}).pop(0, None)
+    try:
+        old_v0_schema = SignalSchema({"tok": old_usage}).serialize()
+        assert old_v0_schema["tok"] == "Usage"
+        ModelStore.store.get("Usage", {}).pop(0, None)
+        ModelStore.register(Usage)
+        assert ModelStore.get_name(Usage) == "Usage@v1"
+
+        restored = SignalSchema.deserialize(old_v0_schema)
+        restored_usage = restored.values["tok"]
+        assert list(restored_usage.model_fields) == ["input_tokens", "output_tokens"]
+    finally:
+        ModelStore.store.get("Usage", {}).pop(0, None)
+        if saved_v0 is not None:
+            ModelStore.store.setdefault("Usage", {})[0] = saved_v0

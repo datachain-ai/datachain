@@ -1664,6 +1664,7 @@ class DataChain:
         is_generator = target_class.is_output_batched
         name = self.name or ""
 
+        orig_specs = [s for s in (func, *signal_map.values()) if s is not None]
         if params is None:
             params = self._bound_udf_params(func, signal_map)
         func = self._bind_udf_settings(func, target_class)
@@ -1680,6 +1681,19 @@ class DataChain:
             is_generator,
             is_batch_map=issubclass(target_class, BatchMapper),
         )
+        if (
+            not is_generator
+            and any(getattr(spec, "on_error", None) == "null" for spec in orig_specs)
+            and sign.output_schema.values
+        ):
+            first_name, first_type = next(iter(sign.output_schema.values.items()))
+            if not unwrap_optional(first_type)[1]:
+                type_name = getattr(first_type, "__name__", repr(first_type))
+                raise DataChainParamsError(
+                    f"on_error='null' requires a nullable output type for "
+                    f"{first_name!r} (e.g. {type_name} | None) or list "
+                    f"output=['{first_name}', ...]"
+                )
         DataModel.register(list(sign.output_schema.values.values()))
 
         params_schema = self.signals_schema.slice(
