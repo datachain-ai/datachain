@@ -1,3 +1,4 @@
+import asyncio
 import http.server
 import io
 import pickle
@@ -5,6 +6,7 @@ import tarfile
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pyarrow as pa
@@ -27,6 +29,8 @@ from datachain.lib.udf import (
     UDFBase,
     UdfError,
     UdfRunError,
+    _prefetch_input,
+    _prefetch_inputs,
 )
 from datachain.lib.utils import DataChainError
 from datachain.query import dataset
@@ -831,8 +835,7 @@ def test_parent_file_in_a_batch_with_its_member_stays(
 
 @pytest.fixture
 def slow_http(tmp_path):
-    """Serve `tmp_path`; a GET of `slow` waits up to 5 s for a GET of `later`
-    or for the test to set the returned event."""
+    """Hold the GET for `slow` until `later` arrives or five seconds elapse."""
     later = threading.Event()
     waited: list[bool] = []
 
@@ -857,7 +860,7 @@ def slow_http(tmp_path):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_address[1]}", waited, later
+            yield f"http://127.0.0.1:{server.server_address[1]}", waited
         finally:
             server.shutdown()
             thread.join()
@@ -872,7 +875,7 @@ def slow_http(tmp_path):
     ids=["distinct", "copies"],
 )
 def test_batch_files_download_concurrently(test_session, tmp_path, slow_http, names):
-    url, waited, _ = slow_http
+    url, waited = slow_http
     for name in set(names):
         (tmp_path / name).write_bytes(b"x")
     files = [File(source=url, path=name, size=1) for name in names]
@@ -894,25 +897,97 @@ def test_batch_files_download_concurrently(test_session, tmp_path, slow_http, na
 
 
 def test_batch_download_failure_cancels_the_other_downloads(
-    test_session, tmp_path, slow_http
+    test_session, tmp_path, monkeypatch
 ):
-    url, _, release = slow_http
+    from datachain.client.local import FileClient
+
+    started = asyncio.Event()
+    cancelled = threading.Event()
+    get_file = FileClient.get_file
+
+    async def download(client, path, *args, **kwargs):
+        if path.endswith("missing"):
+            await asyncio.wait_for(started.wait(), timeout=5)
+            return await get_file(client, path, *args, **kwargs)
+        started.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(FileClient, "get_file", download)
     (tmp_path / "slow").write_bytes(b"x")
-    slow = File(source=url, path="slow", size=1)
-    missing = File(source=url, path="missing", size=1)
+    slow = File(source=tmp_path.as_uri(), path="slow", size=1)
+    missing = File(source=tmp_path.as_uri(), path="missing", size=1)
     chain = (
-        dc.read_values(file=[slow, missing], session=test_session)
+        dc.read_values(file=[missing, slow], session=test_session)
         .settings(prefetch=1, cache=True)
         .batch_map(n=lambda file: [len(f.read()) for f in file], output=int, batch=2)
     )
 
-    with pytest.raises((FileNotFoundError, UdfRunError)):
+    with pytest.raises(FileNotFoundError, match="missing"):
         chain.to_values("n")
+    assert cancelled.is_set()
+    assert not test_session.catalog.cache.contains(slow)
 
-    release.set()
-    cache = test_session.catalog.cache
-    deadline = time.monotonic() + 1
-    while time.monotonic() < deadline and not cache.contains(slow):
-        time.sleep(0.05)
-    # a download left running would finish into the cache
-    assert not cache.contains(slow)
+
+@pytest.mark.asyncio
+async def test_prefetch_external_cancellation_awaits_downloads():
+    started = asyncio.Barrier(3)
+    stopped = []
+
+    async def prefetch(file, download_cb):
+        try:
+            await started.wait()
+            await asyncio.Event().wait()
+        finally:
+            if file.path == "slow":
+                await asyncio.sleep(0.01)
+            stopped.append(file.path)
+
+    files = [File(path=name) for name in ("fast", "slow")]
+    task = asyncio.create_task(_prefetch_input(files, prefetch_file=prefetch))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    assert sorted(stopped) == ["fast", "slow"]
+
+
+def test_closing_prefetch_waits_for_download_cleanup():
+    started = threading.Event()
+    stopped = threading.Event()
+
+    async def prefetch(file, download_cb):
+        if file.path == "ready":
+            return True
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.01)
+            stopped.set()
+
+    rows = [[File(path=name)] for name in ("ready", "blocked")]
+    with closing(_prefetch_inputs(rows, prefetch=2, prefetch_file=prefetch)) as it:
+        assert next(it)[0].path == "ready"
+        assert started.wait(5)
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
+async def test_prefetch_caps_concurrent_file_downloads():
+    active = peak = 0
+
+    async def prefetch(file, download_cb):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return True
+
+    files = [File(path=str(i)) for i in range(45)]
+    await _prefetch_input(files, prefetch_file=prefetch)
+    assert peak == 20

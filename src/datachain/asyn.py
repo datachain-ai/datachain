@@ -9,7 +9,7 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import suppress
 from typing import Generic, TypeVar
 
@@ -59,7 +59,7 @@ class AsyncMapper(Generic[InputT, ResultT]):
         self.pool = ThreadPoolExecutor(workers)
         self._tasks: set[asyncio.Task] = set()
         self._shutdown_producer = threading.Event()
-        self._producer_is_shutdown = threading.Event()
+        self._producer: Future[None] | None = None
         self._on_shutdown = on_shutdown
 
     def start_task(self, coro: Coroutine) -> asyncio.Task:
@@ -76,19 +76,17 @@ class AsyncMapper(Generic[InputT, ResultT]):
             self._drain_work_queue()
 
     def _produce(self) -> None:
-        try:
-            with safe_closing(self.iterable):
-                for item in self.iterable:
-                    if self._shutdown_producer.is_set():
-                        return
-                    coro = self._put_work(item)
-                    fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
-                    fut.result()  # wait until the item is in the queue
-        finally:
-            self._producer_is_shutdown.set()
+        with safe_closing(self.iterable):
+            for item in self.iterable:
+                if self._shutdown_producer.is_set():
+                    return
+                coro = self._put_work(item)
+                fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+                fut.result()  # wait until the item is in the queue
 
     async def produce(self) -> None:
-        await self.to_thread(self._produce)
+        self._producer = self.pool.submit(self._produce)
+        await asyncio.wrap_future(self._producer)
 
     def _drain_work_queue(self) -> None:
         q = self.work_queue
@@ -173,7 +171,11 @@ class AsyncMapper(Generic[InputT, ResultT]):
         Blocks as long as the result queue is empty.
         """
         future = asyncio.run_coroutine_threadsafe(self._pop_result(), self.loop)
-        return future.result(timeout=timeout)
+        try:
+            return future.result(timeout=timeout)
+        except BaseException:
+            future.cancel()
+            raise
 
     async def _end_iteration(self) -> None:
         """Signal successful end of iteration."""
@@ -187,32 +189,34 @@ class AsyncMapper(Generic[InputT, ResultT]):
         await self.result_queue.put(None)
 
     def iterate(self, timeout=None) -> Generator[ResultT, None, None]:
-        init = asyncio.run_coroutine_threadsafe(self.init(), self.loop)
-        init.result()
-        finished = threading.Event()
+        run_error: Future[BaseException | None] = Future()
 
-        async def run():
-            try:
-                await self.run()
-            finally:
-                self._drain_work_queue()
-                finished.set()
+        def done(task):
+            self._drain_work_queue()
+            run_error.set_result(
+                CancelledError() if task.cancelled() else task.exception()
+            )
 
-        async_run = asyncio.run_coroutine_threadsafe(run(), self.loop)
+        async def start():
+            await self.init()
+            task = self.loop.create_task(self.run())
+            task.add_done_callback(done)
+            return task
+
+        startup = asyncio.run_coroutine_threadsafe(start(), self.loop)
         try:
-            while True:
-                if (result := self.next_result(timeout)) is not None:
-                    yield result
-                else:
-                    break
-            if exc := async_run.exception():
+            startup.result()
+            while (result := self.next_result(timeout)) is not None:
+                yield result
+            if exc := run_error.result():
                 raise exc
         finally:
+            task = startup.result()
             self.shutdown_producer()
-            if not async_run.done():
-                async_run.cancel()
-            finished.wait()
-            self._producer_is_shutdown.wait()
+            self.loop.call_soon_threadsafe(task.cancel)
+            run_error.result()
+            if self._producer is not None and not self._producer.cancel():
+                self._producer.exception()
 
     def __iter__(self):
         return self.iterate()

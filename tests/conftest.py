@@ -18,7 +18,6 @@ from typing import NamedTuple
 
 import attrs
 import pytest
-import pytest_servers.factory as pytest_servers_factory
 import sqlalchemy
 from pytest import MonkeyPatch, TempPathFactory
 from upath.implementations.cloud import CloudPath
@@ -68,10 +67,6 @@ from .utils import (
 # probe retries for ~60s and the tests crawl. Opt out (gcsfs's own escape hatch);
 # gcsfs reads this at import time, so it has to be set here at module load.
 os.environ.setdefault("GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT", "false")
-
-# pytest-servers names each bucket with 6 random letters, and the thousands of
-# buckets a run creates collide (BucketAlreadyOwnedByYou) about once in 100 shards.
-pytest_servers_factory.random_string = lambda n=6: uuid.uuid4().hex[:16]
 
 DEFAULT_DATACHAIN_BIN = "datachain"
 DEFAULT_DATACHAIN_GIT_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from queue import Queue
 
@@ -111,6 +112,37 @@ def test_mapper_exception_while_processing(loop):
     mapper = AsyncMapper(process, range(50), workers=10, loop=loop)
     with pytest.raises(RuntimeError):
         list(mapper.iterate(timeout=4))
+
+
+@pytest.mark.parametrize("cancel_before_start", ["run", "produce"])
+def test_mapper_shutdown_before_task_starts(monkeypatch, cancel_before_start):
+    loop = get_loop()
+    create_task = loop.create_task
+    cancelled = threading.Event()
+
+    def create(coro, **kwargs):
+        task = create_task(coro, **kwargs)
+        if coro.__name__ == cancel_before_start:
+            task.cancel()
+            cancelled.set()
+        return task
+
+    monkeypatch.setattr(loop, "create_task", create)
+    mapper = AsyncMapper(fake_io, [0], workers=1, loop=loop)
+    errors = []
+
+    def consume():
+        try:
+            list(mapper.iterate(timeout=0.1))
+        except (TimeoutError, CancelledError) as exc:
+            errors.append(exc)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    consumer.start()
+    consumer.join(5)
+    assert cancelled.is_set()
+    assert not consumer.is_alive()
+    assert errors
 
 
 def test_mapper_deadlock():
