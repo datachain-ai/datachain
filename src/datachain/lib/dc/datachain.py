@@ -41,11 +41,12 @@ from datachain.error import (
 from datachain.func import literal
 from datachain.func.array import cosine_distance, euclidean_distance
 from datachain.func.base import Function
-from datachain.func.func import Func
+from datachain.func.func import Func, _contains_window
 from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
     TYPE_TAG_FIELD,
     DataModel,
     DataType,
@@ -1857,7 +1858,9 @@ class DataChain:
         with aggregated values.
 
         The supported functions:
-           count(), sum(), avg(), min(), max(), any_value(), collect(), concat()
+           count(), count_distinct(), sum(), avg(), min(), max(), arg_max(),
+           arg_min(), stddev(), pass_at_k(), pass_hat_k(), any_value(), collect(),
+           concat(), xor_agg()
 
         Example:
             ```py
@@ -1977,6 +1980,11 @@ class DataChain:
                             keep_columns.append(col)
                         schema_partition_by.append(col)
             elif isinstance(col, Function):
+                if _contains_window(col):
+                    raise DataChainParamsError(
+                        f"Window function {col} cannot be used in group_by(); "
+                        "use mutate() instead"
+                    )
                 label = col.col_label
                 if not label:
                     label = f"gr_{partition_counter}"
@@ -1986,6 +1994,11 @@ class DataChain:
                 signal_columns.append(column)
                 schema_fields[column.name] = column.type.python_type
             elif isinstance(col, ColumnExpr):
+                if _contains_window(col):
+                    raise DataChainParamsError(
+                        "Window function cannot be used in group_by(); "
+                        "use mutate() instead"
+                    )
                 col_label = f"gr_{partition_counter}"
                 partition_counter += 1
                 enriched = self.signals_schema.enrich_expr_types(col)
@@ -2020,6 +2033,11 @@ class DataChain:
                 raise DataChainColumnError(
                     col_name,
                     f"Column {col_name} has type {type(func)} but expected Func object",
+                )
+            if func.has_window():
+                raise DataChainParamsError(
+                    f"Window function {func} cannot be used in group_by(); "
+                    "use mutate() instead"
                 )
             column = func.get_column(self.signals_schema, label=col_name)
             signal_columns.append(column)
@@ -2183,7 +2201,11 @@ class DataChain:
                     # such expressions keep their raw type uncoerced
                     if _is_coercible_sql_type(sql_type):
                         # nullable physical type so ClickHouse keeps the NULL
-                        if schema._expr_references_nullable(value):
+                        if sql_to_python(
+                            value
+                        ) in NULLABLE_SCALARS and schema._expr_references_nullable(
+                            value
+                        ):
                             sql_type = SQLType.as_nullable(sql_type)
                         value = sqlalchemy.type_coerce(value, sql_type)
                     mutated[name] = value  # type: ignore[assignment]
@@ -3709,6 +3731,10 @@ class DataChain:
             | `regexp(pattern)` | regular expression     | yes (use `(?i)`) |
             | `in_(values)`     | exact values           | yes              |
         """
+        if any(_contains_window(arg) for arg in args):
+            raise DataChainParamsError(
+                "Window function cannot be used in filter(); use mutate() instead"
+            )
         return self._evolve(query=self._query.filter(*args))
 
     def limit(self, n: int) -> "Self":

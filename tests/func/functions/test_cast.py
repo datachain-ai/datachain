@@ -387,3 +387,24 @@ def test_cast_scalar_types_in_order_by(
     )
 
     assert rows == expected_row_ids
+
+
+def test_cast_bytes_preserves_binary_payload(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        raw=[b"aa", b"\x00\x01bb", None],
+        txt=["hello", "123", None],
+        output={"id": int, "raw": bytes | None, "txt": str | None},
+        session=test_session,
+    ).mutate(
+        raw_cast=func.cast("raw", bytes),
+        txt_bytes=func.cast("txt", bytes),
+    )
+
+    assert chain.schema["raw_cast"] == bytes | None
+    assert chain.schema["txt_bytes"] == bytes | None
+    assert chain.order_by("id").to_list("raw_cast", "txt_bytes") == [
+        (b"aa", b"hello"),
+        (b"\x00\x01bb", b"123"),
+        (None, None),
+    ]
