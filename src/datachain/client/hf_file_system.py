@@ -1,5 +1,6 @@
 """Hugging Face filesystem support, imported only for HF clients."""
 
+import re
 import sys
 import threading
 from collections.abc import Iterator
@@ -117,6 +118,38 @@ def _http_errors() -> tuple[type[Exception], ...]:
     return tuple(errors)
 
 
+_CREDENTIAL_HEADERS = {"authorization", "cookie"}
+
+
+def _matches_range(response: Any, start: int, end: int) -> bool:
+    headers = response.headers
+    media_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    if (
+        response.status_code != 206
+        or headers.get("Content-Encoding", "identity").lower() != "identity"
+        or media_type == "multipart/byteranges"
+    ):
+        return False
+    match = re.fullmatch(
+        r"bytes ([0-9]+)-([0-9]+)/(\*|[0-9]+)",
+        headers.get("Content-Range", ""),
+        re.IGNORECASE,
+    )
+    if not match:
+        return False
+    try:
+        first, last = int(match[1]), int(match[2])
+        size = None if match[3] == "*" else int(match[3])
+    except ValueError:
+        return False
+    return (
+        first == start
+        and first <= last < end
+        and (size is None or last < size)
+        and len(response.content) == last - first + 1
+    )
+
+
 class PinnedHfFileSystemFile(HfFileSystemFile):
     """Reuse a cross-origin redirect URL across range reads on an open file."""
 
@@ -141,7 +174,7 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
             headers = {
                 key: val
                 for key, val in headers.items()
-                if key.lower() != "authorization"
+                if key.lower() not in _CREDENTIAL_HEADERS
             }
         return hf_file_system.http_backoff(
             "GET",
@@ -164,7 +197,7 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
                 r = self._request_range(resolved_url, start, end, auth=False)
             except _http_errors():
                 r = None
-            if r is not None and r.status_code == 206:
+            if r is not None and _matches_range(r, start, end):
                 self._resolved_url_reused = True
                 return r.content
             self._resolved_url = None
@@ -180,9 +213,10 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
         final = str(r.url)
         if (
             self._can_cache_url
+            and r.status_code == 206
             and not _authorizes(session)
             and urlparse(final).hostname != urlparse(url).hostname
-            and all(key.lower() != "authorization" for key in r.request.headers)
+            and all(key.lower() not in _CREDENTIAL_HEADERS for key in r.request.headers)
             and not any(
                 "range" in key.lower()
                 for key, _ in parse_qsl(urlparse(final).query, keep_blank_values=True)
@@ -196,7 +230,7 @@ class PinnedHfFileSystemFile(HfFileSystemFile):
 
 def _authorizes(session: Any) -> bool:
     return session.auth is not None or any(
-        key.lower() == "authorization" for key in session.headers
+        key.lower() in _CREDENTIAL_HEADERS for key in session.headers
     )
 
 

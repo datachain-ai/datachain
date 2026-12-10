@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gzip
 import importlib
 import json
 import pickle
@@ -65,7 +66,7 @@ class FakeHub:
         # next of cdn_errors (a status, or an exception to raise) if any
         self.redirect: str | None = None
         self.cdn_errors: list = []
-        self.seen: list[tuple[str, str | None, str | None]] = []
+        self.seen: list = []
         self.intercept: Callable | None = None  # request -> Response, or None
         self.requests: list[str] = []
         self.closed: list[str] = []
@@ -160,7 +161,9 @@ class FakeHub:
         status = 200
         if ranged := request.headers.get("range"):
             start, _, end = ranged.removeprefix("bytes=").partition("-")
-            body, status = body[int(start) : int(end) + 1 if end else None], 206
+            stop = min(int(end) + 1, len(body)) if end else len(body)
+            headers["Content-Range"] = f"bytes {start}-{stop - 1}/{len(body)}"
+            body, status = body[int(start) : stop], 206
         headers["Content-Length"] = str(len(body))
         return self.response([body], status, headers)
 
@@ -238,10 +241,7 @@ class FakeHub:
         # the Hub names a file's last commit only when asked to expand
         query = request.url.query + b"&" + request.content
         self.expand = "expand=true" in query.decode().lower()
-        headers = request.headers
-        self.seen.append(
-            (str(request.url), headers.get("range"), headers.get("authorization"))
-        )
+        self.seen.append(request)
         if request.url.host == "cdn.hf.co":
             return self._cdn(request, path)
         self.requests.append(path)
@@ -1492,7 +1492,11 @@ def ranged(catalog, hub):
 
 def _reads(hub):
     """The ranged requests sent: URL, range and authorization."""
-    return [seen for seen in hub.seen if seen[1]]
+    return [
+        (str(r.url), r.headers["range"], r.headers.get("authorization"))
+        for r in hub.seen
+        if "range" in r.headers
+    ]
 
 
 def _read(client, file, count):
@@ -1506,12 +1510,18 @@ AUTH = "Bearer hf_secret"
 
 def test_range_reads_reuse_the_cdn_url_without_credentials(ranged, hub):
     client, file = ranged
+    client.fs.sync_fs._api.headers = {"Cookie": "sso=hub"}
     assert _read(client, file, 2) == [b"0123", b"4567"]
     cdn = f"https://cdn.hf.co/{OLD}/a.parquet?n=1"
     assert _reads(hub) == [
         (RESOLVE_URL, "bytes=0-3", AUTH),
         (cdn, "bytes=0-3", None),
         (cdn, "bytes=4-7", None),
+    ]
+    assert [r.headers.get("cookie") for r in hub.seen if "range" in r.headers] == [
+        "sso=hub",
+        None,
+        None,
     ]
 
 
@@ -1528,7 +1538,7 @@ def test_range_reads_go_to_the_hub_unless_the_url_can_be_reused(ranged, hub, red
     client, file = ranged
     hub.redirect = redirect
     assert _read(client, file, 2) == [b"0123", b"4567"]
-    assert [s for s in hub.seen if s[0] == RESOLVE_URL] == [
+    assert [s for s in _reads(hub) if s[0] == RESOLVE_URL] == [
         (RESOLVE_URL, "bytes=0-3", AUTH),
         (RESOLVE_URL, "bytes=4-7", AUTH),
     ]
@@ -1536,8 +1546,13 @@ def test_range_reads_go_to_the_hub_unless_the_url_can_be_reused(ranged, hub, red
 
 @pytest.mark.parametrize(
     "options",
-    [{"auth": ("user", "pass")}, {"headers": {"Authorization": "Bearer custom"}}],
-    ids=["auth", "header"],
+    [
+        {"auth": ("user", "pass")},
+        {"headers": {"Authorization": "Bearer custom"}},
+        {"headers": {"Cookie": "sso=hub"}},
+        {"cookies": {"session": "cdn"}},
+    ],
+    ids=["auth", "authorization-header", "cookie-header", "redirect-with-cookie"],
 )
 def test_range_reads_never_reuse_a_url_when_the_session_has_credentials(
     ranged, hub, options
@@ -1548,20 +1563,26 @@ def test_range_reads_never_reuse_a_url_when_the_session_has_credentials(
     hub.client_options.update(options)
     utils.close_session()
     assert _read(client, file, 2) == [b"0123", b"4567"]
-    assert len([s for s in hub.seen if s[0] == RESOLVE_URL]) == 2
+    assert hub.redirects == 2
 
 
-def test_a_cdn_url_is_not_reused_once_the_session_has_credentials(ranged, hub):
+@pytest.mark.parametrize(
+    "header,value", [("Authorization", "Bearer later"), ("Cookie", "sso=hub")]
+)
+def test_a_cdn_url_is_not_reused_once_the_session_has_credentials(
+    ranged, hub, header, value
+):
     client, file = ranged
     session = get_session()
     with client.open_object(file, use_cache=False, block_size=0) as stream:
         assert stream.read(4) == b"0123"
-        session.headers["Authorization"] = "Bearer later"
-        try:
-            assert stream.read(4) == b"4567"
-        finally:
-            del session.headers["Authorization"]
-    assert not [s for s in _reads(hub) if "cdn" in s[0] and s[2]]
+        session.headers[header] = value
+        assert stream.read(4) == b"4567"
+    assert [r.headers.get(header) for r in hub.seen if r.url.host == "cdn.hf.co"] == [
+        None,
+        None,
+    ]
+    assert hub.redirects == 2
 
 
 def test_each_open_file_asks_the_hub_for_its_own_url(ranged, hub):
@@ -1572,14 +1593,18 @@ def test_each_open_file_asks_the_hub_for_its_own_url(ranged, hub):
     assert cdn == ["1", "1", "2", "2"]
 
 
-@pytest.mark.parametrize("error", [403, 200, 416, 503, "connect"], ids=str)
+@pytest.mark.parametrize(
+    "error", [403, 200, 416, 429, 503, "connect", "redirects"], ids=str
+)
 def test_a_cdn_url_failing_on_first_reuse_is_never_cached_again(ranged, hub, error):
     client, file = ranged
     if error == "connect":
         error = hub.http.ConnectError("the CDN is unreachable")
+    elif error == "redirects":
+        error = hub.http.TooManyRedirects("redirect loop")
     hub.cdn_errors = [None, error]
     assert _read(client, file, 3) == [b"0123", b"4567", b"89ab"]
-    assert [s for s in hub.seen if s[0] == RESOLVE_URL] == [
+    assert [s for s in _reads(hub) if s[0] == RESOLVE_URL] == [
         (RESOLVE_URL, "bytes=0-3", AUTH),
         (RESOLVE_URL, "bytes=4-7", AUTH),
         (RESOLVE_URL, "bytes=8-11", AUTH),
@@ -1588,8 +1613,73 @@ def test_a_cdn_url_failing_on_first_reuse_is_never_cached_again(ranged, hub, err
 
 def test_a_range_answered_with_the_whole_file_reads_only_the_range(ranged, hub):
     client, file = ranged
-    hub.cdn_errors = [None, 200, 200]
-    assert _read(client, file, 3) == [b"0123", b"4567", b"89ab"]
+    hub.cdn_errors = [200, 200, 200]
+    assert _read(client, file, 2) == [b"0123", b"4567"]
+    assert [url for url, _, _ in _reads(hub)] == [
+        RESOLVE_URL,
+        CDN.format(sha=OLD, path="a.parquet", n=1),
+        RESOLVE_URL,
+        CDN.format(sha=OLD, path="a.parquet", n=2),
+    ]
+
+
+@pytest.mark.parametrize(
+    "headers,content",
+    [
+        ({"Content-Range": "bytes 0-3/16"}, b"0123"),
+        ({"Content-Range": "bytes 4-15/16"}, b"456789abcdef"),
+        ({"Content-Range": "bytes 4-7/16"}, b"45"),
+        ({}, b"junk"),
+        (
+            {
+                "Content-Range": "bytes 4-7/16",
+                "Content-Type": "multipart/byteranges; boundary=x",
+            },
+            b"junk",
+        ),
+        (
+            {"Content-Range": "bytes 4-7/16", "Content-Encoding": "gzip"},
+            gzip.compress(b"junk", mtime=0),
+        ),
+    ],
+    ids=[
+        "wrong-offset",
+        "oversized",
+        "truncated",
+        "missing-range",
+        "multipart",
+        "encoded",
+    ],
+)
+def test_invalid_cached_range_is_refetched_from_the_hub(ranged, hub, headers, content):
+    client, file = ranged
+    with client.open_object(file, use_cache=False, block_size=0) as stream:
+        assert stream.read(4) == b"0123"
+        hub.serve_file = lambda r, body: (
+            hub.response([content], 206, headers)
+            if r.url.params.get("n") == "1"
+            else None
+        )
+        assert stream.read(4) == b"4567"
+        assert stream.tell() == 8
+    assert hub.redirects == 2
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 416])
+def test_cdn_fallback_propagates_the_hub_error(ranged, hub, status):
+    client, file = ranged
+    hub.cdn_errors = [None, 410]
+    with client.open_object(file, use_cache=False, block_size=0) as stream:
+        assert stream.read(4) == b"0123"
+        headers = {"X-Error-Code": "EntryNotFound"} if status == 404 else {}
+        hub.intercept = lambda request: hub.http.Response(status, headers=headers)
+        with pytest.raises(
+            FileNotFoundError if status == 404 else HfHubHTTPError
+        ) as exc:
+            stream.read(4)
+    error = exc.value.__cause__ if status == 404 else exc.value
+    assert error.response.status_code == status
+    assert str(error.response.url) == RESOLVE_URL
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 410, 503])
@@ -1597,7 +1687,7 @@ def test_an_expired_cdn_url_is_refreshed_once(ranged, hub, status):
     client, file = ranged
     hub.cdn_errors = [None, None, status]
     assert _read(client, file, 4) == [b"0123", b"4567", b"89ab", b"cdef"]
-    hub_reads = [s[1] for s in hub.seen if s[0] == RESOLVE_URL]
+    hub_reads = [s[1] for s in _reads(hub) if s[0] == RESOLVE_URL]
     assert hub_reads == ["bytes=0-3", "bytes=8-11"]
     assert _reads(hub)[-1] == (
         f"https://cdn.hf.co/{OLD}/a.parquet?n=2",
@@ -1641,11 +1731,16 @@ def test_fs_get_file_reads_the_file_at_its_revision(client, hub, tmp_path):
     assert dst.read_bytes() == b"old"
 
 
-def test_cdn_errors_are_caught_under_a_custom_http_client(monkeypatch):
-    from datachain.client import hf_file_system as hffs
+def test_cdn_errors_are_caught_under_a_custom_http_client(ranged, hub):
+    class CustomClient(hub.http.Client):
+        pass
 
-    http = importlib.import_module(type(get_session()).__module__.partition(".")[0])
-    custom = type("Client", (http.Client,), {"__module__": "myapp.http"})
-    monkeypatch.setattr(hffs, "get_session", custom)
-
-    assert {OSError, http.HTTPError} <= set(hffs._http_errors())
+    _http.set_client_factory(
+        lambda: CustomClient(
+            transport=hub.http.MockTransport(hub), follow_redirects=True
+        )
+    )
+    hub.cdn_errors = [None, hub.http.ReadError("connection lost")]
+    client, file = ranged
+    assert _read(client, file, 2) == [b"0123", b"4567"]
+    assert hub.redirects == 2
