@@ -59,13 +59,6 @@ RECONNECT_BACKOFF_MAX_SEC = 60
 
 
 def process_jobs_args(args: "Namespace"):
-    if args.cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
     if args.cmd == "run":
         return create_job(
             query_file=args.file,
@@ -102,14 +95,7 @@ def process_jobs_args(args: "Namespace"):
     raise DataChainError(f"Unknown command '{args.cmd}'.")
 
 
-def process_pipeline_args(args: "Namespace", catalog: "Catalog"):  # noqa: PLR0911
-    if args.cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
+def process_pipeline_args(args: "Namespace", catalog: "Catalog"):
     if args.cmd == "create":
         return create_pipeline(
             catalog,
@@ -139,13 +125,6 @@ def process_pipeline_args(args: "Namespace", catalog: "Catalog"):  # noqa: PLR09
 
 
 def process_auth_cli_args(args: "Namespace"):
-    if args.cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
     if args.cmd in ("login", "logout") and args.local:
         raise DataChainError(
             "--local is no longer supported: Studio tokens are saved only in your "

@@ -575,6 +575,7 @@ class DataChain:
         ephemeral: bool | None = None,
         llm: str | None = None,
         llm_params: "LLMParams | None" = None,
+        prefetch_bytes: int | None = None,
     ) -> "Self":
         """Set chain execution parameters. Returns the chain itself, allowing method
         chaining for subsequent operations. To restore all settings to their default
@@ -583,22 +584,29 @@ class DataChain:
         Parameters:
             cache: Enable files caching to speed up subsequent accesses to the same
                 files from the same or different chains. Defaults to False.
-            prefetch: Number of files to download in full ahead of the UDF, per
-                process on each worker; batches in `batch_map()`. Defaults to 2.
-                Set to 0 or False for UDFs that read only part of a file, such as
-                `get_info()`.
+            prefetch: Number of files downloaded in parallel ahead of the UDF, per
+                process; in `batch_map()`, the number of batches. Defaults to 16
+                files, or 2 batches. Set to 0 for UDFs that read only part of a
+                file, such as `get_info()`.
+            prefetch_bytes: Total size of files downloaded ahead of `map()` and
+                `gen()`, per process. Defaults to 512 MiB unless `prefetch` is set,
+                while still keeping 4 files ahead, however large. Parent files,
+                such as tar shards, stay downloaded until the UDF ends.
             parallel: Number of processes to use for processing user-defined functions
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
                 If True, all available CPUs are used. Defaults to 1.
+            workers: Number of workers (machines) a UDF asks for in a Studio job.
+                Defaults to the number of workers the job starts with.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
-            min_task_size: Minimum number of rows per worker/process for parallel
-                processing by UDFs. Defaults to 1.
+            min_task_size: Minimum number of rows per task when Studio splits a UDF
+                across `workers`. Each worker can run several tasks. Applies to
+                distributed runs in Studio only. Defaults to 1.
             batch_size: Number of rows per insert by UDF to fine tune and balance speed
                 and memory usage. This might be useful when processing large rows
-                or when running into memory issues. Defaults to 10,000. It does not
-                set the number of rows per `batch_map()` call.
+                or when running into memory issues. Defaults to 10,000 (8,192 in
+                Studio). It does not set the number of rows per `batch_map()` call.
             ephemeral: If True, no persistent objects are created in the metastore
                 (no jobs, checkpoints, or datasets). UDF execution still uses
                 temporary tables. Calling .save() in ephemeral mode will raise
@@ -627,6 +635,7 @@ class DataChain:
             Settings(
                 cache=cache,
                 prefetch=prefetch,
+                prefetch_bytes=prefetch_bytes,
                 parallel=parallel,
                 workers=workers,
                 namespace=namespace,
@@ -1124,9 +1133,15 @@ class DataChain:
             )
             starting_step = result._query.starting_step
             if starting_step is not None:
-                self.session.catalog.metastore.record_dataset_version_access(
+                metastore = self.session.catalog.metastore
+                metastore.record_dataset_version_access(
                     starting_step.dataset,
                     starting_step.dataset_version,
+                )
+                metastore.link_dataset_version_to_job(
+                    starting_step.dataset.get_version(starting_step.dataset_version).id,
+                    self.job.id,
+                    is_creator=False,
                 )
             return result
 
@@ -1277,7 +1292,7 @@ class DataChain:
                     "Use batch_map(..., batch=N) for UDF batching; "
                     "settings(batch_size=N) controls database insert buffering."
                 )
-            elif name in {"parallel", "prefetch", "cache", "workers"}:
+            elif name in {"parallel", "prefetch", "prefetch_bytes", "cache", "workers"}:
                 hint = f"Use settings({name}=...) before {method}()."
             else:
                 hint = "Named outputs must be functions or UDF instances."
@@ -1302,13 +1317,13 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
-        if (prefetch := self._settings.prefetch) is not None:
-            udf_obj.prefetch = prefetch
 
         sys_schema = SignalSchema({"sys": Sys})
         return self._evolve(
             query=self._query.add_signals(
-                udf_obj.to_udf_wrapper(self._settings.batch_size, batch=batch),
+                udf_obj.to_udf_wrapper(
+                    self._settings.batch_size, batch=batch, settings=self._settings
+                ),
                 input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
@@ -1450,14 +1465,14 @@ class DataChain:
             ```
         """
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
-        if (prefetch := self._settings.prefetch) is not None:
-            udf_obj.prefetch = prefetch
         udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
             udf_obj.output
         )
         return self._evolve(
             query=self._query.generate(
-                udf_obj.to_udf_wrapper(self._settings.batch_size),
+                udf_obj.to_udf_wrapper(
+                    self._settings.batch_size, settings=self._settings
+                ),
                 input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
@@ -2961,16 +2976,18 @@ class DataChain:
                 A list of names infers types. Fields map by position, with exactly one
                 field per column read. Use `columns` to select inputs by name.
                 Omit to infer names and types or restore a saved DataChain schema.
-                On Parquet exported by DataChain, each field takes one picked
-                signal, or one top-level signal without `columns`.
+                For Parquet written by DataChain, each field takes one signal
+                picked by `columns`, or one top-level signal.
             column: Generated column name.
             model_name: Generated model name.
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
-            columns: Input columns to read, in order; all if omitted. Accepts original
-                or normalized names, e.g. "ZIP Code" or "zip_code". For Parquet exported
-                by DataChain, it picks signals as `select()` does, e.g. "p.x".
+            columns: Input columns to read, in order. Accepts original or normalized
+                names, e.g. "ZIP Code" or "zip_code". For Parquet exported by DataChain,
+                it picks signals as `select()` does, e.g. "p.x". Omit to read only the
+                columns the chain uses; all are read with `output` or `column`, or
+                for Parquet exported by DataChain.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3070,6 +3087,7 @@ class DataChain:
 
         # Prefetch downloads whole files, so a partial read prefetches only small ones.
         partial = nrows or (columns is not None and is_parquet(format))
+        projectable = infer and not col_names and not column and columns is None
         return self.gen(  # type: ignore[arg-type]
             ArrowGenerator(
                 schema,
@@ -3081,6 +3099,7 @@ class DataChain:
                 output_from_types=from_types,
                 parse_options=parse_options,
                 prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None,
+                projectable=projectable,
                 **kwargs,
             ),
             output=output,

@@ -1,7 +1,10 @@
+import os
 import subprocess
 import sys
 
 import pytest
+
+from tests.utils import skip_if_not_sqlite
 
 TOP_SLOWEST = 15
 
@@ -24,6 +27,8 @@ lazy_modules = [
     "sqlalchemy",
     "torch",
 ]
+
+query_lazy_modules = ["pyarrow"]
 
 
 def _import_datachain():
@@ -82,4 +87,45 @@ def test_lazy_modules_not_imported():
         "Modules that must stay lazy were imported by `import datachain`:\n"
         + "\n".join(offenders)
         + f"\n\nSlowest imports (cumulative):\n{slowest}"
+    )
+
+
+def _run_datachain(code, root_dir):
+    env = {
+        **os.environ,
+        "DATACHAIN_ROOT_DIR": str(root_dir),
+        "DATACHAIN_NO_ANALYTICS": "1",
+    }
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)  # noqa: S603
+
+
+@skip_if_not_sqlite
+@pytest.mark.no_cover
+def test_lazy_modules_not_imported_by_dataset_query(tmp_path):
+    _run_datachain(
+        'import datachain as dc; dc.read_values(size=list(range(10))).save("numbers")',
+        tmp_path,
+    )
+    _run_datachain(
+        "import sys, datachain as dc\n"
+        'rows = dc.read_dataset("numbers").filter(dc.C("size") > 5).to_list()\n'
+        "assert len(rows) == 4\n"
+        f"loaded = sorted(set({query_lazy_modules}) & set(sys.modules))\n"
+        "assert not loaded, loaded",
+        tmp_path,
+    )
+
+
+@skip_if_not_sqlite
+@pytest.mark.no_cover
+def test_gen_yields_arrow_batch_with_pyarrow_imported_inside(tmp_path):
+    _run_datachain(
+        "import sys, datachain as dc\n"
+        "def gen(x: int):\n"
+        '    assert "pyarrow" not in sys.modules\n'
+        "    import pyarrow as pa\n"
+        '    yield pa.record_batch([[x * 2, x * 3]], names=["out"])\n'
+        "rows = dc.read_values(x=[1]).gen(out=gen, output=int).to_list()\n"
+        "assert sorted(rows) == [(2,), (3,)], rows",
+        tmp_path,
     )

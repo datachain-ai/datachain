@@ -1,10 +1,13 @@
 import os
 import queue as queue_mod
+import sys
 from queue import Empty, Full
 from unittest.mock import MagicMock
 
 import pytest
 
+import datachain as dc
+from datachain.lib.file import File
 from datachain.query.dispatch import (
     FINISHED_STATUS,
     STOP_SIGNAL,
@@ -166,3 +169,42 @@ def test_udf_entrypoint_restores_only_injected_safe_path(monkeypatch, mocker, in
         udf_entrypoint()
     assert ("PYTHONSAFEPATH" in os.environ) is not injected
     assert "_DATACHAIN_UDF_SAFE_PATH" not in os.environ
+
+
+@pytest.mark.xdist_group(name="tmpfile")
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        None,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 13), reason="PYTHON_CPU_COUNT needs 3.13"
+            ),
+        ),
+    ],
+    ids=["in-process", "dispatcher-single"],
+)
+def test_prefetch_downloads_to_a_temporary_cache(
+    test_session_tmpfile, tmp_path, monkeypatch, parallel
+):
+    # One usable CPU sends parallel=True to UDFDispatcher.run_udf_single().
+    monkeypatch.setenv("PYTHON_CPU_COUNT", "1")
+    files = []
+    for name in ("a", "b"):  # one row would run in process
+        (tmp_path / name).write_bytes(b"data")
+        files.append(File(source=tmp_path.as_uri(), path=name, size=4))
+    cache = test_session_tmpfile.catalog.cache
+
+    paths = (
+        dc.read_values(file=files, session=test_session_tmpfile)
+        .settings(prefetch=1, cache=False, parallel=parallel)
+        .map(path=lambda file: file.get_local_path() or "", output=str)
+        .to_values("path")
+    )
+
+    for path, file in zip(paths, files, strict=True):
+        assert path
+        assert not path.startswith(cache.cache_dir)
+        assert not os.path.exists(path)
+        assert not cache.contains(file)
