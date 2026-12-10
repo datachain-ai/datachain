@@ -1,9 +1,9 @@
 from collections.abc import Sequence
 from functools import wraps
-from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar, cast
 
 import sqlalchemy
-from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy.sql.elements import BindParameter, ColumnClause
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.error import DataChainSkipException
@@ -134,6 +134,66 @@ class DatasetFromValuesError(DataChainParamsError):
 
 
 MergeColType = str | Function | ColumnExpr
+
+
+MergeValidateType = Literal[
+    "one_to_one",
+    "one_to_many",
+    "many_to_one",
+    "many_to_many",
+    "1:1",
+    "1:m",
+    "m:1",
+    "m:m",
+]
+
+_MERGE_VALIDATE_MODES: dict[str, str | None] = {
+    "one_to_one": "one_to_one",
+    "1:1": "one_to_one",
+    "one_to_many": "one_to_many",
+    "1:m": "one_to_many",
+    "many_to_one": "many_to_one",
+    "m:1": "many_to_one",
+    "many_to_many": None,
+    "m:m": None,
+}
+
+
+def _normalize_merge_validate(
+    validate: MergeValidateType | None,
+) -> str | None:
+    if validate is None:
+        return None
+    if not isinstance(validate, str) or validate not in _MERGE_VALIDATE_MODES:
+        allowed = ", ".join(repr(k) for k in _MERGE_VALIDATE_MODES)
+        raise ValueError(
+            f"Invalid validate argument {validate!r}. "
+            f"Expected one of: {allowed}, or None."
+        )
+    return _MERGE_VALIDATE_MODES[validate]
+
+
+def _rebind_merge_keys(
+    keys: Sequence[MergeColType],
+    old_table: Any,
+    new_ds: "DataChain",
+) -> list[MergeColType]:
+    new_table = new_ds._query.table
+
+    def rebind(element, **_kwargs):
+        if isinstance(element, ColumnClause) and element.table is old_table:
+            try:
+                return new_ds.c(element.name)
+            except ValueError:
+                column = sqlalchemy.column(element.name, element.type)
+                column.table = new_table
+                return column
+        return None
+
+    return [
+        replacement_traverse(key, {}, rebind) if isinstance(key, ColumnExpr) else key
+        for key in keys
+    ]
 
 
 def _validate_merge_on(

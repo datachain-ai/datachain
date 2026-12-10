@@ -65,7 +65,7 @@ Every operation returns a new chain. Chains are immutable and composable.
 
 ### Reading and Combining
 
-- **merge**: join two chains on shared keys (like SQL JOIN)
+- **merge**: join two chains on shared keys (like SQL JOIN); pass `validate="1:1" | "1:m" | "m:1"` to fail fast on unexpected duplicate keys
 - **union**: vertical concatenation (also the `|` operator)
 - **subtract**: set difference, rows in left chain not in right
 - **distinct**: deduplicate rows
