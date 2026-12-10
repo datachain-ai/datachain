@@ -526,7 +526,12 @@ def worker_thread_env(n_workers: int) -> dict[str, str]:
                 levels = [int(value) for value in os.environ[name].split(",")]
                 if any(value < 1 for value in levels):
                     raise ValueError("nonpositive OpenMP thread count")
-                env[name] = ",".join(str(max(1, min(value, share))) for value in levels)
+                # nested regions multiply: the levels' product stays in the share
+                capped, left = [], share
+                for value in levels:
+                    capped.append(max(1, min(value, left)))
+                    left = max(1, left // capped[-1])
+                env[name] = ",".join(map(str, capped))
                 native_default = int(env[name].split(",")[0])
                 continue
             current = int(os.environ[name])

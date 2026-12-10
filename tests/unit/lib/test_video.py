@@ -18,8 +18,9 @@ class _FakeFrame:
         # PyAV exposes counterclockwise rotation in degrees.
         self.rotation = -rotation
 
-    def to_ndarray(self, format):
+    def to_ndarray(self, format, **kwargs):
         assert format == "rgb24"
+        self.kwargs = kwargs
         return self._array
 
 
@@ -100,3 +101,15 @@ def test_decode_threads_follow_the_worker_budget(
     _set_decode_threads(stream, frame_threads=frame_threads)
 
     assert (stream.thread_type, stream.thread_count) == (thread_type, thread_count)
+
+
+def test_frame_to_ndarray_scales_within_the_worker_budget(monkeypatch):
+    import av
+
+    from datachain.lib import video
+
+    frame = _FakeFrame(np.zeros((2, 3, 3), dtype=np.uint8))
+    monkeypatch.setattr(video, "worker_threads", lambda: 2)
+    _frame_to_ndarray(frame)
+    scales = int(av.__version__.split(".")[0]) >= 17
+    assert frame.kwargs == ({"threads": 2} if scales else {})

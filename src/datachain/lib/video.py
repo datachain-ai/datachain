@@ -48,6 +48,9 @@ FRAME_INDEX_EPSILON = 1e-9
 SMALL_BLOCK_WINDOW_MAX_SIZE = 16 * 1024 * 1024
 
 
+_SCALE_THREADS = int(av.__version__.split(".")[0]) >= 17
+
+
 class _SeekLandedAfterStartError(Exception):
     pass
 
@@ -62,7 +65,9 @@ def _display_matrix_rotation(frame) -> int:
 
 def _frame_to_ndarray(frame) -> ndarray:
     """Decode a frame to an RGB array, applying display-matrix rotation."""
-    array = frame.to_ndarray(format="rgb24")
+    # PyAV >= 17 scales with threads of its own, by default one a CPU
+    kw = {"threads": _video_threads()} if _SCALE_THREADS else {}
+    array = frame.to_ndarray(format="rgb24", **kw)
     rotation = _display_matrix_rotation(frame)
     if rotation == 0:
         return array

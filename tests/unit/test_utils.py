@@ -789,7 +789,9 @@ def test_worker_thread_env_unset_library_limits_follow_openmp(monkeypatch):
     assert env["DATACHAIN_WORKER_THREADS"] == "4"
 
 
-@pytest.mark.parametrize("value,expected", [("1,1", "1,1"), ("8,2", "4,2")])
+@pytest.mark.parametrize(
+    "value,expected", [("1,1", "1,1"), ("8,2", "4,1"), ("1,8", "1,4"), ("2,8", "2,2")]
+)
 def test_worker_thread_env_keeps_nested_openmp_limits(monkeypatch, value, expected):
     monkeypatch.setattr(utils, "usable_cpu_count", lambda: 8)
     monkeypatch.setenv("OMP_NUM_THREADS", value)
