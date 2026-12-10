@@ -3604,17 +3604,63 @@ class DataChain:
         )
         return chain.order_by("sys.rand")
 
-    def sample(self, n: int) -> "Self":
-        """Return a random sample from the chain.
+    @delta_disabled  # type: ignore[arg-type]
+    def sample(
+        self,
+        n: int | dict[Any, int] | None = None,
+        *,
+        frac: float | dict[Any, float] | None = None,
+        by: str | Sequence[str] | None = None,
+        strata: str | Sequence[str] | None = None,
+        seed: int | None = None,
+        prob_col: str | None = None,
+    ) -> "Self":
+        """Return a sample from the chain.
+
+        Passing only an integer ``n`` uses non-deterministic random sampling.
+        Passing any of ``frac``, ``by``, ``strata``, ``seed``, ``prob_col``, or
+        a dict ``n`` switches to deterministic sampling (default ``seed=0``).
 
         Parameters:
-            n: Number of samples to draw.
+            n: Row or group quota (``int >= 0`` or ``dict`` mapping stratum keys
+                to non-negative ints; requires ``strata``). Unmentioned strata
+                get quota ``0``. Mutually exclusive with ``frac``.
+            frac: Sampling probability in ``[0.0, 1.0]`` (``float`` or ``dict``
+                mapping stratum keys; requires ``strata``). Mutually exclusive
+                with ``n``.
+            by: Column(s) defining groups sampled whole with a shared hash.
+            strata: Column(s) defining strata. With ``by``, enforces at runtime
+                that no group spans multiple strata.
+            seed: Integer hash seed (defaults to ``0`` in deterministic mode).
+            prob_col: Optional top-level output ``float`` column for inclusion
+                probability; overwrites any existing column of that name.
+
+        Example:
+            ```py
+            sampled = chain.sample(
+                {"train": 100, "val": 20},
+                by="episode_id",
+                strata="split",
+                seed=42,
+                prob_col="sample_prob",
+            )
+            ```
 
         Note:
-            Samples are not deterministic, and streamed/paginated queries or
-            multiple workers will draw samples with replacement.
+            Deterministic within the same execution environment (e.g. local vs.
+            Studio); pass ``by=<stable_id>`` when cross-run stability matters.
         """
-        return self._evolve(query=self._query.sample(n))
+        from .sample import sample_chain
+
+        return sample_chain(
+            self,
+            n=n,
+            frac=frac,
+            by=by,
+            strata=strata,
+            seed=seed,
+            prob_col=prob_col,
+        )
 
     @resolve_columns
     def filter(self, *args: Any) -> "Self":
