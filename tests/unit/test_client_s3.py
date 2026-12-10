@@ -852,6 +852,7 @@ def test_checked_read_runs_on_the_loop_of_its_filesystem(tmp_path, monkeypatch):
 
 _UNEXPECTED, _INCOMPLETE, _CHANGED = "unexpected response", "incomplete", "changed on"
 _SIZED = {"sized": True}
+_OTHER_UNSIZED = {"sized": False, "version": "v2"}
 
 
 @pytest.mark.parametrize(
@@ -885,6 +886,7 @@ _SIZED = {"sized": True}
         (("v1", ""), (0, 2), 206, "bytes 0-0/4", 1, b"m", {}, _UNEXPECTED),
         (("v1", ""), (0, 2), 206, "bytes 0-1/4", 3, b"me", {}, _UNEXPECTED),
         (("v1",), (0, None), 200, None, 4, b"meow", {"version": "v2"}, _UNEXPECTED),
+        (("v1",), (0, None), 200, None, None, b"meow", _OTHER_UNSIZED, _UNEXPECTED),
         (("v1",), (0, 1), 200, None, 1 << 38, b"", {}, _CHANGED),
         (("v1",), (0, 2), 206, "bytes 0-1/7", 2, b"me", {}, _CHANGED),
         (("",), (0, None), 200, None, 4, b"meow", {"etag": "other"}, _CHANGED),

@@ -113,9 +113,9 @@ class FileSlice(io.BufferedIOBase):
         n = left if size is None or size < 0 else min(size, left)
         if n <= 0:
             return self._no_bytes()
-        self._read_from = True
         self.fileobj.seek(self.offset + self.position)
         data = self.fileobj.read(n)
+        self._read_from = True
         if len(data) != n:
             raise RuntimeError("unexpected end of data")
         self.position += n
@@ -126,10 +126,10 @@ class FileSlice(io.BufferedIOBase):
         n = min(size, self.size - self.position)
         if n <= 0:
             return self._no_bytes()
-        self._read_from = True
         self.fileobj.seek(self.offset + self.position)
         read = getattr(self.fileobj, "read1", self.fileobj.read)
         data = read(n)
+        self._read_from = True
         if not data:
             raise RuntimeError("unexpected end of data")
         self.position += len(data)

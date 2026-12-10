@@ -648,7 +648,7 @@ class Client(ABC):
                 declared if declared is not None else file.size if sized else -1
             )
             valid = status == 200 and content_range is None and declared != -1
-            if valid and size < 0:
+            if valid and size < 0 and not other_version:
                 return None
         if not valid or other_version:
             asked = "all" if end is None else f"bytes {start}-{end - 1}"

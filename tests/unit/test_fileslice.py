@@ -204,3 +204,15 @@ def test_file_slice_read_of_no_bytes_reads_its_file_object_once(size, read):
     assert read(stream) == b""
     assert read(stream) == b""
     assert calls == [0]
+
+
+@pytest.mark.parametrize("read", [FileSlice.read, FileSlice.read1])
+def test_file_slice_read_of_no_bytes_checks_again_after_a_failed_read(read):
+    source = Mock(read=Mock(side_effect=FileNotFoundError("changed")))
+    source.read1 = source.read
+    stream = FileSlice(source, 4, 3, "member")
+
+    with pytest.raises(FileNotFoundError):
+        read(stream, 1)
+    with pytest.raises(FileNotFoundError):
+        stream.read(0)
