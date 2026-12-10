@@ -1,7 +1,10 @@
 import base64
 import json
 import os
+import sqlite3
+from datetime import UTC, datetime
 
+import pandas as pd
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import Column, Integer, Table
@@ -186,3 +189,20 @@ def test_reflect_table_includes_generated_columns_and_skips_hidden_columns(sqlit
 
     sqlite_db.execute_str("CREATE VIRTUAL TABLE vt_rel USING fts5(body)")
     assert list(sqlite_db.reflect_table("vt_rel").c.keys()) == ["body"]
+
+
+def test_insert_dataframe_preserves_sqlite_datetime_adapter(sqlite_db, monkeypatch):
+    from datachain.sql.sqlite.base import adapt_datetime
+
+    monkeypatch.setitem(
+        sqlite3.adapters, (datetime, sqlite3.PrepareProtocol), adapt_datetime
+    )
+
+    df = pd.DataFrame({"id": [1], "ts": pd.to_datetime(["2025-01-01 12:00:00Z"])})
+    sqlite_db.execute_str("CREATE TABLE df_adapter_test (id INTEGER, ts DATETIME)")
+    sqlite_db.insert_dataframe("df_adapter_test", df)
+
+    assert sqlite3.adapters.get((datetime, sqlite3.PrepareProtocol)) is adapt_datetime
+    assert sqlite_db.execute(
+        sa.select(sa.literal(datetime(2025, 1, 1, 12, tzinfo=UTC)))
+    ).fetchone() == ("2025-01-01 12:00:00",)
