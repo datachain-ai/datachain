@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     from datachain.data_storage import AbstractWarehouse
     from datachain.dataset import DatasetRecord
     from datachain.lib.udf import UDFAdapter, UDFPart, UDFResult
+    from datachain.query.pair_by import SQLPairBy
 
     P = ParamSpec("P")
 
@@ -3155,6 +3156,12 @@ class DatasetQuery:
             theirs.lance_storage_options | ours.lance_storage_options
         )
         return self.session._with_catalog(catalog)
+
+    @detach
+    def pair_by(self, step: "SQLPairBy") -> "Self":
+        query = self.clone()
+        query.steps.append(step)
+        return query
 
     def union(self, dataset_query: "DatasetQuery") -> "DatasetQuery":
         self._check_same_database(dataset_query)

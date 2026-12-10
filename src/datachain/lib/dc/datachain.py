@@ -2052,6 +2052,74 @@ class DataChain:
             signal_schema=signal_schema,
         )
 
+    @delta_disabled  # type: ignore[arg-type]
+    def pair_by(
+        self,
+        by: str | Sequence[str],
+        *,
+        score: str | ColumnExpr | Func,
+        value: str,
+        k: int | None = 1,
+        min_margin: float = 0.0,
+        tie_break: str | ColumnExpr | Func | Sequence[str | ColumnExpr | Func] = (),
+        names: tuple[str, str] = ("high", "low"),
+        index: str | None = "pair_idx",
+    ) -> "Self":
+        """Build preference pairs within each group from high- and low-scoring rows.
+
+        Ranks non-``None``, finite ``score`` rows per ``by`` group and pairs top rows
+        with bottom rows symmetrically (1st with Nth, 2nd with (N-1)th, ...),
+        dropping ties or pairs below ``min_margin``. Returns columns ``*by``,
+        ``high``, ``low``, ``high_score``, ``low_score``, ``margin``, and
+        (unless ``index=None``) ``pair_idx`` — or the custom names given by
+        ``names`` and ``index``.
+
+        Parameters:
+            by: Column(s) defining groups to pair within (``None`` keys are
+                kept as valid groups).
+            score: Numeric score column or expression used to rank descending.
+            value: Column copied into the paired output columns from ``names``.
+            k: Max disjoint pairs per group, or ``None`` for all ``N // 2``.
+            min_margin: Minimum positive ``high_score - low_score`` kept.
+            tie_break: Optional column(s) or expression(s) ordered ascending
+                (with ``None`` values sorted last) to break score ties.
+            names: Two-tuple ``(high_name, low_name)`` naming the paired value
+                columns and their ``<name>_score`` columns. Defaults to
+                ``("high", "low")``.
+            index: Optional column name for the zero-based within-group pair
+                index, or ``None`` to omit it. Defaults to ``"pair_idx"``.
+
+        Example:
+            ```py
+            # Pair the highest- and lowest-scoring responses per group:
+            pairs = chain.pair_by(
+                "task_id", score="score", value="answer", min_margin=0.2
+            )
+
+            # Use DPO-friendly column names without an index column:
+            dpo_pairs = chain.pair_by(
+                "task_id",
+                score="score",
+                value="answer",
+                names=("chosen", "rejected"),
+                index=None,
+            )
+            ```
+        """
+        from .pair_by import pair_by_chain
+
+        return pair_by_chain(
+            self,
+            by,
+            score=score,
+            value=value,
+            k=k,
+            min_margin=min_margin,
+            tie_break=tie_break,
+            names=names,
+            index=index,
+        )
+
     def mutate(self, *args, **kwargs) -> "Self":
         """Create or modify signals based on existing signals.
 
