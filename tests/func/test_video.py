@@ -30,6 +30,7 @@ from datachain.lib.video import (
     save_video_fragment,
     validate_frame_range,
     video_frame_np,
+    video_frames_at,
     video_info,
 )
 
@@ -139,6 +140,7 @@ def _add_video_stream(
     width: int = 16,
     height: int = 16,
     set_time_base: bool = True,
+    gop: int | None = None,
 ):
     stream = cast("av.VideoStream", container.add_stream(codec, rate=fps))
     stream.codec_context.width = width
@@ -146,6 +148,8 @@ def _add_video_stream(
     stream.codec_context.pix_fmt = "yuv420p"
     if set_time_base:
         stream.time_base = Fraction(1, fps)
+    if gop is not None:
+        stream.codec_context.gop_size = gop
     return stream
 
 
@@ -183,6 +187,9 @@ def _write_single_stream_video(
     set_frame_timestamps: bool = True,
     pts: list[int] | None = None,
     pixel_value: Callable[[int], int] | None = None,
+    width: int = 16,
+    height: int = 16,
+    gop: int | None = None,
 ) -> None:
     if container_format:
         container = av.open(str(path), "w", format=container_format)
@@ -192,7 +199,10 @@ def _write_single_stream_video(
         container,
         codec,
         fps,
+        width=width,
+        height=height,
         set_time_base=set_stream_time_base,
+        gop=gop,
     )
     if pixel_value is None:
         pixel_value = _default_pixel_value
@@ -1715,3 +1725,185 @@ def test_video_file_pickled_with_a_dict_cache_reads_info(video_file, catalog):
     restored._set_stream(catalog)
 
     assert restored.get_info().frames == 300
+
+
+_PTS_STEP = 20
+
+
+class _SeekProxy:
+    def __init__(self, container, seek):
+        self._container = container
+        self._seek = seek
+        self.streams = container.streams
+
+    def __enter__(self):
+        self._container.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._container.__exit__(*args)
+
+    def seek(self, offset, **kwargs):
+        return self._seek(self._container, offset, **kwargs)
+
+    def decode(self, *args, **kwargs):
+        return self._container.decode(*args, **kwargs)
+
+
+def _patch_av_seek(monkeypatch, seek) -> None:
+    real_open = av.open
+    monkeypatch.setattr(
+        av, "open", lambda *a, **kw: _SeekProxy(real_open(*a, **kw), seek)
+    )
+
+
+def _make_pts_clip(
+    tmp_path,
+    test_session,
+    name: str = "clip.mp4",
+    *,
+    codec: str = "mpeg4",
+    fps: int = 10,
+    frame_count: int = 10,
+    pts: list[int] | None = None,
+    container_format: str | None = None,
+    gop: int = 3,
+) -> VideoFile:
+    path = tmp_path / name
+    _write_single_stream_video(
+        path,
+        codec=codec,
+        fps=fps,
+        frame_count=frame_count,
+        pts=pts,
+        container_format=container_format,
+        pixel_value=lambda i: i * _PTS_STEP,
+        width=64,
+        height=32,
+        gop=gop,
+    )
+    return VideoFile.at(str(path), session=test_session)
+
+
+def _pts_index(array: ndarray) -> int:
+    return round(float(array.mean()) / _PTS_STEP)
+
+
+@pytest.mark.parametrize("seekable", [True, False], ids=["seek", "sequential"])
+@pytest.mark.parametrize(
+    ("name", "kwargs", "stamps", "expected_indices", "expected_times"),
+    [
+        (
+            "cfr.mp4",
+            {},
+            [0.0, 0.25, 0.55, 0.95],
+            [0, 2, 5, 9],
+            [0.0, 0.2, 0.5, 0.9],
+        ),
+        (
+            "start.ts",
+            {
+                "codec": "mpeg2video",
+                "fps": 24,
+                "container_format": "mpegts",
+                "pts": [36 + i for i in range(10)],
+            },
+            [0.0, 0.2, 0.3],
+            [0, 4, 7],
+            [0.0, 4 / 24, 7 / 24],
+        ),
+        (
+            "vfr.mp4",
+            {"fps": 30, "frame_count": 4, "pts": [0, 1, 5, 6]},
+            [0.1, 0.18, 0.19],
+            [1, 2, 2],
+            [1 / 30, 5 / 30, 5 / 30],
+        ),
+    ],
+    ids=["cfr", "mpegts_start_time", "vfr"],
+)
+def test_video_frames_at_picks_expected_frames(
+    tmp_path,
+    test_session,
+    monkeypatch,
+    seekable,
+    name,
+    kwargs,
+    stamps,
+    expected_indices,
+    expected_times,
+):
+    from datachain.lib import video as video_module
+
+    video = _make_pts_clip(tmp_path, test_session, name, **kwargs)
+    if name == "start.ts":
+        with video.open() as f, av.open(f) as container:
+            stream = container.streams.video[0]
+            assert stream.time_base is not None
+            assert float((stream.start_time or 0) * stream.time_base) > 0.5
+    if not seekable:
+        monkeypatch.setattr(video_module, "_seekable", lambda _: False)
+
+    out = video_frames_at(video, stamps)
+    assert [_pts_index(a) for _, a in out] == expected_indices
+    assert [t for t, _ in out] == pytest.approx(expected_times, abs=1e-3)
+    assert out[0][1].shape == (32, 64, 3)
+
+
+def test_video_frames_at_preserves_order_and_deduplicates_seeks(
+    tmp_path, test_session, monkeypatch
+):
+    offsets: list[int] = []
+
+    def counting_seek(container, offset, **kwargs):
+        offsets.append(offset)
+        return container.seek(offset, **kwargs)
+
+    video = _make_pts_clip(tmp_path, test_session)
+    _patch_av_seek(monkeypatch, counting_seek)
+    out = video_frames_at(video, [0.75, 0.35, 0.75, 0.35])
+    assert [_pts_index(a) for _, a in out] == [7, 3, 7, 3]
+    assert len(offsets) == 2
+    assert offsets[0] < offsets[1]
+
+
+@pytest.mark.parametrize("ts", [5.0, 1e18])
+def test_video_frames_at_past_end_returns_last_frame(tmp_path, test_session, ts):
+    out = video_frames_at(_make_pts_clip(tmp_path, test_session), [ts])
+    assert [_pts_index(a) for _, a in out] == [9]
+
+
+def test_video_frames_at_falls_back_when_seek_fails(
+    tmp_path, test_session, monkeypatch
+):
+    def failing_seek(container, offset, **kwargs):
+        raise OSError("seek failed")
+
+    video = _make_pts_clip(tmp_path, test_session)
+    _patch_av_seek(monkeypatch, failing_seek)
+    out = video_frames_at(video, [0.35, 0.75])
+    assert [_pts_index(a) for _, a in out] == [3, 7]
+
+
+def test_video_frames_at_falls_back_when_seek_lands_after_target(
+    tmp_path, test_session, monkeypatch
+):
+    def overshooting_seek(container, offset, *, stream, **kwargs):
+        return container.seek(
+            offset + int(0.6 / stream.time_base), stream=stream, **kwargs
+        )
+
+    video = _make_pts_clip(tmp_path, test_session, gop=1)
+    _patch_av_seek(monkeypatch, overshooting_seek)
+    out = video_frames_at(video, [0.35, 0.75])
+    assert [_pts_index(a) for _, a in out] == [3, 7]
+
+
+def test_video_frames_at_validates_input_and_missing_file(tmp_path, test_session):
+    missing = VideoFile.at(str(tmp_path / "missing.mp4"), session=test_session)
+    assert video_frames_at(missing, []) == []
+    for bad in (-0.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            video_frames_at(missing, [bad])
+    with pytest.raises(FileError):
+        video_frames_at(missing, [0.0])

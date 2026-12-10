@@ -1,18 +1,37 @@
 import base64
+import math
 import mimetypes
+from collections.abc import Iterable
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel
 
-from datachain.lib.file import AudioFile, File, ImageFile, VideoFile, VideoFrame
+from datachain.lib.file import (
+    AudioFile,
+    File,
+    ImageFile,
+    VideoFile,
+    VideoFragment,
+    VideoFrame,
+)
 from datachain.llm.engine import LLMError
 
 Media = Literal["text", "image", "document"]
 MEDIA_VALUES = get_args(Media)
 
+DEFAULT_FRAMES = 8
+DEFAULT_MAX_EDGE = 768
+JPEG_QUALITY = 85
+
 ContentPart = dict[str, Any]
+
+
+def validate_sampling(frames: int, max_edge: int) -> None:
+    for name, value in (("frames", frames), ("max_edge", max_edge)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f"{name} must be a positive int, got {value!r}")
 
 
 def _data_uri(data: bytes, mime: str) -> str:
@@ -92,6 +111,14 @@ def _decode(data: bytes, suggest_type: bool = True) -> str:
 
 
 def _as_text(value: Any, suggest_type: bool = True) -> Text:
+    if callable(hook := getattr(value, "__llm_text__", None)):
+        text = hook()
+        if not isinstance(text, str):
+            raise LLMError(
+                f"{type(value).__name__}.__llm_text__() must return str, "
+                f"got {type(text).__name__}"
+            )
+        return Text(text)
     if isinstance(value, File):
         return Text(_read_text(value, suggest_type))
     if isinstance(value, BaseModel):
@@ -150,10 +177,87 @@ def resolve(value: Any, type_: Media | None = None) -> Content:
     if isinstance(value, (AudioFile, VideoFile)):
         raise LLMError(
             f"{type(value).__name__} cannot be sent to the model directly; decode it "
-            "first (e.g. extract video frames or an audio transcript) and pass that "
-            "column"
+            "first (e.g. a VideoFragment from video.get_fragment(start, end), video "
+            "frames, or an audio transcript) and pass that column"
         )
     return _as_text(value)
+
+
+def _jpeg(array: Any, max_edge: int) -> Image:
+    from PIL import Image as PILImage
+
+    img = PILImage.fromarray(array)
+    img.thumbnail((max_edge, max_edge))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+    return Image(buf.getvalue(), "image/jpeg")
+
+
+def video_content(
+    fragment: VideoFragment,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+    label: str | None = None,
+) -> list[Content]:
+    """Sample ``frames`` evenly spaced frames from a ``VideoFragment``.
+
+    Resizes each frame to ``max_edge`` JPEG and skips duplicate frames.
+    Prefixes each frame with ``[label t=<seconds>s]``.
+    """
+    from datachain.lib.video import video_frames_at
+
+    validate_sampling(frames, max_edge)
+    start, end = fragment.start, fragment.end
+    if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end <= start:
+        raise LLMError(
+            f"invalid video fragment range [{start}, {end}) for '{fragment.video.path}'"
+        )
+    step = (end - start) / frames
+    stamps = [start + (i + 0.5) * step for i in range(frames)]
+    label = label or fragment.video.path
+
+    parts: list[Content] = []
+    seen: set[float] = set()
+    for time, array in video_frames_at(fragment.video, stamps):
+        if (key := round(time, 6)) in seen:
+            continue
+        seen.add(key)
+        parts.append(Text(f"[{label} t={time:.2f}s]"))
+        parts.append(_jpeg(array, max_edge))
+    return parts
+
+
+def resolve_parts(
+    value: Any,
+    type_: Media | None = None,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+) -> list[Content]:
+    """Resolve a column value to content parts; hooks and VideoFragment expand
+    to many parts when ``type_`` is unset."""
+    if type_ is not None:
+        return [resolve(value, type_)]
+    if callable(hook := getattr(value, "__llm_content__", None)):
+        raw = hook(frames=frames, max_edge=max_edge)
+        if not isinstance(raw, Iterable) or isinstance(raw, (str, bytes)):
+            raise LLMError(
+                f"{type(value).__name__}.__llm_content__() must return an iterable "
+                f"of Text, Image or Document parts, got {type(raw).__name__}"
+            )
+        parts: list[Content] = []
+        for part in raw:
+            if not isinstance(part, (Text, Image, Document)):
+                raise LLMError(
+                    f"{type(value).__name__}.__llm_content__() must return Text, "
+                    f"Image or Document parts, got {type(part).__name__}"
+                )
+            parts.append(part)
+        return parts
+    if isinstance(value, VideoFragment):
+        return video_content(value, frames=frames, max_edge=max_edge)
+    return [resolve(value)]
 
 
 def to_text(value: Any) -> str:
@@ -165,13 +269,17 @@ def build_messages(
     value: Any,
     type_: Media | None = None,
     context: Any = None,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
 ) -> list[dict[str, Any]]:
     """Build a single-user-message chat payload, collapsing to plain text when
     nothing multimodal is present."""
     parts: list[ContentPart] = []
     if prompt:
         parts.append(Text(prompt).as_part())
-    parts.append(resolve(value, type_).as_part())
+    resolved = resolve_parts(value, type_, frames=frames, max_edge=max_edge)
+    parts.extend(p.as_part() for p in resolved)
     if context is not None and (ctx := to_text(context)):
         parts.append(Text(f"Context:\n{ctx}").as_part())
 

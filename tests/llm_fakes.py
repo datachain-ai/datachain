@@ -29,11 +29,14 @@ def _structured_json(schema: type[BaseModel]) -> str:
     )
 
 
-def _response(content: str, finish_reason: str = "stop"):
+def _response(content: str, finish_reason: str = "stop", model: str | None = None):
     message = types.SimpleNamespace(content=content)
     choice = types.SimpleNamespace(message=message, finish_reason=finish_reason)
     usage = types.SimpleNamespace(prompt_tokens=11, completion_tokens=7)
-    return types.SimpleNamespace(choices=[choice], usage=usage)
+    response = types.SimpleNamespace(choices=[choice], usage=usage)
+    if model is not None:
+        response.model = model
+    return response
 
 
 class FakeLiteLLM:
@@ -49,6 +52,7 @@ class FakeLiteLLM:
         self.finish_reason = "stop"
         self.fail_models: set[str] = set()
         self.fatal_status: int | None = None
+        self.response_model: str | None = None
 
     def completion(self, **kwargs):
         self.calls.append(kwargs)
@@ -59,16 +63,16 @@ class FakeLiteLLM:
         # LiteLLM transparently routes to a fallback; with none, the call errors.
         if kwargs.get("model") in self.fail_models and not kwargs.get("fallbacks"):
             raise RuntimeError(f"model {kwargs.get('model')} failed")
-        fr = self.finish_reason
+        fr, model = self.finish_reason, self.response_model
         schema = kwargs.get("response_format")
         if schema is None:
-            return _response(self.text_response, fr)
+            return _response(self.text_response, fr, model)
         if self.invalid_json_attempts > 0:
             self.invalid_json_attempts -= 1
-            return _response("not json", fr)
+            return _response("not json", fr, model)
         if schema.__name__ in self.structured_overrides:
-            return _response(self.structured_overrides[schema.__name__], fr)
-        return _response(_structured_json(schema), fr)
+            return _response(self.structured_overrides[schema.__name__], fr, model)
+        return _response(_structured_json(schema), fr, model)
 
     def embedding(self, **kwargs):
         self.embedding_calls.append(kwargs)
@@ -81,4 +85,7 @@ class FakeLiteLLM:
             if self.embedding_as_object
             else {"embedding": vector}
         )
-        return types.SimpleNamespace(data=[item], usage=usage)
+        response = types.SimpleNamespace(data=[item], usage=usage)
+        if self.response_model is not None:
+            response.model = self.response_model
+        return response
