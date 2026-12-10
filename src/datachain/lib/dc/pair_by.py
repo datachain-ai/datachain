@@ -1,0 +1,620 @@
+import copy
+import math
+import types
+from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
+
+import sqlalchemy as sa
+from sqlalchemy.sql import elements as sa_el
+from sqlalchemy.sql import operators as sa_ops
+from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
+
+# Resolve the parent package before func.base to keep import-lock ordering consistent.
+from datachain.func import base
+from datachain.func.aggregate import _AggFunc
+from datachain.func.func import Func
+from datachain.lib.convert.sql_to_python import sql_to_python
+from datachain.lib.data_model import (
+    TYPE_TAG_FIELD,
+    DataType,
+    arm_selector,
+    is_mapping_annotation,
+    is_sequence_annotation,
+    unwrap_optional,
+)
+from datachain.lib.model_store import ModelStore
+from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.utils import DataChainParamsError
+from datachain.query.pair_by import SQLPairBy
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.sql import types as sql_types
+from datachain.sql.types import SQLType
+
+if TYPE_CHECKING:
+    from .datachain import DataChain
+
+Function = base.Function
+D = TypeVar("D", bound="DataChain")
+
+_ORDER_OPS = (
+    sa_ops.asc_op,
+    sa_ops.desc_op,
+    sa_ops.nulls_first_op,
+    sa_ops.nulls_last_op,
+)
+_WINDOW_FUNC_NAMES = {"cume_dist", "dense_rank", "first_value", "lag", "last_value"} | {
+    "lead",
+    "nth_value",
+    "ntile",
+    "percent_rank",
+    "rank",
+    "row_number",
+}
+_AGG_FUNC_NAMES = (
+    {"any_value", "arg_max", "arg_min", "argmax", "argmin", "array_agg", "avg"}
+    | {"avgif", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "collect"}
+    | {"count", "count_distinct", "countif", "every", "group_concat", "grouparray"}
+    | {"json_agg", "json_group_array", "json_object_agg", "max", "median", "min"}
+    | {"mode", "pass_at_k", "pass_hat_k", "percentile_cont", "percentile_disc"}
+    | {"stddev", "stddev_pop", "stddev_samp", "string_agg", "sum", "sumif"}
+    | {"total", "uniq", "uniqexact", "var_pop", "var_samp", "variance", "xor_agg"}
+)
+
+
+def _validate_pair_key_type(
+    col: str, typ: Any, path: str | None = None, seen: set[type] | None = None
+) -> None:
+    """Reject non-scalar collection types recursively inside pair_by keys."""
+    cur, orig = path or col, get_origin(typ)
+    if orig in (Annotated, Union, types.UnionType):
+        arms = get_args(typ)[:1] if orig is Annotated else get_args(typ)
+        for arm in arms:
+            if arm is not type(None):
+                _validate_pair_key_type(col, arm, cur, seen)
+        return
+    base_t = orig or typ
+    if (
+        is_mapping_annotation(typ)
+        or is_sequence_annotation(typ)
+        or (
+            isinstance(base_t, type)
+            and not issubclass(base_t, (str, bytes, bytearray))
+            and issubclass(base_t, (Mapping, Sequence, set, frozenset))
+        )
+    ):
+        raise ValueError(
+            f"pair_by() column {col!r} contains non-scalar collection "
+            f"{cur!r} ({typ!r}); only scalar fields are supported"
+        )
+    visited = set() if seen is None else seen
+    if (model := ModelStore.to_pydantic(typ)) is not None and model not in visited:
+        visited.add(model)
+        for fname, finfo in model.model_fields.items():
+            if finfo.annotation is not None:
+                _validate_pair_key_type(
+                    col, finfo.annotation, f"{cur}.{fname}", visited
+                )
+        visited.remove(model)
+
+
+def _validate_pair_scalar_node(node: Any, param_name: str) -> None:
+    """Reject DataChain or native SQLAlchemy window/aggregate functions."""
+    if isinstance(node, Func):
+        if node.is_window or node.window is not None or node.has_window():
+            raise ValueError(
+                f"pair_by() '{param_name}' cannot contain window functions"
+            )
+        if (
+            isinstance(node, _AggFunc)
+            or node.supports_window
+            or node.name == "concat"
+            or node.name.lower() in _AGG_FUNC_NAMES
+        ):
+            raise ValueError(
+                f"pair_by() '{param_name}' cannot contain aggregate functions"
+            )
+        for child in (*node.cols, *node.args, *node.kwargs.values()):
+            _validate_pair_scalar_node(child, param_name)
+    elif isinstance(node, sa_el.ColumnElement):
+        for el in iterate(node):
+            if isinstance(el, BindParameter) and isinstance(el.value, Function):
+                _validate_pair_scalar_node(el.value, param_name)
+                continue
+            fn = (
+                (getattr(el, "name", None) or "").lower()
+                if isinstance(el, FunctionElement)
+                else ""
+            )
+            if isinstance(el, sa_el.Over) or fn in _WINDOW_FUNC_NAMES:
+                raise ValueError(
+                    f"pair_by() '{param_name}' cannot contain window functions"
+                )
+            if (
+                isinstance(el, (sa_el.WithinGroup, sa_el.FunctionFilter))
+                or fn in _AGG_FUNC_NAMES
+            ):
+                raise ValueError(
+                    f"pair_by() '{param_name}' cannot contain aggregate functions"
+                )
+    elif isinstance(node, (tuple, list)):
+        for item in node:
+            _validate_pair_scalar_node(item, param_name)
+
+
+def _get_scalar_col(signals_schema: SignalSchema, name: str) -> Column:
+    db_col = signals_schema.to_db_col(name)
+    cols = cast("list[Column]", signals_schema.db_signals(name=name, as_columns=True))
+    return next(c for c in cols if c.name == db_col)
+
+
+def _is_nullable_branch(expr: Any) -> bool:
+    return SignalSchema._expr_references_nullable(expr) or any(
+        isinstance(n, sa_el.Case) and n.else_ is None for n in iterate(expr)
+    )
+
+
+def _cast_case_branch_to_float(branch: Any, float_type: Any) -> Any:
+    if isinstance(branch.type, sa.types.NullType):
+        return branch
+    if isinstance(branch, BindParameter) and (
+        (isinstance(branch.value, int) and not isinstance(branch.value, bool))
+        or isinstance(branch.value, Decimal)
+    ):
+        return sa.literal(float(branch.value), type_=float_type)
+    if not isinstance(branch.type, (sql_types.Float, sa.Float)):
+        target: Any = (
+            SQLType.as_nullable(float_type)
+            if _is_nullable_branch(branch)
+            else float_type
+        )
+        return sa.cast(branch, target)
+    return branch
+
+
+def _rebuild_pair_case(node: sa_el.Case, enrich: Callable[[Any], Any]) -> sa_el.Case:
+    whens = [(enrich(cond), enrich(val)) for cond, val in node.whens]
+    else_ = enrich(node.else_) if node.else_ is not None else None
+    value = enrich(node.value) if node.value is not None else None
+    branches = [val for _, val in whens] + ([else_] if else_ is not None else [])
+    py_types: set[Any] = set()
+    for branch in branches:
+        if isinstance(branch.type, sa.types.NullType):
+            continue
+        try:
+            py_types.add(branch.type.python_type)
+        except NotImplementedError:
+            py_types.add(object)
+    if py_types <= {int, float, Decimal} and (
+        Decimal in py_types or py_types == {int, float}
+    ):
+        float_t = sql_types.Float()
+        whens = [
+            (cond, _cast_case_branch_to_float(val, float_t)) for cond, val in whens
+        ]
+        if else_ is not None:
+            else_ = _cast_case_branch_to_float(else_, float_t)
+        rebuilt = sa.case(*whens, value=value, else_=else_)
+        cast_branches = [val for _, val in whens] + (
+            [else_] if else_ is not None else []
+        )
+        is_nullable = else_ is None or any(
+            isinstance(b.type, sa.types.NullType) or _is_nullable_branch(b)
+            for b in cast_branches
+        )
+        rebuilt.type = SQLType.as_nullable(sql_types.Float) if is_nullable else float_t
+        return rebuilt
+    return sa.case(*whens, value=value, else_=else_)
+
+
+def _enrich_pair_expr(
+    signals_schema: SignalSchema, node: sa_el.ColumnElement
+) -> sa_el.ColumnElement:
+    """Enrich ``node`` while handling Case type promotion and AsBoolean locally."""
+    if not any(isinstance(el, (sa_el.Case, sa_el.AsBoolean)) for el in iterate(node)):
+        return signals_schema.enrich_expr_types(node)
+
+    def _enrich(n: Any) -> Any:
+        return _enrich_pair_expr(signals_schema, n)
+
+    if isinstance(node, sa_el.Case):
+        out: Any = _rebuild_pair_case(node, _enrich)
+    elif isinstance(node, sa_el.AsBoolean):
+        out = sa_el.AsBoolean(_enrich(node.element), node.operator, node.negate)
+    elif isinstance(node, sa_el.Label):
+        out = _enrich(node.element).label(node.name)
+    elif isinstance(node, sa_el.Grouping):
+        out = sa_el.Grouping(_enrich(node.element))
+    elif isinstance(node, sa_el.BinaryExpression):
+        if node.operator in (sa_ops.between_op, sa_ops.not_between_op) and hasattr(
+            node.right, "clauses"
+        ):
+            res = _enrich(node.left).between(
+                *[_enrich(c) for c in node.right.clauses],
+                symmetric=bool(node.modifiers.get("symmetric", False)),
+            )
+            out = ~res if node.operator is sa_ops.not_between_op else res
+        else:
+            out = _enrich(node.left).operate(node.operator, _enrich(node.right))
+    elif isinstance(node, sa_el.BooleanClauseList):
+        joiner = sa.or_ if node.operator is sa_ops.or_ else sa.and_
+        out = joiner(*[_enrich(c) for c in node.clauses])
+    elif type(node) is sa_el.UnaryExpression and node.operator is not None:
+        out = _enrich(node.element).operate(node.operator)
+    elif isinstance(node, sa_el.Cast):
+        out = sa.cast(_enrich(node.clause), node.typeclause.type)
+    else:
+
+        def _replace(element: Any, **kw: Any) -> Any:
+            return (
+                _enrich(element)
+                if isinstance(element, (sa_el.Case, sa_el.AsBoolean))
+                else None
+            )
+
+        out = signals_schema.enrich_expr_types(replacement_traverse(node, {}, _replace))
+    return out
+
+
+def _resolve_pair_expr(
+    signals_schema: SignalSchema, expr: ColumnExpr, param_name: str
+) -> tuple[sa_el.ColumnElement, bool]:
+    _validate_pair_scalar_node(expr, param_name)
+    enriched = _enrich_pair_expr(signals_schema, expr)
+    typed_cols = {
+        c.name
+        for c in signals_schema.db_signals(as_columns=True)
+        if isinstance(c, Column)
+    }
+    for el in iterate(enriched):
+        if (
+            isinstance(el, sa_el.ColumnClause)
+            and el.table is None
+            and signals_schema.to_db_col(el.name) not in typed_cols
+        ):
+            if (err := signals_schema.multiarm_root_error(el.name)) is not None:
+                raise err
+            signals_schema.get_column_type(el.name, with_subtree=True)
+            raise ValueError(
+                f"pair_by() '{param_name}' cannot reference complex object "
+                f"column {el.name!r}; reference a scalar leaf field instead"
+            )
+    if isinstance(enriched, sa_el.Label):
+        enriched = enriched.element
+    is_bare = isinstance(enriched, sa_el.ColumnClause) and enriched.table is None
+    return enriched, (not is_bare) or bool(getattr(enriched.type, "dc_nullable", False))
+
+
+def _resolve_pair_score(
+    signals_schema: SignalSchema, score: Any
+) -> tuple[sa_el.ColumnElement, bool]:
+    if isinstance(score, str):
+        if not score.strip():
+            raise ValueError("score must be a non-empty column name")
+        py_type = signals_schema.get_column_type(score)
+        col: sa_el.ColumnElement = _get_scalar_col(signals_schema, score)
+        nullable = unwrap_optional(py_type)[1] or (
+            signals_schema.enclosing_type_tag(col.name) is not None
+        )
+    elif isinstance(score, Func):
+        _validate_pair_scalar_node(score, "score")
+        py_type = score.get_result_type(signals_schema)
+        col = score.get_column(signals_schema)
+        if isinstance(col, sa_el.Label):
+            col = col.element
+        is_bare = isinstance(col, sa_el.ColumnClause) and col.table is None
+        nullable = (not is_bare) or score.is_nullable_result(signals_schema, py_type)
+    elif isinstance(score, sa_el.ColumnElement):
+        if isinstance(score, sa_el.UnaryExpression) and score.modifier in _ORDER_OPS:
+            raise ValueError("score cannot be an ORDER BY expression")
+        col, nullable = _resolve_pair_expr(signals_schema, score, "score")
+        py_type = sql_to_python(col)
+    else:
+        raise TypeError(
+            f"score must be a column name, ColumnExpr, or Func, "
+            f"got {type(score).__name__}"
+        )
+    inner, _ = unwrap_optional(py_type)
+    if inner is bool or inner not in (int, float):
+        raise ValueError(
+            f"score must resolve to numeric (int or float), got {py_type!r}"
+        )
+    return col, nullable
+
+
+def _resolve_pair_tie_break(
+    signals_schema: SignalSchema, tie_break: Any
+) -> tuple[tuple[sa_el.ColumnElement, bool, bool], ...]:
+    if isinstance(tie_break, (str, Func, sa_el.ColumnElement)):
+        items: list[Any] = [tie_break]
+    elif isinstance(tie_break, Sequence) and not isinstance(
+        tie_break, (bytes, bytearray)
+    ):
+        items = list(tie_break)
+    else:
+        raise TypeError(
+            "tie_break must be a column name, ColumnExpr, Func, or sequence thereof, "
+            f"got {type(tie_break).__name__}"
+        )
+    resolved: list[tuple[sa_el.ColumnElement, bool, bool]] = []
+    for item in items:
+        if isinstance(item, str):
+            if not item.strip():
+                raise ValueError("tie_break entries must be non-empty column names")
+            _validate_pair_key_type(item, signals_schema.get_column_type(item))
+            resolved.append((_get_scalar_col(signals_schema, item), False, False))
+        elif isinstance(item, Func):
+            _validate_pair_scalar_node(item, "tie_break")
+            _validate_pair_key_type("tie_break", item.get_result_type(signals_schema))
+            tb_col: sa_el.ColumnElement = item.get_column(signals_schema)
+            if isinstance(tb_col, sa_el.Label):
+                tb_col = tb_col.element
+            resolved.append((tb_col, False, False))
+        elif isinstance(item, sa_el.ColumnElement):
+            cur = item
+            is_desc: bool | None = None
+            nulls_first: bool | None = None
+            while isinstance(cur, sa_el.UnaryExpression) and cur.modifier in _ORDER_OPS:
+                if cur.modifier in (sa_ops.asc_op, sa_ops.desc_op) and is_desc is None:
+                    is_desc = cur.modifier is sa_ops.desc_op
+                elif (
+                    cur.modifier in (sa_ops.nulls_first_op, sa_ops.nulls_last_op)
+                    and nulls_first is None
+                ):
+                    nulls_first = cur.modifier is sa_ops.nulls_first_op
+                cur = cur.element
+            enriched, _ = _resolve_pair_expr(signals_schema, cur, "tie_break")
+            _validate_pair_key_type("tie_break", sql_to_python(enriched))
+            resolved.append((enriched, bool(is_desc), bool(nulls_first)))
+        else:
+            raise TypeError(
+                "tie_break entries must be column names, ColumnExpr, or Func, "
+                f"got {type(item).__name__}"
+            )
+    return tuple(resolved)
+
+
+def _resolve_pair_by_and_value(
+    signals_schema: SignalSchema, by: Any, value: Any
+) -> tuple[
+    SignalSchema,
+    tuple[str, ...],
+    DataType,
+    tuple[tuple[str, str], ...],
+    tuple[str, str, str | None] | None,
+]:
+    if isinstance(by, (bytes, bytearray)) or not isinstance(by, (str, Sequence)):
+        raise TypeError(
+            f"by must be a non-empty column name or sequence, got {type(by).__name__}"
+        )
+    raw_by_cols = [by] if isinstance(by, str) else list(by)
+    if not raw_by_cols:
+        raise ValueError("pair_by() requires at least one column in 'by'")
+    seen_names: set[str] = set()
+    by_cols: list[str] = []
+    for raw_col in raw_by_cols:
+        if not isinstance(raw_col, str):
+            raise TypeError(f"by entries must be str, got {type(raw_col).__name__}")
+        if not raw_col.strip():
+            raise ValueError("by entries must be non-empty column names")
+        signals_schema.get_column_type(raw_col, with_subtree=True)
+        # A multi-arm union is atomic in to_partial(), so normalize & validate its root.
+        col = signals_schema.multiarm_union_root(raw_col) or raw_col
+        if col in seen_names:
+            raise ValueError(f"Duplicate column {col!r} in 'by'")
+        seen_names.add(col)
+        _validate_pair_key_type(
+            col, signals_schema.get_column_type(col, with_subtree=True)
+        )
+        by_cols.append(col)
+    base_schema = SignalSchema(copy.deepcopy(signals_schema.values)).to_partial(
+        *by_cols
+    )
+    by_db_cols = tuple(cast("list[str]", base_schema.db_signals()))
+
+    if not isinstance(value, str):
+        raise TypeError(f"value must be a str column name, got {type(value).__name__}")
+    if not value.strip():
+        raise ValueError("value must be a non-empty column name")
+    value_type = signals_schema.get_column_type(value, with_subtree=True)
+    val_db_col = signals_schema.to_db_col(value)
+    leaves = cast("list[str]", signals_schema.db_signals(name=value))
+    if not leaves:
+        raise SignalResolvingError([value], "is not found")
+    value_cols = tuple(
+        (leaf, "" if leaf == val_db_col else leaf[len(val_db_col) :]) for leaf in leaves
+    )
+    tp = signals_schema.tagged_parent(val_db_col)
+    value_tag_expr: tuple[str, str, str | None] | None = None
+    if tp is not None and not unwrap_optional(value_type)[1]:
+        if ModelStore.is_pydantic(value_type):
+            enclosing_tag = (
+                f"{ColumnMeta.to_db_name(tp[0])}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+            )
+            match_arm = arm_selector(tp[2]) if tp[1].use_slots else None
+            value_tag_expr = (enclosing_tag, arm_selector(value_type), match_arm)
+        value_type = value_type | None  # type: ignore[assignment]
+    return base_schema, by_db_cols, value_type, value_cols, value_tag_expr
+
+
+def _validate_pair_output_name(name: Any, param_name: str) -> str:
+    if not isinstance(name, str):
+        raise TypeError(
+            f"pair_by() {param_name} must be a str column name, "
+            f"got {type(name).__name__}"
+        )
+    if not name:
+        raise ValueError(f"pair_by() {param_name} must be a non-empty column name")
+    if any(ch.isspace() for ch in name):
+        raise ValueError(
+            f"pair_by() {param_name} column name {name!r} cannot contain whitespace"
+        )
+    if "." in name or DEFAULT_DELIMITER in name:
+        raise ValueError(
+            f"pair_by() {param_name} column name {name!r} cannot contain "
+            f"'.' or {DEFAULT_DELIMITER!r}"
+        )
+    return name
+
+
+def _resolve_pair_output_names(
+    names: Any, index: Any
+) -> tuple[tuple[str, str], str | None]:
+    if isinstance(names, (str, bytes, bytearray)) or not isinstance(names, Sequence):
+        raise TypeError(
+            "pair_by() 'names' must be a 2-tuple or 2-element sequence of column "
+            f"names, got {type(names).__name__}"
+        )
+    if len(names) != 2:
+        raise ValueError(
+            f"pair_by() 'names' must contain exactly 2 column names, got {len(names)}"
+        )
+    high_name = _validate_pair_output_name(names[0], "names[0]")
+    low_name = _validate_pair_output_name(names[1], "names[1]")
+    if high_name == low_name:
+        raise ValueError(
+            f"pair_by() 'names' entries must be distinct, got duplicate {high_name!r}"
+        )
+
+    index_name = None if index is None else _validate_pair_output_name(index, "index")
+
+    seen: dict[str, str] = {}
+    outputs = [
+        ("names[0]", high_name),
+        ("names[1]", low_name),
+        (f"{high_name}_score", f"{high_name}_score"),
+        (f"{low_name}_score", f"{low_name}_score"),
+        ("reserved output 'margin'", "margin"),
+        *([("index", index_name)] if index_name is not None else []),
+    ]
+    for role, col in outputs:
+        folded = col.casefold()
+        if (prev := seen.get(folded)) is not None:
+            raise DataChainParamsError(
+                f"pair_by() {role} ({col!r}) collides with output column {prev!r}"
+            )
+        seen[folded] = col
+
+    return (high_name, low_name), index_name
+
+
+def _parse_pair_by_args(
+    signals_schema: SignalSchema,
+    by: Any,
+    score: Any,
+    value: Any,
+    k: Any,
+    min_margin: Any,
+    tie_break: Any,
+    names: Any = ("high", "low"),
+    index: Any = "pair_idx",
+) -> tuple[SignalSchema, SQLPairBy]:
+    if k is not None:
+        if isinstance(k, bool) or not isinstance(k, int):
+            raise TypeError(f"k must be None or an int >= 1, got {k!r}")
+        if k < 1:
+            raise ValueError(f"k must be >= 1, got {k!r}")
+        if k >= (1 << 63) - 1:
+            k = None
+    if isinstance(min_margin, bool) or not isinstance(min_margin, (int, float)):
+        raise TypeError(f"min_margin must be a finite float >= 0.0, got {min_margin!r}")
+    try:
+        m = float(min_margin)
+    except OverflowError as e:
+        raise DataChainParamsError(
+            f"min_margin must be finite >= 0.0, got {min_margin!r}"
+        ) from e
+    margin_val = 0.0 if m == 0.0 else m
+    if not math.isfinite(margin_val) or margin_val < 0.0:
+        raise ValueError(f"min_margin must be finite >= 0.0, got {min_margin!r}")
+
+    pair_names, index_name = _resolve_pair_output_names(names, index)
+    high_name, low_name = pair_names
+
+    base_schema, by_db_cols, value_type, value_cols, value_tag_expr = (
+        _resolve_pair_by_and_value(signals_schema, by, value)
+    )
+    pair_fields: dict[str, DataType] = {
+        high_name: value_type,
+        low_name: value_type,
+        f"{high_name}_score": float,
+        f"{low_name}_score": float,
+        "margin": float,
+        **({index_name: int} if index_name is not None else {}),
+    }
+    out_names = {n.casefold(): n for n in pair_fields}
+    sufs = [
+        *([f"{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"] if value_tag_expr else []),
+        *(s for _, s in value_cols),
+    ]
+    for p in pair_names:
+        for s in sufs:
+            out_names.setdefault(f"{p}{s}".casefold(), f"{p}{s}")
+    for name in (*base_schema.values, *by_db_cols):
+        if (hit := out_names.get(name.casefold())) is not None:
+            raise DataChainParamsError(
+                f"by column {name!r} collides with reserved pair_by() output {hit!r}"
+            )
+    seen_folded: dict[str, str] = {}
+    for db_col in by_db_cols:
+        if (prev := seen_folded.setdefault(db_col.casefold(), db_col)) != db_col:
+            raise DataChainParamsError(
+                f"by column {db_col!r} collides case-insensitively with {prev!r}"
+            )
+
+    score_expr, score_nullable = _resolve_pair_score(signals_schema, score)
+    tie_break_exprs = _resolve_pair_tie_break(signals_schema, tie_break)
+    return SignalSchema(base_schema.values | pair_fields), SQLPairBy(
+        by_cols=by_db_cols,
+        value_cols=value_cols,
+        score_expr=score_expr,
+        score_nullable=score_nullable,
+        k=k,
+        min_margin=margin_val,
+        tie_break=tie_break_exprs,
+        value_tag_expr=value_tag_expr,
+        names=pair_names,
+        index=index_name,
+    )
+
+
+def pair_by_chain(
+    chain: D,
+    by: str | Sequence[str],
+    *,
+    score: str | ColumnExpr | Func,
+    value: str,
+    k: int | None = 1,
+    min_margin: float = 0.0,
+    tie_break: str | ColumnExpr | Func | Sequence[str | ColumnExpr | Func] = (),
+    names: tuple[str, str] = ("high", "low"),
+    index: str | None = "pair_idx",
+) -> D:
+    """Build preference pairs within each group from high- and low-scoring rows."""
+    signal_schema, step = _parse_pair_by_args(
+        chain.signals_schema,
+        by,
+        score,
+        value,
+        k,
+        min_margin,
+        tie_break,
+        names,
+        index,
+    )
+    return chain._evolve(
+        query=chain._query.pair_by(step),
+        signal_schema=signal_schema,
+        _sys=False,
+    )
