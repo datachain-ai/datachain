@@ -196,7 +196,7 @@ def test_read_lance_allows_user_folder_names(tmp_dir, test_session, folder, pare
     assert dc.read_lance(user_file, session=test_session).to_values("a") == [1, 2]
 
 
-def test_read_lance_rejects_table_internals_blobs_and_clones(tmp_dir, test_session):
+def test_read_lance_rejects_table_internals_and_clones(tmp_dir, test_session):
     rl = partial(dc.read_lance, session=test_session)
     parent_dir = tmp_dir / "tables"
     tagged_dir = parent_dir / "tagged.lance"
@@ -213,20 +213,6 @@ def test_read_lance_rejects_table_internals_blobs_and_clones(tmp_dir, test_sessi
     with pytest.raises(DatasetPrepareError, match="shallow-cloned"):
         rl(clone_dir)
 
-    blob_ds_dir = tmp_dir / "blob_table.lance"
-    meta, lb = {b"lance-encoding:blob": b"true"}, pa.large_binary()
-    blob_f = pa.field("payload", lb, metadata=meta)
-    arr = pa.StructArray.from_arrays([pa.array([b"a"], lb)], fields=[blob_f])
-    lance.write_dataset(pa.table({"id": [1], "nested": arr}), blob_ds_dir)
-    blob_frag = next((blob_ds_dir / "data").glob("*.lance"))
-    shutil.copy(blob_frag, standalone_blob := tmp_dir / "standalone_blob.lance")
-    for blob in (blob_ds_dir, standalone_blob.as_uri()):
-        with pytest.raises(ValueError, match=r"blob column 'nested\.payload'"):
-            rl(blob).to_list()
-        # a read that leaves the blob column out works
-        assert rl(blob).select("id").to_values("id") == [1]
-        assert rl(blob, columns=["id"]).to_values("id") == [1]
-
     ms, pfx = test_session.catalog.metastore, test_session.get_temp_prefix()
     n_tmp = len(list(ms.list_datasets_by_prefix(pfx)))
     with pytest.raises(DatasetPrepareError, match=r"tagged\.lance.*missing"):
@@ -240,8 +226,8 @@ def test_read_lance_json_columns(tmp_dir, test_session):
     lance.write_dataset(pa.table({"id": [1, 2], "j": j}), t := tmp_dir / "j_t.lance")
     assert rl(t).filter(C("j") == '{"a":2}').to_list("id", "j") == [(2, '{"a":2}')]
     _write_lance(f := tmp_dir / "j_f.lance", {"id": [1, 2], "j": j})
-    with pytest.raises(ValueError, match="JSON column 'j'"):
-        rl(f).to_list()
+    # a file's JSON reads as Lance's JSONB bytes
+    assert [type(v) for v in rl(f).to_values("j")] == [bytes, bytes]
     assert rl(f).to_values("id") == [1, 2]
     for path in (f, "https://h/j_f.lance"):
         with pytest.raises(TypeError, match="Lance tables only"):
@@ -1102,45 +1088,68 @@ def test_lance_storage_options_merge_the_given_options(uri, cfg, so, expected):
     assert arrow._lance_storage_options(uri, cfg, so) == expected
 
 
-def test_read_lance_count_and_row_read_with_an_unsupported_column(
-    tmp_dir, test_session
-):
+@pytest.mark.parametrize("storage_version", ["2.0", None])
+def test_read_lance_blob_columns_as_bytes(tmp_dir, test_session, storage_version):
     rl = partial(dc.read_lance, session=test_session)
-    j = pa.array(['{"a":1}', '{"a":2}'], pa.json_())
-    _write_lance(f := tmp_dir / "j.lance", {"j": j, "name": ["x", "y"]})
+    meta, lb = {b"lance-encoding:blob": b"true"}, pa.large_binary()
+    blob = pa.field("payload", lb, metadata=meta)
+    nested = pa.StructArray.from_arrays([pa.array([b"n1", b"n2"], lb)], fields=[blob])
+    data = pa.table(
+        {"payload": pa.array([b"a", b"bb"], lb), "nested": nested, "name": ["x", "y"]},
+        schema=pa.schema(
+            [blob, pa.field("nested", nested.type), ("name", pa.string())]
+        ),
+    )
+    kw = {} if storage_version is None else {"data_storage_version": storage_version}
+    lance.write_dataset(data, t := tmp_dir / "blob.lance", **kw)
+
+    rows = rl(t).order_by("name")
+    assert rows.to_list("name", "payload", "nested.payload") == [
+        ("x", b"a", b"n1"),
+        ("y", b"bb", b"n2"),
+    ]
+    assert rl(t).filter(C("name") == "y").to_values("payload") == [b"bb"]
+    assert rows.to_values("source")[1].read() == {
+        "payload": b"bb",
+        "nested": {"payload": b"n2"},
+        "name": "y",
+    }
+
+
+@pytest.mark.skipif(
+    int(lance.__version__.split(".")[0]) < 15,
+    reason="pylance 14 can't read a blob column of a data file",
+)
+def test_read_lance_file_blob_reads_as_lance_describes_it(tmp_dir, test_session):
+    rl = partial(dc.read_lance, session=test_session)
     meta, lb = {b"lance-encoding:blob": b"true"}, pa.large_binary()
     schema = pa.schema([pa.field("payload", lb, metadata=meta), ("name", pa.string())])
-    data = pa.table({"payload": [b"a", b"b"], "name": ["x", "y"]}, schema=schema)
+    data = pa.table({"payload": [b"a", b"bb"], "name": ["x", "y"]}, schema=schema)
     lance.write_dataset(data, t := tmp_dir / "blob.lance")
-    for path, kind in ((f, "JSON"), (t, "blob")):
-        assert rl(path).count() == 2
-        rows = rl(path).select("source", "name").order_by("name")
-        with pytest.raises(ValueError, match=f"Lance {kind} column"):
-            rows.to_values("source")[0].read()
-
-    # no column DataChain can read
-    _write_lance(only_f := tmp_dir / "only_j.lance", {"j": j})
-    lance.write_dataset(data.select(["payload"]), only_t := tmp_dir / "only_blob.lance")
-    for path in (only_f, only_t):
-        assert rl(path).count() == 2
-        assert len(rl(path).select("source").to_values("source")) == 2
-    # rows with no signal at all can't be counted
-    with pytest.raises(ValueError, match="Lance JSON column"):
-        rl(only_f, source=False).count()
+    # a file's blob reads as where its bytes are, as Lance reads it
+    shutil.copy(next((t / "data").glob("*.lance")), f := tmp_dir / "f.lance")
+    (desc,) = rl(f).filter(C("name") == "y").to_values("payload")
+    assert (desc.position, desc.size) == (64, 2)
 
 
-def test_lance_unsupported_columns_name_struct_fields_and_list_columns():
-    blob = pa.field(
-        "item", pa.large_binary(), metadata={b"lance-encoding:blob": b"true"}
+def test_read_lance_counts_blob_rows_without_reading_blobs(
+    tmp_dir, test_session, monkeypatch
+):
+    meta, lb = {b"lance-encoding:blob": b"true"}, pa.large_binary()
+    schema = pa.schema([pa.field("payload", lb, metadata=meta)])
+    lance.write_dataset(
+        pa.table({"payload": [b"a", b"bb"]}, schema=schema), t := tmp_dir / "b.lance"
     )
-    fields = [
-        pa.field("order", pa.struct([blob, pa.field("id", pa.int64())])),
-        pa.field("blobs", pa.list_(blob)),
-    ]
-    assert list(arrow._find_lance_unsupported(fields)) == [
-        ("blob", "order.item"),
-        ("blob", "blobs"),
-    ]
+    scanned, scanner = [], lance.LanceFragment.scanner
+
+    def spy(self, *args, **kwargs):
+        scanned.append(tuple(kwargs["columns"]))
+        return scanner(self, *args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceFragment, "scanner", spy)
+    assert dc.read_lance(t, session=test_session).count() == 2
+    assert scanned == [()]
+    assert dc.read_lance(t, session=test_session, source=False).count() == 2
 
 
 def test_decode_lance_schema_keeps_nullability():

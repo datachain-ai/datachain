@@ -189,7 +189,6 @@ def pyarrow_fs(
     )
 
 
-_EXTENSION_NAME = b"ARROW:extension:name"
 _LANCE_TABLE_DIRS = frozenset(
     ("data", "_versions", "_transactions", "_deletions", "_indices", "_refs")
 )
@@ -236,50 +235,26 @@ def _holds_non_lance(client: "Client", path: str) -> bool:
     )
 
 
-def _find_lance_unsupported(
-    fields: Sequence[pa.Field], prefix: str = ""
-) -> Iterator[tuple[str, str]]:
-    """Blob columns, and JSON columns a file reader returns as JSONB bytes."""
-    for f in fields:
-        yield from _lance_unsupported_field(f, f"{prefix}{f.name}")
-
-
-def _lance_unsupported_field(f: pa.Field, path: str) -> Iterator[tuple[str, str]]:
-    meta = f.metadata or {}
-    ext = getattr(f.type, "extension_name", "") or meta.get(_EXTENSION_NAME, b"")
-    ext = ext.decode() if isinstance(ext, bytes) else ext
-    if meta.get(b"lance-encoding:blob") == b"true" or ext.startswith("lance.blob"):
-        yield "blob", path
-    elif ext == "lance.json":
-        yield "JSON", path
-    elif pa.types.is_struct(f.type):
-        yield from _find_lance_unsupported(list(f.type), f"{path}.")
-    else:  # a list's or a map's values belong to the column itself
-        for i in range(f.type.num_fields):
-            yield from _lance_unsupported_field(f.type.field(i), path)
-
-
-def _lance_unsupported_read(
-    schema: pa.Schema, columns: Sequence[str]
-) -> tuple[str, str] | None:
-    """The first column DataChain can't read that the read takes, as (kind, path)."""
-    for kind, path in _find_lance_unsupported(list(schema)):
-        if any(_lance_path_read(path, c) for c in columns):
-            return kind, path
-    return None
-
-
-def _lance_path_read(path: str, column: str) -> bool:
-    """Whether reading the column reads the field at path."""
+def _binary(t: pa.DataType) -> bool:
     return (
-        column == path or path.startswith(f"{column}.") or column.startswith(f"{path}.")
+        pa.types.is_binary(t)
+        or pa.types.is_large_binary(t)
+        or pa.types.is_binary_view(t)
     )
 
 
-def _check_lance_read(schema: pa.Schema, columns: Sequence[str]) -> None:
-    """Raise if the read takes a column DataChain can't read."""
-    if found := _lance_unsupported_read(schema, columns):
-        raise ValueError(f"Lance {found[0]} column '{found[1]}' is not supported")
+def _is_lance_blob(f: pa.Field) -> bool:
+    return (f.metadata or {}).get(b"lance-encoding:blob") == b"true" or getattr(
+        f.type, "extension_name", ""
+    ).startswith("lance.blob")
+
+
+def _holds_lance_blob(fields: Iterable[pa.Field]) -> bool:
+    return any(
+        _is_lance_blob(f)
+        or _holds_lance_blob(f.type.field(i) for i in range(f.type.num_fields))
+        for f in fields
+    )
 
 
 def _require_lance():
@@ -565,11 +540,11 @@ def _nest_lance(
 
 
 def _storage_field(f: pa.Field) -> pa.Field:
-    """The field with Lance extension types, such as blobs, as their storage; its
-    metadata keeps the type's name."""
+    """The field with Lance extension types as their storage, and blobs as the
+    bytes a table scan reads."""
     if (ext := getattr(f.type, "extension_name", "")).startswith("lance."):
-        meta = {**(f.metadata or {}), _EXTENSION_NAME: ext.encode()}
-        return f.with_type(f.type.storage_type).with_metadata(meta)
+        blob = ext.startswith("lance.blob")
+        return f.with_type(pa.large_binary() if blob else f.type.storage_type)
     t = f.type
     if pa.types.is_struct(t):
         children = [_storage_field(t.field(i)) for i in range(t.num_fields)]
@@ -873,7 +848,11 @@ class _LanceTableDataset:
         present = set(self._physical_schema.names)
         raw_cols = [c for c in columns if c in present]
         scan = partial(
-            self._frag.scanner, columns=raw_cols, batch_size=step, with_row_id=True
+            self._frag.scanner,
+            columns=raw_cols,
+            batch_size=step,
+            with_row_id=True,
+            blob_handling="all_binary",
         )
         batches: Iterable[pa.RecordBatch] | None = None
         if filter_expr is not None:
@@ -895,14 +874,26 @@ class _LanceTableDataset:
                 )
 
     def take(self, indices: Sequence[int]) -> pa.Table:
-        _check_lance_read(self.raw_schema, self.schema.names)
         try:
-            raw = None if min(indices) < 0 else self._ds._take_rows(list(indices))
+            raw = None if min(indices) < 0 else self._take_rows(list(indices))
         except OSError as exc:
             raise IndexError(str(exc)) from exc
         if raw is None or raw.num_rows != len(indices):
             raise IndexError("Row index out of range")
         return _align_lance(raw, self.schema, self.schema.names, self._dc)
+
+    def _take_rows(self, ids: list[int]) -> pa.Table:
+        if not _holds_lance_blob(self.raw_schema):
+            return self._ds._take_rows(ids)
+        # _take_rows reads a blob's position, not its bytes
+        found = self._ds.scanner(
+            filter=f"_rowid IN ({','.join(map(str, set(ids)))})",
+            with_row_id=True,
+            blob_handling="all_binary",
+        ).to_table()
+        pos = {r: i for i, r in enumerate(found.column("_rowid").to_pylist())}
+        rows = [pos[i] for i in ids if i in pos]
+        return found.take(rows).drop_columns(["_rowid"])
 
 
 class _LanceDataset:
@@ -1022,7 +1013,6 @@ class _LanceDataset:
                     yield batch.column(index), batch.select(columns)
 
     def take(self, indices: Sequence[int]) -> pa.Table:
-        _check_lance_read(self.raw_schema, self.schema.names)
         if any(i < 0 or i >= self.num_rows for i in indices):
             raise IndexError(f"Row index out of range ({self.num_rows} rows)")
         rows = sorted(set(indices))
@@ -1356,16 +1346,13 @@ class ArrowGenerator(Generator):
         fmt = self.kwargs.get("format")
         if not data:
             schema = self.input_schema
-            bad = [p for _, p in _find_lance_unsupported(list(schema))]
             fields = list(self.output_schema.model_fields)
-            # a column to count the rows by, one DataChain can read if any is
-            readable = [
-                k for k in fields if not any(_lance_path_read(p, raw[k]) for p in bad)
-            ]
+            # a column to count the rows by; a binary one may hold large blobs
+            light = [k for k in fields if not _binary(schema.field(raw[k]).type)]
             others = [k for k in self.output.values if k not in fields]
-            if readable or not others:
+            if light or not others:
                 pick = min(
-                    readable or fields,
+                    light or fields,
                     key=lambda k: (
                         (0, t.bit_width)
                         if pa.types.is_primitive(t := schema.field(raw[k]).type)
@@ -1593,9 +1580,6 @@ class ArrowGenerator(Generator):
         ds: Dataset | _LanceTableDataset | _LanceDataset,
         kw: dict[str, Any],
     ) -> Iterator[tuple[int | pa.Array, pa.RecordBatch]]:
-        if isinstance(ds, (_LanceTableDataset, _LanceDataset)):
-            columns = ds.schema.names if (c := kw.get("columns")) is None else c
-            _check_lance_read(ds.raw_schema, columns)
         if isinstance(ds, _LanceTableDataset):
             return ds.scan_batches(self.filter, **kw)
         if self.filter is not None and self.nrows is None:
@@ -1603,6 +1587,7 @@ class ArrowGenerator(Generator):
                 if self._has_columns(ds):
                     return filter_batches(ds, self.filter, self.filter_columns, **kw)
             elif self._holds(ds._physical_schema.names):
+                columns = ds.schema.names if (c := kw.get("columns")) is None else c
                 return ds.filtered_batches(
                     self.filter, self.filter_columns, columns, kw["batch_size"]
                 )
