@@ -7,10 +7,11 @@ from threading import Barrier
 from unittest.mock import MagicMock
 
 import pytest
+import sqlalchemy as sa
 
 import datachain as dc
 from datachain.lib.file import File
-from datachain.query.batch import NoBatching
+from datachain.query.batch import DEFAULT_BATCH_SIZE, NoBatching
 from datachain.query.dispatch import (
     FINISHED_STATUS,
     STOP_SIGNAL,
@@ -154,20 +155,19 @@ def test_worker_flushes_progress_when_processing_fails(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "items,total,workers,max_size",
+    "items,workers,max_size",
     [
-        (255, 255, 8, 31),
-        (1, 1, 4, 1),
-        (16, 16, 8, 2),
-        (100_000, 100_000, 4, 10_000),
-        (7, 7, 16, 1),
-        (10, 3, 2, 5),
+        (255, 8, 31),
+        (1, 4, 1),
+        (16, 8, 2),
+        (100_000, 4, 10_000),
+        (7, 16, 1),
     ],
 )
 def test_guided_tasks_cover_items_once_and_end_with_single_items(
-    items, total, workers, max_size
+    items, workers, max_size
 ):
-    tasks = list(guided_tasks(range(items), total, workers, max_size))
+    tasks = list(guided_tasks(range(items), items, workers, max_size))
     sizes = [len(t) for t in tasks]
 
     assert [i for t in tasks for i in t] == list(range(items))
@@ -418,17 +418,50 @@ def test_batched_udf_groups_tasks_without_splitting_work_units(
     assert [batch for task in queued for batch in task] == batches
     assert queued[:4] == [(batch,) for batch in batches[:4]]
     if len(batches) > 4:
-        assert 4 < len(queued) < len(batches)
+        assert 4 < len(queued) <= 4 * 4
     else:
         assert len(queued) == 4
 
 
-@pytest.mark.parametrize("estimate", [0, 1000])
-def test_guided_tasks_keep_query_count_bounded_with_an_underestimate(estimate):
-    tasks = list(guided_tasks(range(100_000), estimate, 8, 10_000))
-    assert [item for task in tasks for item in task] == list(range(100_000))
-    assert len(tasks) < 1000
-    assert max(map(len, tasks)) <= 10_000
+@pytest.mark.parametrize(
+    "rows,estimate,workers,max_size",
+    [(100_000, 0, 8, 10_000), (100_000, 1000, 8, 10_000), (10, 3, 2, 5)],
+)
+def test_guided_tasks_keep_query_count_bounded_with_an_underestimate(
+    rows, estimate, workers, max_size
+):
+    tasks = list(guided_tasks(range(rows), estimate, workers, max_size))
+    assert [item for task in tasks for item in task] == list(range(rows))
+    assert len(tasks) <= 4 * workers + -(-rows // max_size)
+    assert max(map(len, tasks)) <= max_size
+
+
+@pytest.mark.parametrize("workers", [16, 50])
+def test_guided_tasks_bound_warehouse_selects(warehouse, mocker, workers):
+    table = sa.select(sa.literal(7).label("sys__id")).subquery()
+    query = sa.select(table.c.sys__id)
+    execute = mocker.spy(warehouse.db, "execute")
+    tasks = guided_tasks(range(25_000), 25_000, workers, DEFAULT_BATCH_SIZE)
+
+    rows = [
+        row
+        for ids in tasks
+        for row in warehouse.dataset_rows_select_from_ids(query, ids, False)
+    ]
+
+    assert rows == [(7,)]
+    assert workers <= execute.call_count <= 4 * workers
+
+
+def test_guided_tasks_group_uniform_batches_from_the_start():
+    batches = [range(i, i + 32) for i in range(0, 16_000, 32)]
+    tasks = list(
+        guided_tasks(iter(batches), 16_000, 16, DEFAULT_BATCH_SIZE, weight=len)
+    )
+
+    assert len(tasks[0]) > 1
+    assert len(tasks) <= 4 * 16
+    assert [batch for task in tasks for batch in task] == batches
 
 
 @pytest.mark.parametrize("estimate", [0, 20_000])
@@ -500,22 +533,32 @@ def test_run_udf_batched_sequence_caps_workers_and_computes_rows_total(
     assert run_parallel.call_args.args[0] == 2
 
 
-def test_run_udf_parallel_rescales_batch_count_rows_total(dispatcher, mocker):
+@pytest.mark.parametrize(
+    "streaming,estimate,remaining",
+    [(False, 20, 80), (True, 20, 0), (True, 3999, 0)],
+    ids=["batch-count", "streamed-batch-count", "row-underestimate"],
+)
+def test_run_udf_parallel_uses_remaining_rows(
+    dispatcher, mocker, streaming, estimate, remaining
+):
     dispatcher.is_batching = True
-    dispatcher.rows_total = 10  # batch count rather than total rows
-    batches = [list(range(i, i + 5)) for i in range(0, 50, 5)]
+    batches = [range(1000)] * 4 + [range(5)] * 16
+    dispatcher.rows_total = estimate
+    schedule = mocker.patch("datachain.query.dispatch.guided_tasks", wraps=guided_tasks)
     task_queue, done_queue = mocker.Mock(), mocker.Mock()
     done_queue.get_nowait.side_effect = [{"status": FINISHED_STATUS}] * 4
     mocker.patch.object(dispatcher.ctx, "Queue", side_effect=[task_queue, done_queue])
     mocker.patch.object(dispatcher.ctx, "Process")
     mocker.patch.object(dispatcher, "_shutdown_workers")
-    dispatcher.run_udf_parallel(4, iter(batches), None, None, None)
+    dispatcher.run_udf_parallel(4, iter(batches) if streaming else batches)
     queued = [
         call.args[0]
         for call in task_queue.put_nowait.call_args_list
         if call.args[0] != STOP_SIGNAL
     ]
     assert [batch for task in queued for batch in task] == batches
+    assert schedule.call_args.args[1] == remaining
+    assert [len(task) for task in queued[-4:]] == [1] * 4
 
 
 @pytest.mark.xdist_group(name="tmpfile")

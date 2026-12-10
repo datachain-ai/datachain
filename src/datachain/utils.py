@@ -496,11 +496,12 @@ def usable_cpu_count() -> int:
 
 
 WORKER_THREADS_ENV = "DATACHAIN_WORKER_THREADS"
-# Read at import by torch/OpenMP, MKL, OpenBLAS, numexpr and Accelerate.
+# Read at import by torch/OpenMP, MKL, OpenBLAS, BLIS, numexpr and Accelerate.
 _THREAD_ENVS = (
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
+    "BLIS_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
 )
@@ -515,12 +516,13 @@ def worker_thread_env(n_workers: int) -> dict[str, str]:
     if n_workers < 1:
         raise ValueError("n_workers must be positive")
     share = max(1, usable_cpu_count() // n_workers)
+    keep_defaults = n_workers == 1 and share >= (os.cpu_count() or 1)
     env = {}
     # An unset library variable falls back to OMP_NUM_THREADS in these libraries.
     native_default = share
     for name in (WORKER_THREADS_ENV, *_THREAD_ENVS):
-        if n_workers == 1 and name != WORKER_THREADS_ENV and name not in os.environ:
-            continue  # one process: a library keeps its own default
+        if keep_defaults and name != WORKER_THREADS_ENV and name not in os.environ:
+            continue
         try:
             if name == "OMP_NUM_THREADS":
                 levels = [int(value) for value in os.environ[name].split(",")]
@@ -563,13 +565,15 @@ def worker_thread_limits(n_workers: int) -> Iterator[None]:
     api_env = {
         "openblas": "OPENBLAS_NUM_THREADS",
         "mkl": "MKL_NUM_THREADS",
+        "blis": "BLIS_NUM_THREADS",
         "openmp": "OMP_NUM_THREADS",
     }
+    native_default = env.get("OMP_NUM_THREADS") or str(usable_cpu_count())
     for pool in controller.info():
         if pool["num_threads"] is None:
             continue
-        name = api_env.get(pool["internal_api"], WORKER_THREADS_ENV)
-        budget = int(env.get(name, env[WORKER_THREADS_ENV]).split(",")[0])
+        name = api_env.get(pool["internal_api"], "OMP_NUM_THREADS")
+        budget = int(env.get(name, native_default).split(",")[0])
         prefix = pool["prefix"]
         limits[prefix] = min(limits.get(prefix, budget), budget, pool["num_threads"])
     saved = {name: os.environ.get(name) for name in env}

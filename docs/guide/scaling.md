@@ -10,8 +10,6 @@ This page shows how to make a chain run faster: use more processes, use more mac
 
 `map()`, `gen()`, `agg()` and `batch_map()` run your Python function on the rows. These Python operations, also called UDFs, run in a single process by default. To use more of the machine, set `parallel`:
 
-The process count is capped at the available work: rows, inference batches or aggregation partitions. Each process limits native-library threads (OpenMP, MKL, BLAS) to its share of the CPUs; a smaller limit you set yourself is kept.
-
 ```python
 import datachain as dc
 
@@ -24,6 +22,8 @@ import datachain as dc
 ```
 
 `parallel=8` runs up to eight processes. `parallel=True` uses one process per available CPU. In a container, `parallel=True` follows the CPU limit, rounded up: a limit of 1.5 CPUs gives two processes.
+
+The process count is capped at the number of rows, inference batches or aggregation partitions. Each process limits native-library threads (OpenMP, MKL, BLAS) to its share of the CPUs and keeps any smaller limit you set.
 
 Each process loads its own copy of your function and of any model it uses. Watch the memory: eight processes that each hold a 2 GB model need 16 GB.
 

@@ -728,11 +728,46 @@ def test_worker_thread_env_of_one_worker_keeps_library_defaults(monkeypatch):
     for name in ("DATACHAIN_WORKER_THREADS", *utils._THREAD_ENVS):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("MKL_NUM_THREADS", "16")
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
     monkeypatch.setattr(utils, "usable_cpu_count", lambda: 8)
 
     env = utils.worker_thread_env(1)
 
     assert env == {"DATACHAIN_WORKER_THREADS": "8", "MKL_NUM_THREADS": "8"}
+
+
+def test_single_worker_sets_import_time_limits_under_cpu_quota(monkeypatch):
+    for name in utils._THREAD_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(utils, "usable_cpu_count", lambda: 2)
+
+    with utils.worker_thread_limits(1):
+        assert all(os.environ[name] == "2" for name in utils._THREAD_ENVS)
+
+
+@pytest.mark.parametrize(
+    "workers,omp,limit", [(1, "1,4", 1), (1, None, 8), (2, None, 4)]
+)
+def test_loaded_pools_follow_native_thread_budget(
+    monkeypatch, mocker, workers, omp, limit
+):
+    for name in utils._THREAD_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    if omp:
+        monkeypatch.setenv("OMP_NUM_THREADS", omp)
+    monkeypatch.setenv("DATACHAIN_WORKER_THREADS", "2")
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(utils, "usable_cpu_count", lambda: 8)
+    controller = mocker.patch("threadpoolctl.ThreadpoolController").return_value
+    apis = ("mkl", "openblas", "openmp", "blis")
+    controller.info.return_value = [
+        {"internal_api": api, "prefix": api, "num_threads": 8} for api in apis
+    ]
+
+    with utils.worker_thread_limits(workers):
+        assert utils.worker_threads() == 2
+        controller.limit.assert_called_once_with(limits=dict.fromkeys(apis, limit))
 
 
 @pytest.mark.parametrize(

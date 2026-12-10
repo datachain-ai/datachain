@@ -62,6 +62,41 @@ def get_n_workers_from_arg(n_workers: int | None = None) -> int:
     return n_workers
 
 
+def _guided_chunks(
+    items: Iterable[Any], total: int, n_workers: int, max_size: int
+) -> Iterator[tuple[Any, ...]]:
+    it = iter(items)
+    remaining = max(0, total - n_workers)
+    # Two bulk tasks per worker suffice unless the warehouse row limit binds.
+    minimum = -(-remaining // (2 * n_workers))
+    while remaining:
+        size = min(remaining, max_size, max(minimum, -(-remaining // n_workers)))
+        task = tuple(islice(it, size))
+        if not task:
+            return
+        yield task
+        remaining -= len(task)
+    for item in islice(it, n_workers):
+        yield (item,)
+    yield from batched(it, max_size)
+
+
+def _weighted_windows(
+    items: Iterable[Any], weight: Callable[[Any], int], max_size: int
+) -> Iterator[tuple[list[Any], int]]:
+    window: list[Any] = []
+    rows = 0
+    for item in items:
+        count = max(1, weight(item))
+        if window and rows + count > max_size:
+            yield window, rows
+            window, rows = [], 0
+        window.append(item)
+        rows += count
+    if window:
+        yield window, rows
+
+
 def guided_tasks(
     items: Iterable[Any],
     total: int,
@@ -69,45 +104,29 @@ def guided_tasks(
     max_size: int,
     weight: Callable[[Any], int] | None = None,
 ) -> Iterator[tuple[Any, ...]]:
-    """Split items into tasks that shrink with the work left (guided scheduling).
+    """Group early work to amortize queries and leave small tasks at the tail.
 
-    Early tasks are large to amortize dispatch. With an accurate total, the last
-    tasks hold single items so slow rows do not leave one worker running alone.
     Weighted items stay intact, even when one exceeds max_size.
     """
     if n_workers < 1 or max_size < 1:
         raise ValueError("n_workers and max_size must be positive")
-    it = iter(items)
-    remaining, done = total, 0
-    pending: list[Any] = []
-    while True:
-        if weight is None:
-            left = remaining if remaining > 0 else done // 2
-        else:
-            left = min(remaining, done) if remaining > 0 else done // 2
-        size = max(1, min(max_size, -(-left // (2 * n_workers))))
-        if weight is None:
-            task = tuple(islice(it, size))
-            used = len(task)
-        else:
-            chunk: list[Any] = []
-            used = 0
-            for item in chain(pending, it):
-                pending.clear()
-                w = weight(item)
-                if chunk and used + w > size:
-                    pending.append(item)
-                    break
-                chunk.append(item)
-                used += w
-                if used >= size:
-                    break
-            task = tuple(chunk)
-        if not task:
-            return
-        remaining -= used
-        done += used
-        yield task
+    if weight is None:
+        yield from _guided_chunks(items, total, n_workers, max_size)
+        return
+
+    # Divide workers among query-sized windows, then balance the batches in each.
+    workers_left = n_workers
+    workers_per_window = -(-(max_size * n_workers) // max(1, total))
+    for window, rows in _weighted_windows(items, weight, max_size):
+        workers = min(workers_left, workers_per_window, len(window))
+        workers_left -= workers
+        if workers <= 1:
+            yield tuple(window)
+            continue
+        row_limit = max(1, -(-rows // workers))
+        for task in _guided_chunks(window, len(window), workers, max_size):
+            for chunk, _ in _weighted_windows(task, weight, row_limit):
+                yield tuple(chunk)
 
 
 @worker_thread_limits(1)
@@ -387,10 +406,7 @@ class UDFDispatcher:
                 input_rows = iter(input_rows)
                 first = tuple(islice(input_rows, n_workers))
                 first_rows = sum(map(len, first))
-                if 0 < total < first_rows and first:
-                    remaining = max(0, total - len(first)) * (first_rows // len(first))
-                else:
-                    remaining = total - first_rows
+                remaining = max(0, total - first_rows)
             else:
                 input_rows = flatten(input_rows)
                 first = ()
