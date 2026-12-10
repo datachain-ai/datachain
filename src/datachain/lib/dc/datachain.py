@@ -174,7 +174,12 @@ def _is_coercible_sql_type(sql_type: Any) -> bool:
 
 
 def _renames_differ_from_sql(
-    renames: dict[str, str], left: SignalSchema, right: SignalSchema, rname: str
+    renames: dict[str, str],
+    left: SignalSchema,
+    right: SignalSchema,
+    rname: str,
+    left_tags: tuple[tuple[str, str], ...],
+    right_tags: tuple[tuple[str, str], ...],
 ) -> bool:
     """Whether SQL column names alone could rename the right columns otherwise.
 
@@ -182,9 +187,10 @@ def _renames_differ_from_sql(
     """
     if any(is_suffixed_rename(r, t, rname) for r, t in renames.items()):
         return True
-    right_cols = cast("list[str]", right.db_signals())
+    left_cols = [*cast("list[str]", left.db_signals()), *(c for c, _ in left_tags)]
+    right_cols = [*cast("list[str]", right.db_signals()), *(c for c, _ in right_tags)]
     by_sql = generate_merge_root_mapping(
-        cast("list[str]", left.db_signals()),
+        left_cols,
         right_cols,
         extract_root=lambda name: name.split(DEFAULT_DELIMITER, 1)[0],
         prefix=rname,
@@ -2547,17 +2553,24 @@ class DataChain:
             extract_root=SignalSchema._extract_root,
             prefix=rname,
         )
+        left_tags = _model_tags(signals_schema) if full else ()
+        right_tags = _model_tags(right_signals_schema) if not inner else ()
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
             inner,
             full,
             rname,
-            left_tags=_model_tags(signals_schema) if full else (),
-            right_tags=_model_tags(right_signals_schema) if not inner else (),
+            left_tags=left_tags,
+            right_tags=right_tags,
             right_renames=tuple(renames.items()),
             hash_renames=_renames_differ_from_sql(
-                renames, signals_schema, right_signals_schema, rname
+                renames,
+                signals_schema,
+                right_signals_schema,
+                rname,
+                left_tags,
+                right_tags,
             ),
         )
         query.feature_schema = None

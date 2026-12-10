@@ -798,6 +798,38 @@ def test_diff_on_renamed_model_key_compares_remaining_columns(test_session):
     assert sorted(diff.to_list("s", "x")) == [("M", 2), ("S", 1)]
 
 
+class KeyWithMarker(BaseModel):
+    a: int
+    m: Marker
+
+
+def test_diff_on_renamed_model_key_with_fieldless_field(test_session):
+    def chain(name, x):
+        keys = [KeyWithMarker(a=i, m=Marker()) for i in (1, 2)]
+        return dc.read_values(**{name: keys}, x=x, session=test_session)
+
+    diff = chain("key", [1, 2]).diff(
+        chain("other", [1, 3]), on="key", right_on="other", same=True, status_col="s"
+    )
+    assert sorted(diff.to_list("s", "x")) == [("M", 2), ("S", 1)]
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {"on": "id", "compare": "sys.id"},
+        {"on": "id", "compare": ["sys.id", "v"]},
+        {"on": ["sys.id", "id"]},
+        {"on": "sys.id"},
+    ],
+)
+def test_diff_rejects_sys_keys_and_compare(test_session, keys):
+    left = dc.read_values(id=[1, 2], v=[1, 2], session=test_session)
+    right = dc.read_values(id=[1, 2], v=[1, 5], session=test_session)
+    with pytest.raises(SignalResolvingError):
+        left.diff(right, deleted=False, status_col="s", **keys)
+
+
 class Point(BaseModel):
     x: int
     y: int

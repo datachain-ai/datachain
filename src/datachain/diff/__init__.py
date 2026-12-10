@@ -58,19 +58,27 @@ def _default_compare(
     """Non-key columns to compare; None when the schemas differ, which makes
     every matched row modified."""
 
-    def nodes(schema: SignalSchema, keys: list[str]) -> set[tuple[str, bool]]:
+    def nodes(schema: SignalSchema, keys: list[str]) -> list[tuple[str, bool]]:
+        paths = [schema.to_db_col(k) for k in keys]
         tree = schema.get_flat_tree(include_sys=False)
-        names = {(DEFAULT_DELIMITER.join(p), sub) for p, _, sub, _ in tree}
-        # Skip keys and their parent models; the parents' other fields stay.
-        return {
+        names = [(DEFAULT_DELIMITER.join(p), sub) for p, _, sub, _ in tree]
+        # Skip keys with their fields and parent models; the parents' other
+        # fields stay.
+        return [
             (n, sub)
             for n, sub in names
-            if not any(k == n or k.startswith(n + DEFAULT_DELIMITER) for k in keys)
-        }
+            if not any(
+                k == n
+                or k.startswith(n + DEFAULT_DELIMITER)
+                or n.startswith(k + DEFAULT_DELIMITER)
+                for k in paths
+            )
+        ]
 
-    if nodes(left, on) != nodes(right, right_on):
+    left_nodes = nodes(left, on)
+    if set(left_nodes) != set(nodes(right, right_on)):
         return None
-    return [c for c in cast("list[str]", left.db_signals()) if c not in on]
+    return [n for n, sub in left_nodes if not sub]
 
 
 def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool]]:
@@ -169,27 +177,26 @@ def _compare(  # noqa: C901
         raise ValueError("'compare' and 'right_compare' must have the same length")
     _check_status_col(status_col, left.signals_schema)
 
+    right_schema = right.signals_schema.clone_without_sys_signals()
     cols = cast("list[str]", schema.db_signals())
-    right_cols = cast(
-        "list[str]", right.signals_schema.clone_without_sys_signals().db_signals()
-    )
+    right_cols = cast("list[str]", right_schema.db_signals())
 
     left.signals_schema.reject_union_keys("diff", *on)
     right.signals_schema.reject_union_keys("diff", *(right_on or on))
 
-    on, right_on = _pair_keys(left.signals_schema, right.signals_schema, on, right_on)  # type: ignore[arg-type]
-
     if compare:
         compare, right_compare = _pair_leaves(
-            left.signals_schema, right.signals_schema, compare, right_compare or compare
+            schema, right_schema, compare, right_compare or compare
         )
     else:
         compare = right_compare = _default_compare(
             schema,
-            right.signals_schema.clone_without_sys_signals(),
+            right_schema,
             on,  # type: ignore[arg-type]
-            right_on,  # type: ignore[arg-type]
+            right_on or on,  # type: ignore[arg-type]
         )
+
+    on, right_on = _pair_keys(schema, right_schema, on, right_on)  # type: ignore[arg-type]
 
     names = {_root(c) for c in (*cols, *right_cols)}
     inner = not added and not deleted

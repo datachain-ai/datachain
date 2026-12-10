@@ -341,11 +341,14 @@ class Marker(dc.DataModel):
     pass
 
 
-def test_merge_ignores_checkpoint_of_sql_derived_renames(test_session, monkeypatch):
+@pytest.mark.parametrize("right_value", ["pass", Marker()], ids=["str", "fieldless"])
+def test_merge_ignores_checkpoint_of_sql_derived_renames(
+    test_session, monkeypatch, right_value
+):
     from datachain.query.dataset import DatasetQuery
 
     dc.read_values(id=[1], reviewed=[Marker()], session=test_session).save("left")
-    dc.read_values(id=[1], reviewed=["pass"], session=test_session).save("right")
+    dc.read_values(id=[1], reviewed=[right_value], session=test_session).save("right")
 
     def run():
         right = dc.read_dataset("right", session=test_session)
@@ -354,7 +357,7 @@ def test_merge_ignores_checkpoint_of_sql_derived_renames(test_session, monkeypat
 
     join = DatasetQuery.join
 
-    def join_without_renames(*args, right_renames=(), **kwargs):
+    def join_without_renames(*args, right_renames=(), hash_renames=False, **kwargs):
         return join(*args, **kwargs)
 
     with monkeypatch.context() as m:
@@ -363,4 +366,4 @@ def test_merge_ignores_checkpoint_of_sql_derived_renames(test_session, monkeypat
         run()
 
     reset_session_job_state()
-    assert run().to_list("right_reviewed") == [("pass",)]
+    assert run().to_values("right_reviewed") == [right_value]

@@ -266,8 +266,9 @@ def test_join_hash(test_session, numbers_dataset):
         ({"id": [1], "x": [1]}, {"id": [1], "x": [2]}, False),
         ({"i": [1], "t": [2]}, {"i": [1], "t": [2]}, True),
         ({"id": [1], "m": [Marker()]}, {"id": [1], "m": ["a"]}, True),
+        ({"id": [1], "m": [Marker()]}, {"id": [1], "m": [Marker()]}, True),
     ],
-    ids=["plain", "numbered", "fieldless"],
+    ids=["plain", "numbered", "fieldless", "fieldless_both"],
 )
 def test_merge_hashes_renames_sql_names_could_change(test_session, left, right, hashed):
     left_chain = dc.read_values(**left, session=test_session)
