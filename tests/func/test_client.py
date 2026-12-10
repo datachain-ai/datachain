@@ -1118,7 +1118,7 @@ def test_open_object_rejects_changed_unversioned_object(client):
             stream.read()
 
 
-@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
 @pytest.mark.parametrize(
     "unknown", [{"etag": "", "version": ""}, {"size": 0, "version": ""}, {"size": -1}]
 )

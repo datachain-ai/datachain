@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import inspect
 import os
@@ -15,10 +16,14 @@ from azure.core import MatchConditions
 from azure.core.exceptions import (
     ClientAuthenticationError,
     HttpResponseError,
+    IncompleteReadError,
     ResourceExistsError,
     ResourceNotFoundError,
+    ServiceRequestError,
+    ServiceResponseError,
 )
 from azure.storage.blob import BlobServiceClient
+from azure.storage.blob._shared.response_handlers import process_storage_error
 from fsspec.asyn import get_loop, sync
 
 from datachain.lib.file import File, FileRow
@@ -36,6 +41,9 @@ if TYPE_CHECKING:
 _SPOOL_MAX_SIZE = 128 * 1024 * 1024
 # Copy chunk size when spooling a source stream, matching the fsspec upload path.
 _COPY_BUFFER_SIZE = 8 * 1024 * 1024
+_STREAM_READ_RETRIES = 3
+_STREAM_RETRY_DELAY = 0.5
+_STREAM_RETRY_ERRORS = (IncompleteReadError, ServiceResponseError, ServiceRequestError)
 
 
 class _AzureWriteBuffer(SpooledTemporaryFile):
@@ -52,12 +60,13 @@ class _AzureWriteBuffer(SpooledTemporaryFile):
 
 async def _close_response(response: Any) -> None:
     close = getattr(response, "close", None)
+    if close is None:
+        internal = getattr(response, "internal_response", None)
+        close = getattr(internal, "close", None) if internal is not None else None
     if close is not None:
         result = close()
         if inspect.isawaitable(result):
             await result
-    elif (internal := getattr(response, "internal_response", None)) is not None:
-        internal.close()
 
 
 class AzureClient(RangeListedClient):
@@ -289,36 +298,36 @@ class AzureClient(RangeListedClient):
     async def _checked_fetch(self, file: File, sized: bool):
         fs = self.fs
         # Every Azure read checks the etag (PINNED_VERSION_IS_IMMUTABLE is False).
-        if not file.etag or '"' in file.etag:
-            return None
-        if file.version and not fs.version_aware:
+        if not self._strong_etag(file):
             return None
         sc = fs.service_client
         if (
-            getattr(sc, "require_encryption", False)
+            sc is None
+            or getattr(sc, "require_encryption", False)
             or getattr(sc, "key_encryption_key", None) is not None
             or getattr(sc, "key_resolver_function", None) is not None
         ):
             return None
-        fs_path = file.get_fs_path()
-        if fs_path.startswith(self.PREFIX):
-            container, blob = self.split_url(fs_path)
-            blob, _, raw_version = blob.partition("?versionid=")
-            path_version = raw_version if fs.version_aware and raw_version else None
+        container, blob = self.split_url(file.get_fs_path())
+        base, sep, raw_version = blob.partition("?versionid=")
+        if sep and fs.version_aware and raw_version:
+            blob, path_version = base, unquote(raw_version)
         else:
-            container, blob, path_version = fs.split_path(fs_path)
+            path_version = None
         if not container or not blob:
             return None
         if path_version and file.version and path_version != file.version:
             return None
         version = file.version or path_version or None
+        if version and not fs.version_aware:
+            return None
         if_match = f'"{file.etag}"'
         timeout_kwargs = dict(getattr(fs, "_timeout_kwargs", None) or {})
 
         async def fetch(start: int, end: int | None) -> bytes | None:
             asked = file.version or version or None
             try:
-                async with sc.get_blob_client(container, blob) as bc:
+                async with fs.service_client.get_blob_client(container, blob) as bc:
                     if start == end:
                         found = await self._head_unchanged(
                             bc, file, sized, asked, if_match, timeout_kwargs
@@ -338,11 +347,33 @@ class AzureClient(RangeListedClient):
                     raise self._changed(file, f"etag was {etag}, now another") from e
                 if e.status_code == 416:
                     raise self._past_the_end(file, start) from e
-                raise
+                process_storage_error(e)
 
         return fetch
 
     async def _checked_get(
+        self,
+        bc: Any,
+        file: File,
+        sized: bool,
+        start: int,
+        end: int | None,
+        asked: str | None,
+        if_match: str,
+        timeout_kwargs: dict[str, Any],
+    ) -> bytes | None:
+        for attempt in range(1, _STREAM_READ_RETRIES + 1):
+            try:
+                return await self._checked_get_once(
+                    bc, file, sized, start, end, asked, if_match, timeout_kwargs
+                )
+            except _STREAM_RETRY_ERRORS:
+                if attempt == _STREAM_READ_RETRIES:
+                    raise
+                await asyncio.sleep(_STREAM_RETRY_DELAY * attempt)
+        return None  # pragma: no cover
+
+    async def _checked_get_once(
         self,
         bc: Any,
         file: File,
@@ -369,9 +400,18 @@ class AzureClient(RangeListedClient):
         try:
             headers = response.headers
             found = headers.get("x-ms-version-id")
+            if found and asked and found != asked:
+                span = "all" if end is None else f"bytes {start}-{end - 1}"
+                raise OSError(
+                    f"{file.source}/{file.path}: unexpected response to a read of "
+                    f"{span} (status {response.status_code}, "
+                    f"Content-Range {headers.get('Content-Range')!r}, "
+                    f"Content-Length {headers.get('Content-Length')!r}, "
+                    f"version {found!r})"
+                )
             raw = headers.get("ETag") or ""
-            etag = raw.strip('"')
-            strong = bool(etag) and not raw.startswith("W/")
+            strong = bool(raw.strip('"')) and not raw.startswith("W/")
+            etag = raw.strip('"') if strong else ""
 
             async def read_body() -> bytes:
                 return b"".join([chunk async for chunk in stream])
@@ -387,7 +427,7 @@ class AzureClient(RangeListedClient):
                         bc,
                         file,
                         sized,
-                        found or asked,
+                        asked or found,
                         if_match,
                         timeout_kwargs,
                     )

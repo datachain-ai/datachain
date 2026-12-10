@@ -128,10 +128,18 @@ def _stream_read(file):
 @pytest.mark.parametrize("read,expected,byte_range", READS, ids=READ_IDS)
 @pytest.mark.parametrize("pinned", [True, False])
 def test_read_of_a_listed_file_is_one_request(
-    cloud_type, version_aware, listed, requests, read, expected, byte_range, pinned
+    cloud_type,
+    version_aware,
+    client,
+    listed,
+    requests,
+    read,
+    expected,
+    byte_range,
+    pinned,
 ):
     file = listed("cat", pinned=pinned)
-    if file.version and cloud_type != "azure":
+    if client._is_pinned(file):
         file.etag = "stale"
 
     assert read(file) == expected
@@ -527,6 +535,7 @@ def test_read_of_an_unpinned_file_changed_since_listed_fails(
         ),
         ("s3", "etag", 'W/"e'),
         ("azure", "etag", 'W/"e'),
+        ("azure", "etag", "W/e"),
         ("s3", "local_expiry_check", 1),
         ("s3", "s3_additional_kwargs", {"IfNoneMatch": '"other"'}),
         ("s3", "req_kw", {"IfModifiedSince": datetime(2000, 1, 1, tzinfo=UTC)}),
@@ -1136,7 +1145,7 @@ def _tar(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-@both
+@all_clouds
 @pytest.mark.parametrize("pinned", [True, False])
 def test_read_of_no_bytes_of_a_tar_member_checks_its_archive(
     cloud_type, version_aware, cloud_test_catalog, client, listed, pinned

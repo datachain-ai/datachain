@@ -10,13 +10,19 @@ from xml.etree.ElementTree import fromstring
 import pytest
 from adlfs import AzureBlobFileSystem
 from azure.core import MatchConditions
-from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    IncompleteReadError,
+    ResourceNotFoundError,
+    ServiceResponseError,
+)
 from fsspec.asyn import sync
 from fsspec.callbacks import DEFAULT_CALLBACK
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
-from datachain.client.azure import AzureClient
+from datachain.client.azure import AzureClient, _close_response
 from datachain.lib.file import File, FileRow
 
 _FAKE_SAS = "https://account.blob.core.windows.net/mycontainer/blob.txt?sv=x&sig=y"
@@ -446,6 +452,7 @@ def _make_checked_client(
     mock_fs = MagicMock()
     mock_fs.loop = get_loop()
     mock_fs.version_aware = version_aware
+    mock_fs.default_block_size = None
     mock_fs.blocksize = blocksize
     mock_fs._timeout_kwargs = timeout_kwargs or {}
     mock_fs._strip_protocol.side_effect = AzureBlobFileSystem._strip_protocol
@@ -805,10 +812,13 @@ def test_checked_read_error_mapping(status, exc_cls, expected_cls, match):
     [
         ({"etag": ""}, {}, {}),
         ({"etag": 'W/"e'}, {}, {}),
+        ({"etag": "W/e"}, {}, {}),
+        ({"path": "?versionid=v1"}, {}, {}),
         ({"version": _VER}, {"version_aware": False}, {}),
         ({"path": "blob?versionid=other", "version": _VER}, {}, {}),
         ({"size": 0}, {}, {}),
         ({"size": -1}, {}, {}),
+        ({}, {"service_client": None}, {}),
         ({}, {}, {"require_encryption": True}),
         ({}, {}, {"key_encryption_key": object()}),
         ({}, {}, {"key_resolver_function": object()}),
@@ -818,6 +828,8 @@ def test_checked_read_falls_back_when_unsupported(file_kwargs, fs_attrs, sc_attr
     client, service_client, bc = _make_checked_client(
         version_aware=fs_attrs.get("version_aware", True)
     )
+    if "service_client" in fs_attrs:
+        client._fs.service_client = fs_attrs["service_client"]
     for k, v in sc_attrs.items():
         setattr(service_client, k, v)
     defaults = {
@@ -830,6 +842,270 @@ def test_checked_read_falls_back_when_unsupported(file_kwargs, fs_attrs, sc_attr
 
     assert client.read_checked(file) is None
     bc._client.blob.download.assert_not_awaited()
+
+
+def test_close_response_handles_sync_internal_and_noop():
+    closed = []
+
+    class _SyncClose:
+        def close(self):
+            closed.append("sync")
+
+    class _SyncInternal:
+        def __init__(self):
+            self.internal_response = _SyncClose()
+
+    class _AsyncInternal:
+        def __init__(self):
+            self.internal_response = MagicMock()
+
+            async def _aclose():
+                closed.append("async_internal")
+
+            self.internal_response.close = _aclose
+
+    for resp in (_SyncClose(), _SyncInternal(), _AsyncInternal(), object()):
+        sync(get_loop(), _close_response, resp)
+
+    assert closed == ["sync", "sync", "async_internal"]
+
+
+@pytest.mark.parametrize("etag_header", ['"abc123"', None])
+def test_checked_read_url_version_mismatch_rejects_without_reading_or_pinning(
+    etag_header,
+):
+    responses: list[_FakeResponse] = []
+    streams: list[_FakeStream] = []
+
+    async def download(**kwargs):
+        hdrs: dict[str, Any] = {"Content-Length": "4", "x-ms-version-id": "v2"}
+        if etag_header is not None:
+            hdrs["ETag"] = etag_header
+        resp = _FakeResponse(200, hdrs)
+        stream = _FakeStream(b"meow")
+        responses.append(resp)
+        streams.append(stream)
+        return kwargs["cls"](MagicMock(http_response=resp), stream, hdrs)
+
+    client, _, bc = _make_checked_client(download_fn=download)
+    file = File(
+        source="az://mycontainer",
+        path="blob.txt?versionid=v1",
+        size=4,
+        etag="abc123",
+    )
+
+    with (
+        client._open_remote(file) as stream,
+        pytest.raises(OSError, match=r"unexpected response.*version 'v2'") as error,
+    ):
+        stream.read()
+    assert not isinstance(error.value, FileNotFoundError)
+    assert file.version == ""
+    assert responses[0].closed
+    assert streams[0].read_count == 0
+    bc.get_blob_properties.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "source,path,version_aware,expected_blob,expected_version",
+    [
+        (
+            "az://mycontainer",
+            "blob.txt?versionid=2026-01-01T00%3A00%3A00.0000000Z",
+            True,
+            "blob.txt",
+            "2026-01-01T00:00:00.0000000Z",
+        ),
+        ("az://mycontainer", "foo?versionid=bar", False, "foo?versionid=bar", None),
+        ("az://mycontainer", "foo?versionid=", True, "foo?versionid=", None),
+        ("az://mycontainer/prefix", "dir/blob.txt", True, "prefix/dir/blob.txt", None),
+    ],
+)
+def test_checked_read_path_parsing_and_versionid_handling(
+    source, path, version_aware, expected_blob, expected_version
+):
+    headers = {"x-ms-version-id": expected_version} if expected_version else {}
+    client, service_client, bc = _make_checked_client(
+        version_aware=version_aware,
+        download_fn=_download_answer(b"meow", headers=headers),
+    )
+    file = File(source=source, path=path, size=4, etag="abc123")
+
+    assert client.read_checked(file) == b"meow"
+    service_client.get_blob_client.assert_called_once_with("mycontainer", expected_blob)
+    assert bc._client.blob.download.call_args.kwargs["version_id"] == expected_version
+
+
+@pytest.mark.parametrize("etag_header", ['W/"abc123"', "W/abc123"])
+def test_checked_read_versioned_no_version_and_weak_etag_fails_without_reading(
+    etag_header,
+):
+    responses: list[_FakeResponse] = []
+    streams: list[_FakeStream] = []
+
+    async def download(**kwargs):
+        hdrs = {"Content-Length": "4", "ETag": etag_header}
+        resp = _FakeResponse(200, hdrs)
+        stream = _FakeStream(b"MEOW")
+        responses.append(resp)
+        streams.append(stream)
+        return kwargs["cls"](MagicMock(http_response=resp), stream, hdrs)
+
+    client, _, bc = _make_checked_client(download_fn=download)
+    file = File(
+        source="az://mycontainer",
+        path="blob.txt",
+        size=4,
+        etag="abc123",
+        version=_VER,
+    )
+
+    with pytest.raises(
+        FileNotFoundError, match=r"etag was abc123, now unknown \(no strong etag\)"
+    ):
+        client.read_checked(file)
+    assert responses[0].closed
+    assert streams[0].read_count == 0
+    bc.get_blob_properties.assert_not_awaited()
+
+
+def test_checked_read_versioned_confirmed_no_etag_closes_get_before_head():
+    events: list[str] = []
+
+    class _TrackingResponse(_FakeResponse):
+        async def close(self) -> None:
+            if not self.closed:
+                events.append("close")
+            await super().close()
+
+    async def download(**kwargs):
+        hdrs = {"Content-Length": "4", "x-ms-version-id": _VER}
+        resp = _TrackingResponse(200, hdrs)
+        return kwargs["cls"](MagicMock(http_response=resp), _FakeStream(b"meow"), hdrs)
+
+    async def head(**kwargs):
+        events.append(f"head:{kwargs['version_id']}")
+        return MagicMock(version_id=_VER, etag='"abc123"', size=4)
+
+    client, _, _ = _make_checked_client(download_fn=download, head_fn=head)
+    file = File(
+        source="az://mycontainer",
+        path="blob.txt",
+        size=4,
+        etag="abc123",
+        version=_VER,
+    )
+
+    assert client.read_checked(file) == b"meow"
+    assert events == ["close", f"head:{_VER}"]
+
+
+@pytest.mark.parametrize(
+    "etag,size,match",
+    [
+        ('"abc123"', 9, r"size was 4, now 9"),
+        ('W/"abc123"', 4, r"etag was abc123, now unknown \(no strong etag\)"),
+    ],
+)
+def test_checked_head_rejects_size_mismatch_and_weak_etag(etag, size, match):
+    props = MagicMock(version_id=_VER, etag=etag, size=size)
+    client, _, _ = _make_checked_client(head_fn=AsyncMock(return_value=props))
+    file = File(
+        source="az://mycontainer",
+        path="blob.txt",
+        size=4,
+        etag="abc123",
+        version=_VER,
+    )
+
+    with (
+        client._open_remote(file) as stream,
+        pytest.raises(FileNotFoundError, match=match),
+    ):
+        stream.read(0)
+
+
+def test_checked_read_403_auth_error_uses_process_storage_error():
+    xml = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b"<Error><Code>AuthenticationFailed</Code>"
+        b"<Message>Server failed to authenticate the request.</Message></Error>"
+    )
+    resp = MagicMock()
+    resp.status_code = 403
+    resp.reason = "Server failed to authenticate the request."
+    resp.headers = {
+        "x-ms-error-code": "AuthenticationFailed",
+        "content-type": "application/xml",
+    }
+    resp.content_type = "application/xml"
+    resp.content = xml
+    resp.body.return_value = xml
+    resp.text.return_value = xml.decode()
+    err = HttpResponseError(message="Forbidden", response=resp)
+    client, _, _ = _make_checked_client(download_fn=AsyncMock(side_effect=err))
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    with pytest.raises(ClientAuthenticationError, match="AuthenticationFailed"):
+        client.read_checked(file)
+
+
+def test_checked_read_retries_transient_stream_errors(monkeypatch):
+    monkeypatch.setattr("datachain.client.azure._STREAM_RETRY_DELAY", 0)
+    responses: list[_FakeResponse] = []
+    attempts = 0
+
+    class _FlakyStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> bytes:
+            raise IncompleteReadError("connection reset")
+
+    async def download(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        hdrs = {"ETag": '"abc123"', "Content-Length": "4"}
+        resp = _FakeResponse(200, hdrs)
+        responses.append(resp)
+        stream: Any = _FlakyStream() if attempts == 1 else _FakeStream(b"meow")
+        return kwargs["cls"](MagicMock(http_response=resp), stream, hdrs)
+
+    client, _, _ = _make_checked_client(download_fn=download)
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    assert client.read_checked(file) == b"meow"
+    assert attempts == 2
+    assert all(r.closed for r in responses)
+
+    class _AlwaysFailingStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> bytes:
+            raise ServiceResponseError("broken pipe")
+
+    async def always_fail(**kwargs):
+        hdrs = {"ETag": '"abc123"', "Content-Length": "4"}
+        resp = _FakeResponse(200, hdrs)
+        return kwargs["cls"](
+            MagicMock(http_response=resp), _AlwaysFailingStream(), hdrs
+        )
+
+    client2, _, bc2 = _make_checked_client(download_fn=always_fail)
+    with pytest.raises(ServiceResponseError, match="broken pipe"):
+        client2.read_checked(file)
+    assert bc2._client.blob.download.await_count == 3
+
+
+def test_checked_file_uses_blocksize_when_default_block_size_is_none():
+    client, _, _ = _make_checked_client(blocksize=12345)
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    stream = client._checked_file(file, cache_type="readahead")
+    assert stream is not None
+    assert stream.blocksize == 12345
 
 
 def test_checked_read_runs_on_the_filesystems_loop(tmp_path, monkeypatch):
