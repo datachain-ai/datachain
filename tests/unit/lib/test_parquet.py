@@ -1290,3 +1290,19 @@ def test_read_parquet_pushes_no_filter_across_an_unquoted_select(tmp_dir, test_s
         .filter(C("null").is_(None))
     )
     assert sorted(r["id"] for r in query.to_db_records()) == [1, 2]
+
+
+@pytest.mark.parametrize("negate", [False, True])
+def test_read_parquet_pushes_a_between_through_filter(
+    rows_parquet, test_session, arrow_rows, negate
+):
+    between = C("a").between(2, 3)
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    kept = chain.filter(~between if negate else between)
+    assert sorted(kept.to_values("a")) == ([1, 1] if negate else [2, 3])
+    assert arrow_rows == [2]
+
+
+def test_read_parquet_filters_a_between_of_a_typed_column(rows_parquet, test_session):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    assert sorted(chain.filter(C("a", Int64).between(2, 3)).to_values("a")) == [2, 3]

@@ -76,6 +76,7 @@ from datachain.progress import (
 from datachain.project import Project
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
+from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
 from datachain.sql.types import SQLType, String
@@ -2550,18 +2551,6 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
-def _plain_column(arg: Any) -> bool:
-    if isinstance(arg, ColumnClause):
-        # not SQL text, a name written unquoted (it may be a keyword), or another
-        # relation's column
-        return (
-            not arg.is_literal
-            and getattr(arg.name, "quote", None) is not False
-            and arg.table is None
-        )
-    return isinstance(arg, str)
-
-
 def _read_filters(steps: Sequence[Step]) -> list[Any]:
     """Return the filters that apply to a read's rows as it emits them."""
     filters: list[Any] = []
@@ -2569,7 +2558,7 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
         if isinstance(step, SQLFilter):
             filters.extend(step.parse_cols(step.expressions))
         elif isinstance(step, SQLSelect):
-            if not all(_plain_column(a) for a in step.args):
+            if not all(isinstance(a, str) or plain_column(a) for a in step.args):
                 break
         elif not isinstance(step, SQLOrderBy):
             break
