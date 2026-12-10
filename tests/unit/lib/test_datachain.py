@@ -8561,3 +8561,8 @@ def test_save_refuses_colliding_dict_keys_inside_a_collection(
 
     with pytest.raises(UdfError, match="would be lost"):
         chain.save("nested_keys")
+
+
+def test_skip_execution_raises_with_its_reason():
+    with pytest.raises(dc.DataChainSkipException, match="No new data"):
+        dc.skip_execution("No new data")
