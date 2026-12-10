@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from huggingface_hub import BucketFile, HfApi, HfFileSystem, RepoFile, hf_hub_url
 from huggingface_hub.constants import DEFAULT_REVISION
-from huggingface_hub.errors import HfHubHTTPError
+from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
 from huggingface_hub.hf_file_system import (
     HfFileSystemFile,
     HfFileSystemResolvedBucketPath,
@@ -24,6 +24,29 @@ from huggingface_hub.utils import (
     http_backoff,
     parse_hf_uri,
 )
+
+
+def _repo_request(
+    api: HfApi, uri: HfUri, method: Literal["GET", "POST"], endpoint: str, **kwargs
+) -> Any:
+    response = http_backoff(
+        method,
+        f"{api.endpoint}/api/{uri.type}s/{uri.id}/{endpoint}",
+        headers=build_hf_headers(token=api.token),
+        **kwargs,
+    )
+    hf_raise_for_status(response)
+    return response.json()
+
+
+def _commit_sha(api: HfApi, uri: HfUri) -> str:
+    revision = quote(uri.revision or DEFAULT_REVISION, safe="")
+    info = _repo_request(
+        api, uri, "GET", f"revision/{revision}", params={"expand": "sha"}
+    )
+    if not (sha := info.get("sha")):
+        raise RuntimeError(f"No sha for {uri.to_uri()}")
+    return sha
 
 
 def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
@@ -118,16 +141,21 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
 class PinnedHfFileSystem(HfFileSystem):
     """Use the listed commit even when a URI names a branch or tag."""
 
+    def parse_path(self, path: str, revision: str | None = None) -> HfUri:
+        uri = parse_hf_uri(f"hf://{self._strip_protocol(path)}")
+        if revision is not None and not uri.is_bucket:
+            return replace(uri, revision=revision)
+        return uri
+
     def resolve_path(
         self, path: str, revision: str | None = None
     ) -> HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath:
         # datasets/org/repo@main/a.txt with revision <sha> resolves as
         # datasets/org/repo@<sha>/a.txt; a bucket path has no revision
-        path = self._strip_protocol(path)
-        if revision is None or path.startswith("buckets/"):
+        if revision is None:
             return super().resolve_path(path)
-        uri = replace(parse_hf_uri(f"hf://{path}"), revision=revision).to_uri()
-        return super().resolve_path(uri, revision=revision)
+        uri = self.parse_path(path, revision)
+        return super().resolve_path(uri.to_uri(), revision=uri.revision)
 
     def get_file(self, rpath: str, *args: Any, **kwargs: Any) -> None:
         # the path carries the revision too, for fsspec's generic copy
@@ -153,25 +181,24 @@ class PinnedHfFileSystem(HfFileSystem):
         cls = _PinnedStreamFile if block_size == 0 else _PinnedFile
         return cls(self, path, mode=mode, revision=revision, **kwargs)
 
-    def commit_of(self, resolved: HfFileSystemResolvedRepositoryPath) -> str:
-        """The commit a branch or tag of ``resolved``'s repository points to."""
-        info = self._api.repo_info(
-            resolved.repo_id,
-            revision=resolved.revision,
-            repo_type=resolved.repo_type,
-        )
-        return info.sha or resolved.revision
+    def commit_of(self, uri: HfUri) -> str:
+        """Resolve the repository revision to a commit for reading."""
+        try:
+            sha = _commit_sha(self._api, uri)
+        except (RepositoryNotFoundError, RevisionNotFoundError) as e:
+            raise FileNotFoundError(uri.to_uri()) from e
+        # The SDK checks this cache when opening the file at its commit.
+        self._repo_and_revision_exists_cache[uri.type, uri.id, sha] = True, None
+        return sha
 
-    def size_at(
-        self, resolved: HfFileSystemResolvedRepositoryPath, commit: str
-    ) -> int | None:
-        """The size of ``resolved``'s file at ``commit``, without listing its folder."""
-        entries = self._api.get_paths_info(
-            resolved.repo_id,
-            [resolved.path_in_repo],
-            revision=commit,
-            repo_type=resolved.repo_type,
-        )
+    def size_at(self, uri: HfUri, revision: str | None) -> int | None:
+        """Look up one file's size at the requested revision."""
+        try:
+            entries = self._api.get_paths_info(
+                uri.id, [uri.path_in_repo], revision=revision, repo_type=uri.type
+            )
+        except (RepositoryNotFoundError, RevisionNotFoundError) as e:
+            raise FileNotFoundError(uri.to_uri()) from e
         return next((e.size for e in entries if isinstance(e, RepoFile)), None)
 
     def ls(
@@ -225,14 +252,7 @@ class HubListing:
             prefix = f"{uri.path_in_repo}/" if uri.path_in_repo else None
             tree = iter(self.api.list_bucket_tree(uri.id, prefix, recursive=True))
         else:
-            revision = quote(uri.revision or DEFAULT_REVISION, safe="")
-            # expand=sha leaves out the repository's file list
-            info = self._request(
-                "GET", f"revision/{revision}", params={"expand": "sha"}
-            )
-            if not (sha := info.get("sha")):
-                raise RuntimeError(f"No sha for {uri.to_uri()}")
-            self.sha = sha
+            self.sha = _commit_sha(self.api, uri)
             if self.stop.is_set():
                 return
             tree = iter(
@@ -240,7 +260,7 @@ class HubListing:
                     uri.id,
                     uri.path_in_repo or None,
                     recursive=True,
-                    revision=sha,
+                    revision=self.sha,
                     repo_type=uri.type,
                 )
             )
@@ -285,8 +305,12 @@ class HubListing:
         self, files: list[RepoFile | BucketFile]
     ) -> list[RepoFile | BucketFile]:
         paths = [f.path for f in files]
-        reply = self._request(
-            "POST", f"paths-info/{self.sha}", data={"paths": paths, "expand": True}
+        reply = _repo_request(
+            self.api,
+            self.uri,
+            "POST",
+            f"paths-info/{self.sha}",
+            data={"paths": paths, "expand": True},
         )
         expanded: list[RepoFile | BucketFile] = [
             RepoFile(**e) for e in reply if e.get("type") == "file"
@@ -297,14 +321,3 @@ class HubListing:
                 f"{len(paths)} files asked for"
             )
         return expanded
-
-    def _request(self, method: Literal["GET", "POST"], endpoint: str, **kwargs) -> Any:
-        """A repository API reply, retried on 429 and 5xx (HfApi doesn't)."""
-        response = http_backoff(
-            method,
-            f"{self.api.endpoint}/api/{self.uri.type}s/{self.uri.id}/{endpoint}",
-            headers=build_hf_headers(token=self.api.token),
-            **kwargs,
-        )
-        hf_raise_for_status(response)
-        return response.json()

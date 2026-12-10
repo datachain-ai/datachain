@@ -205,13 +205,12 @@ class HfClient(Client):
         try:
             if (pin or look_up_size) and not self._is_bucket():
                 fs = self.fs.sync_fs
-                resolved = fs.resolve_path(file.get_fs_path(), revision=version or None)
-                if getattr(resolved, "repo_id", None):
-                    version = resolved.revision or ""
-                    if not COMMIT.fullmatch(version):
-                        version = fs.commit_of(resolved)
-                    if look_up_size and (size := fs.size_at(resolved, version)) is None:
-                        raise FileNotFoundError(file.get_fs_path())
+                uri = fs.parse_path(file.get_fs_path(), version or None)
+                version = uri.revision or ""
+                if not COMMIT.fullmatch(version):
+                    version = fs.commit_of(uri)
+                if look_up_size and (size := fs.size_at(uri, version)) is None:
+                    raise FileNotFoundError(file.get_fs_path())
             return self.fs.open(
                 file.get_fs_path(),
                 **self._block_size_kwargs(block_size),
@@ -255,14 +254,11 @@ class HfClient(Client):
     async def get_size(self, file: "File") -> int:
         if self._is_bucket():
             return await super().get_size(file)
-        from huggingface_hub.constants import DEFAULT_REVISION
 
         # paths-info for the one file: the SDK's info lists its whole folder
         fs = self.fs.sync_fs
-        p = await asyncio.to_thread(
-            fs.resolve_path, file.get_fs_path(), **self._version_kwargs(file.version)
-        )
-        size = await asyncio.to_thread(fs.size_at, p, p.revision or DEFAULT_REVISION)
+        uri = fs.parse_path(file.get_fs_path(), file.version or None)
+        size = await asyncio.to_thread(fs.size_at, uri, uri.revision)
         if size is None:
             raise FileNotFoundError(file.get_fs_path())
         return size
@@ -291,22 +287,20 @@ class HfClient(Client):
         expected_size: int | None,
     ) -> None:
         fs = self.fs.sync_fs
-        p = await asyncio.to_thread(
-            fs.resolve_path, lpath, **self._version_kwargs(version_id)
-        )
-        if not getattr(p, "repo_id", None):
+        uri = fs.parse_path(lpath, version_id or None)
+        if uri.is_bucket:
             await super().get_file(lpath, rpath, callback, version_id)
             return
-        revision = p.revision or ""
+        revision = uri.revision or ""
         if not COMMIT.fullmatch(revision):  # a resumed read stays on one commit
-            revision = await asyncio.to_thread(fs.commit_of, p)
+            revision = await asyncio.to_thread(fs.commit_of, uri)
             if expected_size is not None:  # the branch may have moved on
-                expected_size = await asyncio.to_thread(fs.size_at, p, revision)
+                expected_size = await asyncio.to_thread(fs.size_at, uri, revision)
         stop = Event()
         task = asyncio.create_task(
             asyncio.to_thread(
                 self._stream,
-                p.unresolve(),
+                lpath,
                 rpath,
                 callback,
                 stop,
