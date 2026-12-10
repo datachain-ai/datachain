@@ -3164,7 +3164,8 @@ class DataChain:
         """
         from datachain.lib.arrow import write_lance
 
-        target = File.at(os.fspath(path).rstrip("/\\"), session=self.session)
+        # a backslash ends a name on POSIX
+        target = File.at(os.fspath(path).rstrip("/" + os.sep), session=self.session)
         _, column_chunks = self.to_columnar_data_with_names(
             chunk_size, include_sentinels=True
         )

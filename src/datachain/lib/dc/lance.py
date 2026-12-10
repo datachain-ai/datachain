@@ -65,6 +65,26 @@ def _open_lance_table(
         raise DatasetPrepareError(uri, exc) from exc
 
 
+def _bucket_config(
+    configs: dict[str, Any],
+    route: str,
+    src: str,
+    session: Any,
+    anon: Any,
+    client_config: Any,
+    versions: Any,
+) -> Any:
+    """The source's client config, probing each bucket once."""
+    if (cfg := configs.get(src)) is None:
+        base = (
+            session.catalog.client_config_for(src)
+            if client_config is None
+            else client_config
+        )
+        configs[src] = cfg = client_configs([route], session, anon, base, versions)[1]
+    return cfg
+
+
 def read_lance(
     path: str | os.PathLike[str] | list[str] | list[os.PathLike[str]],
     output: dict[str, DataType] | None = None,
@@ -128,6 +148,7 @@ def read_lance(
         base_session.catalog.source_client_configs
     )
     tables: list[tuple[File, Any, Any]] = []
+    configs: dict[str, Any] = {}
     for u in uris:
         routes = storage_sources([u], kwargs.get("recursive", True))
         is_glob = len(routes) > 1 or bool(routes[0][1])
@@ -135,15 +156,12 @@ def read_lance(
             raise DatasetPrepareError(u, f"Cannot specify version for glob '{u}'")
         if is_glob:
             continue
-        route = routes[0][0].rstrip("/\\")
+        route = routes[0][0].rstrip("/" + os.sep)
         target = File.at(route, session=tbl_session)
         src = target.source
-        base = (
-            base_session.catalog.client_config_for(src)
-            if client_config is None
-            else client_config
+        cfg = _bucket_config(
+            configs, route, src, base_session, anon, client_config, versions
         )
-        _, cfg = client_configs([route], base_session, anon, base, versions)
         tbl_session.catalog.source_client_configs[src] = cfg
         if opened := _open_lance_table(
             u, target, version, tbl_session, storage_options

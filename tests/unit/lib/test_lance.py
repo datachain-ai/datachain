@@ -926,6 +926,7 @@ def test_read_lance_table_rows_keep_no_storage_options(tmp_dir, test_session):
 
     assert len(sources) == 2
     assert not [s for s in sources if "storage_options" in s.kwargs]
+    assert not [s for s in sources if "storage_options" in s.kwargs["lance_table"]]
 
 
 def test_lance_storage_options_stay_with_their_chain_and_reach_workers(
@@ -1081,6 +1082,13 @@ def test_read_lance_columns_skip_a_nested_arrow_extension(tmp_dir, test_session)
             {"aws_endpoint": "https://h"},
             {"aws_endpoint": "https://h"},
         ),
+        # an option given in another case replaces the config's
+        (
+            "s3://b",
+            {"anon": True},
+            {"AWS_SKIP_SIGNATURE": "false"},
+            {"AWS_SKIP_SIGNATURE": "false"},
+        ),
         # a connection string fills a name the config leaves unset
         (
             "az://b",
@@ -1110,6 +1118,16 @@ def test_read_lance_count_and_row_read_with_an_unsupported_column(
         with pytest.raises(ValueError, match=f"Lance {kind} column"):
             rows.to_values("source")[0].read()
 
+    # no column DataChain can read
+    _write_lance(only_f := tmp_dir / "only_j.lance", {"j": j})
+    lance.write_dataset(data.select(["payload"]), only_t := tmp_dir / "only_blob.lance")
+    for path in (only_f, only_t):
+        assert rl(path).count() == 2
+        assert len(rl(path).select("source").to_values("source")) == 2
+    # rows with no signal at all can't be counted
+    with pytest.raises(ValueError, match="Lance JSON column"):
+        rl(only_f, source=False).count()
+
 
 def test_lance_unsupported_columns_name_struct_fields_and_list_columns():
     blob = pa.field(
@@ -1135,3 +1153,32 @@ def test_to_lance_file_names_an_existing_file(tmp_dir, test_session):
     chain.to_lance(path := tmp_dir / "a.lance", table=False)
     with pytest.raises(FileExistsError, match="File already exists"):
         chain.to_lance(path, table=False)
+
+
+def test_read_lance_ignores_datachain_metadata_a_table_outgrew(tmp_dir, test_session):
+    dc.read_values(x=[1, 2], session=test_session).to_lance(path := tmp_dir / "t.lance")
+    ds = lance.dataset(path)
+    ds.add_columns({"y": "concat('00', CAST(x AS STRING))"})
+    ds.drop_columns(["x"])
+    ds.alter_columns({"path": "y", "name": "x"})
+    chain = dc.read_lance(path, session=test_session)
+    assert sorted(chain.to_values("x")) == ["001", "002"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a backslash separates on Windows")
+def test_to_lance_keeps_a_trailing_backslash_of_a_name(tmp_dir, test_session):
+    chain = dc.read_values(a=[1], session=test_session)
+    chain.to_lance(tmp_dir / "a.lance\\", table=False)
+    assert (tmp_dir / "a.lance\\").is_file()
+    assert not (tmp_dir / "a.lance").exists()
+
+
+def test_read_lance_probes_a_bucket_once(tmp_dir, test_session, mocker):
+    from datachain.lib.dc import lance as lance_dc
+
+    for name in ("a", "b"):
+        _write_lance(tmp_dir / f"{name}.lance", {"a": [1]})
+    probe = mocker.spy(lance_dc, "client_configs")
+    paths = [(tmp_dir / "a.lance").as_uri(), (tmp_dir / "b.lance").as_uri()]
+    assert dc.read_lance(paths, session=test_session).to_values("a") == [1, 1]
+    assert probe.call_count == 1

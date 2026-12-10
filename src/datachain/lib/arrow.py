@@ -264,12 +264,16 @@ def _lance_unsupported_read(
 ) -> tuple[str, str] | None:
     """The first column DataChain can't read that the read takes, as (kind, path)."""
     for kind, path in _find_lance_unsupported(list(schema)):
-        if any(
-            c == path or path.startswith(f"{c}.") or c.startswith(f"{path}.")
-            for c in columns
-        ):
+        if any(_lance_path_read(path, c) for c in columns):
             return kind, path
     return None
+
+
+def _lance_path_read(path: str, column: str) -> bool:
+    """Whether reading the column reads the field at path."""
+    return (
+        column == path or path.startswith(f"{column}.") or column.startswith(f"{path}.")
+    )
 
 
 def _check_lance_read(schema: pa.Schema, columns: Sequence[str]) -> None:
@@ -398,6 +402,8 @@ def _lance_storage_options(
         ):
             # requests signed with credentials of their own, even on a public bucket
             opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
+        given = {k.lower() for k, v in storage_options.items() if v is not None}
+        opts = {k: v for k, v in opts.items() if k.lower() not in given}
         opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
     lower = {k.lower(): v for k, v in opts.items()}
     ep = (
@@ -594,9 +600,21 @@ def _flat_fields(
 
 def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
     schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
-    flat = pa.schema(_flat_fields(schema))
+    flat = pa.schema(
+        [
+            f.with_type(pa.json_())
+            if (f.metadata or {}).get(b"datachain:json") == b"true"
+            else f
+            for f in _flat_fields(schema)
+        ],
+        metadata=schema.metadata,
+    )
     if (signal_schema := _get_datachain_schema(schema)) is not None:
-        if not dc_read and flat.names != export_schema(signal_schema).names:
+        # a table changed since DataChain wrote it keeps the old metadata
+        written = export_schema(signal_schema)
+        if not dc_read and [(f.name, f.type) for f in flat] != [
+            (f.name, f.type) for f in written
+        ]:
             meta = {
                 k: v
                 for k, v in (schema.metadata or {}).items()
@@ -605,15 +623,7 @@ def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
             return schema.with_metadata(meta or None)
     elif not dc_read:
         return schema
-    return pa.schema(
-        [
-            f.with_type(pa.json_())
-            if (f.metadata or {}).get(b"datachain:json") == b"true"
-            else f
-            for f in flat
-        ],
-        metadata=schema.metadata,
-    )
+    return flat
 
 
 def _write_lance_file(
@@ -1343,20 +1353,29 @@ class ArrowGenerator(Generator):
         }
         data = {k: v for k, v in kept.items() if k in self.output_schema.model_fields}
         raw = normalize_col_names(self.input_schema.names)
+        fmt = self.kwargs.get("format")
         if not data:
             schema = self.input_schema
-            pick = min(
-                self.output_schema.model_fields,
-                key=lambda k: (
-                    (2, 0)
-                    if _lance_unsupported_read(schema, [raw[k]])
-                    else (0, t.bit_width)
-                    if pa.types.is_primitive(t := schema.field(raw[k]).type)
-                    else (1, 0)
-                ),
-            )
-            kept[pick] = data[pick] = self.output.values[pick]
-        fmt = self.kwargs.get("format")
+            bad = [p for _, p in _find_lance_unsupported(list(schema))]
+            fields = list(self.output_schema.model_fields)
+            # a column to count the rows by, one DataChain can read if any is
+            readable = [
+                k for k in fields if not any(_lance_path_read(p, raw[k]) for p in bad)
+            ]
+            others = [k for k in self.output.values if k not in fields]
+            if readable or not others:
+                pick = min(
+                    readable or fields,
+                    key=lambda k: (
+                        (0, t.bit_width)
+                        if pa.types.is_primitive(t := schema.field(raw[k]).type)
+                        else (1, 0)
+                    ),
+                )
+                kept[pick] = data[pick] = self.output.values[pick]
+            elif not kept:
+                # a read of no columns still yields the rows; a row needs a signal
+                kept = {k: self.output.values[k] for k in others}
         pushed = (
             to_arrow_filter(filters, self.input_schema, data)
             if is_parquet(fmt) or is_lance(fmt)
