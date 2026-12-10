@@ -17,6 +17,8 @@ def read_mcap(
     duration: float | None = None,
     session: Session | None = None,
     settings: dict | None = None,
+    *,
+    allow_full_scan: bool = False,
     **kwargs: Any,
 ) -> "DataChain":
     """Generate a chain from MCAP robotics logs (ROS 2, Foxglove), `*.mcap` files.
@@ -34,6 +36,8 @@ def read_mcap(
             in nanoseconds.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
+        allow_full_scan: If `True`, read the whole file when an MCAP has no
+            complete footer summary section.
         kwargs: Parameters to pass to `read_storage`.
 
     Example:
@@ -61,19 +65,25 @@ def read_mcap(
     def rows(file: File) -> Iterator[Any]:
         mcap = McapFile(**file.model_dump())
         mcap._set_stream(file._catalog, caching_enabled=file._caching_enabled)
-        summary = mcap.summary(topics)
+        summary = mcap.summary(topics, allow_full_scan=allow_full_scan)
         if step is None:
             yield mcap, summary
         elif summary.messages:
             for start in range(summary.start, summary.end + 1, step):
                 yield McapSlice(
-                    mcap=mcap, start=start, end=start + step, topics=topics or []
+                    mcap=mcap,
+                    start=start,
+                    end=start + step,
+                    topics=topics or [],
+                    allow_full_scan=allow_full_scan,
                 )
 
     output: dict[str, Any] = (
         {"mcap": McapSlice} if step else {"mcap": McapFile, "summary": McapSummary}
     )
-    return chain.gen(_SummaryOnly(rows, options=(topics, step)), output=output)
+    return chain.gen(
+        _SummaryOnly(rows, options=(topics, step, allow_full_scan)), output=output
+    )
 
 
 class _SummaryOnly(Generator):

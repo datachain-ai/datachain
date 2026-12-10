@@ -22,6 +22,7 @@ BUILTIN_MODELS = {
     "ListingInfo": "datachain.lib.listing_info",
     "McapFile": "datachain.lib.mcap",
     "McapMessage": "datachain.lib.mcap",
+    "McapMetadata": "datachain.lib.mcap",
     "McapSlice": "datachain.lib.mcap",
     "McapSummary": "datachain.lib.mcap",
     "McapTopic": "datachain.lib.mcap",
