@@ -301,8 +301,9 @@ class GCSClient(RangeListedClient):
                         raise self._past_the_end(file, start)
                     if resp.status >= 400:
                         validate_response(resp.status, await resp.read(), url)
-                    etag = resp.headers.get("ETag", "")
-                    if not pinned and (not etag.strip('"') or etag.startswith("W/")):
+                    raw = resp.headers.get("ETag", "")
+                    etag = "" if raw.startswith("W/") else raw.strip('"')
+                    if not pinned and not etag:
                         return None  # no etag to compare with the listed one
                     stored = resp.headers.get("x-goog-stored-content-encoding", "")
                     served = resp.headers.get("Content-Encoding", "identity")
@@ -319,7 +320,7 @@ class GCSClient(RangeListedClient):
                         resp.status,
                         resp.headers.get("Content-Range"),
                         resp.headers.get("Content-Length"),
-                        etag.strip('"'),
+                        etag,
                         resp.headers.get("x-goog-generation"),
                     )
 

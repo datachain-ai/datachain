@@ -621,6 +621,7 @@ class Client(ABC):
         ``read`` gives the body, and is awaited only for a response whose status
         and headers are those of the file as listed. None for a body of no
         known size."""
+        other_version = bool(version and file.version and version != file.version)
         declared = None  # -1 for a length that is not one
         if content_length is not None:
             length = str(content_length)
@@ -634,7 +635,7 @@ class Client(ABC):
             size = int(span[3]) if span[3] != "*" else size
             # an empty 206 of a store that sends no 416 for a range past the end
             past_the_end = first == start >= size >= 0 and expected == 0
-            if past_the_end and declared in (None, 0):
+            if past_the_end and declared in (None, 0) and not other_version:
                 raise self._past_the_end(file, start)
             valid = (
                 first == start <= last
@@ -649,7 +650,7 @@ class Client(ABC):
             valid = status == 200 and content_range is None and declared != -1
             if valid and size < 0:
                 return None
-        if not valid or (version and file.version and version != file.version):
+        if not valid or other_version:
             asked = "all" if end is None else f"bytes {start}-{end - 1}"
             raise OSError(
                 f"{file.source}/{file.path}: unexpected response to a read of "
@@ -661,6 +662,8 @@ class Client(ABC):
             self._check_etag(file, etag)
         if sized and size >= 0 and size != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
+        if sized and size < 0 and end is not None and end > file.size:
+            raise self._changed(file, f"size was {file.size}, now at least {end}")
         data = await read()
         if len(data) != expected:
             raise OSError(

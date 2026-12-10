@@ -1001,7 +1001,7 @@ def _tar(members: dict[str, bytes]) -> bytes:
 
 @both
 @pytest.mark.parametrize("pinned", [True, False])
-def test_read_of_an_empty_tar_member_checks_its_archive(
+def test_read_of_no_bytes_of_a_tar_member_checks_its_archive(
     cloud_type, version_aware, cloud_test_catalog, client, listed, pinned
 ):
     archive = listed("a.tar", data=_tar({"_SUCCESS": b"", "x": b"x"}), pinned=pinned)
@@ -1010,8 +1010,19 @@ def test_read_of_an_empty_tar_member_checks_its_archive(
         member._set_stream(cloud_test_catalog.catalog, caching_enabled=False)
     client.fs.pipe_file(client.get_uri("a.tar"), _tar({"x": b"y"}))
 
-    if pinned and version_aware:
-        assert members["_SUCCESS"].read() == b""
-        return
-    with pytest.raises(FileNotFoundError, match=r"a\.tar"):
-        members["_SUCCESS"].read()
+    def read_past_the_end(member):
+        with member.open() as stream:
+            stream.seek(0, io.SEEK_END)
+            return stream.read()
+
+    reads = [
+        members["_SUCCESS"].read,
+        lambda: members["x"].read_bytes(0),
+        lambda: read_past_the_end(members["x"]),
+    ]
+    for read in reads:
+        if pinned and version_aware:
+            assert read() == b""
+            continue
+        with pytest.raises(FileNotFoundError, match=r"a\.tar"):
+            read()

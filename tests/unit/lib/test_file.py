@@ -1348,3 +1348,9 @@ def test_cached_partial_read_looks_its_cache_path_up_once(catalog, mocker):
 
     assert file.read_bytes(6) == data[:6]
     assert get_path.call_count == 1
+
+
+@pytest.mark.parametrize("file_type", [File, TextFile])
+def test_read_text_of_a_file_without_a_catalog_is_the_catalog_error(file_type):
+    with pytest.raises(RuntimeError, match="catalog is not set"):
+        file_type(path="a").read_text(encoding="no-such-encoding")

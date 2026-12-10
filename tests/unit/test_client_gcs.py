@@ -480,6 +480,17 @@ def test_checked_read_of_a_response_of_no_generation_takes_only_the_listed_etag(
         stub_client.read_checked(_STUB_FILE)
 
 
+def test_checked_read_of_a_pinned_file_takes_no_weak_etag_for_its_version(
+    stub_client, monkeypatch
+):
+    monkeypatch.setitem(_MEDIA_HEADERS, "x-goog-generation", None)
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", 'W/"e1"')
+    file = _STUB_FILE.model_copy(update={"etag": 'W/"e1'})
+
+    with pytest.raises(FileNotFoundError, match="no strong etag"):
+        stub_client.read_checked(file)
+
+
 @pytest.mark.parametrize(
     "etag,checked",
     [

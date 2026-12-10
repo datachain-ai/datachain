@@ -428,6 +428,7 @@ class _S3FileSystem(S3FileSystem):
 
 
 _CONDITIONS = {
+    "ChecksumMode",
     "IfMatch",
     "IfNoneMatch",
     "IfModifiedSince",
@@ -599,7 +600,7 @@ class ClientS3(RangeListedClient):
         # the listed etag is sent as ``IfMatch``: not one that is missing or weak
         if not pinned and not self._strong_etag(file):
             return None
-        # a condition or range of the caller's is for the requests of s3fs
+        # a condition, range or checksum mode of the caller's is for s3fs requests
         conditions = _CONDITIONS & {*fs.s3_additional_kwargs, *fs.req_kw}
         if conditions or fs.local_expiry_check:
             return None

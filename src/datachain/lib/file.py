@@ -176,12 +176,6 @@ class TarVFile(VFile):
         if block_size is None:
             block_size = min(size, TAR_READ_BLOCK_SIZE)
         fd = client.open_object(tar_file, use_cache=True, block_size=block_size)
-        if not size:
-            try:
-                fd.read(0)  # checks the archive, which no read of the slice does
-            except BaseException:
-                fd.close()
-                raise
         return fileslice.FileSlice(fd, offset, size, file.name)
 
     @classmethod
@@ -744,13 +738,14 @@ class File(DataModel):
 
     def _read_text_checked(self, open_kwargs: dict[str, Any]) -> str | None:
         """``read_text`` over ``_open_checked_read``, or None for a read to leave to
-        ``open``: a subclass's, or one with an option of it."""
+        ``open``: a subclass's, one with an option of it, or one of no catalog."""
         cls = type(self)
         own = cls._open_read is File._open_read and cls.open in (
             File.open,
             TextFile.open,
         )
-        if not own or open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED):
+        options = open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED)
+        if self._catalog is None or not own or options:
             return None
         io.TextIOWrapper(io.BytesIO(), **open_kwargs)  # its errors before a download
         with (

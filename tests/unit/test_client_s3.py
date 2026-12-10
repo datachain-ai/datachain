@@ -901,6 +901,7 @@ _SIZED = {"sized": True}
         (("v1", ""), (2, 4), 206, "bytes 2-1/2", 0, b"", {}, _CHANGED),
         (("v1", ""), (2, 4), 206, "bytes 2-1/2", None, b"", {}, _CHANGED),
         (("v1", ""), (0, 2), 206, "bytes 0--1/0", 0, b"", {}, _CHANGED),
+        (("v1",), (0, 2), 206, "bytes 0--1/0", 0, b"", {"version": "v2"}, _UNEXPECTED),
         (("v1", ""), (2, 4), 206, "bytes 2-1/2", 1, b"o", {}, _UNEXPECTED),
         (("v1", ""), (2, 4), 206, "bytes 2-1/4", 0, b"", {}, _UNEXPECTED),
         (("v1", ""), (2, 4), 206, "bytes 1-0/1", 0, b"", {}, _UNEXPECTED),
@@ -910,6 +911,7 @@ _SIZED = {"sized": True}
         (("v1", ""), (0, 2), 206, "bytes 0-1/*", None, b"me", {}, b"me"),
         (("v1", ""), (2, 9), 206, "bytes 2-3/*", 2, b"ow", _SIZED, b"ow"),
         (("v1", ""), (0, 4), 206, "bytes 0-1/*", 2, b"me", _SIZED, _CHANGED),
+        (("v1", ""), (0, 9), 206, "bytes 0-8/*", 9, b"meowmeows", _SIZED, _CHANGED),
         (("v1", ""), (2, 4), 206, "bytes 2-1/*", 0, b"", {}, _CHANGED),
         (("v1", ""), (0, 2), 206, "bytes 0-1/*", 3, b"me", {}, _UNEXPECTED),
         (("v1", ""), (0, 2), 206, "bytes 1-2/*", 2, b"eo", {}, _UNEXPECTED),
@@ -1056,6 +1058,18 @@ def test_only_checked_reads_leave_out_the_checksum_mode(s3_answers):
     assert "x-amz-checksum-mode" not in checked
     assert checked["if-match"] == '"e"'
     assert native["x-amz-checksum-mode"] == "ENABLED"
+
+
+@pytest.mark.parametrize("kwargs", ["s3_additional_kwargs", "req_kw"])
+def test_checked_read_leaves_a_checksum_mode_of_its_caller_to_the_stream(
+    s3_answers, monkeypatch, kwargs
+):
+    client = s3_answers["client"]
+    monkeypatch.setattr(client.fs, kwargs, {"ChecksumMode": "ENABLED"})
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) is None
+    assert s3_answers["requests"] == []
 
 
 def test_checked_read_leaves_a_session_of_its_caller_to_the_stream(s3_answers):
