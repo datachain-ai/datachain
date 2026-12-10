@@ -31,6 +31,7 @@ BUILTIN_MODELS = {
     "Segment": "datachain.model.segment",
     "Sys": "datachain.lib.dc.utils",
     "TextFile": "datachain.lib.file",
+    "TreeFile": "datachain.lib.tree_file",
     "Video": "datachain.lib.file",
     "VideoFile": "datachain.lib.file",
     "VideoFragment": "datachain.lib.file",
