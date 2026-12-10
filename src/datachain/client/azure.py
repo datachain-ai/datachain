@@ -46,6 +46,10 @@ _STREAM_RETRY_DELAY = 0.5
 _STREAM_RETRY_ERRORS = (IncompleteReadError, ServiceResponseError, ServiceRequestError)
 
 
+class _StreamReadError(Exception):
+    pass
+
+
 class _AzureWriteBuffer(SpooledTemporaryFile):
     """Spooled buffer for a metadata-carrying ``File.open`` write to Azure.
 
@@ -327,7 +331,7 @@ class AzureClient(RangeListedClient):
         async def fetch(start: int, end: int | None) -> bytes | None:
             asked = file.version or version or None
             try:
-                async with fs.service_client.get_blob_client(container, blob) as bc:
+                async with sc.get_blob_client(container, blob) as bc:
                     if start == end:
                         found = await self._head_unchanged(
                             bc, file, sized, asked, if_match, timeout_kwargs
@@ -347,7 +351,7 @@ class AzureClient(RangeListedClient):
                     raise self._changed(file, f"etag was {etag}, now another") from e
                 if e.status_code == 416:
                     raise self._past_the_end(file, start) from e
-                process_storage_error(e)
+                raise
 
         return fetch
 
@@ -367,9 +371,10 @@ class AzureClient(RangeListedClient):
                 return await self._checked_get_once(
                     bc, file, sized, start, end, asked, if_match, timeout_kwargs
                 )
-            except _STREAM_RETRY_ERRORS:
+            except _StreamReadError as exc:
                 if attempt == _STREAM_READ_RETRIES:
-                    raise
+                    assert exc.__cause__ is not None
+                    raise exc.__cause__ from None
                 await asyncio.sleep(_STREAM_RETRY_DELAY * attempt)
         return None  # pragma: no cover
 
@@ -385,18 +390,21 @@ class AzureClient(RangeListedClient):
         timeout_kwargs: dict[str, Any],
     ) -> bytes | None:
         byte_range = None if end is None else f"bytes={start}-{end - 1}"
-        response, stream = await bc._client.blob.download(
-            version_id=asked,
-            range=byte_range,
-            headers={"If-Match": if_match},
-            # Read raw stored bytes so they match File.size and ranges work.
-            decompress=False,
-            cls=lambda pipeline_response, body, _: (
-                pipeline_response.http_response,
-                body,
-            ),
-            **timeout_kwargs,
-        )
+        try:
+            response, stream = await bc._client.blob.download(
+                version_id=asked,
+                range=byte_range,
+                headers={"If-Match": if_match},
+                # Read raw stored bytes so they match File.size and ranges work.
+                decompress=False,
+                cls=lambda pipeline_response, body, _: (
+                    pipeline_response.http_response,
+                    body,
+                ),
+                **timeout_kwargs,
+            )
+        except HttpResponseError as e:
+            process_storage_error(e)
         try:
             headers = response.headers
             found = headers.get("x-ms-version-id")
@@ -414,7 +422,10 @@ class AzureClient(RangeListedClient):
             etag = raw.strip('"') if strong else ""
 
             async def read_body() -> bytes:
-                return b"".join([chunk async for chunk in stream])
+                try:
+                    return b"".join([chunk async for chunk in stream])
+                except _STREAM_RETRY_ERRORS as e:
+                    raise _StreamReadError from e
 
             read: Callable[[], Awaitable[bytes]] = read_body
             # A HEAD checks a no-ETag GET only when the version isn't unconfirmed.
@@ -423,11 +434,12 @@ class AzureClient(RangeListedClient):
                 async def read_then_head() -> bytes:
                     body = await read_body()
                     await _close_response(response)
+                    head_version = asked or (found if self.fs.version_aware else None)
                     await self._head_unchanged(
                         bc,
                         file,
                         sized,
-                        asked or found,
+                        head_version,
                         if_match,
                         timeout_kwargs,
                     )
@@ -448,7 +460,7 @@ class AzureClient(RangeListedClient):
             )
         finally:
             await _close_response(response)
-        if data:
+        if data is not None:
             self._read_on_from(file, sized, found)
         return data
 

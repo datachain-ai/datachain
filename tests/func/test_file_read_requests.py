@@ -1013,10 +1013,18 @@ def test_azure_gzip_content_encoding_reads_raw_bytes_in_one_request(
 
 
 @azure_only
+@pytest.mark.parametrize("pinned", [True, False])
 def test_azure_prefixed_source_partial_read_with_caching_is_one_request(
-    cloud_type, version_aware, cloud_test_catalog, client, listed, requests, mocker
+    cloud_type,
+    version_aware,
+    cloud_test_catalog,
+    client,
+    listed,
+    requests,
+    mocker,
+    pinned,
 ):
-    file = listed("dogs/dog1", pinned=False, caches=True)
+    file = listed("dogs/dog1", pinned=pinned, caches=True)
     file.source, file.path = f"{cloud_test_catalog.src_uri}/dogs", "dog1"
     file._download_cb = mocker.Mock()
 

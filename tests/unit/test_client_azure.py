@@ -15,6 +15,7 @@ from azure.core.exceptions import (
     HttpResponseError,
     IncompleteReadError,
     ResourceNotFoundError,
+    ServiceRequestError,
     ServiceResponseError,
 )
 from fsspec.asyn import sync
@@ -901,7 +902,7 @@ def test_checked_read_url_version_mismatch_rejects_without_reading_or_pinning(
     ):
         stream.read()
     assert not isinstance(error.value, FileNotFoundError)
-    assert file.version == ""
+    assert stream._file.version == ""
     assert responses[0].closed
     assert streams[0].read_count == 0
     bc.get_blob_properties.assert_not_awaited()
@@ -1106,6 +1107,110 @@ def test_checked_file_uses_blocksize_when_default_block_size_is_none():
     stream = client._checked_file(file, cache_type="readahead")
     assert stream is not None
     assert stream.blocksize == 12345
+
+
+@pytest.mark.parametrize("exc_cls", [ServiceRequestError, ServiceResponseError])
+def test_checked_read_does_not_amplify_download_pipeline_retries(exc_cls):
+    client, _, bc = _make_checked_client(
+        download_fn=AsyncMock(side_effect=exc_cls("network error"))
+    )
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    with pytest.raises(exc_cls, match="network error"):
+        client.read_checked(file)
+    assert bc._client.blob.download.await_count == 1
+
+
+def test_checked_read_does_not_retry_fallback_head_pipeline_errors():
+    async def download(**kwargs):
+        hdrs = {"Content-Length": "4"}
+        resp = _FakeResponse(200, hdrs)
+        return kwargs["cls"](MagicMock(http_response=resp), _FakeStream(b"meow"), hdrs)
+
+    client, _, bc = _make_checked_client(
+        download_fn=download,
+        head_fn=AsyncMock(side_effect=ServiceResponseError("head timeout")),
+    )
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    with pytest.raises(ServiceResponseError, match="head timeout"):
+        client.read_checked(file)
+    assert bc._client.blob.download.await_count == 1
+    assert bc.get_blob_properties.await_count == 1
+
+
+def test_checked_head_403_is_not_double_processed():
+    xml = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b"<Error><Code>AuthorizationPermissionMismatch</Code>"
+        b"<Message>Not authorized.</Message></Error>"
+    )
+    resp = MagicMock()
+    resp.status_code = 403
+    resp.reason = "Forbidden"
+    resp.headers = {
+        "x-ms-error-code": "AuthorizationPermissionMismatch",
+        "content-type": "application/xml",
+    }
+    resp.content_type = "application/xml"
+    resp.content = xml
+    resp.body.return_value = xml
+    resp.text.return_value = xml.decode()
+    err = HttpResponseError(
+        message="Forbidden\nErrorCode:AuthorizationPermissionMismatch",
+        response=resp,
+    )
+    client, _, _ = _make_checked_client(head_fn=AsyncMock(side_effect=err))
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    with (
+        client._open_remote(file) as stream,
+        pytest.raises(HttpResponseError) as raised,
+    ):
+        stream.read(0)
+    assert raised.value is err
+    assert str(raised.value).count("ErrorCode:") == 1
+
+
+def test_checked_read_exhausted_incomplete_read_propagates(monkeypatch):
+    monkeypatch.setattr("datachain.client.azure._STREAM_RETRY_DELAY", 0)
+
+    class _IncompleteStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> bytes:
+            raise IncompleteReadError("truncated")
+
+    async def download(**kwargs):
+        hdrs = {"ETag": '"abc123"', "Content-Length": "4"}
+        resp = _FakeResponse(200, hdrs)
+        return kwargs["cls"](MagicMock(http_response=resp), _IncompleteStream(), hdrs)
+
+    client, _, bc = _make_checked_client(download_fn=download)
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    with pytest.raises(IncompleteReadError, match="truncated"):
+        client.read_checked(file)
+    assert bc._client.blob.download.await_count == 3
+
+
+def test_checked_read_fallback_head_omits_version_when_not_version_aware():
+    async def download(**kwargs):
+        hdrs = {"Content-Length": "4", "x-ms-version-id": _VER}
+        resp = _FakeResponse(200, hdrs)
+        return kwargs["cls"](MagicMock(http_response=resp), _FakeStream(b"meow"), hdrs)
+
+    head_props = MagicMock(version_id=_VER, etag='"abc123"', size=4)
+    client, _, bc = _make_checked_client(
+        version_aware=False,
+        download_fn=download,
+        head_fn=AsyncMock(return_value=head_props),
+    )
+    file = File(source="az://mycontainer", path="blob.txt", size=4, etag="abc123")
+
+    assert client.read_checked(file) == b"meow"
+    assert bc.get_blob_properties.call_args.kwargs["version_id"] is None
 
 
 def test_checked_read_runs_on_the_filesystems_loop(tmp_path, monkeypatch):
