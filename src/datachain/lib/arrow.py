@@ -189,6 +189,7 @@ def pyarrow_fs(
     )
 
 
+_EXTENSION_NAME = b"ARROW:extension:name"
 _LANCE_TABLE_DIRS = frozenset(
     ("data", "_versions", "_transactions", "_deletions", "_indices", "_refs")
 )
@@ -215,14 +216,16 @@ def _has_lance_versions(target: File, client: "Client") -> bool:
     return False
 
 
-def _lance_table_exists(path: str, storage_options: dict[str, str] | None) -> bool:
+def _lance_table_version(
+    path: str, storage_options: dict[str, str] | None
+) -> int | None:
+    """The table's latest version, or None if there is no table."""
     try:
-        _require_lance().dataset(path, storage_options=storage_options)
+        return _require_lance().dataset(path, storage_options=storage_options).version
     except ValueError as exc:
         if "was not found" in str(exc):
-            return False
+            return None
         raise
-    return True
 
 
 def _holds_non_lance(client: "Client", path: str) -> bool:
@@ -238,27 +241,41 @@ def _find_lance_unsupported(
 ) -> Iterator[tuple[str, str]]:
     """Blob columns, and JSON columns a file reader returns as JSONB bytes."""
     for f in fields:
-        n = prefix.rstrip(".") if f.name == "item" and prefix else f"{prefix}{f.name}"
-        meta = f.metadata or {}
-        if meta.get(b"lance-encoding:blob") == b"true" or getattr(
-            f.type, "extension_name", ""
-        ).startswith("lance.blob"):
-            yield "blob", n
-        elif meta.get(b"ARROW:extension:name") == b"lance.json":
-            yield "JSON", n
-        else:
-            children = [f.type.field(i) for i in range(f.type.num_fields)]
-            yield from _find_lance_unsupported(children, f"{n}.")
+        yield from _lance_unsupported_field(f, f"{prefix}{f.name}")
 
 
-def _check_lance_read(schema: pa.Schema, columns: Sequence[str]) -> None:
-    """Raise if the read takes a column DataChain can't read."""
+def _lance_unsupported_field(f: pa.Field, path: str) -> Iterator[tuple[str, str]]:
+    meta = f.metadata or {}
+    ext = getattr(f.type, "extension_name", "") or meta.get(_EXTENSION_NAME, b"")
+    ext = ext.decode() if isinstance(ext, bytes) else ext
+    if meta.get(b"lance-encoding:blob") == b"true" or ext.startswith("lance.blob"):
+        yield "blob", path
+    elif ext == "lance.json":
+        yield "JSON", path
+    elif pa.types.is_struct(f.type):
+        yield from _find_lance_unsupported(list(f.type), f"{path}.")
+    else:  # a list's or a map's values belong to the column itself
+        for i in range(f.type.num_fields):
+            yield from _lance_unsupported_field(f.type.field(i), path)
+
+
+def _lance_unsupported_read(
+    schema: pa.Schema, columns: Sequence[str]
+) -> tuple[str, str] | None:
+    """The first column DataChain can't read that the read takes, as (kind, path)."""
     for kind, path in _find_lance_unsupported(list(schema)):
         if any(
             c == path or path.startswith(f"{c}.") or c.startswith(f"{path}.")
             for c in columns
         ):
-            raise ValueError(f"Lance {kind} column '{path}' is not supported")
+            return kind, path
+    return None
+
+
+def _check_lance_read(schema: pa.Schema, columns: Sequence[str]) -> None:
+    """Raise if the read takes a column DataChain can't read."""
+    if found := _lance_unsupported_read(schema, columns):
+        raise ValueError(f"Lance {found[0]} column '{found[1]}' is not supported")
 
 
 def _require_lance():
@@ -286,7 +303,13 @@ _LANCE_SECRETS = (
     "service_account_key",
     "account_key",
     "sas_key",
+    "sas_token",
     "client_secret",
+    "bearer_token",
+    "service_account_path",
+    "application_credentials",
+    "web_identity_token_file",
+    "profile",
 )
 _LANCE_PREFIX = {"s3": "aws_", "gs": "google_", "az": "azure_storage_"}
 _LANCE_ALIASES = {
@@ -357,7 +380,8 @@ def _lance_storage_options(
     elif scheme == "az" and (conn := src.get("connection_string")):
         parts = dict(p.split("=", 1) for p in conn.split(";") if "=" in p)
         for key, name in _AZURE_CONNECTION_KEYS.items():
-            src.setdefault(name, parts.get(key))
+            if src.get(name) is None:
+                src[name] = parts.get(key)
     prefix, aliases = _LANCE_PREFIX[scheme], _LANCE_ALIASES[scheme]
     opts |= {
         k: str(v) for k, v in src.items() if k.startswith(prefix) and v is not None
@@ -367,22 +391,23 @@ def _lance_storage_options(
         opts["azure_storage_sas_key"] = sas.lstrip("?")
     if src.get("anon") or src.get("token") == "anon":
         opts[f"{prefix.removesuffix('storage_')}skip_signature"] = "true"
-    ep = (
-        opts.get("aws_endpoint")
-        or opts.get("google_base_url")
-        or opts.get("azure_storage_endpoint")
-        or ""
-    )
-    if ep.startswith("http://"):
-        opts["allow_http"] = "true"
     if storage_options:
         if any(
-            k.endswith(_LANCE_SECRETS) and v is not None
+            k.lower().endswith(_LANCE_SECRETS) and v not in (None, "")
             for k, v in storage_options.items()
         ):
             # requests signed with credentials of their own, even on a public bucket
             opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
         opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
+    lower = {k.lower(): v for k, v in opts.items()}
+    ep = (
+        lower.get("aws_endpoint")
+        or lower.get("google_base_url")
+        or lower.get("azure_storage_endpoint")
+        or ""
+    )
+    if ep.startswith("http://") and "allow_http" not in lower:
+        opts["allow_http"] = "true"
     return opts or None
 
 
@@ -534,9 +559,11 @@ def _nest_lance(
 
 
 def _storage_field(f: pa.Field) -> pa.Field:
-    """The field with Lance extension types, such as blobs, as their storage."""
-    if getattr(f.type, "extension_name", "").startswith("lance."):
-        return f.with_type(f.type.storage_type)
+    """The field with Lance extension types, such as blobs, as their storage; its
+    metadata keeps the type's name."""
+    if (ext := getattr(f.type, "extension_name", "")).startswith("lance."):
+        meta = {**(f.metadata or {}), _EXTENSION_NAME: ext.encode()}
+        return f.with_type(f.type.storage_type).with_metadata(meta)
     t = f.type
     if pa.types.is_struct(t):
         children = [_storage_field(t.field(i)) for i in range(t.num_fields)]
@@ -580,12 +607,9 @@ def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
         return schema
     return pa.schema(
         [
-            pa.field(
-                f.name,
-                pa.json_()
-                if (f.metadata or {}).get(b"datachain:json") == b"true"
-                else f.type,
-            )
+            f.with_type(pa.json_())
+            if (f.metadata or {}).get(b"datachain:json") == b"true"
+            else f
             for f in flat
         ],
         metadata=schema.metadata,
@@ -666,8 +690,9 @@ def write_lance(
             if table
             else None
         )
+        version = _lance_table_version(dst_path, opts) if storage_options else None
         has_table = (
-            _lance_table_exists(dst_path, opts)
+            version is not None
             if storage_options
             else _has_lance_versions(target, client)
         )
@@ -683,7 +708,11 @@ def write_lance(
                     else mode == "create" and client.fs.exists(dst_path)
                 )
         if has_file:
-            raise FileExistsError(f"Not a Lance table, already exists: {dst_path}")
+            raise FileExistsError(
+                f"Not a Lance table, already exists: {dst_path}"
+                if table
+                else f"File already exists: {dst_path}"
+            )
         meta = json.dumps(signal_schema.serialize(), ensure_ascii=False)
         raw_schema = pa.schema(
             _nest_lance(s)[0],
@@ -708,9 +737,9 @@ def write_lance(
             )
             return
 
-        read_ver = (
-            lance.dataset(dst_path, storage_options=opts).version if has_table else 0
-        )
+        if has_table and version is None:
+            version = lance.dataset(dst_path, storage_options=opts).version
+        read_ver = version or 0
         created_dir = isinstance(client.fs, LocalFileSystem) and not os.path.exists(
             dst_path
         )
@@ -733,10 +762,9 @@ def write_lance(
                 size += batch.nbytes
                 if rows >= limit or size >= LANCE_WRITE_BUFFER_BYTES:
                     # whole files of `limit` rows; the rest starts the next one
-                    full = pa.Table.from_batches(buf)
                     cut = rows - rows % limit if rows >= limit else rows
-                    fragments.extend(write_frags(full.slice(0, cut).to_batches()))
-                    buf = full.slice(cut).to_batches()
+                    done, buf = _split_batches(buf, cut, rows)
+                    fragments.extend(write_frags(done))
                     rows, size = rows - cut, sum(b.nbytes for b in buf)
             if buf:
                 fragments.extend(write_frags(buf))
@@ -761,6 +789,20 @@ def write_lance(
             raise
 
 
+def _split_batches(
+    batches: list[pa.RecordBatch], cut: int, rows: int
+) -> tuple[list[pa.RecordBatch], list[pa.RecordBatch]]:
+    """The batches' first `cut` of `rows` rows, and the rest."""
+    if cut == rows:
+        return batches, []
+    full = pa.Table.from_batches(batches)
+    return full.slice(0, cut).to_batches(), full.slice(cut).to_batches()
+
+
+def _cast(col: Any, to: pa.DataType) -> Any:
+    return col if col.type == to else col.cast(to)
+
+
 def _align_lance(
     raw: pa.RecordBatch | pa.Table | None,
     schema: pa.Schema,
@@ -778,11 +820,12 @@ def _align_lance(
     if not fields:  # from_arrays([]) would drop the row count
         return cls.from_arrays([pa.nulls(n)], names=["_"]).select([])
     arrays = [
-        (
+        _cast(
             raw.column(f.name).combine_chunks()
             if isinstance(raw, pa.Table) and is_batch
-            else raw.column(f.name)
-        ).cast(f.type)
+            else raw.column(f.name),
+            f.type,
+        )
         if raw is not None and f.name in present
         else pa.nulls(n, f.type)
         for f in fields
@@ -830,7 +873,10 @@ class _LanceTableDataset:
                 batches = () if first is None else itertools.chain((first,), it)
         if batches is None:
             batches = scan().to_batches()
-        with tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar:
+        with (
+            tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar,
+            safe_closing(batches),
+        ):
             for b in batches:
                 pbar.update(b.num_rows)
                 yield (
@@ -839,6 +885,7 @@ class _LanceTableDataset:
                 )
 
     def take(self, indices: Sequence[int]) -> pa.Table:
+        _check_lance_read(self.raw_schema, self.schema.names)
         try:
             raw = None if min(indices) < 0 else self._ds._take_rows(list(indices))
         except OSError as exc:
@@ -946,10 +993,8 @@ class _LanceDataset:
         with tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar:
             for b in self._read_batches(keys, batch_size):
                 n = b.num_rows
-                hits = (
-                    pa.Table.from_batches([b])
-                    .append_column(index, pa.arange(start, start + n))
-                    .filter(filter_expr)
+                hits = b.append_column(index, pa.arange(start, start + n)).filter(
+                    filter_expr
                 )
                 start += n
                 pbar.update(n)
@@ -967,6 +1012,7 @@ class _LanceDataset:
                     yield batch.column(index), batch.select(columns)
 
     def take(self, indices: Sequence[int]) -> pa.Table:
+        _check_lance_read(self.raw_schema, self.schema.names)
         if any(i < 0 or i >= self.num_rows for i in indices):
             raise IndexError(f"Row index out of range ({self.num_rows} rows)")
         rows = sorted(set(indices))
@@ -976,7 +1022,8 @@ class _LanceDataset:
             else None
         )
         table = _align_lance(raw, self.schema, self.schema.names, self._dc, len(rows))
-        return table.take([rows.index(i) for i in indices])
+        pos = {r: i for i, r in enumerate(rows)}
+        return table.take([pos[i] for i in indices])
 
     def close(self) -> None:
         self._base_reader = None
@@ -1301,7 +1348,9 @@ class ArrowGenerator(Generator):
             pick = min(
                 self.output_schema.model_fields,
                 key=lambda k: (
-                    (0, t.bit_width)
+                    (2, 0)
+                    if _lance_unsupported_read(schema, [raw[k]])
+                    else (0, t.bit_width)
                     if pa.types.is_primitive(t := schema.field(raw[k]).type)
                     else (1, 0)
                 ),
@@ -1526,7 +1575,8 @@ class ArrowGenerator(Generator):
         kw: dict[str, Any],
     ) -> Iterator[tuple[int | pa.Array, pa.RecordBatch]]:
         if isinstance(ds, (_LanceTableDataset, _LanceDataset)):
-            _check_lance_read(ds.raw_schema, kw.get("columns") or ds.schema.names)
+            columns = ds.schema.names if (c := kw.get("columns")) is None else c
+            _check_lance_read(ds.raw_schema, columns)
         if isinstance(ds, _LanceTableDataset):
             return ds.scan_batches(self.filter, **kw)
         if self.filter is not None and self.nrows is None:
@@ -1534,7 +1584,6 @@ class ArrowGenerator(Generator):
                 if self._has_columns(ds):
                     return filter_batches(ds, self.filter, self.filter_columns, **kw)
             elif self._holds(ds._physical_schema.names):
-                columns = kw.get("columns") or ds.schema.names
                 return ds.filtered_batches(
                     self.filter, self.filter_columns, columns, kw["batch_size"]
                 )
@@ -2261,7 +2310,9 @@ def _to_arrow(values: list[Any], arrow_type: pa.DataType) -> pa.Array:
     if isinstance(arrow_type, pa.JsonType):
         texts = [None if v is None else to_json_text(v) for v in values]
         return pa.array(texts, arrow_type)
-    pa.array(values).cast(arrow_type)
+    if (arr := pa.array(values)).type == arrow_type:
+        return arr
+    arr.cast(arrow_type)
     return pa.array(values, arrow_type)
 
 

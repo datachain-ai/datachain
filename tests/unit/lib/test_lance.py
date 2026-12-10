@@ -1050,3 +1050,88 @@ def test_read_lance_columns_skip_a_nested_arrow_extension(tmp_dir, test_session)
         tmp_dir.joinpath("ext.lance").as_uri(), columns=["id"], session=test_session
     )
     assert chain.order_by("id").to_values("id") == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "uri,cfg,so,expected",
+    [
+        # an upper-case secret signs the requests too, an empty one does not
+        (
+            "s3://b",
+            {"anon": True},
+            {"AWS_ACCESS_KEY_ID": "k"},
+            {"AWS_ACCESS_KEY_ID": "k"},
+        ),
+        (
+            "s3://b",
+            {"anon": True},
+            {"aws_access_key_id": ""},
+            {"aws_skip_signature": "true", "aws_access_key_id": ""},
+        ),
+        # the endpoint the options set decides on plain HTTP
+        (
+            "s3://b",
+            None,
+            {"aws_endpoint": "http://h"},
+            {"aws_endpoint": "http://h", "allow_http": "true"},
+        ),
+        (
+            "s3://b",
+            {"client_kwargs": {"endpoint_url": "http://h"}},
+            {"aws_endpoint": "https://h"},
+            {"aws_endpoint": "https://h"},
+        ),
+        # a connection string fills a name the config leaves unset
+        (
+            "az://b",
+            {"account_name": None, "connection_string": "AccountName=a"},
+            None,
+            {"azure_storage_account_name": "a"},
+        ),
+    ],
+)
+def test_lance_storage_options_merge_the_given_options(uri, cfg, so, expected):
+    assert arrow._lance_storage_options(uri, cfg, so) == expected
+
+
+def test_read_lance_count_and_row_read_with_an_unsupported_column(
+    tmp_dir, test_session
+):
+    rl = partial(dc.read_lance, session=test_session)
+    j = pa.array(['{"a":1}', '{"a":2}'], pa.json_())
+    _write_lance(f := tmp_dir / "j.lance", {"j": j, "name": ["x", "y"]})
+    meta, lb = {b"lance-encoding:blob": b"true"}, pa.large_binary()
+    schema = pa.schema([pa.field("payload", lb, metadata=meta), ("name", pa.string())])
+    data = pa.table({"payload": [b"a", b"b"], "name": ["x", "y"]}, schema=schema)
+    lance.write_dataset(data, t := tmp_dir / "blob.lance")
+    for path, kind in ((f, "JSON"), (t, "blob")):
+        assert rl(path).count() == 2
+        rows = rl(path).select("source", "name").order_by("name")
+        with pytest.raises(ValueError, match=f"Lance {kind} column"):
+            rows.to_values("source")[0].read()
+
+
+def test_lance_unsupported_columns_name_struct_fields_and_list_columns():
+    blob = pa.field(
+        "item", pa.large_binary(), metadata={b"lance-encoding:blob": b"true"}
+    )
+    fields = [
+        pa.field("order", pa.struct([blob, pa.field("id", pa.int64())])),
+        pa.field("blobs", pa.list_(blob)),
+    ]
+    assert list(arrow._find_lance_unsupported(fields)) == [
+        ("blob", "order.item"),
+        ("blob", "blobs"),
+    ]
+
+
+def test_decode_lance_schema_keeps_nullability():
+    schema = pa.schema([pa.field("a", pa.int64(), nullable=False)])
+    assert not arrow._decode_lance_schema(schema, dc_read=True).field("a").nullable
+
+
+def test_to_lance_file_names_an_existing_file(tmp_dir, test_session):
+    chain = dc.read_values(a=[1], session=test_session)
+    chain.to_lance(path := tmp_dir / "a.lance", table=False)
+    with pytest.raises(FileExistsError, match="File already exists"):
+        chain.to_lance(path, table=False)

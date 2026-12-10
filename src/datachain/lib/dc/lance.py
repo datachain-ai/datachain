@@ -174,9 +174,10 @@ def read_lance(
     table_schemas: list[tuple[str, Any]] = []
     for t, ds, schema in tables:
         ts = _lance_commit_time(ds)
-        frags = [(f.fragment_id, f.data_files()[0]) for f in ds.get_fragments()] or [
-            (None, None)
-        ]
+        frags = [
+            (f.fragment_id, next(iter(f.data_files()), None))
+            for f in ds.get_fragments()
+        ] or [(None, None)]
         for fid, df in frags:
             f_path = f"{t.path}/data/{df.path}".lstrip("/") if df else t.path
             sz = (df.file_size_bytes or 0) if df else 0
