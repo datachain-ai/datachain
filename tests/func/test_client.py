@@ -1118,7 +1118,7 @@ def test_open_object_rejects_changed_unversioned_object(client):
             stream.read()
 
 
-@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
 @pytest.mark.parametrize(
     "unknown", [{"etag": "", "version": ""}, {"size": 0, "version": ""}, {"size": -1}]
 )
@@ -1147,7 +1147,7 @@ def test_open_object_rejects_inconsistent_pinned_size(cloud_type, client, mocker
 
 @pytest.mark.parametrize(
     "cloud_type,metadata_calls",
-    [("s3", 0), ("gs", 1), ("azure", 2)],
+    [("s3", 0), ("gs", 1), ("azure", 0)],
     indirect=["cloud_type"],
 )
 @pytest.mark.parametrize("version_aware", [False, True], indirect=True)

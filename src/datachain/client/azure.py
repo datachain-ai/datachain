@@ -1,20 +1,29 @@
+import asyncio
+import errno
+import inspect
+import os
 import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from tempfile import SpooledTemporaryFile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 from urllib.parse import unquote
 from xml.etree.ElementTree import Element
 
 from adlfs import AzureBlobFileSystem
+from azure.core import MatchConditions
 from azure.core.exceptions import (
     ClientAuthenticationError,
     HttpResponseError,
+    IncompleteReadError,
     ResourceExistsError,
     ResourceNotFoundError,
+    ServiceRequestError,
+    ServiceResponseError,
 )
 from azure.storage.blob import BlobServiceClient
+from azure.storage.blob._shared.response_handlers import process_storage_error
 from fsspec.asyn import get_loop, sync
 
 from datachain.lib.file import File, FileRow
@@ -23,6 +32,8 @@ from .fsspec import BucketStatus, RangeListedClient
 from .ranges import Keep, Page, utf16_units
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from datachain.client.writeconfig import WriteConfig
 
 # Streams larger than this spill to disk while being buffered for upload_blob;
@@ -30,6 +41,13 @@ if TYPE_CHECKING:
 _SPOOL_MAX_SIZE = 128 * 1024 * 1024
 # Copy chunk size when spooling a source stream, matching the fsspec upload path.
 _COPY_BUFFER_SIZE = 8 * 1024 * 1024
+_STREAM_READ_RETRIES = 3
+_STREAM_RETRY_DELAY = 0.5
+_STREAM_RETRY_ERRORS = (IncompleteReadError, ServiceResponseError, ServiceRequestError)
+
+
+class _StreamReadError(Exception):
+    pass
 
 
 class _AzureWriteBuffer(SpooledTemporaryFile):
@@ -44,6 +62,17 @@ class _AzureWriteBuffer(SpooledTemporaryFile):
     version_id: str | None = None
 
 
+async def _close_response(response: Any) -> None:
+    close = getattr(response, "close", None)
+    if close is None:
+        internal = getattr(response, "internal_response", None)
+        close = getattr(internal, "close", None) if internal is not None else None
+    if close is not None:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+
+
 class AzureClient(RangeListedClient):
     FS_CLASS = AzureBlobFileSystem
     PREFIX = "az://"
@@ -52,6 +81,7 @@ class AzureClient(RangeListedClient):
     # Page and append blobs can be changed without a new version id, so the same
     # version id can name different bytes.
     PINNED_VERSION_IS_IMMUTABLE = False
+    READS_CHECKED = True
     CREDENTIAL_KEYS = frozenset(
         {
             "account_key",
@@ -258,6 +288,212 @@ class AzureClient(RangeListedClient):
             # so split_path can recover it on the adlfs side.
             lpath = f"{lpath}?versionid={version_id}"
         await self.fs._get_file(lpath, rpath, callback=callback)
+
+    def _open_remote(self, file: File, block_size: int | None = None) -> BinaryIO:
+        kwargs = self._block_size_kwargs(block_size)
+        # adlfs._open ignores default_cache_type and uses blocksize + readahead.
+        if kwargs.get("block_size") is None:
+            kwargs["block_size"] = self.fs.blocksize
+        kwargs.setdefault("cache_type", "readahead")
+        return self._checked_file(file, **kwargs) or super()._open_remote(
+            file, block_size
+        )
+
+    async def _checked_fetch(self, file: File, sized: bool):
+        fs = self.fs
+        # Every Azure read checks the etag (PINNED_VERSION_IS_IMMUTABLE is False).
+        if not self._strong_etag(file):
+            return None
+        sc = fs.service_client
+        if (
+            sc is None
+            or getattr(sc, "require_encryption", False)
+            or getattr(sc, "key_encryption_key", None) is not None
+            or getattr(sc, "key_resolver_function", None) is not None
+        ):
+            return None
+        container, blob = self.split_url(file.get_fs_path())
+        base, sep, raw_version = blob.partition("?versionid=")
+        if sep and fs.version_aware and raw_version:
+            blob, path_version = base, unquote(raw_version)
+        else:
+            path_version = None
+        if not container or not blob:
+            return None
+        if path_version and file.version and path_version != file.version:
+            return None
+        version = file.version or path_version or None
+        if version and not fs.version_aware:
+            return None
+        if_match = f'"{file.etag}"'
+        timeout_kwargs = dict(getattr(fs, "_timeout_kwargs", None) or {})
+
+        async def fetch(start: int, end: int | None) -> bytes | None:
+            asked = file.version or version or None
+            try:
+                async with sc.get_blob_client(container, blob) as bc:
+                    if start == end:
+                        found = await self._head_unchanged(
+                            bc, file, sized, asked, if_match, timeout_kwargs
+                        )
+                        self._read_on_from(file, sized, found)
+                        return b""
+                    return await self._checked_get(
+                        bc, file, sized, start, end, asked, if_match, timeout_kwargs
+                    )
+            except ResourceNotFoundError as e:
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), file.get_fs_path()
+                ) from e
+            except HttpResponseError as e:
+                if e.status_code == 412:
+                    etag = self.format_etag(file.etag)
+                    raise self._changed(file, f"etag was {etag}, now another") from e
+                if e.status_code == 416:
+                    raise self._past_the_end(file, start) from e
+                raise
+
+        return fetch
+
+    async def _checked_get(
+        self,
+        bc: Any,
+        file: File,
+        sized: bool,
+        start: int,
+        end: int | None,
+        asked: str | None,
+        if_match: str,
+        timeout_kwargs: dict[str, Any],
+    ) -> bytes | None:
+        for attempt in range(1, _STREAM_READ_RETRIES + 1):
+            try:
+                return await self._checked_get_once(
+                    bc, file, sized, start, end, asked, if_match, timeout_kwargs
+                )
+            except _StreamReadError as exc:
+                if attempt == _STREAM_READ_RETRIES:
+                    assert exc.__cause__ is not None
+                    raise exc.__cause__ from None
+                await asyncio.sleep(_STREAM_RETRY_DELAY * attempt)
+        return None  # pragma: no cover
+
+    async def _checked_get_once(
+        self,
+        bc: Any,
+        file: File,
+        sized: bool,
+        start: int,
+        end: int | None,
+        asked: str | None,
+        if_match: str,
+        timeout_kwargs: dict[str, Any],
+    ) -> bytes | None:
+        byte_range = None if end is None else f"bytes={start}-{end - 1}"
+        try:
+            response, stream = await bc._client.blob.download(
+                version_id=asked,
+                range=byte_range,
+                headers={"If-Match": if_match},
+                # Read raw stored bytes so they match File.size and ranges work.
+                decompress=False,
+                cls=lambda pipeline_response, body, _: (
+                    pipeline_response.http_response,
+                    body,
+                ),
+                **timeout_kwargs,
+            )
+        except HttpResponseError as e:
+            process_storage_error(e)
+        try:
+            headers = response.headers
+            found = headers.get("x-ms-version-id")
+            if found and asked and found != asked:
+                span = "all" if end is None else f"bytes {start}-{end - 1}"
+                raise OSError(
+                    f"{file.source}/{file.path}: unexpected response to a read of "
+                    f"{span} (status {response.status_code}, "
+                    f"Content-Range {headers.get('Content-Range')!r}, "
+                    f"Content-Length {headers.get('Content-Length')!r}, "
+                    f"version {found!r})"
+                )
+            raw = headers.get("ETag") or ""
+            strong = bool(raw.strip('"')) and not raw.startswith("W/")
+            etag = raw.strip('"') if strong else ""
+
+            async def read_body() -> bytes:
+                try:
+                    return b"".join([chunk async for chunk in stream])
+                except _STREAM_RETRY_ERRORS as e:
+                    raise _StreamReadError from e
+
+            read: Callable[[], Awaitable[bytes]] = read_body
+            # A HEAD checks a no-ETag GET only when the version isn't unconfirmed.
+            if not strong and (not asked or found):
+
+                async def read_then_head() -> bytes:
+                    body = await read_body()
+                    await _close_response(response)
+                    head_version = asked or (found if self.fs.version_aware else None)
+                    await self._head_unchanged(
+                        bc,
+                        file,
+                        sized,
+                        head_version,
+                        if_match,
+                        timeout_kwargs,
+                    )
+                    return body
+
+                read, etag = read_then_head, file.etag
+            data = await self._checked_body(
+                file,
+                sized,
+                start,
+                end,
+                read,
+                response.status_code,
+                headers.get("Content-Range"),
+                headers.get("Content-Length"),
+                etag,
+                found,
+            )
+        finally:
+            await _close_response(response)
+        if data is not None:
+            self._read_on_from(file, sized, found)
+        return data
+
+    def _read_on_from(self, file: File, sized: bool, found: str | None) -> None:
+        if sized and found and self.fs.version_aware and not file.version:
+            file.version = found
+
+    async def _head_unchanged(
+        self,
+        bc: Any,
+        file: File,
+        sized: bool,
+        asked: str | None,
+        if_match: str,
+        timeout_kwargs: dict[str, Any],
+    ) -> str | None:
+        props = await bc.get_blob_properties(
+            version_id=asked,
+            etag=if_match,
+            match_condition=MatchConditions.IfNotModified,
+            **timeout_kwargs,
+        )
+        found = getattr(props, "version_id", None)
+        if found and asked and found != asked:
+            raise OSError(
+                f"{file.source}/{file.path}: unexpected response to a HEAD "
+                f"(version {found!r})"
+            )
+        raw = getattr(props, "etag", None) or ""
+        self._check_etag(file, "" if raw.startswith("W/") else raw.strip('"'))
+        if sized and (size := getattr(props, "size", None)) != file.size:
+            raise self._changed(file, f"size was {file.size}, now {size}")
+        return found
 
     _hns = False
 
