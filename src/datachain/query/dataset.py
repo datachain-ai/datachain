@@ -2554,12 +2554,19 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
 def _read_filters(steps: Sequence[Step]) -> list[Any]:
     """Return the filters that apply to a read's rows as it emits them."""
     filters: list[Any] = []
+    kept: set[str] | None = None  # the columns the selects so far keep
     for step in steps:
         if isinstance(step, SQLFilter):
+            used = step.used_columns()
+            # SQLite reads a quoted name no select kept as a string
+            if used is None or (kept is not None and not used <= kept):
+                break
             filters.extend(step.parse_cols(step.expressions))
         elif isinstance(step, SQLSelect):
             if not all(isinstance(a, str) or plain_column(a) for a in step.args):
                 break
+            if (names := step.used_columns()) is not None:
+                kept = names if kept is None else kept & names
         elif not isinstance(step, SQLOrderBy):
             break
     return filters

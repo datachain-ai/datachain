@@ -1330,3 +1330,20 @@ def test_read_parquet_pushes_a_between_through_filter(
 def test_read_parquet_filters_a_between_of_a_typed_column(rows_parquet, test_session):
     chain = dc.read_parquet(rows_parquet, session=test_session)
     assert sorted(chain.filter(C("a", Int64).between(2, 3)).to_values("a")) == [2, 3]
+
+
+@skip_if_not_sqlite  # ClickHouse rejects a column no select kept
+def test_read_parquet_pushes_no_filter_on_a_column_a_select_dropped(
+    tmp_dir, test_session
+):
+    pq.write_table(
+        pa.table({"id": [1, 2], "select": ["a", "b"]}), path := tmp_dir / "s.parquet"
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    kept = (
+        chain.select("id", "select")
+        .select("id")
+        .select("id")
+        .filter(C("select").between("select", "select"))
+    )
+    assert sorted(kept.to_values("id")) == [1, 2]
