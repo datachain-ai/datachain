@@ -1,0 +1,572 @@
+import asyncio
+import io
+import random
+import stat
+import sys
+import tarfile
+import zipfile
+import zlib
+from collections.abc import Iterator
+from unittest.mock import Mock
+
+import pytest
+from gcsfs.core import GCSFile
+
+import datachain as dc
+from datachain.client.gcs import GCSClient
+from datachain.lib.file import File, VFile, VFileError, VFileRegistry, ZipVFile
+from datachain.lib.tar import build_tar_member
+from datachain.lib.udf import Generator, _prefetch_inputs, _row_prefetch_targets
+from datachain.lib.zip import _directory_stream, process_zip
+
+
+@pytest.fixture
+def range_archive(catalog, monkeypatch):
+    """Count bytes at gcsfs's range transport, below its buffering layer."""
+
+    def setup(raw):
+        client = GCSClient(
+            "bucket", {"token": "anon", "version_aware": True}, catalog.cache
+        )
+        monkeypatch.setattr(client.fs, "info", lambda *a, **kw: {"size": len(raw)})
+        original = type(catalog).get_client
+
+        def get_client(self, source, *args, **kwargs):
+            if source == "gs://bucket":
+                return client
+            return original(self, source, *args, **kwargs)
+
+        monkeypatch.setattr(type(catalog), "get_client", get_client)
+        requests = []
+
+        def fetch(file, start, end):
+            assert file.generation == "123"
+            data = raw[start:end]
+            requests.append((start, start + len(data)))
+            return data
+
+        monkeypatch.setattr(GCSFile, "_fetch_range", fetch)
+        monkeypatch.setattr(client, "_download", Mock(side_effect=AssertionError))
+        parent = File(
+            source="gs://bucket",
+            path="logs.eval",
+            version="123",
+            size=len(raw),
+            etag=str(zlib.crc32(raw)),
+        )
+        parent._set_stream(catalog, caching_enabled=True)
+        return parent, requests
+
+    return setup
+
+
+def _checksum(file: File) -> int:
+    return zlib.crc32(file.read_bytes())
+
+
+def _yield_checksum(file: File) -> Iterator[int]:
+    yield _checksum(file)
+
+
+@pytest.mark.parametrize("operation", ["open", "map", "gen"])
+@pytest.mark.parametrize("zip64", [False, True])
+def test_remote_ranges(
+    range_archive, test_session, monkeypatch, operation, zip64, record_property
+):
+    if zip64:
+        monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 1024)
+    rng = random.Random(42)  # noqa: S311
+    samples = [rng.randbytes(65536), rng.randbytes(98304)]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.comment = b"an archive comment" * 10 if zip64 else b""
+        archive.writestr("samples/", b"")
+        archive.writestr("samples/a", samples[0], zipfile.ZIP_STORED)
+        archive.writestr("padding", rng.randbytes(4 * 1024**2))
+        archive.writestr("samples/b", samples[1], zipfile.ZIP_DEFLATED)
+    raw = buf.getvalue()
+    with zipfile.ZipFile(buf) as archive:
+        start_dir = archive.start_dir  # type: ignore[attr-defined]
+        a, padding, b = archive.infolist()[1:]
+    if zip64:
+        assert b"PK\x06\x06" in raw[start_dir:]
+
+    parent, requests = range_archive(raw)
+    first, _, second = process_zip(parent)
+    assert [first.path, second.path] == ["logs.eval/samples/a", "logs.eval/samples/b"]
+    assert all(start >= min(start_dir, len(raw) - 65557) for start, _ in requests)
+    listed = sum(end - start for start, end in requests)
+    record_property("archive_bytes", len(raw))
+    record_property("listing_bytes", listed)
+    assert 0 < listed <= len(raw) * 0.05
+    assert len(requests) <= 2
+    requests.clear()
+    members = [first, second]
+    if operation == "open":
+        assert asyncio.run(first._prefetch()) is False
+        assert asyncio.run(Generator()._prefetch_file(first)) is False
+        checksums = []
+        for member in members:
+            with ZipVFile.open(member, member.location) as stream:
+                checksums.append(zlib.crc32(stream.read()))
+    else:
+        chain = dc.read_values(file=members, session=test_session)
+        if operation == "map":
+            result = chain.map(checksum=_checksum)
+        else:
+            result = chain.gen(checksum=_yield_checksum)
+        checksums = list(result.to_values("checksum"))
+
+    assert sorted(checksums) == sorted(map(zlib.crc32, samples))
+    assert all(
+        a.header_offset <= start <= end <= padding.header_offset
+        or b.header_offset <= start <= end <= start_dir
+        for start, end in requests
+    )
+    assert len(requests) == 2
+    compressed = a.compress_size + b.compress_size
+    fetched = sum(end - start for start, end in requests)
+    record_property("member_bytes", fetched)
+    record_property("compressed_bytes", compressed)
+    assert compressed <= fetched <= 2 * compressed
+    assert parent.get_local_path() is None
+
+
+def test_zstandard(range_archive, monkeypatch):
+    zstd = pytest.importorskip("zstandard")
+    data = random.Random(7).randbytes(4 * 1024**2)  # noqa: S311
+    info = zipfile.ZipInfo("events")
+    info.compress_type = 93
+    info.extract_version = 63
+    buf = io.BytesIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile, "_check_compression", lambda method: None)
+        patch.setattr(
+            zipfile, "_get_compressor", lambda *a: zstd.ZstdCompressor().compressobj()
+        )
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr(info, data)
+
+    parent, requests = range_archive(buf.getvalue())
+    (member,) = process_zip(parent)
+    requests.clear()
+    with member.open() as stream:
+        assert not stream.seekable()
+        assert stream.read(16) == data[:16]
+        assert sum(end - start for start, end in requests) < len(data) // 2
+        assert stream.read() == data[16:]
+    member.location[0]["crc"] ^= 1
+    with pytest.raises(zipfile.BadZipFile, match="CRC"):
+        member.read_bytes()
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    with pytest.raises(ImportError, match="method 93 requires"):
+        member.read_bytes()
+
+
+def test_tar_members_share_one_prefetched_download(test_session, monkeypatch):
+    from datachain.client.s3 import ClientS3
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        for index in range(100):
+            info = tarfile.TarInfo(str(index))
+            info.size = 1
+            archive.addfile(info, io.BytesIO(bytes([index])))
+    raw = buf.getvalue()
+    parent = File(source="s3://bucket", path="archive.tar", size=len(raw))
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        members = [build_tar_member(parent, info) for info in archive]
+    downloads = []
+
+    async def download(client, file, *, callback):
+        downloads.append(file.path)
+        await asyncio.sleep(0)
+        client.cache.store_data(file, raw)
+
+    monkeypatch.setattr(ClientS3, "_put_in_cache", download)
+    checksums = (
+        dc.read_values(file=members, session=test_session)
+        .settings(cache=False)
+        .map(checksum=_checksum)
+        .to_values("checksum")
+    )
+    assert sorted(checksums) == sorted(zlib.crc32(bytes([i])) for i in range(100))
+    assert downloads == [parent.path]
+
+
+def test_http_member_range(catalog, monkeypatch):
+    from fsspec.implementations.http import HTTPFile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("sample", b"sample" * 2048)
+        archive.writestr("padding", bytes(4 * 1024**2))
+    raw = buf.getvalue()
+    parent = File(source="https://example.test", path="a.zip")
+    parent._set_stream(catalog)
+    client = catalog.get_client(parent.source)
+    monkeypatch.setattr(catalog, "get_client", lambda *a, **kw: client)
+    monkeypatch.setattr(client.fs, "info", lambda *a, **kw: {"size": len(raw)})
+    requests = []
+
+    def fetch(file, start, end):
+        requests.append((start, end))
+        return raw[start:end]
+
+    monkeypatch.setattr(HTTPFile, "_fetch_range", fetch)
+    first, _ = process_zip(parent)
+    assert sum(end - start for start, end in requests) <= len(raw) * 0.05
+    requests.clear()
+    assert first.read_bytes() == b"sample" * 2048
+    assert sum(end - start for start, end in requests) <= 2 * first.size
+
+
+@pytest.mark.parametrize("comment_length", [0, 1, 21, 22, 45, 46, 47, 65535])
+def test_empty_zip_with_comment(tmp_path, catalog, comment_length):
+    path = tmp_path / "empty.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.comment = b"x" * comment_length
+    parent = File(source=tmp_path.as_uri(), path=path.name)
+    parent._set_stream(catalog)
+    assert list(process_zip(parent)) == []
+
+
+def test_bad_crc(range_archive):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("bad", b"member content")
+    raw = buf.getvalue().replace(b"member content", b"broken content")
+    parent, _ = range_archive(raw)
+    (corrupt,) = process_zip(parent)
+    with pytest.raises(zipfile.BadZipFile, match="CRC"):
+        corrupt.read_bytes()
+
+
+def test_existing_parent_cache_used_and_preserved(range_archive, catalog):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("sample", b"indexed bytes")
+    parent, requests = range_archive(buf.getvalue())
+    catalog.cache.store_data(parent, buf.getvalue())
+    (member,) = process_zip(parent)
+    assert member.read_bytes() == b"indexed bytes"
+    assert _row_prefetch_targets([member], None) == ([], [])
+    assert list(_prefetch_inputs([[member]], prefetch=1, remove_prefetched=True)) == [
+        [member]
+    ]
+    assert parent.get_local_path() is not None
+    assert not requests
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_eocd_search_bounded_reads(valid):
+    buf = io.BytesIO()
+    if valid:
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.comment = b"x" * 65000
+    else:
+        buf.write(bytes(100000))
+    fd = Mock(wraps=buf)
+    if valid:
+        _directory_stream(fd)
+    else:
+        with pytest.raises(zipfile.BadZipFile):
+            _directory_stream(fd)
+    assert 1 <= fd.read.call_count <= 2
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_member_codecs_flags_and_trailing_bytes(range_archive, method):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("member", b"payload", method)
+        archive.comment = b"comment"
+    raw = bytearray(buf.getvalue())
+    raw[6] ^= 8
+    parent, requests = range_archive(bytes(raw) + bytes(10))
+    (member,) = process_zip(parent)
+    requests.clear()
+    assert member.read_bytes() == b"payload"
+    assert len(requests) == 1
+
+
+def test_listing_skips_links_and_unsafe_names(range_archive):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        link = zipfile.ZipInfo("link")
+        link.external_attr = stat.S_IFLNK << 16
+        archive.writestr(link, b"target")
+        for name in (
+            "../evil",
+            "sub/../evil",
+            "/absolute",
+            r"a\..\evil",
+            "./dot",
+            "a/./b",
+            "a//b",
+            "sub/ok",
+        ):
+            archive.writestr(name, b"data")
+    parent, _ = range_archive(buf.getvalue())
+    (member,) = process_zip(parent)
+    assert member.path == "logs.eval/sub/ok"
+
+
+@pytest.mark.parametrize("field", ["etag", "version", "size", "deleted", "unchanged"])
+def test_resolve_checks_indexed_parent(range_archive, catalog, monkeypatch, field):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("member", b"data")
+    parent, _ = range_archive(buf.getvalue())
+    (member,) = process_zip(parent)
+    lookup = Mock(return_value=parent.model_copy())
+    if field == "deleted":
+        lookup.side_effect = FileNotFoundError
+    elif field != "unchanged":
+        setattr(lookup.return_value, field, 0 if field == "size" else "changed")
+    monkeypatch.setattr(catalog.get_client(parent.source), "get_file_info", lookup)
+    resolved = member.resolve()
+    lookup.assert_called_once_with(parent.path, parent.version)
+    assert resolved is not member
+    if field == "unchanged":
+        assert resolved == member
+        assert resolved.read_bytes() == b"data"
+    else:
+        assert resolved.size == 0
+        assert resolved.path == member.path
+        assert not resolved.location
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_buffered_member_requests(range_archive, method):
+    data = random.Random(4).randbytes(4 * 1024**2)  # noqa: S311
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("large", data, method)
+    parent, requests = range_archive(buf.getvalue())
+    (member,) = process_zip(parent)
+    requests.clear()
+    with member.open(block_size=512 * 1024) as stream:
+        assert b"".join(iter(lambda: stream.read(65536), b"")) == data
+    assert 8 <= len(requests) <= 9
+
+
+def test_offsets_from_physical_order(range_archive, monkeypatch):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("first", b"a")
+        archive.writestr("second", b"b")
+
+    def reverse_list(archive):
+        entries = archive.filelist[::-1]
+        for entry in entries:
+            if hasattr(entry, "_end_offset"):
+                del entry._end_offset
+        return entries
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", reverse_list)
+    parent, requests = range_archive(buf.getvalue())
+    second, first = process_zip(parent)
+    requests.clear()
+    assert [second.read_bytes(), first.read_bytes()] == [b"b", b"a"]
+    assert requests[1][1] == requests[0][0]
+
+
+def test_zip_requires_seekable_http_source(catalog, monkeypatch):
+    parent = File(source="https://example.test", path="archive")
+    parent._set_stream(catalog)
+    client = catalog.get_client(parent.source)
+    monkeypatch.setattr(catalog, "get_client", lambda *a: client)
+    stream = Mock(wraps=io.BytesIO())
+    stream.seek.side_effect = ValueError("Cannot seek streaming HTTP file")
+    monkeypatch.setattr(client.fs, "open", lambda *a, **kw: stream)
+    with pytest.raises(VFileError, match="seekable archive"):
+        list(process_zip(parent))
+    stream.close.assert_called_once()
+
+
+def test_http_block_size_forwards_only_zero(catalog, monkeypatch):
+    file = File(source="https://example.test", path="archive")
+    client = catalog.get_client(file.source)
+    open_remote = Mock(return_value=io.BytesIO())
+    monkeypatch.setattr(client.fs, "open", open_remote)
+    with client.open_object(file, block_size=0):
+        pass
+    assert open_remote.call_args.kwargs == {"cache_type": "none"}
+    with client.open_object(file, block_size=512 * 1024):
+        pass
+    assert open_remote.call_args.kwargs == {"block_size": None}
+
+
+def test_resolve_after_parent_deleted(tmp_path, catalog):
+    path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("member", b"contents")
+    parent = catalog.get_client(tmp_path.as_uri()).get_file_info(path.name)
+    parent._set_stream(catalog)
+    (member,) = process_zip(parent)
+    assert member.resolve().size == len(b"contents")
+    path.unlink()
+    assert member.resolve().size == 0
+
+
+def test_eocd_signature_inside_comment(range_archive):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("member", b"value")
+        archive.comment = b"PK\x05\x06" + bytes(32)
+    parent, _ = range_archive(buf.getvalue() + b"trailer")
+    (member,) = process_zip(parent)
+    assert member.read_bytes() == b"value"
+
+
+def test_directory_larger_than_tail_window(range_archive):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for i in range(1500):
+            archive.writestr(f"sample/{i}", str(i))
+    parent, requests = range_archive(buf.getvalue())
+    members = list(process_zip(parent))
+    assert len(requests) == 2
+    assert len(members) == 1500
+    assert members[-1].read_bytes() == b"1499"
+
+
+def test_resolve_uses_supports_partial_read_for_external_vfile(
+    tmp_path, catalog, monkeypatch
+):
+    from fsspec.callbacks import Callback
+
+    class _ExternalSliceVFile(VFile):
+        supports_partial_read = True
+
+        @classmethod
+        def get_vtype(cls) -> str:
+            return "test_slice_ext"
+
+        @classmethod
+        def open(cls, file, location, block_size=None):
+            parent = cls.parent(file, location)
+            loc = location[0]
+            with parent.open(mode="rb") as stream:
+                stream.seek(loc["offset"])
+                return io.BytesIO(stream.read(loc["size"]))
+
+    monkeypatch.setitem(
+        VFileRegistry._vtype_readers,
+        _ExternalSliceVFile.get_vtype(),
+        _ExternalSliceVFile,
+    )
+
+    p = tmp_path / "data.bin"
+    p.write_bytes(b"hello slice world")
+    parent = catalog.get_client(tmp_path.as_uri()).get_file_info(p.name)
+    cb = Callback()
+    vfile = File(
+        source=parent.source,
+        path=f"{parent.path}#slice=6:11",
+        size=5,
+        location=[
+            {
+                "vtype": _ExternalSliceVFile.get_vtype(),
+                "parent": parent.model_dump_custom(),
+                "offset": 6,
+                "size": 5,
+            }
+        ],
+    )
+    vfile._set_stream(catalog, caching_enabled=True, download_cb=cb)
+
+    resolved = vfile.resolve()
+    assert resolved == vfile
+    assert resolved._caching_enabled is True
+    assert resolved._download_cb is cb
+    assert resolved.read_bytes() == b"slice"
+
+    p.unlink()
+    missing = vfile.resolve()
+    assert missing.size == 0
+    assert missing.location is None
+    assert missing._caching_enabled is True
+    assert missing._download_cb is cb
+
+
+def test_http_without_ranges_falls_back_in_process_and_open_member(
+    http_server_without_ranges, tmp_path, test_session, catalog
+):
+    # Large archive (> 65 KiB): process_zip hits non-range ValueError in EOCD/CD read.
+    big_buf = io.BytesIO()
+    with zipfile.ZipFile(big_buf, "w") as archive:
+        archive.writestr("a.txt", b"alpha")
+        archive.writestr("pad.bin", bytes(80 * 1024))
+        archive.writestr("b.txt", b"beta", zipfile.ZIP_DEFLATED)
+    (tmp_path / "big.zip").write_bytes(big_buf.getvalue())
+
+    big_parent = File(source=http_server_without_ranges, path="big.zip")
+    big_parent._set_stream(catalog)
+    a, _, b = process_zip(big_parent)
+    assert big_parent.get_local_path() is not None
+    assert a.read_bytes() == b"alpha"
+    assert b.read_bytes() == b"beta"
+
+    # Small archive (< 65 KiB): process_zip reads from offset 0, so open_zip_member
+    # hits non-range ValueError on the second member when cache is cold.
+    small_buf = io.BytesIO()
+    with zipfile.ZipFile(small_buf, "w") as archive:
+        archive.writestr("first.txt", b"one")
+        archive.writestr("second.txt", b"two", zipfile.ZIP_DEFLATED)
+    (tmp_path / "small.zip").write_bytes(small_buf.getvalue())
+
+    small_parent = File(source=http_server_without_ranges, path="small.zip")
+    small_parent._set_stream(catalog)
+    first, second = process_zip(small_parent)
+    assert small_parent.get_local_path() is None
+    assert second.read_bytes() == b"two"
+    assert small_parent.get_local_path() is not None
+    assert first.read_bytes() == b"one"
+
+    catalog.cache.remove(small_parent)
+    assert small_parent.get_local_path() is None
+    contents = (
+        dc.read_values(file=[first, second], session=test_session)
+        .settings(cache=False, prefetch=0)
+        .map(data=lambda file: file.read_bytes(), output=bytes)
+        .to_values("data")
+    )
+    assert contents == [b"one", b"two"]
+    assert small_parent.get_local_path() is None
+
+
+def test_http_range_value_error_wraps_in_vfile_error_when_unreadable(
+    catalog, monkeypatch
+):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("first", b"one")
+        archive.writestr("second", b"two")
+    raw = buf.getvalue()
+
+    parent = File(source="https://example.test", path="archive.zip", size=len(raw))
+    parent._set_stream(catalog)
+    client = catalog.get_client(parent.source)
+    monkeypatch.setattr(catalog, "get_client", lambda *a: client)
+
+    class _NoRangeStream(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            raise ValueError("The HTTP server doesn't appear to support range requests")
+
+    monkeypatch.setattr(client.fs, "open", lambda *a, **kw: io.BytesIO(raw))
+    _, member = process_zip(parent)
+
+    monkeypatch.setattr(client.fs, "open", lambda *a, **kw: _NoRangeStream(raw))
+    monkeypatch.setattr(
+        client,
+        "download",
+        Mock(side_effect=OSError("network unreachable")),
+    )
+
+    with pytest.raises(VFileError, match="without range support"):
+        list(process_zip(parent))
+
+    with pytest.raises(VFileError, match="without range support"):
+        member.read_bytes()
