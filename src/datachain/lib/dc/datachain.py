@@ -57,8 +57,6 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
-    union_layout,
-    unwrap_optional,
 )
 from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
 from datachain.lib.file import ExportPlacement as FileExportPlacement
@@ -97,8 +95,6 @@ from datachain.query.dataset import (
     DatasetQuery,
     PartitionByType,
     RegenerateSystemColumns,
-    UnionSchemaMismatchError,
-    _added_file_column_expr,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import path as pathfunc
@@ -2600,188 +2596,27 @@ class DataChain:
         )
         return self._evolve(query=query, signal_schema=merged), renames
 
-    def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
-        """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
-        ``Optional[T]`` side, so the result schema doesn't claim ``T`` while the
-        rows hold ``None``. The plain side gets nullable leaves and, for an
-        ``Optional[DataModel]``, a ``present`` ``_type_tag``.
-        """
-        from datachain.lib.signal_schema import SignalSchema
-
-        lvals = self.signals_schema.values
-        rvals = other.signals_schema.values
-        names = set(lvals) - {"sys"}  # a union's own result has no sys
-        if names != set(rvals) - {"sys"}:
-            return self, other  # genuinely different signals -> let union error
-
-        lprom, rprom = dict(lvals), dict(rvals)
-        left_add: dict[str, Any] = {}
-        right_add: dict[str, Any] = {}
-        sentinel_field = TYPE_TAG_FIELD
-
-        def _present_sentinel(arm: Any) -> Any:
-            # the active arm's selector name; nullable to match the _type_tag column
-            col = literal(arm_selector(arm))
-            col.type = SQLType.as_nullable(python_to_sql(str))
-            return col
-
-        def _nullable_leaf_casts(name: str, promoted: dict[str, Any]) -> dict[str, Any]:
-            # Re-cast leaves to nullable so the UNION keeps NULLs on CH (not 0/"").
-            casts: dict[str, Any] = {}
-            sub = SignalSchema({name: promoted[name]})
-            cols = cast(
-                "list[Column]",
-                sub.db_signals(as_columns=True, include_sentinels=False),
-            )
-            for col in cols:
-                ref = Column(col.name)
-                ref.type = col.type
-                casts[col.name] = ref
-            return casts
-
-        def _promote(
-            name: str, inner: Any, prom: dict[str, Any], add: dict[str, Any]
-        ) -> None:
-            prom[name] = inner | None
-            add.update(_nullable_leaf_casts(name, prom))
-            if ModelStore.is_pydantic(inner):
-                add[f"{name}{DEFAULT_DELIMITER}{sentinel_field}"] = _present_sentinel(
-                    inner
-                )
-
-        for name in names:
-            l_inner, l_opt = unwrap_optional(lvals[name])
-            r_inner, r_opt = unwrap_optional(rvals[name])
-            if l_inner != r_inner or l_opt == r_opt:
-                continue
-            if not l_opt:
-                _promote(name, l_inner, lprom, left_add)
-            if not r_opt:
-                _promote(name, r_inner, rprom, right_add)
-
-        left, right = self, other
-        if left_add:
-            schema = SignalSchema(lprom)
-            left = self._evolve(
-                query=self._query.mutate(new_schema=schema, **left_add),
-                signal_schema=schema,
-            )
-        if right_add:
-            schema = SignalSchema(rprom)
-            right = other._evolve(
-                query=other._query.mutate(new_schema=schema, **right_add),
-                signal_schema=schema,
-            )
-        return left, right
-
-    def _align_added_file_columns_for_union(
-        self, other: "Self"
-    ) -> tuple["Self", "Self"]:
-        """Synthesize missing ``File._ADDED_COLUMNS`` on a narrower ``FilePartial``."""
-
-        def _widen(narrow: "Self", wide: "Self") -> "Self":
-            n_schema = narrow.signals_schema.clone_without_sys_signals()
-            w_schema = wide.signals_schema.clone_without_sys_signals()
-            by_root: dict[str, list[Any]] = {}
-            for info in w_schema.added_file_columns():
-                by_root.setdefault(info.path[0], []).append(info)
-            if not by_root:
-                return narrow
-            n_db = set(cast("list[str]", n_schema.db_signals()))
-            to_add: dict[str, Any] = {}
-            new_values = dict(n_schema.values)
-            for root, infos in by_root.items():
-                if root not in n_schema.values or root not in w_schema.values:
-                    continue
-                w_inner, _ = unwrap_optional(w_schema.values[root])
-                _, n_opt = unwrap_optional(n_schema.values[root])
-                widened_type = (w_inner | None) if n_opt else w_inner
-                n_cols = set(
-                    cast(
-                        "list[str]",
-                        SignalSchema({root: n_schema.values[root]}).db_signals(),
-                    )
-                )
-                w_cols = set(
-                    cast("list[str]", SignalSchema({root: widened_type}).db_signals())
-                )
-                missing = w_cols - n_cols
-                if not missing or not (n_cols <= w_cols):
-                    continue
-                added_map = {DEFAULT_DELIMITER.join(i.path): i for i in infos}
-                if not (missing <= added_map.keys()):
-                    continue
-                root_add: dict[str, Any] = {}
-                valid = True
-                for db_name in missing:
-                    info = added_map[db_name]
-                    parent_path = info.path[:-1]
-                    parent_prefix = (
-                        DEFAULT_DELIMITER.join(parent_path) + DEFAULT_DELIMITER
-                    )
-                    owner = n_schema.file_owner(parent_path, info.field)
-                    if (
-                        owner is None
-                        or getattr(owner, "_partial_fingerprint", None) is None
-                        or info.field in getattr(owner, "_excluded_file_fields", ())
-                        or not any(c.startswith(parent_prefix) for c in n_db)
-                    ):
-                        valid = False
-                        break
-                    presence = n_schema.presence_for_path(parent_path)
-                    root_add[db_name] = _added_file_column_expr(info.field, presence)
-                if valid and root_add:
-                    to_add.update(root_add)
-                    new_values[root] = widened_type
-            if not to_add:
-                return narrow
-            schema = SignalSchema(new_values)
-            return narrow._evolve(
-                query=narrow._query.mutate(new_schema=schema, **to_add),
-                signal_schema=schema,
-            )
-
-        return _widen(self, other), _widen(other, self)
-
     @delta_disabled
     def union(self, other: "Self") -> "Self":
         """Return the set union of the two datasets.
 
         Parameters:
             other: chain whose rows will be added to `self`.
-        """
-        left, right = self._align_added_file_columns_for_union(other)
-        left, right = left._align_optional_for_union(right)
-        self_schema = left.signals_schema
-        other_schema = right.signals_schema
-        # report a union-vs-other mismatch by signal name, not leaked arm columns
-        lv, rv = self_schema.values, other_schema.values
-        for name in set(lv) & set(rv):
-            if lv[name] != rv[name] and (
-                union_layout(lv[name]) is not None or union_layout(rv[name]) is not None
-            ):
-                raise DataChainColumnError(
-                    name,
-                    f"cannot union a '{SignalSchema._type_to_str(lv[name])}' signal "
-                    f"with a '{SignalSchema._type_to_str(rv[name])}' signal; align "
-                    "the column types before union()",
-                )
-        missing_left, missing_right = self_schema.compare_signals(other_schema)
-        # collapse a union's arm-slot leaves back to the signal name
-        missing_left = {self_schema.multiarm_union_root(c) or c for c in missing_left}
-        missing_right = {
-            other_schema.multiarm_union_root(c) or c for c in missing_right
-        }
-        if missing_left or missing_right:
-            raise UnionSchemaMismatchError.from_column_sets(
-                missing_left,
-                missing_right,
-            )
 
+        Note:
+            Compatible schemas are widened automatically (additive `Optional`
+            fields are filled with `None`, and `T` with `T | None` widens to
+            `T | None`). Incompatible schemas raise `UnionSchemaMismatchError`.
+        """
+        from .schema_widening import _UnionSchemaWidener
+
+        left, right = _UnionSchemaWidener(
+            self.session.catalog.warehouse.db.dialect
+        ).align(self, other)
         # Evolve, don't mutate `left` in place — it may be the caller's own chain.
         return left._evolve(
             query=left._query.union(right._query),
-            signal_schema=self_schema.clone_without_sys_signals(),
+            signal_schema=left.signals_schema.clone_without_sys_signals(),
         )
 
     @delta_disabled

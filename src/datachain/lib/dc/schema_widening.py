@@ -1,0 +1,812 @@
+import hashlib
+import re
+import types
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
+
+import sqlalchemy
+from pydantic.fields import FieldInfo
+
+from datachain import json
+from datachain.func import literal
+from datachain.lib.convert.python_to_sql import python_to_sql
+from datachain.lib.data_model import (
+    TYPE_TAG_FIELD,
+    DataModel,
+    arm_selector,
+    is_mapping_annotation,
+    is_sequence_annotation,
+    union_layout,
+    unwrap_optional,
+)
+from datachain.lib.file import File
+from datachain.lib.model_store import ModelStore
+from datachain.lib.signal_schema import (
+    SignalSchema,
+    SignalSchemaError,
+    create_feature_model,
+)
+from datachain.lib.utils import DataChainColumnError
+from datachain.query.dataset import UnionSchemaMismatchError, _added_file_column_expr
+from datachain.query.schema import DEFAULT_DELIMITER, Column
+from datachain.sql.types import SQLType
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
+    from .datachain import DataChain
+
+T = TypeVar("T", bound="DataChain")
+
+
+@dataclass
+class _Side:
+    add: dict[str, Any] = field(default_factory=dict)
+
+
+_NO_WIDENED_MATCH = object()
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _inherited_added(model: "type[BaseModel]") -> set[str]:
+    if not issubclass(model, File):
+        return set()
+    return {
+        f
+        for f in File._ADDED_COLUMNS
+        if f in model.model_fields and model._inherits_added_field(f)
+    }
+
+
+def _default_fp(default: Any) -> tuple[Any, ...]:
+    if default is ...:
+        return ("required",)
+    if isinstance(default, FieldInfo):
+        if default.is_required():
+            return ("required",)
+        if (factory := default.default_factory) is not None:
+            qual = getattr(factory, "__qualname__", repr(factory))
+            mod = getattr(factory, "__module__", "")
+            return (
+                ("factory", mod, qual, id(factory))
+                if "<lambda>" in qual
+                else ("factory", mod, qual)
+            )
+        val = default.default
+    else:
+        val = default
+    return ("default", type(val).__qualname__, repr(val))
+
+
+def _collect_models(
+    anno: Any,
+    out: "dict[str, type[BaseModel]]",
+    _seen: set[int] | None = None,
+) -> bool:
+    """Populate `out` with all nested models; return False on internal name conflict."""
+    inner, _ = unwrap_optional(anno)
+    if (m := ModelStore.to_pydantic(inner)) is not None:
+        seen = set() if _seen is None else _seen
+        if id(m) in seen:
+            return True
+        seen.add(id(m))
+        mname = ModelStore.get_name(m)
+        if mname in out and not _same_type(out[mname], m):
+            return False
+        out[mname] = m
+        return all(
+            _collect_models(fi.annotation, out, seen) for fi in m.model_fields.values()
+        )
+    if get_origin(anno) is not None:
+        return all(_collect_models(arg, out, _seen) for arg in get_args(anno))
+    return True
+
+
+def _literal_args(anno: Any) -> tuple[Any, ...] | None:
+    while get_origin(anno) is Annotated:
+        anno = get_args(anno)[0]
+    if get_origin(anno) is Literal:
+        return get_args(anno)
+    return None
+
+
+def _same_origin_type(
+    t1: Any, t2: Any, o1: Any, o2: Any, seen: set[tuple[int, int]] | None
+) -> bool:
+    if o1 is Literal and o2 is Literal:
+        return {(type(v), v) for v in get_args(t1)} == {
+            (type(v), v) for v in get_args(t2)
+        }
+    if o1 in (Union, types.UnionType) and o2 in (Union, types.UnionType):
+        a1, a2 = list(get_args(t1)), list(get_args(t2))
+        if len(a1) != len(a2):
+            return False
+        remaining = list(a2)
+        for x in a1:
+            idx = next(
+                (i for i, y in enumerate(remaining) if _same_type(x, y, seen)), None
+            )
+            if idx is None:
+                return False
+            remaining.pop(idx)
+        return True
+    if o1 != o2:
+        return False
+    args1, args2 = get_args(t1), get_args(t2)
+    return len(args1) == len(args2) and all(
+        _same_type(x, y, seen) for x, y in zip(args1, args2, strict=True)
+    )
+
+
+def _same_type(t1: Any, t2: Any, _seen: set[tuple[int, int]] | None = None) -> bool:
+    """Compare two annotations structurally across containers, unions, and models."""
+    if t1 == t2:
+        return True
+    while get_origin(t1) is Annotated:
+        t1 = get_args(t1)[0]
+    while get_origin(t2) is Annotated:
+        t2 = get_args(t2)[0]
+    o1, o2 = get_origin(t1), get_origin(t2)
+    if o1 is not None or o2 is not None:
+        return _same_origin_type(t1, t2, o1, o2, _seen)
+    m1, m2 = ModelStore.to_pydantic(t1), ModelStore.to_pydantic(t2)
+    if m1 is None or m2 is None:
+        return False
+    pair = (id(m1), id(m2))
+    seen = set() if _seen is None else _seen
+    if pair in seen:
+        return True
+    seen.add(pair)
+    try:
+        return (
+            ModelStore.get_name(m1) == ModelStore.get_name(m2)
+            and m1.model_fields.keys() == m2.model_fields.keys()
+            and set(getattr(m1, "_hidden_fields", ()))
+            == set(getattr(m2, "_hidden_fields", ()))
+            and set(getattr(m1, "_excluded_file_fields", ()))
+            == set(getattr(m2, "_excluded_file_fields", ()))
+            and _inherited_added(m1) == _inherited_added(m2)
+            and all(
+                _same_type(
+                    m1.model_fields[k].annotation,
+                    m2.model_fields[k].annotation,
+                    seen,
+                )
+                for k in m1.model_fields
+            )
+        )
+    finally:
+        seen.discard(pair)
+
+
+def _type_fp(t: Any) -> Any:
+    while get_origin(t) is Annotated:
+        t = get_args(t)[0]
+    origin = get_origin(t)
+    if origin is Literal:
+        return [
+            "Literal",
+            sorted([type(v).__qualname__, repr(v)] for v in get_args(t)),
+        ]
+    if origin in (Union, types.UnionType):
+        return ["Union", sorted((_type_fp(a) for a in get_args(t)), key=repr)]
+    if origin is not None:
+        return [
+            getattr(origin, "__qualname__", repr(origin)),
+            [_type_fp(a) for a in get_args(t)],
+        ]
+    if (m := ModelStore.to_pydantic(t)) is not None:
+        return [
+            "Model",
+            ModelStore.get_name(m),
+            sorted([k, _type_fp(fi.annotation)] for k, fi in m.model_fields.items()),
+            sorted(getattr(m, "_hidden_fields", ())),
+            sorted(getattr(m, "_excluded_file_fields", ())),
+        ]
+    return getattr(t, "__qualname__", repr(t))
+
+
+def _widened_model_fingerprint(
+    field_defs: Mapping[str, tuple[Any, Any]],
+    hidden_fields: Sequence[str],
+    *,
+    base: type | None = None,
+    excluded_added_fields: Sequence[str] = (),
+) -> str:
+    payload: dict[str, Any] = {
+        "fields": [
+            {"name": k, "fp": _type_fp(anno), "default": list(_default_fp(default))}
+            for k, (anno, default) in sorted(field_defs.items())
+        ],
+        "hidden": sorted(set(hidden_fields)),
+    }
+    if excluded_added_fields:
+        payload["excluded"] = sorted(set(excluded_added_fields))
+    if base is not None and base is not DataModel:
+        payload["base"] = [ModelStore.get_name(base), ModelStore.get_module(base)]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=repr).encode()
+    ).hexdigest()
+
+
+def _widen_non_model_inner(l_inner: Any, r_inner: Any) -> Any:
+    """Widen compatible non-model inner types (str Literals)."""
+    l_lit, r_lit = _literal_args(l_inner), _literal_args(r_inner)
+    if (
+        l_lit is not None
+        and r_lit is not None
+        and all(isinstance(v, str) for v in (*l_lit, *r_lit))
+    ):
+        return Literal[tuple(dict.fromkeys((*l_lit, *r_lit)))]
+    if (
+        l_lit is not None and r_inner is str and all(isinstance(v, str) for v in l_lit)
+    ) or (
+        r_lit is not None and l_inner is str and all(isinstance(v, str) for v in r_lit)
+    ):
+        return str
+    return _NO_WIDENED_MATCH
+
+
+class _UnionSchemaWidener:
+    """Align compatible schemas for ``union()`` and ``delta`` by promoting ``T`` to
+    ``Optional[T]`` and projecting typed SQL ``NULL``s for additive ``Optional``
+    top-level signals and nested ``DataModel`` fields.
+    """
+
+    def __init__(
+        self,
+        dialect: Any,
+        *,
+        in_collection: bool = False,
+        used_models: "dict[str, type[BaseModel]] | None" = None,
+    ) -> None:
+        self.dialect = dialect
+        self.sides: tuple[_Side, _Side] = (_Side(), _Side())
+        self._in_collection = in_collection
+        self._used_models: dict[str, type[BaseModel]] = (
+            {} if used_models is None else used_models
+        )
+        self._schemas: tuple[SignalSchema, SignalSchema] | None = None
+        self._db_cols: tuple[set[str], set[str]] = (set(), set())
+
+    def _models_conflict(self, candidate: "type[BaseModel]") -> bool:
+        cand_models: dict[str, type[BaseModel]] = {}
+        if not _collect_models(candidate, cand_models):
+            return True
+        return any(
+            name in self._used_models and not _same_type(self._used_models[name], m)
+            for name, m in cand_models.items()
+        )
+
+    def _record_models(self, anno: Any) -> None:
+        _collect_models(anno, self._used_models)
+
+    def _can_synthesize_added_file_col(
+        self,
+        side_idx: int,
+        path: tuple[str, ...],
+        field_name: str,
+    ) -> bool:
+        if (
+            self._in_collection
+            or self._schemas is None
+            or field_name not in File._ADDED_COLUMNS
+        ):
+            return False
+        wide_owner = self._schemas[1 - side_idx].file_owner(path, field_name)
+        narrow_owner = self._schemas[side_idx].file_owner(path, field_name)
+        if (
+            wide_owner is None
+            or narrow_owner is None
+            or getattr(narrow_owner, "_partial_fingerprint", None) is None
+            or field_name in getattr(narrow_owner, "_excluded_file_fields", ())
+        ):
+            return False
+        parent_prefix = DEFAULT_DELIMITER.join(path) + DEFAULT_DELIMITER
+        return any(c.startswith(parent_prefix) for c in self._db_cols[side_idx])
+
+    def _typed_null_expr(self, col: Column) -> Any:
+        col_type = col.type
+        if (
+            isinstance(col_type, SQLType)
+            and not getattr(col_type, "dc_nullable", False)
+            and self.dialect.name != "sqlite"
+        ):
+            return sqlalchemy.literal(
+                col_type.default_value(self.dialect), type_=col_type
+            )
+        return sqlalchemy.cast(sqlalchemy.null(), col_type)
+
+    @staticmethod
+    def _leaf_cols(
+        path: tuple[str, ...],
+        name: str,
+        typ: Any,
+        *,
+        include_sentinels: bool,
+    ) -> list[tuple[str, Column]]:
+        cols = cast(
+            "list[Column]",
+            SignalSchema({name: typ}).db_signals(
+                as_columns=True, include_sentinels=include_sentinels
+            ),
+        )
+        db_prefix = f"{DEFAULT_DELIMITER.join(path)}{DEFAULT_DELIMITER}" if path else ""
+        return [(f"{db_prefix}{c.name}", c) for c in cols]
+
+    def _project_nulls(
+        self, side: _Side, path: tuple[str, ...], name: str, typ: Any
+    ) -> None:
+        for db_name, col in self._leaf_cols(path, name, typ, include_sentinels=True):
+            side.add[db_name] = self._typed_null_expr(col)
+
+    def _promote_optional(
+        self,
+        side: _Side,
+        path: tuple[str, ...],
+        name: str,
+        inner: Any,
+        guard: str | None,
+    ) -> None:
+        for db_name, col in self._leaf_cols(
+            path, name, inner | None, include_sentinels=False
+        ):
+            if db_name not in side.add:
+                ref = Column(db_name)
+                ref.type = col.type
+                side.add[db_name] = ref
+        if ModelStore.is_pydantic(inner):
+            tag_lit = literal(arm_selector(inner))
+            tag: Any = (
+                sqlalchemy.case(
+                    (Column(guard).is_not(None), tag_lit), else_=sqlalchemy.null()
+                )
+                if guard is not None
+                else tag_lit
+            )
+            tag.type = SQLType.as_nullable(python_to_sql(str))
+            tag_name = DEFAULT_DELIMITER.join((*path, name, TYPE_TAG_FIELD))
+            side.add[tag_name] = tag
+
+    @staticmethod
+    def _model_matches(
+        model: "type[BaseModel]",
+        fields: dict[str, Any],
+        hidden: list[str],
+        *,
+        base: "type[BaseModel] | None" = None,
+        excluded: Sequence[str] = (),
+        expected_inherited: set[str] | None = None,
+        must_default_none: Sequence[str] = (),
+        expected_defaults: Mapping[str, tuple[Any, Any]] | None = None,
+    ) -> bool:
+        return (
+            (base is None or issubclass(model, base))
+            and model.model_fields.keys() == fields.keys()
+            and set(getattr(model, "_hidden_fields", [])) == set(hidden)
+            and set(getattr(model, "_excluded_file_fields", ())) == set(excluded)
+            and (
+                expected_inherited is None
+                or _inherited_added(model) == expected_inherited
+            )
+            and all(
+                _same_type(model.model_fields[k].annotation, v)
+                for k, v in fields.items()
+            )
+            and all(
+                not model.model_fields[k].is_required()
+                and model.model_fields[k].default is None
+                and model.model_fields[k].default_factory is None
+                for k in must_default_none
+            )
+            and (
+                expected_defaults is None
+                or all(
+                    _default_fp(model.model_fields[k]) == _default_fp(default)
+                    for k, (_, default) in expected_defaults.items()
+                )
+            )
+        )
+
+    @staticmethod
+    def _common_widened_base(
+        l_model: "type[BaseModel]",
+        r_model: "type[BaseModel]",
+        widened: dict[str, Any],
+    ) -> "type[BaseModel] | None":
+        r_mro = set(r_model.__mro__)
+        return next(
+            (
+                cls
+                for cls in l_model.__mro__
+                if cls is not DataModel
+                and issubclass(cls, DataModel)
+                and cls in r_mro
+                and cls.model_fields.keys() <= widened.keys()
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _shared_field_def(w_type: Any, l_fi: Any, r_fi: Any) -> tuple[Any, Any]:
+        if l_fi.is_required() and r_fi.is_required():
+            return (w_type, ...)
+        if unwrap_optional(w_type)[1]:
+            return (w_type, None)
+        return (w_type, l_fi if not l_fi.is_required() else r_fi)
+
+    def _merge_fields(
+        self,
+        path: tuple[str, ...],
+        l_map: dict[str, Any],
+        r_map: dict[str, Any],
+        guards: tuple[str | None, str | None],
+    ) -> dict[str, Any]:
+        synth_l = {
+            k
+            for k in r_map
+            if k not in l_map and self._can_synthesize_added_file_col(0, path, k)
+        }
+        synth_r = {
+            k
+            for k in l_map
+            if k not in r_map and self._can_synthesize_added_file_col(1, path, k)
+        }
+        missing_r = {
+            k
+            for k, v in l_map.items()
+            if k not in r_map and k not in synth_r and not unwrap_optional(v)[1]
+        }
+        missing_l = {
+            k
+            for k, v in r_map.items()
+            if k not in l_map and k not in synth_l and not unwrap_optional(v)[1]
+        }
+        if missing_r or missing_l:
+            prefix = f"{'.'.join(path)}." if path else ""
+            raise UnionSchemaMismatchError.from_column_sets(
+                {f"{prefix}{k}" for k in missing_r},
+                {f"{prefix}{k}" for k in missing_l},
+            )
+
+        widened: dict[str, Any] = {}
+        for name in dict.fromkeys([*l_map, *r_map]):
+            if name in l_map and name in r_map:
+                widened[name] = self._widen_types(
+                    path, name, l_map[name], r_map[name], guards
+                )
+            elif name in r_map:
+                if name in synth_l:
+                    assert self._schemas is not None
+                    db_name = DEFAULT_DELIMITER.join((*path, name))
+                    presence = self._schemas[0].presence_for_path(path)
+                    self.sides[0].add[db_name] = _added_file_column_expr(name, presence)
+                else:
+                    self._project_nulls(self.sides[0], path, name, r_map[name])
+                widened[name] = r_map[name]
+            else:
+                if name in synth_r:
+                    assert self._schemas is not None
+                    db_name = DEFAULT_DELIMITER.join((*path, name))
+                    presence = self._schemas[1].presence_for_path(path)
+                    self.sides[1].add[db_name] = _added_file_column_expr(name, presence)
+                else:
+                    self._project_nulls(self.sides[1], path, name, l_map[name])
+                widened[name] = l_map[name]
+        return widened
+
+    def _widen_models(
+        self,
+        path: tuple[str, ...],
+        l_model: "type[BaseModel]",
+        r_model: "type[BaseModel]",
+        guards: tuple[str | None, str | None],
+    ) -> "type[BaseModel]":
+        l_fields, r_fields = l_model.model_fields, r_model.model_fields
+        if issubclass(l_model, File) and issubclass(r_model, File):
+            for added_field in File._ADDED_COLUMNS:
+                if (
+                    added_field in l_fields
+                    and added_field in r_fields
+                    and l_model._inherits_added_field(added_field)
+                    != r_model._inherits_added_field(added_field)
+                ):
+                    col_path = ".".join((*path, added_field))
+                    raise UnionSchemaMismatchError(
+                        f"Cannot perform union. Incompatible File field ownership for "
+                        f"'{col_path}'"
+                    )
+
+        widened = self._merge_fields(
+            path,
+            {k: fi.annotation for k, fi in l_fields.items()},
+            {k: fi.annotation for k, fi in r_fields.items()},
+            guards,
+        )
+        hidden = list(
+            dict.fromkeys(
+                [
+                    *getattr(l_model, "_hidden_fields", []),
+                    *getattr(r_model, "_hidden_fields", []),
+                ]
+            )
+        )
+        excluded = sorted(
+            set(getattr(l_model, "_excluded_file_fields", ()))
+            | set(getattr(r_model, "_excluded_file_fields", ()))
+        )
+        expected_inherited = {
+            f
+            for f in File._ADDED_COLUMNS
+            if f in widened
+            and (
+                (
+                    f in l_fields
+                    and issubclass(l_model, File)
+                    and l_model._inherits_added_field(f)
+                )
+                or (
+                    f in r_fields
+                    and issubclass(r_model, File)
+                    and r_model._inherits_added_field(f)
+                )
+            )
+        }
+        one_sided = (
+            tuple(l_fields.keys() ^ r_fields.keys()) if self._in_collection else ()
+        )
+        for candidate in (l_model, r_model):
+            if self._model_matches(
+                candidate,
+                widened,
+                hidden,
+                excluded=excluded,
+                expected_inherited=expected_inherited,
+                must_default_none=one_sided,
+            ) and not self._models_conflict(candidate):
+                self._record_models(candidate)
+                return candidate
+
+        field_defs = {
+            k: (
+                self._shared_field_def(v, l_fields[k], r_fields[k])
+                if k in l_fields and k in r_fields
+                else (v, None)
+            )
+            for k, v in widened.items()
+        }
+        base = self._common_widened_base(l_model, r_model, widened)
+        if base is not None and issubclass(base, File):
+            for added_field in expected_inherited:
+                if added_field in field_defs and added_field in base.model_fields:
+                    del field_defs[added_field]
+
+        base_name, _ = ModelStore.parse_name_version(ModelStore.get_name(l_model))
+        base_name = re.sub(r"Widened_[0-9a-f]{10}$", "", base_name) or base_name
+        fp = _widened_model_fingerprint(
+            field_defs, hidden, base=base, excluded_added_fields=excluded
+        )
+        widened_base_name = f"{base_name}Widened_{fp[:10]}"
+        version = 1
+        existing = ModelStore.get(widened_base_name, version)
+        if existing is not None:
+            if self._model_matches(
+                existing,
+                widened,
+                hidden,
+                base=base,
+                excluded=excluded,
+                expected_inherited=expected_inherited,
+                must_default_none=one_sided,
+                expected_defaults=field_defs,
+            ):
+                self._record_models(existing)
+                return existing
+            raise SignalSchemaError(
+                f"widened model name collision '{widened_base_name}@v{version}' "
+                "with a different shape"
+            )
+        created = create_feature_model(
+            f"{widened_base_name}@v{version}",
+            field_defs,
+            base=base,
+            hidden_fields=hidden,
+            excluded_added_fields=excluded or None,
+            module=ModelStore.get_module(l_model),
+        )
+        self._record_models(created)
+        return created
+
+    def _widen_collection(
+        self,
+        path: tuple[str, ...],
+        name: str,
+        l_inner: Any,
+        r_inner: Any,
+    ) -> Any:
+        origin = get_origin(l_inner)
+        l_args, r_args = get_args(l_inner), get_args(r_inner)
+        if (
+            origin is None
+            or origin is not get_origin(r_inner)
+            or origin not in (list, dict, Sequence, Mapping)
+            or not l_args
+            or not r_args
+        ):
+            return _NO_WIDENED_MATCH
+
+        type_only = _UnionSchemaWidener(
+            self.dialect, in_collection=True, used_models=self._used_models
+        )
+        try:
+            if is_mapping_annotation(l_inner) and len(l_args) == 2 and len(r_args) == 2:
+                w_key = type_only._widen_types(
+                    path, name, l_args[0], r_args[0], (None, None)
+                )
+                l_vi, _ = unwrap_optional(l_args[1])
+                r_vi, _ = unwrap_optional(r_args[1])
+                if (l_vi is Any and not ModelStore.is_pydantic(r_vi)) or (
+                    r_vi is Any and not ModelStore.is_pydantic(l_vi)
+                ):
+                    w_val: Any = Any
+                else:
+                    w_val = type_only._widen_types(
+                        path, name, l_args[1], r_args[1], (None, None)
+                    )
+                return origin[w_key, w_val]
+            if (
+                is_sequence_annotation(l_inner)
+                and len(l_args) == 1
+                and len(r_args) == 1
+            ):
+                w_elem = type_only._widen_types(
+                    path, name, l_args[0], r_args[0], (None, None)
+                )
+                return origin[w_elem]
+        except DataChainColumnError:
+            return _NO_WIDENED_MATCH
+        return _NO_WIDENED_MATCH
+
+    def _widen_types(
+        self,
+        path: tuple[str, ...],
+        name: str,
+        l_type: Any,
+        r_type: Any,
+        guards: tuple[str | None, str | None],
+    ) -> Any:
+        if _same_type(l_type, r_type):
+            return l_type
+
+        l_layout, r_layout = union_layout(l_type), union_layout(r_type)
+        l_inner, l_opt = unwrap_optional(l_type)
+        r_inner, r_opt = unwrap_optional(r_type)
+        multi_arm = (l_layout is not None and l_layout.use_slots) or (
+            r_layout is not None and r_layout.use_slots
+        )
+
+        if not multi_arm and _same_type(l_inner, r_inner):
+            merged_inner: Any = l_inner
+        elif (
+            not multi_arm
+            and (widened_scalar := _widen_non_model_inner(l_inner, r_inner))
+            is not _NO_WIDENED_MATCH
+        ):
+            merged_inner = widened_scalar
+        elif (
+            not multi_arm
+            and ModelStore.is_pydantic(l_inner)
+            and ModelStore.is_pydantic(r_inner)
+        ):
+            child_path = (*path, name)
+            tag = DEFAULT_DELIMITER.join((*child_path, TYPE_TAG_FIELD))
+            merged_inner = self._widen_models(
+                child_path,
+                l_inner,
+                r_inner,
+                (tag if l_opt else guards[0], tag if r_opt else guards[1]),
+            )
+        elif (
+            not multi_arm
+            and (widened_coll := self._widen_collection(path, name, l_inner, r_inner))
+            is not _NO_WIDENED_MATCH
+        ):
+            merged_inner = widened_coll
+        else:
+            l_str = SignalSchema._type_to_str(l_type, register_pydantic=False)
+            r_str = SignalSchema._type_to_str(r_type, register_pydantic=False)
+            if not path and (l_layout is not None or r_layout is not None):
+                raise DataChainColumnError(
+                    name,
+                    f"cannot union a '{l_str}' signal with a '{r_str}' signal; "
+                    "align the column types before union()",
+                )
+            col_path = ".".join((*path, name))
+            raise UnionSchemaMismatchError(
+                f"Cannot perform union. Incompatible column types for "
+                f"'{col_path}' ({l_str} vs {r_str})"
+            )
+
+        if l_opt or r_opt:
+            for side, opt, orig_inner, guard in (
+                (self.sides[0], l_opt, l_inner, guards[0]),
+                (self.sides[1], r_opt, r_inner, guards[1]),
+            ):
+                if not opt:
+                    self._promote_optional(side, path, name, merged_inner, guard)
+                elif ModelStore.is_pydantic(merged_inner) and (
+                    arm_selector(orig_inner) != arm_selector(merged_inner)
+                ):
+                    tag_name = DEFAULT_DELIMITER.join((*path, name, TYPE_TAG_FIELD))
+                    tag_expr: Any = sqlalchemy.case(
+                        (
+                            Column(tag_name).is_not(None),
+                            literal(arm_selector(merged_inner)),
+                        ),
+                        else_=sqlalchemy.null(),
+                    )
+                    tag_expr.type = SQLType.as_nullable(python_to_sql(str))
+                    side.add[tag_name] = tag_expr
+            return merged_inner | None
+        return merged_inner
+
+    def align(self, left: "T", right: "T") -> "tuple[T, T]":
+        lvals = left.signals_schema.values
+        rvals = right.signals_schema.values
+        l_schema = left.signals_schema.clone_without_sys_signals()
+        r_schema = right.signals_schema.clone_without_sys_signals()
+        self._schemas = (l_schema, r_schema)
+        self._db_cols = (
+            set(cast("list[str]", l_schema.db_signals())),
+            set(cast("list[str]", r_schema.db_signals())),
+        )
+        l_map = {k: v for k, v in lvals.items() if k != "sys"}
+        r_map = {k: v for k, v in rvals.items() if k != "sys"}
+        for k, v in l_map.items():
+            if k in r_map and _same_type(v, r_map[k]):
+                self._record_models(v)
+        widened = self._merge_fields((), l_map, r_map, (None, None))
+        names = SignalSchema(widened).db_signals(include_sentinels=True)
+        dupes = [
+            n
+            for n, c in Counter(n.translate(_ASCII_LOWER) for n in names).items()
+            if c > 1
+        ]
+        if dupes:
+            raise UnionSchemaMismatchError(
+                f"Cannot perform union. Conflicting physical SQL column(s): "
+                f"{', '.join(sorted(dupes))}"
+            )
+
+        res: list[T] = []
+        for chain, vals, side in (
+            (left, lvals, self.sides[0]),
+            (right, rvals, self.sides[1]),
+        ):
+            changed = bool(side.add) or any(
+                vals.get(k) is not v for k, v in widened.items()
+            )
+            if changed:
+                schema = SignalSchema(
+                    ({"sys": vals["sys"]} if "sys" in vals else {}) | widened
+                )
+                chain = chain._evolve(
+                    query=chain._query.mutate(*side.add.items(), new_schema=schema)
+                    if side.add
+                    else chain._query,
+                    signal_schema=schema,
+                )
+            res.append(chain)
+        return res[0], res[1]
