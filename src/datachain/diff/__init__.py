@@ -32,6 +32,11 @@ def _differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
     return sa.func.coalesce(left != right, left.is_(None) != right.is_(None))
 
 
+def _md5_differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
+    both = sa.func.coalesce(sa.and_(left != "", right != ""), sa.false())
+    return sa.and_(both, _differs(left, right))
+
+
 def _check_status_col(name: str | None, schema: SignalSchema) -> None:
     if name and (
         "." in name
@@ -175,6 +180,7 @@ def _compare(  # noqa: C901
     left.signals_schema.reject_union_keys("diff", *on)
     right.signals_schema.reject_union_keys("diff", *(right_on or on))
 
+    default_compare = not compare
     if compare:
         compare, right_compare = _pair_leaves(
             schema, right_schema, compare, right_compare or compare
@@ -206,11 +212,28 @@ def _compare(  # noqa: C901
     def right_column(name: str) -> Column:
         return C(renames[name])
 
+    default_md5_cols = (
+        {
+            DEFAULT_DELIMITER.join(info.path)
+            for info in schema.added_file_columns()
+            if info.field == "md5"
+        }
+        & {
+            DEFAULT_DELIMITER.join(info.path)
+            for info in right_schema.added_file_columns()
+            if info.field == "md5"
+        }
+        if default_compare
+        else set()
+    )
+
     modified_cond = (
         sa.or_(
             *_by_md5(
                 [
-                    _differs(C(lc), right_column(rc))
+                    _md5_differs(C(lc), right_column(rc))
+                    if lc == rc and lc in default_md5_cols
+                    else _differs(C(lc), right_column(rc))
                     for lc, rc in zip(compare, right_compare or (), strict=False)
                 ],
                 schema,
@@ -345,6 +368,13 @@ def compare_and_split(
     return chains
 
 
+def _is_file_md5_col(schema: SignalSchema, db_col: str) -> bool:
+    return any(
+        info.field == "md5" and DEFAULT_DELIMITER.join(info.path) == db_col
+        for info in schema.added_file_columns()
+    )
+
+
 def _by_md5(
     differs: list[sa.ColumnElement[bool]],
     left: SignalSchema,
@@ -360,6 +390,8 @@ def _by_md5(
         lm = cast("list[str]", left.resolve(md5[0]).db_signals())[0]
         rm = cast("list[str]", right.resolve(md5[1]).db_signals())[0]
     except SignalResolvingError:
+        return differs
+    if not (_is_file_md5_col(left, lm) and _is_file_md5_col(right, rm)):
         return differs
     left_md5, right_md5 = C(lm), right_column(rm)
     both = sa.func.coalesce(sa.and_(left_md5 != "", right_md5 != ""), sa.false())

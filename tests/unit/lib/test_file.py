@@ -1350,6 +1350,31 @@ def test_cached_partial_read_looks_its_cache_path_up_once(catalog, mocker):
     assert get_path.call_count == 1
 
 
+def test_unpickle_legacy_file_without_md5():
+    import pickle
+
+    for cls in (File, ImageFile):
+        obj = cls(source="gs://b", path="a.txt", etag="e1", md5="dropme")
+        state = obj.__getstate__()
+        state["__dict__"] = {k: v for k, v in state["__dict__"].items() if k != "md5"}
+        restored = cls.__new__(cls)
+        restored.__setstate__(state)
+        assert restored.md5 == ""
+        assert (
+            restored.get_hash()
+            == cls(source="gs://b", path="a.txt", etag="e1").get_hash()
+        )
+        assert pickle.loads(pickle.dumps(restored)).md5 == ""  # noqa: S301
+
+    class CustomMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    custom = CustomMd5File(source="gs://b", path="a.txt", etag="e1", md5=42)
+    restored_custom = CustomMd5File.__new__(CustomMd5File)
+    restored_custom.__setstate__(custom.__getstate__())
+    assert restored_custom.md5 == 42
+
+
 @pytest.mark.parametrize("file_type", [File, TextFile])
 def test_read_text_of_a_file_without_a_catalog_is_the_catalog_error(file_type):
     with pytest.raises(RuntimeError, match="catalog is not set"):

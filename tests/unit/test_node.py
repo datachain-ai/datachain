@@ -43,3 +43,12 @@ def test_node_from_row_and_expand_path_preserve_md5(test_session):
     # Old listings without file__md5 default to "".
     legacy = Node.from_row({"sys__id": 1, "sys__rand": 2, "file__path": "dir/a.txt"})
     assert legacy.md5 == ""
+
+
+def test_node_positional_constructor_preserves_version():
+    node = Node(1, 2, "p", "tag", "gen")
+    f = node.to_file()
+    assert f.path == "p"
+    assert f.etag == "tag"
+    assert f.version == "gen"
+    assert f.md5 == ""

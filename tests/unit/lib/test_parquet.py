@@ -1411,3 +1411,60 @@ def test_read_parquet_legacy_file_md5_scalar_projection(tmp_dir, test_session):
     assert dc.read_parquet(
         uri, columns=["item.File.md5"], output=["m"], session=test_session
     ).to_values("m") == ["", None]
+
+
+def test_read_parquet_legacy_file_md5_with_double_underscore_names(
+    tmp_dir, test_session
+):
+    import json
+
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    from datachain.lib.data_model import DataModel
+
+    class My__File(File):  # noqa: N801
+        pass
+
+    class DoubleUnderWrapper(DataModel):
+        my: File | None = None
+        my__file: File
+
+    def _strip_md5(pq_path, cols_to_drop):
+        t = pq.read_table(pq_path)
+        meta = dict(t.schema.metadata)
+        ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+        for ct in ss.get("_custom_types", {}).values():
+            if isinstance(ct, dict) and "fields" in ct:
+                ct["fields"].pop("md5", None)
+        meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+        pq.write_table(
+            t.drop_columns(cols_to_drop).replace_schema_metadata(meta), pq_path
+        )
+
+    # Case 1: union arm class name containing '__'
+    p1 = tmp_dir / "dunder_union.parquet"
+    dc.read_values(
+        u=[My__File(source="gs://b", path="a.txt", etag="e1", md5="m1"), 5, None],
+        output={"u": My__File | int | None},
+        session=test_session,
+    ).to_parquet(p1)
+    _strip_md5(p1, ["u.My__File.md5"])
+    res1 = dc.read_parquet(p1.as_uri(), session=test_session).to_values("u")
+    assert isinstance(res1[0], My__File) and res1[0].md5 == ""
+    assert res1[1:] == [5, None]
+    assert dc.read_parquet(
+        p1.as_uri(), columns=["u.My__File.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None, None]
+
+    # Case 2: wrapper with absent 'my: File | None' and sibling 'my__file: File'
+    p2 = tmp_dir / "dunder_sibling.parquet"
+    dc.read_values(
+        w=[DoubleUnderWrapper(my=None, my__file=File(source="gs://b", path="p"))],
+        session=test_session,
+    ).to_parquet(p2)
+    _strip_md5(p2, ["w.my.md5", "w.my__file.md5"])
+    assert dc.read_parquet(
+        p2.as_uri(), columns=["w.my__file.md5"], session=test_session
+    ).to_values("w.my__file.md5") == [""]
+    assert dc.read_parquet(
+        p2.as_uri(), columns=["w.my__file.md5"], output=["m"], session=test_session
+    ).to_values("m") == [""]

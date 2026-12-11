@@ -1434,8 +1434,12 @@ def test_delta_keys_on_gcs_follow_generation(
     uris, client_config, on, compare, expected
 ):
     keys = {
-        "gcs": (("file.path", "file.version"), "file.size", False),
-        "gcs_unversioned": ("file.path", ("file.size", "file.etag"), True),
+        "gcs": (("file.source", "file.path", "file.version"), "file.size", False),
+        "gcs_unversioned": (
+            ("file.source", "file.path"),
+            ("file.size", "file.etag"),
+            True,
+        ),
         "default": (on, compare, False),
     }
     assert _delta_keys(uris, client_config, on, compare) == keys[expected]
@@ -1603,6 +1607,192 @@ def test_gcs_metadata_mutation_skips_delta_and_allows_unpinned_reads(
     processed.clear()
     assert sorted(run().to_values("t")) == ["HELLO", "world"]
     assert processed == ["a.txt"]
+
+
+@pytest.mark.parametrize("versions", [False, True])
+def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
+    test_session, monkeypatch, versions
+):
+    from datachain.client.gcs import GCSClient
+    from datachain.lib.listing import file_row
+
+    bucket_files = {
+        "gs://bucket-aa": [
+            File(
+                source="gs://bucket-aa",
+                path="p",
+                size=1,
+                version="1" if versions else "",
+                etag="ea1",
+                md5="ma1",
+            )
+        ],
+        "gs://bucket-bb": [
+            File(
+                source="gs://bucket-bb",
+                path="p",
+                size=1,
+                version="1" if versions else "",
+                etag="eb1",
+                md5="mb1",
+            )
+        ],
+    }
+
+    async def scan(self, *args, **kwargs):
+        yield [file_row(f) for f in bucket_files[self.uri]]
+
+    monkeypatch.setattr(GCSClient, "scandir", scan)
+    processed: list[tuple[str, str]] = []
+
+    def tag(file: File) -> str:
+        processed.append((file.source, file.path))
+        return f"{file.source}:{file.etag}"
+
+    ds_name = f"multi_gcs_delta_{int(versions)}"
+
+    def run():
+        return (
+            dc.read_storage(
+                ["gs://bucket-aa/", "gs://bucket-bb/"],
+                versions=versions,
+                update=True,
+                delta=True,
+                delta_unsafe=True,
+                session=test_session,
+            )
+            .settings(prefetch=0)
+            .map(label=tag)
+            .save(ds_name)
+        )
+
+    first = run()
+    assert sorted(first.to_list("file.source", "file.path", "label")) == [
+        ("gs://bucket-aa", "p", "gs://bucket-aa:ea1"),
+        ("gs://bucket-bb", "p", "gs://bucket-bb:eb1"),
+    ]
+    assert sorted(processed) == [("gs://bucket-aa", "p"), ("gs://bucket-bb", "p")]
+
+    # Change only bucket-aa's 'p'; bucket-bb's 'p' must be retained untouched.
+    bucket_files["gs://bucket-aa"] = [
+        File(
+            source="gs://bucket-aa",
+            path="p",
+            size=2,
+            version="2" if versions else "",
+            etag="ea2",
+            md5="ma2",
+        )
+    ]
+    processed.clear()
+    second = run()
+    assert processed == [("gs://bucket-aa", "p")]
+    assert sorted(second.to_list("file.source", "file.path", "label")) == [
+        ("gs://bucket-aa", "p", "gs://bucket-aa:ea2"),
+        ("gs://bucket-bb", "p", "gs://bucket-bb:eb1"),
+    ]
+
+    # An existing projected result lacking file.source fails validation cleanly.
+    dc.read_storage(
+        ["gs://bucket-aa/", "gs://bucket-bb/"],
+        versions=versions,
+        session=test_session,
+    ).select("file.path", "file.etag", "file.version").save(f"{ds_name}_no_src")
+    with pytest.raises(DataChainParamsError, match="Delta keys must be present"):
+        (
+            dc.read_storage(
+                ["gs://bucket-aa/", "gs://bucket-bb/"],
+                versions=versions,
+                update=True,
+                delta=True,
+                delta_unsafe=True,
+                session=test_session,
+            )
+            .select("file.path", "file.etag", "file.version")
+            .save(f"{ds_name}_no_src")
+        )
+
+
+def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
+    from datachain.query.dataset import UnionSchemaMismatchError
+
+    old_partial = (
+        dc.read_values(
+            file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="drop")],
+            opt_file=[None],
+            val=[1],
+            output={"file": File, "opt_file": File | None, "val": int},
+            session=test_session,
+        )
+        .select_except("file.location", "file.md5", "opt_file.location", "opt_file.md5")
+        .save("old_partial_ds")
+    )
+    new_partial = dc.read_values(
+        file=[File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2")],
+        opt_file=[File(source="gs://b", path="o.txt", size=3, etag="eo", md5="mo")],
+        val=[2],
+        output={"file": File, "opt_file": File | None, "val": int},
+        session=test_session,
+    ).select_except("file.location", "opt_file.location")
+
+    for merged in (old_partial.union(new_partial), new_partial.union(old_partial)):
+        rows = merged.order_by("val").to_list("val", "file.md5", "opt_file.md5")
+        assert rows == [(1, "", None), (2, "m2", "mo")]
+
+    # Missing a non-added File column still fails union().
+    missing_size = dc.read_values(
+        file=[File(source="gs://b", path="c.txt", size=1, etag="e3", md5="m3")],
+        opt_file=[None],
+        val=[3],
+        output={"file": File, "opt_file": File | None, "val": int},
+        session=test_session,
+    ).select_except("file.location", "file.size", "opt_file.location")
+    with pytest.raises(UnionSchemaMismatchError):
+        old_partial.union(missing_size)
+
+    # Delta pipeline with select_except("file.location") upgrades smoothly.
+    src_name = "partial_delta_src"
+    res_name = "partial_delta_res"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="")],
+        session=test_session,
+    ).save(src_name)
+    (
+        dc.read_dataset(
+            src_name, delta=True, delta_on="file.path", session=test_session
+        )
+        .select_except("file.location", "file.md5")
+        .save(res_name)
+    )
+
+    dc.read_values(
+        file=[
+            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
+            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
+        ],
+        session=test_session,
+    ).save(src_name)
+    processed: list[str] = []
+
+    def mark(file: File) -> str:
+        processed.append(file.path)
+        return file.path
+
+    updated = (
+        dc.read_dataset(
+            src_name, delta=True, delta_on="file.path", session=test_session
+        )
+        .settings(prefetch=0)
+        .map(tag=mark)
+        .select_except("file.location", "tag")
+        .save(res_name)
+    )
+    # a.txt had md5 '' -> 'm1' with same etag/size: default compare skips reprocessing!
+    assert processed == ["b.txt"]
+    assert updated.order_by("file.path").to_list("file.path", "file.md5") == [
+        ("a.txt", ""),
+        ("b.txt", "m2"),
+    ]
 
 
 @pytest.mark.parametrize(

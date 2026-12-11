@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import inspect
 import io
 import logging
 import os
@@ -263,6 +264,29 @@ class File(DataModel):
 
     # fields added after the first eight, with what older datasets read as
     _ADDED_COLUMNS: ClassVar[dict[str, Any]] = {"md5": ""}
+
+    @classmethod
+    def _inherits_added_field(cls, field: str) -> bool:
+        """Whether ``cls`` inherits ``File.<field>`` without overriding it."""
+        for base in cls.__mro__:
+            if base is File:
+                return True
+            if field in base.__dict__ or field in inspect.get_annotations(base):
+                return False
+        return False
+
+    def _has_inherited_md5(self) -> bool:
+        return (
+            type(self)._inherits_added_field("md5")
+            and isinstance(self.md5, str)
+            and bool(self.md5)
+        )
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        for field, default in File._ADDED_COLUMNS.items():
+            if field not in self.__dict__ and type(self)._inherits_added_field(field):
+                self.__dict__[field] = default
 
     _datachain_column_types: ClassVar[dict[str, Any]] = {
         "source": String,
@@ -1205,7 +1229,7 @@ class File(DataModel):
         return self._catalog.get_client(self.source).fs
 
     def get_hash(self) -> str:
-        digest = self.md5 or self.etag
+        digest = self.md5 if self._has_inherited_md5() else self.etag
         fingerprint = f"{self.source}/{self.path}/{self.version}/{digest}"
         if self.location:
             fingerprint += f"/{self.location}"

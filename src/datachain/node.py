@@ -56,7 +56,6 @@ class Node:
     sys__rand: int = 0
     path: str = ""
     etag: str = ""
-    md5: str = ""
     version: str | None = None
     is_latest: bool = True
     last_modified: datetime | None = None
@@ -64,6 +63,7 @@ class Node:
     location: dict | list[dict] | None = None
     source: StorageURI = StorageURI("")  # noqa: RUF009
     dir_type: int = DirType.FILE
+    md5: str = ""
 
     @property
     def is_dir(self) -> bool:

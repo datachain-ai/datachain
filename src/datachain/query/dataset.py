@@ -66,6 +66,7 @@ from datachain.lib.listing import ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
+    SignalSchemaError,
     merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
@@ -345,22 +346,50 @@ class DeltaSpec:
         return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
 
 
+def _added_file_column_expr(
+    field: str, presence: KeyPresence, columns: Any = None
+) -> ColumnElement:
+    sql_type = File._datachain_column_types[field]()
+    value: Any = sa.literal(File._ADDED_COLUMNS[field])
+    if presence is not None:
+        value = sa.case((_key_present(columns, presence), value), else_=sa.null())
+        sql_type = SQLType.as_nullable(sql_type)
+    return sa.type_coerce(value, sql_type)
+
+
+def _check_added_file_column_collisions(signals: SignalSchema) -> None:
+    added = signals.added_file_columns()
+    if not added:
+        return
+    leaf_paths_by_db: dict[str, list[list[str]]] = {}
+    for path, _, has_subtree, _ in signals.get_flat_tree(include_sentinels=True):
+        if not has_subtree:
+            leaf_paths_by_db.setdefault(DEFAULT_DELIMITER.join(path), []).append(path)
+    for info in added:
+        db_name = DEFAULT_DELIMITER.join(info.path)
+        for other in leaf_paths_by_db.get(db_name, ()):
+            if other != info.path:
+                raise SignalSchemaError(
+                    f"Physical column name collision on '{db_name}': added File field "
+                    f"'{'.'.join(info.path)}' collides with existing signal "
+                    f"'{'.'.join(other)}'"
+                )
+
+
 def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
     """Defaults for new File fields, preserving optional/union presence."""
+    _check_added_file_column_collisions(signals)
     cols = []
-    for path, field, presence in signals.added_file_columns():
-        name = DEFAULT_DELIMITER.join(path)
+    for info in signals.added_file_columns():
+        name = DEFAULT_DELIMITER.join(info.path)
         if name in table.c:
             continue
-        parent = DEFAULT_DELIMITER.join(path[:-1]) + DEFAULT_DELIMITER
+        parent = DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
         if not any(column.name.startswith(parent) for column in table.c):
             continue
-        sql_type = File._datachain_column_types[field]()
-        value: Any = sa.literal(File._ADDED_COLUMNS[field])
-        if presence is not None:
-            value = sa.case((_key_present(table.c, presence), value), else_=sa.null())
-            sql_type = SQLType.as_nullable(sql_type)
-        cols.append(sa.type_coerce(value, sql_type).label(name))
+        cols.append(
+            _added_file_column_expr(info.field, info.presence, table.c).label(name)
+        )
     return cols
 
 
@@ -436,8 +465,9 @@ def _key_present(columns: Any, presence: KeyPresence) -> ColumnElement:
     if presence is None:
         return sa.true()
     tag, arm = presence
-    is_set = columns[tag].is_not(None)
-    return is_set if arm is None else sa.and_(is_set, columns[tag] == arm)
+    col = C(tag) if columns is None else columns[tag]
+    is_set = sa.and_(col.is_not(None), col != "")
+    return is_set if arm is None else sa.and_(is_set, col == arm)
 
 
 @frozen
