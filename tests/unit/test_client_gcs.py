@@ -688,6 +688,16 @@ def test_unknown_bucket_type_is_rechecked_after_five_minutes(
     assert legacy_lookup.await_count == 2
 
 
+def test_layout_gcsfs_learns_ends_the_unknown_wait(stub_client, legacy_lookup):
+    fs = stub_client.fs
+    assert not sync(fs.loop, stub_client._reads_over_grpc, "b")
+
+    legacy_lookup.return_value = _layout("zonal")
+    assert sync(fs.loop, fs._is_zonal_bucket, "b")  # e.g. File.open() via gcsfs
+    assert sync(fs.loop, stub_client._reads_over_grpc, "b")
+    assert legacy_lookup.await_count == 2
+
+
 def test_failed_bucket_type_lookup_can_be_retried(stub_client, legacy_lookup):
     legacy_lookup.side_effect = [RuntimeError("lookup failed"), _layout("unknown")]
 

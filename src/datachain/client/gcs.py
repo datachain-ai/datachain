@@ -256,7 +256,8 @@ class GCSClient(RangeListedClient):
             return False
         # gcsfs < 2026.12.0 looks an unknown bucket type up on every call; keep 5 min
         unknown = vars(fs).setdefault("_datachain_unknown_buckets", {})
-        if monotonic() < unknown.get(bucket, 0):
+        learned = bucket in fs._storage_layout_cache
+        if not learned and monotonic() < unknown.get(bucket, 0):
             return False
         zonal = await fs._is_zonal_bucket(bucket)
         if bucket not in fs._storage_layout_cache:
