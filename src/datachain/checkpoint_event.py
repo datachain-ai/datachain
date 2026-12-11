@@ -59,7 +59,7 @@ class CheckpointEvent:
     def parse(  # noqa: PLR0913
         cls,
         id: str | uuid.UUID,
-        job_id: str,
+        job_id: str | uuid.UUID,
         run_group_id: str | None,
         timestamp: datetime,
         event_type: str,
@@ -80,7 +80,7 @@ class CheckpointEvent:
     ) -> "CheckpointEvent":
         return cls(
             id=str(id),
-            job_id=job_id,
+            job_id=str(job_id),
             run_group_id=run_group_id,
             timestamp=timestamp,
             event_type=CheckpointEventType(event_type),

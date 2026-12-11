@@ -357,7 +357,7 @@ class DatasetVersion:
             _preview_data=preview,
             sources=sources,
             query_script=query_script,
-            job_id=job_id,
+            job_id=str(job_id) if job_id else None,
             content_hash=content_hash,
             removed_at=removed_at,
             pending_metadata_drop=pending_metadata_drop,
@@ -470,7 +470,7 @@ class DatasetListVersion:
             num_objects,
             size,
             query_script,
-            job_id,
+            str(job_id) if job_id else None,
         )
 
     def to_dict(self) -> dict[str, Any]:

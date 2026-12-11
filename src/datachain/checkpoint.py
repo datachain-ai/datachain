@@ -75,7 +75,7 @@ class Checkpoint:
     def parse(
         cls,
         id: str | uuid.UUID,
-        job_id: str,
+        job_id: str | uuid.UUID,
         _hash: str,
         partial: bool,
         created_at: datetime,
@@ -83,7 +83,7 @@ class Checkpoint:
     ) -> "Checkpoint":
         return cls(
             str(id),
-            job_id,
+            str(job_id),
             _hash,
             bool(partial),
             created_at,
