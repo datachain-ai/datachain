@@ -154,8 +154,6 @@ jobs:
 
       - name: Run tests
         # Generate `.test_durations` file with `pytest --store-durations --durations-path ../.github/.test_durations ...`
-        env:
-          DATACHAIN_SOURCE: file://${{ github.workspace }}/datachain
         run: >
           PYTHONPATH="$(pwd)/..:${PYTHONPATH}"
           pytest
