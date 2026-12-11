@@ -42,6 +42,15 @@ class TqdmCombinedDownloadCallback(CombinedDownloadCallback, TqdmCallback):
         self.files_count = 0
         super().__init__(tqdm_kwargs, *args, **kwargs)
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = Lock()
+
     def relative_update(self, inc: int = 1) -> None:
         with self._lock:
             super().relative_update(inc)

@@ -1,11 +1,13 @@
 import asyncio
+import contextlib
 import functools
+import os
 import posixpath
 import re
 import threading
 from collections import deque
 from threading import Event
-from typing import Any
+from typing import Any, NoReturn
 
 from datachain.lib.file import File
 from datachain.progress import tqdm
@@ -193,32 +195,23 @@ class HfClient(Client):
     def _open_remote(self, file: "File", block_size: int | None = None):
         from huggingface_hub.errors import RevisionNotFoundError
 
-        self.check_unchanged(file)
-        version = file.version
-        # the size holds at a commit; a branch may have moved on
-        size = file.size if file.size > 0 and COMMIT.fullmatch(version) else None
-        # each range at one commit, also of a branch named in the path or default;
-        # a known size spares the SDK listing the file's folder, a stream takes it
-        # from the response
-        pin = not COMMIT.fullmatch(version)
-        look_up_size = size is None and block_size != 0
         try:
-            if (pin or look_up_size) and not self._is_bucket():
-                fs = self.fs.sync_fs
-                uri = fs.parse_path(file.get_fs_path(), version or None)
-                version = uri.revision or ""
-                if not COMMIT.fullmatch(version):
-                    version = fs.commit_of(uri)
-                if look_up_size and (size := fs.size_at(uri, version)) is None:
-                    raise FileNotFoundError(file.get_fs_path())
+            if self._is_bucket() or not COMMIT.fullmatch(file.version):
+                return super()._open_remote(file, block_size)
+            path = file.get_fs_path()
+            size = (
+                file.size
+                if file.size > 0
+                else self.fs.sync_fs.size_at(path, file.version)
+            )
             return self.fs.open(
-                file.get_fs_path(),
+                path,
                 **self._block_size_kwargs(block_size),
-                **self._version_kwargs(version),
-                **({"size": size} if size is not None else {}),
+                revision=file.version,
+                size=size,
             )
         except (FileNotFoundError, RevisionNotFoundError) as e:
-            raise _unavailable(e, file.get_fs_path(), file.version) from e
+            _raise_unavailable(e, file.get_fs_path(), file.version)
 
     async def _check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
@@ -249,19 +242,19 @@ class HfClient(Client):
             **({"last_modified": last_modified} if last_modified else {}),
         )
 
-    CHUNK_SIZE = 8 * 1024 * 1024
+    CHUNK_SIZE = 1024 * 1024
 
     async def get_size(self, file: "File") -> int:
-        if self._is_bucket():
+        if self._is_bucket() or not COMMIT.fullmatch(file.version):
             return await super().get_size(file)
+        from huggingface_hub.errors import RevisionNotFoundError
 
         # paths-info for the one file: the SDK's info lists its whole folder
-        fs = self.fs.sync_fs
-        uri = fs.parse_path(file.get_fs_path(), file.version or None)
-        size = await asyncio.to_thread(fs.size_at, uri, uri.revision)
-        if size is None:
-            raise FileNotFoundError(file.get_fs_path())
-        return size
+        path = file.get_fs_path()
+        try:
+            return await asyncio.to_thread(self.fs.sync_fs.size_at, path, file.version)
+        except (FileNotFoundError, RevisionNotFoundError) as e:
+            _raise_unavailable(e, path, file.version)
 
     async def get_file(
         self,
@@ -273,51 +266,36 @@ class HfClient(Client):
     ):
         from huggingface_hub.errors import RevisionNotFoundError
 
-        try:
-            await self._fetch_file(lpath, rpath, callback, version_id, expected_size)
-        except (FileNotFoundError, RevisionNotFoundError) as e:
-            raise _unavailable(e, lpath, version_id) from e
+        if self._is_bucket() or not (version_id and COMMIT.fullmatch(version_id)):
+            try:
+                await super().get_file(lpath, rpath, callback, version_id)
+            except (FileNotFoundError, RevisionNotFoundError) as e:
+                _raise_unavailable(e, lpath, version_id)
+            return
+        await self._fetch_file(lpath, rpath, callback, version_id, expected_size)
 
     async def _fetch_file(
         self,
         lpath,
         rpath,
         callback,
-        version_id: str | None,
+        version_id: str,
         expected_size: int | None,
     ) -> None:
-        fs = self.fs.sync_fs
-        uri = fs.parse_path(lpath, version_id or None)
-        if uri.is_bucket:
-            await super().get_file(lpath, rpath, callback, version_id)
-            return
-        revision = uri.revision or ""
-        if not COMMIT.fullmatch(revision):  # a resumed read stays on one commit
-            revision = await asyncio.to_thread(fs.commit_of, uri)
-            if expected_size is not None:  # the branch may have moved on
-                expected_size = await asyncio.to_thread(fs.size_at, uri, revision)
         stop = Event()
-        task = asyncio.create_task(
+        worker = asyncio.create_task(
             asyncio.to_thread(
-                self._stream,
-                lpath,
-                rpath,
-                callback,
-                stop,
-                expected_size,
-                revision,
+                self._stream, lpath, rpath, callback, stop, expected_size, version_id
             )
         )
         try:
-            await asyncio.shield(task)
+            await asyncio.shield(worker)
         except asyncio.CancelledError:
             stop.set()
-            cleanup = asyncio.gather(task, return_exceptions=True)
+            cleanup = asyncio.gather(worker, return_exceptions=True)
             while not cleanup.done():
-                try:
+                with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    pass
             raise
 
     def _stream(
@@ -325,27 +303,37 @@ class HfClient(Client):
         path: str,
         dst: str,
         callback,
-        stop=None,
-        expected_size: int | None = None,
-        revision: str | None = None,
+        stop: Event,
+        expected_size: int | None,
+        revision: str,
     ) -> None:
-        with (
-            self.fs.sync_fs.open(path, "rb", block_size=0, revision=revision) as src,
-            open(dst, "wb") as out,
-        ):
-            written = 0
-            while (stop is None or not stop.is_set()) and (
-                chunk := src.read(self.CHUNK_SIZE)
-            ):
-                out.write(chunk)
-                written += len(chunk)
-                callback.relative_update(len(chunk))
-            if stop is None or not stop.is_set():
-                for expected in (expected_size, getattr(src, "size", None)):
-                    if isinstance(expected, int) and written != expected:
-                        raise OSError(
-                            f"Expected {expected} bytes for {path}, got {written}"
-                        )
+        from huggingface_hub.errors import RevisionNotFoundError
+
+        if expected_size is None:
+            try:
+                expected_size = self.fs.sync_fs.size_at(path, revision)
+            except (FileNotFoundError, RevisionNotFoundError) as e:
+                _raise_unavailable(e, path, revision)
+            if stop.is_set():
+                return
+        if parent := os.path.dirname(dst):
+            os.makedirs(parent, exist_ok=True)
+        with open(dst, "wb") as out:
+            try:
+                with self.fs.sync_fs.open(
+                    path, "rb", block_size=0, revision=revision
+                ) as src:
+                    written = 0
+                    while not stop.is_set() and (chunk := src.read(self.CHUNK_SIZE)):
+                        out.write(chunk)
+                        written += len(chunk)
+                        callback.relative_update(len(chunk))
+            except (FileNotFoundError, RevisionNotFoundError) as e:
+                _raise_unavailable(e, path, revision)
+            if not stop.is_set() and written != expected_size:
+                raise OSError(
+                    f"Expected {expected_size} bytes for {path}, got {written}"
+                )
 
     def rel_path(self, path):
         # Model paths omit "models/" when resolved by HfFileSystem.
@@ -363,3 +351,14 @@ def _unavailable(error: OSError, path: str, version: str | None) -> OSError:
         "the original dc.read_storage(...) call with update=True to refresh "
         "the listing."
     )
+
+
+def _raise_unavailable(
+    error: OSError,
+    path: str,
+    version: str | None,
+) -> NoReturn:
+    translated = _unavailable(error, path, version)
+    if translated is error:
+        raise error
+    raise translated from error

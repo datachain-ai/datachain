@@ -125,6 +125,9 @@ class Cache:  # noqa: PLW1641
         size = file.size
         if size < 0:
             size = await client.get_size(file)
+            expected_size: int | None = size
+        else:
+            expected_size = size if size > 0 else None
         from datachain.progress import tqdm
 
         cb = callback or TqdmCallback(
@@ -144,7 +147,7 @@ class Cache:  # noqa: PLW1641
                 tmp_info,
                 callback=cb,
                 version_id=file.version,
-                expected_size=size if size > 0 else None,  # as listed or looked up
+                expected_size=expected_size,
             )
             oid = file.get_hash()
             self.odb.add(tmp_info, odb_fs, oid, hardlink=True)
