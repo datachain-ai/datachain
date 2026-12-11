@@ -1,15 +1,17 @@
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 
 import datachain as dc
-from datachain.checkpoint import CheckpointStatus
+from datachain.checkpoint import Checkpoint, CheckpointStatus
+from datachain.checkpoint_event import CheckpointEvent
 from datachain.data_storage.job import JobQueryType, JobStatus
 from datachain.data_storage.serializer import deserialize
 from datachain.data_storage.sqlite import SCHEMA_VERSION, SQLiteMetastore
-from datachain.dataset import DatasetStatus
+from datachain.dataset import DatasetListVersion, DatasetStatus, DatasetVersion
 from datachain.error import DatasetStateNotLoadedError, OutdatedDatabaseSchemaError
 from datachain.lib.dc.listings import read_listing_dataset
 from datachain.lib.listing import parse_listing_uri
@@ -347,3 +349,44 @@ def test_list_datasets_include_removed_lists_dataset_with_only_removing_versions
     assert "removing-only" in {
         d.name for d in metastore.list_datasets(include_removed=True)
     }
+
+
+NOW = datetime(2024, 1, 1, tzinfo=UTC)
+VERSION_ROW = {
+    "id": 1,
+    "uuid": "uuid",
+    "dataset_id": 1,
+    "version": "1.0.0",
+    "status": 1,
+    "created_at": NOW,
+    "finished_at": None,
+    "error_message": "",
+    "error_stack": "",
+    "num_objects": 0,
+    "size": 0,
+}
+
+
+@pytest.mark.parametrize(
+    "parse",
+    [
+        lambda job_id: Checkpoint.parse(uuid4(), job_id, "hash", False, NOW),
+        lambda job_id: CheckpointEvent.parse(
+            uuid4(), job_id, None, NOW, "UDF_SKIPPED", "UDF_MAP", *[None] * 13
+        ),
+        lambda job_id: DatasetVersion.parse(
+            **VERSION_ROW,
+            feature_schema="{}",
+            script_output="",
+            preview=None,
+            schema="{}",
+            job_id=job_id,
+        ),
+        lambda job_id: DatasetListVersion.parse(**VERSION_ROW, job_id=job_id),
+    ],
+    ids=["checkpoint", "checkpoint_event", "dataset_version", "dataset_list_version"],
+)
+def test_parse_returns_a_uuid_job_id_as_a_string(parse):
+    job_id = uuid4()
+
+    assert parse(job_id).job_id == str(job_id)
