@@ -127,7 +127,7 @@ def gen_datamodel_code(
 DataModel.register({model_name})
 spec = {model_name}
 """
-        return output.read_text() + epilogue
+        return output.read_text(encoding="utf-8") + epilogue
 
 
 #

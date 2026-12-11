@@ -41,6 +41,31 @@ def test_get_or_create_creates_job(test_session, patch_argv, clean_job_state):
     assert db_job.status == JobStatus.RUNNING
 
 
+def test_get_or_create_reads_script_as_utf8(
+    test_session, monkeypatch, tmp_path, clean_job_state
+):
+    source = "print('café 🌍')\n"
+    script = tmp_path / "script.py"
+    script.write_bytes(source.encode("utf-8"))
+    monkeypatch.setattr("sys.argv", [str(script)])
+
+    job = test_session.get_or_create_job()
+
+    assert test_session.catalog.metastore.get_job(job.id).query == source
+
+
+def test_get_or_create_tolerates_script_that_is_not_utf8(
+    test_session, monkeypatch, tmp_path, clean_job_state
+):
+    script = tmp_path / "script.py"
+    script.write_bytes(b"# -*- coding: latin-1 -*-\nprint('caf\xe9')\n")
+    monkeypatch.setattr("sys.argv", [str(script)])
+
+    job = test_session.get_or_create_job()
+
+    assert "print('caf" in test_session.catalog.metastore.get_job(job.id).query
+
+
 def test_finalize_success(test_session, patch_argv, clean_job_state):
     job = test_session.get_or_create_job()
 
