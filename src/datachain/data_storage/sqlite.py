@@ -4,12 +4,10 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from functools import cached_property, partial, wraps
-from time import sleep
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-import pyarrow as pa
-import pyarrow.compute as pc
 import sqlalchemy
 from sqlalchemy import (
     Column,
@@ -24,11 +22,12 @@ from sqlalchemy import (
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
 from sqlalchemy.sql import func
-from sqlalchemy.sql.elements import BinaryExpression, BooleanClauseList
 from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Select
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 import datachain.sql.sqlite
+from datachain import json
 from datachain.data_storage import AbstractDBMetastore, AbstractWarehouse
 from datachain.data_storage.codec import (
     TypeCodec,
@@ -47,6 +46,7 @@ from datachain.error import (
     OutdatedDatabaseSchemaError,
     TableMissingError,
 )
+from datachain.lib.utils import unique_name
 from datachain.namespace import Namespace
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -74,6 +74,8 @@ logger = logging.getLogger("datachain")
 RETRY_START_SEC = 0.01
 RETRY_MAX_TIMES = 10
 RETRY_FACTOR = 2
+RECLAIM_BATCH_PAGES = 1024
+RECLAIM_BUDGET_SEC = 0.5
 
 DETECT_TYPES = sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
 
@@ -200,16 +202,19 @@ class SQLiteDatabaseEngine(DatabaseEngine):
             db.execute("PRAGMA cache_size = -102400")  # 100 MiB
             # Switching to WAL requires an exclusive lock, so retry briefly
             # in case another process is initializing the same DB file.
-            for _ in range(5):
+            for attempt in range(6):
                 try:
+                    if (
+                        db_file != ":memory:"
+                        and db.execute("PRAGMA page_count").fetchone()[0] == 0
+                    ):
+                        db.execute("PRAGMA auto_vacuum = INCREMENTAL")
                     db.execute("PRAGMA journal_mode = WAL")
                     break
                 except sqlite3.OperationalError as e:
-                    if not _is_sqlite_lock_error(e):
+                    if attempt == 5 or not _is_sqlite_lock_error(e):
                         raise
                     sleep(1)
-            else:
-                db.execute("PRAGMA journal_mode = WAL")  # final attempt, let it raise
             db.execute("PRAGMA synchronous = NORMAL")
             db.execute("PRAGMA case_sensitive_like = ON")
 
@@ -777,8 +782,6 @@ def decode_sqlite_datetime(value: Any) -> Any:
 
 
 def _decode_array(item: Callable[[Any], Any], value: Any) -> Any:
-    from datachain import json
-
     return item(json.loads(value) if isinstance(value, str) else value)
 
 
@@ -800,6 +803,9 @@ _MAX_DATETIME_US = 253_402_300_799_999_999  # 9999-12-31 23:59:59.999999
 def _encode_datetime_column(column: Any) -> Any:
     """An Arrow timestamp column as the text `adapt_datetime` stores; None for
     any other column."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
     if pa.types.is_null(column.type):
         return column.cast(pa.string())
     if not pa.types.is_timestamp(column.type):
@@ -826,6 +832,8 @@ def _encode_datetime_column(column: Any) -> Any:
 
 def _encode_scalar_column(python_type: type, column: Any) -> Any:
     """Only accept Arrow types whose Python values this scalar codec accepts."""
+    import pyarrow as pa
+
     target = {str: pa.string(), bytes: pa.binary(), float: pa.float64()}.get(
         python_type, pa.int64()
     )
@@ -837,6 +845,8 @@ class SQLiteWarehouse(AbstractWarehouse):
     SQLite Warehouse uses SQLite3 for storing indexed data locally.
     This is currently used for the local cli.
     """
+
+    FULL_JOIN_VERSION = 1  # keeps duplicate rows
 
     db: SQLiteDatabaseEngine
 
@@ -1009,41 +1019,42 @@ class SQLiteWarehouse(AbstractWarehouse):
         """
         Join two tables together.
         """
+        joined = sqlalchemy.join(left, right, onclause, isouter=full or not inner)
+        left_rows = sqlalchemy.select(*columns).select_from(joined)
         if not full:
-            join_query = sqlalchemy.join(
-                left,
-                right,
-                onclause,
-                isouter=not inner,
-            )
-            return sqlalchemy.select(*columns).select_from(join_query)
+            return left_rows
 
-        left_right_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(left, right, onclause, isouter=True)
+        # SQLite can build an automatic lookup index for each LEFT JOIN.
+        marker = unique_name("__dc_present", {c.name.lower() for c in joined.left.c})
+        on_ids = {id(e) for e in iterate(joined.onclause)}
+        keys = [c for c in joined.left.c if id(c) in on_ids]
+        marked_left = (
+            sqlalchemy.select(*keys, sqlalchemy.literal(1).label(marker))
+            .select_from(joined.left)
+            .subquery()
         )
-        right_left_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(right, left, onclause, isouter=True)
-        )
+        # Right-only rows match no left row, so other left columns are NULL.
+        replacements = {
+            c: marked_left.c[c.name]
+            if id(c) in on_ids
+            else sqlalchemy.type_coerce(sqlalchemy.null(), c.type)
+            for c in joined.left.c
+        }
 
-        def add_left_rows_filter(exp: BinaryExpression):
-            """
-            Adds filter to right_left_join to remove unmatched left table rows by
-            getting column names that need to be NULL from BinaryExpressions in onclause
-            """
-            return right_left_join.where(
-                getattr(left.c, exp.left.name) == None  # type: ignore[union-attr] # noqa: E711
+        def rebind(expr):
+            return replacement_traverse(expr, {}, replacements.get)
+
+        right_only = (
+            sqlalchemy.select(*(rebind(c) for c in columns))
+            .select_from(
+                sqlalchemy.join(
+                    joined.right, marked_left, rebind(joined.onclause), isouter=True
+                )
             )
-
-        if isinstance(onclause, BinaryExpression):
-            right_left_join = add_left_rows_filter(onclause)
-
-        if isinstance(onclause, BooleanClauseList):
-            for c in onclause.get_children():
-                if isinstance(c, BinaryExpression):
-                    right_left_join = add_left_rows_filter(c)
-
-        union_cte = sqlalchemy.union(left_right_join, right_left_join).cte()
-        return sqlalchemy.select(*union_cte.c).select_from(union_cte)
+            .where(marked_left.c[marker].is_(None))
+        )
+        rows = left_rows.union_all(right_only).cte()
+        return sqlalchemy.select(*rows.c).select_from(rows)
 
     def _system_row_number_expr(self):
         return func.row_number().over()
@@ -1068,3 +1079,23 @@ class SQLiteWarehouse(AbstractWarehouse):
                 create_fn=lambda n: self.create_udf_table(columns, name=n),
                 progress_cb=pbar.update,
             )
+
+    def reclaim_space(self) -> None:
+        if self.db.is_closed or self.db.db_file == ":memory:":
+            return
+        conn = self.db.db
+        if conn.in_transaction:
+            return  # executescript() would commit it
+        try:
+            if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+                return
+            free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+            deadline = monotonic() + RECLAIM_BUDGET_SEC
+            # One write transaction per batch lets other writers in between.
+            for _ in range(0, free, RECLAIM_BATCH_PAGES):
+                # execute() frees only one page per call on Python 3.11
+                conn.executescript(f"PRAGMA incremental_vacuum({RECLAIM_BATCH_PAGES})")
+                if monotonic() >= deadline:
+                    break  # later writes reuse the remaining free pages
+        except sqlite3.OperationalError as e:
+            logger.debug("Skipping space reclaim: %s", e)

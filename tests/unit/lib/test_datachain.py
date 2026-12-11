@@ -715,6 +715,27 @@ def test_read_records_with_pre_flattened_data(test_session):
     assert people[2].city == "SF"
 
 
+def test_read_records_mixed_flatten_plan_per_call(test_session, mocker):
+    spy = mocker.spy(SignalSchema, "db_signals")
+    p1 = Person(name="Alice", age=30, city="NYC")
+    p2 = Person(name="Bob", age=25, city="LA")
+    flat = {"id": 2, "person__name": "Bob", "person__age": 25, "person__city": "LA"}
+    rows = [
+        {"id": 1, "person": p1, "tag": 7},
+        {**flat, "tag__str": "hi"},
+        {"id": 3, "person": p2, "tag": None},
+        {**flat, "id": 4, "tag": "ok"},
+    ]
+    schema = {"id": int, "person": Person, "tag": int | str | None}
+    ds = dc.read_records(rows, schema=schema, session=test_session)
+    named = [c.kwargs["name"] for c in spy.call_args_list if "name" in c.kwargs]
+    assert sorted(named) == ["person", "tag"]
+    got = ds.order_by("id").to_list("id", "person", "tag")
+    assert got == [(1, p1, 7), (2, p2, "hi"), (3, p2, None), (4, p2, "ok")]
+    ds = dc.read_records([{"person": 5}], schema={"person": int}, session=test_session)
+    assert ds.to_values("person") == [5]
+
+
 def test_empty_chain_skip_udf_run(test_session):
     # Test that UDF is not called for empty chain
     with patch.object(UDFAdapter, "run") as mock_udf_run:
@@ -3720,6 +3741,196 @@ def test_read_json_nrows_keep_the_chain_prefetch(
     path.write_text(content)
     chain = dc.read_json(path.as_uri(), format=format, nrows=1, session=test_session)
     assert chain._settings.prefetch == DEFAULT_PREFETCH
+
+
+def _narrowed_json_fields(monkeypatch) -> list[list[str]]:
+    """The model fields of each narrowed JSON read."""
+    from datachain.lib.dc.json import _ReadJson
+
+    narrowed: list[list[str]] = []
+    project = _ReadJson.project
+
+    def spy(self, names, filters=()):
+        if (projected := project(self, names, filters)) is not None:
+            [model] = projected.output.values.values()
+            narrowed.append(list(model.model_fields))
+        return projected
+
+    monkeypatch.setattr(_ReadJson, "project", spy)
+    return narrowed
+
+
+def test_read_json_stores_only_the_fields_a_chain_uses(
+    tmp_dir, test_session, monkeypatch
+):
+    rows = [
+        {"user-id": i, "ts": f"t{i}", "nested": {"a": i, "b": [i]}} for i in range(3)
+    ]
+    (tmp_dir / "t.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    narrowed = _narrowed_json_fields(monkeypatch)
+    chain = dc.read_json(tmp_dir.as_uri(), format="jsonl", session=test_session)
+
+    narrow = chain.select("jsonl.user_id", "jsonl.nested.a")
+    values = narrow.to_list("jsonl.user_id", "jsonl.nested.a")
+
+    assert sorted(values) == [(0, 0), (1, 1), (2, 2)]
+    assert narrowed == [["user_id", "nested"]]
+    assert chain.order_by("jsonl.ts").to_values("jsonl")[0].nested.b == [0]
+    assert narrowed == [["user_id", "nested"]]  # the whole model is not narrowed
+
+
+def test_read_json_narrowed_keeps_the_spec_model_whole(tmp_dir, test_session):
+    class Rec(dc.DataModel):
+        id: int
+        value: int
+
+    dc.read_values(r=[Rec(id=1, value=10)], session=test_session).save("recs")
+    (tmp_dir / "t.jsonl").write_text(json.dumps({"id": 2, "value": 20}) + "\n")
+    chain = dc.read_json(
+        tmp_dir.as_uri(), format="jsonl", spec=Rec, session=test_session
+    )
+
+    assert chain.select("jsonl.id").to_values("jsonl.id") == [2]
+    assert dc.read_dataset("recs", session=test_session).to_values("r") == [
+        Rec(id=1, value=10)
+    ]
+
+
+def test_read_json_narrowed_with_a_delta_result_key(tmp_dir, test_session):
+    # the read keeps the file's path in `src`, the delta result key
+    (tmp_dir / "t.jsonl").write_text(json.dumps({"id": 1, "src": "t.jsonl"}) + "\n")
+    chain = dc.read_json(
+        tmp_dir.as_uri(),
+        format="jsonl",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="jsonl.src",
+        session=test_session,
+    )
+
+    assert chain.select("jsonl.id").to_values("jsonl.id") == [1]
+    assert chain.count() == 1
+
+
+def test_narrowed_json_reads_with_other_arguments_share_no_results(
+    tmp_dir, test_session
+):
+    class Rec(dc.DataModel):
+        id: int
+        value: int
+
+    rows = [{"id": i, "value": i, "a": {"id": 10 + i, "value": 0}} for i in range(3)]
+    (tmp_dir / "t.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def ids(**kwargs):
+        chain = dc.read_json(
+            tmp_dir.as_uri(), format="jsonl", spec=Rec, session=test_session, **kwargs
+        )
+        return sorted(chain.select("jsonl.id").to_values("jsonl.id"))
+
+    assert ids(nrows=1) == [0]
+    assert ids(nrows=3) == [0, 1, 2]
+    assert ids(jmespath="a", column="jsonl") == [10, 11, 12]
+
+
+def test_read_json_counts_a_model_without_fields(tmp_dir, test_session):
+    class Empty(dc.DataModel):
+        pass
+
+    (tmp_dir / "t.jsonl").write_text("{}\n{}\n")
+    chain = dc.read_json(
+        tmp_dir.as_uri(), format="jsonl", spec=Empty, session=test_session
+    )
+
+    assert chain.count() == 2
+
+
+@pytest.mark.parametrize("checkpoints", [True, False])
+@pytest.mark.parametrize("given_spec", [True, False])
+def test_read_json_narrowed_keeps_the_rows_a_full_read_keeps(
+    tmp_dir, test_session, monkeypatch, checkpoints, given_spec
+):
+    if not checkpoints:
+        monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "True")
+
+    class Rec(dc.DataModel):
+        id: int
+        value: int
+
+    # the schema comes from the first row: `value` is a required int
+    (tmp_dir / "sample.jsonl").write_text(json.dumps({"id": 0, "value": 0}) + "\n")
+    rows = [{"id": 1, "value": 2}, {"id": 2, "value": "bad"}, {"id": 3}]
+    (tmp_dir / "data" / "t.jsonl").parent.mkdir()
+    (tmp_dir / "data" / "t.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows)
+    )
+    chain = dc.read_json(
+        (tmp_dir / "data").as_uri(),
+        format="jsonl",
+        session=test_session,
+        **(
+            {"spec": Rec}
+            if given_spec
+            else {"schema_from": (tmp_dir / "sample.jsonl").as_uri()}
+        ),
+    )
+
+    assert chain.select("jsonl.id").to_values("jsonl.id") == [1]
+    assert chain.count() == 1
+    assert chain.to_values("jsonl.id") == [1]
+
+
+@pytest.mark.parametrize(
+    "order,expected",
+    [
+        (("ints", "strings"), ([1], [2])),
+        (("strings", "ints"), ([2], [1])),
+    ],
+)
+def test_read_json_narrowed_same_model_name_different_schemas(
+    tmp_dir, test_session, order, expected
+):
+    data_path = tmp_dir / "data.jsonl"
+    data_path.write_text('{"id":1,"v":42}\n{"id":2,"v":"text"}\n')
+    samples = {
+        "ints": tmp_dir / "ints.jsonl",
+        "strings": tmp_dir / "strings.jsonl",
+    }
+    samples["ints"].write_text('{"id":0,"v":1}\n')
+    samples["strings"].write_text('{"id":0,"v":"sample"}\n')
+
+    projected = {}
+    results = []
+    for key in order:
+        chain = dc.read_json(
+            data_path.as_uri(),
+            schema_from=samples[key].as_uri(),
+            format="jsonl",
+            model_name="Record",
+            session=test_session,
+        )
+        udf = chain._query.steps[-1].udf.inner.project({"jsonl__id"})
+        assert udf is not None
+        projected[key] = udf
+        results.append(chain.to_values("jsonl.id"))
+
+    assert tuple(results) == expected
+    for include_body in (True, False):
+        assert projected["ints"].hash(include_body) != projected["strings"].hash(
+            include_body
+        )
+
+    repeat = dc.read_json(
+        data_path.as_uri(),
+        schema_from=samples[order[0]].as_uri(),
+        format="jsonl",
+        model_name="Record",
+        session=test_session,
+    )
+    repeat_udf = repeat._query.steps[-1].udf.inner.project({"jsonl__id"})
+    assert repeat_udf is not None
+    for include_body in (True, False):
+        assert repeat_udf.hash(include_body) == projected[order[0]].hash(include_body)
 
 
 def test_read_parquet_columns_are_part_of_the_step(abc_parquet, test_session):
@@ -8344,3 +8555,8 @@ def test_save_refuses_colliding_dict_keys_inside_a_collection(
 
     with pytest.raises(UdfError, match="would be lost"):
         chain.save("nested_keys")
+
+
+def test_skip_execution_raises_with_its_reason():
+    with pytest.raises(dc.DataChainSkipException, match="No new data"):
+        dc.skip_execution("No new data")

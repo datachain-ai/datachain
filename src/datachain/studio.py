@@ -59,13 +59,6 @@ RECONNECT_BACKOFF_MAX_SEC = 60
 
 
 def process_jobs_args(args: "Namespace"):
-    if args.cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
     if args.cmd == "run":
         return create_job(
             query_file=args.file,
@@ -102,14 +95,7 @@ def process_jobs_args(args: "Namespace"):
     raise DataChainError(f"Unknown command '{args.cmd}'.")
 
 
-def process_pipeline_args(args: "Namespace", catalog: "Catalog"):  # noqa: PLR0911
-    if args.cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
+def process_pipeline_args(args: "Namespace", catalog: "Catalog"):
     if args.cmd == "create":
         return create_pipeline(
             catalog,
@@ -139,13 +125,6 @@ def process_pipeline_args(args: "Namespace", catalog: "Catalog"):  # noqa: PLR09
 
 
 def process_auth_cli_args(args: "Namespace"):
-    if args.cmd is None:
-        print(
-            f"Use 'datachain {args.command} --help' to see available options",
-            file=sys.stderr,
-        )
-        return 1
-
     if args.cmd in ("login", "logout") and args.local:
         raise DataChainError(
             "--local is no longer supported: Studio tokens are saved only in your "
@@ -227,10 +206,19 @@ def login(args: "Namespace"):
     reject_empty("--hostname", args.hostname and normalize_url(args.hostname))
     for team_name in args.team or ():
         reject_empty("--team", team_name)
+    reject_empty("--scopes", args.scopes)
     current_url = get_studio_url()
     name = args.name
     hostname = normalize_url(args.hostname or current_url)
     scopes = args.scopes
+    if scopes is not None:
+        parts = [part.strip() for part in scopes.split(",")]
+        if not all(parts):
+            raise DataChainError(
+                "--scopes can't contain blank items "
+                "(use a comma-separated list like DATASETS,JOBS)."
+            )
+        scopes = ",".join(parts)
     # `--team a --team a` is one team.
     team_names = list(dict.fromkeys(args.team)) if args.team else None
     expires_in_days = args.expires_in
@@ -252,6 +240,7 @@ def login(args: "Namespace"):
             # /workspace would be dropped.
             hostname=f"{hostname}/",
             scopes=scopes,
+            role=args.role,
             team_names=team_names,
             expires_in_days=expires_in_days,
             open_browser=open_browser,
@@ -1119,7 +1108,8 @@ def get_pipeline_status(name: str, team_name: str | None):
     print(f"Progress: {completed}/{total} jobs completed")
 
     if data.get("error_message"):
-        print(f"Error: {data.get('error_message')}")
+        label = "Error" if data.get("status") in ("FAILED", "CANCELED") else "Note"
+        print(f"{label}: {data.get('error_message')}")
 
     # Display job runs
     job_runs = data.get("job_runs", [])
