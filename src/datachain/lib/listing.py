@@ -708,10 +708,6 @@ def write_listing(
 
     table = None
     try:
-        if job:
-            metastore.link_dataset_version_to_job(
-                dataset.versions[0].id, job.id, is_creator=True
-            )
         table_name = warehouse.dataset_table_name(dataset, version)
         table = warehouse.create_dataset_rows_table(
             f"{table_name}__{dataset.versions[0].uuid[:8]}", columns=columns
