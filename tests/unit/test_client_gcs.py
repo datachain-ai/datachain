@@ -370,13 +370,7 @@ def gcs_stub_url():
 
 
 @pytest.fixture
-def stub_client(request, gcs_stub_url, tmp_path, mocker):
-    if hasattr(ExtendedGcsFileSystem, "_get_bucket_type"):
-        mocker.patch.object(
-            ExtendedGcsFileSystem,
-            "_get_bucket_type",
-            AsyncMock(return_value=extended_gcsfs.BucketType.UNKNOWN),
-        )
+def stub_client(request, gcs_stub_url, tmp_path):
     client = GCSClient(
         "b",
         {
