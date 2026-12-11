@@ -521,6 +521,8 @@ class Client(ABC):
         use_cache: bool = True,
         cb: Callback = DEFAULT_CALLBACK,
         block_size: int | None = None,
+        *,
+        exact_ranges: bool = False,
     ) -> BinaryIO:
         """Open a file, including files in tar archives.
 
@@ -532,7 +534,15 @@ class Client(ABC):
         if use_cache and (cache_path := self.cache.get_path(file)):
             return open(cache_path, mode="rb")
         assert not file.location
-        return FileWrapper(self._open_remote(file, block_size), cb)  # type: ignore[return-value]
+        stream = (
+            self._open_remote_ranges(file)
+            if exact_ranges
+            else self._open_remote(file, block_size)
+        )
+        return FileWrapper(stream, cb)  # type: ignore[return-value]
+
+    def _open_remote_ranges(self, file: "File") -> BinaryIO:
+        return self._open_remote(file, 0)
 
     def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
         self.check_unchanged(file)

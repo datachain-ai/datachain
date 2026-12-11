@@ -664,7 +664,7 @@ def _row_prefetch_targets(
     to_fetch: list[File] = []
     targets: list[tuple[File, bool]] = []
     for obj in _row_files(row, batch_columns):
-        if not obj.path:
+        if not obj.path or obj._supports_partial_read():
             continue
         target = obj._prefetch_target()
         if not target.path:
@@ -1209,6 +1209,8 @@ class Generator(UDFBase):
     async def _prefetch_file(
         self, file: File, download_cb: Callback | None = None
     ) -> bool:
+        if file._supports_partial_read():
+            return False
         target = file._prefetch_target()
         if not target.path or (
             self.prefetch_max_size is not None
