@@ -2274,17 +2274,17 @@ class SQLJoin(Step):
                 self.rname,
             )
             renames = {
-                root + sep + tail: roots[root] + (sep + tail if tail else "")
-                for root, sep, tail in paths
+                root + sep + tail: roots[root] + sep + tail for root, sep, tail in paths
             }
         else:
             renames = dict(self.right_renames)
 
         mapped = []
         for col in right_columns:
-            if col.name not in renames:
-                raise ValueError(f"Missing merge rename for right column {col.name!r}")
-            target = renames[col.name]
+            # A column outside the plan is not a right signal (e.g. one left
+            # in SQL by a projection), so the merged schema can't read it.
+            if (target := renames.get(col.name)) is None:
+                continue
             if not self.inner:
                 col = _as_nullable_scalar(col)
             mapped.append(col if target == col.name else col.label(target))

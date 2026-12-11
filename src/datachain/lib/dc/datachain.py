@@ -1815,7 +1815,11 @@ class DataChain:
                 new_schema
             )
 
-        return self._select_schema(new_schema)
+        columns = new_schema.db_signals()
+        return self._evolve(
+            query=self._query.select(*columns),
+            signal_schema=new_schema,
+        )
 
     def select_except(self, *args: str | Column) -> "Self":
         """Select all signals except the specified ones.
@@ -1834,17 +1838,11 @@ class DataChain:
         args = self._signal_names(args, "select_except()")
         new_schema = self.signals_schema.select_except_signals(*args)
 
-        return self._select_schema(new_schema)
-
-    def _select_schema(self, schema: SignalSchema) -> "Self":
-        columns = schema.db_signals()
-        query = self._query
-        if not columns:
-            # A fieldless projection still needs one SQL row per input row.
-            query = query.clone(new_table=False)
-            query.steps.append(RegenerateSystemColumns(query.catalog))
-            columns = ["sys__id", "sys__rand"]
-        return self._evolve(query=query.select(*columns), signal_schema=schema)
+        columns = new_schema.db_signals()
+        return self._evolve(
+            query=self._query.select(*columns),
+            signal_schema=new_schema,
+        )
 
     @delta_disabled  # type: ignore[arg-type]
     def group_by(  # noqa: C901, PLR0912, PLR0915

@@ -1820,12 +1820,14 @@ class SignalSchema:
         merged.update((merged_name(k), t) for k, t in right_schema.values.items())
 
         # Flatten after renaming. A trailing underscore in a root overlaps
-        # the DB delimiter, including on a model's _type_tag.
+        # the DB delimiter, including on a model's _type_tag. Leaves go last,
+        # so a model node never shadows a column of the same DB name.
+        flat = sorted(right_schema.get_flat_tree(), key=lambda node: not node[2])
         renames = {
             DEFAULT_DELIMITER.join(path): ColumnMeta.to_db_name(
                 merged_name(".".join(path))
             )
-            for path, _, _, _ in right_schema.get_flat_tree()
+            for path, _, _, _ in flat
         }
         return SignalSchema(merged), renames
 

@@ -383,41 +383,53 @@ def test_merge_after_zero_leaf_projection(test_session, keep_model):
     right = (
         base.select("marker") if keep_model else base.select_except("id", "right_id")
     )
-    assert set(right._query.apply_steps().select().selected_columns.keys()) == {
-        "sys__id",
-        "sys__rand",
-    }
     saved = right.persist()
     keys = saved.to_values("sys.id")
     assert len(keys) == 2
-    lookup = dc.read_values(key=keys, session=test_session)
-    assert sorted(
-        lookup.merge(saved, "key", "sys.id", inner=True).to_values("key")
-    ) == sorted(keys)
+    lookup = dc.read_values(key=keys, id=[7, 8], session=test_session)
+    merged = lookup.merge(saved, "key", "sys.id", inner=True)
+    assert sorted(merged.to_list("key", "id")) == sorted(zip(keys, [7, 8], strict=True))
 
 
-def test_raw_join_uses_sql_roots_for_delimited_names(test_session):
+def test_zero_leaf_projection_union(test_session):
+    chain = dc.read_values(x=[1, 2], session=test_session).select_except("x", "sys")
+    assert chain.union(chain).count() == 4
+
+
+def test_merge_model_node_does_not_shadow_column(test_session):
+    class B(DataModel):
+        pass
+
+    class A(DataModel):
+        b: B
+
+    left = dc.read_values(id=[1], a=[0], session=test_session)
+    right = dc.read_values(id=[1], a__b=[5], a=[A(b=B())], session=test_session)
+    assert left.merge(right, "id").to_values("a__b") == [5]
+
+
+def test_raw_join_keeps_delimited_names(test_session):
     left = dc.read_values(id=[1], session=test_session)._query
-    right = left.select(id__=dc.C.id)
-    (row,) = left.join(right, left.c("id") == right.c("id__")).to_db_records()
-    assert row == {"id": 1, "right_id": 1}
+    right = left.select(id=dc.C.id, id__=dc.C.id + 1)
+    (row,) = left.join(right, left.c("id") == right.c("id")).to_db_records()
+    assert row == {"id": 1, "right_id": 1, "right_id__": 2}
 
 
 @pytest.mark.parametrize("renames", [(), (("id", "right_id"),)])
-def test_join_rejects_incomplete_right_renames(test_session, renames):
+def test_join_skips_columns_outside_right_renames(test_session, renames):
     query = dc.read_values(id=[1], payload=["x"], session=test_session)._query
-    with pytest.raises(ValueError, match="Missing merge rename for right column"):
-        query.join(query, "id", right_renames=renames).to_db_records()
+    (row,) = query.join(query, "id", right_renames=renames).to_db_records()
+    assert "payload" in row
+    assert set(row) - {"id", "payload"} == {t for _, t in renames}
 
 
-def test_merge_rejects_unmodeled_column_in_saved_dataset(test_session):
+def test_merge_ignores_unmodeled_column_in_saved_dataset(test_session):
     left = dc.read_values(id=[1], payload=["x"], session=test_session)
     left._query.save("old", feature_schema={"id": "int"})
     right = dc.read_dataset("old", session=test_session)
-    with pytest.raises(
-        ValueError, match="Missing merge rename for right column 'payload'"
-    ):
-        left.merge(right, "id").to_list()
+    assert left.merge(right, "id").to_list("id", "payload", "right_id") == [
+        (1, "x", 1)
+    ]
 
 
 def test_merge_rename_collides_with_existing_column_matches_schema(test_session):
