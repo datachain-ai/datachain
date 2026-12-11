@@ -3750,8 +3750,8 @@ def _narrowed_json_fields(monkeypatch) -> list[list[str]]:
     narrowed: list[list[str]] = []
     project = _ReadJson.project
 
-    def spy(self, names):
-        if (projected := project(self, names)) is not None:
+    def spy(self, names, filters=()):
+        if (projected := project(self, names, filters)) is not None:
             [model] = projected.output.values.values()
             narrowed.append(list(model.model_fields))
         return projected

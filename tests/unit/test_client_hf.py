@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gzip
 import importlib
 import json
 import pickle
@@ -17,13 +18,15 @@ from urllib.parse import parse_qs, unquote
 
 import pytest
 from fsspec.asyn import sync
+from fsspec.callbacks import DEFAULT_CALLBACK, Callback
 from huggingface_hub import hf_file_system
 from huggingface_hub.errors import (
     EntryNotFoundError,
     GatedRepoError,
     HfHubHTTPError,
+    RemoteEntryNotFoundError,
 )
-from huggingface_hub.hf_file_system import HfFileSystemFile
+from huggingface_hub.hf_file_system import HfFileSystemFile, HfFileSystemStreamFile
 from huggingface_hub.utils import _http, get_session
 
 from datachain.asyn import get_loop
@@ -248,6 +251,7 @@ def hub():
 
 @pytest.fixture
 def client(catalog, hub):
+    catalog.cache.clear()  # it outlives a test
     return HfClient("datasets", {"token": False}, catalog.cache)
 
 
@@ -409,12 +413,17 @@ def test_open_object_huggingface_block_size_zero_reads_only_asked_bytes(
 
 @pytest.mark.parametrize("block_size", [None, 0])
 @pytest.mark.parametrize("path", ["org/repo@main/a.txt", "org/repo/a.txt"])
-def test_open_reads_the_listed_commit(client, hub, block_size, path):
-    file = File(source=client.uri, path=path, size=4, version=OLD)
+@pytest.mark.parametrize("size", [4, 0], ids=["known-size", "unknown-size"])
+def test_open_reads_the_listed_commit_without_folder_or_revision_lookups(
+    client, hub, block_size, path, size
+):
+    file = File(source=client.uri, path=path, size=size, version=OLD)
 
     with client.open_object(file, use_cache=False, block_size=block_size) as stream:
         assert stream.read() == b"old!"
     assert not [r for r in hub.requests if "main" in r]
+    assert not [r for r in hub.requests if "/revision/" in r or "/tree/" in r]
+    assert bool([r for r in hub.requests if "/paths-info/" in r]) == (not size)
 
 
 @pytest.mark.parametrize("version,data", [(OLD, b"old!"), ("", b"newer!")])
@@ -444,7 +453,12 @@ def test_cache_fill_checks_the_path_at_its_version(client, hub, version):
 
 def test_a_file_whose_revision_is_gone_asks_for_a_new_listing(client, hub):
     file = File(source=client.uri, path="org/repo/a.txt", version="c" * 40, size=4)
-    for read in (client.put_in_cache, partial(client.open_object, use_cache=False)):
+    reads = (
+        client.put_in_cache,
+        partial(_read_one, client, count=1),
+        partial(_read_one, client, count=-1),
+    )
+    for read in reads:
         with pytest.raises(
             FileNotFoundError,
             match="^" + re.escape("hf://datasets/org/repo/a.txt is not"),
@@ -459,8 +473,29 @@ def test_a_revision_gone_after_a_read_asks_for_a_new_listing(client, hub):
         assert stream.read() == b"old!"
     del hub.commits[OLD]
 
-    with pytest.raises(FileNotFoundError, match="not available at revision"):
-        client.put_in_cache(file)
+    reads = [
+        partial(_read_one, client, block_size=b, count=n)
+        for b in (None, 0)
+        for n in (1, -1)
+    ]
+    for read in (client.put_in_cache, *reads):
+        with pytest.raises(FileNotFoundError, match="not available at revision"):
+            read(file)
+
+
+def _read_one(client, file, block_size=None, count=1):
+    with client.open_object(file, use_cache=False, block_size=block_size) as stream:
+        return stream.read(count)
+
+
+@pytest.mark.parametrize("size", [0, 4])
+def test_a_missing_file_without_a_version_is_just_missing(client, hub, size):
+    file = File(source=client.uri, path="org/repo/missing.txt", size=size)
+    for read in (client.put_in_cache, partial(_read_one, client)):
+        with pytest.raises(FileNotFoundError) as error:
+            read(file)
+        assert "revision" not in str(error.value)
+        assert error.value.__cause__ is not error.value
 
 
 def test_a_relisting_reads_the_hubs_current_tree(client, hub):
@@ -545,7 +580,7 @@ def test_resolve_path_pins_any_uri_revision(client, hub, prefix, path):
         OLD,
         "a.tar",
     )
-    assert {r.rsplit("/", 1)[1] for r in hub.requests if "/revision/" in r} == {OLD}
+    assert hub.requests == []
 
 
 @pytest.mark.parametrize(
@@ -564,8 +599,14 @@ def test_resolve_path_keeps_at_sign_in_file_name(client, path, revision, expecte
 
 def test_pinned_missing_namespaced_repo_does_not_fall_back_to_short_repo(catalog, hub):
     fs = HfClient("models", {"token": False}, catalog.cache).fs.sync_fs
+    resolved = fs.resolve_path("gpt2/missing@main/file.txt", revision=OLD)
+    assert (resolved.repo_id, resolved.revision, resolved.path_in_repo) == (
+        "gpt2/missing",
+        OLD,
+        "file.txt",
+    )
     with pytest.raises(FileNotFoundError):
-        fs.resolve_path("gpt2/missing@main/file.txt", revision=OLD)
+        fs.resolve_path("gpt2/missing@main/file.txt", revision="other")
     assert not [r for r in hub.requests if r.startswith("/api/models/gpt2/revision/")]
 
 
@@ -1131,6 +1172,17 @@ def test_bucket_paths_resolve_without_a_revision(catalog, hub):
     assert resolved.bucket_id == "org/bucket"
 
 
+def test_bucket_download_uses_the_filesystem(catalog, hub, mocker):
+    hub.bucket["a.txt"] = b"bucket data"
+    client = HfClient("buckets", {"token": False}, catalog.cache)
+    file = File(source=client.uri, path="org/bucket/a.txt", size=11)
+    get_file = mocker.spy(client.fs, "_get_file")
+    client.put_in_cache(file, callback=Callback())
+    get_file.assert_awaited_once()
+    with client.open_object(file) as stream:
+        assert stream.read() == b"bucket data"
+
+
 def test_anon_translates_to_token_false_and_credentials_detected():
     assert HfClient.has_explicit_credentials({"token": "hf_secret"})
     assert not HfClient.has_explicit_credentials({"anon": True})
@@ -1140,8 +1192,427 @@ def test_anon_translates_to_token_false_and_credentials_detected():
     assert fs_override.sync_fs.token is False
 
 
+def test_writing_a_file_commits_it(client, hub):
+    with client.fs.sync_fs.open("datasets/org/repo/b.txt", "wb") as f:
+        f.write(b"written")
+
+    assert hub.commits[hub.refs["main"]] == {"a.txt": b"newer!", "b.txt": b"written"}
+    with pytest.raises(NotImplementedError):  # the SDK's own modes stay
+        client.fs.sync_fs.open("datasets/org/repo/b.txt", "ab")
+
+
+@pytest.mark.parametrize("block_size", [None, 0])
+@pytest.mark.parametrize(
+    "path", ["org/repo@main/a.txt", "org/repo@v1/a.txt", "org/repo/a.txt"]
+)
+def test_open_file_url_uses_explicit_commit_without_metadata(
+    client, hub, path, block_size
+):
+    hub.requests.clear()
+    with client.fs.sync_fs.open(
+        f"datasets/{path}", "rb", block_size=block_size, revision=OLD, size=4
+    ) as stream:
+        assert stream.url() == (
+            f"https://huggingface.co/datasets/org/repo/resolve/{OLD}/a.txt"
+        )
+    assert hub.requests == []
+
+
+def test_bucket_stream_url_is_the_sdks(catalog, hub):
+    hub.bucket["file"] = b"data"
+    fs = HfClient("buckets", {"token": False}, catalog.cache).fs.sync_fs
+    with fs.open("buckets/org/bucket/file", "rb", block_size=0) as stream:
+        assert stream.url() == fs.url("buckets/org/bucket/file")
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda c, f: c.put_in_cache(f),
+        lambda c, f: c.open_object(f, use_cache=False).read(1),
+        lambda c, f: c.open_object(f, use_cache=False, block_size=0).read(),
+    ],
+    ids=["cache", "open", "stream"],
+)
+def test_download_missing_file_raises_file_not_found(client, hub, read):
+    file = File(source=client.uri, path="org/repo/missing.txt", size=4, version=OLD)
+    with pytest.raises(FileNotFoundError):
+        read(client, file)
+
+
+def test_listed_files_across_commits_make_zero_metadata_requests(client, hub):
+    commits = [f"{i:040x}" for i in range(1, 6)]
+    files = []
+    for i, sha in enumerate(commits):
+        body = f"payload-{i}".encode()
+        hub.commit(sha, {f"f{i}.txt": body})
+        files.append(
+            File(
+                source=client.uri,
+                path=f"org/repo/f{i}.txt",
+                size=len(body),
+                version=sha,
+            )
+        )
+
+    hub.requests.clear()
+    for i, file in enumerate(files):
+        expected = f"payload-{i}".encode()
+        for block_size in (None, 0):
+            with client.open_object(
+                file, use_cache=False, block_size=block_size
+            ) as stream:
+                assert stream.read(3) + stream.read() == expected
+            with client.open_object(
+                file, use_cache=False, block_size=block_size
+            ) as stream:
+                assert stream.read() == expected
+        client.put_in_cache(file)
+        with client.open_object(file) as stream:
+            assert stream.read() == expected
+
+    assert hub.requests
+    assert all("/resolve/" in r for r in hub.requests)
+
+
+@pytest.mark.parametrize("encoded", [False, True], ids=["chunked", "gzip"])
+def test_download_without_plain_content_length_makes_no_metadata_requests(
+    client, hub, encoded
+):
+    def serve(request, body):
+        if encoded:
+            payload = gzip.compress(body)
+            return hub.response(
+                [payload],
+                headers={
+                    "Content-Encoding": "gzip",
+                    "Content-Length": str(len(payload)),
+                },
+            )
+        return hub.response([body])
+
+    hub.serve_file = serve
+    file = File(source=client.uri, path="org/repo/a.txt", size=4, version=OLD)
+    hub.requests.clear()
+
+    client.put_in_cache(file)
+
+    with client.open_object(file) as stream:
+        assert stream.read() == b"old!"
+    assert all("/resolve/" in r for r in hub.requests)
+
+
+def test_size_lookup_retries_transient_errors(client, hub, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    errors = [hub.http.Response(429), hub.http.Response(503)]
+    hub.intercept = lambda request: (
+        errors.pop(0) if _paths_info(request) is not None and errors else None
+    )
+    file = File(source=client.uri, path="org/repo/a.txt", size=-1, version=OLD)
+
+    client.put_in_cache(file)
+
+    with client.open_object(file) as stream:
+        assert stream.read() == b"old!"
+    assert not errors
+
+
+def test_size_lookup_preserves_gated_repo_error(client, hub):
+    hub.intercept = lambda request: (
+        hub._error(403, "GatedRepo") if _paths_info(request) is not None else None
+    )
+    file = File(source=client.uri, path="org/repo/a.txt", size=0, version=OLD)
+
+    for call in (client.put_in_cache, partial(client.open_object, use_cache=False)):
+        with pytest.raises(GatedRepoError):
+            call(file)
+
+
+def test_download_creates_missing_parent_directory(client, hub, tmp_path):
+    dst = tmp_path / "missing" / "nested" / "a.txt"
+    sync(
+        get_loop(),
+        client.get_file,
+        "hf://datasets/org/repo/a.txt",
+        str(dst),
+        DEFAULT_CALLBACK,
+        OLD,
+        4,
+    )
+    assert dst.read_bytes() == b"old!"
+
+
+def test_local_destination_error_is_not_reported_as_unavailable_revision(
+    client, hub, tmp_path
+):
+    with pytest.raises(OSError) as error:
+        sync(
+            get_loop(),
+            client.get_file,
+            "hf://datasets/org/repo/a.txt",
+            str(tmp_path),
+            DEFAULT_CALLBACK,
+            OLD,
+            4,
+        )
+    assert "not available at revision" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "length,size",
+    [("8", 8), ("8", -1), (None, 8), (None, -1), (None, 0)],
+    ids=[
+        "length-known",
+        "length-unlisted-neg",
+        "no-length-known",
+        "no-length-unlisted-neg",
+        "no-length-unlisted-zero",
+    ],
+)
+def test_download_truncated_stream_raises_and_does_not_cache(client, hub, length, size):
+    hub.commit(OLD, {"a.txt": b"01234567"})
+    headers = {"Content-Length": length} if length else {}
+    hub.serve_file = lambda request, body: hub.response([body[:4]], headers=headers)
+    file = File(source=client.uri, path="org/repo/a.txt", size=size, version=OLD)
+
+    with pytest.raises(OSError, match="Expected 8 bytes"):
+        client.put_in_cache(file)
+    assert not client.cache.contains(file)
+
+
+def _interrupted(first: bytes):
+    def chunks():
+        yield first
+        raise RuntimeError("stream interrupted")
+
+    return chunks
+
+
+def test_download_resumes_dropped_connection_with_partial_206(client, hub):
+    hub.commit(OLD, {"a.txt": b"01234567"})
+    client.CHUNK_SIZE = 4
+    ranges = []
+
+    def serve(request, body):
+        ranges.append(request.headers.get("range"))
+        if len(ranges) == 1:
+            return hub.response(_interrupted(b"0123"), headers={"Content-Length": "8"})
+        return hub.response(
+            [b"4567"], 206, {"Content-Length": "4", "Content-Range": "bytes 4-7/8"}
+        )
+
+    hub.serve_file = serve
+    file = File(source=client.uri, path="org/repo/a.txt", size=8, version=OLD)
+
+    client.put_in_cache(file)
+    with client.open_object(file) as f:
+        assert f.read() == b"01234567"
+    assert ranges == [None, "bytes=4-"]
+
+
+@pytest.mark.parametrize(
+    "status,headers,retry_body",
+    [
+        (200, {"Content-Length": "8"}, b"01234567"),
+        (206, {"Content-Length": "4", "Content-Range": "bytes 0-3/8"}, b"0123"),
+        (206, {"Content-Length": "4"}, b"0123"),
+    ],
+    ids=["full-200", "wrong-content-range", "missing-content-range"],
+)
+def test_download_resume_rejects_non_matching_response_without_caching(
+    client, hub, status, headers, retry_body
+):
+    hub.commit(OLD, {"a.txt": b"01234567"})
+    client.CHUNK_SIZE = 4
+    calls = 0
+
+    def serve(request, body):
+        nonlocal calls
+        calls += 1
+        if calls % 2 == 1:
+            return hub.response(_interrupted(b"0123"), headers={"Content-Length": "8"})
+        return hub.response([retry_body], status, headers)
+
+    hub.serve_file = serve
+    with client.fs.sync_fs.open(
+        "datasets/org/repo/a.txt", "rb", block_size=0, revision=OLD
+    ) as stream:
+        assert stream.read(4) == b"0123"
+        with pytest.raises(OSError):
+            stream.read(4)
+        assert stream.loc == 4
+
+    file = File(source=client.uri, path="org/repo/a.txt", size=8, version=OLD)
+    with pytest.raises(OSError):
+        client.put_in_cache(file)
+    assert not client.cache.contains(file)
+
+
+@pytest.mark.parametrize("block_size", [None, 0])
+@pytest.mark.parametrize(
+    "client_name,path,delete",
+    [
+        ("datasets", "datasets/org/repo/a.txt", lambda h: h.commits[NEW].clear()),
+        ("datasets", "datasets/org/repo@main/a.txt", lambda h: h.commits[NEW].clear()),
+        ("buckets", "buckets/org/bucket/a.txt", lambda h: h.bucket.clear()),
+    ],
+    ids=["default-branch", "named-branch", "bucket"],
+)
+def test_non_commit_and_bucket_open_uses_sdk_classes(
+    catalog, hub, client_name, path, delete, block_size
+):
+    hub.bucket["a.txt"] = b"data"
+    fs = HfClient(client_name, {"token": False}, catalog.cache).fs.sync_fs
+    expected_cls = HfFileSystemStreamFile if block_size == 0 else HfFileSystemFile
+    with fs.open(path, "rb", block_size=block_size) as stream:
+        assert type(stream) is expected_cls
+        delete(hub)
+        with pytest.raises(RemoteEntryNotFoundError):
+            stream.read(1)
+
+
+def test_deleted_repository_raises_file_not_found(client, hub):
+    for size in (4, -1):
+        file = File(source=client.uri, path="org/missing/a.txt", size=size, version=OLD)
+        for read in (
+            client.put_in_cache,
+            partial(_read_one, client, block_size=None),
+            partial(_read_one, client, block_size=0),
+        ):
+            with pytest.raises(FileNotFoundError, match="not available at revision"):
+                read(file)
+    for version in (OLD, "", "main"):
+        file = File(source=client.uri, path="org/missing/a.txt", version=version)
+        with pytest.raises(FileNotFoundError):
+            sync(get_loop(), client.get_size, file)
+
+
+def test_gated_repository_read_preserves_gated_repo_error(client, hub):
+    hub.intercept = lambda request: hub._error(403, "GatedRepo")
+    for size in (4, -1):
+        file = File(source=client.uri, path="org/repo/a.txt", size=size, version=OLD)
+        for read in (
+            client.put_in_cache,
+            partial(_read_one, client, block_size=None),
+            partial(_read_one, client, block_size=0),
+        ):
+            with pytest.raises(GatedRepoError):
+                read(file)
+
+
+def test_empty_file_with_unknown_size_looks_up_size_once(client, hub):
+    hub.commit(OLD, {"empty.txt": b""})
+    file = File(source=client.uri, path="org/repo/empty.txt", size=-1, version=OLD)
+    hub.requests.clear()
+
+    client.put_in_cache(file)
+
+    with client.open_object(file) as stream:
+        assert stream.read() == b""
+    assert len([r for r in hub.requests if "/paths-info/" in r]) == 1
+
+
+def test_missing_repo_root_at_commit_raises_file_not_found(client, hub):
+    fs = client.fs.sync_fs
+    with pytest.raises(FileNotFoundError):
+        fs.info(f"datasets/org/missing@{OLD}")
+    with pytest.raises(FileNotFoundError):
+        fs.resolve_path("datasets/org/missing", revision=OLD)
+    assert fs.info(f"datasets/org/repo@{OLD}")["type"] == "directory"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_download_waits_for_size_lookup_cleanup(client, hub, tmp_path):
+    started, release = threading.Event(), threading.Event()
+
+    def hold_paths_info(request):
+        if _paths_info(request) is not None:
+            started.set()
+            assert release.wait(2)
+
+    hub.intercept = hold_paths_info
+    dst = tmp_path / "out"
+    task = asyncio.create_task(
+        client.get_file("hf://datasets/org/repo/a.txt", str(dst), DEFAULT_CALLBACK, OLD)
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not dst.exists()
+    assert not [r for r in hub.requests if "/resolve/" in r]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancellations", [1, 2])
+async def test_cancelled_download_waits_for_stream_cleanup(
+    client, hub, tmp_path, cancellations
+):
+    hub.commit(OLD, {"a.txt": b"chunk1chunk2"})
+    client.CHUNK_SIZE = 6
+    started, release = threading.Event(), threading.Event()
+
+    def chunks():
+        started.set()
+        assert release.wait(2)
+        yield b"chunk1"
+        yield b"chunk2"
+
+    hub.serve_file = lambda request, body: hub.response(
+        chunks, headers={"Content-Length": "12"}
+    )
+    dst = tmp_path / "out"
+    task = asyncio.create_task(
+        client.get_file("hf://datasets/org/repo/a.txt", str(dst), DEFAULT_CALLBACK, OLD)
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        for _ in range(cancellations):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert hub.closed
+    assert dst.read_bytes() == b"chunk1"
+
+
 def test_hf_filesystem_is_pickleable(catalog):
     fs = HfClient("datasets", {"token": False}, catalog.cache).fs.sync_fs
     restored = pickle.loads(pickle.dumps(fs))  # noqa: S301
     assert type(restored) is type(fs)
     assert restored.storage_options == fs.storage_options
+
+
+def test_fs_get_file_reads_the_file_at_its_revision(client, hub, tmp_path):
+    hub.commit(OLD, {"x": b"old"})
+    hub.commit(NEW, {"x/y": b"new"}, "main")  # x is a folder on main
+    dst = tmp_path / "x"
+
+    client.fs.sync_fs.get_file("datasets/org/repo/x", str(dst), revision=OLD)
+
+    assert dst.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("size", [-1, 0])
+def test_a_missing_file_of_unknown_size_asks_for_a_new_listing(client, hub, size):
+    file = File(source=client.uri, path="org/repo/missing.txt", size=size, version=OLD)
+
+    for call in (client.put_in_cache, partial(client.open_object, use_cache=False)):
+        with pytest.raises(FileNotFoundError, match="update=True"):
+            call(file)
+
+
+def test_an_invalid_path_at_a_commit_resolves_as_the_sdk_does(client, hub):
+    with pytest.raises(Exception) as ours:
+        client.fs.sync_fs.resolve_path("datasets/org", revision=OLD)
+    with pytest.raises(Exception) as sdk:
+        hf_file_system.HfFileSystem().resolve_path("datasets/org", revision=OLD)
+    assert type(ours.value) is type(sdk.value)

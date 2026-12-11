@@ -706,3 +706,113 @@ def test_dataset_list_record_has_version_with_uuid(dataset_list_record):
 
     record = replace(dataset_list_record, _versions=[])
     assert record.has_version_with_uuid("anything") is False
+
+
+def test_added_file_columns_restricts_to_file_models_and_compatible_annotations():
+    import sqlalchemy as sa
+
+    from datachain.lib.data_model import DataModel
+    from datachain.lib.file import File, ImageFile, TextFile
+    from datachain.lib.signal_schema import SignalSchema
+    from datachain.query.dataset import _added_file_columns
+
+    class NonFileIntMd5(DataModel):
+        path: str = ""
+        md5: int = 0
+
+    class NonFileStrMd5(DataModel):
+        path: str = ""
+        md5: str = "unset"
+
+    class NullableMd5File(File):
+        md5: str | None = None
+
+    class IntMd5File(File):
+        md5: int = 0  # type: ignore[assignment]
+
+    class Wrapper(DataModel):
+        f: File
+        other: NonFileStrMd5
+
+    file_partial = SignalSchema({"file": File}).to_partial("file.path", "file.md5")
+    img_partial = SignalSchema({"img": ImageFile}).to_partial("img.path", "img.md5")
+    nonfile_partial = SignalSchema({"nf": NonFileStrMd5}).to_partial(
+        "nf.path", "nf.md5"
+    )
+
+    schema = SignalSchema(
+        {
+            "file": File,
+            "img": ImageFile,
+            "txt": TextFile,
+            "opt_file": File | None,
+            "union_item": File | NonFileStrMd5,
+            "opt_union": ImageFile | NonFileIntMd5 | None,
+            "wrap": Wrapper | None,
+            "nf_int": NonFileIntMd5,
+            "nf_str": NonFileStrMd5,
+            "null_md5_file": NullableMd5File,
+            "int_md5_file": IntMd5File,
+            "partial_file": file_partial.values["file"],
+            "partial_img": img_partial.values["img"],
+            "partial_nf": nonfile_partial.values["nf"],
+        }
+    )
+
+    md = sa.MetaData()
+    table = sa.Table(
+        "legacy",
+        md,
+        sa.Column("file__path", sa.String),
+        sa.Column("img__path", sa.String),
+        sa.Column("txt__path", sa.String),
+        sa.Column("opt_file___type_tag", sa.String),
+        sa.Column("opt_file__path", sa.String),
+        sa.Column("union_item___type_tag", sa.String),
+        sa.Column("union_item__File__path", sa.String),
+        sa.Column("union_item__NonFileStrMd5__path", sa.String),
+        sa.Column("opt_union___type_tag", sa.String),
+        sa.Column("opt_union__ImageFile__path", sa.String),
+        sa.Column("opt_union__NonFileIntMd5__path", sa.String),
+        sa.Column("wrap___type_tag", sa.String),
+        sa.Column("wrap__f__path", sa.String),
+        sa.Column("wrap__other__path", sa.String),
+        sa.Column("nf_int__path", sa.String),
+        sa.Column("nf_str__path", sa.String),
+        sa.Column("null_md5_file__path", sa.String),
+        sa.Column("int_md5_file__path", sa.String),
+        sa.Column("partial_file__path", sa.String),
+        sa.Column("partial_img__path", sa.String),
+        sa.Column("partial_nf__path", sa.String),
+    )
+
+    added = {col.name: col for col in _added_file_columns(table, schema)}
+
+    assert set(added) == {
+        "file__md5",
+        "img__md5",
+        "txt__md5",
+        "opt_file__md5",
+        "union_item__File__md5",
+        "opt_union__ImageFile__md5",
+        "wrap__f__md5",
+        "partial_file__md5",
+        "partial_img__md5",
+    }
+
+    for non_nullable in (
+        "file__md5",
+        "img__md5",
+        "txt__md5",
+        "partial_file__md5",
+        "partial_img__md5",
+    ):
+        assert not getattr(added[non_nullable].type, "dc_nullable", False)
+
+    for nullable in (
+        "opt_file__md5",
+        "union_item__File__md5",
+        "opt_union__ImageFile__md5",
+        "wrap__f__md5",
+    ):
+        assert getattr(added[nullable].type, "dc_nullable", False)

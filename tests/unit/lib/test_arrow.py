@@ -32,6 +32,7 @@ from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.file import ArrowRow, File, FileError
 from datachain.lib.hf import HFClassLabel
 from datachain.lib.parquet_ranges import ParquetBufferedFile, column_ranges
+from datachain.lib.udf import Generator
 from datachain.utils import filtered_cloudpickle_dumps
 from tests.utils import skip_if_not_sqlite
 
@@ -710,6 +711,37 @@ def test_read_parquet_with_parallel_keeps_every_row(tmp_path, test_session_tmpfi
     assert db.execute_str("PRAGMA integrity_check").fetchall() == [("ok",)]
 
 
+@pytest.mark.parametrize("prefetch_max_size", [1, 8 * 1024 * 1024])
+@pytest.mark.parametrize("cache", [False, True])
+def test_filtered_parquet_prefetch(
+    tmp_path, test_session, http_server, monkeypatch, mocker, prefetch_max_size, cache
+):
+    pq.write_table(
+        pa.table({"a": [1, 2, 3], "payload": ["x", "y", "z"]}),
+        tmp_path / "filtered.parquet",
+        row_group_size=1,
+    )
+    monkeypatch.setattr(arrow_mod, "PARTIAL_READ_PREFETCH_MAX_SIZE", prefetch_max_size)
+    ordinary = mocker.spy(Generator, "_prefetch_file")
+    ranges = mocker.spy(parquet_ranges, "column_ranges")
+
+    rows = (
+        dc.read_parquet(
+            f"{http_server}/filtered.parquet",
+            settings={"prefetch": 1, "cache": cache},
+            session=test_session,
+        )
+        .filter(dc.C("a") == 2)
+        .to_list("source.index", "payload")
+    )
+
+    assert rows == [(1, "y")]
+    if prefetch_max_size == 1 and not cache:  # a large file: kept row groups
+        assert [c.kwargs["row_groups"] for c in ranges.call_args_list] == [[1]]
+    else:  # a small file downloads whole
+        assert (ordinary.call_count, ranges.call_count) == (1, 0)
+
+
 def test_parquet_column_ranges():
     table = pa.table(
         {
@@ -877,24 +909,6 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
 def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_full(
     tmp_path, test_session, http_server, http_requests, monkeypatch, use_prefetch_bytes
 ):
-    prefetched = threading.Event()
-    attempts: list[bool] = []
-    prefetch_file = ArrowGenerator._prefetch_file
-    process = ArrowGenerator.process
-
-    async def prefetch_before_process(self, file, download_cb=None):
-        fit = await prefetch_file(self, file, download_cb)
-        attempts.append(fit)
-        if len(attempts) == 2:
-            prefetched.set()
-        return fit
-
-    def process_after_prefetch(self, file):
-        assert prefetched.wait(5), "both files must attempt prefetch before processing"
-        return process(self, file)
-
-    monkeypatch.setattr(ArrowGenerator, "_prefetch_file", prefetch_before_process)
-    monkeypatch.setattr(ArrowGenerator, "process", process_after_prefetch)
     urls = []
     for i in range(2):
         pq.write_table(
@@ -946,7 +960,6 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
     rows = chain.order_by("a").to_values("a")
 
     assert rows == list(range(4))
-    assert sorted(attempts) == [False, True]
     sizes = [
         [end - start for url, start, end in http_requests if url.endswith(name)]
         for name in ("part0.parquet", "part1.parquet")

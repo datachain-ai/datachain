@@ -570,6 +570,7 @@ class Catalog:
         in_memory: bool = False,
         *,
         source_client_configs: dict[str, dict[str, Any]] | None = None,
+        lance_storage_options: dict[tuple[str, str], dict[str, Any]] | None = None,
     ):
         datachain_dir = DataChainDir(cache=cache_dir, tmp=tmp_dir)
         datachain_dir.init()
@@ -579,6 +580,9 @@ class Catalog:
         self.client_config = client_config if client_config is not None else {}
         # Client configs of the storage sources (File.source) its chains listed.
         self.source_client_configs = dict(source_client_configs or {})
+        # Lance storage options of the tables read, by (source, path); kept out of
+        # rows, as they can hold secrets.
+        self.lance_storage_options = dict(lance_storage_options or {})
         self._init_params = {
             "cache_dir": cache_dir,
             "tmp_dir": tmp_dir,
@@ -593,11 +597,14 @@ class Catalog:
         return Session.get(catalog=self)._with_catalog(self)
 
     def get_init_params(self) -> dict[str, Any]:
-        return {
+        params: dict[str, Any] = {
             **self._init_params,
             "client_config": self.client_config,
             "source_client_configs": self.source_client_configs,
         }
+        if self.lance_storage_options:
+            params["lance_storage_options"] = self.lance_storage_options
+        return params
 
     def copy(self, cache=True, db=True):
         """

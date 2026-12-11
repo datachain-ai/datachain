@@ -2,10 +2,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import sqlalchemy
+from sqlalchemy.sql.elements import quoted_name
 
 import datachain as dc
-from datachain import C, func
+from datachain import func
 from datachain.lib import arrow
+from datachain.lib.arrow import ArrowGenerator
+from datachain.lib.dc import C
 from datachain.lib.file import File
 from datachain.sql.types import Int64
 from tests.utils import skip_if_not_sqlite
@@ -14,13 +17,14 @@ from tests.utils import skip_if_not_sqlite
 @pytest.fixture
 def arrow_reads(monkeypatch):
     reads = []
-    read_batches = arrow.read_batches
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
 
-    def record(ds, *args, **kw):
-        reads.append(kw.get("columns") or ds.schema.names)
-        return read_batches(ds, *args, **kw)
+        def record(ds, *args, _fn=fn, **kw):
+            reads.append(kw.get("columns") or ds.schema.names)
+            return _fn(ds, *args, **kw)
 
-    monkeypatch.setattr(arrow, "read_batches", record)
+        monkeypatch.setattr(arrow, name, record)
     return reads
 
 
@@ -33,6 +37,41 @@ def rows_parquet(tmp_dir):
                 "a": [3, 2, 1, 1],
                 "b": [30, 20, 10, 10],
                 "c": [100, 200, 300, 400],
+            }
+        ),
+        path,
+    )
+    return path.as_uri()
+
+
+@pytest.fixture
+def arrow_rows(monkeypatch):
+    rows = []
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
+
+        def record(ds, *args, _fn=fn, **kw):
+            total = 0
+            for idx, batch in _fn(ds, *args, **kw):
+                total += batch.num_rows
+                yield idx, batch
+            rows.append(total)
+
+        monkeypatch.setattr(arrow, name, record)
+    return rows
+
+
+@pytest.fixture
+def nulls_parquet(tmp_dir):
+    path = tmp_dir / "nulls.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "x": pa.array([10, None, 20, 30], type=pa.int64()),
+                "s": pa.array(["a", None, "b", "c"], type=pa.large_string()),
+                "flag": pa.array([True, None, False, True], type=pa.bool_()),
+                "cat": pa.array(["k1", None, "k2", "k1"]).dictionary_encode(),
             }
         ),
         path,
@@ -197,6 +236,24 @@ def test_read_parquet_mutate_after_select_reuses_narrow_checkpoint(
     assert mutated.to_list("a", "c") == [(3, 4), (2, 3), (1, 2), (1, 2)]
     assert mutated.filter(C("c") > 2).to_list("a", "c") == [(3, 4), (2, 3)]
     assert arrow_reads == [["a"]]
+
+
+def test_read_parquet_filtered_map_is_not_rerun_by_a_join_on_sys_id(
+    rows_parquet, test_session, arrow_rows
+):
+    calls = 0
+
+    def slow(a: int) -> int:
+        nonlocal calls
+        calls += 1
+        return a + 1
+
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    mapped = chain.filter(C("a") >= 2).map(x=slow)
+    assert mapped.to_values("x") == [4, 3]
+    mapped.merge(chain.select("c"), on="sys.id").to_list()
+    assert calls == 2
+    assert arrow_rows[0] == 2
 
 
 def test_read_parquet_map_is_not_rerun_by_a_join_on_sys_id(
@@ -632,6 +689,505 @@ def test_read_parquet_zero_column_count(tmp_dir, test_session):
     assert dc.read_parquet(path.as_uri(), session=test_session).count() == 0
 
 
+def test_filter_between_on_values(test_session):
+    chain = dc.read_values(x=[1, 2, 3, 4], session=test_session)
+    assert chain.filter(C("x").between(2, 3)).order_by("x").to_values("x") == [2, 3]
+    assert chain.filter(~C("x").between(2, 3)).order_by("x").to_values("x") == [1, 4]
+
+
+def test_read_parquet_filter_prunes_row_groups_and_streams_payload(
+    tmp_dir, test_session, mocker, monkeypatch
+):
+    path = tmp_dir / "multi_rg.parquet"
+    table = pa.table(
+        {
+            "a": [1, 2, 10, 20, 100, 200, 100, 100, 200, 100, 100, 100],
+            "b": [10, 20, 10, 70, 50, 60, 50, 50, 60, 50, 50, 50],
+            "payload": [f"p{i}" for i in range(12)],
+        }
+    )
+    with pq.ParquetWriter(path, table.schema) as writer:
+        writer.write_table(table.slice(0, 2))  # rg 0: pruned by stats (a < 10)
+        writer.write_table(table.slice(2, 2))  # rg 1: passes stats, 0 hits for b == 60
+        writer.write_table(table.slice(4, 8))  # rg 2: 8 rows, hits at pos 1 and 4
+
+    monkeypatch.setattr(ArrowGenerator, "DEFAULT_BATCH_SIZE", 2)
+    monkeypatch.setattr(arrow, "SMALL_ROW_GROUP_BYTES", 0)
+    scan_rest = mocker.spy(arrow, "_scan_group_rest")
+    res = (
+        dc.read_parquet(path.as_uri(), session=test_session)
+        .filter((C("a") >= 10) & (C("b") == 60))
+        .select("payload", "source.index")
+        .to_list("payload", "source.index")
+    )
+    assert sorted(res) == [("p5", 5), ("p8", 8)]
+    assert scan_rest.call_count == 1
+
+
+def test_read_parquet_filter_coalesces_remaining_row_groups_after_two_match(
+    tmp_dir, test_session, mocker, monkeypatch
+):
+    path = tmp_dir / "seven_rg.parquet"
+    table = pa.table(
+        {
+            # rg 0 and rg 1 match (1); rg 2..5 (4-group window) and rg 6 have 0s
+            # alongside 2s so statistics keep all 7 groups for C("a") == 1.
+            "a": [1, 0, 1, 0, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2],
+            "payload": [f"p{i}" for i in range(14)],
+        }
+    )
+    pq.write_table(table, path, row_group_size=2)
+    monkeypatch.setattr(arrow, "SMALL_ROW_GROUP_BYTES", 0)
+    scan_spy = mocker.spy(arrow, "_scan_groups")
+    rest_spy = mocker.spy(arrow, "_scan_group_rest")
+
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    res = (
+        chain.filter(C("a") == 1)
+        .select("payload", "source.index")
+        .to_list("payload", "source.index")
+    )
+    assert sorted(res) == [("p0", 0), ("p2", 2)]
+    # rg 0 and rg 1 use _scan_group_rest; rg 2..5 use one 4-group _scan_groups
+    # window (0 hits -> resets matched=0); rg 6 probes filter column only (0 hits).
+    assert rest_spy.call_count == 2
+    assert scan_spy.call_count == 1
+
+    all_res = (
+        chain.filter(C("a") >= 0)
+        .select("payload", "source.index")
+        .to_list("payload", "source.index")
+    )
+    assert len(all_res) == 14
+    # rg 0 and rg 1 use _scan_group_rest; rg 2..5 and rg 6 use two _scan_groups windows.
+    assert rest_spy.call_count == 4
+    assert scan_spy.call_count == 3
+
+
+def test_read_parquet_filter_without_select_preserves_source_index_and_all_columns(
+    tmp_dir, test_session, arrow_rows
+):
+    path = tmp_dir / "rg.parquet"
+    table = pa.table(
+        {
+            "id": [10, 20, 30, 40],
+            "text": ["w0", "w1", "w2", "w3"],
+        }
+    )
+    pq.write_table(table, path, row_group_size=2)
+
+    chain = dc.read_parquet(path.as_uri(), session=test_session).filter(C("id") == 30)
+    ((source, i, text),) = chain.to_list("source", "id", "text")
+    assert arrow_rows == [1]
+    assert (source.index, i, text) == (2, 30, "w2")
+    assert source.read() == {"id": 30, "text": "w2"}
+
+
+def test_parse_tabular_nrows_zero_with_a_filter_reads_nothing(
+    rows_parquet, test_session
+):
+    chain = dc.read_storage(rows_parquet, session=test_session).parse_tabular(
+        format="parquet", nrows=0, source=False
+    )
+    assert chain.filter(C("a") == 2).to_values("a") == []
+
+
+def test_read_parquet_filter_with_nested_column_preserves_source_index(
+    tmp_dir, test_session
+):
+    path = tmp_dir / "nested_filter.parquet"
+    pq.write_table(
+        pa.table({"a": [10, 20, 30], "nested": [{"x": 1}, {"x": 2}, {"x": 3}]}),
+        path,
+    )
+    res = (
+        dc.read_parquet(path.as_uri(), session=test_session)
+        .filter(C("a") == 20)
+        .to_list("source.index", "a", "nested.x")
+    )
+    assert res == [(1, 20, 2)]
+
+
+def test_read_parquet_filter_skips_empty_file(tmp_dir, test_session):
+    empty = pa.table({"id": pa.array([], pa.int64()), "x": pa.array([], pa.int64())})
+    pq.write_table(empty, tmp_dir / "a.parquet")
+    pq.write_table(pa.table({"id": [1, 2], "x": [7, 8]}), tmp_dir / "b.parquet")
+    chain = dc.read_parquet(tmp_dir.as_uri() + "/", session=test_session)
+    assert chain.filter(C("x") == 7).to_values("id") == [1]
+
+
+@pytest.mark.parametrize(
+    "predicate,expected_a,expected_indices",
+    [
+        (C("a") == 2, [2], [1]),
+        (C("a") != 1, [3, 2], [0, 1]),
+        (C("a") < 2, [1, 1], [2, 3]),
+        (C("a") <= 2, [2, 1, 1], [1, 2, 3]),
+        (C("a") > 1, [3, 2], [0, 1]),
+        (C("a") >= 2, [3, 2], [0, 1]),
+        ((C("a") == 1) & (C("c") == 400), [1], [3]),
+        ((C("a") == 3) | (C("c") == 400), [3, 1], [0, 3]),
+        (~(C("a") == 1), [3, 2], [0, 1]),
+        (~((C("a") == 1) | (C("a") == 2)), [3], [0]),
+        (C("a").in_([2, 3]), [3, 2], [0, 1]),
+        (C("a").not_in([1, 2]), [3], [0]),
+        (~C("a").in_([1, 2]), [3], [0]),
+        (C("a").between(2, 3), [3, 2], [0, 1]),
+        (~C("a").between(2, 3), [1, 1], [2, 3]),
+    ],
+)
+def test_read_parquet_filter_pushdown_operators(
+    rows_parquet,
+    test_session,
+    predicate,
+    expected_a,
+    expected_indices,
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    full = dc.read_parquet(
+        rows_parquet,
+        output={"a": int, "b": int, "c": int},
+        session=test_session,
+    )
+    expected = list(zip(expected_a, expected_indices, strict=True))
+    assert (
+        chain.filter(predicate).to_list("a", "source.index")
+        == full.filter(predicate).to_list("a", "source.index")
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        pytest.param(C("x").is_(None), [1], id="is_none"),
+        pytest.param(C("x").is_not(None), [0, 2, 3], id="is_not_none"),
+        pytest.param(C("x").in_([10, 30]), [0, 3], id="in"),
+        pytest.param(C("x").not_in([10, 30]), [2], id="not_in"),
+        pytest.param(~C("x").in_([10, 20]), [3], id="not_in_expr"),
+        pytest.param(
+            (C("x").not_in([10, 30])) | C("x").is_(None),
+            [1, 2],
+            id="not_in_or_is_none",
+        ),
+        pytest.param(C("s") == "b", [2], id="large_string_eq"),
+        pytest.param(C("cat") == "k2", [2], id="dictionary_eq"),
+        pytest.param(C("flag"), [0, 3], id="bool_col"),
+    ],
+)
+def test_read_parquet_filter_pushdown_nulls_and_booleans(
+    nulls_parquet, test_session, predicate, expected
+):
+    chain = dc.read_parquet(nulls_parquet, session=test_session)
+    full = dc.read_parquet(
+        nulls_parquet,
+        output={
+            "id": int,
+            "x": int | None,
+            "s": str | None,
+            "flag": bool | None,
+            "cat": str | None,
+        },
+        session=test_session,
+    )
+    assert (
+        chain.filter(predicate).to_values("id")
+        == full.filter(predicate).to_values("id")
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        pytest.param(C("cat").is_(None) | (C("id") == 0), [0, 1, 4, 5], id="some_null"),
+        pytest.param(C("an").is_(None), list(range(8)), id="all_null"),
+    ],
+)
+def test_read_parquet_filter_is_none_on_dictionary_column_keeps_null_row_groups(
+    tmp_dir, test_session, predicate, expected
+):
+    path = tmp_dir / "dict.parquet"
+    cat = ["k1", None, "k2", "k1", None, None, "k3", "k3"]
+    pq.write_table(
+        pa.table(
+            {
+                "id": list(range(8)),
+                "cat": pa.array(cat).dictionary_encode(),
+                "an": pa.array([None] * 8, type=pa.string()).dictionary_encode(),
+            }
+        ),
+        path,
+        row_group_size=2,
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    assert sorted(chain.filter(predicate).to_values("id")) == expected
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        pytest.param(C("flag").is_(False), [2], id="is_false"),
+        pytest.param(C("flag").is_not(True), [1, 2], id="is_not_true"),
+        pytest.param(
+            ~(C("flag").is_(True) & (C("id") < 2)),
+            [1, 2, 3],
+            id="not_is_true_and_lt",
+        ),
+    ],
+)
+def test_read_parquet_filter_pushdown_boolean_is_true_and_false(
+    nulls_parquet, test_session, predicate, expected
+):
+    # ClickHouse evaluates IS NOT TRUE on nullable UInt8 without matching NULL.
+    chain = dc.read_parquet(nulls_parquet, session=test_session)
+    full = dc.read_parquet(
+        nulls_parquet,
+        output={
+            "id": int,
+            "x": int | None,
+            "s": str | None,
+            "flag": bool | None,
+            "cat": str | None,
+        },
+        session=test_session,
+    )
+    assert (
+        chain.filter(predicate).to_values("id")
+        == full.filter(predicate).to_values("id")
+        == expected
+    )
+
+
+def test_read_parquet_filter_partial_pushdown_with_sql_predicate(
+    rows_parquet, test_session
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    res = (
+        chain.filter((C("a") == 1) & (C("c") + 1 > 350))
+        .select("c", "source.index")
+        .to_list("c", "source.index")
+    )
+    assert res == [(400, 3)]
+
+
+def test_read_parquet_different_filters_do_not_collide_in_cache(
+    rows_parquet, test_session, arrow_reads
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    assert chain.filter(C("a") == 3).to_values("b") == [30]
+    assert chain.filter(C("a") == 2).to_values("b") == [20]
+    assert chain.to_values("b") == [30, 20, 10, 10]
+    assert arrow_reads == [["a", "b"], ["a", "b"], ["b"]]
+
+
+def test_read_parquet_filters_with_long_in_lists_get_their_own_reads(
+    rows_parquet, test_session
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    in_a = [-1000 - i for i in range(100)]
+    in_b = in_a.copy()
+    in_a[45] = 3
+    in_b[45] = 2
+    assert chain.filter(C("a").in_(in_a)).to_values("b") == [30]
+    assert chain.filter(C("a").in_(in_b)).to_values("b") == [20]
+
+
+def test_read_parquet_filter_leaves_named_bind_to_sql(rows_parquet, test_session):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    # every parameter of one name takes the last value at execution
+    first, last = sqlalchemy.bindparam("a", 3), sqlalchemy.bindparam("a", 2)
+    assert chain.filter(C("a") == first, C("a") == last).to_values("b") == [20]
+
+
+def test_read_parquet_filter_across_select_and_order_by(
+    rows_parquet, test_session, arrow_rows
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    assert chain.select("a", "b").filter(C("a") == 3).to_list("a", "b") == [(3, 30)]
+    assert chain.order_by("b").filter(C("b") == 20).to_list("a", "b") == [(2, 20)]
+    res = (
+        chain.select("a", "b")
+        .order_by("b")
+        .filter(C("a") < 3)
+        .filter(C("b") >= 20)
+        .to_list("a", "b")
+    )
+    assert res == [(2, 20)]
+    assert arrow_rows == [1, 1, 1]
+    grouped = (
+        chain.filter(C("a") > 1)
+        .group_by(n=dc.func.count(), partition_by="a")
+        .order_by("a")
+        .to_list("a", "n")
+    )
+    assert grouped == [(2, 1), (3, 1)]
+
+
+def test_read_parquet_filter_does_not_push_across_limit_or_mutate(
+    rows_parquet, test_session
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    assert chain.limit(1).filter(C("a") == 2).to_values("a") == []
+    assert chain.mutate(a=C("a") + 10).filter(C("a") == 12).to_values("a") == [12]
+    assert [
+        r[0] for r in chain._query.select(a=C("a") + 1).select("a").filter(C("a") == 2)
+    ] == [2, 2]
+    assert [
+        r[0] for r in chain._query.select(a=C("b")).select("a").filter(C("a") == 20)
+    ] == [20]
+
+
+def test_read_parquet_filter_skips_nullable_field_with_non_optional_output():
+    from datachain.lib.arrow_filter import to_arrow_filter
+
+    nullable_schema = pa.schema([pa.field("x", pa.int64(), nullable=True)])
+    non_null_schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
+    assert to_arrow_filter([C("x") == 0], nullable_schema, {"x": int}) is None
+    assert (
+        to_arrow_filter([C("x") == 0], nullable_schema, {"x": int | None}) is not None
+    )
+    assert to_arrow_filter([C("x") == 0], non_null_schema, {"x": int}) is not None
+    assert to_arrow_filter([C("x") < 2**64], non_null_schema, {"x": int}) is None
+    assert to_arrow_filter([C("x") < 2**40], non_null_schema, {"x": int}) is not None
+
+
+_UUID = "12345678-1234-5678-1234-567812345678"
+
+
+@pytest.mark.parametrize(
+    "rows,bind",
+    [
+        (
+            [_UUID.replace("-", ""), "x"],
+            sqlalchemy.literal(
+                _UUID, sqlalchemy.Uuid(as_uuid=False), literal_execute=True
+            ),
+        ),
+        (
+            [_UUID.replace("-", ""), _UUID],
+            sqlalchemy.literal(
+                _UUID,
+                sqlalchemy.String().with_variant(
+                    sqlalchemy.Uuid(as_uuid=False), "sqlite"
+                ),
+                literal_execute=True,
+            ),
+        ),
+        (
+            [b"a", b"b"],
+            sqlalchemy.literal(b"a", sqlalchemy.LargeBinary(), literal_execute=True),
+        ),
+    ],
+)
+def test_read_parquet_filter_skips_bind_whose_type_converts_value(
+    rows, bind, tmp_dir, test_session, monkeypatch
+):
+    pq.write_table(pa.table({"q": rows}), path := tmp_dir / "q.parquet")
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    in_bind = sqlalchemy.bindparam(
+        None,
+        [bind.value],
+        type_=bind.type,
+        expanding=True,
+        literal_execute=bind.literal_execute,
+    )
+    exprs = (
+        C("q") == bind,
+        C("q") != bind,
+        C("q").in_(in_bind),
+        C("q").not_in(in_bind),
+        C("q").between(bind, bind),
+    )
+    pushed = [chain.filter(e).to_values("q") for e in exprs]
+    monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
+    assert pushed == [chain.filter(e).to_values("q") for e in exprs]
+
+
+@skip_if_not_sqlite
+def test_read_parquet_filter_unpushable_types_fall_back_to_sql(tmp_dir, test_session):
+    path = tmp_dir / "floats.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "f": [1.5, 0.5, float("nan"), None],
+                "s": ["0", "5", "9", "9"],
+                "n": pa.nulls(4),
+                "u": pa.array([0, 1, 2, 3], type=pa.uint64()),
+            }
+        ),
+        path,
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    assert chain.filter(C("f") != 1.5).to_values("id") == [1]
+    assert chain.filter(~((C("id") == 0) | (C("f") == 0.5))).to_values("id") == []
+    assert chain.filter((C("id") == 0) | (C("f") == 0.5)).to_values("id") == [0, 1]
+    assert chain.filter(C("f").is_(None)).to_values("id") == [2, 3]
+    assert chain.filter(C("id").not_in([0, 1.5])).to_values("id") == [1, 2, 3]
+    assert chain.filter(C("id").in_([1, "2"])).to_values("id") == [1, 2]
+    assert chain.filter(C("id").between(0, 1.5)).to_values("id") == [0, 1]
+    assert chain.filter(C("id").between(0, "2")).to_values("id") == [0, 1, 2]
+    assert chain.filter(C("s")).to_values("id") == [1, 2, 3]
+    assert chain.filter(C("id") == True).to_values("id") == [1]  # noqa: E712
+    assert chain.filter(C("id") > "5").to_values("id") == []
+    assert chain.filter(C("s") == 5).to_values("id") == [1]
+    assert chain.filter(C("n").in_(["foo"])).to_values("id") == []
+    assert chain.filter(C("u") > -1).to_values("id") == [0, 1, 2, 3]
+
+
+def test_read_parquet_filter_on_blank_column_name(tmp_dir, test_session):
+    blank = tmp_dir / "blank.parquet"
+    pq.write_table(pa.table({"": [0, 1, 2], "n": [10, 11, 12]}), blank)
+    res = (
+        dc.read_parquet(blank.as_uri(), session=test_session)
+        .filter(C("c0") == 1)
+        .to_list("source.index", "c0", "n")
+    )
+    assert res == [(1, 1, 11)]
+
+
+def test_read_parquet_filter_on_column_missing_in_one_file(tmp_dir, test_session):
+    drift_dir = tmp_dir / "drift"
+    drift_dir.mkdir()
+    pq.write_table(
+        pa.table({"a": [0, 1, 2, 3]}), drift_dir / "f1.parquet", row_group_size=2
+    )
+    pq.write_table(
+        pa.table({"a": [1, 2, 3, 4], "extra": ["w", "x", "y", "z"]}),
+        drift_dir / "f2.parquet",
+        row_group_size=2,
+    )
+    drift = dc.read_parquet(drift_dir.as_uri(), session=test_session)
+    assert drift.filter(C("extra").is_(None) & (C("a") == 2)).to_list(
+        "source.index", "a", "extra"
+    ) == [(2, 2, None)]
+
+
+def test_read_parquet_cached_hive_partitioning(tmp_dir, test_session):
+    part_dir = tmp_dir / "hive" / "year=2024"
+    part_dir.mkdir(parents=True)
+    file_path = part_dir / "x.parquet"
+    pq.write_table(pa.table({"a": [1, 2]}), file_path)
+    for uri in (
+        (tmp_dir / "hive").as_uri(),
+        file_path.as_uri().replace("%3D", "="),
+    ):
+        for _ in range(2):
+            chain = dc.read_parquet(uri, session=test_session, settings={"cache": True})
+            rows = chain.to_list("source", "a", "year")
+            assert [(a, y) for _, a, y in rows] == [(1, 2024), (2, 2024)]
+            assert rows[0][0].read() == {"a": 1, "year": 2024}
+
+
+def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
+    j = pa.array(['{"a":1}', '{"a":2}'], pa.json_())
+    pq.write_table(pa.table({"id": [1, 2], "j": j}), path := tmp_dir / "j.parquet")
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    assert chain.filter(C("j") == '{"a":2}').to_values("id") == [2]
+
+
 @pytest.fixture
 def three_columns(tmp_dir, test_session):
     path = tmp_dir / "rand_join.parquet"
@@ -646,8 +1202,8 @@ def three_columns(tmp_dir, test_session):
     "join",
     [
         pytest.param(
-            lambda c: c.merge(c.filter(C("id") > 0), on="sys.rand", inner=True),
-            id="chain_and_its_filter",
+            lambda c: c.merge(c.mutate(x=C("id") + 1), on="sys.rand", inner=True),
+            id="chain_and_its_mutate",
         ),
         pytest.param(
             lambda c: (
@@ -688,3 +1244,170 @@ def test_row_generator_used_columns_includes_delta_key(test_session):
         session=test_session,
     ).gen(lambda a: [(1, a + 1)], params=["a"], output={"id": int, "d": int})
     assert chain._query.steps[-1].used_columns() == {"a", "id"}
+
+
+def test_read_parquet_filtered_read_numbers_only_the_rows_it_keeps(
+    rows_parquet, test_session, arrow_rows
+):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    kept = chain.filter(C("a") < 3).filter(C("sys.id") <= 2)
+
+    # sys values belong to the table a read writes, which has the rows a < 3
+    assert sorted(kept.to_values("c")) == [200, 300]
+    assert arrow_rows == [3]
+
+
+def test_read_parquet_reads_a_file_without_the_filter_column_unfiltered(
+    tmp_dir, test_session, arrow_rows
+):
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False), ("a", pa.int64())])
+    (tmp_dir / "d").mkdir()
+    pq.write_table(
+        pa.table({"x": [0, 1], "a": [1, 2]}, schema=schema), tmp_dir / "d/a.parquet"
+    )
+    pq.write_table(pa.table({"a": [3, 4]}), tmp_dir / "d/b.parquet")
+    chain = dc.read_parquet((tmp_dir / "d").as_uri(), session=test_session)
+
+    chain.filter(C("x") == 0).to_values("a")
+
+    # a file without `x` reads it as NULLs, which the warehouse may store as 0
+    assert sorted(arrow_rows) == [1, 2]
+
+
+def test_read_parquet_filters_a_hive_partition_column(
+    tmp_dir, test_session, arrow_rows
+):
+    for year, a in ((2024, 1), (2025, 2)):
+        (tmp_dir / "p" / f"year={year}").mkdir(parents=True)
+        pq.write_table(
+            pa.table({"a": [a]}), tmp_dir / "p" / f"year={year}" / "x.parquet"
+        )
+    chain = dc.read_parquet(
+        (tmp_dir / "p").as_uri(), partitioning="hive", session=test_session
+    )
+
+    assert chain.filter(C("year") == 2025).to_values("a") == [2]
+    assert sorted(arrow_rows) == [0, 1]  # 2024 read no rows
+
+
+@pytest.mark.filterwarnings("ignore:SELECT statement has a cartesian product")
+def test_read_parquet_pushes_no_filter_on_a_column_another_relation_selected(
+    tmp_dir, test_session
+):
+    pq.write_table(pa.table({"x": [10, 20, 30]}), path := tmp_dir / "x.parquet")
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    other = sqlalchemy.select(sqlalchemy.literal(20).label("x")).subquery()
+    query = chain._query.select(other.c.x).select(C("x")).filter(C("x") == 20)
+    assert [r["x"] for r in query.to_db_records()] == [20, 20, 20]
+
+
+@skip_if_not_sqlite  # ClickHouse rejects the outer reference to `null`
+def test_read_parquet_pushes_no_filter_across_an_unquoted_select(tmp_dir, test_session):
+    pq.write_table(
+        pa.table({"null": [10, 20], "id": [1, 2]}), path := tmp_dir / "x.parquet"
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    unquoted = sqlalchemy.column(quoted_name("null", False))  # SQL NULL
+    query = (
+        chain._query.select(unquoted, C("id"))
+        .select(C("id"))
+        .filter(C("null").is_(None))
+    )
+    assert sorted(r["id"] for r in query.to_db_records()) == [1, 2]
+
+
+@pytest.mark.parametrize("negate", [False, True])
+def test_read_parquet_pushes_a_between_through_filter(
+    rows_parquet, test_session, arrow_rows, negate
+):
+    between = C("a").between(2, 3)
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    kept = chain.filter(~between if negate else between)
+    assert sorted(kept.to_values("a")) == ([1, 1] if negate else [2, 3])
+    assert arrow_rows == [2]
+
+
+def test_read_parquet_filters_a_between_of_a_typed_column(rows_parquet, test_session):
+    chain = dc.read_parquet(rows_parquet, session=test_session)
+    assert sorted(chain.filter(C("a", Int64).between(2, 3)).to_values("a")) == [2, 3]
+
+
+@skip_if_not_sqlite  # ClickHouse rejects a column no select kept
+def test_read_parquet_pushes_no_filter_on_a_column_a_select_dropped(
+    tmp_dir, test_session
+):
+    pq.write_table(
+        pa.table({"id": [1, 2], "select": ["a", "b"]}), path := tmp_dir / "s.parquet"
+    )
+    chain = dc.read_parquet(path.as_uri(), session=test_session)
+    kept = (
+        chain.select("id", "select")
+        .select("id")
+        .select("id")
+        .filter(C("select").between("select", "select"))
+    )
+    assert sorted(kept.to_values("id")) == [1, 2]
+
+
+def test_read_parquet_legacy_file_md5_scalar_projection(tmp_dir, test_session):
+    import json
+
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    from datachain.lib.data_model import DataModel
+
+    class Other(DataModel):
+        name: str = ""
+
+    path = tmp_dir / "legacy_file.parquet"
+    dc.read_values(
+        file=[
+            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
+            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
+        ],
+        opt_file=[
+            File(source="gs://b", path="opt.txt", size=3, etag="eo", md5="mo"),
+            None,
+        ],
+        item=[
+            File(source="gs://b", path="u.txt", size=2, etag="eu", md5="mu"),
+            Other(name="x"),
+        ],
+        output={
+            "file": File,
+            "opt_file": File | None,
+            "item": File | Other,
+        },
+        session=test_session,
+    ).to_parquet(path)
+
+    table = pq.read_table(path)
+    meta = dict(table.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            ct["fields"].pop("md5", None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    legacy = table.drop_columns(
+        ["file.md5", "opt_file.md5", "item.File.md5"]
+    ).replace_schema_metadata(meta)
+    pq.write_table(legacy, path)
+
+    uri = path.as_uri()
+    assert dc.read_parquet(uri, columns=["file.md5"], session=test_session).to_values(
+        "file.md5"
+    ) == ["", ""]
+    assert dc.read_parquet(
+        uri, columns=["file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", ""]
+    assert dc.read_parquet(
+        uri, columns=["file.md5"], output={"m": str}, session=test_session
+    ).to_values("m") == ["", ""]
+    assert dc.read_parquet(
+        uri, columns=["opt_file.md5"], session=test_session
+    ).to_values("opt_file.md5") == ["", None]
+    assert dc.read_parquet(
+        uri, columns=["opt_file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None]
+    assert dc.read_parquet(
+        uri, columns=["item.File.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None]

@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fsspec.asyn import sync
+from fsspec.asyn import sync, sync_wrapper
 from fsspec.callbacks import DEFAULT_CALLBACK
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -1131,18 +1131,21 @@ def test_open_object_reads_without_listing_metadata(client, unknown):
 @pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
 @pytest.mark.parametrize("version_aware", [True], indirect=True)
 @pytest.mark.parametrize("size", [0, 7])
-def test_open_object_rejects_inconsistent_pinned_size(client, mocker, size):
+def test_open_object_rejects_inconsistent_pinned_size(cloud_type, client, mocker, size):
     file = client.get_file_info("dogs/dog1")
     file.size = size
     opened = mocker.spy(client.fs, "open")
     with pytest.raises(FileNotFoundError, match=f"size was {size}, now 4"):
-        client.open_object(file, use_cache=False)
-    assert opened.spy_return.closed
+        client.open_object(file, use_cache=False).read()
+    if cloud_type == "s3" and size:  # a stream of S3 opens nothing of s3fs
+        assert opened.call_count == 0
+    else:
+        assert opened.spy_return.closed
 
 
 @pytest.mark.parametrize(
     "cloud_type,metadata_calls",
-    [("s3", 1), ("gs", 1), ("azure", 2)],
+    [("s3", 0), ("gs", 1), ("azure", 2)],
     indirect=["cloud_type"],
 )
 @pytest.mark.parametrize("version_aware", [False, True], indirect=True)
@@ -1150,8 +1153,9 @@ def test_open_object_reuses_backend_metadata_for_validation(
     client, mocker, metadata_calls
 ):
     file = client.get_file_info("dogs/dog1")
-    info = mocker.spy(client.fs, "info")
-    async_info = mocker.spy(client.fs, "_info")
+    info = mocker.spy(client.fs, "_info")
+    # info() runs through the spied _info() on every gcsfs version
+    mocker.patch.object(client.fs, "info", sync_wrapper(client.fs._info, client.fs))
     with client.open_object(file, use_cache=False, block_size=2) as stream:
         assert stream.read() == b"woof"
-    assert info.call_count + async_info.call_count == metadata_calls
+    assert info.call_count == metadata_calls

@@ -1,16 +1,21 @@
+import asyncio
+import contextvars
 import inspect
 import pickle
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import botocore.session
 import pytest
 from aiobotocore.awsrequest import AioAWSResponse
+from aiobotocore.session import AioSession
 from botocore.exceptions import ClientError
 from botocore.utils import parse_timestamp
 from fsspec.asyn import get_loop, sync
 
+from datachain.cache import Cache
 from datachain.client import s3 as s3_mod
 from datachain.client.s3 import (
     _FIELDS,
@@ -21,6 +26,7 @@ from datachain.client.s3 import (
     _rows_page,
 )
 from datachain.client.writeconfig import WriteConfig
+from datachain.lib.file import File
 from datachain.node import DirType, Node
 from datachain.nodes_thread_pool import NodeChunk
 
@@ -904,3 +910,334 @@ def test_s3_version_listing_retries_slowdown(mocker, monkeypatch):
     assert [row.path for row in page.rows] == ["a"]
     assert send.call_count == 6
     assert client.fs.s3.meta.config.retries["mode"] == "adaptive"
+
+
+def test_checked_read_runs_on_the_loop_of_its_filesystem(tmp_path, monkeypatch):
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    ran_on = []
+
+    async def read(self, file, length):
+        ran_on.append(asyncio.get_running_loop())
+        return b"meow"
+
+    monkeypatch.setattr(ClientS3, "_read_checked", read)
+    cache = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    config = {"anon": True, "loop": loop, "skip_instance_cache": True}
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+    try:
+        assert ClientS3("bucket", config, cache).read_checked(file) == b"meow"
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+    assert ran_on == [loop]
+
+
+_UNEXPECTED, _INCOMPLETE, _CHANGED = "unexpected response", "incomplete", "changed on"
+_SIZED = {"sized": True}
+_OTHER_UNSIZED = {"sized": False, "version": "v2"}
+
+
+@pytest.mark.parametrize(
+    "versions,asked,status,content_range,content_length,body,headers,result",
+    [
+        (("v1", ""), (0, None), 200, None, 4, b"meow", {}, b"meow"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", 2, b"me", {}, b"me"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", None, b"me", {}, b"me"),
+        (("v1", ""), (0, 16), 206, "bytes 0-3/4", 4, b"meow", {}, b"meow"),
+        (("v1", ""), (0, 2), 200, None, 4, b"meow", {}, b"me"),
+        (("v1",), (0, None), 200, None, None, b"meow", {}, b"meow"),
+        (("v1", ""), (0, None), 200, None, 4, b"meow", {"version": "v1"}, b"meow"),
+        (("",), (0, None), 200, None, None, b"meow", {}, None),
+        (("",), (0, 2), 200, None, None, b"meow", {"etag": "other"}, None),
+        (("v1", ""), (2, 4), 206, "bytes 2-3/4", 2, b"ow", _SIZED, b"ow"),
+        (("v1", ""), (2, 9), 206, "bytes 2-3/4", 2, b"ow", _SIZED, b"ow"),
+        (("v1", ""), (2, 4), 200, None, 4, b"meow", _SIZED, b"ow"),
+        (("",), (2, 4), 200, None, None, b"meow", _SIZED, b"ow"),
+        (("",), (0, 2), 206, "bytes 0-1/7", 2, b"me", {}, b"me"),
+        (("v1", ""), (2, 4), 206, "bytes 0-1/4", 2, b"me", _SIZED, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-2/4", 1, b"o", _SIZED, _UNEXPECTED),
+        (("",), (0, 2), 206, "bytes 0-1/7", 2, b"me", _SIZED, _CHANGED),
+        (("",), (0, 2), 200, None, 7, b"meowing", _SIZED, _CHANGED),
+        (("v1", ""), (0, None), 200, "bytes 0-1/4", 2, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 200, "bytes 2-3/4", 2, b"ow", {}, _UNEXPECTED),
+        (("v1", ""), (0, None), 206, "bytes 0-3/4", 4, b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, None), 203, None, 4, b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, None, 2, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes */4", 2, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 1-2/4", 2, b"eo", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-0/4", 1, b"m", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", 3, b"me", {}, _UNEXPECTED),
+        (("v1",), (0, None), 200, None, 4, b"meow", {"version": "v2"}, _UNEXPECTED),
+        (("v1",), (0, None), 200, None, None, b"meow", _OTHER_UNSIZED, _UNEXPECTED),
+        (("v1",), (0, 1), 200, None, 1 << 38, b"", {}, _CHANGED),
+        (("v1",), (0, 2), 206, "bytes 0-1/7", 2, b"me", {}, _CHANGED),
+        (("",), (0, None), 200, None, 4, b"meow", {"etag": "other"}, _CHANGED),
+        (("",), (0, 2), 206, "bytes 0-1/4", 2, b"me", {"etag": "other"}, _CHANGED),
+        (("v1", ""), (0, None), 200, None, 4, b"meo", {}, _INCOMPLETE),
+        (("v1", ""), (0, None), 200, None, 4, b"meow!", {}, _INCOMPLETE),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", 2, b"m", {}, _INCOMPLETE),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", None, b"meo", {}, _INCOMPLETE),
+        (("v1",), (0, None), 200, None, None, b"me", {}, _INCOMPLETE),
+        (("v1", ""), (0, None), 200, None, -1, b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, None), 200, None, "", b"meow", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/4", "2, 2", b"me", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-0/1", None, b"", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/2", 0, b"", {}, _CHANGED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/2", None, b"", {}, _CHANGED),
+        (("v1", ""), (0, 2), 206, "bytes 0--1/0", 0, b"", {}, _CHANGED),
+        (("v1",), (0, 2), 206, "bytes 0--1/0", 0, b"", {"version": "v2"}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/2", 1, b"o", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/4", 0, b"", {}, _UNEXPECTED),
+        (("v1", ""), (2, 4), 206, "bytes 1-0/1", 0, b"", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0--2/0", 0, b"", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "Bytes 0-1/4", 2, b"me", {}, b"me"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/*", 2, b"me", {}, b"me"),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/*", None, b"me", {}, b"me"),
+        (("v1", ""), (2, 9), 206, "bytes 2-3/*", 2, b"ow", _SIZED, b"ow"),
+        (("v1", ""), (0, 4), 206, "bytes 0-1/*", 2, b"me", _SIZED, _CHANGED),
+        (("v1", ""), (0, 9), 206, "bytes 0-8/*", 9, b"meowmeows", _SIZED, _CHANGED),
+        (("v1", ""), (2, 4), 206, "bytes 2-1/*", 0, b"", {}, _CHANGED),
+        (("v1", ""), (0, 2), 206, "bytes 0-1/*", 3, b"me", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 1-2/*", 2, b"eo", {}, _UNEXPECTED),
+        (("v1", ""), (0, 2), 206, "bytes 0-2/*", 3, b"meo", {}, _UNEXPECTED),
+    ],
+)
+def test_checked_body_is_the_bytes_asked_for_or_an_error_before_a_wrong_body_is_read(
+    tmp_path,
+    versions,
+    asked,
+    status,
+    content_range,
+    content_length,
+    body,
+    headers,
+    result,
+):
+    cache = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    client = ClientS3("bucket", {"anon": True}, cache)
+    for version in versions:
+        file = File(source="s3://bucket", path="cat", size=4, etag="e", version=version)
+        read = AsyncMock(return_value=body)
+        kwargs = {"etag": "e", "sized": bool(version), **headers}
+        checked = client._checked_body(
+            file,
+            kwargs.pop("sized"),
+            *asked,
+            read,
+            status,
+            content_range,
+            content_length,
+            **kwargs,
+        )
+        if not isinstance(result, str):
+            assert asyncio.run(checked) == result
+            assert read.await_count == (result is not None)
+            continue
+        with pytest.raises(OSError, match=f"bucket/cat.* {result}") as error:
+            asyncio.run(checked)
+        assert isinstance(error.value, FileNotFoundError) == (result == _CHANGED)
+        assert read.await_count == (result == _INCOMPLETE)
+
+
+@pytest.mark.parametrize("kwargs", ["s3_additional_kwargs", "req_kw"])
+@pytest.mark.parametrize(
+    "option", [{"Range": "bytes=0-1"}, {"PartNumber": 1}, {"VersionId": "v1"}]
+)
+def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(
+    tmp_path, monkeypatch, kwargs, option
+):
+    cache = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    client = ClientS3("bucket", {"anon": True, "skip_instance_cache": True}, cache)
+    monkeypatch.setattr(client.fs, kwargs, option)
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file, 3) is None
+
+
+_PRECONDITION_FAILED = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>PreconditionFailed</Code>'
+    b"<Message>At least one of the preconditions you specified did not hold."
+    b"</Message></Error>"
+)
+_INVALID_RANGE = b"<Error><Code>InvalidRange</Code><Message>No.</Message></Error>"
+_SLOW_DOWN = b"<Error><Code>SlowDown</Code><Message>Slow down.</Message></Error>"
+
+
+@pytest.fixture
+def s3_answers(tmp_path):
+    """An S3 endpoint that answers each GET with ``answer`` and keeps its headers."""
+    state: dict = {"answer": (200, {}, b""), "answers": [], "requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.do_GET(send_body=False)
+
+        def do_GET(self, send_body=True):
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            state["requests"].append({"method": self.command, **headers})
+            answers = state["answers"]
+            status, headers, body = answers.pop(0) if answers else state["answer"]
+            self.send_response(status)
+            for name, value in {"Content-Length": len(body), **headers}.items():
+                self.send_header(name, str(value))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    config = {
+        "key": "k",
+        "secret": "s",
+        "client_kwargs": {
+            "endpoint_url": f"http://127.0.0.1:{server.server_port}",
+            "region_name": "us-east-1",
+        },
+        "config_kwargs": {"retries": {"mode": "legacy", "total_max_attempts": 1}},
+        "skip_instance_cache": True,
+    }
+    state["config"] = config
+    state["cache"] = Cache(str(tmp_path / "cache"), str(tmp_path / "tmp"))
+    state["client"] = ClientS3("bucket", config, state["cache"])
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize(
+    "length,status,headers,body",
+    [
+        (-1, 412, {"ETag": '"other"'}, _PRECONDITION_FAILED),
+        (2, 412, {"ETag": '"other"'}, _PRECONDITION_FAILED),
+        (2, 416, {"Content-Range": "bytes */0"}, _INVALID_RANGE),
+    ],
+)
+def test_checked_read_of_a_changed_file_is_the_changed_error_despite_checksums(
+    s3_answers, length, status, headers, body
+):
+    checksums = {
+        "X-Amz-Checksum-Crc32": "ihBq/g==",
+        "X-Amz-Checksum-Type": "FULL_OBJECT",
+    }
+    s3_answers["answer"] = (status, headers | checksums, body)
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    with pytest.raises(FileNotFoundError, match="bucket/cat changed on the source"):
+        s3_answers["client"].read_checked(file, length)
+    assert "x-amz-checksum-mode" not in s3_answers["requests"][-1]
+
+
+def test_only_checked_reads_leave_out_the_checksum_mode(s3_answers):
+    client = s3_answers["client"]
+    s3_answers["answer"] = (200, {"ETag": '"e"'}, b"meow")
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) == b"meow"
+    assert client.fs.cat_file("bucket/cat") == b"meow"
+    checked, *_, native = s3_answers["requests"]
+    assert native["method"] == checked["method"] == "GET"
+    assert "x-amz-checksum-mode" not in checked
+    assert checked["if-match"] == '"e"'
+    assert native["x-amz-checksum-mode"] == "ENABLED"
+
+
+@pytest.mark.parametrize("kwargs", ["s3_additional_kwargs", "req_kw"])
+def test_checked_read_leaves_a_checksum_mode_of_its_caller_to_the_stream(
+    s3_answers, monkeypatch, kwargs
+):
+    client = s3_answers["client"]
+    monkeypatch.setattr(client.fs, kwargs, {"ChecksumMode": "ENABLED"})
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) is None
+    assert s3_answers["requests"] == []
+
+
+def test_checked_read_leaves_a_session_of_its_caller_to_the_stream(s3_answers):
+    config = s3_answers["config"] | {"session": AioSession()}
+    client = ClientS3("bucket", config, s3_answers["cache"])
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) is None
+    assert s3_answers["requests"] == []
+
+
+@pytest.mark.parametrize(
+    "real_size,content_range", [(0, "bytes 0--1/0"), (2, "bytes 2-1/2")]
+)
+def test_checked_stream_past_the_end_of_a_shorter_file_is_the_changed_error(
+    s3_answers, real_size, content_range
+):
+    s3_answers["answer"] = (206, {"ETag": '"e"', "Content-Range": content_range}, b"")
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+    stream = s3_answers["client"]._checked_file(file, "none", loc=real_size)
+
+    with pytest.raises(
+        FileNotFoundError, match=f"size was 4, now (at most )?{real_size}\\)"
+    ):
+        stream.read(2)
+    assert s3_answers["requests"][-1]["range"] == f"bytes={real_size}-{real_size + 1}"
+
+
+def test_checked_read_of_a_pinned_file_takes_no_weak_etag_for_its_version(s3_answers):
+    s3_answers["answer"] = (200, {"ETag": 'W/"json"'}, b"[ 1]")
+    config = s3_answers["config"] | {"version_aware": True}
+    client = ClientS3("bucket", config, s3_answers["cache"])
+    file = File(source="s3://bucket", path="cat", size=4, etag='W/"json', version="v1")
+
+    with pytest.raises(FileNotFoundError, match="no strong etag"):
+        client.read_checked(file)
+    assert s3_answers["requests"][-1]["method"] == "GET"
+
+
+def test_checked_read_asks_for_no_checksum_only_in_its_own_request(s3_answers):
+    s3_answers["answers"] = [(503, {}, _SLOW_DOWN)]
+    s3_answers["answer"] = (200, {"ETag": '"e"'}, b"meow")
+    client = s3_answers["client"]
+    contexts = []
+
+    def before_send(**kwargs):
+        contexts.append(contextvars.copy_context())
+
+    client.fs.connect()
+    client.fs.s3.meta.events.register("before-send.s3.GetObject", before_send)
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    assert client.read_checked(file) == b"meow"
+    assert all("x-amz-checksum-mode" not in r for r in s3_answers["requests"])
+    # a task the request started, sending after it
+    assert contexts[-1].run(client.fs.cat_file, "bucket/cat") == b"meow"
+    assert s3_answers["requests"][-1]["x-amz-checksum-mode"] == "ENABLED"
+
+
+def test_checked_read_asks_for_no_checksum_only_for_its_object():
+    def mode(key):
+        params = {"Bucket": "bucket", "Key": key, "ChecksumMode": "ENABLED"}
+        s3_mod._no_checksum_mode(params, SimpleNamespace(name="GetObject"))
+        return params.get("ChecksumMode")
+
+    checked = s3_mod._NO_CHECKSUM.set({"Bucket": "bucket", "Key": "cat"})
+    try:
+        assert (mode("cat"), mode("dog")) == (None, "ENABLED")
+    finally:
+        s3_mod._NO_CHECKSUM.reset(checked)
+    assert mode("cat") == "ENABLED"
+
+
+def test_checked_read_retried_by_s3fs_asks_for_no_checksum_again(s3_answers):
+    checksums = {"X-Amz-Checksum-Crc32": "ihBq/g==", "ETag": '"other"'}
+    s3_answers["answers"] = [(503, {}, _SLOW_DOWN)]
+    s3_answers["answer"] = (412, checksums, _PRECONDITION_FAILED)
+    file = File(source="s3://bucket", path="cat", size=4, etag="e")
+
+    with pytest.raises(FileNotFoundError, match="bucket/cat changed on the source"):
+        s3_answers["client"].read_checked(file)
+    assert len(s3_answers["requests"]) == 2
+    assert all("x-amz-checksum-mode" not in r for r in s3_answers["requests"])
