@@ -79,13 +79,13 @@ def _default_driver(connection: "str | sqlalchemy.URL") -> sqlalchemy.URL:
     url = sqlalchemy.make_url(connection)
     if url.drivername != "postgresql":
         return url
-    # SQLAlchemy >= 2.1 resolves a bare postgresql:// to psycopg 3, but the `postgres`
-    # extra ships psycopg2; keep psycopg2 unless psycopg 3 actually imports.
+    # SQLAlchemy 2.0 resolves a bare postgresql:// to psycopg2 and 2.1 to psycopg 3, but
+    # the `postgres` extra ships psycopg2; use psycopg 3 only if it actually imports.
     try:
         importlib.import_module("psycopg")
     except ImportError:
         return url.set(drivername="postgresql+psycopg2")
-    return url
+    return url.set(drivername="postgresql+psycopg")
 
 
 def to_database(
