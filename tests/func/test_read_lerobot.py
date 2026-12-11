@@ -159,6 +159,17 @@ def test_read_lerobot_save_round_trip(lerobot_dataset, test_session):
     assert _frame_values(wrist) == [0, 20, 40, 60]
 
 
+def test_read_lerobot_saved_listing_dependency(lerobot_dataset, test_session):
+    path = lerobot_dataset.as_uri()
+    dc.read_storage(path, session=test_session).save("files")
+    dc.read_lerobot(path, session=test_session).filter(dc.C("length") > 3).save("eps")
+
+    deps = test_session.catalog.get_dataset_dependencies
+    expected = deps("files", "1.0.0", indirect=False)
+    assert len(expected) == 1
+    assert deps("eps", "1.0.0", indirect=False) == expected
+
+
 def test_read_lerobot_skips_episodes_with_missing_videos(
     lerobot_dataset, test_session, caplog
 ):

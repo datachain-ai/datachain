@@ -19,6 +19,8 @@ from datachain.query.schema import DEFAULT_DELIMITER
 if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
+    from datachain.query.dataset import QueryStep
+
     from .datachain import DataChain
 
     P = ParamSpec("P")
@@ -95,6 +97,7 @@ def create_records_dataset(
     session: Session | None = None,
     settings: dict | None = None,
     in_memory: bool = False,
+    source: "QueryStep | None" = None,
 ) -> "DataChain":
     """Create a temp dataset from pre-flattened records with caller-supplied
     ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
@@ -120,6 +123,10 @@ def create_records_dataset(
         for c in signal_schema.db_signals(as_columns=True)
     ]
 
+    if source is not None and content_hash is not None:
+        content_hash = hashlib.sha256(
+            (source.hash() + content_hash).encode()
+        ).hexdigest()
     dsr = catalog.create_dataset(
         name,
         catalog.metastore.default_project,
@@ -158,6 +165,10 @@ def create_records_dataset(
         raise output_value_error(e, names, signal_schema) from e.__cause__
 
     # Finalize warehouse-derived metadata before marking the version COMPLETE.
+    if source is not None:
+        catalog.metastore.add_dataset_dependency(
+            dsr, dataset_version, source.dataset, source.dataset_version
+        )
     catalog.complete_dataset_version(dsr, dataset_version)
 
     return read_dataset(name=dsr.full_name, session=session, settings=settings)
@@ -235,6 +246,17 @@ def read_records(
         This call blocks until all records are inserted, but iterators are processed
         in batches to avoid loading all data into memory at once.
     """
+    return _read_records(to_insert, schema, session, settings, in_memory)
+
+
+def _read_records(
+    to_insert: dict | Iterable[dict] | None,
+    schema: dict[str, DataType],
+    session: Session | None,
+    settings: dict | None,
+    in_memory: bool = False,
+    source: "QueryStep | None" = None,
+) -> "DataChain":
     if isinstance(to_insert, dict):
         to_insert = [to_insert]
     elif not to_insert:
@@ -260,4 +282,5 @@ def read_records(
         session=session,
         settings=settings,
         in_memory=in_memory,
+        source=source,
     )
