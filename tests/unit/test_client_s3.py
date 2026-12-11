@@ -726,6 +726,45 @@ def test_patterns_read_a_page_as_s3_writes_it(s3_bodies):
     )
 
 
+@pytest.mark.parametrize(
+    "version_xml,expected_version",
+    [
+        (b"<VersionId>null</VersionId>", "null"),
+        (b"<VersionId/>", ""),
+        (b"<VersionId />", ""),
+        (b"<VersionId></VersionId>", ""),
+    ],
+    ids=["null-version", "self-closing", "self-closing-space", "empty-tag"],
+)
+def test_patterns_parse_delete_marker_null_and_empty_version_id(
+    s3_bodies, version_xml, expected_version
+):
+    body = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n<ListVersionsResult '
+        b'xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name>'
+        b"<MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>"
+        b"<DeleteMarker><Key>deleted.txt</Key>"
+        + version_xml
+        + b"<IsLatest>true</IsLatest>"
+        b"<LastModified>2026-09-30T23:00:00.000Z</LastModified></DeleteMarker>"
+        b"</ListVersionsResult>"
+    )
+    fast = _page(body, "ListObjectVersions")
+    assert fast is not None
+    expected = [
+        ("s3://b", "deleted.txt", 0, expected_version, "", False, WHEN, None, "", True)
+    ]
+    assert [tuple(r) for r in fast["FileRows"]] == expected
+
+    page, _ = s3_bodies.page(body, versions=True)
+    assert [tuple(r) for r in page.rows] == expected
+
+    fallback_body = body.replace(b"<Name>", b"<!-- fallback --><Name>")
+    assert _page(fallback_body, "ListObjectVersions") is None
+    fallback_page, _ = s3_bodies.page(fallback_body, versions=True)
+    assert [tuple(r) for r in fallback_page.rows] == expected
+
+
 @pytest.mark.parametrize("versions", [False, True])
 @pytest.mark.parametrize(
     "old, new, key",

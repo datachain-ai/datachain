@@ -48,7 +48,7 @@ On a bucket with versioning enabled (S3, GCS, Azure), `list_storage()` and `read
 
 For rows for deleted objects, `file.is_deleted` is `True`; use `C("file.is_deleted")` to filter them in a query.
 
-S3 returns retained delete markers. GCS and Azure report a deleted object only while no current version remains. GCS uses the latest available archive time, which can precede the final deletion if versions were removed; Azure uses epoch 0.
+S3 returns retained delete markers. GCS and Azure report a deleted object only while no current version remains. GCS uses the latest available archive time (`timeDeleted`), which can precede the final deletion if versions were removed; because noncurrent GCS generations keep their mutable `updated` timestamp in `last_modified`, editing metadata on a noncurrent generation after deletion can make its `last_modified` later than the `deleted:<generation>` row (affecting time-ordered cutoff queries). Azure uses epoch 0.
 
 ```python
 total = sum(

@@ -729,6 +729,7 @@ class File(DataModel):
     def _open_checked_read(self, length: int = -1) -> Iterator["BinaryIO"]:
         """A stream to read the first ``length`` bytes from, or all: the bytes of
         the client's one checked request, or the stream of ``_open_read``."""
+        self._raise_if_deleted()
         block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
         if type(self)._open_read is not File._open_read:
             with self._open_read(block_size=block_size, cache=length < 0) as stream:

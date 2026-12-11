@@ -539,3 +539,100 @@ def test_rows_for_deleted_objects_survive_ranges_that_split_in_flight(seed, mock
 
     assert sorted((r.path, r.version) for r in rows if not r.is_deleted) == versions
     assert sorted((r.path, r.version) for r in rows if r.is_deleted) == deletes
+
+
+def test_azure_deleted_rows_via_list_and_read_storage(test_session, monkeypatch):
+    import datachain as dc
+    from datachain.lib.file import FileError
+
+    pages = [
+        [
+            _version_blob("dir/live.txt", 1, False),
+            _version_blob("dir/live.txt", 2, True),
+            _version_blob("dir/gone.txt", 1, False),
+            _version_blob("dir/gone.txt", 2, False),
+        ]
+    ]
+
+    class Pages:
+        def __init__(self, at):
+            self.at = at
+            self.continuation_token = None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            blobs = "".join(pages[self.at])
+            self._response = fromstring(  # noqa: S314
+                f"<EnumerationResults><Blobs>{blobs}</Blobs></EnumerationResults>"
+            )
+            return self._response
+
+    container = MagicMock()
+    container.__aenter__ = AsyncMock(return_value=container)
+    container.__aexit__ = AsyncMock(return_value=False)
+    container.list_blob_names.return_value.by_page.side_effect = (
+        lambda continuation_token=None: Pages(0)
+    )
+    fake_fs = MagicMock(version_aware=True)
+    fake_fs.service_client.get_container_client.return_value = container
+    monkeypatch.setattr(
+        AzureClient, "create_fs", classmethod(lambda cls, **kw: fake_fs)
+    )
+
+    listing = dc.list_storage(
+        "az://mycontainer/dir/",
+        versions="all",
+        anon=True,
+        session=test_session,
+        client_config={"account_name": "acct"},
+    )
+    rows = listing.to_list()
+    assert sorted((r.path, r.version, r.is_deleted, r.last_modified) for r in rows) == [
+        (
+            "dir/gone.txt",
+            "2026-10-01T00:00:01.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+        (
+            "dir/gone.txt",
+            "2026-10-01T00:00:02.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+        (
+            "dir/gone.txt",
+            "deleted:2026-10-01T00:00:02.0000000Z",
+            True,
+            TIME_ZERO,
+        ),
+        (
+            "dir/live.txt",
+            "2026-10-01T00:00:01.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+        (
+            "dir/live.txt",
+            "2026-10-01T00:00:02.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+    ]
+
+    chain = dc.read_storage(
+        "az://mycontainer/dir/",
+        versions="all",
+        anon=True,
+        session=test_session,
+        client_config={"account_name": "acct"},
+    )
+    (deleted_file,) = chain.filter(dc.C("file.is_deleted")).to_values("file")
+    assert deleted_file.path == "dir/gone.txt"
+    assert deleted_file.version == "deleted:2026-10-01T00:00:02.0000000Z"
+    assert deleted_file.last_modified == TIME_ZERO
+    assert deleted_file.size == 0
+    with pytest.raises(FileError, match="object was deleted"):
+        deleted_file.read_bytes()

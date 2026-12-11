@@ -450,7 +450,6 @@ _CONDITIONS = {
 
 
 class ClientS3(RangeListedClient):
-    _versions_complete = False
     FS_CLASS = _S3FileSystem
     PREFIX = "s3://"
     LISTS_LEVELS = True

@@ -909,6 +909,8 @@ def test_live_generation_prevents_deleted_row_across_pages():
         ([_gen("a", 1, 1, 2), _gen("a", 3, 3)], []),
         ([_gen("a", 10, 2, 3), _gen("a", 20, 3), _gen("a", 30, 1, 2)], []),
         ([_gen("a", 10, 4, 5), _gen("a", 30, 1, 2)], [("deleted:10", 5)]),
+        ([_gen("a", 9, 1, 5), _gen("a", 10, 2, 5)], [("deleted:10", 5)]),
+        ([_gen("a", 10, 2, 5), _gen("a", 9, 1, 5)], [("deleted:10", 5)]),
     ],
 )
 def test_deleted_fact_does_not_assume_complete_or_chronological_generations(

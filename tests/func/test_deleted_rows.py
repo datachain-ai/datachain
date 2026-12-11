@@ -326,7 +326,9 @@ def test_copy_dataset_refuses_rows_for_deleted_objects(history, tmp_path, use_sy
         )
 
 
-@pytest.mark.parametrize("operation", ["open", "download", "save"])
+@pytest.mark.parametrize(
+    "operation", ["open", "download", "save", "read_bytes", "read_text"]
+)
 def test_deleted_object_cannot_use_cached_bytes(history, tmp_path, operation):
     (row,) = history.filter(dc.C("file.is_deleted")).to_values("file")
     catalog = history.session.catalog
@@ -337,8 +339,12 @@ def test_deleted_object_cannot_use_cached_bytes(history, tmp_path, operation):
             client.open_object(row)
         elif operation == "download":
             client.download(row)
-        else:
+        elif operation == "save":
             row.save(str(tmp_path / "out.bin"))
+        elif operation == "read_bytes":
+            row.read_bytes()
+        else:
+            row.read_text()
 
 
 def test_local_video_input_refuses_deleted_file(source):
@@ -409,3 +415,273 @@ def test_deleted_archive_keeps_retained_version_members_readable(
     assert [m.read() for m in retained_members] == [data]
     assert [m.read() for m in members] == [data]
     assert all(not m.is_deleted for m in retained_members)
+
+
+@pytest.mark.parametrize(
+    "uri,client_cls_path",
+    [
+        ("s3://bucket", "datachain.client.s3.ClientS3"),
+        ("gs://bucket", "datachain.client.gcs.GCSClient"),
+    ],
+)
+def test_checked_read_paths_reject_deleted_file_without_remote_io(
+    test_session, monkeypatch, uri, client_cls_path
+):
+    from unittest.mock import MagicMock
+
+    from fsspec.asyn import sync
+
+    from datachain.asyn import get_loop
+
+    module_name, cls_name = client_cls_path.rsplit(".", 1)
+    client_cls = getattr(__import__(module_name, fromlist=[cls_name]), cls_name)
+
+    fake_fs = MagicMock()
+    fake_fs.open.side_effect = AssertionError("deleted file must not open remote fs")
+    client = client_cls("bucket", {"anon": True}, test_session.catalog.cache)
+    client._fs = fake_fs
+    deleted = File(
+        source=uri,
+        path="gone.txt",
+        size=10,
+        version="m1",
+        etag="e1",
+        is_latest=False,
+        is_deleted=True,
+    )
+    deleted._set_stream(test_session.catalog)
+    monkeypatch.setattr(test_session.catalog, "get_client", lambda *a, **kw: client)
+
+    with pytest.raises(FileError, match="object was deleted"):
+        client._open_checked(deleted, deleted.get_fs_path())
+    with pytest.raises(FileError, match="object was deleted"):
+        client._checked_file(deleted, "none")
+    with pytest.raises(FileError, match="object was deleted"):
+        client.read_checked(deleted)
+    with pytest.raises(FileError, match="object was deleted"):
+        sync(get_loop(), client._read_checked, deleted, -1)
+    with pytest.raises(FileError, match="object was deleted"):
+        with deleted._open_checked_read():
+            pass
+
+
+def test_non_parquet_exports_with_rows_for_deleted_objects(history, tmp_path):
+    import csv
+    import json
+
+    import sqlalchemy as sa
+
+    ordered = history.order_by("file.version")
+
+    df_visible = ordered.to_pandas(include_hidden=False)
+    assert len(df_visible) == 3
+    assert ("file", "is_deleted") not in df_visible.columns
+
+    df_all = ordered.to_pandas(include_hidden=True)
+    assert ("file", "is_deleted") in df_all.columns
+    assert list(df_all[("file", "is_deleted")]) == [False, False, True]
+
+    csv_path = tmp_path / "history.csv"
+    ordered.to_csv(csv_path)
+    with open(csv_path, newline="") as f:
+        rows_csv = list(csv.DictReader(f))
+    assert [r["file.is_deleted"] for r in rows_csv] == ["False", "False", "True"]
+
+    json_path = tmp_path / "history.json"
+    ordered.to_json(json_path)
+    json_rows = json.loads(json_path.read_text())
+    assert [r["file"]["is_deleted"] for r in json_rows] == [False, False, True]
+
+    jsonl_path = tmp_path / "history.jsonl"
+    ordered.to_jsonl(jsonl_path)
+    jsonl_rows = [json.loads(line) for line in jsonl_path.read_text().splitlines()]
+    assert [r["file"]["is_deleted"] for r in jsonl_rows] == [False, False, True]
+
+    records = ordered.to_records()
+    assert [r["file__is_deleted"] for r in records] == [False, False, True]
+
+    db_path = tmp_path / "export.db"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        ordered.to_database("exported_history", connection=engine)
+        with engine.connect() as conn:
+            db_rows = conn.execute(
+                sa.text(
+                    "SELECT file__version, file__is_deleted "
+                    "FROM exported_history ORDER BY file__version"
+                )
+            ).fetchall()
+        assert [(v, bool(d)) for v, d in db_rows] == [
+            ("1", False),
+            ("2", False),
+            ("m1", True),
+        ]
+    finally:
+        engine.dispose()
+
+    with pytest.raises(FileError, match="object was deleted"):
+        ordered.to_storage(tmp_path / "storage_out")
+
+
+@pytest.mark.parametrize(
+    "uri,client_cls_path,extra_cfg",
+    [
+        ("s3://exp-bkt/", "datachain.client.s3.ClientS3", {}),
+        ("gs://exp-bkt/", "datachain.client.gcs.GCSClient", {}),
+        (
+            "az://exp-cnt/",
+            "datachain.client.azure.AzureClient",
+            {"account_name": "acct"},
+        ),
+    ],
+)
+def test_listing_exports_with_versions_all(
+    test_session, monkeypatch, uri, client_cls_path, extra_cfg
+):
+    from unittest.mock import MagicMock
+
+    from datachain.client.ranges import Page
+    from datachain.lib.file import FileRow
+
+    module_name, cls_name = client_cls_path.rsplit(".", 1)
+    client_cls = getattr(__import__(module_name, fromlist=[cls_name]), cls_name)
+
+    async def fake_settle(self, prefix):
+        self._unversioned = False
+        self._versions_complete = True
+
+    async def fake_list_page(self, *args, **kwargs):
+        rows = [
+            FileRow(self.uri, "a.txt", 3, "v1", "e1", True, T0),
+            FileRow(self.uri, "b.txt", 0, "m1", "", False, T0, is_deleted=True),
+        ]
+        return Page(rows, rows[0].path, rows[-1].path, None, False, False, True)
+
+    monkeypatch.setattr(
+        client_cls,
+        "create_fs",
+        classmethod(lambda cls, **kw: MagicMock(version_aware=True)),
+    )
+    monkeypatch.setattr(client_cls, "_settle_versions", fake_settle)
+    monkeypatch.setattr(client_cls, "_list_page", fake_list_page)
+
+    listing = dc.list_storage(
+        uri, versions="all", anon=True, session=test_session, client_config=extra_cfg
+    )
+    arrow_tbl = listing.to_arrow()
+    assert arrow_tbl.column("path").to_pylist() == ["a.txt", "b.txt"]
+    assert arrow_tbl.column("is_deleted").to_pylist() == [False, True]
+
+    pdf = listing.to_pandas()
+    assert list(pdf["path"]) == ["a.txt", "b.txt"]
+    assert list(pdf["is_deleted"]) == [False, True]
+
+    objs = listing.to_objects()
+    assert [(o.path, o.is_deleted) for o in objs] == [("a.txt", False), ("b.txt", True)]
+    with pytest.raises(FileError, match="object was deleted"):
+        objs[1].read_bytes()
+
+
+def test_query_operations_mutate_subtract_agg_and_optional_file(
+    history, files, test_session
+):
+    mutated = history.mutate(
+        status=func.ifelse(dc.C("file.is_deleted"), "deleted", "live")
+    ).order_by("file.version")
+    assert mutated.to_list("file.version", "status") == [
+        ("1", "live"),
+        ("2", "live"),
+        ("m1", "deleted"),
+    ]
+
+    live_only = dc.read_values(file=files[:2], session=test_session)
+    deleted_only = dc.read_values(file=files[2:], session=test_session)
+    assert deleted_paths(
+        history.subtract(live_only, on=["file.path", "file.version"])
+    ) == [("b.txt", "m1")]
+    assert sorted(
+        history.subtract(deleted_only, on=["file.path", "file.version"]).to_values(
+            "file.version"
+        )
+    ) == ["1", "2"]
+
+    def count_deleted(file: list[File]):
+        yield file[0].path, sum(1 for f in file if f.is_deleted), len(file)
+
+    agged = history.agg(
+        count_deleted,
+        params="file",
+        output={"path": str, "deleted_n": int, "total_n": int},
+        partition_by="file.path",
+    ).order_by("path")
+    assert agged.to_list("path", "deleted_n", "total_n") == [
+        ("a.txt", 0, 2),
+        ("b.txt", 1, 1),
+    ]
+
+    opt_chain = dc.read_values(
+        id=[1, 2, 3],
+        file=[files[1], files[2], None],
+        output={"id": int, "file": File | None},
+        session=test_session,
+    )
+    saved_opt = opt_chain.save("opt_deleted")
+    reloaded = dc.read_dataset(saved_opt.name, session=test_session).order_by("id")
+    vals = reloaded.to_values("file")
+    assert vals[0] is not None and vals[0].is_deleted is False
+    assert vals[1] is not None and vals[1].is_deleted is True
+    assert vals[2] is None
+    assert reloaded.filter(dc.C("file.is_deleted")).to_values("id") == [2]
+    import pandas as pd
+
+    opt_df = reloaded.to_pandas(include_hidden=True)
+    assert [
+        None if pd.isna(v) else bool(v) for v in opt_df[("file", "is_deleted")]
+    ] == [False, True, None]
+
+
+@pytest.mark.parametrize("file_type_name", ["binary", "text", "image"])
+def test_read_storage_file_types_preserve_deleted_rows(
+    test_session, monkeypatch, file_type_name
+):
+    from unittest.mock import MagicMock
+
+    from datachain.client.gcs import GCSClient
+    from datachain.client.ranges import Page
+    from datachain.lib.file import FileRow, get_file_type
+
+    async def fake_list_page(self, *args, **kwargs):
+        rows = [
+            FileRow(self.uri, "live.dat", 4, "1", "e1", True, T0),
+            FileRow(
+                self.uri, "gone.dat", 0, "deleted:1", "", False, T0, is_deleted=True
+            ),
+        ]
+        return Page(rows, rows[0].path, rows[-1].path, None, False, False, True)
+
+    monkeypatch.setattr(
+        GCSClient,
+        "create_fs",
+        classmethod(lambda cls, **kw: MagicMock(version_aware=True)),
+    )
+    monkeypatch.setattr(GCSClient, "_list_page", fake_list_page)
+
+    expected_cls = get_file_type(file_type_name)
+    chain = dc.read_storage(
+        f"gs://type-bkt-{file_type_name}/",
+        type=file_type_name,
+        versions="all",
+        update=True,
+        anon=True,
+        session=test_session,
+    ).order_by("file.path")
+    rows = chain.to_values("file")
+    assert [type(r) for r in rows] == [expected_cls, expected_cls]
+    assert [(r.path, r.is_deleted) for r in rows] == [
+        ("gone.dat", True),
+        ("live.dat", False),
+    ]
+    with pytest.raises(FileError, match="object was deleted"):
+        rows[0].read_bytes()
+    with pytest.raises(FileError, match="object was deleted"):
+        rows[0].read()

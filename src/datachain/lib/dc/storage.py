@@ -17,7 +17,11 @@ from datachain.lib.dc.storage_pattern import (
 )
 from datachain.lib.file import File, FileRow, FileType, get_file_type
 from datachain.lib.listing import Versions
-from datachain.lib.storage_config import client_configs, session_for
+from datachain.lib.storage_config import (
+    _session_client_config,
+    client_configs,
+    session_for,
+)
 from datachain.query import Session
 
 
@@ -135,11 +139,17 @@ def read_storage(
           empty ``etag`` and ``is_latest`` False; ``version`` and
           ``last_modified`` describe the delete. Opening it raises an error.
         - Only the history the storage retains appears.
-        - S3 requires access to version history. Refresh an older or unverified
-          cached listing with ``update=True`` before using ``versions="all"``.
+        - S3, GCS, and Azure require verified version history. Refresh an older
+          or unverified cached listing with ``update=True`` before using
+          ``versions="all"``.
         - GCS and Azure report one deleted row only while no current version
-          remains. GCS uses the latest retained version's archive time; it can
-          precede the final deletion if versions were removed. Azure uses epoch 0.
+          remains. GCS uses the latest retained version's archive time
+          (``timeDeleted``), which can precede the final deletion if versions
+          were removed; noncurrent generations keep their mutable ``updated``
+          timestamp as ``last_modified``, so editing metadata on a noncurrent
+          generation after deletion can make its ``last_modified`` later than
+          the ``deleted:<generation>`` row (affecting time-ordered cutoff
+          queries). Azure uses epoch 0.
         - A URI naming a single object returns only its current version.
         - ``delta`` is not supported.
 
@@ -195,6 +205,9 @@ def read_storage(
     versions = _normalize_versions(versions)
     if versions == "all" and delta:
         raise ValueError("delta is not supported with versions='all'")
+    _listing_config(
+        uris, _session_client_config(session, client_config, in_memory), versions
+    )
     session_config, client_config = client_configs(
         uris, session, anon, client_config, bool(versions), in_memory
     )
@@ -377,6 +390,9 @@ def list_storage(
     uris = [os.fspath(u) for u in (uri if isinstance(uri, (list, tuple)) else [uri])]
     if not uris:
         raise ValueError("No URIs provided")
+    _listing_config(
+        uris, _session_client_config(session, client_config, in_memory), versions
+    )
     session_config, config = client_configs(
         uris, session, anon, client_config, bool(versions), in_memory
     )
@@ -599,12 +615,14 @@ class Listing:
         return chain
 
 
+_VERSIONED_PREFIXES = frozenset({"s3://", "gs://", "az://"})
+
+
 def _listing_config(uris: Sequence, config: dict, versions: Versions) -> dict:
     if versions != "all":
         return config
     if config.get("version_aware") is False and any(
-        Client.get_implementation(uri).PREFIX in {"s3://", "gs://", "az://"}
-        for uri in uris
+        Client.get_implementation(uri).PREFIX in _VERSIONED_PREFIXES for uri in uris
     ):
         raise ValueError("versions='all' requires version_aware=True")
     return config | {Client._REQUIRE_VERSIONS: True}
@@ -706,6 +724,7 @@ def _prepare_listing(
         )
     )
     chain._query.require_complete_listing = (
-        versions == "all" and Client.get_implementation(list_uri).PREFIX == "s3://"
+        versions == "all"
+        and Client.get_implementation(list_uri).PREFIX in _VERSIONED_PREFIXES
     )
     return chain, snapshot_uri, list_path

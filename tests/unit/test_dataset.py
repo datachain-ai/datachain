@@ -719,25 +719,33 @@ def test_added_file_columns_restricts_to_file_models_and_compatible_annotations(
     class NonFileIntMd5(DataModel):
         path: str = ""
         md5: int = 0
+        is_deleted: int = 0
 
     class NonFileStrMd5(DataModel):
         path: str = ""
         md5: str = "unset"
+        is_deleted: bool = False
 
     class NullableMd5File(File):
         md5: str | None = None
+        is_deleted: bool | None = None
 
     class IntMd5File(File):
         md5: int = 0  # type: ignore[assignment]
+        is_deleted: int = 0  # type: ignore[assignment]
 
     class Wrapper(DataModel):
         f: File
         other: NonFileStrMd5
 
-    file_partial = SignalSchema({"file": File}).to_partial("file.path", "file.md5")
-    img_partial = SignalSchema({"img": ImageFile}).to_partial("img.path", "img.md5")
+    file_partial = SignalSchema({"file": File}).to_partial(
+        "file.path", "file.md5", "file.is_deleted"
+    )
+    img_partial = SignalSchema({"img": ImageFile}).to_partial(
+        "img.path", "img.md5", "img.is_deleted"
+    )
     nonfile_partial = SignalSchema({"nf": NonFileStrMd5}).to_partial(
-        "nf.path", "nf.md5"
+        "nf.path", "nf.md5", "nf.is_deleted"
     )
 
     schema = SignalSchema(
@@ -788,31 +796,30 @@ def test_added_file_columns_restricts_to_file_models_and_compatible_annotations(
 
     added = {col.name: col for col in _added_file_columns(table, schema)}
 
-    assert set(added) == {
-        "file__md5",
-        "img__md5",
-        "txt__md5",
-        "opt_file__md5",
-        "union_item__File__md5",
-        "opt_union__ImageFile__md5",
-        "wrap__f__md5",
-        "partial_file__md5",
-        "partial_img__md5",
+    non_nullable_roots = (
+        "file",
+        "img",
+        "txt",
+        "partial_file",
+        "partial_img",
+    )
+    nullable_roots = (
+        "opt_file",
+        "union_item__File",
+        "opt_union__ImageFile",
+        "wrap__f",
+    )
+    expected = {
+        f"{root}__{field}"
+        for root in (*non_nullable_roots, *nullable_roots)
+        for field in ("md5", "is_deleted")
     }
+    assert set(added) == expected
 
-    for non_nullable in (
-        "file__md5",
-        "img__md5",
-        "txt__md5",
-        "partial_file__md5",
-        "partial_img__md5",
-    ):
-        assert not getattr(added[non_nullable].type, "dc_nullable", False)
+    for root in non_nullable_roots:
+        for field in ("md5", "is_deleted"):
+            assert not getattr(added[f"{root}__{field}"].type, "dc_nullable", False)
 
-    for nullable in (
-        "opt_file__md5",
-        "union_item__File__md5",
-        "opt_union__ImageFile__md5",
-        "wrap__f__md5",
-    ):
-        assert getattr(added[nullable].type, "dc_nullable", False)
+    for root in nullable_roots:
+        for field in ("md5", "is_deleted"):
+            assert getattr(added[f"{root}__{field}"].type, "dc_nullable", False)

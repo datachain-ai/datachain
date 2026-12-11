@@ -567,6 +567,7 @@ class Client(ABC):
         )
 
     def _open_checked(self, file: "File", fs_path: str, **open_kwargs: Any) -> BinaryIO:
+        file._raise_if_deleted()
         stream = self.fs.open(fs_path, **open_kwargs)
         try:
             self.check_unchanged(file, info=stream.details)
@@ -587,6 +588,7 @@ class Client(ABC):
         checks each response as ``check_unchanged`` checks the file. ``version``
         is one to read on from that the file wasn't listed at. None for a file to
         open with ``fs.open``."""
+        file._raise_if_deleted()
         file = file.model_copy()  # the caller's file can change while it is read
         if file.size <= 0 or cache_type not in _CHECKED_CACHES:
             return None
@@ -609,12 +611,14 @@ class Client(ABC):
         request whose response is checked as ``check_unchanged`` checks the file.
         None for a file to read with ``open_object``. The file must not change
         during the call, nor be in the cache."""
+        file._raise_if_deleted()
         checked = self.READS_CHECKED and not file.location and file.size > 0 and length
         if not checked:
             return None
         return sync(self.fs.loop, self._read_checked, file, length)
 
     async def _read_checked(self, file: "File", length: int) -> bytes | None:
+        file._raise_if_deleted()
         fetch = await self._checked_fetch(file, self._is_pinned(file))
         return fetch and await fetch(0, length if length > 0 else None)
 
@@ -912,6 +916,7 @@ class RangeListedClient(Client):
     # lists current objects only: no versions were asked for, or the storage
     # holds or lists none; None until a listing settles it
     _unversioned: bool | None = None
+    _versions_complete: bool = False
 
     def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
         return self._open_checked(
@@ -933,7 +938,16 @@ class RangeListedClient(Client):
     _fetch_default = _fetch_ranges
 
     async def _settle_versions(self, prefix: str) -> None:
-        """Sets ``_unversioned`` for a listing under ``prefix``, before its pages."""
+        """Sets ``_unversioned`` and ``_versions_complete`` for a listing under
+        ``prefix``, before its pages."""
+        if not self._is_version_aware():
+            if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
+                raise ValueError("versions='all' requires version_aware=True")
+            self._unversioned = True
+            self._versions_complete = False
+            return
+        self._unversioned = False
+        self._versions_complete = True
 
     async def _fetch_prefix(self, start_prefix: str, result_queue: ResultQueue) -> None:
         """Keys that start with ``start_prefix``, which needn't end a folder."""

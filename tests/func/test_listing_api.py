@@ -745,3 +745,137 @@ def test_dataset_copy_config_override_keeps_parent_cleanup(configured_listing_so
         client_config={"use_symlinks": True},
     )
     assert dc.read_dataset("copy", session=parent).to_values("file.path") == ["a.txt"]
+
+
+@pytest.mark.parametrize(
+    "uri,client_cls_path",
+    [
+        ("gs://legacy-gcs-bkt/", "datachain.client.gcs.GCSClient"),
+        ("az://legacy-az-cnt/", "datachain.client.azure.AzureClient"),
+    ],
+)
+def test_pre_upgrade_gcs_and_azure_saved_listing_rejected_for_versions_all(
+    test_session, monkeypatch, uri, client_cls_path
+):
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock
+
+    from datachain.client.ranges import Page
+    from datachain.utils import TIME_ZERO
+
+    module_name, cls_name = client_cls_path.rsplit(".", 1)
+    client_cls = getattr(__import__(module_name, fromlist=[cls_name]), cls_name)
+
+    state = {"scans": 0, "include_deleted": False}
+
+    async def fake_list_page(self, *args, **kwargs):
+        state["scans"] += 1
+        rows = [
+            FileRow(
+                self.uri,
+                "live.txt",
+                5,
+                "v1",
+                "e1",
+                True,
+                datetime(2026, 10, 1, tzinfo=UTC),
+            )
+        ]
+        if state["include_deleted"]:
+            rows.append(
+                FileRow(
+                    self.uri,
+                    "gone.txt",
+                    0,
+                    "deleted:v1",
+                    "",
+                    False,
+                    TIME_ZERO,
+                    is_deleted=True,
+                )
+            )
+        return Page(rows, rows[0].path, rows[-1].path, None, False, False, True)
+
+    monkeypatch.setattr(
+        client_cls,
+        "create_fs",
+        classmethod(
+            lambda cls, **kw: MagicMock(version_aware=kw.get("version_aware", True))
+        ),
+    )
+    monkeypatch.setattr(client_cls, "_list_page", fake_list_page)
+
+    cfg = {} if uri.startswith("gs://") else {"account_name": "acct"}
+    dc.read_storage(
+        uri, update=True, anon=True, session=test_session, client_config=cfg
+    ).to_list()
+    name, _, _, _ = get_listing(uri, test_session)
+    ns = test_session.catalog.metastore.system_namespace_name
+    project = test_session.catalog.metastore.listing_project_name
+    ds = test_session.catalog.get_dataset(
+        name, namespace_name=ns, project_name=project, versions=None
+    )
+    ver = ds.get_version(ds.latest_version)
+    assert (ver.content_hash or "").endswith(listing_lib.VERSIONS_COMPLETE)
+    legacy_hash = (ver.content_hash or "").removesuffix(listing_lib.VERSIONS_COMPLETE)
+    test_session.catalog.metastore.update_dataset_version(
+        ds, ver.version, content_hash=legacy_hash
+    )
+
+    scans_before = state["scans"]
+    with pytest.raises(ValueError, match="update=True"):
+        dc.read_storage(
+            uri, versions="all", anon=True, session=test_session, client_config=cfg
+        ).to_list()
+    assert state["scans"] == scans_before
+
+    state["include_deleted"] = True
+    refreshed = dc.read_storage(
+        uri,
+        versions="all",
+        update=True,
+        anon=True,
+        session=test_session,
+        client_config=cfg,
+    )
+    assert sorted((f.path, f.is_deleted) for f in refreshed.to_values("file")) == [
+        ("gone.txt", True),
+        ("live.txt", False),
+    ]
+    ds_after = test_session.catalog.get_dataset(
+        name, namespace_name=ns, project_name=project, versions=None
+    )
+    ver_after = ds_after.get_version(ds_after.latest_version)
+    assert (ver_after.content_hash or "").endswith(listing_lib.VERSIONS_COMPLETE)
+
+    scans_after_refresh = state["scans"]
+    reused = dc.read_storage(
+        uri, versions="all", anon=True, session=test_session, client_config=cfg
+    )
+    assert sorted((f.path, f.is_deleted) for f in reused.to_values("file")) == [
+        ("gone.txt", True),
+        ("live.txt", False),
+    ]
+    assert state["scans"] == scans_after_refresh
+
+
+@pytest.mark.parametrize("uri", ["s3://bkt/", "gs://bkt/", "az://cnt/"])
+def test_list_storage_versions_all_validates_version_aware_eagerly(
+    test_session, monkeypatch, uri
+):
+    monkeypatch.setattr(
+        storage_config,
+        "_all_buckets_anonymous",
+        lambda *a, **kw: pytest.fail("must validate version_aware before probing"),
+    )
+    with pytest.raises(ValueError, match="version_aware=True"):
+        dc.list_storage(
+            uri,
+            versions="all",
+            client_config={"version_aware": False},
+            session=test_session,
+        )
+
+    with Session("eagerval", client_config={"version_aware": False}) as sess:
+        with pytest.raises(ValueError, match="version_aware=True"):
+            dc.list_storage(uri, versions="all", session=sess)
