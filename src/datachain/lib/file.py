@@ -160,7 +160,7 @@ class TarVFile(VFile):
         ``_caching_enabled`` only governs whether a miss is also persisted.
         Read-ahead defaults to 5 MiB, capped at the member size.
         Explicit ``block_size`` values are forwarded unchanged.
-        HTTP(S) clients ignore this setting.
+        HTTP(S) clients ignore it, except for exact reads (``block_size=0``).
         """
         tar_file = cls.parent(file, location)
 
@@ -1512,7 +1512,49 @@ class VideoFile(File):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._video_info_cache: dict[int, Any] = {}
+        # (file identity, {(stream index, with rotation): Video})
+        self._video_info_cache: tuple[Any, dict[tuple[int, bool], Video]] | None = None
+
+    def _stream_info_cache(self) -> dict[tuple[int, bool], "Video"]:
+        identity = (
+            self.get_hash()
+            if self.location
+            else (self.source, self.path, self.version, self.etag)
+        )
+        cache = self.__dict__.get("_video_info_cache")
+        if not isinstance(cache, tuple) or cache[0] != identity:
+            cache = self._video_info_cache = (identity, {})
+        return cache[1]
+
+    def _cached_stream_info(
+        self,
+        video_stream_index: int = 0,
+        *,
+        rotation: bool = False,
+        cache: dict[tuple[int, bool], "Video"] | None = None,
+    ) -> "Video | None":
+        if cache is None:
+            cache = self._stream_info_cache()
+        info = cache.get((video_stream_index, True))
+        if info is None and not rotation:
+            info = cache.get((video_stream_index, False))
+        return info
+
+    def _get_stream_info(
+        self, video_stream_index: int = 0, *, rotation: bool = False
+    ) -> "Video":
+        cache = self._stream_info_cache()
+        info = self._cached_stream_info(
+            video_stream_index, rotation=rotation, cache=cache
+        )
+        if info is None:
+            from .video import _video_info
+
+            info = _video_info(
+                self, video_stream_index=video_stream_index, include_rotation=rotation
+            )
+            cache[(video_stream_index, rotation)] = info
+        return info
 
     def get_info(self, video_stream_index: int = 0) -> "Video":
         """
@@ -1530,13 +1572,7 @@ class VideoFile(File):
             Video: A Model containing video metadata such as duration,
                    resolution, frame rate, and codec details.
         """
-        from .video import video_info
-
-        if video_stream_index not in self._video_info_cache:
-            self._video_info_cache[video_stream_index] = video_info(
-                self, video_stream_index=video_stream_index
-            )
-        return self._video_info_cache[video_stream_index]
+        return self._get_stream_info(video_stream_index, rotation=True)
 
     def get_frame(self, frame: int, video_stream_index: int = 0) -> "VideoFrame":
         """
@@ -1588,11 +1624,7 @@ class VideoFile(File):
             If end is not specified, number of frames will be taken from the video file,
             this means video metadata needs to be read.
         """
-        from .video import validate_frame_range, video_frames
-
-        start, end, step = validate_frame_range(
-            self, start, end, step, video_stream_index=video_stream_index
-        )
+        from .video import video_frames
 
         yield from video_frames(
             self, start, end, step, video_stream_index=video_stream_index
@@ -1645,7 +1677,7 @@ class VideoFile(File):
             raise ValueError("start must be a non-negative float")
 
         if end is None:
-            end = self.get_info().duration
+            end = self._get_stream_info().duration
 
         if end < 0:
             raise ValueError("end must be a non-negative float")
