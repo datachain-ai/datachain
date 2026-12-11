@@ -1152,8 +1152,23 @@ def test_open_object_reuses_backend_metadata_for_validation(
     client, mocker, metadata_calls
 ):
     file = client.get_file_info("dogs/dog1")
-    info = mocker.spy(client.fs, "info")
-    async_info = mocker.spy(client.fs, "_info")
+    calls = 0
+    sync_info, async_info = client.fs.info, client.fs._info
+
+    def info(*args, **kwargs):
+        nonlocal calls
+        start = calls
+        result = sync_info(*args, **kwargs)
+        calls = start + 1  # gcsfs >= 2026.12 runs info() through _info()
+        return result
+
+    async def ainfo(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return await async_info(*args, **kwargs)
+
+    mocker.patch.object(client.fs, "info", info)
+    mocker.patch.object(client.fs, "_info", ainfo)
     with client.open_object(file, use_cache=False, block_size=2) as stream:
         assert stream.read() == b"woof"
-    assert info.call_count + async_info.call_count == metadata_calls
+    assert calls == metadata_calls
