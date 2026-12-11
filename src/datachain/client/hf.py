@@ -316,8 +316,7 @@ class HfClient(Client):
                 _raise_unavailable(e, path, revision)
             if stop.is_set():
                 return
-        if parent := os.path.dirname(dst):
-            os.makedirs(parent, exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
         with open(dst, "wb") as out:
             try:
                 with self.fs.sync_fs.open(

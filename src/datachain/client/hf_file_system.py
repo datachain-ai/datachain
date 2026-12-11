@@ -3,7 +3,7 @@
 import threading
 from collections.abc import Iterator
 from dataclasses import replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 from huggingface_hub import BucketFile, HfApi, HfFileSystem, RepoFile, hf_hub_url
@@ -46,9 +46,7 @@ def _repo_request(
 
 
 def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
-    resolved = file_obj.resolved_path
-    if not isinstance(resolved, HfFileSystemResolvedRepositoryPath):
-        return file_obj.fs.url(file_obj.path)
+    resolved = cast("HfFileSystemResolvedRepositoryPath", file_obj.resolved_path)
     return hf_hub_url(
         resolved.repo_id,
         resolved.path_in_repo,
@@ -59,15 +57,9 @@ def _file_url(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> str:
 
 
 def _gone(file_obj: HfFileSystemFile | HfFileSystemStreamFile) -> OSError:
-    resolved = file_obj.resolved_path
-    if isinstance(resolved, HfFileSystemResolvedRepositoryPath) and COMMIT.fullmatch(
-        resolved.revision
-    ):
-        path = replace(
-            resolved, revision=DEFAULT_REVISION, _raw_revision=None
-        ).unresolve()
-        return _unavailable(FileNotFoundError(path), path, resolved.revision)
-    return FileNotFoundError(file_obj.path)
+    resolved = cast("HfFileSystemResolvedRepositoryPath", file_obj.resolved_path)
+    path = replace(resolved, revision=DEFAULT_REVISION, _raw_revision=None).unresolve()
+    return _unavailable(FileNotFoundError(path), path, resolved.revision)
 
 
 class _PinnedFile(HfFileSystemFile):
@@ -128,11 +120,8 @@ class PinnedHfFileSystem(HfFileSystem):
         return uri
 
     def _commit_uri(self, path: str, revision: str | None = None) -> HfUri | None:
-        stripped = self._strip_protocol(path)
-        if not stripped or "/" not in stripped:
-            return None
         try:
-            uri = self._parse_path(stripped, revision)
+            uri = self._parse_path(path, revision)
         except ValueError:
             return None
         if (

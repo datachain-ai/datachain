@@ -39,7 +39,8 @@ def test_file_with_download_callback_is_picklable():
 
     assert isinstance(restored._download_cb, TqdmCombinedDownloadCallback)
     with restored._download_cb as cb:
-        cb.relative_update(4)
+        cb.relative_update(2)
+        cb.absolute_update(4)
         cb.increment_file_count()
         assert cb.value == 4
         assert cb.files_count == 1

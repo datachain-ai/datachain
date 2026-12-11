@@ -1599,3 +1599,20 @@ def test_fs_get_file_reads_the_file_at_its_revision(client, hub, tmp_path):
     client.fs.sync_fs.get_file("datasets/org/repo/x", str(dst), revision=OLD)
 
     assert dst.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("size", [-1, 0])
+def test_a_missing_file_of_unknown_size_asks_for_a_new_listing(client, hub, size):
+    file = File(source=client.uri, path="org/repo/missing.txt", size=size, version=OLD)
+
+    for call in (client.put_in_cache, partial(client.open_object, use_cache=False)):
+        with pytest.raises(FileNotFoundError, match="update=True"):
+            call(file)
+
+
+def test_an_invalid_path_at_a_commit_resolves_as_the_sdk_does(client, hub):
+    with pytest.raises(Exception) as ours:
+        client.fs.sync_fs.resolve_path("datasets/org", revision=OLD)
+    with pytest.raises(Exception) as sdk:
+        hf_file_system.HfFileSystem().resolve_path("datasets/org", revision=OLD)
+    assert type(ours.value) is type(sdk.value)
