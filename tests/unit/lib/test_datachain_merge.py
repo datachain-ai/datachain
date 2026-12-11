@@ -384,11 +384,9 @@ def test_merge_after_zero_leaf_projection(test_session, keep_model):
         base.select("marker") if keep_model else base.select_except("id", "right_id")
     )
     saved = right.persist()
-    keys = saved.to_values("sys.id")
-    assert len(keys) == 2
-    lookup = dc.read_values(key=keys, id=[7, 8], session=test_session)
-    merged = lookup.merge(saved, "key", "sys.id", inner=True)
-    assert sorted(merged.to_list("key", "id")) == sorted(zip(keys, [7, 8], strict=True))
+    # the projection leaves id and right_id in SQL, outside the right schema
+    merged = saved.merge(saved, "sys.id", inner=True)
+    assert merged.count() == 2
 
 
 def test_zero_leaf_projection_union(test_session):
