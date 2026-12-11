@@ -141,6 +141,7 @@ class Client(ABC):
     # True when the bytes at a version id are never replaced, only appended to.
     # Then a changed size means the file changed, and a changed etag alone doesn't.
     PINNED_VERSION_IS_IMMUTABLE: ClassVar[bool] = False
+    SUPPORTS_MD5: ClassVar[bool] = False
     READS_CHECKED: ClassVar[bool] = False  # whether it has ``_checked_fetch``
     # Set by a listing writer: what a listing child makes of a page's rows before
     # sending them, a picklable function. The parent's own pages stay rows.
@@ -687,7 +688,12 @@ class Client(ABC):
                 f"Content-Length {content_length!r}, version {version!r})"
             )
         if not self._is_pinned(file) or not version:
-            if not self._is_pinned(file) and file.md5 and md5:
+            if (
+                not self._is_pinned(file)
+                and self.SUPPORTS_MD5
+                and file._has_inherited_md5()
+                and md5
+            ):
                 if md5 != file.md5:
                     raise self._changed(file, f"md5 was {file.md5}, now {md5}")
             else:
@@ -852,7 +858,7 @@ class Client(ABC):
             size = int(info["size"]) if info is not None else await self.get_size(file)
             if size != file.size:
                 change = f"size was {file.size}, now {size}"
-        elif not pinned and file.md5:
+        elif not pinned and self.SUPPORTS_MD5 and file._has_inherited_md5():
             md5 = (
                 self.info_to_file(info, file.path).md5
                 if info is not None

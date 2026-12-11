@@ -94,6 +94,7 @@ from datachain.query.dataset import (
     PartitionByType,
     RegenerateSystemColumns,
     UnionSchemaMismatchError,
+    _added_file_column_expr,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import path as pathfunc
@@ -2626,6 +2627,71 @@ class DataChain:
             )
         return left, right
 
+    def _align_added_file_columns_for_union(
+        self, other: "Self"
+    ) -> tuple["Self", "Self"]:
+        """Synthesize missing ``File._ADDED_COLUMNS`` on a narrower ``FilePartial``."""
+
+        def _widen(narrow: "Self", wide: "Self") -> "Self":
+            n_schema = narrow.signals_schema.clone_without_sys_signals()
+            w_schema = wide.signals_schema.clone_without_sys_signals()
+            by_root: dict[str, list[Any]] = {}
+            for info in w_schema.added_file_columns():
+                by_root.setdefault(info.path[0], []).append(info)
+            if not by_root:
+                return narrow
+            n_db = set(cast("list[str]", n_schema.db_signals()))
+            to_add: dict[str, Any] = {}
+            new_values = dict(n_schema.values)
+            for root, infos in by_root.items():
+                if root not in n_schema.values or root not in w_schema.values:
+                    continue
+                w_inner, _ = unwrap_optional(w_schema.values[root])
+                _, n_opt = unwrap_optional(n_schema.values[root])
+                widened_type = (w_inner | None) if n_opt else w_inner
+                n_cols = set(
+                    cast(
+                        "list[str]",
+                        SignalSchema({root: n_schema.values[root]}).db_signals(),
+                    )
+                )
+                w_cols = set(
+                    cast("list[str]", SignalSchema({root: widened_type}).db_signals())
+                )
+                missing = w_cols - n_cols
+                if not missing or not (n_cols <= w_cols):
+                    continue
+                added_map = {DEFAULT_DELIMITER.join(i.path): i for i in infos}
+                if not (missing <= added_map.keys()):
+                    continue
+                root_add: dict[str, Any] = {}
+                valid = True
+                for db_name in missing:
+                    info = added_map[db_name]
+                    parent_path = info.path[:-1]
+                    parent_prefix = (
+                        DEFAULT_DELIMITER.join(parent_path) + DEFAULT_DELIMITER
+                    )
+                    if not n_schema.has_file_owner(parent_path, info.field) or not any(
+                        c.startswith(parent_prefix) for c in n_db
+                    ):
+                        valid = False
+                        break
+                    presence = n_schema.presence_for_path(parent_path)
+                    root_add[db_name] = _added_file_column_expr(info.field, presence)
+                if valid and root_add:
+                    to_add.update(root_add)
+                    new_values[root] = widened_type
+            if not to_add:
+                return narrow
+            schema = SignalSchema(new_values)
+            return narrow._evolve(
+                query=narrow._query.mutate(new_schema=schema, **to_add),
+                signal_schema=schema,
+            )
+
+        return _widen(self, other), _widen(other, self)
+
     @delta_disabled
     def union(self, other: "Self") -> "Self":
         """Return the set union of the two datasets.
@@ -2633,7 +2699,8 @@ class DataChain:
         Parameters:
             other: chain whose rows will be added to `self`.
         """
-        left, right = self._align_optional_for_union(other)
+        left, right = self._align_added_file_columns_for_union(other)
+        left, right = left._align_optional_for_union(right)
         self_schema = left.signals_schema
         other_schema = right.signals_schema
         # report a union-vs-other mismatch by signal name, not leaked arm columns

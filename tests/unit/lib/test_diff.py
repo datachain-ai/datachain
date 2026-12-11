@@ -993,3 +993,70 @@ def test_diff_model_root_ending_in_underscore(test_session):
     )
     diff = left.diff(right, on="id", same=True, status_col="s")
     assert sorted(diff.to_list("s", "id")) == [("M", 2), ("S", 1)]
+
+
+def test_file_diff_ignores_overridden_md5_subclass_field(test_session):
+    from datachain.lib.data_model import DataModel
+
+    class TaggedFile(File):
+        md5: str = "n/a"
+
+    class IntMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    class FakeFile(DataModel):
+        source: str = ""
+        path: str = ""
+        version: str = ""
+        etag: str = ""
+        md5: str = "same"
+
+    for cls, md5_val in (
+        (TaggedFile, "n/a"),
+        (IntMd5File, 17),
+        (FakeFile, "same"),
+    ):
+        left = dc.read_values(
+            file=[cls(source="gs://b", path="a", version="1", etag="e2", md5=md5_val)],
+            session=test_session,
+        )
+        right = dc.read_values(
+            file=[cls(source="gs://b", path="a", version="1", etag="e1", md5=md5_val)],
+            session=test_session,
+        )
+        diff = left.file_diff(right, same=True, status_col="s")
+        assert diff.to_values("s") == [CompareStatus.MODIFIED]
+
+
+def test_diff_default_compare_ignores_empty_vs_populated_file_md5(test_session):
+    left = dc.read_values(
+        file=[
+            File(source="gs://b", path="same.txt", size=5, etag="e1", md5=""),
+            File(source="gs://b", path="etag_mod.txt", size=5, etag="e2", md5=""),
+            File(source="gs://b", path="md5_mod.txt", size=5, etag="e1", md5="m1"),
+        ],
+        session=test_session,
+    )
+    right = dc.read_values(
+        file=[
+            File(source="gs://b", path="same.txt", size=5, etag="e1", md5="abc123"),
+            File(source="gs://b", path="etag_mod.txt", size=5, etag="e1", md5="abc123"),
+            File(source="gs://b", path="md5_mod.txt", size=5, etag="e1", md5="m2"),
+        ],
+        session=test_session,
+    )
+    default_diff = left.diff(right, on="file.path", same=True, status_col="s")
+    assert dict(default_diff.to_list("file.path", "s")) == {
+        "same.txt": CompareStatus.SAME,
+        "etag_mod.txt": CompareStatus.MODIFIED,
+        "md5_mod.txt": CompareStatus.MODIFIED,
+    }
+
+    explicit_diff = left.diff(
+        right, on="file.path", compare="file.md5", same=True, status_col="s"
+    )
+    assert dict(explicit_diff.to_list("file.path", "s")) == {
+        "same.txt": CompareStatus.MODIFIED,
+        "etag_mod.txt": CompareStatus.MODIFIED,
+        "md5_mod.txt": CompareStatus.MODIFIED,
+    }

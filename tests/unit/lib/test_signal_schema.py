@@ -617,6 +617,14 @@ def test_clone_without_file_signals():
     assert signals["age"] is float
 
 
+def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
+    plain = SignalSchema({"feature": int, "md5": str})
+    assert plain.clone_without_file_signals().values == {"feature": int, "md5": str}
+
+    nested = SignalSchema({"file": File, "md5": str})
+    assert nested.clone_without_file_signals().values == {"file": File, "md5": str}
+
+
 def test_clone_without_sys_signals():
     schema = SignalSchema({"sys": Sys, "name": str, "age": float})
 

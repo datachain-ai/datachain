@@ -1130,3 +1130,19 @@ def test_checked_read_unpinned_gcs_falls_back_when_x_goog_hash_lacks_md5(
     assert stub_client.read_checked(file) is None
     with pytest.raises(FileNotFoundError, match=f"md5 was {md5_hex}, now "):
         file.read_bytes()
+
+
+def test_file_subclass_overriding_md5_keeps_etag_hash():
+    class IntMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    class TaggedFile(File):
+        md5: str = "n/a"
+
+    a1 = IntMd5File(source="gs://b", path="a.txt", etag="e1", md5=17)
+    a2 = IntMd5File(source="gs://b", path="a.txt", etag="e2", md5=17)
+    assert a1.get_hash() != a2.get_hash()
+
+    t1 = TaggedFile(source="gs://b", path="a.txt", etag="e1", md5="same")
+    t2 = TaggedFile(source="gs://b", path="a.txt", etag="e2", md5="same")
+    assert t1.get_hash() != t2.get_hash()

@@ -314,12 +314,21 @@ def _tag_col(prefix: str) -> str:
 KeyPresence = tuple[str, str | None] | None
 
 
-def _is_file_owner(owner: Any) -> bool:
-    """Whether ``owner`` is ``File``, a ``File`` subclass, or a partial of one."""
+class AddedFileColumn(NamedTuple):
+    path: list[str]
+    field: str
+    presence: KeyPresence
+    owner: type
+    tagged_parent: "tuple[list[str], UnionLayout, Any] | None"
+
+
+def _is_file_owner(owner: Any, field: str | None = None) -> bool:
+    """Whether ``owner`` is ``File``, a ``File`` subclass, or a partial of one
+    that did not override ``field``."""
     if not isinstance(owner, type):
         return False
     if issubclass(owner, File):
-        return True
+        return field is None or owner._inherits_added_field(field)
     if getattr(owner, "_partial_fingerprint", None) is None:
         return False
     base_name = getattr(owner, "_modelstore_base_name", owner.__name__)
@@ -327,7 +336,11 @@ def _is_file_owner(owner: Any) -> bool:
     if not sep or not orig_name:
         return False
     orig = ModelStore.get(orig_name)
-    return orig is not None and issubclass(orig, File)
+    return (
+        orig is not None
+        and issubclass(orig, File)
+        and (field is None or orig._inherits_added_field(field))
+    )
 
 
 def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelReader:
@@ -1413,6 +1426,42 @@ class SignalSchema:
         """The closest optional model or union holding ``path``, as its dotted name,
         its layout and the arm ``path`` is in; None when there is none. ``path`` is
         present only when that parent's ``_type_tag`` selects the arm."""
+        if "." in path:
+            parts = path.split(".")
+            cur_tree: dict[str, Any] | None = self.tree
+            closest: tuple[str, UnionLayout, Any] | None = None
+            idx = 0
+            while idx < len(parts) - 1 and cur_tree is not None:
+                key = None
+                end = idx + 1
+                for k in range(len(parts) - 1, idx, -1):
+                    cand = ".".join(parts[idx:k])
+                    if cand in cur_tree:
+                        key, end = cand, k
+                        break
+                if key is None:
+                    return None
+                node_type, sub = cur_tree[key]
+                layout = union_layout(node_type)
+                parent_name = ".".join(parts[:end])
+                if layout is not None and layout.use_slots:
+                    if sub is None or end >= len(parts):
+                        break
+                    arm_entry = sub.get(parts[end])
+                    if arm_entry is None:
+                        break
+                    arm_type, arm_sub = arm_entry
+                    closest = (parent_name, layout, arm_type)
+                    cur_tree = arm_sub
+                    idx = end + 1
+                else:
+                    if layout is not None:
+                        closest = (parent_name, layout, layout.arms[0])
+                    cur_tree = sub
+                    idx = end
+            return closest
+        if path in self.tree:
+            return None
         db_col = ColumnMeta.to_db_name(path)
         for prefix, layout in self._tagged_ancestors(db_col):
             if prefix == db_col:
@@ -1465,15 +1514,16 @@ class SignalSchema:
             return _tag_col(prefix), None
         return None
 
-    def added_file_columns(self) -> list[tuple[list[str], str, KeyPresence]]:
-        """Added ``File`` fields in this schema, with their path and presence."""
-        found: list[tuple[list[str], str, KeyPresence]] = []
+    def added_file_columns(self) -> list[AddedFileColumn]:
+        """Added ``File`` fields in this schema, with path, owner, and presence."""
+        found: list[AddedFileColumn] = []
 
         def walk(
             tree: dict[str, Any],
             prefix: list[str],
             presence: KeyPresence,
             owner: type | None,
+            tagged: "tuple[list[str], UnionLayout, Any] | None",
         ) -> None:
             for field, (type_, subtree) in tree.items():
                 path = [*prefix, *field.split(".")]
@@ -1489,6 +1539,7 @@ class SignalSchema:
                                     [*path, arm],
                                     (tag, arm),
                                     ModelStore.to_pydantic(arm_inner),
+                                    (path, layout, arm_type),
                                 )
                     else:
                         inner, _ = unwrap_optional(type_)
@@ -1497,18 +1548,74 @@ class SignalSchema:
                             path,
                             (tag, None) if layout else presence,
                             ModelStore.to_pydantic(inner),
+                            (path, layout, layout.arms[0]) if layout else tagged,
                         )
                     continue
                 if (
                     len(path) >= 2
                     and field in File._ADDED_COLUMNS
-                    and _is_file_owner(owner)
+                    and owner is not None
+                    and _is_file_owner(owner, field)
                     and type_ == File.model_fields[field].annotation
                 ):
-                    found.append((path, field, presence))
+                    found.append(AddedFileColumn(path, field, presence, owner, tagged))
 
-        walk(self.tree, [], None, None)
+        walk(self.tree, [], None, None, None)
         return found
+
+    def _walk_model_node(
+        self, path: Sequence[str]
+    ) -> tuple[type | None, KeyPresence] | None:
+        """Resolve model owner and presence for structured model path ``path``."""
+        cur_tree: dict[str, Any] | None = self.tree
+        presence: KeyPresence = None
+        owner: type | None = None
+        prefix: list[str] = []
+        idx = 0
+        while idx < len(path) and cur_tree is not None:
+            key = None
+            end = idx + 1
+            for k in range(len(path), idx, -1):
+                cand = ".".join(path[idx:k])
+                if cand in cur_tree:
+                    key, end = cand, k
+                    break
+            if key is None:
+                return None
+            node_type, sub = cur_tree[key]
+            prefix = [*prefix, *key.split(".")]
+            layout = union_layout(node_type)
+            tag = _tag_col(DEFAULT_DELIMITER.join(prefix))
+            if layout is not None and layout.use_slots:
+                if sub is None or end >= len(path):
+                    return None
+                arm = path[end]
+                arm_entry = sub.get(arm)
+                if arm_entry is None:
+                    return None
+                arm_type, arm_sub = arm_entry
+                arm_inner, _ = unwrap_optional(arm_type)
+                owner = ModelStore.to_pydantic(arm_inner)
+                presence = (tag, arm)
+                prefix = [*prefix, arm]
+                cur_tree = arm_sub
+                idx = end + 1
+            else:
+                inner, _ = unwrap_optional(node_type)
+                owner = ModelStore.to_pydantic(inner)
+                if layout is not None:
+                    presence = (tag, None)
+                cur_tree = sub
+                idx = end
+        return (owner, presence) if idx == len(path) else None
+
+    def has_file_owner(self, path: Sequence[str], field: str | None = None) -> bool:
+        node = self._walk_model_node(path)
+        return node is not None and _is_file_owner(node[0], field)
+
+    def presence_for_path(self, path: Sequence[str]) -> KeyPresence:
+        node = self._walk_model_node(path)
+        return None if node is None else node[1]
 
     def reject_union_keys(self, method: str, *paths: str) -> None:
         """Raise when a diff key touches a multi-arm union: the comparison runs over
@@ -1766,10 +1873,12 @@ class SignalSchema:
 
     def clone_without_file_signals(self) -> "SignalSchema":
         schema = copy.deepcopy(self.values)
-
-        for signal in File._datachain_column_types:
-            if signal in schema:
-                del schema[signal]
+        base_file_fields = (
+            File._datachain_column_types.keys() - File._ADDED_COLUMNS.keys()
+        )
+        if base_file_fields <= schema.keys():
+            for signal in File._datachain_column_types:
+                schema.pop(signal, None)
         return SignalSchema(schema)
 
     def mutate(self, args_map: dict) -> "SignalSchema":

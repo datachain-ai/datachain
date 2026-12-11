@@ -378,6 +378,8 @@ def delta_retry_update(
         if d is None or not d.removed
     ]
     latest_dataset = read_dataset_record(dataset, latest_version, dc.session)
+    _validate_result_keys(latest_dataset, delta_sources)
+    _validate_result_keys(dc, delta_sources)
     updated_versions: dict[tuple[str, str, str], str] = {}
     result_key = _get_shared_result_key(delta_sources)
 

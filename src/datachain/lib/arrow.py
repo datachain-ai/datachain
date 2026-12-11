@@ -574,6 +574,23 @@ def _flat_fields(
             yield f.with_name(prefix + f.name).with_nullable(nullable or f.nullable)
 
 
+def _serialized_custom_types(schema: pa.Schema | None) -> dict[str, Any]:
+    if not _written_by_datachain(schema):
+        return {}
+    raw = json.loads(schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    custom_types = raw.get("_custom_types")
+    return custom_types if isinstance(custom_types, dict) else {}
+
+
+def _writer_lacked_field(custom_types: dict[str, Any], owner: type, field: str) -> bool:
+    entry = custom_types.get(ModelStore.get_name(owner))
+    if not isinstance(entry, dict):
+        return True
+    raw_fields = entry.get("fields")
+    fields = raw_fields if isinstance(raw_fields, dict) else entry
+    return field not in fields
+
+
 def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
     schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
     flat = pa.schema(
@@ -589,17 +606,22 @@ def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
         # a table changed since DataChain wrote it keeps the old metadata
         written = export_schema(signal_schema)
         present = {f.name for f in flat}
+        custom_types = _serialized_custom_types(schema)
         added = {
-            ".".join(path)
-            for path, _, _ in signal_schema.added_file_columns()
-            if any(c.startswith(".".join(path[:-1]) + ".") for c in present)
+            ".".join(info.path)
+            for info in signal_schema.added_file_columns()
+            if _writer_lacked_field(custom_types, info.owner, info.field)
+            and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
         }
         expected = [
             (f.name, f.type)
             for f in written
             if f.name in present or f.name not in added
         ]
-        if not dc_read and [(f.name, f.type) for f in flat] != expected:
+        if not dc_read and (
+            len(flat) != len(expected)
+            or {f.name: f.type for f in flat} != dict(expected)
+        ):
             meta = {
                 k: v
                 for k, v in (schema.metadata or {}).items()
@@ -1711,18 +1733,21 @@ class ArrowGenerator(Generator):
         if signal_schema:
             present = set(schema.names)
             wanted_names = set(names)
-            for added_path, field, _ in signal_schema.added_file_columns():
-                col = ".".join(added_path)
+            custom_types = _serialized_custom_types(schema)
+            for info in signal_schema.added_file_columns():
+                col = ".".join(info.path)
                 if col in present or col not in wanted_names:
                     continue
-                parent_prefix = ".".join(added_path[:-1]) + "."
+                if not _writer_lacked_field(custom_types, info.owner, info.field):
+                    continue
+                parent_prefix = ".".join(info.path[:-1]) + "."
                 if not any(c.startswith(parent_prefix) for c in present):
                     continue
                 parent_tag: ParentTag | None = None
-                if (found := signal_schema.tagged_parent(col)) is not None:
-                    p, layout, arm = found
-                    parent_tag = (f"{p}.{TYPE_TAG_FIELD}", layout, arm)
-                added_defaults[col] = (File._ADDED_COLUMNS[field], parent_tag)
+                if info.tagged_parent is not None:
+                    p_parts, layout, arm = info.tagged_parent
+                    parent_tag = (f"{'.'.join(p_parts)}.{TYPE_TAG_FIELD}", layout, arm)
+                added_defaults[col] = (File._ADDED_COLUMNS[info.field], parent_tag)
         wanted = {
             *names,
             *(tag for tag, _, _ in parents.values()),

@@ -63,6 +63,7 @@ class GCSClient(RangeListedClient):
     # class change, change the etag but keep the generation. Appends to an object in
     # a zonal bucket also keep the generation, but they change the size.
     PINNED_VERSION_IS_IMMUTABLE = True
+    SUPPORTS_MD5 = True
     READS_CHECKED = True
     # the fields a listing asks for: GCS sends every field otherwise
     LIST_FIELDS = (
@@ -283,8 +284,9 @@ class GCSClient(RangeListedClient):
     async def _checked_fetch(self, file: File, sized: bool):
         fs = self.fs
         pinned = self._is_pinned(file)
+        has_md5 = file._has_inherited_md5()
         # the answer for a file of no generation is taken only with the listed md5/etag
-        if not pinned and (file.version or not (file.md5 or self._strong_etag(file))):
+        if not pinned and (file.version or not (has_md5 or self._strong_etag(file))):
             return None
         caller_headers = fs.session_kwargs.get("headers") or ()
         if _CONDITIONS & {h.lower() for h in caller_headers}:
@@ -317,14 +319,14 @@ class GCSClient(RangeListedClient):
                     etag = "" if raw.startswith("W/") else raw.strip('"')
                     md5 = (
                         self._response_md5(resp.headers)
-                        if not pinned and file.md5
+                        if not pinned and has_md5
                         else ""
                     )
                     if not pinned:
-                        if file.md5 and not md5:
+                        if has_md5 and not md5:
                             if not (self._strong_etag(file) and etag == file.etag):
                                 return None  # no md5 to compare; leave check to gcsfs
-                        elif not file.md5 and not etag:
+                        elif not has_md5 and not etag:
                             return None  # no etag to compare with the listed one
                     stored = resp.headers.get("x-goog-stored-content-encoding", "")
                     served = resp.headers.get("Content-Encoding", "identity")

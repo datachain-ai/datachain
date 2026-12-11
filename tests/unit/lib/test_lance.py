@@ -1382,3 +1382,71 @@ def test_read_lance_hydrates_legacy_file_without_is_deleted(
     assert dc.read_lance(
         target, columns=["opt_file.is_deleted"], output=["d"], session=test_session
     ).to_values("d") == [False, None]
+
+
+def test_read_lance_strips_metadata_when_writer_advertised_md5_is_dropped(
+    tmp_dir, test_session
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    path = tmp_dir / "modern_table.lance"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="abc123")],
+        session=test_session,
+    ).to_lance(path)
+    ds = lance.dataset(path)
+    ds.drop_columns(["file.md5"])
+
+    decoded = arrow._decode_lance_schema(lance.dataset(path).schema)
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
+    loaded = dc.read_lance(path, session=test_session)
+    assert "file.md5" not in loaded.signals_schema.values
+    (row_file,) = loaded.to_values("file")
+    assert not isinstance(row_file, File)
+
+
+def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
+    tmp_dir, test_session
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    class OwnedFile(File):
+        label: int = 42
+        md5: str = "prior-checksum"
+
+    src = tmp_dir / "owned_cur.lance"
+    dc.read_values(
+        f=[OwnedFile(source="gs://b", path="a.txt", label=7, md5="prior-checksum")],
+        session=test_session,
+    ).to_lance(src, table=False)
+
+    raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
+    # Reorder struct fields so label comes before md5.
+    f_field = raw.schema.field("f")
+    f_arr = raw.column("f").combine_chunks()
+    reordered = [sf for sf in f_field.type if sf.name not in ("label", "md5")] + [
+        f_field.type.field("label"),
+        f_field.type.field("md5"),
+    ]
+    struct_arr = pa.StructArray.from_arrays(
+        [f_arr.field(sf.name) for sf in reordered], fields=reordered
+    )
+    reordered_schema = pa.schema(
+        [pa.field("f", pa.struct(reordered))], metadata=raw.schema.metadata
+    )
+    reordered_table = pa.Table.from_arrays([struct_arr], schema=reordered_schema)
+
+    target = tmp_dir / "owned_legacy_order.lance"
+    with LanceFileWriter(str(target), reordered_schema) as w:
+        for b in reordered_table.to_batches():
+            w.write_batch(b)
+        w.add_schema_metadata(
+            DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
+            raw.schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
+        )
+
+    loaded = dc.read_lance(target, session=test_session)
+    (obj,) = loaded.to_values("f")
+    assert isinstance(obj, OwnedFile)
+    assert obj.label == 7
+    assert obj.md5 == "prior-checksum"

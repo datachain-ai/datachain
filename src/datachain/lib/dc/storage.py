@@ -245,8 +245,8 @@ def _delta_keys(uris, client_config, on, compare, right_on=None):
         on = tuple(on)
     if gcs and default and compare is None and right_on is None:
         if client_config.get("version_aware") is False:
-            return "file.path", ("file.size", "file.etag"), True
-        return ("file.path", "file.version"), "file.size", False
+            return ("file.source", "file.path"), ("file.size", "file.etag"), True
+        return ("file.source", "file.path", "file.version"), "file.size", False
     return on, compare, False
 
 
