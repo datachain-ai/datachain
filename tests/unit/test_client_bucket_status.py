@@ -217,12 +217,6 @@ def test_handle_command_invalid():
     assert handle_command(args, MagicMock(), {}) == 1
 
 
-def test_handle_bucket_command_no_subcommand(capsys):
-    args = MagicMock(command="bucket", bucket_cmd=None)
-    assert handle_bucket_command(args, {}) == 1
-    assert "--help" in capsys.readouterr().err
-
-
 @patch("datachain.cli.bucket_status_cmd", return_value=0)
 def test_handle_bucket_command_status(mock_cmd):
     args = MagicMock(bucket_cmd="status", uri="s3://b", account_name=None)

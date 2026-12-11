@@ -135,7 +135,7 @@ Reliability is layered:
 
 - **File data**: DataChain prefetches inputs (overlapping downloads with in-flight
   calls), caches them, and retries transient fetch errors; tune with
-  `.settings(prefetch=N)` (default 2).
+  `.settings(prefetch=N)`.
 - **Model calls**: guarded per call with `retries=` and `fallback=`.
 
 Materialized `llm.*` columns are cached and versioned, so re-running a chain reads

@@ -730,8 +730,8 @@ def test_udf_parallel_worker_failure_exits_peers(
             f.write(str(time.time()))
 
         # Wait until all expected workers have written their markers
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
             try:
                 count = len(
                     [n for n in os.listdir(barrier_dir_str) if n.endswith(".started")]
@@ -743,6 +743,8 @@ def test_udf_parallel_worker_failure_exits_peers(
             time.sleep(0.01)
 
         if proc_name == "Worker-UDF-1":
+            with open(os.path.join(barrier_dir_str, "failed"), "w") as f:
+                f.write(str(time.monotonic()))
             if failure_mode == "exception":
                 raise RuntimeError("Worker 1 failure!")
             if failure_mode == "keyboard_interrupt":
@@ -751,7 +753,7 @@ def test_udf_parallel_worker_failure_exits_peers(
                 sys.exit(1)
             if failure_mode == "os_exit":
                 os._exit(1)
-        time.sleep(5)
+        time.sleep(30)
         return val * 2
 
     chain = (
@@ -760,13 +762,11 @@ def test_udf_parallel_worker_failure_exits_peers(
         .map(slow_process, output={"result": int})
     )
 
-    start = time.time()
     with pytest.raises(RuntimeError, match="UDF Execution Failed!") as exc_info:
         list(chain.to_iter("result"))
-    elapsed = time.time() - start
+    elapsed = time.monotonic() - float((barrier_dir / "failed").read_text())
 
-    # Verify timing: should exit immediately when worker fails
-    assert elapsed < 10, f"took {elapsed:.1f}s, should exit immediately"
+    assert elapsed < 10, f"worker shutdown took {elapsed:.1f}s, should exit immediately"
 
     # Verify multiple workers were started via barrier markers
     try:

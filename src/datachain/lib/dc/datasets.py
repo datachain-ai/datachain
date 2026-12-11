@@ -2,7 +2,12 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, get_origin, get_type_hints
 
 from datachain.catalog import is_namespace_local
-from datachain.dataset import DatasetRecord, parse_dataset_with_version
+from datachain.dataset import (
+    LISTING_PREFIX,
+    SESSION_DATASET_PREFIX,
+    DatasetRecord,
+    parse_dataset_with_version,
+)
 from datachain.error import (
     DatasetNotFoundError,
     DatasetVersionNotFoundError,
@@ -203,8 +208,6 @@ def read_dataset(
     if version is None:
         version = name_version
 
-    telemetry.send_event_once("class", "datachain_init", name=name, version=version)
-
     session = Session.get(session, in_memory=in_memory)
     catalog = session.catalog
 
@@ -213,6 +216,15 @@ def read_dataset(
         project_name=project,
         namespace_name=namespace,
     )
+
+    # Telemetry records what kind of dataset was read, never its name or path.
+    if name.startswith(LISTING_PREFIX):
+        source = "listing"
+    elif name.startswith(SESSION_DATASET_PREFIX):
+        source = "temp"
+    else:
+        source = "dataset"
+    telemetry.send_event_once("class", "datachain_init", source=source)
 
     resolved_dataset = None
     if version is not None:

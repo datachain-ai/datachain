@@ -22,15 +22,16 @@ from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
 from sqlalchemy import Column
 from sqlalchemy.sql import func as f
-from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label
+from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label, TextClause
 from sqlalchemy.sql.expression import label
+from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
     Select,
     SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
 from datachain.catalog import catalog as _catalog
@@ -64,7 +65,7 @@ from datachain.lib.listing import ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
-    generate_merge_root_mapping,
+    merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.progress import (
@@ -75,6 +76,7 @@ from datachain.progress import (
 from datachain.project import Project
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
+from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
 from datachain.sql.types import SQLType, String
@@ -91,7 +93,6 @@ from datachain.utils import (
 if TYPE_CHECKING:
     from typing import Concatenate, Self
 
-    from sqlalchemy.sql.elements import KeyedColumnElement
     from sqlalchemy.sql.schema import Table
     from typing_extensions import ParamSpec
 
@@ -262,6 +263,11 @@ class Step(ABC):
     """A query processing step (filtering, mutation, etc.)"""
 
     resets_query_state_after_apply: ClassVar[bool] = True
+    bounds_columns: ClassVar[bool] = False
+
+    def used_columns(self) -> set[str] | None:
+        """Names of the input columns this step reads, or None if unknown."""
+        return None
 
     @abstractmethod
     def apply(
@@ -582,6 +588,14 @@ class UDFStep(Step, ABC):
         ]
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(
+            (
+                *self.udf.inner.read_columns(),
+                *ensure_sequence(self.partition_by or ()),
+            )
+        )
 
     @abstractmethod
     def create_output_table(self, name: str) -> "Table":
@@ -1709,6 +1723,7 @@ class UDFSignal(UDFStep):
 class RowGenerator(UDFStep):
     """Extend dataset with new rows."""
 
+    bounds_columns: ClassVar[bool] = True
     udf: "UDFAdapter"
     session: "Session"
     partition_by: PartitionByType | None = None
@@ -1828,10 +1843,14 @@ class RegenerateSystemColumns(Step):
 
 @frozen
 class SQLSelect(SQLClause):
+    bounds_columns: ClassVar[bool] = True
     args: tuple[Function | ColumnElement, ...]
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query) -> Select:
         subquery = query.subquery()
@@ -1866,6 +1885,9 @@ class SQLMutate(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args)
+
     def apply_sql_clause(self, query: Select) -> Select:
         original_subquery = query.subquery()
         to_mutate = {c.name for c in self.args}
@@ -1898,6 +1920,9 @@ class SQLFilter(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.expressions)
 
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.expressions)
+
     def __and__(self, other):
         expressions = self.parse_cols(self.expressions)
         return self.__class__(expressions + other)
@@ -1924,6 +1949,9 @@ class SQLOrderBy(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args)
+
     def apply_sql_clause(self, query: Select) -> Select:
         args = self.parse_cols(self.args)
         return query.order_by(*_bind_shared_names(args, query))
@@ -1945,6 +1973,9 @@ class SQLLimit(SQLClause):
     def hash_inputs(self) -> str:
         return hashlib.sha256(str(self.n).encode()).hexdigest()
 
+    def used_columns(self) -> set[str]:
+        return set()
+
     def apply_sql_clause(self, query: Select) -> Select:
         return query.limit(self.n)
 
@@ -1964,6 +1995,9 @@ class SQLOffset(SQLClause):
     def hash_inputs(self) -> str:
         return hashlib.sha256(str(self.offset).encode()).hexdigest()
 
+    def used_columns(self) -> set[str]:
+        return set()
+
     def apply_sql_clause(self, query: GenerativeSelect) -> GenerativeSelect:
         return query.offset(self.offset)
 
@@ -1978,8 +2012,13 @@ class SQLOffset(SQLClause):
 
 @frozen
 class SQLCount(SQLClause):
+    bounds_columns: ClassVar[bool] = True
+
     def hash_inputs(self) -> str:
         return ""
+
+    def used_columns(self) -> set[str]:
+        return set()
 
     def apply_sql_clause(self, query):
         return sqlalchemy.select(f.count(1)).select_from(query.subquery())
@@ -1992,6 +2031,9 @@ class SQLDistinct(SQLClause):
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query):
         args = _bind_shared_names(self.args, query)
@@ -2103,17 +2145,8 @@ class SQLJoin(Step):
     rname: str
     left_tags: tuple[tuple[str, str], ...] = ()
     right_tags: tuple[tuple[str, str], ...] = ()
-
-    @staticmethod
-    def _split_db_name(name: str) -> tuple[str, str]:
-        if DEFAULT_DELIMITER in name:
-            head, tail = name.split(DEFAULT_DELIMITER, 1)
-            return head, tail
-        return name, ""
-
-    @classmethod
-    def _root_name(cls, name: str) -> str:
-        return cls._split_db_name(name)[0]
+    # None selects the SQL naming convention for joins without a schema plan.
+    right_renames: tuple[tuple[str, str], ...] | None = None
 
     def hash_inputs(self) -> str:
         predicates = (
@@ -2130,6 +2163,10 @@ class SQLJoin(Step):
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
         ]
+        if self.right_renames is not None:
+            parts.append(repr(self.right_renames).encode())
+        if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
+            parts.append(f"full_join_v{version}".encode())
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
@@ -2227,26 +2264,30 @@ class SQLJoin(Step):
         return bound
 
     def _map_right_columns(
-        self,
-        right_columns: "list[KeyedColumnElement[Any]]",
-        root_mapping: dict[str, str],
-        nullable: bool,
-    ) -> "list[KeyedColumnElement[Any]]":
-        mapped: list[KeyedColumnElement[Any]] = []
-        for column in right_columns:
-            original_name = column.name
-            column_root, column_tail = self._split_db_name(original_name)
-            mapped_root = root_mapping[column_root]
-            new_name = (
-                mapped_root
-                if not column_tail
-                else DEFAULT_DELIMITER.join([mapped_root, column_tail])
+        self, left_columns: list[ColumnElement], right_columns: list[ColumnElement]
+    ) -> list[ColumnElement]:
+        if self.right_renames is None:
+            paths = [c.name.partition(DEFAULT_DELIMITER) for c in right_columns]
+            roots = merge_root_mapping(
+                (c.name.partition(DEFAULT_DELIMITER)[0] for c in left_columns),
+                (root for root, _, _ in paths),
+                self.rname,
             )
-            if nullable:
-                column = _as_nullable_scalar(column)
-            if column.name != new_name:
-                column = column.label(new_name)
-            mapped.append(column)
+            renames = {
+                root + sep + tail: roots[root] + sep + tail for root, sep, tail in paths
+            }
+        else:
+            renames = dict(self.right_renames)
+
+        mapped = []
+        for col in right_columns:
+            # A column outside the plan is not a right signal (e.g. one left
+            # in SQL by a projection), so the merged schema can't read it.
+            if (target := renames.get(col.name)) is None:
+                continue
+            if not self.inner:
+                col = _as_nullable_scalar(col)
+            mapped.append(col if target == col.name else col.label(target))
         return mapped
 
     def apply(
@@ -2260,26 +2301,8 @@ class SQLJoin(Step):
         q2 = self.get_query(self.query2, temp_tables, self.right_tags)
 
         q1_columns = _drop_system_columns(q1.c)
-        existing_column_names = {c.name for c in q1_columns}
-        right_columns: list[KeyedColumnElement[Any]] = []
-        right_column_names: list[str] = []
-        for column in q2.c:
-            if column.name.startswith("sys__"):
-                continue
-            right_columns.append(column)
-            right_column_names.append(column.name)
-
-        root_mapping = generate_merge_root_mapping(
-            existing_column_names,
-            right_column_names,
-            extract_root=self._root_name,
-            prefix=self.rname,
-        )
-
-        # right side nullable for a left join, both sides for a full join
-        q2_columns = self._map_right_columns(
-            right_columns, root_mapping, nullable=not self.inner
-        )
+        right_columns = _drop_system_columns(q2.c)
+        q2_columns = self._map_right_columns(q1_columns, right_columns)
         if self.full:
             q1_columns = [_as_nullable_scalar(c) for c in q1_columns]
 
@@ -2345,6 +2368,7 @@ class SQLJoin(Step):
 
 @frozen
 class SQLGroupBy(SQLClause):
+    bounds_columns: ClassVar[bool] = True
     cols: Sequence[str | Function | ColumnElement]
     group_by: Sequence[str | Function | ColumnElement]
 
@@ -2354,6 +2378,9 @@ class SQLGroupBy(SQLClause):
                 hash_column_elements(self.cols) + hash_column_elements(self.group_by)
             )
         ).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        return _expr_columns((*self.cols, *self.group_by))
 
     def apply_sql_clause(self, query) -> Select:
         if not self.cols:
@@ -2448,6 +2475,101 @@ class ResultIter:
     def close(self) -> None:
         if hasattr(self._row_iter, "close"):
             self._row_iter.close()  # type: ignore[attr-defined]
+
+
+def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
+    names: set[str] = set()
+    for expr in exprs:
+        if isinstance(expr, str):
+            names.add(expr)
+            continue
+        if isinstance(expr, Function):
+            expr = expr.get_column()
+        count_star: set[int] = set()
+        for elem in iterate(expr):
+            if isinstance(elem, sa_count):
+                # count(*) names no column.
+                count_star.update(
+                    id(c)
+                    for c in elem.clauses
+                    if isinstance(c, ColumnClause) and c.is_literal and c.name == "*"
+                )
+            # Safety guard: raw SQL text or literal clauses may reference any column.
+            if isinstance(elem, TextClause):
+                return None
+            if isinstance(elem, ColumnClause):
+                if id(elem) in count_star:
+                    continue
+                if elem.is_literal:
+                    return None
+                names.add(elem.name)
+            elif isinstance(name := getattr(elem, "element", None), str):
+                # Window partition_by / order_by specs wrap the column name in .element.
+                names.add(name)
+    return names
+
+
+def _used_columns(steps: Sequence[Step]) -> set[str] | None:
+    """The DB columns the steps read up to the first one that drops columns,
+    such as a `select`, or None to keep all."""
+    if not any(s.bounds_columns for s in steps):
+        return None
+    used: set[str] = set()
+    bounded = False
+    for step in steps:
+        if not bounded and isinstance(step, UDFSignal):
+            return None
+        if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
+            break  # later steps sit behind a subquery boundary
+        cols = step.used_columns()
+        if cols is None:
+            return None
+        used |= cols
+        if step.bounds_columns and not isinstance(step, SQLSelect):
+            break  # later steps see this step's rows, not the read's columns
+        bounded = bounded or step.bounds_columns
+    return used
+
+
+def _read_filters(steps: Sequence[Step]) -> list[Any]:
+    """Return the filters that apply to a read's rows as it emits them."""
+    filters: list[Any] = []
+    kept: set[str] | None = None  # the columns the selects so far keep
+    for step in steps:
+        if isinstance(step, SQLFilter):
+            used = step.used_columns()
+            # SQLite reads a quoted name no select kept as a string
+            if used is None or (kept is not None and not used <= kept):
+                break
+            filters.extend(step.parse_cols(step.expressions))
+        elif isinstance(step, SQLSelect):
+            if not all(isinstance(a, str) or plain_column(a) for a in step.args):
+                break
+            if (names := step.used_columns()) is not None:
+                kept = names if kept is None else kept & names
+        elif not isinstance(step, SQLOrderBy):
+            break
+    return filters
+
+
+def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
+    if (
+        isinstance(step, RowGenerator)
+        and step.udf.inner.projectable
+        and (
+            projected := step.udf.inner.project(
+                _used_columns(later_steps),
+                _read_filters(later_steps),
+            )
+        )
+        is not None
+    ):
+        assert projected.output is not None
+        udf = attrs.evolve(
+            step.udf, inner=projected, output=projected.output.to_udf_spec()
+        )
+        return attrs.evolve(step, udf=udf)
+    return step
 
 
 class DatasetQuery:
@@ -2691,8 +2813,9 @@ class DatasetQuery:
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
-        for step in query.steps:
+        for i, step in enumerate(query.steps):
             hash_input = _hash
+            step = _project_step(step, query.steps[i + 1 :])
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash
@@ -2995,13 +3118,21 @@ class DatasetQuery:
 
     def _session_reading(self, other: "DatasetQuery") -> Session:
         """This query's session, reading files of `other`'s storage sources
-        with the client configs they were listed with."""
-        ours = self.catalog.source_client_configs
-        theirs = other.catalog.source_client_configs
-        if theirs.keys() <= ours.keys():
+        with the client configs they were listed with, and its Lance tables with
+        their storage options."""
+        ours, theirs = self.catalog, other.catalog
+        if (
+            theirs.source_client_configs.keys() <= ours.source_client_configs.keys()
+            and theirs.lance_storage_options.keys() <= ours.lance_storage_options.keys()
+        ):
             return self.session
         catalog = self.catalog.copy()
-        catalog.source_client_configs = theirs | ours
+        catalog.source_client_configs = (
+            theirs.source_client_configs | ours.source_client_configs
+        )
+        catalog.lance_storage_options = (
+            theirs.lance_storage_options | ours.lance_storage_options
+        )
         return self.session._with_catalog(catalog)
 
     def union(self, dataset_query: "DatasetQuery") -> "DatasetQuery":
@@ -3023,6 +3154,7 @@ class DatasetQuery:
         rname="right_",
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
+        right_renames: tuple[tuple[str, str], ...] | None = None,
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3050,6 +3182,7 @@ class DatasetQuery:
                     rname,
                     left_tags,
                     right_tags,
+                    right_renames,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,

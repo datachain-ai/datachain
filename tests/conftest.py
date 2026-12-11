@@ -706,6 +706,11 @@ def cloud_server(
 ):
     if cloud_type == "s3":
         _moto_lists_after_key_marker(monkeypatch)
+        # Avoid 6-char global random() bucket collisions in pytest-servers.
+        monkeypatch.setattr(
+            "pytest_servers.factory.random_string",
+            lambda *_args, **_kw: uuid.uuid4().hex,
+        )
     if cloud_type == "azure" and version_aware:
         if conn_str := request.config.getoption("--azure-connection-string"):
             src_path = tmp_upath_factory.azure(conn_str)
@@ -1507,8 +1512,10 @@ def fetched_bytes(monkeypatch):
     from gcsfs import GCSFileSystem
     from s3fs.core import S3File
 
+    from datachain.client.fsspec import _CheckedFile
+
     fetched = [0, 0]
-    for cls in (S3File, AzureBlobFile):
+    for cls in (S3File, AzureBlobFile, _CheckedFile):
 
         def fetch_range(self, *args, _orig=cls._fetch_range, **kwargs):
             data = _orig(self, *args, **kwargs)
@@ -1532,6 +1539,14 @@ def fetched_bytes(monkeypatch):
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def send_head(self):
+        # Close the file before the body goes out, so tests can delete it on Windows
+        f = super().send_head()
+        if f is None or isinstance(f, io.BytesIO) or self.command != "GET":
+            return f
+        with f:
+            return io.BytesIO(f.read())
+
     def end_headers(self):
         path = Path(self.translate_path(self.path))
         if path.is_file():
@@ -1561,9 +1576,13 @@ class _RangeHandler(_QuietHandler):
         return io.BytesIO(body)
 
 
+class _Server(socketserver.TCPServer):
+    request_queue_size = 64  # concurrent reads connect at once
+
+
 def _serve(directory, handler_class):
     handler = functools.partial(handler_class, directory=str(directory))
-    with socketserver.TCPServer(("127.0.0.1", 0), handler) as server:
+    with _Server(("127.0.0.1", 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

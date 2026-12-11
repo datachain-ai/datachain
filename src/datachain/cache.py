@@ -1,8 +1,10 @@
+import asyncio
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from tempfile import mkdtemp
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
+from weakref import WeakValueDictionary
 
 from dvc_data.hashfile.db.local import LocalHashFileDB
 from dvc_objects.fs.local import LocalFileSystem
@@ -48,6 +50,10 @@ def temporary_cache(
 
 
 class Cache:  # noqa: PLW1641
+    _download_locks: ClassVar[WeakValueDictionary[tuple[str, str], asyncio.Lock]] = (
+        WeakValueDictionary()
+    )
+
     def __init__(
         self,
         cache_dir: str,
@@ -61,6 +67,13 @@ class Cache:  # noqa: PLW1641
         )
         # Read-only fallback consulted on cache misses.
         self._fallback = fallback
+
+    def _download_lock(self, file: "File") -> asyncio.Lock:
+        key = (self.cache_dir, file.get_hash())
+        lock = self._download_locks.get(key)
+        if lock is None:
+            self._download_locks[key] = lock = asyncio.Lock()
+        return lock
 
     def __eq__(self, other) -> bool:
         return self.odb == other.odb
@@ -112,6 +125,9 @@ class Cache:  # noqa: PLW1641
         size = file.size
         if size < 0:
             size = await client.get_size(file)
+            expected_size: int | None = size
+        else:
+            expected_size = size if size > 0 else None
         from datachain.progress import tqdm
 
         cb = callback or TqdmCallback(
@@ -127,7 +143,11 @@ class Cache:  # noqa: PLW1641
         )
         try:
             await client.get_file(
-                from_path, tmp_info, callback=cb, version_id=file.version
+                from_path,
+                tmp_info,
+                callback=cb,
+                version_id=file.version,
+                expected_size=expected_size,
             )
             oid = file.get_hash()
             self.odb.add(tmp_info, odb_fs, oid, hardlink=True)

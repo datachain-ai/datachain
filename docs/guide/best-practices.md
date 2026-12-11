@@ -145,6 +145,18 @@ df = chain.to_pandas()
 df.groupby("category")["file.size"].mean()
 ```
 
+Several aggregates go in one `group_by`; without `partition_by` it is one query that returns one row.
+
+```python
+# GOOD -- one query
+((n, total),) = chain.group_by(
+    n=dc.func.count(), bytes=dc.func.sum("file.size")
+).to_list("n", "bytes")
+
+# BAD -- two queries
+n, total = chain.count(), chain.sum("file.size")
+```
+
 ## Trailing Slash in Storage Paths
 
 Always append `/` to bucket and prefix URIs.
@@ -209,6 +221,26 @@ chain.map(ext=lambda path: path.rsplit(".", 1)[-1], params=["file.path"])
 
 # BAD -- downloads entire file just to read its path
 chain.map(ext=lambda file: file.path.rsplit(".", 1)[-1])
+```
+
+## Header and Range Reads: prefetch=0
+
+Prefetch downloads each whole file before the function runs, and so does `cache=True`. A function that reads only a header or a byte range (`get_info()`, `read_bytes(n)`, a Parquet footer, an MP4 index) runs with `prefetch=0` and no cache. A plain `file.open()` reads ahead in large blocks (50 MiB on S3), which suits reading a file in order; pass `block_size=0` to a seeking reader so it fetches only the ranges it asks for.
+
+```python
+import pyarrow.parquet as pq
+
+
+def parquet_rows(file: dc.File) -> int:
+    with file.open(block_size=0) as f:
+        return pq.ParquetFile(f).metadata.num_rows
+
+
+# GOOD -- reads each file's footer
+chain.settings(parallel=True, prefetch=0).map(rows=parquet_rows)
+
+# BAD -- downloads every whole file first
+chain.settings(parallel=True).map(rows=parquet_rows)
 ```
 
 ## Merge, Don't Build Dicts

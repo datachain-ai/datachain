@@ -1,9 +1,12 @@
+import io
 import logging
+import re
+import sys
 from argparse import ArgumentTypeError
 
 import pytest
 
-from datachain.cli import get_logging_level, get_parser
+from datachain.cli import get_logging_level, get_parser, main
 from datachain.cli.parser.utils import CustomArgumentParser as ArgumentParser
 from datachain.cli.parser.utils import find_columns_type
 from datachain.cli.utils import CommaSeparatedArgs, determine_flavors
@@ -90,13 +93,6 @@ def test_bucket_status_account_name():
     assert args.uri == "az://my-container/"
 
 
-def test_bucket_no_subcommand():
-    parser = get_parser()
-    args = parser.parse_args(("bucket",))
-    assert args.command == "bucket"
-    assert args.bucket_cmd is None
-
-
 def test_ls_flavor_defaults():
     parser = get_parser()
     args = parser.parse_args(("ls", "s3://example/"))
@@ -151,14 +147,91 @@ def test_dataset_describe_parser():
         get_parser().parse_args(("dataset", "describe", "labels", "--version", "1.0.0"))
 
 
-def test_dataset_help_lists_subcommands(capsys, monkeypatch):
-    monkeypatch.setenv("NO_COLOR", "1")
+@pytest.mark.parametrize(
+    "command,subcommands",
+    [
+        ("dataset", {"pull", "edit", "ls", "describe", "rm"}),
+        ("", {"auth", "bucket", "dataset", "job", "pipeline", "skill"}),
+        ("bucket", {"status"}),
+    ],
+)
+def test_help_lists_subcommands(capsys, monkeypatch, command, subcommands):
+    monkeypatch.setenv("PYTHON_COLORS", "0")
     with pytest.raises(SystemExit) as exc:
-        get_parser().parse_args(["dataset", "--help"])
+        get_parser().parse_args([*command.split(), "--help"])
     assert exc.value.code == 0
-    listed = {
-        line.split()[0]
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("    ")
-    }
-    assert {"pull", "edit", "ls", "describe", "rm"} <= listed
+    listed = set(re.findall(r"^ {4}(\S+)", capsys.readouterr().out, re.MULTILINE))
+    assert subcommands <= listed
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["", "dataset", "ds", "ds --anon", "bucket", "skill", "job", "pipeline", "auth"],
+)
+def test_command_without_subcommand_prints_its_help(
+    capsys, monkeypatch, tmp_path, command
+):
+    args = command.split()
+    monkeypatch.setenv("PYTHON_COLORS", "0")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--help"])
+    assert exc.value.code == 0
+    help_output = capsys.readouterr()
+    assert main(args) == 1
+    output = capsys.readouterr()
+    assert (help_output.err, output.out) == ("", "")
+    assert output.err == help_output.out
+    assert list(tmp_path.iterdir()) == []
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def auto_color(monkeypatch):
+    for name in ("PYTHON_COLORS", "NO_COLOR", "FORCE_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    if sys.platform == "win32" and sys.version_info >= (3, 14):
+        monkeypatch.setattr("nt._supports_virtual_terminal", lambda: True)
+
+
+@pytest.mark.usefixtures("auto_color")
+def test_command_without_subcommand_keeps_help_uncolored_when_only_stdout_is_a_terminal(
+    capsys, monkeypatch
+):
+    tty = FakeTTY()
+    monkeypatch.setattr(sys, "stdout", tty)
+
+    assert main(["bucket"]) == 1
+    assert tty.getvalue() == ""
+    err = capsys.readouterr().err
+    assert "Available Commands:" in err
+    assert "\x1b[" not in err
+
+    with pytest.raises(SystemExit) as exc:
+        main(["bucket", "--help"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().err == ""
+    help_out = tty.getvalue()
+    assert "Available Commands:" in help_out
+    if sys.version_info >= (3, 14):
+        assert "\x1b[" in help_out
+
+
+@pytest.mark.usefixtures("auto_color")
+def test_command_without_subcommand_colors_help_when_both_streams_are_terminals(
+    monkeypatch,
+):
+    out, err = FakeTTY(), FakeTTY()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+
+    assert main(["bucket"]) == 1
+    assert out.getvalue() == ""
+    assert "Available Commands:" in err.getvalue()
+    if sys.version_info >= (3, 14):
+        assert "\x1b[" in err.getvalue()
