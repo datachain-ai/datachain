@@ -345,10 +345,16 @@ def gcs_stub_url():
             first, last = rng.removeprefix("bytes=").split("-")
             start, end = int(first), int(last or end)
             headers["Content-Range"] = f"bytes {start}-{end}/{len(_GZIPPED)}"
+        response_headers = [
+            (k, item)
+            for k, v in headers.items()
+            if v is not None
+            for item in (v if isinstance(v, list) else [v])
+        ]
         return web.Response(
             status=206 if rng else 200,
             body=_GZIPPED[start : end + 1],
-            headers={k: v for k, v in headers.items() if v is not None},
+            headers=response_headers,
         )
 
     app = web.Application()
@@ -815,3 +821,99 @@ def test_file_get_hash_uses_md5_when_present():
     s1 = File(source="s3://b", path="a.txt", etag="e1")
     s2 = File(source="s3://b", path="a.txt", etag="e2")
     assert s1.get_hash() != s2.get_hash()
+
+
+def test_checked_file_reduce_preserves_md5():
+    from datachain.client.fsspec import _CheckedFile
+
+    client = _make_client()
+    file = File(
+        source="gs://foo",
+        path="blob.txt",
+        size=42,
+        etag="e1",
+        md5="d41d8cd98f00b204e9800998ecf8427e",
+        version="",
+    )
+    stream = _CheckedFile(client, file, AsyncMock(), loc=4, cache_type="none")
+    reopen, args = stream.__reduce__()
+    assert reopen == client._checked_file
+    assert args[0].md5 == file.md5
+    assert args[0].etag == file.etag
+
+
+@pytest.mark.parametrize(
+    "goog_hash",
+    [
+        "crc32c=AAAAAA==, md5=1B2M2Y8AsgTpgAmY7PhCfg==",
+        ["crc32c=AAAAAA==", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="],
+    ],
+    ids=["single-header", "multiple-headers"],
+)
+def test_checked_read_unpinned_gcs_uses_x_goog_hash_md5_on_etag_change(
+    stub_client, stub_file, monkeypatch, mocker, goog_hash
+):
+    md5_hex = "d41d8cd98f00b204e9800998ecf8427e"
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"etag-after-metadata-edit"')
+    monkeypatch.setitem(_MEDIA_HEADERS, "x-goog-hash", goog_hash)
+    file = stub_file(version="", etag="e1", md5=md5_hex)
+    requests = mocker.spy(aiohttp.ClientSession, "_request")
+
+    assert stub_client.read_checked(file) == _GZIPPED
+    assert stub_client.read_checked(file, 16) == _GZIPPED[:16]
+    assert file.read_bytes() == _GZIPPED
+    assert all(_is_media(call) for call in requests.call_args_list)
+
+
+def test_checked_read_unpinned_gcs_fails_when_x_goog_hash_md5_differs(
+    stub_client, stub_file, monkeypatch
+):
+    import base64
+
+    md5_old = "d41d8cd98f00b204e9800998ecf8427e"
+    md5_new = "098f6bcd4621d373cade4e832627b4f6"
+    b64_new = base64.b64encode(bytes.fromhex(md5_new)).decode()
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e1"')
+    monkeypatch.setitem(
+        _MEDIA_HEADERS, "x-goog-hash", f"crc32c=AAAAAA==, md5={b64_new}"
+    )
+    file = stub_file(version="", etag="e1", md5=md5_old)
+
+    with pytest.raises(FileNotFoundError, match=f"md5 was {md5_old}, now {md5_new}"):
+        stub_client.read_checked(file)
+
+
+def test_checked_read_unpinned_gcs_falls_back_when_x_goog_hash_lacks_md5(
+    stub_client, stub_file, monkeypatch
+):
+    import base64
+
+    md5_hex = "d41d8cd98f00b204e9800998ecf8427e"
+    md5_b64 = base64.b64encode(bytes.fromhex(md5_hex)).decode()
+    monkeypatch.setitem(_MEDIA_HEADERS, "x-goog-hash", "crc32c=AAAAAA==")
+
+    # Composite object (md5=""): strong etag validates directly.
+    composite = stub_file(version="", etag="e1", md5="")
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e1"')
+    assert stub_client.read_checked(composite) == _GZIPPED
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e2"')
+    with pytest.raises(FileNotFoundError, match="etag was e1, now e2"):
+        stub_client.read_checked(composite)
+
+    # Non-composite object whose response lacks md5=: matching strong etag succeeds,
+    # while a changed etag returns None so gcsfs verifies md5Hash via JSON metadata.
+    file = stub_file(version="", etag="e1", md5=md5_hex)
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e1"')
+    assert stub_client.read_checked(file) == _GZIPPED
+
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"etag-after-metadata-edit"')
+    monkeypatch.setitem(_METADATA, "etag", "etag-after-metadata-edit")
+    monkeypatch.setitem(_METADATA, "md5Hash", md5_b64)
+    assert stub_client.read_checked(file) is None
+    assert file.read_bytes() == _GZIPPED
+
+    # Overwritten with a composite object (no md5Hash in metadata): gcsfs fails.
+    monkeypatch.setitem(_METADATA, "md5Hash", None)
+    assert stub_client.read_checked(file) is None
+    with pytest.raises(FileNotFoundError, match=f"md5 was {md5_hex}, now "):
+        file.read_bytes()

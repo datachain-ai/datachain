@@ -314,6 +314,22 @@ def _tag_col(prefix: str) -> str:
 KeyPresence = tuple[str, str | None] | None
 
 
+def _is_file_owner(owner: Any) -> bool:
+    """Whether ``owner`` is ``File``, a ``File`` subclass, or a partial of one."""
+    if not isinstance(owner, type):
+        return False
+    if issubclass(owner, File):
+        return True
+    if getattr(owner, "_partial_fingerprint", None) is None:
+        return False
+    base_name = getattr(owner, "_modelstore_base_name", owner.__name__)
+    orig_name, sep, _ = base_name.partition("Partial_")
+    if not sep or not orig_name:
+        return False
+    orig = ModelStore.get(orig_name)
+    return orig is not None and issubclass(orig, File)
+
+
 def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelReader:
     """Reader that turns a model's flat columns into an instance."""
 
@@ -1448,6 +1464,51 @@ class SignalSchema:
                 return _tag_col(prefix), arm.split(DEFAULT_DELIMITER)[0]
             return _tag_col(prefix), None
         return None
+
+    def added_file_columns(self) -> list[tuple[list[str], str, KeyPresence]]:
+        """Added ``File`` fields in this schema, with their path and presence."""
+        found: list[tuple[list[str], str, KeyPresence]] = []
+
+        def walk(
+            tree: dict[str, Any],
+            prefix: list[str],
+            presence: KeyPresence,
+            owner: type | None,
+        ) -> None:
+            for field, (type_, subtree) in tree.items():
+                path = [*prefix, *field.split(".")]
+                if subtree is not None:
+                    layout = union_layout(type_)
+                    tag = _tag_col(DEFAULT_DELIMITER.join(path))
+                    if layout is not None and layout.use_slots:
+                        for arm, (arm_type, arm_tree) in subtree.items():
+                            if arm_tree is not None:
+                                arm_inner, _ = unwrap_optional(arm_type)
+                                walk(
+                                    arm_tree,
+                                    [*path, arm],
+                                    (tag, arm),
+                                    ModelStore.to_pydantic(arm_inner),
+                                )
+                    else:
+                        inner, _ = unwrap_optional(type_)
+                        walk(
+                            subtree,
+                            path,
+                            (tag, None) if layout else presence,
+                            ModelStore.to_pydantic(inner),
+                        )
+                    continue
+                if (
+                    len(path) >= 2
+                    and field in File._ADDED_COLUMNS
+                    and _is_file_owner(owner)
+                    and type_ == File.model_fields[field].annotation
+                ):
+                    found.append((path, field, presence))
+
+        walk(self.tree, [], None, None)
+        return found
 
     def reject_union_keys(self, method: str, *paths: str) -> None:
         """Raise when a diff key touches a multi-arm union: the comparison runs over

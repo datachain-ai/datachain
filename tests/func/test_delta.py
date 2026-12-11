@@ -1526,6 +1526,85 @@ def test_delta_from_gcs_without_versions_uses_md5(
     assert processed == ["b.txt"]
 
 
+@pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+def test_gcs_metadata_mutation_skips_delta_and_allows_unpinned_reads(
+    cloud_test_catalog_upload,
+):
+    from urllib.parse import quote
+
+    import requests
+
+    ctc = cloud_test_catalog_upload
+    uri = f"{ctc.src_uri}/delta-meta-{uuid.uuid4().hex[:8]}/"
+    File.upload(b"hello", uri + "a.txt", ctc.catalog)
+    File.upload(b"world", uri + "b.txt", ctc.catalog)
+
+    processed: list[str] = []
+
+    def text(file: File) -> str:
+        processed.append(file.name)
+        return file.read_text()
+
+    def run():
+        return (
+            dc.read_storage(
+                uri, update=True, delta=True, versions=False, session=ctc.session
+            )
+            .settings(cache=False, prefetch=0)
+            .map(t=text)
+            .save("gcs_meta_delta")
+        )
+
+    first = run()
+    assert sorted(processed) == ["a.txt", "b.txt"]
+    (a_file,) = first.filter(C("file.path").glob("*a.txt")).to_values("file")
+    assert a_file.version == ""
+    assert a_file.md5 != ""
+
+    # Mutate custom metadata on a.txt via the GCS JSON API.
+    endpoint = ctc.client_config["endpoint_url"].rstrip("/")
+    bucket = a_file.source.removeprefix("gs://")
+    obj_url = f"{endpoint}/storage/v1/b/{bucket}/o/{quote(a_file.path, safe='')}"
+    before = requests.get(obj_url, timeout=10).json()
+    patched = requests.patch(
+        obj_url, json={"metadata": {"custom": "edited"}}, timeout=10
+    )
+    patched.raise_for_status()
+    after = patched.json()
+    assert after["metadata"]["custom"] == "edited"
+    assert after["md5Hash"] == before["md5Hash"]
+
+    # Unpinned reads on the previously listed File (and even with a stale etag, as real
+    # GCS changes etag on metadata edits) still succeed via MD5.
+    assert a_file.read_bytes() == b"hello"
+    with a_file.open("rb") as f:
+        assert f.read() == b"hello"
+
+    stale_etag_file = a_file.model_copy(update={"etag": "stale-etag-before-meta-edit"})
+    stale_etag_file._set_stream(ctc.catalog)
+    assert stale_etag_file.read_bytes() == b"hello"
+    with stale_etag_file.open("rb") as f:
+        assert f.read() == b"hello"
+
+    # delta=True skips reprocessing after a metadata-only edit.
+    processed.clear()
+    run()
+    assert processed == []
+
+    # Same-size overwrite changes MD5: unpinned reads fail and delta reprocesses.
+    File.upload(b"HELLO", uri + "a.txt", ctc.catalog)
+    with pytest.raises(FileNotFoundError, match="md5 was"):
+        a_file.read_bytes()
+    with pytest.raises(FileNotFoundError, match="md5 was"):
+        with a_file.open("rb") as f:
+            f.read()
+
+    processed.clear()
+    assert sorted(run().to_values("t")) == ["HELLO", "world"]
+    assert processed == ["a.txt"]
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -1773,6 +1852,56 @@ def test_union_with_saved_partial_file(test_session):
     assert chain.union(chain.save("partial")).count() == 2
 
 
+def _assert_legacy_file_md5_exports(old, tmp_path, test_session, suffix: str) -> None:
+    import pandas as pd
+
+    df = old.to_pandas()
+    assert df["file"]["md5"].tolist() == ["", ""]
+    assert df["opt_file"]["md5"].iloc[0] == ""
+    assert pd.isna(df["opt_file"]["md5"].iloc[1])
+
+    pq_out = tmp_path / f"exp_{suffix}.parquet"
+    old.to_parquet(pq_out)
+    assert dc.read_parquet(pq_out, session=test_session).order_by("file.path").to_list(
+        "file.md5", "opt_file.md5"
+    ) == [("", ""), ("", None)]
+
+    csv_out = tmp_path / f"exp_{suffix}.csv"
+    old.to_csv(csv_out)
+    assert csv_out.is_file() and len(csv_out.read_text().splitlines()) == 3
+
+    json_out = tmp_path / f"exp_{suffix}.json"
+    old.to_json(json_out)
+    assert json_out.is_file()
+
+    records = old.to_records()
+    assert [(r["file__md5"], r["opt_file__md5"]) for r in records] == [
+        ("", ""),
+        ("", None),
+    ]
+
+    db_uri = f"sqlite:///{tmp_path / f'exp_{suffix}.db'}"
+    old.to_database("legacy_export", db_uri)
+    engine = sa.create_engine(db_uri)
+    try:
+        with engine.connect() as conn:
+            db_rows = conn.execute(
+                sa.text(
+                    "SELECT file__md5, opt_file__md5 FROM legacy_export"
+                    " ORDER BY file__path"
+                )
+            ).fetchall()
+        assert db_rows == [("", ""), ("", None)]
+    finally:
+        engine.dispose()
+
+    storage_out = tmp_path / f"out_storage_{suffix}"
+    old.filter(C("file.path") == "hello.txt").to_storage(
+        storage_out, placement="filename"
+    )
+    assert (storage_out / "hello.txt").read_text() == "hello world"
+
+
 @pytest.mark.parametrize("legacy_schema_v1", [False, True])
 def test_backward_compat_dataset_without_file_md5(
     test_session, tmp_path, legacy_schema_v1
@@ -1828,6 +1957,25 @@ def test_backward_compat_dataset_without_file_md5(
         "hello.txt",
     ]
     assert old.distinct("file.md5").count() == 1
+
+    # Mutate, window (readable and db-name), and group_by over nullable opt_file.md5
+    assert old.mutate(m=C("opt_file.md5")).order_by("file.path").to_values("m") == [
+        "",
+        None,
+    ]
+    for col_name in ("opt_file.md5", "opt_file__md5"):
+        w = func.window(partition_by=col_name, order_by="file.path")
+        assert old.mutate(rn=func.row_number().over(w)).order_by("file.path").to_values(
+            "rn"
+        ) == [1, 1]
+    grouped = old.group_by(cnt=func.count(), partition_by="opt_file.md5").to_list(
+        "opt_file.md5", "cnt"
+    )
+    assert set(grouped) == {("", 1), (None, 1)}
+
+    _assert_legacy_file_md5_exports(
+        old, tmp_path, test_session, str(int(legacy_schema_v1))
+    )
 
     # Opening a file from the old dataset
     (hello_obj,) = old.filter(C("file.path") == "hello.txt").to_values("file")

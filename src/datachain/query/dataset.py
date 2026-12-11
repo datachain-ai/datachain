@@ -60,7 +60,7 @@ from datachain.error import (
 from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
-from datachain.lib.data_model import NULLABLE_SCALARS, TYPE_TAG_FIELD, union_layout
+from datachain.lib.data_model import NULLABLE_SCALARS
 from datachain.lib.file import File
 from datachain.lib.listing import ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
@@ -348,36 +348,19 @@ class DeltaSpec:
 def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
     """Defaults for new File fields, preserving optional/union presence."""
     cols = []
-
-    def walk(tree: dict[str, Any], prefix: list[str], presence: KeyPresence) -> None:
-        for field, (type_, subtree) in tree.items():
-            path = [*prefix, *field.split(".")]
-            name = DEFAULT_DELIMITER.join(path)
-            if subtree is not None:
-                layout = union_layout(type_)
-                tag = f"{name}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
-                if layout is not None and layout.use_slots:
-                    for arm, (_, arm_tree) in subtree.items():
-                        if arm_tree is not None:
-                            walk(arm_tree, [*path, arm], (tag, arm))
-                else:
-                    walk(subtree, path, (tag, None) if layout else presence)
-                continue
-            if len(path) < 2 or field not in File._ADDED_COLUMNS or name in table.c:
-                continue
-            parent = DEFAULT_DELIMITER.join(path[:-1]) + DEFAULT_DELIMITER
-            if not any(column.name.startswith(parent) for column in table.c):
-                continue
-            sql_type = File._datachain_column_types[field]()
-            value: Any = sa.literal(File._ADDED_COLUMNS[field])
-            if presence is not None:
-                value = sa.case(
-                    (_key_present(table.c, presence), value), else_=sa.null()
-                )
-                sql_type = SQLType.as_nullable(sql_type)
-            cols.append(sa.type_coerce(value, sql_type).label(name))
-
-    walk(signals.tree, [], None)
+    for path, field, presence in signals.added_file_columns():
+        name = DEFAULT_DELIMITER.join(path)
+        if name in table.c:
+            continue
+        parent = DEFAULT_DELIMITER.join(path[:-1]) + DEFAULT_DELIMITER
+        if not any(column.name.startswith(parent) for column in table.c):
+            continue
+        sql_type = File._datachain_column_types[field]()
+        value: Any = sa.literal(File._ADDED_COLUMNS[field])
+        if presence is not None:
+            value = sa.case((_key_present(table.c, presence), value), else_=sa.null())
+            sql_type = SQLType.as_nullable(sql_type)
+        cols.append(sa.type_coerce(value, sql_type).label(name))
     return cols
 
 

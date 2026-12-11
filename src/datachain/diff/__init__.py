@@ -357,8 +357,8 @@ def _by_md5(
     if not md5:
         return differs
     try:
-        lm = left.resolve(md5[0]).db_signals()[0]
-        rm = right.resolve(md5[1]).db_signals()[0]
+        lm = cast("list[str]", left.resolve(md5[0]).db_signals())[0]
+        rm = cast("list[str]", right.resolve(md5[1]).db_signals())[0]
     except SignalResolvingError:
         return differs
     left_md5, right_md5 = C(lm), right_column(rm)

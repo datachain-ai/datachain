@@ -587,9 +587,18 @@ def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
     if (signal_schema := _get_datachain_schema(schema)) is not None:
         # a table changed since DataChain wrote it keeps the old metadata
         written = export_schema(signal_schema)
-        if not dc_read and [(f.name, f.type) for f in flat] != [
-            (f.name, f.type) for f in written
-        ]:
+        present = {f.name for f in flat}
+        added = {
+            ".".join(path)
+            for path, _, _ in signal_schema.added_file_columns()
+            if any(c.startswith(".".join(path[:-1]) + ".") for c in present)
+        }
+        expected = [
+            (f.name, f.type)
+            for f in written
+            if f.name in present or f.name not in added
+        ]
+        if not dc_read and [(f.name, f.type) for f in flat] != expected:
             meta = {
                 k: v
                 for k, v in (schema.metadata or {}).items()
@@ -1687,16 +1696,35 @@ class ArrowGenerator(Generator):
         model, schema = self.output_schema, ds.schema
         paths = self.columns or list(model.model_fields)
         parents: dict[str, ParentTag] = {}
-        if self.columns is not None and (
-            signal_schema := _get_datachain_schema(schema)
-        ):
+        signal_schema = _get_datachain_schema(schema)
+        if self.columns is not None and signal_schema:
             parents = _parent_tags(signal_schema, schema.names, paths)
         names = [
             ".".join(column)
             for info, path in zip(model.model_fields.values(), paths, strict=True)
             for column in iter_field_columns(info.annotation, (path,))
         ]
-        wanted = {*names, *(tag for tag, _, _ in parents.values())}
+        added_defaults: dict[str, tuple[Any, ParentTag | None]] = {}
+        if signal_schema:
+            present = set(schema.names)
+            wanted_names = set(names)
+            for added_path, field, _ in signal_schema.added_file_columns():
+                col = ".".join(added_path)
+                if col in present or col not in wanted_names:
+                    continue
+                parent_prefix = ".".join(added_path[:-1]) + "."
+                if not any(c.startswith(parent_prefix) for c in present):
+                    continue
+                parent_tag: ParentTag | None = None
+                if (found := signal_schema.tagged_parent(col)) is not None:
+                    p, layout, arm = found
+                    parent_tag = (f"{p}.{TYPE_TAG_FIELD}", layout, arm)
+                added_defaults[col] = (File._ADDED_COLUMNS[field], parent_tag)
+        wanted = {
+            *names,
+            *(tag for tag, _, _ in parents.values()),
+            *(tag[0] for _, tag in added_defaults.values() if tag is not None),
+        }
         kw["columns"] = [c for c in schema.names if c in wanted]
         json_cols = json_columns(schema) or json_columns(self.input_schema)
         for start, batch in self._batches(ds, kw):
@@ -1710,6 +1738,15 @@ class ArrowGenerator(Generator):
                 values[f"{path}.{TYPE_TAG_FIELD}"] = [
                     t if arm_for_tag(layout, t) is arm else None for t in values[tag]
                 ]
+            for col, (default, parent_tag) in added_defaults.items():
+                if parent_tag is None:
+                    values[col] = [default] * batch.num_rows
+                else:
+                    tag, layout, arm = parent_tag
+                    values[col] = [
+                        default if arm_for_tag(layout, t) is arm else None
+                        for t in values[tag]
+                    ]
             absent = [ABSENT] * batch.num_rows
             # An output with no fields still takes one object per row.
             columns = [values.get(n, absent) for n in names] or [absent]

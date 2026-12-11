@@ -1,4 +1,5 @@
 import base64
+import binascii
 import json
 import os
 from datetime import datetime
@@ -280,8 +281,8 @@ class GCSClient(RangeListedClient):
     async def _checked_fetch(self, file: File, sized: bool):
         fs = self.fs
         pinned = self._is_pinned(file)
-        # the answer for a file of no generation is taken only with the listed etag
-        if not pinned and (file.version or not self._strong_etag(file)):
+        # the answer for a file of no generation is taken only with the listed md5/etag
+        if not pinned and (file.version or not (file.md5 or self._strong_etag(file))):
             return None
         caller_headers = fs.session_kwargs.get("headers") or ()
         if _CONDITIONS & {h.lower() for h in caller_headers}:
@@ -312,8 +313,17 @@ class GCSClient(RangeListedClient):
                         validate_response(resp.status, await resp.read(), url)
                     raw = resp.headers.get("ETag", "")
                     etag = "" if raw.startswith("W/") else raw.strip('"')
-                    if not pinned and not etag:
-                        return None  # no etag to compare with the listed one
+                    md5 = (
+                        self._response_md5(resp.headers)
+                        if not pinned and file.md5
+                        else ""
+                    )
+                    if not pinned:
+                        if file.md5 and not md5:
+                            if not (self._strong_etag(file) and etag == file.etag):
+                                return None  # no md5 to compare; leave check to gcsfs
+                        elif not file.md5 and not etag:
+                            return None  # no etag to compare with the listed one
                     stored = resp.headers.get("x-goog-stored-content-encoding", "")
                     served = resp.headers.get("Content-Encoding", "identity")
                     decoded = stored.lower() not in ("", served.lower())
@@ -331,6 +341,7 @@ class GCSClient(RangeListedClient):
                         resp.headers.get("Content-Length"),
                         etag,
                         resp.headers.get("x-goog-generation"),
+                        md5,
                     )
 
             return await get()
@@ -396,6 +407,24 @@ class GCSClient(RangeListedClient):
     @staticmethod
     def _decode_md5(md5_hash: str | None) -> str:
         return base64.b64decode(md5_hash).hex() if md5_hash else ""
+
+    @staticmethod
+    def _response_md5(headers: Any) -> str:
+        """Hex-encoded MD5 from GCS ``x-goog-hash`` response header(s), or ''."""
+        raw_values = (
+            headers.getall("x-goog-hash", ())
+            if hasattr(headers, "getall")
+            else (headers.get("x-goog-hash", ""),)
+        )
+        for raw in raw_values:
+            for part in raw.split(","):
+                key, sep, val = part.strip().partition("=")
+                if sep and key.lower() == "md5" and val:
+                    try:
+                        return GCSClient._decode_md5(val.strip())
+                    except (ValueError, binascii.Error):
+                        return ""
+        return ""
 
     def _file_row(self, d: dict[str, Any]) -> tuple:
         return FileRow(

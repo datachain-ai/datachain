@@ -110,6 +110,7 @@ class _CheckedFile(AbstractBufferedFile):
             path=f.path,
             size=f.size,
             etag=f.etag,
+            md5=f.md5,
             version=self._listed_version,
         )
         return reopen, (listed, cache_type, self.blocksize, self.loc, f.version)
@@ -626,6 +627,7 @@ class Client(ABC):
         content_length: str | int | None = None,
         etag: str = "",
         version: str | None = None,
+        md5: str = "",
     ) -> bytes | None:
         """What a checked fetch returns, out of the response to its request.
         ``read`` gives the body, and is awaited only for a response whose status
@@ -668,8 +670,12 @@ class Client(ABC):
                 f"Content-Length {content_length!r}, version {version!r})"
             )
         if not self._is_pinned(file) or not version:
-            # a response that doesn't name the version is the file's by its etag
-            self._check_etag(file, etag)
+            if not self._is_pinned(file) and file.md5 and md5:
+                if md5 != file.md5:
+                    raise self._changed(file, f"md5 was {file.md5}, now {md5}")
+            else:
+                # a response that doesn't name the version is the file's by its etag
+                self._check_etag(file, etag)
         if sized and size >= 0 and size != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
         if sized and size < 0 and end is not None and end > file.size:

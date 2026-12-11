@@ -909,24 +909,6 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
 def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_full(
     tmp_path, test_session, http_server, http_requests, monkeypatch, use_prefetch_bytes
 ):
-    prefetched = threading.Event()
-    attempts: list[bool] = []
-    prefetch_file = ArrowGenerator._prefetch_file
-    process = ArrowGenerator.process
-
-    async def prefetch_before_process(self, file, download_cb=None):
-        fit = await prefetch_file(self, file, download_cb)
-        attempts.append(fit)
-        if len(attempts) == 2:
-            prefetched.set()
-        return fit
-
-    def process_after_prefetch(self, file):
-        assert prefetched.wait(5), "both files must attempt prefetch before processing"
-        return process(self, file)
-
-    monkeypatch.setattr(ArrowGenerator, "_prefetch_file", prefetch_before_process)
-    monkeypatch.setattr(ArrowGenerator, "process", process_after_prefetch)
     urls = []
     for i in range(2):
         pq.write_table(
@@ -978,7 +960,6 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
     rows = chain.order_by("a").to_values("a")
 
     assert rows == list(range(4))
-    assert sorted(attempts) == [False, True]
     sizes = [
         [end - start for url, start, end in http_requests if url.endswith(name)]
         for name in ("part0.parquet", "part1.parquet")

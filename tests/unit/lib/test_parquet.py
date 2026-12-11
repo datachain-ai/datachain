@@ -1347,3 +1347,67 @@ def test_read_parquet_pushes_no_filter_on_a_column_a_select_dropped(
         .filter(C("select").between("select", "select"))
     )
     assert sorted(kept.to_values("id")) == [1, 2]
+
+
+def test_read_parquet_legacy_file_md5_scalar_projection(tmp_dir, test_session):
+    import json
+
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    from datachain.lib.data_model import DataModel
+
+    class Other(DataModel):
+        name: str = ""
+
+    path = tmp_dir / "legacy_file.parquet"
+    dc.read_values(
+        file=[
+            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
+            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
+        ],
+        opt_file=[
+            File(source="gs://b", path="opt.txt", size=3, etag="eo", md5="mo"),
+            None,
+        ],
+        item=[
+            File(source="gs://b", path="u.txt", size=2, etag="eu", md5="mu"),
+            Other(name="x"),
+        ],
+        output={
+            "file": File,
+            "opt_file": File | None,
+            "item": File | Other,
+        },
+        session=test_session,
+    ).to_parquet(path)
+
+    table = pq.read_table(path)
+    meta = dict(table.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            ct["fields"].pop("md5", None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    legacy = table.drop_columns(
+        ["file.md5", "opt_file.md5", "item.File.md5"]
+    ).replace_schema_metadata(meta)
+    pq.write_table(legacy, path)
+
+    uri = path.as_uri()
+    assert dc.read_parquet(uri, columns=["file.md5"], session=test_session).to_values(
+        "file.md5"
+    ) == ["", ""]
+    assert dc.read_parquet(
+        uri, columns=["file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", ""]
+    assert dc.read_parquet(
+        uri, columns=["file.md5"], output={"m": str}, session=test_session
+    ).to_values("m") == ["", ""]
+    assert dc.read_parquet(
+        uri, columns=["opt_file.md5"], session=test_session
+    ).to_values("opt_file.md5") == ["", None]
+    assert dc.read_parquet(
+        uri, columns=["opt_file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None]
+    assert dc.read_parquet(
+        uri, columns=["item.File.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None]

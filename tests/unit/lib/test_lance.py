@@ -1192,3 +1192,87 @@ def test_read_lance_probes_a_bucket_once(tmp_dir, test_session, mocker):
     paths = [(tmp_dir / "a.lance").as_uri(), (tmp_dir / "b.lance").as_uri()]
     assert dc.read_lance(paths, session=test_session).to_values("a") == [1, 1]
     assert probe.call_count == 1
+
+
+@pytest.mark.parametrize("as_table", [False, True])
+def test_read_lance_hydrates_legacy_file_without_md5(tmp_dir, test_session, as_table):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    chain = dc.read_values(
+        file=[
+            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
+            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
+        ],
+        opt_file=[
+            File(source="gs://b", path="opt.txt", size=3, etag="eo", md5="mo"),
+            None,
+        ],
+        output={"file": File, "opt_file": File | None},
+        session=test_session,
+    )
+    src = tmp_dir / "current.lance"
+    chain.to_lance(src, table=False)
+
+    raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
+    new_fields, new_cols = [], []
+    for f, col in zip(raw.schema, raw.columns, strict=True):
+        if pa.types.is_struct(f.type):
+            sub_fields = [sf for sf in f.type if sf.name != "md5"]
+            sub_arrs = [col.combine_chunks().field(sf.name) for sf in sub_fields]
+            new_fields.append(pa.field(f.name, pa.struct(sub_fields)))
+            new_cols.append(pa.StructArray.from_arrays(sub_arrs, fields=sub_fields))
+        else:
+            new_fields.append(f)
+            new_cols.append(col)
+
+    meta = dict(raw.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            ct["fields"].pop("md5", None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    legacy_schema = pa.schema(new_fields, metadata=meta)
+    legacy_table = pa.Table.from_arrays(new_cols, schema=legacy_schema)
+
+    target = tmp_dir / ("legacy_table.lance" if as_table else "legacy_file.lance")
+    if as_table:
+        lance.write_dataset(legacy_table, target)
+    else:
+        with LanceFileWriter(str(target), legacy_schema) as w:
+            for b in legacy_table.to_batches():
+                w.write_batch(b)
+            w.add_schema_metadata(
+                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
+                meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
+            )
+
+    loaded = dc.read_lance(target, session=test_session).order_by("file.path")
+    files = loaded.to_values("file")
+    assert all(isinstance(f, File) for f in files)
+    assert [(f.path, f.md5) for f in files] == [("a.txt", ""), ("b.txt", "")]
+    opts = loaded.to_values("opt_file")
+    assert isinstance(opts[0], File) and opts[0].md5 == ""
+    assert opts[1] is None
+
+    assert dc.read_lance(target, columns=["file.md5"], session=test_session).to_values(
+        "file.md5"
+    ) == ["", ""]
+    assert dc.read_lance(
+        target, columns=["file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", ""]
+    assert dc.read_lance(
+        target, columns=["opt_file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None]
+
+    # Externally dropping a real File column still strips stale DataChain metadata.
+    broken_fields = [
+        pa.field(
+            f.name,
+            pa.struct([sf for sf in f.type if sf.name != "path"]),
+        )
+        if f.name == "file"
+        else f
+        for f in legacy_schema
+    ]
+    decoded = arrow._decode_lance_schema(pa.schema(broken_fields, metadata=meta))
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
