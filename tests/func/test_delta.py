@@ -1448,7 +1448,7 @@ def test_delta_no_change_links_the_job_to_the_reused_version(test_session, monke
             links.c.dataset_version_id == result.dataset.get_version("1.0.0").id
         )
     )
-    assert sorted((job, bool(creator)) for job, creator in rows) == sorted(
+    assert sorted((str(job), bool(creator)) for job, creator in rows) == sorted(
         [(creator_id, True), (job_id, False)]
     )
     assert result.dataset.get_version("1.0.0").job_id == creator_id
