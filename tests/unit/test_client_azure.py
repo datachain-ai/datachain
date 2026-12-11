@@ -374,9 +374,10 @@ def _listed(blobs: str, version_aware: bool = False) -> tuple[AzureClient, Any, 
 @pytest.fixture
 def no_azure_env(monkeypatch):
     for var in list(os.environ):
-        if var.startswith("AZURE_"):
+        if var.startswith(("AZURE_", "IDENTITY_", "MSI_", "IMDS_")):
             monkeypatch.delenv(var)
     monkeypatch.setattr("datachain.client.azure._CREDENTIAL_CHECKS", {})
+    monkeypatch.setattr("datachain.client.azure._IN_FLIGHT_PROBES", {})
     AzureClient.FS_CLASS.clear_instance_cache()
     yield
     AzureClient.FS_CLASS.clear_instance_cache()
@@ -397,104 +398,234 @@ def _chain(*credentials):
 
 
 @pytest.mark.parametrize(
-    "credentials, found",
+    "credentials, unavailable",
     [
         (
             [
                 CredentialUnavailableError("no env"),
                 CredentialUnavailableError("no cli"),
             ],
-            False,
+            True,
         ),
-        ([CredentialUnavailableError("no env"), None], True),
-        ([ClientAuthenticationError("bad secret"), None], False),
+        ([CredentialUnavailableError("no env"), None], False),
     ],
-    ids=["nothing-configured", "identity", "failing-identity"],
+    ids=["nothing-configured", "identity"],
 )
-def test_default_credentials_unavailable_after_authentication_failure(
-    credentials, found
-):
+def test_default_credentials_availability(credentials, unavailable):
     chain = _chain(*map(_Credential, credentials))
-    assert _cannot_authenticate(chain) is not found
+    assert _cannot_authenticate(chain) is unavailable
 
 
 @pytest.mark.parametrize(
     "error",
     [
+        ClientAuthenticationError("bad secret"),
         ServiceRequestError("token endpoint timeout"),
         ServiceResponseError("token endpoint timeout"),
         subprocess.TimeoutExpired("az", 1),
     ],
-    ids=["request", "response", "cli-timeout"],
+    ids=["auth-error", "request", "response", "cli-timeout"],
 )
-def test_default_credentials_transport_failure_after_success(
-    no_azure_env, monkeypatch, error
-):
-    from azure.core.credentials import AccessToken
-
-    for name, value in {
-        "AZURE_CLIENT_ID": "client",
-        "AZURE_TENANT_ID": "tenant",
-        "AZURE_CLIENT_SECRET": "secret",
-    }.items():
-        monkeypatch.setenv(name, value)
-    with patch(
-        "azure.identity.ClientSecretCredential.get_token",
-        side_effect=[AccessToken("token", 9999999999), error],
+def test_cannot_authenticate_fails_fast_on_real_and_transient_errors(error, caplog):
+    chain = _chain(_Credential(error), _Credential(None))
+    with (
+        caplog.at_level(logging.WARNING, logger="datachain"),
+        pytest.raises(type(error)),
     ):
-        credential = DefaultAzureCredential()
-        assert not _cannot_authenticate(credential)
-        assert _cannot_authenticate(credential)
+        _cannot_authenticate(chain)
+    assert "Azure authentication failed" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientAuthenticationError("AADSTS700082: expired"),
+        ServiceRequestError("token endpoint timeout"),
+        ServiceResponseError("IMDS 503"),
+        subprocess.TimeoutExpired("az", 1),
+    ],
+    ids=["auth-error", "request", "response", "cli-timeout"],
+)
+def test_create_fs_fails_fast_and_does_not_cache_transient_or_auth_errors(
+    no_azure_env, mocker, error
+):
+    from datachain.client import azure as azure_mod
+
+    existing = AzureClient.create_fs(account_name="existing", account_key="a2V5")
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate", side_effect=[error, False]
+    )
+    with pytest.raises(type(error)):
+        AzureClient.create_fs(account_name="private")
+
+    assert azure_mod._CREDENTIAL_CHECKS == {}
+    assert existing._fs_token_ in AzureClient.FS_CLASS._cache
+
+    fs = AzureClient.create_fs(account_name="private")
+    assert not fs.anon
+    assert probe.call_count == 2
+
+
+def test_cli_timeout_fails_fast_and_does_not_downgrade_to_anonymous(
+    no_azure_env, mocker, caplog
+):
+    from datachain.client import azure as azure_mod
+
+    mocker.patch("shutil.which", return_value="az")
+    process = mocker.patch(
+        "subprocess.check_output",
+        side_effect=subprocess.TimeoutExpired("az", 1),
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="datachain"),
+        pytest.raises(subprocess.TimeoutExpired),
+    ):
+        _cannot_authenticate(AzureCliCredential())
+    process.assert_called_once()
+    assert "timed out" in caplog.text
+    assert azure_mod._CREDENTIAL_CHECKS == {}
 
 
 def test_concurrent_first_reads_share_identity_probe(no_azure_env, mocker):
     start = threading.Barrier(4)
 
-    def get_token(*args, **kwargs):
+    def probe_fn(_credential):
         time.sleep(0.1)
-        raise ClientAuthenticationError("no credentials")
+        return True
 
     def create(_):
         start.wait(timeout=5)
         return AzureClient.create_fs(account_name="parallel")
 
     probe = mocker.patch(
-        "azure.identity.DefaultAzureCredential.get_token", side_effect=get_token
+        "datachain.client.azure._cannot_authenticate", side_effect=probe_fn
     )
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert all(fs.anon for fs in pool.map(create, range(4)))
     probe.assert_called_once()
 
 
-def test_cli_timeout_allows_automatic_anonymous_access(mocker):
-    mocker.patch("shutil.which", return_value="az")
-    process = mocker.patch(
-        "subprocess.check_output",
-        side_effect=subprocess.TimeoutExpired("az", 1),
+def test_credential_lock_is_not_held_across_blocking_probe(no_azure_env, mocker):
+    started, release = threading.Event(), threading.Event()
+    calls = 0
+
+    def probe_fn(_credential):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            assert release.wait(5)
+            return True
+        return True
+
+    mocker.patch("datachain.client.azure._cannot_authenticate", side_effect=probe_fn)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(
+            AzureClient.create_fs,
+            account_name="slow",
+            exclude_cli_credential=True,
+        )
+        assert started.wait(5)
+        fast = pool.submit(
+            AzureClient.create_fs,
+            account_name="fast",
+            exclude_powershell_credential=True,
+        )
+        assert fast.result(timeout=2).anon
+        release.set()
+        assert slow.result(timeout=2).anon
+
+
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {
+            "AZURE_CLIENT_ID": "client",
+            "AZURE_TENANT_ID": "tenant",
+            "AZURE_CLIENT_SECRET": "bad-secret",
+        },
+        {
+            "AZURE_CLIENT_CERTIFICATE_PATH": "/nonexistent/cert.pem",
+            "AZURE_CLIENT_CERTIFICATE_PASSWORD": "pw",
+        },
+        {"AZURE_FEDERATED_TOKEN_FILE": "/nonexistent/token"},
+        {"IDENTITY_ENDPOINT": "http://localhost:1234/token"},
+        {"MSI_ENDPOINT": "http://localhost:1234/token"},
+        {
+            "AZURE_CLIENT_ID": "client",
+            "AZURE_USERNAME": "user@example.com",
+            "AZURE_PASSWORD": "bad-password",
+        },
+    ],
+    ids=[
+        "client-secret",
+        "certificate",
+        "federated-token",
+        "identity-endpoint",
+        "msi-endpoint",
+        "username-password",
+    ],
+)
+@pytest.mark.filterwarnings(
+    "ignore:Environment is configured to use username and password:DeprecationWarning"
+)
+def test_explicit_azure_sdk_env_credentials_never_downgrade_to_anonymous(
+    no_azure_env, monkeypatch, mocker, env_vars
+):
+    for name, value in env_vars.items():
+        monkeypatch.setenv(name, value)
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate",
+        side_effect=AssertionError("Explicit SDK env credentials must not probe"),
     )
-    assert _cannot_authenticate(AzureCliCredential())
-    process.assert_called_once()
+    fs = AzureClient.create_fs(account_name="private")
+    assert not fs.anon
+    probe.assert_not_called()
+
+    anon_fs = AzureClient.create_fs(account_name="public", anon=True)
+    assert anon_fs.anon
 
 
-@pytest.mark.parametrize("anon", [None, False])
-def test_failed_environment_credentials_respect_anonymous_mode(
-    no_azure_env, monkeypatch, mocker, anon
+def test_missing_certificate_env_credential_fails_fast(
+    no_azure_env, monkeypatch, mocker, tmp_path
 ):
     for name, value in {
         "AZURE_CLIENT_ID": "client",
         "AZURE_TENANT_ID": "tenant",
-        "AZURE_CLIENT_SECRET": "secret",
+        "AZURE_CLIENT_CERTIFICATE_PATH": str(tmp_path / "nonexistent-cert.pem"),
+    }.items():
+        monkeypatch.setenv(name, value)
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate",
+        side_effect=AssertionError("Explicit SDK env credentials must not probe"),
+    )
+    with pytest.raises(FileNotFoundError):
+        AzureClient.create_fs(account_name="private")
+    probe.assert_not_called()
+
+
+def test_failed_environment_secret_preserves_auth_error_and_logs(
+    no_azure_env, monkeypatch, mocker, caplog
+):
+    for name, value in {
+        "AZURE_CLIENT_ID": "client",
+        "AZURE_TENANT_ID": "tenant",
+        "AZURE_CLIENT_SECRET": "bad-secret",
     }.items():
         monkeypatch.setenv(name, value)
     mocker.patch(
         "azure.identity.ClientSecretCredential.get_token",
         side_effect=ClientAuthenticationError("bad secret"),
     )
-    fs = AzureClient.create_fs(account_name="failed", anon=anon)
-    assert fs.anon is (anon is None)
-    if anon is False:
-        with pytest.raises(ClientAuthenticationError, match="bad secret"):
-            fs.sync_credential.get_token("https://storage.azure.com/.default")
+    fs = AzureClient.create_fs(account_name="failed")
+    assert not fs.anon
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(ClientAuthenticationError, match="bad secret"),
+    ):
+        fs.sync_credential.get_token("https://storage.azure.com/.default")
+    assert "failed to retrieve a token" in caplog.text
 
 
 @pytest.mark.parametrize("found", [True, False])
@@ -520,82 +651,79 @@ def test_create_fs_asks_again_after_credentials_unavailable(no_azure_env, mocker
     assert probe.call_count == 2
 
 
-def test_identity_probe_rechecks_authenticated_identity_after_ttl(no_azure_env, mocker):
+def test_positive_credential_probe_does_not_expire_every_60s(no_azure_env, mocker):
     probe = mocker.patch(
-        "datachain.client.azure._cannot_authenticate", side_effect=[False, True]
+        "datachain.client.azure._cannot_authenticate", return_value=False
     )
     now = mocker.patch("datachain.client.azure.time.monotonic", return_value=0.0)
     assert not AzureClient.create_fs(account_name="first").anon
     now.return_value = 61.0
-    assert AzureClient.create_fs(account_name="second").anon
-    assert probe.call_count == 2
+    assert not AzureClient.create_fs(account_name="second").anon
+    now.return_value = 3600.0
+    assert not AzureClient.create_fs(account_name="third").anon
+    probe.assert_called_once()
 
 
-@pytest.mark.parametrize("evict_probe", [False, True])
-def test_identity_provider_switch_recovers_after_negative_ttl(
-    no_azure_env, mocker, evict_probe
-):
+def test_pinned_provider_logout_falls_back_to_valid_chain_provider(no_azure_env):
     from azure.core.credentials import AccessToken
-    from azure.identity.aio import DefaultAzureCredential as AsyncDefaultAzureCredential
 
     cli_available = True
     cli_access = AccessToken("cli", 9999999999)
     azd_access = AccessToken("azd", 9999999999)
-    now = mocker.patch("datachain.client.azure.time.monotonic", return_value=0.0)
 
     def cli_token(*args, **kwargs):
         if not cli_available:
             raise CredentialUnavailableError("az logout")
         return cli_access
 
-    def credentials(**kwargs):
-        credential = DefaultAzureCredential()
-        credential.credentials = (
-            MagicMock(get_token=MagicMock(side_effect=cli_token)),
-            MagicMock(get_token=MagicMock(return_value=azd_access)),
-        )
-        async_credential = AsyncDefaultAzureCredential()
-        async_credential.credentials = (
-            AsyncMock(get_token=AsyncMock(side_effect=cli_token)),
-            AsyncMock(get_token=AsyncMock(return_value=azd_access)),
-        )
-        return async_credential, credential
-
-    mocker.patch.object(
-        AzureClient.FS_CLASS, "_get_default_azure_credential", side_effect=credentials
+    credential = DefaultAzureCredential()
+    credential.credentials = (
+        MagicMock(get_token=MagicMock(side_effect=cli_token)),
+        MagicMock(get_token=MagicMock(return_value=azd_access)),
     )
-    scope = "https://storage.azure.com/.default"
-    first = AzureClient.create_fs(account_name="first")
-    assert not first.anon
-    assert sync(first.loop, first.credential.get_token, scope) == cli_access
+    # Pin cli as the successful credential in the chain.
+    assert credential.get_token("https://storage.azure.com/.default") == cli_access
+    assert credential._successful_credential is credential.credentials[0]
 
-    if evict_probe:
-        for timeout in range(1, 17):
-            assert not AzureClient.create_fs(
-                account_name="first", process_timeout=timeout
-            ).anon
-
+    # Logging out of cli must still find azd instead of treating chain as unavailable.
     cli_available = False
-    now.return_value = 1.0 if evict_probe else 61.0
-    assert AzureClient.create_fs(account_name="first").anon
-    assert AzureClient.create_fs(account_name="second").anon
+    assert _cannot_authenticate(credential) is False
 
-    for timestamp in (122.0, 183.0):
-        now.return_value = timestamp
-        for account in ("first", "second"):
-            refreshed = AzureClient.create_fs(account_name=account)
-            assert refreshed is not first
-            assert not refreshed.anon
-            assert (
-                sync(refreshed.loop, refreshed.credential.get_token, scope)
-                == azd_access
-            )
+
+def test_negative_cache_does_not_clear_unrelated_fs_or_cache_unused_auth_fs(
+    no_azure_env, mocker
+):
+    existing = AzureClient.create_fs(account_name="private", account_key="a2V5")
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate", return_value=True
+    )
+
+    pub1 = AzureClient.create_fs(account_name="pub1")
+    pub2 = AzureClient.create_fs(account_name="pub2")
+
+    assert pub1.anon and pub2.anon
+    probe.assert_called_once()
+    assert existing._fs_token_ in AzureClient.FS_CLASS._cache
+    cached_by_account = {
+        (fs.account_name, fs.anon) for fs in AzureClient.FS_CLASS._cache.values()
+    }
+    assert cached_by_account == {("private", False), ("pub1", True), ("pub2", True)}
+
+
+def test_probe_closes_temporary_default_credential(no_azure_env, mocker):
+    cred = MagicMock()
+    cred.__enter__.return_value = cred
+    mocker.patch("azure.identity.DefaultAzureCredential", return_value=cred)
+    mocker.patch("datachain.client.azure._cannot_authenticate", return_value=True)
+
+    assert AzureClient.create_fs(account_name="pub").anon
+    cred.__exit__.assert_called_once()
 
 
 def test_async_metadata_keeps_loop_live_during_identity_probe(no_azure_env, mocker):
     started, release = threading.Event(), threading.Event()
 
-    def get_token(*args, **kwargs):
+    def probe_fn(_credential):
         started.set()
         try:
             asyncio.get_running_loop()
@@ -604,10 +732,10 @@ def test_async_metadata_keeps_loop_live_during_identity_probe(no_azure_env, mock
         else:
             raise AssertionError("Identity discovery is blocking the event loop")
         assert release.wait(5), "The event loop must release the pending probe"
-        raise CredentialUnavailableError("no identity")
+        return True
 
     probe = mocker.patch(
-        "azure.identity.DefaultAzureCredential.get_token", side_effect=get_token
+        "datachain.client.azure._cannot_authenticate", side_effect=probe_fn
     )
     mocker.patch.object(
         AzureClient.FS_CLASS, "_info", new=AsyncMock(return_value=_INFO)
@@ -669,13 +797,13 @@ def test_identity_probe_is_shared_across_accounts_and_listing_modes(
 
 
 def test_identity_probe_rechecks_after_configuration_changes(
-    no_azure_env, mocker, monkeypatch
+    no_azure_env, mocker, monkeypatch, tmp_path
 ):
     probe = mocker.patch(
         "datachain.client.azure._cannot_authenticate", side_effect=[True, False]
     )
     assert AzureClient.create_fs(account_name="first").anon
-    monkeypatch.setenv("AZURE_CLIENT_ID", "configured-client")
+    monkeypatch.setenv("AZURE_CONFIG_DIR", str(tmp_path / "new-az-config"))
     assert not AzureClient.create_fs(account_name="second").anon
     assert probe.call_count == 2
 
@@ -794,7 +922,8 @@ def test_bucket_status_refreshes_authenticated_environment(
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"anon": False, "credential": "c"},
+        {"credential": "c"},
+        {"client_id": "cid", "client_secret": "sec", "tenant_id": "tid"},
         {"account_key": "k"},
         {"sas_token": "s"},
         {
@@ -802,6 +931,7 @@ def test_bucket_status_refreshes_authenticated_environment(
             "AccountKey=a2V5;EndpointSuffix=core.windows.net"
         },
     ],
+    ids=["credential", "service-principal", "account-key", "sas-token", "conn-str"],
 )
 def test_create_fs_explicit_config_skips_credential_check(no_azure_env, kwargs):
     with patch("datachain.client.azure._cannot_authenticate") as probe:
@@ -811,15 +941,38 @@ def test_create_fs_explicit_config_skips_credential_check(no_azure_env, kwargs):
 
 
 @pytest.mark.parametrize(
-    "var,value", [("AZURE_STORAGE_ACCOUNT_KEY", "a2V5"), ("AZURE_STORAGE_ANON", "1")]
+    "env_vars, expected_anon",
+    [
+        ({"AZURE_STORAGE_ACCOUNT_KEY": "a2V5"}, False),
+        ({"AZURE_STORAGE_SAS_TOKEN": "sv=x&sig=y"}, False),
+        (
+            {
+                "AZURE_STORAGE_CONNECTION_STRING": "DefaultEndpointsProtocol=https;"
+                "AccountName=acc;AccountKey=a2V5;EndpointSuffix=core.windows.net"
+            },
+            False,
+        ),
+        (
+            {
+                "AZURE_STORAGE_CLIENT_ID": "cid",
+                "AZURE_STORAGE_CLIENT_SECRET": "sec",
+                "AZURE_STORAGE_TENANT_ID": "tid",
+            },
+            False,
+        ),
+        ({"AZURE_STORAGE_ANON": "1"}, True),
+    ],
+    ids=["account-key", "sas-token", "conn-str", "service-principal", "anon"],
 )
 def test_create_fs_env_config_skips_credential_check(
-    no_azure_env, monkeypatch, var, value
+    no_azure_env, monkeypatch, env_vars, expected_anon
 ):
-    monkeypatch.setenv(var, value)
+    for var, value in env_vars.items():
+        monkeypatch.setenv(var, value)
     with patch("datachain.client.azure._cannot_authenticate") as probe:
-        AzureClient.create_fs(account_name="acc")
+        fs = AzureClient.create_fs(account_name="acc")
     probe.assert_not_called()
+    assert fs.anon is expected_anon
 
 
 @pytest.mark.parametrize("resource_type", ["", "<ResourceType>file</ResourceType>"])

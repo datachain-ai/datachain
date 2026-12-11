@@ -6,6 +6,7 @@ from azure.core.exceptions import (
     HttpResponseError,
     ResourceNotFoundError,
 )
+from fsspec.config import conf
 from gcsfs.retry import HttpError
 from google.api_core import exceptions as google_exceptions
 
@@ -161,8 +162,9 @@ def test_gcs_bucket_status(mock_create_fs, anon_effect, auth_effect, expected):
 @patch("datachain.client.azure.BlobServiceClient")
 @patch.object(AzureClient, "FS_CLASS")
 def test_azure_bucket_status(
-    mock_fs_cls, mock_blob_svc, anon_effect, auth_effect, kwargs, expected
+    mock_fs_cls, mock_blob_svc, monkeypatch, anon_effect, auth_effect, kwargs, expected
 ):
+    monkeypatch.delenv("AZURE_STORAGE_ACCOUNT_NAME", raising=False)
     container = MagicMock()
     mock_blob_svc.return_value.get_container_client.return_value = container
     if anon_effect is not None:
@@ -174,6 +176,57 @@ def test_azure_bucket_status(
     auth_fs._info = AsyncMock(side_effect=auth_effect)
 
     assert AzureClient.bucket_status("c", **kwargs) == expected
+
+
+@pytest.mark.parametrize("protocol", ["abfs", "az"])
+@patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_step1_uses_fsspec_config_account_name(
+    mock_blob_svc, monkeypatch, protocol
+):
+    monkeypatch.delenv("AZURE_STORAGE_ACCOUNT_NAME", raising=False)
+    monkeypatch.setitem(conf, protocol, {"account_name": "pubacct"})
+    with patch.object(
+        AzureClient,
+        "create_fs",
+        side_effect=AssertionError("Step 2 must not run for anonymous container"),
+    ):
+        assert AzureClient.bucket_status("c") == BucketStatus(True, "anonymous")
+    mock_blob_svc.assert_called_once_with(
+        account_url="https://pubacct.blob.core.windows.net"
+    )
+
+
+@patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_step1_uses_env_account_name(mock_blob_svc, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "envacct")
+    with patch.object(
+        AzureClient,
+        "create_fs",
+        side_effect=AssertionError("Step 2 must not run for anonymous container"),
+    ):
+        assert AzureClient.bucket_status("c") == BucketStatus(True, "anonymous")
+    mock_blob_svc.assert_called_once_with(
+        account_url="https://envacct.blob.core.windows.net"
+    )
+
+
+@patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_step1_uses_fsspec_config_account_host(
+    mock_blob_svc, monkeypatch
+):
+    monkeypatch.delenv("AZURE_STORAGE_ACCOUNT_NAME", raising=False)
+    monkeypatch.setitem(
+        conf,
+        "abfs",
+        {"account_name": "pubacct", "account_host": "custom.blob.example.com"},
+    )
+    with patch.object(
+        AzureClient,
+        "create_fs",
+        side_effect=AssertionError("Step 2 must not run for anonymous container"),
+    ):
+        assert AzureClient.bucket_status("c") == BucketStatus(True, "anonymous")
+    mock_blob_svc.assert_called_once_with(account_url="https://custom.blob.example.com")
 
 
 @patch("datachain.client.azure.BlobServiceClient")

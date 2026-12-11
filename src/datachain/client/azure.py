@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import os
 import shutil
@@ -6,7 +7,6 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from functools import cached_property
 from subprocess import TimeoutExpired
@@ -21,8 +21,6 @@ from azure.core.exceptions import (
     HttpResponseError,
     ResourceExistsError,
     ResourceNotFoundError,
-    ServiceRequestError,
-    ServiceResponseError,
 )
 from azure.storage.blob import BlobServiceClient
 from fsspec.asyn import get_loop, sync
@@ -37,6 +35,8 @@ from .ranges import Keep, Page, utf16_units
 if TYPE_CHECKING:
     from datachain.client.writeconfig import WriteConfig
 
+logger = logging.getLogger("datachain")
+
 # Streams larger than this spill to disk while being buffered for upload_blob;
 # smaller ones stay in memory.
 _SPOOL_MAX_SIZE = 128 * 1024 * 1024
@@ -47,27 +47,99 @@ _COPY_BUFFER_SIZE = 8 * 1024 * 1024
 _SCOPE = "https://storage.azure.com/.default"
 _AUTH_RETRY_TTL = 60.0  # seconds: an az login or an identity may come later
 _CREDENTIAL_CHECKS: dict[tuple, tuple[float, bool]] = {}
+_IN_FLIGHT_PROBES: dict[tuple, tuple[threading.Event, list[tuple[bool, Any]]]] = {}
 _CREDENTIAL_LOCK = threading.Lock()
-_IDENTITY_PROBE: ContextVar[bool] = ContextVar("azure_identity_probe", default=False)
-# A failed automatic probe is expected; explicit authentication keeps SDK warnings.
-logging.getLogger("azure.identity._credentials.chained").addFilter(
-    lambda _: not _IDENTITY_PROBE.get()
+
+_ADLFS_INIT_KEYS = (
+    frozenset(inspect.signature(AzureBlobFileSystem.__init__).parameters)
+    - {"self", "kwargs"}
+) | frozenset(
+    {
+        "use_listings_cache",
+        "listings_expiry_time",
+        "max_paths",
+        "skip_instance_cache",
+        "credential_token",
+    }
+)
+_STORAGE_CREDENTIAL_ENV_VARS = (
+    "AZURE_STORAGE_ACCOUNT_KEY",
+    "AZURE_STORAGE_CONNECTION_STRING",
+    "AZURE_STORAGE_SAS_TOKEN",
+    "AZURE_STORAGE_CLIENT_ID",
+    "AZURE_STORAGE_CLIENT_SECRET",
+    "AZURE_STORAGE_TENANT_ID",
+)
+_ENVIRONMENT_CREDENTIAL_ENV_VARS = (
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_CLIENT_CERTIFICATE_PATH",
+    "AZURE_CLIENT_CERTIFICATE_PASSWORD",
+    "AZURE_USERNAME",
+    "AZURE_PASSWORD",
+)
+_WORKLOAD_IDENTITY_ENV_VARS = ("AZURE_FEDERATED_TOKEN_FILE",)
+_MANAGED_IDENTITY_ENV_VARS = (
+    "IDENTITY_ENDPOINT",
+    "IDENTITY_HEADER",
+    "IDENTITY_SERVER_THUMBPRINT",
+    "IMDS_ENDPOINT",
+    "MSI_ENDPOINT",
+    "MSI_SECRET",
+    "AZURE_POD_IDENTITY_AUTHORITY_HOST",
 )
 
 
-def _identity_environment() -> frozenset[tuple[str, str]]:
+def _identity_environment(
+    *, include_account_name: bool = True
+) -> frozenset[tuple[str, str]]:
     return frozenset(
         (name, value)
         for name, value in os.environ.items()
-        if name.startswith(("AZURE_", "IDENTITY_", "MSI_", "IMDS_"))
-        or name
-        in (
-            "PATH",
-            "HOME",
-            "AZD_CONFIG_DIR",
-            "USERPROFILE",
-            "SYSTEMROOT",
-            "PROGRAMDATA",
+        if (include_account_name or name != "AZURE_STORAGE_ACCOUNT_NAME")
+        and (
+            name.startswith(("AZURE_", "IDENTITY_", "MSI_", "IMDS_"))
+            or name
+            in (
+                "PATH",
+                "HOME",
+                "AZD_CONFIG_DIR",
+                "USERPROFILE",
+                "SYSTEMROOT",
+                "PROGRAMDATA",
+            )
+        )
+    )
+
+
+def _dac_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in kwargs.items() if k not in _ADLFS_INIT_KEYS}
+
+
+def _has_explicit_credentials(kwargs: dict[str, Any]) -> bool:
+    if kwargs.get("credential") is not None or any(
+        kwargs.get(key) for key in AzureClient.CREDENTIAL_KEYS - {"credential"}
+    ):
+        return True
+    if any(os.environ.get(var) for var in _STORAGE_CREDENTIAL_ENV_VARS):
+        return True
+    if not kwargs.get("exclude_environment_credential") and any(
+        os.environ.get(var) for var in _ENVIRONMENT_CREDENTIAL_ENV_VARS
+    ):
+        return True
+    if not kwargs.get("exclude_workload_identity_credential") and (
+        any(os.environ.get(var) for var in _WORKLOAD_IDENTITY_ENV_VARS)
+        or kwargs.get("workload_identity_client_id")
+        or kwargs.get("workload_identity_tenant_id")
+    ):
+        return True
+    return bool(
+        not kwargs.get("exclude_managed_identity_credential")
+        and (
+            any(os.environ.get(var) for var in _MANAGED_IDENTITY_ENV_VARS)
+            or kwargs.get("managed_identity_client_id")
+            or os.environ.get("AZURE_CLIENT_ID")
         )
     )
 
@@ -78,44 +150,117 @@ class _AzureFileSystem(AzureBlobFileSystem):
         super().__init__(*args, **kwargs)
 
 
+def _find_timeout(exc: BaseException) -> TimeoutExpired | None:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, TimeoutExpired):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _cannot_authenticate(credential: Any) -> bool:
-    probe = _IDENTITY_PROBE.set(True)
+    from azure.identity import ChainedTokenCredential, CredentialUnavailableError
+
+    chain_var: Any = None
     try:
-        credential.get_token(_SCOPE)
-    except (
-        ClientAuthenticationError,
-        ServiceRequestError,
-        ServiceResponseError,
-        TimeoutExpired,
-    ):
-        # A cached SDK credential can raise transport errors without wrapping them.
-        return True
-    finally:
-        _IDENTITY_PROBE.reset(probe)
-    return False
+        from azure.identity._internal import within_credential_chain
 
+        chain_var = within_credential_chain
+    except ImportError:
+        pass
 
-def _credentials_unavailable(fs: AzureBlobFileSystem) -> bool:
-    # adlfs forwards its extra kwargs to DefaultAzureCredential. Filesystem
-    # options such as account_name and version_aware do not change that chain.
-    key = (
-        _identity_environment(),
-        frozenset((name, repr(value)) for name, value in fs.kwargs.items()),
+    members = (
+        credential.credentials
+        if isinstance(credential, ChainedTokenCredential)
+        else (credential,)
     )
-    with _CREDENTIAL_LOCK:
-        if cached := _CREDENTIAL_CHECKS.get(key):
-            checked, unavailable = cached
-            if time.monotonic() - checked < _AUTH_RETRY_TTL:
-                return unavailable
-        unavailable = _cannot_authenticate(fs.sync_credential)
-        if unavailable and (not cached or not cached[1]):
-            # SDKs pin providers even after their successful probe has been evicted.
-            # Rebuild their chains after identity loss without extending negative TTLs.
-            type(fs).clear_instance_cache()
-        if key not in _CREDENTIAL_CHECKS and len(_CREDENTIAL_CHECKS) >= 16:
-            _CREDENTIAL_CHECKS.pop(next(iter(_CREDENTIAL_CHECKS), ()), None)
-        _CREDENTIAL_CHECKS[key] = time.monotonic(), unavailable
-        return unavailable
+    chain_token = chain_var.set(True) if chain_var is not None else None
+    try:
+        for member in members:
+            try:
+                if hasattr(member, "get_token"):
+                    member.get_token(_SCOPE)
+                else:
+                    member.get_token_info(_SCOPE)
+                return False
+            except CredentialUnavailableError as exc:
+                if timeout := _find_timeout(exc):
+                    logger.warning(
+                        "Azure credential probe timed out in %s: %s",
+                        type(member).__name__,
+                        timeout,
+                    )
+                    raise timeout from exc
+            except Exception as exc:
+                logger.warning(
+                    "Azure authentication failed in %s: %s",
+                    type(member).__name__,
+                    exc,
+                )
+                raise
+    finally:
+        if chain_var is not None and chain_token is not None:
+            chain_var.reset(chain_token)
+    return True
+
+
+def _probe_default_credential(dac_kwargs: dict[str, Any]) -> bool:
+    from azure.identity import DefaultAzureCredential
+
+    with DefaultAzureCredential(**dac_kwargs) as credential:
+        return _cannot_authenticate(credential)
+
+
+def _credentials_unavailable(dac_kwargs: dict[str, Any]) -> bool:
+    key = (
+        _identity_environment(include_account_name=False),
+        frozenset((name, repr(value)) for name, value in dac_kwargs.items()),
+    )
+    while True:
+        with _CREDENTIAL_LOCK:
+            if cached := _CREDENTIAL_CHECKS.get(key):
+                checked, unavailable = cached
+                if not unavailable or time.monotonic() - checked < _AUTH_RETRY_TTL:
+                    return unavailable
+            in_flight = _IN_FLIGHT_PROBES.get(key)
+            if in_flight is None:
+                done = threading.Event()
+                result: list[tuple[bool, Any]] = []
+                _IN_FLIGHT_PROBES[key] = (done, result)
+                owner = True
+            else:
+                done, result = in_flight
+                owner = False
+
+        if not owner:
+            done.wait()
+            if result:
+                ok, value = result[0]
+                if ok:
+                    return value
+                raise value
+            continue
+
+        try:
+            unavailable = _probe_default_credential(dac_kwargs)
+        except BaseException as exc:
+            with _CREDENTIAL_LOCK:
+                result.append((False, exc))
+                _IN_FLIGHT_PROBES.pop(key, None)
+                done.set()
+            raise
+        else:
+            with _CREDENTIAL_LOCK:
+                if key not in _CREDENTIAL_CHECKS and len(_CREDENTIAL_CHECKS) >= 16:
+                    _CREDENTIAL_CHECKS.pop(next(iter(_CREDENTIAL_CHECKS), ()), None)
+                _CREDENTIAL_CHECKS[key] = time.monotonic(), unavailable
+                result.append((True, unavailable))
+                _IN_FLIGHT_PROBES.pop(key, None)
+                done.set()
+            return unavailable
 
 
 class _AzureWriteBuffer(SpooledTemporaryFile):
@@ -164,34 +309,43 @@ class AzureClient(RangeListedClient):
 
     @classmethod
     def create_fs(cls, **kwargs) -> AzureBlobFileSystem:
-        from azure.identity import DefaultAzureCredential
-
         kwargs = apply_config(cls.FS_CLASS, kwargs)
         kwargs["credential_token"] = tokenize(_identity_environment())
-        fs = cast("AzureBlobFileSystem", super().create_fs(**kwargs))
-        # Failed default credentials cannot authenticate even public-container reads.
         if (
             kwargs.get("anon") is None
             and "AZURE_STORAGE_ANON" not in os.environ
-            and isinstance(getattr(fs, "sync_credential", None), DefaultAzureCredential)
-            and _credentials_unavailable(fs)
-        ):
-            fs = cast(
-                "AzureBlobFileSystem", super().create_fs(**kwargs | {"anon": True})
+            and (
+                kwargs.get("account_name")
+                or os.environ.get("AZURE_STORAGE_ACCOUNT_NAME")
             )
-        return fs
+            and not _has_explicit_credentials(kwargs)
+            and _credentials_unavailable(_dac_kwargs(kwargs))
+        ):
+            kwargs = kwargs | {"anon": True}
+        return cast("AzureBlobFileSystem", super().create_fs(**kwargs))
 
     @classmethod
     def bucket_status(cls, name: str, **kwargs) -> BucketStatus:
         # Step 1: Anonymous probe — uses BlobServiceClient directly (not adlfs)
         # to avoid picking up credentials from environment variables like
         # AZURE_STORAGE_CONNECTION_STRING.
-        account_name = kwargs.get("account_name")
+        config = apply_config(cls.FS_CLASS, kwargs)
+        account_name = config.get("account_name") or os.environ.get(
+            "AZURE_STORAGE_ACCOUNT_NAME"
+        )
+        account_host = config.get("account_host")
         if account_name:
             try:
-                url = f"https://{account_name}.blob.core.windows.net"
+                url = (
+                    f"https://{account_host}"
+                    if account_host
+                    else f"https://{account_name}.blob.core.windows.net"
+                )
                 anon_client = BlobServiceClient(account_url=url)
-                anon_client.get_container_client(name).get_container_properties()
+                try:
+                    anon_client.get_container_client(name).get_container_properties()
+                finally:
+                    anon_client.close()
                 return BucketStatus(exists=True, access="anonymous")
             except ClientAuthenticationError:
                 pass
