@@ -123,9 +123,9 @@ class HTTPClient(Client):
         return self.info_to_file(info, path)
 
     def _open_remote(self, file: File, block_size: int | None = None) -> BinaryIO:
-        # block_size is ignored: servers without range support fail on small
-        # blocks
-        return super()._open_remote(file)
+        # Only exact reads (block_size=0) are forwarded: servers without range
+        # support fail on read-ahead blocks past the first one.
+        return super()._open_remote(file, 0 if block_size == 0 else None)
 
     async def get_file(
         self,
