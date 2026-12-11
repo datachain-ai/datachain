@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fsspec.asyn import sync
+from fsspec.asyn import sync, sync_wrapper
 from fsspec.callbacks import DEFAULT_CALLBACK
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -1152,23 +1152,9 @@ def test_open_object_reuses_backend_metadata_for_validation(
     client, mocker, metadata_calls
 ):
     file = client.get_file_info("dogs/dog1")
-    calls = 0
-    sync_info, async_info = client.fs.info, client.fs._info
-
-    def info(*args, **kwargs):
-        nonlocal calls
-        start = calls
-        result = sync_info(*args, **kwargs)
-        calls = start + 1  # gcsfs >= 2026.12 runs info() through _info()
-        return result
-
-    async def ainfo(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return await async_info(*args, **kwargs)
-
-    mocker.patch.object(client.fs, "info", info)
-    mocker.patch.object(client.fs, "_info", ainfo)
+    info = mocker.spy(client.fs, "_info")
+    # info() runs through the spied _info() on every gcsfs version
+    mocker.patch.object(client.fs, "info", sync_wrapper(client.fs._info, client.fs))
     with client.open_object(file, use_cache=False, block_size=2) as stream:
         assert stream.read() == b"woof"
-    assert calls == metadata_calls
+    assert info.call_count == metadata_calls
