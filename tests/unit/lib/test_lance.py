@@ -927,6 +927,7 @@ def test_lance_storage_options_stay_with_their_chain_and_reach_workers(
 
     assert catalog.lance_storage_options
     assert not test_session.catalog.lance_storage_options
+    assert "lance_storage_options" not in test_session.catalog.get_init_params()
     worker = Catalog(catalog.metastore, catalog.warehouse, **catalog.get_init_params())
     assert worker.lance_storage_options == catalog.lance_storage_options
 
