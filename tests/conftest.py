@@ -1512,8 +1512,10 @@ def fetched_bytes(monkeypatch):
     from gcsfs import GCSFileSystem
     from s3fs.core import S3File
 
+    from datachain.client.fsspec import _CheckedFile
+
     fetched = [0, 0]
-    for cls in (S3File, AzureBlobFile):
+    for cls in (S3File, AzureBlobFile, _CheckedFile):
 
         def fetch_range(self, *args, _orig=cls._fetch_range, **kwargs):
             data = _orig(self, *args, **kwargs)
@@ -1537,6 +1539,14 @@ def fetched_bytes(monkeypatch):
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def send_head(self):
+        # Close the file before the body goes out, so tests can delete it on Windows
+        f = super().send_head()
+        if f is None or isinstance(f, io.BytesIO) or self.command != "GET":
+            return f
+        with f:
+            return io.BytesIO(f.read())
+
     def end_headers(self):
         path = Path(self.translate_path(self.path))
         if path.is_file():

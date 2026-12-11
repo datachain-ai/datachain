@@ -706,10 +706,57 @@ class File(DataModel):
                 return value
         return None
 
+    @contextmanager
+    def _open_checked_read(self, length: int = -1) -> Iterator["BinaryIO"]:
+        """A stream to read the first ``length`` bytes from, or all: the bytes of
+        the client's one checked request, or the stream of ``_open_read``."""
+        block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
+        if type(self)._open_read is not File._open_read:
+            with self._open_read(block_size=block_size, cache=length < 0) as stream:
+                yield stream
+            return
+        file, client = self, None
+        if self._catalog is not None and not self.location:
+            client = self._catalog.get_client(self.source)
+            if client.READS_CHECKED:
+                file = self.model_copy()  # the caller's file can change during the read
+            if not (length < 0 and file._caching_enabled):
+                checked = client.READS_CHECKED
+                if checked and (cached := client.cache.get_path(file)):
+                    with open(cached, "rb") as stream:
+                        yield stream
+                    return
+                data = client.read_checked(file, length)
+                if data is not None:
+                    file._download_cb.relative_update(len(data))
+                    yield io.BytesIO(data)
+                    return
+        with file._open_read(
+            block_size=block_size, cache=length < 0, client=client
+        ) as stream:
+            yield stream
+
+    def _read_text_checked(self, open_kwargs: dict[str, Any]) -> str | None:
+        """``read_text`` over ``_open_checked_read``, or None for a read to leave to
+        ``open``: a subclass's, one with an option of it, or one of no catalog."""
+        cls = type(self)
+        own = cls._open_read is File._open_read and cls.open in (
+            File.open,
+            TextFile.open,
+        )
+        options = open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED)
+        if self._catalog is None or not own or options:
+            return None
+        io.TextIOWrapper(io.BytesIO(), **open_kwargs)  # its errors before a download
+        with (
+            self._open_checked_read() as f,
+            self._wrap_text(f, "r", open_kwargs=open_kwargs) as stream,
+        ):
+            return stream.read()
+
     def read_bytes(self, length: int = -1):
         """Returns file contents as bytes."""
-        block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
-        with self._open_read(block_size=block_size, cache=length < 0) as stream:
+        with self._open_checked_read(length) as stream:
             return stream.read(length)
 
     def read_text(self, **open_kwargs):
@@ -719,6 +766,8 @@ class File(DataModel):
             Extra keyword arguments forwarded to ``open(mode="r", ...)``
             (e.g. ``encoding="utf-8"``, ``errors="ignore"``)
         """
+        if (text := self._read_text_checked(open_kwargs)) is not None:
+            return text
         with self.open(mode="r", **open_kwargs) as stream:
             return stream.read()
 
@@ -1315,6 +1364,8 @@ class TextFile(File):
         **open_kwargs : Any
             Extra keyword arguments forwarded to ``open()`` (e.g. encoding).
         """
+        if (text := self._read_text_checked(open_kwargs)) is not None:
+            return text
         with self.open(**open_kwargs) as stream:
             return stream.read()
 
