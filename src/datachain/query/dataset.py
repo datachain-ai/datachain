@@ -76,6 +76,7 @@ from datachain.progress import (
 from datachain.project import Project
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
+from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
 from datachain.sql.types import SQLType, String
@@ -2550,12 +2551,38 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
+def _read_filters(steps: Sequence[Step]) -> list[Any]:
+    """Return the filters that apply to a read's rows as it emits them."""
+    filters: list[Any] = []
+    kept: set[str] | None = None  # the columns the selects so far keep
+    for step in steps:
+        if isinstance(step, SQLFilter):
+            used = step.used_columns()
+            # SQLite reads a quoted name no select kept as a string
+            if used is None or (kept is not None and not used <= kept):
+                break
+            filters.extend(step.parse_cols(step.expressions))
+        elif isinstance(step, SQLSelect):
+            if not all(isinstance(a, str) or plain_column(a) for a in step.args):
+                break
+            if (names := step.used_columns()) is not None:
+                kept = names if kept is None else kept & names
+        elif not isinstance(step, SQLOrderBy):
+            break
+    return filters
+
+
 def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
         and step.udf.inner.projectable
-        and (used := _used_columns(later_steps)) is not None
-        and (projected := step.udf.inner.project(used)) is not None
+        and (
+            projected := step.udf.inner.project(
+                _used_columns(later_steps),
+                _read_filters(later_steps),
+            )
+        )
+        is not None
     ):
         assert projected.output is not None
         udf = attrs.evolve(
