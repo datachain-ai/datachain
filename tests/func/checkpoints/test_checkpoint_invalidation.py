@@ -341,13 +341,17 @@ class Marker(dc.DataModel):
     pass
 
 
-@pytest.mark.parametrize("right_value", ["pass", Marker()], ids=["str", "fieldless"])
+@pytest.mark.parametrize(
+    "left_value,right_value",
+    [("old", "new"), (Marker(), "pass"), (Marker(), Marker())],
+    ids=["plain", "fieldless_left", "fieldless_both"],
+)
 def test_merge_ignores_checkpoint_of_sql_derived_renames(
-    test_session, monkeypatch, right_value
+    test_session, monkeypatch, left_value, right_value
 ):
     from datachain.query.dataset import DatasetQuery
 
-    dc.read_values(id=[1], reviewed=[Marker()], session=test_session).save("left")
+    dc.read_values(id=[1], reviewed=[left_value], session=test_session).save("left")
     dc.read_values(id=[1], reviewed=[right_value], session=test_session).save("right")
 
     def run():
@@ -357,13 +361,18 @@ def test_merge_ignores_checkpoint_of_sql_derived_renames(
 
     join = DatasetQuery.join
 
-    def join_without_renames(*args, right_renames=(), hash_renames=False, **kwargs):
+    def join_without_renames(*args, right_renames=None, **kwargs):
         return join(*args, **kwargs)
 
     with monkeypatch.context() as m:
         m.setattr(DatasetQuery, "join", join_without_renames)
         reset_session_job_state()
-        run()
+        legacy = run()
 
     reset_session_job_state()
-    assert run().to_values("right_reviewed") == [right_value]
+    updated = run()
+    assert updated.version != legacy.version
+    assert updated.to_values("right_reviewed") == [right_value]
+
+    reset_session_job_state()
+    assert run().version == updated.version

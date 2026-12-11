@@ -157,70 +157,24 @@ class SetupError(SignalSchemaError):
         return self.__class__, (self._name, self._msg)
 
 
-def generate_merge_root_mapping(
-    left_names: Iterable[str],
-    right_names: Sequence[str],
-    *,
-    extract_root: Callable[[str], str],
-    prefix: str,
+def merge_root_mapping(
+    left_roots: Iterable[str], right_roots: Iterable[str], prefix: str
 ) -> dict[str, str]:
-    """Compute root renames for schema merges.
-
-    Returns a mapping from each right-side root to the target root name while
-    preserving the order in which right-side roots first appear. The mapping
-    avoids collisions with roots already present on the left side and among
-    the right-side roots themselves. When a conflict is detected, the
-    ``prefix`` string is used to derive candidate root names until a unique
-    one is found.
-    """
-
-    existing_roots = {extract_root(name) for name in left_names}
-
-    right_root_order: list[str] = []
-    right_roots: set[str] = set()
-    for name in right_names:
-        root = extract_root(name)
-        if root not in right_roots:
-            right_roots.add(root)
-            right_root_order.append(root)
-
-    used_roots = set(existing_roots)
-    root_mapping: dict[str, str] = {}
-
-    for root in right_root_order:
-        if root not in used_roots:
-            root_mapping[root] = root
-            used_roots.add(root)
-            continue
-
-        suffix = 0
-        while True:
-            base = prefix if root in prefix else f"{prefix}{root}"
-            candidate_root = base if suffix == 0 else f"{base}_{suffix}"
-            if candidate_root not in used_roots and candidate_root not in right_roots:
-                root_mapping[root] = candidate_root
-                used_roots.add(candidate_root)
-                break
-            suffix += 1
-
-    return root_mapping
-
-
-def rename_merged_column(name: str, root_mapping: Mapping[str, str]) -> str | None:
-    """New DB name of right-side column ``name`` under ``root_mapping``, matching
-    the longest root (a root can itself contain the delimiter)."""
-    parts = name.split(DEFAULT_DELIMITER)
-    for i in range(len(parts), 0, -1):
-        root = DEFAULT_DELIMITER.join(parts[:i])
-        if root in root_mapping:
-            return root_mapping[root] + name[len(root) :]
-    return None
-
-
-def is_suffixed_rename(root: str, target: str, prefix: str) -> bool:
-    """Whether ``generate_merge_root_mapping`` gave ``root`` a numbered name, the
-    only case in which the name depends on the order of the roots."""
-    return target not in (root, prefix if root in prefix else f"{prefix}{root}")
+    used = set(left_roots)
+    roots = dict.fromkeys(right_roots)
+    mapping = {}
+    for root in roots:
+        target = root
+        if root in used:
+            base = prefix if root in prefix else prefix + root
+            target = base
+            suffix = 0
+            while target in used or target in roots:
+                suffix += 1
+                target = f"{base}_{suffix}"
+        mapping[root] = target
+        used.add(target)
+    return mapping
 
 
 class SignalResolvingTypeError(SignalResolvingError):
@@ -1812,6 +1766,20 @@ class SignalSchema:
         left_nullable: bool = False,
         right_nullable: bool = False,
     ) -> "SignalSchema":
+        merged, _ = self.merge_with_renames(
+            right_schema, rname, left_nullable, right_nullable
+        )
+        return merged
+
+    def merge_with_renames(
+        self,
+        right_schema: "SignalSchema",
+        rname: str,
+        left_nullable: bool = False,
+        right_nullable: bool = False,
+    ) -> "tuple[SignalSchema, dict[str, str]]":
+        """Return the merged schema and the DB name of each right-hand schema node."""
+
         def _nullable(type_: DataType, nullable: bool) -> DataType:
             # widen scalars/unions/models; collections can't be Nullable on CH
             inner, is_optional = unwrap_optional(type_)
@@ -1825,30 +1793,36 @@ class SignalSchema:
                 return type_ | None  # type: ignore[return-value]
             return type_
 
-        merged_values = {k: _nullable(t, left_nullable) for k, t in self.values.items()}
-
-        right_names = list(right_schema.values.keys())
-        root_mapping = generate_merge_root_mapping(
-            self.values.keys(),
-            right_names,
-            extract_root=self._extract_root,
-            prefix=rname,
+        if right_nullable:
+            right_schema = SignalSchema(
+                {k: _nullable(t, True) for k, t in right_schema.values.items()}
+            )
+        roots = merge_root_mapping(
+            map(self._extract_root, self.values),
+            map(self._extract_root, right_schema.values),
+            rname,
         )
 
-        for key, type_ in right_schema.values.items():
-            root = self._extract_root(key)
-            tail = key.partition(".")[2]
-            mapped_root = root_mapping[root]
-            new_name = mapped_root if not tail else f"{mapped_root}.{tail}"
-            merged_values[new_name] = _nullable(type_, right_nullable)
+        def merged_name(name: str) -> str:
+            root, sep, tail = name.partition(".")
+            return roots[root] + sep + tail
 
-        return SignalSchema(merged_values)
+        merged = {k: _nullable(t, left_nullable) for k, t in self.values.items()}
+        merged.update((merged_name(k), t) for k, t in right_schema.values.items())
+
+        # Flatten after renaming. A trailing underscore in a root overlaps
+        # the DB delimiter, including on a model's _type_tag.
+        renames = {
+            DEFAULT_DELIMITER.join(path): ColumnMeta.to_db_name(
+                merged_name(".".join(path))
+            )
+            for path, _, _, _ in right_schema.get_flat_tree()
+        }
+        return SignalSchema(merged), renames
 
     @staticmethod
     def _extract_root(name: str) -> str:
-        if "." in name:
-            return name.split(".", 1)[0]
-        return name
+        return name.partition(".")[0]
 
     def append(self, right: "SignalSchema") -> "SignalSchema":
         missing_schema = {

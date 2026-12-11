@@ -5,11 +5,7 @@ from typing import TYPE_CHECKING, cast
 import sqlalchemy as sa
 
 from datachain.func import ifelse
-from datachain.lib.signal_schema import (
-    SignalSchema,
-    generate_merge_root_mapping,
-    rename_merged_column,
-)
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import String
@@ -30,10 +26,6 @@ class CompareStatus(StrEnum):
     DELETED = "D"
     MODIFIED = "M"
     SAME = "S"
-
-
-def _root(name: str) -> str:
-    return name.partition(DEFAULT_DELIMITER)[0]
 
 
 def _differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
@@ -150,7 +142,6 @@ def _compare(  # noqa: C901
 ) -> "DataChain":
     """Comparing two chains by identifying rows that are added, deleted, modified
     or same"""
-    rname = "right_"
     schema = left.signals_schema.clone_without_sys_signals()
 
     def _to_list(obj: str | Sequence[str] | None) -> list[str] | None:
@@ -178,8 +169,6 @@ def _compare(  # noqa: C901
     _check_status_col(status_col, left.signals_schema)
 
     right_schema = right.signals_schema.clone_without_sys_signals()
-    cols = cast("list[str]", schema.db_signals())
-    right_cols = cast("list[str]", right_schema.db_signals())
 
     left.signals_schema.reject_union_keys("diff", *on)
     right.signals_schema.reject_union_keys("diff", *(right_on or on))
@@ -198,7 +187,7 @@ def _compare(  # noqa: C901
 
     on, right_on = _pair_keys(schema, right_schema, on, right_on)  # type: ignore[arg-type]
 
-    names = {_root(c) for c in (*cols, *right_cols)}
+    names = {name.partition(".")[0] for name in (*schema.values, *right_schema.values)}
     inner = not added and not deleted
     branches = []
     # A merge can drop sys__id, and a present row can have all NULL keys.
@@ -210,16 +199,10 @@ def _compare(  # noqa: C901
         right_presence = unique_name(RIGHT_DIFF_COL_NAME, names)
         right = right.mutate(**{right_presence: 1})
         branches.append((C(right_presence).is_(None), CompareStatus.ADDED))
-    dc_diff = left.merge(right, on, right_on, inner=inner, full=deleted, rname=rname)
-    right_roots = generate_merge_root_mapping(
-        left.signals_schema.clone_without_sys_signals().values,
-        list(right.signals_schema.clone_without_sys_signals().values),
-        extract_root=SignalSchema._extract_root,
-        prefix=rname,
-    )
+    dc_diff, renames = left._merge_with_renames(right, on, right_on, inner, deleted)
 
     def right_column(name: str) -> Column:
-        return C(cast("str", rename_merged_column(name, right_roots)))
+        return C(renames[name])
 
     modified_cond = (
         sa.or_(

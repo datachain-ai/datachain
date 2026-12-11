@@ -1,6 +1,7 @@
 import hashlib
 import math
 
+import attrs
 import pytest
 import sqlalchemy as sa
 from pydantic import BaseModel
@@ -30,10 +31,6 @@ from datachain.query.dataset import (
     Subtract,
     UDFSignal,
 )
-
-
-class Marker(dc.DataModel):
-    pass
 
 
 class CustomFeature(BaseModel):
@@ -260,36 +257,14 @@ def test_join_hash(test_session, numbers_dataset):
     assert len({h1, h2, h3}) == 3
 
 
-@pytest.mark.parametrize(
-    "left,right,hashed",
-    [
-        ({"id": [1], "x": [1]}, {"id": [1], "x": [2]}, False),
-        ({"i": [1], "t": [2]}, {"i": [1], "t": [2]}, True),
-        ({"id": [1], "m": [Marker()]}, {"id": [1], "m": ["a"]}, True),
-        ({"id": [1], "m": [Marker()]}, {"id": [1], "m": [Marker()]}, True),
-    ],
-    ids=["plain", "numbered", "fieldless", "fieldless_both"],
-)
-def test_merge_hashes_renames_sql_names_could_change(test_session, left, right, hashed):
-    left_chain = dc.read_values(**left, session=test_session)
-    right_chain = dc.read_values(**right, session=test_session)
-    key = next(iter(left))
-    join = left_chain.merge(right_chain, key)._query.steps[-1]
+def test_join_hash_includes_exact_right_renames(test_session):
+    query = dc.read_values(id=[1], session=test_session)._query
+    join = query.join(query, "id").steps[-1]
     assert isinstance(join, SQLJoin)
-    assert join.hash_renames is hashed
-    unhashed = SQLJoin(
-        test_session.catalog,
-        join.query1,
-        join.query2,
-        join.predicates,
-        join.inner,
-        join.full,
-        join.rname,
-        join.left_tags,
-        join.right_tags,
-        join.right_renames,
+    plans = [None, (), (("id", "id"),), (("id", "right_id"),)]
+    assert len({attrs.evolve(join, right_renames=p).hash() for p in plans}) == len(
+        plans
     )
-    assert (join.hash() != unhashed.hash()) is hashed
 
 
 def test_group_by_hash():

@@ -334,6 +334,92 @@ def test_merge_roots_inside_rname_keep_signal_order_names(test_session):
     assert merged.to_list("right_", "right__1") == [(99, 1)]
 
 
+def test_merge_underscores_in_model_roots_preserve_names_and_tags(test_session):
+    chain = dc.read_values(
+        i=[10], t=[20], p=[User(age=1)], p_=[User(age=2)], session=test_session
+    )
+    merged = chain.merge(chain.mutate(i=C("i") + 0), "i")
+    assert merged.to_list("right_", "right__1", "right_p", "right_p_") == [
+        (10, 20, User(age=1), User(age=2))
+    ]
+
+
+def test_merge_nested_merge_of_model_renamed_to_rname(test_session):
+    class Point(DataModel):
+        x: int
+
+    inner = dc.read_values(id=[1], i=[Point(x=1)], t=[100], session=test_session)
+    inner = inner.merge(
+        dc.read_values(id=[1], i=[Point(x=2)], t=[200], session=test_session), "id"
+    )
+    outer = dc.read_values(id=[1], i=[1], t=[2], session=test_session).merge(
+        inner, "id"
+    )
+    assert outer.to_list("id", "right_", "right__1", "right__2", "right__3") == [
+        (1, Point(x=2), 200, Point(x=1), 100)
+    ]
+
+
+def test_merge_empty_right_schema(test_session):
+    left = dc.read_values(id=[1, 2], session=test_session)
+    right = dc.read_values(id=[1, 2], session=test_session).select("sys.id")
+    assert left.merge(right, "sys.id").order_by("id").to_values("id") == [1, 2]
+
+
+def test_merge_keeps_distinct_root_ending_in_underscore(test_session):
+    left = dc.read_values(id=[1], p=[42], session=test_session)
+    right = dc.read_values(key=[1], p_=[User(age=7)], session=test_session)
+    assert left.merge(right, "id", "key").to_list("p", "p_") == [(42, User(age=7))]
+
+
+class Empty(dc.DataModel):
+    pass
+
+
+@pytest.mark.parametrize("keep_model", [False, True])
+def test_merge_after_zero_leaf_projection(test_session, keep_model):
+    left = dc.read_values(id=[1, 2], marker=[Empty(), Empty()], session=test_session)
+    base = left.merge(left, "id", inner=True)
+    right = (
+        base.select("marker") if keep_model else base.select_except("id", "right_id")
+    )
+    assert set(right._query.apply_steps().select().selected_columns.keys()) == {
+        "sys__id",
+        "sys__rand",
+    }
+    saved = right.persist()
+    keys = saved.to_values("sys.id")
+    assert len(keys) == 2
+    lookup = dc.read_values(key=keys, session=test_session)
+    assert sorted(
+        lookup.merge(saved, "key", "sys.id", inner=True).to_values("key")
+    ) == sorted(keys)
+
+
+def test_raw_join_uses_sql_roots_for_delimited_names(test_session):
+    left = dc.read_values(id=[1], session=test_session)._query
+    right = left.select(id__=dc.C.id)
+    (row,) = left.join(right, left.c("id") == right.c("id__")).to_db_records()
+    assert row == {"id": 1, "right_id": 1}
+
+
+@pytest.mark.parametrize("renames", [(), (("id", "right_id"),)])
+def test_join_rejects_incomplete_right_renames(test_session, renames):
+    query = dc.read_values(id=[1], payload=["x"], session=test_session)._query
+    with pytest.raises(ValueError, match="Missing merge rename for right column"):
+        query.join(query, "id", right_renames=renames).to_db_records()
+
+
+def test_merge_rejects_unmodeled_column_in_saved_dataset(test_session):
+    left = dc.read_values(id=[1], payload=["x"], session=test_session)
+    left._query.save("old", feature_schema={"id": "int"})
+    right = dc.read_dataset("old", session=test_session)
+    with pytest.raises(
+        ValueError, match="Missing merge rename for right column 'payload'"
+    ):
+        left.merge(right, "id").to_list()
+
+
 def test_merge_rename_collides_with_existing_column_matches_schema(test_session):
     class ItemFloat(DataModel):
         score: float

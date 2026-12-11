@@ -65,9 +65,6 @@ from datachain.lib.signal_schema import (
     SignalResolvingError,
     SignalResolvingTypeError,
     SignalSchema,
-    generate_merge_root_mapping,
-    is_suffixed_rename,
-    rename_merged_column,
 )
 from datachain.lib.udf import (
     Aggregator,
@@ -171,34 +168,6 @@ def _is_coercible_sql_type(sql_type: Any) -> bool:
 
     item_type = getattr(sql_type, "item_type", None)
     return item_type is None or _is_coercible_sql_type(item_type)
-
-
-def _renames_differ_from_sql(
-    renames: dict[str, str],
-    left: SignalSchema,
-    right: SignalSchema,
-    rname: str,
-    left_tags: tuple[tuple[str, str], ...],
-    right_tags: tuple[tuple[str, str], ...],
-) -> bool:
-    """Whether SQL column names alone could rename the right columns otherwise.
-
-    They miss fieldless models and depend on column order.
-    """
-    if any(is_suffixed_rename(r, t, rname) for r, t in renames.items()):
-        return True
-    left_cols = [*cast("list[str]", left.db_signals()), *(c for c, _ in left_tags)]
-    right_cols = [*cast("list[str]", right.db_signals()), *(c for c, _ in right_tags)]
-    by_sql = generate_merge_root_mapping(
-        left_cols,
-        right_cols,
-        extract_root=lambda name: name.split(DEFAULT_DELIMITER, 1)[0],
-        prefix=rname,
-    )
-    return any(
-        rename_merged_column(c, renames) != rename_merged_column(c, by_sql)
-        for c in right_cols
-    )
 
 
 class DataChainSchema(dict[str, DataType]):
@@ -1846,11 +1815,7 @@ class DataChain:
                 new_schema
             )
 
-        columns = new_schema.db_signals()
-        return self._evolve(
-            query=self._query.select(*columns),
-            signal_schema=new_schema,
-        )
+        return self._select_schema(new_schema)
 
     def select_except(self, *args: str | Column) -> "Self":
         """Select all signals except the specified ones.
@@ -1869,11 +1834,17 @@ class DataChain:
         args = self._signal_names(args, "select_except()")
         new_schema = self.signals_schema.select_except_signals(*args)
 
-        columns = new_schema.db_signals()
-        return self._evolve(
-            query=self._query.select(*columns),
-            signal_schema=new_schema,
-        )
+        return self._select_schema(new_schema)
+
+    def _select_schema(self, schema: SignalSchema) -> "Self":
+        columns = schema.db_signals()
+        query = self._query
+        if not columns:
+            # A fieldless projection still needs one SQL row per input row.
+            query = query.clone(new_table=False)
+            query.steps.append(RegenerateSystemColumns(query.catalog))
+            columns = ["sys__id", "sys__rand"]
+        return self._evolve(query=query.select(*columns), signal_schema=schema)
 
     @delta_disabled  # type: ignore[arg-type]
     def group_by(  # noqa: C901, PLR0912, PLR0915
@@ -2461,6 +2432,18 @@ class DataChain:
             ```
         )
         """
+        merged, _ = self._merge_with_renames(right_ds, on, right_on, inner, full, rname)
+        return merged
+
+    def _merge_with_renames(
+        self,
+        right_ds: "DataChain",
+        on: MergeColType | Sequence[MergeColType],
+        right_on: MergeColType | Sequence[MergeColType] | None,
+        inner: bool,
+        full: bool,
+        rname: str = "right_",
+    ) -> "tuple[Self, dict[str, str]]":
         if on is None:
             raise DatasetMergeError(["None"], None, "'on' must be specified")
 
@@ -2542,16 +2525,16 @@ class DataChain:
 
         def _model_tags(schema: "SignalSchema") -> tuple[tuple[str, str], ...]:
             return tuple(
-                (f"{k}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}", arm_selector(v))
+                (
+                    ColumnMeta.to_db_name(k) + DEFAULT_DELIMITER + TYPE_TAG_FIELD,
+                    arm_selector(v),
+                )
                 for k, v in schema.values.items()
                 if ModelStore.is_pydantic(v)
             )
 
-        renames = generate_merge_root_mapping(
-            signals_schema.values,
-            list(right_signals_schema.values),
-            extract_root=SignalSchema._extract_root,
-            prefix=rname,
+        merged, renames = signals_schema.merge_with_renames(
+            right_signals_schema, rname, left_nullable=full, right_nullable=not inner
         )
         left_tags = _model_tags(signals_schema) if full else ()
         right_tags = _model_tags(right_signals_schema) if not inner else ()
@@ -2564,26 +2547,8 @@ class DataChain:
             left_tags=left_tags,
             right_tags=right_tags,
             right_renames=tuple(renames.items()),
-            hash_renames=_renames_differ_from_sql(
-                renames,
-                signals_schema,
-                right_signals_schema,
-                rname,
-                left_tags,
-                right_tags,
-            ),
         )
-        query.feature_schema = None
-        ds = self._evolve(query=query)
-
-        ds.signals_schema = signals_schema.merge(
-            right_signals_schema,
-            rname,
-            left_nullable=full,
-            right_nullable=not inner,
-        )
-
-        return ds
+        return self._evolve(query=query, signal_schema=merged), renames
 
     def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
         """Promote a plain ``T`` to ``Optional[T]`` when unioned with an

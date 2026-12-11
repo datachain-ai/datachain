@@ -856,6 +856,16 @@ def test_diff_leaf_turned_fieldless_model_marks_modified(test_session, swap):
     assert left.diff(right, on="id", status_col="s").to_list("s", "id") == [("M", 1)]
 
 
+def test_diff_presence_marker_avoids_fieldless_signal(test_session):
+    from datachain.diff import RIGHT_DIFF_COL_NAME
+
+    left = dc.read_values(
+        id=[1, 2], **{RIGHT_DIFF_COL_NAME: [Marker(), Marker()]}, session=test_session
+    )
+    right = left.filter(dc.C.id == 1)
+    assert left.diff(right, on="id", status_col="s").to_list("id", "s") == [(2, "A")]
+
+
 def test_diff_right_compare_on_merge_generated_column(test_session):
     def snapshot(t):
         return dc.read_values(id=[1], i=[1], t=[t], session=test_session)
@@ -921,3 +931,14 @@ def test_diff_compare_rejects_missing_column_in_any_order(test_session, compare)
     right = dc.read_values(id=[1], num=[Num(n=1)], session=test_session)
     with pytest.raises(SignalResolvingError):
         left.diff(right, on="id", compare=compare)
+
+
+def test_diff_model_root_ending_in_underscore(test_session):
+    left = dc.read_values(
+        id=[1, 2], x_=[Point(x=1, y=2), Point(x=3, y=4)], session=test_session
+    )
+    right = dc.read_values(
+        id=[1, 2], x_=[Point(x=1, y=2), Point(x=3, y=5)], session=test_session
+    )
+    diff = left.diff(right, on="id", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "id")) == [("M", 2), ("S", 1)]
