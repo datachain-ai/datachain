@@ -1,11 +1,14 @@
 import io
 
 import pytest
+from mcap.exceptions import McapError
+from mcap.writer import CompressionType
 from mcap.writer import Writer as McapWriter
 
 import datachain as dc
-from datachain.lib.file import FileError
-from datachain.lib.mcap import McapFile, McapSlice
+from datachain.cache import Cache
+from datachain.lib.file import File, FileError
+from datachain.lib.mcap import McapFile, McapSlice, _read_summary
 from datachain.lib.tar import process_tar
 from tests.utils import make_tar
 
@@ -267,7 +270,7 @@ def test_summary_and_windows_read_small_blocks(mcap_file, test_session, mocker):
     list(mcap_file.messages())
 
     sizes = [call.kwargs.get("block_size") for call in spy.call_args_list]
-    assert sizes == [PARTIAL_READ_BLOCK_SIZE, PARTIAL_READ_BLOCK_SIZE, None]
+    assert sizes == [0, PARTIAL_READ_BLOCK_SIZE, None]
 
 
 @pytest.mark.parametrize(
@@ -312,19 +315,212 @@ def test_messages_decoded_by_factories(mcap_file):
 @pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)
 @pytest.mark.parametrize("cache", [False, True])
 def test_read_mcap_summary_does_not_populate_cache(
-    cloud_test_catalog, cloud_prefix, cache
+    cloud_test_catalog, cloud_prefix, cache, mocker
 ):
     ctc = cloud_test_catalog
     (ctc.src / cloud_prefix / "ep.mcap").write_bytes(mcap_bytes())
+    download_spy = mocker.spy(Cache, "download")
     chain = dc.read_mcap(
         f"{ctc.src_uri}/{cloud_prefix}",
         session=ctc.session,
-        settings={"cache": cache, "prefetch": 0},
+        settings={"cache": cache, "prefetch": 2},
     )
+    assert chain._settings.prefetch == 2
 
     [(mcap, summary)] = chain.to_list("mcap", "summary")
 
     assert summary.messages == 14
+    assert download_spy.call_count == 0
     assert mcap.get_local_path() is None
     assert len(list(mcap.messages())) == 14
     assert (mcap.get_local_path() is not None) == cache
+
+
+def test_mcap_summary_reads_exact_magic_footer_and_summary_ranges(
+    tmp_dir, test_session, mocker
+):
+    from fsspec.spec import AbstractBufferedFile
+    from mcap.reader import FOOTER_SIZE, MAGIC_SIZE
+
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=64 * 1024, compression=CompressionType.NONE)
+    w.start()
+    ch = w.register_channel("/a", "raw", w.register_schema("A", "raw", b""))
+    w.add_message(ch, log_time=T0, data=b"p" * 32768, publish_time=T0)
+    w.finish()
+    raw = buf.getvalue()
+
+    path = tmp_dir / "payload.mcap"
+    path.write_bytes(raw)
+    (file,) = dc.read_storage(path.as_uri(), session=test_session).to_values("file")
+    ranges: list[tuple[int, int]] = []
+
+    class _RangeFile(AbstractBufferedFile):
+        def _fetch_range(self, start: int, end: int) -> bytes:
+            end = min(end, len(raw))
+            ranges.append((start, end))
+            return raw[start:end]
+
+    def fake_open_read(self, *, client=None, block_size=None, cache=None):
+        assert block_size == 0
+        return _RangeFile(None, "ep.mcap", mode="rb", size=len(raw), cache_type="none")
+
+    mocker.patch.object(McapFile, "_open_read", fake_open_read)
+    summary = as_mcap(file).summary()
+
+    assert summary.messages == 1
+    assert len(ranges) == 3
+    assert ranges[0] == (0, MAGIC_SIZE)
+    assert ranges[1] == (len(raw) - (FOOTER_SIZE + MAGIC_SIZE), len(raw))
+    assert 32768 < ranges[2][0] < ranges[2][1] == ranges[1][0]
+    assert sum(end - start for start, end in ranges) < 2048
+
+
+class _Unseekable(io.BytesIO):
+    def seekable(self):
+        return False
+
+
+def test_read_summary_of_unseekable_stream_matches_seekable():
+    data = mcap_bytes()
+    seekable = _read_summary(io.BytesIO(data))
+    unseekable = _read_summary(_Unseekable(data))
+    assert unseekable.statistics == seekable.statistics
+
+
+def test_read_summary_without_summary_section_or_footer():
+    data = bytearray(mcap_bytes())
+    footer = len(data) - 8 - 29
+    data[footer + 9 : footer + 17] = bytes(8)
+    assert _read_summary(io.BytesIO(bytes(data))) is None
+    data[footer] = 0x05
+    with pytest.raises(McapError):
+        _read_summary(io.BytesIO(bytes(data)))
+
+
+def payload_mcap_bytes(payload: bytes = b"", schema_data: bytes = b"") -> bytes:
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=1024, compression=CompressionType.NONE)
+    w.start()
+    ch = w.register_channel("/a", "raw", w.register_schema("A", "raw", schema_data))
+    w.add_message(ch, log_time=T0, data=payload, publish_time=T0)
+    w.finish()
+    return buf.getvalue()
+
+
+def test_read_mcap_from_http_server_without_range_support(
+    http_server_without_ranges, tmp_path, test_session
+):
+    data = payload_mcap_bytes(b"p" * 6 * 1024 * 1024)
+    assert len(data) > 6 * 1024 * 1024
+    (tmp_path / "big.mcap").write_bytes(data)
+
+    chain = dc.read_mcap(f"{http_server_without_ranges}/big.mcap", session=test_session)
+    [(mcap, summary)] = chain.to_list("mcap", "summary")
+
+    assert summary.messages == 1
+    assert mcap.summary("/a").messages == 1
+
+
+def test_summary_with_large_schema_keeps_one_copy_in_memory(tmp_dir, test_session):
+    import tracemalloc
+
+    schema_size = 8 * 1024 * 1024
+    (tmp_dir / "schema.mcap").write_bytes(
+        payload_mcap_bytes(schema_data=bytes(schema_size))
+    )
+    (file,) = dc.read_storage(tmp_dir.as_uri(), session=test_session).to_values("file")
+    mcap = as_mcap(file)
+
+    tracemalloc.start()
+    try:
+        summary = mcap.summary()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert summary.messages == 1
+    assert peak < 1.5 * schema_size
+
+
+@pytest.fixture
+def http_fetched_bytes(monkeypatch):
+    from fsspec.implementations.http import HTTPFile
+
+    fetched = []
+    fetch_range = HTTPFile._fetch_range
+
+    def counting_fetch_range(self, start, end):
+        data = fetch_range(self, start, end)
+        fetched.append(len(data))
+        return data
+
+    monkeypatch.setattr(HTTPFile, "_fetch_range", counting_fetch_range)
+    return fetched
+
+
+def test_summary_over_http_reads_exact_ranges(
+    http_server, tmp_path, catalog, http_fetched_bytes
+):
+    data = payload_mcap_bytes(b"p" * 6 * 1024 * 1024)
+    (tmp_path / "big.mcap").write_bytes(data)
+    mcap = McapFile(source=http_server, path="big.mcap", size=len(data))
+    mcap._set_stream(catalog, caching_enabled=False)
+
+    assert mcap.summary().messages == 1
+    assert len(http_fetched_bytes) == 3
+    assert sum(http_fetched_bytes) < 4096
+
+
+def tar_member_mcap(tmp_path, catalog, source, data: bytes | None = None) -> McapFile:
+    import tarfile
+
+    data = mcap_bytes() if data is None else data
+    raw = make_tar({"pad.bin": bytes(6 * 1024 * 1024), "ep.mcap": data})
+    (tmp_path / "logs.tar").write_bytes(raw)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        info = archive.getmember("ep.mcap")
+    parent = File(source=source, path="logs.tar", size=len(raw))
+    mcap = McapFile(
+        source=source,
+        path="logs.tar/ep.mcap",
+        size=info.size,
+        location=[
+            {
+                "vtype": "tar",
+                "parent": parent.model_dump(),
+                "offset": info.offset_data,
+                "size": info.size,
+            }
+        ],
+    )
+    mcap._set_stream(catalog, caching_enabled=False)
+    return mcap
+
+
+def test_summary_of_tar_member_over_http_without_range_support(
+    http_server_without_ranges, tmp_path, catalog
+):
+    mcap = tar_member_mcap(tmp_path, catalog, http_server_without_ranges)
+
+    assert mcap.summary().messages == 14
+
+
+@pytest.mark.parametrize("in_tar", [False, True])
+@pytest.mark.parametrize(
+    "options", [{"use_statistics": False}, {"repeat_channels": False}]
+)
+def test_summary_over_http_without_range_support_needs_complete_summary_section(
+    http_server_without_ranges, tmp_path, catalog, options, in_tar
+):
+    if in_tar:
+        mcap = tar_member_mcap(
+            tmp_path, catalog, http_server_without_ranges, mcap_bytes(**options)
+        )
+    else:
+        (tmp_path / "bare.mcap").write_bytes(mcap_bytes(**options))
+        mcap = McapFile(source=http_server_without_ranges, path="bare.mcap")
+        mcap._set_stream(catalog, caching_enabled=False)
+
+    with pytest.raises(FileError, match="no complete summary"):
+        mcap.summary()

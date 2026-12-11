@@ -13,7 +13,6 @@ from dateutil.parser import isoparse
 from fsspec.asyn import sync
 from fsspec.callbacks import DEFAULT_CALLBACK
 from gcsfs.core import GCSFile
-from gcsfs.extended_gcsfs import BucketType
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
@@ -357,11 +356,7 @@ def gcs_stub_url():
 
 
 @pytest.fixture
-def stub_client(request, gcs_stub_url, tmp_path, mocker):
-    mocker.patch(
-        "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_type",
-        AsyncMock(return_value=BucketType.UNKNOWN),
-    )
+def stub_client(request, gcs_stub_url, tmp_path):
     client = GCSClient(
         "b",
         {
