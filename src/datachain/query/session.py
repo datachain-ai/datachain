@@ -248,7 +248,7 @@ class Session:
             if is_script_run():
                 script = os.path.abspath(sys.argv[0])
                 try:
-                    with open(script) as f:
+                    with open(script, encoding="utf-8", errors="replace") as f:
                         query = f.read()
                 except OSError:
                     pass
