@@ -3,6 +3,7 @@ import functools
 import gzip
 import io
 import threading
+from dataclasses import replace
 from datetime import timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -386,6 +387,12 @@ def stub_client(request, gcs_stub_url, tmp_path):
         sync(get_loop(), client.fs._session.close)
 
 
+_LAYOUT_LOOKUP = (
+    "_get_bucket_layout"
+    if hasattr(ExtendedGcsFileSystem, "_get_bucket_layout")
+    else "_get_bucket_type"  # gcsfs < 2026.12.0
+)
+
 _STUB_FILE = File(
     source="gs://b", path="data.txt", version=_VER, etag="e1", size=len(_GZIPPED)
 )
@@ -555,43 +562,47 @@ def test_checked_read_leaves_a_range_of_its_caller_to_the_stream(stub_client):
     assert stub_client.read_checked(_STUB_FILE) is None
 
 
+def _layout(kind):
+    ext = extended_gcsfs
+    if not hasattr(ext, "BucketLayout"):  # gcsfs < 2026.12.0
+        if kind == "rcu":
+            pytest.skip("gcsfs < 2026.12.0 reads Rapid Cache Ultra buckets over HTTP")
+        names = {"zonal": "ZONAL_HIERARCHICAL", "standard": "NON_HIERARCHICAL"}
+        return ext.BucketType[names.get(kind, "UNKNOWN")]
+    std = replace(ext.BucketLayout.UNKNOWN, storage_class=ext.StorageClass.STANDARD)
+    return {
+        "zonal": replace(std, storage_class=ext.StorageClass.RAPID),
+        "rcu": replace(std, caching_tier=ext.CachingTier.RAPID_CACHE_ULTRA),
+        "standard": std,
+    }[kind]
+
+
 @pytest.mark.parametrize(
     "kind,learned,checked",
     [
-        ("NON_HIERARCHICAL", False, True),
-        ("HIERARCHICAL", False, True),
-        ("UNKNOWN", False, True),
-        ("ZONAL_HIERARCHICAL", False, False),
-        ("NON_HIERARCHICAL", True, True),
-        ("ZONAL_HIERARCHICAL", True, False),
+        ("standard", False, True),
+        ("zonal", False, False),
+        ("rcu", False, False),
+        ("standard", True, True),
+        ("zonal", True, False),
     ],
 )
-def test_checked_reads_of_a_bucket_that_is_not_zonal_look_its_type_up_once(
+def test_checked_reads_leave_grpc_buckets_to_gcsfs_and_look_the_layout_up_once(
     stub_client, monkeypatch, mocker, kind, learned, checked
 ):
-    if not hasattr(extended_gcsfs, "BucketType"):
-        pytest.skip("Legacy bucket-type cache")
-    bucket_type = extended_gcsfs.BucketType[kind]
-    lookups = []
-
-    async def get_bucket_type(self, bucket):
-        lookups.append(bucket)
-        await asyncio.sleep(0)
-        return bucket_type
-
-    monkeypatch.setattr(ExtendedGcsFileSystem, "_get_bucket_type", get_bucket_type)
+    layout = _layout(kind)
+    lookup = mocker.patch.object(
+        ExtendedGcsFileSystem, _LAYOUT_LOOKUP, AsyncMock(return_value=layout)
+    )
     monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
-    fs = stub_client.fs
     if learned:
-        fs._storage_layout_cache["b"] = bucket_type
+        stub_client.fs._storage_layout_cache["b"] = layout
     requests = mocker.spy(aiohttp.ClientSession, "_request")
 
     data = [stub_client.read_checked(_STUB_FILE) for _ in range(3)]
 
     assert data == [_GZIPPED if checked else None] * 3
-    assert lookups == ([] if learned else ["b"])
-    kept = vars(fs).get("_datachain_unknown_buckets", {})
-    assert set(kept) == ({"b"} if kind == "UNKNOWN" else set())
+    assert lookup.await_count == (0 if learned else 1)
     assert requests.call_count == (3 if checked else 0)
 
 
@@ -646,40 +657,45 @@ def test_cached_read_does_not_create_the_filesystem(tmp_path, mocker):
     create_fs.assert_not_called()
 
 
-@pytest.mark.skipif(
-    not hasattr(extended_gcsfs, "BucketType"), reason="Legacy bucket-type cache"
-)
-def test_unknown_bucket_type_is_rechecked_after_five_minutes(stub_client, monkeypatch):
+@pytest.fixture
+def legacy_lookup(stub_client, monkeypatch, mocker):
+    if _LAYOUT_LOOKUP != "_get_bucket_type":
+        pytest.skip("gcsfs >= 2026.12.0 keeps an unknown bucket layout itself")
     monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+    return mocker.patch.object(
+        ExtendedGcsFileSystem,
+        _LAYOUT_LOOKUP,
+        AsyncMock(return_value=_layout("unknown")),
+    )
+
+
+def test_unknown_bucket_type_is_rechecked_after_five_minutes(
+    stub_client, monkeypatch, legacy_lookup
+):
     now = [0]
     monkeypatch.setattr("datachain.client.gcs.monotonic", lambda: now[0])
     fs = stub_client.fs
+    reads_over_grpc = functools.partial(sync, fs.loop, stub_client._reads_over_grpc)
 
-    assert not sync(fs.loop, stub_client._is_zonal, "b")
-    assert not sync(fs.loop, stub_client._is_zonal, "b")
-    fs._get_bucket_type.assert_awaited_once()
+    assert stub_client.read_checked(_STUB_FILE) == _GZIPPED
+    assert not reads_over_grpc("b")
+    legacy_lookup.assert_awaited_once()
 
-    fs._get_bucket_type.return_value = extended_gcsfs.BucketType.ZONAL_HIERARCHICAL
+    legacy_lookup.return_value = _layout("zonal")
     now[0] = 301
-    assert sync(fs.loop, stub_client._is_zonal, "b")
-    assert fs._get_bucket_type.await_count == 2
+    assert reads_over_grpc("b")
+    assert reads_over_grpc("b")
+    assert legacy_lookup.await_count == 2
 
 
-@pytest.mark.skipif(
-    not hasattr(extended_gcsfs, "BucketType"), reason="Legacy bucket-type cache"
-)
-def test_failed_bucket_type_lookup_can_be_retried(stub_client, monkeypatch):
-    monkeypatch.setattr(GCSClient, "FS_CLASS", ExtendedGcsFileSystem)
+def test_failed_bucket_type_lookup_can_be_retried(stub_client, legacy_lookup):
+    legacy_lookup.side_effect = [RuntimeError("lookup failed"), _layout("unknown")]
+
     fs = stub_client.fs
-    fs._get_bucket_type.side_effect = [
-        RuntimeError("lookup failed"),
-        extended_gcsfs.BucketType.UNKNOWN,
-    ]
-
     with pytest.raises(RuntimeError, match="lookup failed"):
-        sync(fs.loop, stub_client._is_zonal, "b")
-    assert not sync(fs.loop, stub_client._is_zonal, "b")
-    assert fs._get_bucket_type.await_count == 2
+        sync(fs.loop, stub_client._reads_over_grpc, "b")
+    assert not sync(fs.loop, stub_client._reads_over_grpc, "b")
+    assert legacy_lookup.await_count == 2
 
 
 @pytest.mark.parametrize("version_aware", [False, True])

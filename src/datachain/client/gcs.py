@@ -248,19 +248,20 @@ class GCSClient(RangeListedClient):
             raise FileNotFoundError(file.get_fs_path())
         return int(size)
 
-    async def _is_zonal(self, bucket: str) -> bool:
+    async def _reads_over_grpc(self, bucket: str) -> bool:
         fs = self.fs
-        if not hasattr(fs, "_lookup_bucket_type"):
+        if hasattr(fs, "_uses_grpc_data_path"):  # gcsfs >= 2026.12.0
+            return await fs._uses_grpc_data_path(bucket)
+        if not hasattr(fs, "_is_zonal_bucket"):
             return False
-        if (bucket_type := fs._storage_layout_cache.get(bucket)) is None:
-            # gcsfs looks an UNKNOWN bucket type up on every call; keep it 5 minutes
-            unknown = vars(fs).setdefault("_datachain_unknown_buckets", {})
-            if monotonic() < unknown.get(bucket, 0):
-                return False
-            bucket_type = await fs._lookup_bucket_type(bucket)
-            if bucket not in fs._storage_layout_cache:
-                unknown[bucket] = monotonic() + 300
-        return bucket_type.name == "ZONAL_HIERARCHICAL"
+        # gcsfs < 2026.12.0 looks an unknown bucket type up on every call; keep 5 min
+        unknown = vars(fs).setdefault("_datachain_unknown_buckets", {})
+        if monotonic() < unknown.get(bucket, 0):
+            return False
+        zonal = await fs._is_zonal_bucket(bucket)
+        if bucket not in fs._storage_layout_cache:
+            unknown[bucket] = monotonic() + 300
+        return zonal
 
     async def _read_checked(self, file: File, length: int) -> bytes | None:
         size = length if 0 < length < file.size else file.size
@@ -281,8 +282,8 @@ class GCSClient(RangeListedClient):
         url = fs.url(path)
         if pinned and not url.endswith(f"&generation={file.version}"):
             return None  # gcsfs takes it for a part of the name
-        if await self._is_zonal(fs.split_path(path)[0]):
-            return None  # gcsfs reads zonal buckets over gRPC
+        if await self._reads_over_grpc(fs.split_path(path)[0]):
+            return None  # for the gRPC reads of gcsfs (zonal, Rapid Cache Ultra)
 
         async def fetch(start: int, end: int | None) -> bytes | None:
             headers = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}
