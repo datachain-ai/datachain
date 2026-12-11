@@ -316,6 +316,11 @@ def _process_batch(
             stacklevel=2,
         )
 
+    if conn.dialect.driver == "psycopg":
+        # psycopg 3 reports -1 for executemany unless SQLAlchemy keeps the count; with
+        # psycopg2, SQLAlchemy 2.0.28-2.0.46 would count rows skipped by ON CONFLICT
+        insert_stmt = insert_stmt.execution_options(preserve_rowcount=True)
+
     result = conn.execute(insert_stmt, rows_to_insert)
     return result.rowcount
 
