@@ -1,5 +1,7 @@
 import json
 import os
+import threading
+import weakref
 from datetime import datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
@@ -30,11 +32,68 @@ if TYPE_CHECKING:
 GCSFileSystem.set_session = GCSFileSystem._set_session
 
 _ADC_FAILURES: dict[str, float] = {}
+_ADC_STATE_LOCK = threading.Lock()
+_ADC_KEY_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+# Partition fsspec's instance cache when credential environment changes.
+class _GCSFileSystem(GCSFileSystem):
+    def __init__(self, *args, credential_token=None, **kwargs):
+        super().__init__(*args, **kwargs)
+
+
+def _adc_key_lock(key: str) -> threading.Lock:
+    with _ADC_STATE_LOCK:
+        lock = _ADC_KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ADC_KEY_LOCKS[key] = lock
+        return lock
+
+
+def _adc_failed_recently(key: str) -> bool:
+    with _ADC_STATE_LOCK:
+        return monotonic() < _ADC_FAILURES.get(key, 0)
+
+
+def _record_adc_failure(key: str) -> None:
+    with _ADC_STATE_LOCK:
+        if key not in _ADC_FAILURES and len(_ADC_FAILURES) >= 16:
+            _ADC_FAILURES.pop(next(iter(_ADC_FAILURES)), None)
+        _ADC_FAILURES[key] = monotonic() + 60
+
+
+def _clear_adc_failure(key: str) -> None:
+    with _ADC_STATE_LOCK:
+        _ADC_FAILURES.pop(key, None)
+
+
+def _credential_key(kwargs: dict[str, Any]) -> str:
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.startswith(("GOOGLE_", "GCE_", "CLOUDSDK_"))
+        or name in {"HOME", "APPDATA", "NO_GCE_CHECK", "DATACHAIN_GCP_CREDENTIALS"}
+    }
+    gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    stamp = None
+    if gac:
+        try:
+            st = os.stat(gac)
+        except OSError:
+            stamp = None
+        else:
+            stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    return tokenize(kwargs.get("project"), kwargs.get("access"), env, stamp)
 
 
 def _evict_fs(fs: GCSFileSystem) -> None:
-    if fs._cache.get(fs._fs_token_) is fs:
-        fs._cache.pop(fs._fs_token_, None)
+    cls = type(fs)
+    with cls._instantiation_lock:
+        if cls._cache.get(fs._fs_token_) is fs:
+            cls._cache.pop(fs._fs_token_, None)
 
 
 def _gcsfs_splits(fs: GCSFileSystem, size: int) -> bool:
@@ -58,7 +117,7 @@ _CONDITIONS = {
 
 
 class GCSClient(RangeListedClient):
-    FS_CLASS = GCSFileSystem
+    FS_CLASS = _GCSFileSystem
     PREFIX = "gs://"
     LISTS_LEVELS = True
     protocol = "gs"
@@ -111,51 +170,54 @@ class GCSClient(RangeListedClient):
         }
 
         credential = kwargs.get("token")
-        key = tokenize(
-            kwargs.get("project"),
-            kwargs.get("access"),
-            {
-                name: value
-                for name, value in os.environ.items()
-                if name.startswith(("GOOGLE_", "GCE_", "CLOUDSDK_"))
-                or name in {"HOME", "APPDATA", "NO_GCE_CHECK"}
-            },
-        )
+        key = _credential_key(kwargs)
         if credential is None:
-            error: GoogleAuthError | ValueError | None = None
-            # ADC already discovers GCE credentials; gcsfs's cloud fallback repeats it.
-            for method in ("google_default", "cache"):
-                if (
-                    method == "google_default"
-                    and anon is not False
-                    and monotonic() < _ADC_FAILURES.get(key, 0)
-                ):
-                    continue
-                try:
-                    fs = super().create_fs(**kwargs | {"token": method})
-                except (GoogleAuthError, ValueError) as exc:
-                    if method == "google_default" and isinstance(
-                        exc, DefaultCredentialsError
+            with _adc_key_lock(key):
+                error: GoogleAuthError | ValueError | None = None
+                # ADC already discovers GCE credentials; gcsfs's cloud fallback
+                # repeats it.
+                for method in ("google_default", "cache"):
+                    if (
+                        method == "google_default"
+                        and anon is not False
+                        and _adc_failed_recently(key)
                     ):
-                        if len(_ADC_FAILURES) >= 16:
-                            _ADC_FAILURES.pop(next(iter(_ADC_FAILURES)), None)
-                        _ADC_FAILURES[key] = monotonic() + 60
-                    error = error or exc
-                    continue
-                if fs.credentials.credentials is not None:
-                    if method == "google_default":
-                        _ADC_FAILURES.pop(key, None)
-                    return cast("GCSFileSystem", fs)
-                _evict_fs(fs)
-            if anon is False:
-                raise error or DefaultCredentialsError("No GCS credentials found")
+                        continue
+                    try:
+                        fs = super().create_fs(
+                            **kwargs | {"token": method, "credential_token": key}
+                        )
+                    except (GoogleAuthError, ValueError) as exc:
+                        if method == "google_default" and isinstance(
+                            exc, DefaultCredentialsError
+                        ):
+                            _record_adc_failure(key)
+                        error = error or exc
+                        continue
+                    if fs.credentials.credentials is not None:
+                        if method == "google_default":
+                            _clear_adc_failure(key)
+                        return cast("GCSFileSystem", fs)
+                    _evict_fs(fs)
+                if anon is False:
+                    raise error or DefaultCredentialsError("No GCS credentials found")
             kwargs["token"] = "anon"  # noqa: S105
+        elif credential in ("google_default", "cache", "cloud"):
+            kwargs["credential_token"] = key
+
+        if credential == "google_default":
+            with _adc_key_lock(key):
+                fs = super().create_fs(**kwargs)
+                if anon is False and fs.credentials.credentials is None:
+                    _evict_fs(fs)
+                    raise DefaultCredentialsError("No GCS credentials found")
+                _clear_adc_failure(key)
+                return cast("GCSFileSystem", fs)
+
         fs = super().create_fs(**kwargs)
         if anon is False and fs.credentials.credentials is None:
             _evict_fs(fs)
             raise DefaultCredentialsError("No GCS credentials found")
-        if credential == "google_default":
-            _ADC_FAILURES.pop(key, None)
         return cast("GCSFileSystem", fs)
 
     @classmethod

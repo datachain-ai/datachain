@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from datetime import datetime
@@ -18,8 +19,9 @@ from botocore.exceptions import ClientError, NoCredentialsError
 from botocore.model import Shape
 from botocore.session import Session
 from botocore.utils import parse_timestamp
-from fsspec.asyn import sync_wrapper
+from fsspec.asyn import mirror_sync_methods, sync_wrapper
 from fsspec.config import apply_config
+from fsspec.spec import _Cached
 from fsspec.utils import tokenize
 from s3fs import S3FileSystem
 from s3fs.core import _coalesce_version_id, _error_wrapper, version_id_kw
@@ -376,13 +378,72 @@ class _ListingSession(AioSession):
         self.register("before-parameter-build", _no_checksum_mode)
 
 
-class _S3FileSystem(S3FileSystem):
+class _S3Cached(_Cached):
+    """Apply and normalize fsspec S3 config once before caching and storing options."""
+
+    def __call__(self, *args, **kwargs):
+        kwargs = ClientS3._apply_s3_config(kwargs)
+        extra_tokens = tuple(
+            getattr(self, attr, None) for attr in self._extra_tokenize_attributes
+        )
+        strip_tokenize_options = {
+            k: kwargs.pop(k) for k in self._strip_tokenize_options if k in kwargs
+        }
+        pid = os.getpid()
+
+        if getattr(self, "async_impl", False) and not kwargs.get("asynchronous", False):
+            token = tokenize(self, pid, *args, *extra_tokens, **kwargs)
+        else:
+            token = tokenize(
+                self, pid, threading.get_ident(), *args, *extra_tokens, **kwargs
+            )
+        skip = kwargs.pop("skip_instance_cache", False)
+
+        if pid != self._pid:
+            with self._instantiation_lock:
+                if pid != self._pid:
+                    self._cache.clear()
+                    self._pid = pid
+
+        if not skip and self.cachable:
+            inst = self._check_instance_cache(token)
+            if inst is not None:
+                return inst
+
+            with self._instantiation_lock:
+                inst = self._check_instance_cache(token)
+                if inst is not None:
+                    return inst
+
+        obj = type.__call__(self, *args, **kwargs, **strip_tokenize_options)
+        obj._fs_token_ = token
+        obj.storage_args = args
+        obj.storage_options = kwargs
+        if obj.async_impl and obj.mirror_sync_methods:
+            mirror_sync_methods(obj)
+
+        if self.cachable and not skip:
+            with self._instantiation_lock:
+                inst = self._check_instance_cache(token)
+                if inst is not None:
+                    return inst
+
+                self._latest = token
+                self._cache[token] = obj
+        return obj
+
+
+class _ProbeS3FileSystem(S3FileSystem, metaclass=_S3Cached):
+    """S3FileSystem with normalized config and default retry settings for probes."""
+
+
+class _S3FileSystem(S3FileSystem, metaclass=_S3Cached):
     """Every session it makes parses listings with ``_ListingParser``."""
 
     def __init__(self, *args, credential_token=None, **kwargs):
         # The token partitions fsspec's instance cache when provider inputs change.
         self._credential_retry_at = 0.0
-        super().__init__(*args, **ClientS3._normalize_s3_kwargs(kwargs))
+        super().__init__(*args, **kwargs)
 
     async def set_session(self, refresh=False, kwargs={}):  # noqa: B006
         mine = isinstance(self.session, _ListingSession)
@@ -476,27 +537,79 @@ class ClientS3(RangeListedClient):
     READS_CHECKED = True
     _declined_pages = 0  # pages in a row the patterns declined before reading one
 
+    @classmethod
+    def _apply_config(cls, client_config: dict[str, Any]) -> dict[str, Any]:
+        return cls._apply_s3_config(client_config)
+
+    @classmethod
+    def has_explicit_credentials(cls, client_config: dict | None) -> bool:
+        return client_config is not None and _has_explicit_credentials(client_config)
+
     @staticmethod
     def _normalize_s3_kwargs(kwargs: dict) -> dict:
         if "aws_endpoint_url" in kwargs:
-            kwargs["client_kwargs"] = {
-                "endpoint_url": kwargs.pop("aws_endpoint_url")
-            } | (kwargs.get("client_kwargs") or {})
+            endpoint_url = kwargs.pop("aws_endpoint_url")
+            if endpoint_url is not None and kwargs.get("endpoint_url") is None:
+                client_kwargs = dict(kwargs.get("client_kwargs") or {})
+                if client_kwargs.get("endpoint_url") is None:
+                    client_kwargs["endpoint_url"] = endpoint_url
+                    kwargs["client_kwargs"] = client_kwargs
         for alias, name in ClientS3._KEY_ALIASES:
             if alias in kwargs:
                 value = kwargs.pop(alias)
                 if value is not None and kwargs.get(name) is None:
                     kwargs[name] = value
         if "region_name" in kwargs:
-            kwargs["config_kwargs"] = {"region_name": kwargs.pop("region_name")} | (
-                kwargs.get("config_kwargs") or {}
-            )
+            region_name = kwargs.pop("region_name")
+            if region_name is not None:
+                config_kwargs = dict(kwargs.get("config_kwargs") or {})
+                if config_kwargs.get("region_name") is None:
+                    config_kwargs["region_name"] = region_name
+                    kwargs["config_kwargs"] = config_kwargs
         return kwargs
 
     @classmethod
     def _apply_s3_config(cls, kwargs: dict) -> dict:
         defaults = cls._normalize_s3_kwargs(apply_config(cls.FS_CLASS, {}))
-        return defaults | cls._normalize_s3_kwargs(kwargs)
+        explicit = cls._normalize_s3_kwargs(dict(kwargs))
+        merged = defaults | explicit
+
+        for nested in ("client_kwargs", "config_kwargs"):
+            default_nested = defaults.get(nested)
+            explicit_nested = explicit.get(nested)
+            if isinstance(default_nested, dict) and isinstance(explicit_nested, dict):
+                merged[nested] = default_nested | explicit_nested
+            elif isinstance(default_nested, dict) and explicit_nested is None:
+                merged[nested] = dict(default_nested)
+            elif isinstance(explicit_nested, dict):
+                merged[nested] = dict(explicit_nested)
+
+        for first, second in (("key", "username"), ("secret", "password")):
+            if first in explicit and second not in explicit:
+                merged.pop(second, None)
+            elif second in explicit and first not in explicit:
+                merged.pop(first, None)
+
+        explicit_client = explicit.get("client_kwargs") or {}
+        if "endpoint_url" in explicit and "endpoint_url" not in explicit_client:
+            if isinstance(merged.get("client_kwargs"), dict):
+                merged["client_kwargs"].pop("endpoint_url", None)
+        elif "endpoint_url" in explicit_client and "endpoint_url" not in explicit:
+            merged.pop("endpoint_url", None)
+
+        for top_keys, client_key in (
+            (("key", "username"), "aws_access_key_id"),
+            (("secret", "password"), "aws_secret_access_key"),
+            (("token",), "aws_session_token"),
+        ):
+            if (
+                any(k in explicit for k in top_keys)
+                and client_key not in explicit_client
+                and isinstance(merged.get("client_kwargs"), dict)
+            ):
+                merged["client_kwargs"].pop(client_key, None)
+
+        return merged
 
     @classmethod
     def create_fs(cls, **kwargs) -> S3FileSystem:
@@ -533,23 +646,33 @@ class ClientS3(RangeListedClient):
             exists=False, access="denied", error=f"S3 bucket '{name}' not found"
         )
         strip = (cls.CREDENTIAL_KEYS - {"profile"}) | {"anon"}
-        anon_kwargs = cls._normalize_s3_kwargs(
-            {k: v for k, v in kwargs.items() if k not in strip}
-        )
-        anon_kwargs["anon"] = True
-        status, region = _head_bucket(_S3FileSystem(**anon_kwargs), name)
+        anon_kwargs = {k: v for k, v in kwargs.items() if k not in strip}
+        anon_kwargs |= {"anon": True, "key": None, "secret": None, "token": None}
+        if isinstance(anon_kwargs.get("client_kwargs"), dict):
+            anon_kwargs["client_kwargs"] = {
+                k: v
+                for k, v in anon_kwargs["client_kwargs"].items()
+                if k
+                not in (
+                    "aws_access_key_id",
+                    "aws_secret_access_key",
+                    "aws_session_token",
+                )
+            }
+        status, region = _head_bucket(_ProbeS3FileSystem(**anon_kwargs), name)
         if status == 200:
             return BucketStatus(exists=True, access="anonymous")
         if status == 404:
             return not_found
 
-        auth_kwargs = cls._normalize_s3_kwargs(kwargs | {"anon": False})
+        auth_kwargs = dict(kwargs)
+        auth_kwargs["anon"] = False
         if region:
             auth_kwargs["config_kwargs"] = {"region_name": region} | (
                 auth_kwargs.get("config_kwargs") or {}
             )
         try:
-            status, _ = _head_bucket(_S3FileSystem(**auth_kwargs), name)
+            status, _ = _head_bucket(_ProbeS3FileSystem(**auth_kwargs), name)
         except NoCredentialsError:
             status = 403
         if status == 200:

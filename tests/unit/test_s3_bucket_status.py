@@ -4,7 +4,7 @@ import pytest
 from botocore.exceptions import ReadTimeoutError
 from s3fs import S3FileSystem
 
-from datachain.client.s3 import ClientS3, _head_bucket
+from datachain.client.s3 import ClientS3, _head_bucket, _ListingSession
 
 
 def test_normalize_s3_kwargs_secret_and_token():
@@ -12,7 +12,7 @@ def test_normalize_s3_kwargs_secret_and_token():
     assert result == {"secret": "s", "token": "t"}
 
 
-@patch("datachain.client.s3._S3FileSystem")
+@patch("datachain.client.s3._ProbeS3FileSystem")
 @patch(
     "datachain.client.s3._head_bucket", side_effect=[(403, "eu-west-3"), (200, None)]
 )
@@ -52,7 +52,7 @@ def test_head_bucket_retries_transient_errors(mocker):
 
 
 @patch("datachain.client.s3._head_bucket", side_effect=[(403, None), (200, None)])
-@patch("datachain.client.s3._S3FileSystem")
+@patch("datachain.client.s3._ProbeS3FileSystem")
 @pytest.mark.parametrize("config_region", [None, "eu-west-1"])
 def test_s3_bucket_status_takes_region_name(fs_cls, head, config_region):
     config = {} if config_region is None else {"region_name": config_region}
@@ -63,3 +63,29 @@ def test_s3_bucket_status_takes_region_name(fs_cls, head, config_region):
             config_region or "us-west-2"
         )
     assert config == ({} if config_region is None else {"region_name": config_region})
+
+
+def test_s3_bucket_status_probes_do_not_use_listing_retry_config(monkeypatch):
+    probed = []
+
+    def head(fs, name):
+        fs.connect()
+        probed.append(
+            (
+                fs.anon,
+                isinstance(fs.session, _ListingSession),
+                fs.session.get_config_variable("max_attempts"),
+                fs.session.get_config_variable("retry_mode"),
+            )
+        )
+        return (403, None) if fs.anon else (200, None)
+
+    monkeypatch.setattr("datachain.client.s3._head_bucket", head)
+    status = ClientS3.bucket_status("b", key="k", secret="s")  # noqa: S106
+
+    assert status.access == "authenticated"
+    assert len(probed) == 2
+    for _anon, is_listing, max_attempts, retry_mode in probed:
+        assert not is_listing
+        assert max_attempts != 11
+        assert retry_mode != "adaptive"

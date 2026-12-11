@@ -1,7 +1,5 @@
 from collections.abc import Sequence
 
-from fsspec.config import apply_config
-
 from datachain.client import Client
 from datachain.query.session import Session
 
@@ -14,7 +12,7 @@ def _backends_have_auth_config(uris, client_config: dict | None) -> bool:
         except NotImplementedError:
             return True
     for client in seen:
-        config = apply_config(client.FS_CLASS, client_config or {})
+        config = client._apply_config(client_config or {})
         if config.get("anon") is not None or client.has_explicit_credentials(config):
             return True
     return False

@@ -994,3 +994,154 @@ def test_read_of_a_weak_listed_etag_is_left_to_gcsfs(stub_file, monkeypatch):
 
     assert file._catalog.get_client(file.source).read_checked(file, 2) is None
     assert file.read_bytes(2) == _GZIPPED[:2]
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+@pytest.mark.parametrize(
+    "env_var",
+    [
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
+        "DATACHAIN_GCP_CREDENTIALS",
+    ],
+)
+def test_gcs_instance_cache_partitions_by_credential_env(
+    monkeypatch, mocker, tmp_path, env_var
+):
+    from datachain.client.gcs import _GCSFileSystem
+
+    monkeypatch.setattr(_GCSFileSystem, "_cache", {})
+    cred_a = Credentials("cred-a")
+    cred_b = Credentials("cred-b")
+
+    if env_var == "DATACHAIN_GCP_CREDENTIALS":
+        import json
+
+        monkeypatch.setenv(env_var, json.dumps({"client_email": "a@example.com"}))
+        mocker.patch(
+            "gcsfs.credentials.GoogleCredentials._dict_to_credentials",
+            side_effect=lambda token: (
+                cred_a if token["client_email"] == "a@example.com" else cred_b
+            ),
+        )
+        fs_a = GCSClient.create_fs()
+        monkeypatch.setenv(env_var, json.dumps({"client_email": "b@example.com"}))
+        fs_b = GCSClient.create_fs()
+    else:
+        path_a = str(tmp_path / "a")
+        path_b = str(tmp_path / "b")
+        mocker.patch(
+            "google.auth.default",
+            side_effect=[(cred_a, "proj"), (cred_b, "proj")],
+        )
+        monkeypatch.setenv(env_var, path_a)
+        fs_a = GCSClient.create_fs()
+        monkeypatch.setenv(env_var, path_b)
+        fs_b = GCSClient.create_fs()
+
+    assert fs_a is not fs_b
+    assert fs_a.credentials.credentials is cred_a
+    assert fs_b.credentials.credentials is cred_b
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_concurrent_gcs_create_fs_serializes_adc_discovery_per_key(
+    monkeypatch, mocker, succeeds
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from datachain.client.gcs import _GCSFileSystem
+
+    monkeypatch.setattr(_GCSFileSystem, "_cache", {})
+    token = Credentials("shared")
+    calls = 0
+    started = threading.Event()
+
+    def fake_default(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        threading.Event().wait(0.05)
+        if succeeds:
+            return token, "proj"
+        raise DefaultCredentialsError("No ADC")
+
+    mocker.patch("google.auth.default", side_effect=fake_default)
+    barrier = threading.Barrier(6)
+
+    def worker():
+        barrier.wait()
+        return GCSClient.create_fs()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: worker(), range(6)))
+
+    assert calls == 1
+    if succeeds:
+        assert all(fs is results[0] for fs in results)
+        assert results[0].credentials.credentials is token
+    else:
+        assert all(fs.credentials.token == "anon" for fs in results)  # noqa: S105
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_concurrent_gcs_create_fs_does_not_block_unrelated_projects(
+    monkeypatch, mocker
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from datachain.client.gcs import _GCSFileSystem
+
+    monkeypatch.setattr(_GCSFileSystem, "_cache", {})
+    both_entered = threading.Barrier(2, timeout=5)
+
+    def fake_default(*args, **kwargs):
+        both_entered.wait()
+        return Credentials("ok"), "proj"
+
+    mocker.patch("google.auth.default", side_effect=fake_default)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(GCSClient.create_fs, project="proj-a")
+        f2 = pool.submit(GCSClient.create_fs, project="proj-b")
+        fs1, fs2 = f1.result(), f2.result()
+
+    assert fs1 is not fs2
+    assert fs1.project == "proj-a"
+    assert fs2.project == "proj-b"
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_evict_fs_uses_instantiation_lock_and_evicts_only_matching_instance(
+    monkeypatch,
+):
+    from datachain.client.gcs import _evict_fs, _GCSFileSystem
+
+    class _TrackingLock:
+        def __init__(self):
+            self.entries = 0
+
+        def __enter__(self):
+            self.entries += 1
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    tracking_lock = _TrackingLock()
+    monkeypatch.setattr(_GCSFileSystem, "_cache", {})
+    monkeypatch.setattr(_GCSFileSystem, "_instantiation_lock", tracking_lock)
+
+    fs1 = _GCSFileSystem(token="anon", skip_instance_cache=True)  # noqa: S106
+    fs2 = _GCSFileSystem(token="anon", skip_instance_cache=True)  # noqa: S106
+    token = fs1._fs_token_
+    _GCSFileSystem._cache[token] = fs2
+
+    _evict_fs(fs1)
+    assert tracking_lock.entries == 1
+    assert _GCSFileSystem._cache.get(token) is fs2
+
+    _evict_fs(fs2)
+    assert tracking_lock.entries == 2
+    assert token not in _GCSFileSystem._cache

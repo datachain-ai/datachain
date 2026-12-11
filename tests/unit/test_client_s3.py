@@ -1281,3 +1281,190 @@ def test_checked_read_retried_by_s3fs_asks_for_no_checksum_again(s3_answers):
         s3_answers["client"].read_checked(file)
     assert len(s3_answers["requests"]) == 2
     assert all("x-amz-checksum-mode" not in r for r in s3_answers["requests"])
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"aws_endpoint_url": "http://configured", "client_kwargs": {"verify": False}},
+        {"client_kwargs": {"endpoint_url": "http://configured", "verify": False}},
+    ],
+)
+def test_explicit_endpoint_url_reconciles_with_configured_endpoint_and_keeps_siblings(
+    monkeypatch, configured
+):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "s3", configured)
+    fs = ClientS3.create_fs(
+        endpoint_url="http://explicit", anon=True, skip_instance_cache=True
+    )
+    fs.connect()
+
+    assert fs.endpoint_url == "http://explicit"
+    assert fs.client_kwargs == {"verify": False}
+    assert fs.s3._endpoint.host == "http://explicit"
+
+
+def test_alias_overrides_deep_merge_nested_kwargs_and_ignore_none(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "client_kwargs": {"endpoint_url": "http://configured", "verify": False},
+            "config_kwargs": {"region_name": "us-west-2", "connect_timeout": 30},
+        },
+    )
+
+    fs = ClientS3.create_fs(
+        aws_endpoint_url="http://explicit",
+        region_name="eu-central-1",
+        anon=True,
+        skip_instance_cache=True,
+    )
+    assert fs.client_kwargs == {"endpoint_url": "http://explicit", "verify": False}
+    assert fs.config_kwargs["region_name"] == "eu-central-1"
+    assert fs.config_kwargs["connect_timeout"] == 30
+
+    fs_none = ClientS3.create_fs(
+        aws_endpoint_url=None,
+        region_name=None,
+        anon=True,
+        skip_instance_cache=True,
+    )
+    assert fs_none.client_kwargs == {
+        "endpoint_url": "http://configured",
+        "verify": False,
+    }
+    assert fs_none.config_kwargs["region_name"] == "us-west-2"
+    assert fs_none.config_kwargs["connect_timeout"] == 30
+
+
+def test_overridden_configured_alias_secrets_do_not_leak_in_serialization(monkeypatch):
+    from fsspec.config import conf
+    from fsspec.spec import AbstractFileSystem
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "aws_access_key_id": "conf-secret-key-id",
+            "aws_secret_access_key": "conf-secret-access-key",
+            "aws_session_token": "conf-secret-session-token",
+        },
+    )
+
+    fs = ClientS3.create_fs(
+        key="explicit-key",
+        secret="explicit-secret",  # noqa: S106
+        token="explicit-token",  # noqa: S106
+        anon=False,
+        skip_instance_cache=True,
+    )
+    raw_pickle = pickle.dumps(fs)
+    raw_json = fs.to_json()
+
+    for secret in (
+        "conf-secret-key-id",
+        "conf-secret-access-key",
+        "conf-secret-session-token",
+    ):
+        assert secret not in str(fs.storage_options)
+        assert secret.encode() not in raw_pickle
+        assert secret not in raw_json
+
+    for alias in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token"):
+        assert alias not in fs.storage_options
+
+    restored = pickle.loads(raw_pickle)  # noqa: S301
+    assert (restored.key, restored.secret, restored.token) == (
+        "explicit-key",
+        "explicit-secret",
+        "explicit-token",
+    )
+    from_json = AbstractFileSystem.from_json(raw_json)
+    assert (from_json.key, from_json.secret, from_json.token) == (
+        "explicit-key",
+        "explicit-secret",
+        "explicit-token",
+    )
+
+
+def test_explicit_key_none_does_not_resurrect_configured_alias(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "aws_access_key_id": "conf-key",
+            "aws_secret_access_key": "conf-secret",
+        },
+    )
+
+    fs = ClientS3.create_fs(key=None, secret=None, anon=True, skip_instance_cache=True)
+    assert fs.key is None
+    assert fs.secret is None
+    assert "aws_access_key_id" not in fs.storage_options
+    assert "conf-key" not in str(fs.storage_options)
+
+
+def test_explicit_username_password_override_configured_boto3_aliases(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "aws_access_key_id": "conf-key",
+            "aws_secret_access_key": "conf-secret",
+        },
+    )
+
+    fs = ClientS3.create_fs(
+        username="explicit-user",
+        password="explicit-password",  # noqa: S106
+        anon=False,
+        skip_instance_cache=True,
+    )
+    fs.connect()
+    creds = fs.s3._request_signer._credentials
+    assert (creds.access_key, creds.secret_key) == (
+        "explicit-user",
+        "explicit-password",
+    )
+    assert "conf-key" not in str(fs.storage_options)
+    assert "conf-secret" not in str(fs.storage_options)
+    assert b"conf-secret" not in pickle.dumps(fs)
+
+
+@pytest.mark.parametrize(
+    "client_kwargs",
+    [
+        {"aws_access_key_id": "k"},
+        {"aws_secret_access_key": "s"},
+        {"aws_session_token": "t"},
+    ],
+)
+def test_has_explicit_credentials_detects_client_kwargs_and_skips_auto_anon(
+    monkeypatch, client_kwargs
+):
+    from datachain.lib.storage_config import client_configs
+
+    cfg = {"client_kwargs": client_kwargs}
+    assert ClientS3.has_explicit_credentials(cfg)
+
+    probe = MagicMock(side_effect=AssertionError("Should not probe bucket_status"))
+    monkeypatch.setattr(ClientS3, "bucket_status", probe)
+    session_cfg, list_cfg = client_configs(
+        ["s3://public-bucket/file.txt"],
+        session=None,
+        anon=None,
+        client_config=cfg,
+        versions=False,
+    )
+    assert session_cfg.get("anon") is None
+    assert list_cfg.get("anon") is None
+    probe.assert_not_called()

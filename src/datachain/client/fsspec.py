@@ -25,6 +25,7 @@ from dvc_objects.fs.system import reflink
 from fsspec import Callback
 from fsspec.asyn import get_loop, sync
 from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.config import apply_config
 from fsspec.spec import AbstractBufferedFile
 
 from datachain.cache import Cache
@@ -143,6 +144,10 @@ class Client(ABC):
     # Set by a listing writer: what a listing child makes of a page's rows before
     # sending them, a picklable function. The parent's own pages stay rows.
     encode_page: Callable[[list], Any] | None = None
+
+    @classmethod
+    def _apply_config(cls, client_config: dict[str, Any]) -> dict[str, Any]:
+        return apply_config(cls.FS_CLASS, client_config)
 
     @classmethod
     def has_explicit_credentials(cls, client_config: dict | None) -> bool:
