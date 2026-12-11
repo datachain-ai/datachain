@@ -427,9 +427,7 @@ def test_merge_ignores_unmodeled_column_in_saved_dataset(test_session):
     left = dc.read_values(id=[1], payload=["x"], session=test_session)
     left._query.save("old", feature_schema={"id": "int"})
     right = dc.read_dataset("old", session=test_session)
-    assert left.merge(right, "id").to_list("id", "payload", "right_id") == [
-        (1, "x", 1)
-    ]
+    assert left.merge(right, "id").to_list("id", "payload", "right_id") == [(1, "x", 1)]
 
 
 def test_merge_rename_collides_with_existing_column_matches_schema(test_session):
