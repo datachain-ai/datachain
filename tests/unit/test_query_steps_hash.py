@@ -1,6 +1,7 @@
 import hashlib
 import math
 
+import attrs
 import pytest
 import sqlalchemy as sa
 from pydantic import BaseModel
@@ -267,6 +268,16 @@ def test_join_hash(test_session, numbers_dataset):
 
     assert h1 == _join("id", True, False, "{name}_right")
     assert len({h1, h2, h3}) == 3
+
+
+def test_join_hash_includes_exact_right_renames(test_session):
+    query = dc.read_values(id=[1], session=test_session)._query
+    join = query.join(query, "id").steps[-1]
+    assert isinstance(join, SQLJoin)
+    plans = [None, (), (("id", "id"),), (("id", "right_id"),)]
+    assert len({attrs.evolve(join, right_renames=p).hash() for p in plans}) == len(
+        plans
+    )
 
 
 def test_group_by_hash():

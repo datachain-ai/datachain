@@ -72,6 +72,13 @@ class FileSlice(io.BufferedIOBase):
         self.size = size
         self.position = 0
         self.name = name
+        self._read_from = False  # whether a read reached the file object
+
+    def _no_bytes(self) -> bytes:
+        if not self._read_from:
+            self.fileobj.read(0)  # for a file object that checks its file on reads
+            self._read_from = True
+        return b""
 
     def readable(self):
         return True
@@ -105,9 +112,10 @@ class FileSlice(io.BufferedIOBase):
         left = self.size - self.position
         n = left if size is None or size < 0 else min(size, left)
         if n <= 0:
-            return b""
+            return self._no_bytes()
         self.fileobj.seek(self.offset + self.position)
         data = self.fileobj.read(n)
+        self._read_from = True
         if len(data) != n:
             raise RuntimeError("unexpected end of data")
         self.position += n
@@ -117,10 +125,11 @@ class FileSlice(io.BufferedIOBase):
         size = io.DEFAULT_BUFFER_SIZE if size is None or size < 0 else size
         n = min(size, self.size - self.position)
         if n <= 0:
-            return b""
+            return self._no_bytes()
         self.fileobj.seek(self.offset + self.position)
         read = getattr(self.fileobj, "read1", self.fileobj.read)
         data = read(n)
+        self._read_from = True
         if not data:
             raise RuntimeError("unexpected end of data")
         self.position += len(data)

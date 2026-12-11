@@ -12,6 +12,7 @@ from .datasets import (
 )
 from .hf import read_hf
 from .json import read_json
+from .lance import read_lance
 from .lerobot import read_lerobot
 from .listings import listings
 from .mcap import read_mcap
@@ -19,7 +20,14 @@ from .pandas import read_pandas
 from .parquet import read_parquet
 from .records import read_records
 from .storage import Listing, list_storage, read_storage
-from .utils import DatasetMergeError, DatasetPrepareError, Sys, is_local, is_studio
+from .utils import (
+    DatasetMergeError,
+    DatasetPrepareError,
+    Sys,
+    is_local,
+    is_studio,
+    skip_execution,
+)
 from .values import read_values
 from .webdataset import read_webdataset
 from .zarr import read_zarr
@@ -47,6 +55,7 @@ __all__ = [
     "read_dataset",
     "read_hf",
     "read_json",
+    "read_lance",
     "read_lerobot",
     "read_mcap",
     "read_pandas",
@@ -56,4 +65,5 @@ __all__ = [
     "read_values",
     "read_webdataset",
     "read_zarr",
+    "skip_execution",
 ]

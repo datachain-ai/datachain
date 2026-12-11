@@ -38,6 +38,18 @@ class NullableDeltaKey(DataModel):
     a: int | None = None
 
 
+def test_delta_replay_preserves_duplicate_added_rows(test_session):
+    def replay():
+        return dc.read_dataset(
+            "source", delta=True, delta_on="key", session=test_session
+        ).save("derived")
+
+    dc.read_values(key=[0], session=test_session).save("source")
+    replay()
+    dc.read_values(key=[0, 1, 1], session=test_session).save("source")
+    assert replay().order_by("key").to_values("key") == [0, 1, 1]
+
+
 def test_delta_update_with_missing_and_empty_model_keys_matches_full_recompute(
     test_session,
 ):

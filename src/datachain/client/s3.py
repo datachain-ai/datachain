@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from datetime import datetime
 from time import monotonic
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from urllib.parse import unquote_plus
 from xml.etree.ElementTree import Element, ParseError, fromstring
 
@@ -21,6 +21,7 @@ from botocore.utils import parse_timestamp
 from fsspec.asyn import sync_wrapper
 from fsspec.utils import tokenize
 from s3fs import S3FileSystem
+from s3fs.core import _coalesce_version_id, _error_wrapper, version_id_kw
 
 from datachain.lib.file import File, FileRow, as_file_row
 
@@ -28,6 +29,8 @@ from .fsspec import BucketStatus, RangeListedClient
 from .ranges import PROCESS_LIST_WORKERS, Keep, Page
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from datachain.client.writeconfig import WriteConfig
 
 logger = logging.getLogger("datachain")
@@ -270,6 +273,12 @@ def _split_page(body: bytes, versions: bool) -> tuple[list[Element], str, list] 
 
 # While ClientS3._list_page waits for a page, the source its rows are listed from
 _ROWS_OF: ContextVar[str | None] = ContextVar("_ROWS_OF", default=None)
+# The object whose GetObject asks for no checksum of its response while it is set:
+# botocore can't parse an error response that carries the checksum headers it
+# was asked for
+_NO_CHECKSUM: ContextVar[dict[str, str] | None] = ContextVar(
+    "_NO_CHECKSUM", default=None
+)
 
 
 def _decode_url(text: str) -> str:
@@ -348,6 +357,12 @@ def _handle_200_error(operation_model, response_dict, **kwargs) -> None:
         handlers._handle_200_error(operation_model, response_dict, **kwargs)
 
 
+def _no_checksum_mode(params, model, **kwargs) -> None:
+    checked = _NO_CHECKSUM.get()
+    if checked and model.name == "GetObject" and checked.items() <= params.items():
+        params.pop("ChecksumMode", None)
+
+
 class _ListingSession(AioSession):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -356,6 +371,8 @@ class _ListingSession(AioSession):
         self.register_component("response_parser_factory", factory)
         self.unregister("before-parse.s3.*", handlers._handle_200_error)
         self.register("before-parse.s3.*", _handle_200_error)
+        # after the builtin handler of this event that sets ``ChecksumMode``
+        self.register("before-parameter-build", _no_checksum_mode)
 
 
 class _S3FileSystem(S3FileSystem):
@@ -410,6 +427,18 @@ class _S3FileSystem(S3FileSystem):
     connect = sync_wrapper(set_session)
 
 
+_CONDITIONS = {
+    "ChecksumMode",
+    "IfMatch",
+    "IfNoneMatch",
+    "IfModifiedSince",
+    "IfUnmodifiedSince",
+    "PartNumber",
+    "Range",
+    "VersionId",
+}
+
+
 class ClientS3(RangeListedClient):
     FS_CLASS = _S3FileSystem
     PREFIX = "s3://"
@@ -432,6 +461,7 @@ class ClientS3(RangeListedClient):
     # objects written while versioning is off or suspended, and another write in
     # that state replaces them, so those files are checked by etag.
     PINNED_VERSION_IS_IMMUTABLE = True
+    READS_CHECKED = True
     _declined_pages = 0  # pages in a row the patterns declined before reading one
 
     @staticmethod
@@ -556,6 +586,132 @@ class ClientS3(RangeListedClient):
             kwargs["VersionId"] = version_id
 
         return self.fs.sign(self.get_uri(path), expiration=expires, **kwargs)
+
+    def _open_remote(self, file: File, block_size: int | None = None) -> BinaryIO:
+        kwargs = self._block_size_kwargs(block_size)
+        kwargs.setdefault("cache_type", self.fs.default_cache_type)
+        return self._checked_file(file, **kwargs) or super()._open_remote(
+            file, block_size
+        )
+
+    async def _checked_fetch(self, file: File, sized: bool):
+        fs = self.fs
+        pinned = self._is_pinned(file)
+        # the listed etag is sent as ``IfMatch``: not one that is missing or weak
+        if not pinned and not self._strong_etag(file):
+            return None
+        # a condition, range or checksum mode of the caller's is for s3fs requests
+        conditions = _CONDITIONS & {*fs.s3_additional_kwargs, *fs.req_kw}
+        if conditions or fs.local_expiry_check:
+            return None
+        if file.version and not fs.version_aware:
+            return None
+        if not isinstance(fs.session, _ListingSession | None):  # one of the caller's
+            return None
+        bucket, key, version = fs.split_path(file.get_fs_path())
+        version = _coalesce_version_id(file.version or None, version)
+        # the listed etag checks the responses for a file not pinned when opened
+        if_match = {} if pinned else {"IfMatch": f'"{file.etag}"'}
+
+        def request(found: str | None = None) -> dict[str, Any]:
+            asked = version_id_kw(found or file.version or version)
+            return {**fs.req_kw, **asked, **if_match}  # requester_pays
+
+        async def fetch(start: int, end: int | None) -> bytes | None:
+            span = {} if end is None else {"Range": f"bytes={start}-{end - 1}"}
+
+            async def get() -> bytes | None:
+                if start == end:  # no bytes to read, so no GET that can send them all
+                    found = await self._head_unchanged(
+                        file, sized, bucket, key, request()
+                    )
+                    self._read_on_from(file, sized, found)
+                    return b""
+                # every attempt of this call, and no request after it
+                checked = {"Bucket": bucket, "Key": key}
+                no_checksum = _NO_CHECKSUM.set(checked)
+                try:
+                    resp = await fs._call_s3(
+                        "get_object", Bucket=bucket, Key=key, **request(), **span
+                    )
+                finally:
+                    checked.clear()  # also for the tasks the call started
+                    _NO_CHECKSUM.reset(no_checksum)
+                read: Callable[[], Awaitable[bytes]] = resp["Body"].read
+                found = resp.get("VersionId")
+                try:
+                    raw = resp.get("ETag", "")
+                    strong = bool(raw.strip('"')) and not raw.startswith("W/")
+                    etag = raw.strip('"') if strong else ""
+                    # a HEAD checks a response of no strong etag, but not for a
+                    # pinned file: a HEAD of its version can't tell where it's from
+                    if not self._is_pinned(file) and not strong:
+
+                        async def read_then_head() -> bytes:
+                            # the HEAD needs the connection the body holds until
+                            # it is read
+                            body = await resp["Body"].read()
+                            kwargs = request(found)
+                            await self._head_unchanged(file, sized, bucket, key, kwargs)
+                            return body
+
+                        read, etag = read_then_head, file.etag
+                    data = await self._checked_body(
+                        file,
+                        sized,
+                        start,
+                        end,
+                        read,
+                        resp["ResponseMetadata"]["HTTPStatusCode"],
+                        resp.get("ContentRange"),
+                        resp.get("ContentLength"),
+                        etag,
+                        found,
+                    )
+                finally:
+                    resp["Body"].close()
+                if data:
+                    self._read_on_from(file, sized, found)
+                return data
+
+            try:
+                return await _error_wrapper(get, retries=fs.retries)
+            except OSError as e:
+                response = getattr(e.__cause__, "response", None) or {}
+                status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if status == 412 and if_match:
+                    etag = self.format_etag(file.etag)
+                    raise self._changed(file, f"etag was {etag}, now another") from e
+                if status == 416:
+                    raise self._past_the_end(file, start) from e
+                raise
+
+        return fetch
+
+    def _read_on_from(self, file: File, sized: bool, found: str | None) -> None:
+        # a stream reads on from the version its first response found; a "null"
+        # version is still read by its id after an overwrite
+        if sized and found and self.fs.version_aware and not file.version:
+            file.version = found
+
+    async def _head_unchanged(
+        self, file: File, sized: bool, bucket: str, key: str, request: dict
+    ) -> str | None:
+        """The version a HEAD finds the file at, as listed."""
+        # s3fs would answer out of the listings it keeps
+        info = await self.fs._call_s3("head_object", Bucket=bucket, Key=key, **request)
+        found, asked = info.get("VersionId"), request.get("VersionId")
+        if found and asked and found != asked:
+            raise OSError(
+                f"{file.source}/{file.path}: unexpected response to a HEAD "
+                f"(version {found!r})"
+            )
+        if "IfMatch" in request or (asked and not found):
+            etag = info.get("ETag", "")
+            self._check_etag(file, "" if etag.startswith("W/") else etag.strip('"'))
+        if sized and (size := info.get("ContentLength")) != file.size:
+            raise self._changed(file, f"size was {file.size}, now {size}")
+        return found
 
     def _lists_in_key_order(self) -> bool:
         # directory buckets and R2 don't list keys in code point order

@@ -160,7 +160,7 @@ class TarVFile(VFile):
         ``_caching_enabled`` only governs whether a miss is also persisted.
         Read-ahead defaults to 5 MiB, capped at the member size.
         Explicit ``block_size`` values are forwarded unchanged.
-        HTTP(S) clients ignore this setting.
+        HTTP(S) clients ignore it, except for exact reads (``block_size=0``).
         """
         tar_file = cls.parent(file, location)
 
@@ -714,10 +714,57 @@ class File(DataModel):
                 return value
         return None
 
+    @contextmanager
+    def _open_checked_read(self, length: int = -1) -> Iterator["BinaryIO"]:
+        """A stream to read the first ``length`` bytes from, or all: the bytes of
+        the client's one checked request, or the stream of ``_open_read``."""
+        block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
+        if type(self)._open_read is not File._open_read:
+            with self._open_read(block_size=block_size, cache=length < 0) as stream:
+                yield stream
+            return
+        file, client = self, None
+        if self._catalog is not None and not self.location:
+            client = self._catalog.get_client(self.source)
+            if client.READS_CHECKED:
+                file = self.model_copy()  # the caller's file can change during the read
+            if not (length < 0 and file._caching_enabled):
+                checked = client.READS_CHECKED
+                if checked and (cached := client.cache.get_path(file)):
+                    with open(cached, "rb") as stream:
+                        yield stream
+                    return
+                data = client.read_checked(file, length)
+                if data is not None:
+                    file._download_cb.relative_update(len(data))
+                    yield io.BytesIO(data)
+                    return
+        with file._open_read(
+            block_size=block_size, cache=length < 0, client=client
+        ) as stream:
+            yield stream
+
+    def _read_text_checked(self, open_kwargs: dict[str, Any]) -> str | None:
+        """``read_text`` over ``_open_checked_read``, or None for a read to leave to
+        ``open``: a subclass's, one with an option of it, or one of no catalog."""
+        cls = type(self)
+        own = cls._open_read is File._open_read and cls.open in (
+            File.open,
+            TextFile.open,
+        )
+        options = open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED)
+        if self._catalog is None or not own or options:
+            return None
+        io.TextIOWrapper(io.BytesIO(), **open_kwargs)  # its errors before a download
+        with (
+            self._open_checked_read() as f,
+            self._wrap_text(f, "r", open_kwargs=open_kwargs) as stream,
+        ):
+            return stream.read()
+
     def read_bytes(self, length: int = -1):
         """Returns file contents as bytes."""
-        block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
-        with self._open_read(block_size=block_size, cache=length < 0) as stream:
+        with self._open_checked_read(length) as stream:
             return stream.read(length)
 
     def read_text(self, **open_kwargs):
@@ -727,6 +774,8 @@ class File(DataModel):
             Extra keyword arguments forwarded to ``open(mode="r", ...)``
             (e.g. ``encoding="utf-8"``, ``errors="ignore"``)
         """
+        if (text := self._read_text_checked(open_kwargs)) is not None:
+            return text
         with self.open(mode="r", **open_kwargs) as stream:
             return stream.read()
 
@@ -1326,6 +1375,8 @@ class TextFile(File):
         **open_kwargs : Any
             Extra keyword arguments forwarded to ``open()`` (e.g. encoding).
         """
+        if (text := self._read_text_checked(open_kwargs)) is not None:
+            return text
         with self.open(**open_kwargs) as stream:
             return stream.read()
 
@@ -1472,7 +1523,49 @@ class VideoFile(File):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._video_info_cache: dict[int, Any] = {}
+        # (file identity, {(stream index, with rotation): Video})
+        self._video_info_cache: tuple[Any, dict[tuple[int, bool], Video]] | None = None
+
+    def _stream_info_cache(self) -> dict[tuple[int, bool], "Video"]:
+        identity = (
+            self.get_hash()
+            if self.location
+            else (self.source, self.path, self.version, self.etag)
+        )
+        cache = self.__dict__.get("_video_info_cache")
+        if not isinstance(cache, tuple) or cache[0] != identity:
+            cache = self._video_info_cache = (identity, {})
+        return cache[1]
+
+    def _cached_stream_info(
+        self,
+        video_stream_index: int = 0,
+        *,
+        rotation: bool = False,
+        cache: dict[tuple[int, bool], "Video"] | None = None,
+    ) -> "Video | None":
+        if cache is None:
+            cache = self._stream_info_cache()
+        info = cache.get((video_stream_index, True))
+        if info is None and not rotation:
+            info = cache.get((video_stream_index, False))
+        return info
+
+    def _get_stream_info(
+        self, video_stream_index: int = 0, *, rotation: bool = False
+    ) -> "Video":
+        cache = self._stream_info_cache()
+        info = self._cached_stream_info(
+            video_stream_index, rotation=rotation, cache=cache
+        )
+        if info is None:
+            from .video import _video_info
+
+            info = _video_info(
+                self, video_stream_index=video_stream_index, include_rotation=rotation
+            )
+            cache[(video_stream_index, rotation)] = info
+        return info
 
     def get_info(self, video_stream_index: int = 0) -> "Video":
         """
@@ -1490,13 +1583,7 @@ class VideoFile(File):
             Video: A Model containing video metadata such as duration,
                    resolution, frame rate, and codec details.
         """
-        from .video import video_info
-
-        if video_stream_index not in self._video_info_cache:
-            self._video_info_cache[video_stream_index] = video_info(
-                self, video_stream_index=video_stream_index
-            )
-        return self._video_info_cache[video_stream_index]
+        return self._get_stream_info(video_stream_index, rotation=True)
 
     def get_frame(self, frame: int, video_stream_index: int = 0) -> "VideoFrame":
         """
@@ -1548,11 +1635,7 @@ class VideoFile(File):
             If end is not specified, number of frames will be taken from the video file,
             this means video metadata needs to be read.
         """
-        from .video import validate_frame_range, video_frames
-
-        start, end, step = validate_frame_range(
-            self, start, end, step, video_stream_index=video_stream_index
-        )
+        from .video import video_frames
 
         yield from video_frames(
             self, start, end, step, video_stream_index=video_stream_index
@@ -1605,7 +1688,7 @@ class VideoFile(File):
             raise ValueError("start must be a non-negative float")
 
         if end is None:
-            end = self.get_info().duration
+            end = self._get_stream_info().duration
 
         if end < 0:
             raise ValueError("end must be a non-negative float")
@@ -2229,11 +2312,21 @@ class ArrowRow(DataModel):
     def open(self):
         """Stream row contents from indexed file."""
         from pyarrow.csv import ParseOptions, ReadOptions
-        from pyarrow.dataset import CsvFileFormat, dataset
+        from pyarrow.dataset import CsvFileFormat
 
-        from datachain.lib.arrow import fix_pyarrow_format, pyarrow_fs
+        from datachain.lib.arrow import (
+            _file_dataset,
+            _LanceTableDataset,
+            _open_lance_dataset,
+            fix_pyarrow_format,
+        )
+        from datachain.utils import safe_closing
 
         kwargs = dict(self.kwargs)
+        if tbl := kwargs.pop("lance_table", None):
+            ds: Any = _LanceTableDataset(_open_lance_dataset(self.file, tbl))
+            yield next(ds.take([self.index]).to_reader())
+            return
         if csv := kwargs.pop("csv", None):
             parse = ParseOptions(**csv["parse_options"])
             if csv.get("skip_invalid_rows"):
@@ -2248,14 +2341,8 @@ class ArrowRow(DataModel):
 
         if self.file._caching_enabled:
             self.file.ensure_cached()
-            path = self.file.get_local_path()
-            ds = dataset(path, **kwargs)
-        else:
-            path = self.file.get_fs_path()
-            fs = pyarrow_fs(self.file, kwargs.get("format"))
-            ds = dataset(path, filesystem=fs, **kwargs)
-
-        yield next(ds.take([self.index]).to_reader())
+        with safe_closing(_file_dataset(self.file, kwargs)) as ds:
+            yield next(ds.take([self.index]).to_reader())
 
     def read(self):
         """Returns row contents as dict.
@@ -2264,8 +2351,16 @@ class ArrowRow(DataModel):
         file again from the start up to this row, and not every reader option is
         kept, e.g. column types.
         """
+        from datachain.lib.arrow import column_values, json_columns
+
         with self.open() as record_batch:
-            return record_batch.to_pylist(maps_as_pydicts="strict")[0]
+            names = json_columns(record_batch.schema)
+            return {
+                name: column_values(column, name in names)[0]
+                for name, column in zip(
+                    record_batch.schema.names, record_batch.columns, strict=True
+                )
+            }
 
 
 def get_file_type(type_: FileType = "binary") -> type[File]:

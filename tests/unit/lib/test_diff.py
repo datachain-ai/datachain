@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import UTC
 
 import pytest
@@ -6,6 +7,9 @@ from pydantic import BaseModel
 import datachain as dc
 from datachain.diff import CompareStatus, compare_and_split
 from datachain.lib.file import File
+from datachain.lib.signal_schema import SignalResolvingError
+from datachain.lib.utils import DataChainColumnError
+from datachain.query.dataset import SQLJoin
 from tests.utils import sorted_dicts
 
 
@@ -61,16 +65,20 @@ def model_leaf_str_default():
 @pytest.mark.parametrize("deleted", (True, False))
 @pytest.mark.parametrize("modified", (True, False))
 @pytest.mark.parametrize("same", (True, False))
-def test_diff(test_session, added, deleted, modified, same):
+def test_diff_flags_preserve_duplicate_and_null_keys(
+    test_session, added, deleted, modified, same
+):
     ds1 = dc.read_values(
-        id=[1, 2, 4],
-        name=["John1", "Doe", "Andy"],
+        id=[1, 1, 2, 4, None],
+        name=["John1", "John1", "Doe", "Andy", "left"],
+        output={"id": int | None, "name": str},
         session=test_session,
     )
 
     ds2 = dc.read_values(
-        id=[1, 3, 4],
-        name=["John", "Mark", "Andy"],
+        id=[1, 1, 3, 4, None],
+        name=["John", "John1", "Mark", "Andy", "right"],
+        output={"id": int | None, "name": str},
         session=test_session,
     )
 
@@ -100,6 +108,10 @@ def test_diff(test_session, added, deleted, modified, same):
         status_col="diff",
     )
 
+    join = diff._query.steps[0]
+    assert isinstance(join, SQLJoin)
+    assert (join.inner, join.full) == (not added and not deleted, deleted)
+
     chains = compare_and_split(
         ds1,
         ds2,
@@ -109,23 +121,28 @@ def test_diff(test_session, added, deleted, modified, same):
 
     expected = []
 
+    for split in chains.values():
+        schema = split.signals_schema
+        assert schema.values == ds1.signals_schema.clone_without_sys_signals().values
+
     if modified:
-        assert "diff" not in chains[CompareStatus.MODIFIED].signals_schema.db_signals()
-        expected.append((CompareStatus.MODIFIED, 1, "John1"))
+        expected.extend([(CompareStatus.MODIFIED, 1, "John1")] * 2)
 
     if added:
-        assert "diff" not in chains[CompareStatus.ADDED].signals_schema.db_signals()
-        expected.append((CompareStatus.ADDED, 2, "Doe"))
+        expected.extend(
+            [(CompareStatus.ADDED, 2, "Doe"), (CompareStatus.ADDED, None, "left")]
+        )
 
     if deleted:
-        assert "diff" not in chains[CompareStatus.DELETED].signals_schema.db_signals()
-        expected.append((CompareStatus.DELETED, 3, None))
+        expected.extend(
+            [(CompareStatus.DELETED, 3, None), (CompareStatus.DELETED, None, None)]
+        )
 
     if same:
-        assert "diff" not in chains[CompareStatus.SAME].signals_schema.db_signals()
+        expected.extend([(CompareStatus.SAME, 1, "John1")] * 2)
         expected.append((CompareStatus.SAME, 4, "Andy"))
 
-    assert diff.order_by("id").to_list("diff", "id", "name") == expected
+    assert Counter(diff.to_list("diff", "id", "name")) == Counter(expected)
 
 
 def test_diff_no_status_col(test_session):
@@ -673,14 +690,14 @@ def test_multiple_diffs(test_session):
 
 def test_diff_compare_optional_detects_null_changes(test_session):
     base = dc.read_values(
-        id=[1, 2, 3],
-        x=[1, None, 3],
+        id=[1, 2, 3, 4],
+        x=[1, None, 3, None],
         output={"id": int, "x": int | None},
         session=test_session,
     ).save("diff_null_base")
     new = dc.read_values(
-        id=[1, 2, 3],
-        x=[1, 5, None],
+        id=[1, 2, 3, 4],
+        x=[1, 5, None, None],
         output={"id": int, "x": int | None},
         session=test_session,
     ).save("diff_null_new")
@@ -714,3 +731,265 @@ def test_diff_model_signal_composes_with_union_and_merge(test_session):
         (1, DiffKey(a=1, b="x"), None),
         (2, DiffKey(a=2, b="y"), DiffKey(a=2, b="y")),
     ]
+
+
+def test_diff_renamed_composite_key_and_compare_column_collide_on_left(test_session):
+    values = {name: ["a", "b"] for name in ("value", "old_value", "right_old_value")}
+    left = dc.read_values(
+        group=[1, 2], key=[10, 20], old_key=[0, 0], **values, session=test_session
+    )
+    right = dc.read_values(
+        group=[1, 2, 3],
+        old_key=[10, 20, 30],
+        old_value=["a", "c", "d"],
+        session=test_session,
+    )
+    diff = left.diff(
+        right,
+        on=["group", "key"],
+        right_on=["group", "old_key"],
+        compare="value",
+        right_compare="old_value",
+        status_col="change",
+    )
+    assert diff.order_by("group").to_list("group", "key", "value", "change") == [
+        (2, 20, "b", "M"),
+        (3, 30, None, "D"),
+    ]
+
+
+def test_diff_of_merge_with_all_null_row(test_session):
+    base = dc.read_values(
+        key=[None, 1], output={"key": int | None}, session=test_session
+    )
+    merged = base.merge(base.filter(dc.C("key") == 1), on="key").select("key")
+    empty = merged.limit(0)
+    assert Counter(merged.diff(empty, on="key", status_col="change").to_list()) == {
+        ("A", None): 1,
+        ("A", 1): 1,
+    }
+    assert Counter(empty.diff(merged, on="key", status_col="change").to_list()) == {
+        ("D", None): 1,
+        ("D", 1): 1,
+    }
+
+
+@pytest.mark.parametrize("status_col", ("change", None))
+def test_diff_ops_see_restored_deleted_keys(test_session, status_col):
+    left = dc.read_values(id=[1], name=["a"], session=test_session)
+    right = dc.read_values(id=[1, 2, 3], name=["a", "b", "c"], session=test_session)
+    diff = left.diff(right, on="id", status_col=status_col, same=True)
+
+    assert diff.filter(dc.C("id") == 2).to_list("id", "name") == [(2, None)]
+    assert sorted(diff.distinct("id").to_values("id")) == [1, 2, 3]
+    assert sorted(
+        diff.group_by(n=dc.func.count(), partition_by="id").to_list("id", "n")
+    ) == [(1, 1), (2, 1), (3, 1)]
+    assert diff.order_by("id").to_values("id") == [1, 2, 3]
+    assert sorted(diff.mutate(x=dc.C("id") * 10).to_values("x")) == [10, 20, 30]
+
+    deleted = left.diff(right, on="id", added=False, modified=False, same=False)
+    assert deleted.filter(dc.C("id") == 3).to_values("id") == [3]
+
+    split = compare_and_split(left, right, on="id")["D"]
+    assert split.filter(dc.C("id") == 2).to_values("id") == [2]
+    assert sorted(split.distinct("id").to_values("id")) == [2, 3]
+
+
+@pytest.mark.parametrize("status_col", ("sys", "id", "sys__id", "x__y", "x.y"))
+def test_diff_rejects_reserved_nested_or_non_str_status_col(test_session, status_col):
+    left = dc.read_values(id=[1], name=["a"], session=test_session)
+    right = dc.read_values(id=[2], name=["b"], session=test_session)
+    with pytest.raises(DataChainColumnError, match="status_col"):
+        left.diff(right, on="id", status_col=status_col)
+
+
+def test_diff_equal_width_schema_change_marks_matched_rows_modified(test_session):
+    left = dc.read_values(id=[1, 2], x=[4, 6], session=test_session)
+    right = dc.read_values(id=[1, 3], y=[5, 7], session=test_session)
+    assert sorted(left.diff(right, on="id", status_col="s").to_list("s", "id")) == [
+        ("A", 2),
+        ("D", 3),
+        ("M", 1),
+    ]
+
+
+def test_diff_renamed_key_with_same_other_columns_compares_them(test_session):
+    left = dc.read_values(id=[1, 2], x=[4, 6], session=test_session)
+    right = dc.read_values(rid=[1, 2], x=[4, 7], session=test_session)
+    diff = left.diff(right, on="id", right_on="rid", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "id")) == [("M", 2), ("S", 1)]
+
+
+def test_diff_mutated_key_on_right_keeps_aliases(test_session):
+    left = dc.read_values(i=[10], t=[100], session=test_session)
+    right = dc.read_values(i=[10, 30], t=[100, 300], session=test_session)
+    diff = left.diff(right.mutate(i=dc.C("i") + 0), on="i", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "i")) == [("D", 30), ("S", 10)]
+
+
+class Marker(dc.DataModel):
+    pass
+
+
+def test_diff_fieldless_signal_rename_marks_matched_rows_modified(test_session):
+    left = dc.read_values(id=[1], passed=[Marker()], session=test_session)
+    right = dc.read_values(id=[1], failed=[Marker()], session=test_session)
+    assert left.diff(right, on="id", status_col="s").to_list("s", "id") == [("M", 1)]
+
+
+def test_diff_on_renamed_model_key_compares_remaining_columns(test_session):
+    left = dc.read_values(
+        key=[DiffKey(a=1, b="1"), DiffKey(a=2, b="2")], x=[1, 2], session=test_session
+    )
+    right = dc.read_values(
+        other=[DiffKey(a=1, b="1"), DiffKey(a=2, b="2")], x=[1, 3], session=test_session
+    )
+    diff = left.diff(right, on="key", right_on="other", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "x")) == [("M", 2), ("S", 1)]
+
+
+class KeyWithMarker(BaseModel):
+    a: int
+    m: Marker
+
+
+def test_diff_on_renamed_model_key_with_fieldless_field(test_session):
+    def chain(name, x):
+        keys = [KeyWithMarker(a=i, m=Marker()) for i in (1, 2)]
+        return dc.read_values(**{name: keys}, x=x, session=test_session)
+
+    diff = chain("key", [1, 2]).diff(
+        chain("other", [1, 3]), on="key", right_on="other", same=True, status_col="s"
+    )
+    assert sorted(diff.to_list("s", "x")) == [("M", 2), ("S", 1)]
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {"on": "id", "compare": "sys.id"},
+        {"on": "id", "compare": ["sys.id", "v"]},
+        {"on": ["sys.id", "id"]},
+        {"on": "sys.id"},
+    ],
+)
+def test_diff_rejects_sys_keys_and_compare(test_session, keys):
+    left = dc.read_values(id=[1, 2], v=[1, 2], session=test_session)
+    right = dc.read_values(id=[1, 2], v=[1, 5], session=test_session)
+    with pytest.raises(SignalResolvingError):
+        left.diff(right, deleted=False, status_col="s", **keys)
+
+
+class Point(BaseModel):
+    x: int
+    y: int
+
+
+class PointYX(BaseModel):
+    y: int
+    x: int
+
+
+def test_diff_compare_model_pairs_leaves_by_name(test_session):
+    left = dc.read_values(id=[1], point=[Point(x=1, y=2)], session=test_session)
+    right = dc.read_values(id=[1], point=[PointYX(x=2, y=1)], session=test_session)
+    diff = left.diff(right, on="id", compare="point", status_col="s")
+    assert diff.to_list("s", "id") == [("M", 1)]
+
+
+@pytest.mark.parametrize("swap", (False, True))
+def test_diff_leaf_turned_fieldless_model_marks_modified(test_session, swap):
+    left = dc.read_values(id=[1], passed=[True], session=test_session)
+    right = dc.read_values(id=[1], passed=[Marker()], session=test_session)
+    if swap:
+        left, right = right, left
+    assert left.diff(right, on="id", status_col="s").to_list("s", "id") == [("M", 1)]
+
+
+def test_diff_presence_marker_avoids_fieldless_signal(test_session):
+    from datachain.diff import RIGHT_DIFF_COL_NAME
+
+    left = dc.read_values(
+        id=[1, 2], **{RIGHT_DIFF_COL_NAME: [Marker(), Marker()]}, session=test_session
+    )
+    right = left.filter(dc.C.id == 1)
+    assert left.diff(right, on="id", status_col="s").to_list("id", "s") == [(2, "A")]
+
+
+def test_diff_right_compare_on_merge_generated_column(test_session):
+    def snapshot(t):
+        return dc.read_values(id=[1], i=[1], t=[t], session=test_session)
+
+    merged = snapshot(100).merge(snapshot(200), "id").save("merged")
+    assert merged.to_list("right__1") == [(200,)]
+    diff = snapshot(201).diff(
+        merged, on="id", compare="t", right_compare="right__1", status_col="s"
+    )
+    assert diff.to_list("s", "id") == [("M", 1)]
+
+
+@pytest.mark.parametrize("deleted", (False, True))
+def test_diff_fieldless_signal_before_renamed_column(test_session, deleted):
+    def chain(ids, t):
+        return dc.read_values(
+            id=ids, i=[Marker()] * len(ids), t=t, session=test_session
+        )
+
+    diff = chain([1, 2], [1, 2]).diff(
+        chain([1, 3], [5, 3]), on="id", deleted=deleted, status_col="s"
+    )
+    expected = [("A", 2, 2), ("M", 1, 1)] + ([("D", 3, None)] if deleted else [])
+    assert sorted(diff.to_list("s", "id", "t")) == sorted(expected)
+
+
+def test_diff_on_model_key_with_reordered_fields(test_session):
+    left = dc.read_values(key=[Point(x=1, y=2)], v=[1], session=test_session)
+    right = dc.read_values(
+        key=[PointYX(x=1, y=2), PointYX(x=3, y=4)], v=[1, 2], session=test_session
+    )
+    diff = left.diff(right, on="key", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "key.x", "key.y")) == [("D", 3, 4), ("S", 1, 2)]
+
+
+class Payload(BaseModel):
+    value: int
+
+
+class VerifiedPayload(BaseModel):
+    value: int
+    verified: Marker
+
+
+def test_diff_explicit_model_compare_sees_new_fieldless_child(test_session):
+    left = dc.read_values(id=[1], payload=[Payload(value=5)], session=test_session)
+    right = dc.read_values(
+        id=[1],
+        payload=[VerifiedPayload(value=5, verified=Marker())],
+        session=test_session,
+    )
+    diff = left.diff(right, on="id", compare="payload", status_col="s")
+    assert diff.to_list("s", "id") == [("M", 1)]
+
+
+class Num(BaseModel):
+    n: int
+
+
+@pytest.mark.parametrize("compare", (["num", "checksum"], ["checksum", "num"]))
+def test_diff_compare_rejects_missing_column_in_any_order(test_session, compare):
+    left = dc.read_values(id=[1], num=[1], checksum=["a"], session=test_session)
+    right = dc.read_values(id=[1], num=[Num(n=1)], session=test_session)
+    with pytest.raises(SignalResolvingError):
+        left.diff(right, on="id", compare=compare)
+
+
+def test_diff_model_root_ending_in_underscore(test_session):
+    left = dc.read_values(
+        id=[1, 2], x_=[Point(x=1, y=2), Point(x=3, y=4)], session=test_session
+    )
+    right = dc.read_values(
+        id=[1, 2], x_=[Point(x=1, y=2), Point(x=3, y=5)], session=test_session
+    )
+    diff = left.diff(right, on="id", same=True, status_col="s")
+    assert sorted(diff.to_list("s", "id")) == [("M", 2), ("S", 1)]
