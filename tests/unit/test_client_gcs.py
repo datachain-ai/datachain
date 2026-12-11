@@ -356,16 +356,7 @@ def gcs_stub_url():
 
 
 @pytest.fixture
-def stub_client(request, gcs_stub_url, tmp_path, mocker):
-    try:
-        from gcsfs.extended_gcsfs import BucketType
-    except ImportError:
-        pass  # gcsfs >= 2026.12 skips the lookup on a plain-http endpoint
-    else:
-        mocker.patch(
-            "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_type",
-            AsyncMock(return_value=BucketType.UNKNOWN),
-        )
+def stub_client(request, gcs_stub_url, tmp_path):
     client = GCSClient(
         "b",
         {
