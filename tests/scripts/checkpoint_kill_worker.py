@@ -4,7 +4,6 @@ import signal
 import sys
 import time
 from collections.abc import Iterator
-from itertools import count
 from pathlib import Path
 
 import datachain as dc
@@ -14,12 +13,13 @@ kind = sys.argv[2]
 parallel = int(sys.argv[3])
 flush_interval = float(sys.argv[4])
 kill = len(sys.argv) > 5
-worker_calls = count(1)
+worker_calls = [0]  # per process; itertools.count can't be pickled on 3.14
 
 
 def on_call(num: int) -> None:
     if kill:
-        call = next(worker_calls)
+        worker_calls[0] += 1
+        call = worker_calls[0]
         if call == 3:
             # The next write flushes this worker's earlier inputs.
             time.sleep(flush_interval)
