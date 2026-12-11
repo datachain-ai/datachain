@@ -86,7 +86,8 @@ def test_skill_inference_function_loads_once_and_saves_each_image(
             assert result.to_list("img.width", "img.height") == [(2, 3), (3, 4), (4, 5)]
     finally:
         torch.set_num_threads(previous_threads)
-    assert calls == {"setup": 1, "batches": expected_batches}
+    assert calls["setup"] == 1
+    assert sorted(calls["batches"]) == sorted(expected_batches)  # prefetch is unordered
     assert rows == [([1.0, 0.0, 0.0],), ([0.0, 1.0, 0.0],), ([0.0, 0.0, 1.0],)]
 
 
