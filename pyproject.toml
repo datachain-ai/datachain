@@ -106,6 +106,7 @@ zarr = [
 ]
 tests = [
   "datachain[torch,audio,remote,vector,hf,video,postgres,zarr]",
+  "psycopg[binary]>=3",
   "pytest>=8,<9.3",
   "pytest-asyncio",
   "pytest-sugar>=0.9.6",
