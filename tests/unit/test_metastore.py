@@ -1,6 +1,7 @@
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -352,7 +353,7 @@ def test_list_datasets_include_removed_lists_dataset_with_only_removing_versions
 
 
 NOW = datetime(2024, 1, 1, tzinfo=UTC)
-VERSION_ROW = {
+VERSION_ROW: dict[str, Any] = {
     "id": 1,
     "uuid": "uuid",
     "dataset_id": 1,
