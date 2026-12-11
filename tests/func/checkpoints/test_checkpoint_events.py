@@ -338,7 +338,7 @@ def test_events_by_run_group(test_session, monkeypatch, nums_dataset):
         metastore.get_checkpoint_events(run_group_id=first_job.run_group_id)
     )
 
-    job_ids = {e.job_id for e in run_group_events}
+    job_ids = {str(e.job_id) for e in run_group_events}
     assert first_job.id in job_ids
     assert second_job_id in job_ids
 
