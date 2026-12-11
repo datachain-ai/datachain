@@ -186,5 +186,4 @@ def _open(file: "File"):
     Each read fetches only the bytes asked for: the Parquet columns, not the stats.
     """
     client = file._catalog.get_client(file.source)  # type: ignore[union-attr]
-    client.check_unchanged(file)
     return client.open_object(file, use_cache=False, block_size=0)
