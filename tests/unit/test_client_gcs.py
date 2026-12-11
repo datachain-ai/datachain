@@ -988,6 +988,24 @@ def test_explicit_cache_token_requires_matching_credentials(
             GCSClient.create_fs(**kwargs, skip_instance_cache=True)
 
 
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_explicit_cache_token_translates_gcsfs_value_error(monkeypatch):
+    # gcsfs >= 2026.12 raises ValueError from _connect_cache when no token matches.
+    monkeypatch.setattr(
+        "gcsfs.credentials.GoogleCredentials._connect_cache",
+        lambda self: (_ for _ in ()).throw(
+            ValueError("No cached tokens for this project and access level")
+        ),
+    )
+    with pytest.raises(DefaultCredentialsError, match="No GCS credentials found"):
+        GCSClient.create_fs(
+            anon=False,
+            token="cache",  # noqa: S106
+            project="project",
+            skip_instance_cache=True,
+        )
+
+
 def test_read_of_a_weak_listed_etag_is_left_to_gcsfs(stub_file, monkeypatch):
     monkeypatch.setitem(_METADATA, "etag", 'W/"e1"')
     file = stub_file(version="", etag='W/"e1"')

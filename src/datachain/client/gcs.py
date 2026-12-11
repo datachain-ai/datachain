@@ -214,7 +214,12 @@ class GCSClient(RangeListedClient):
                 _clear_adc_failure(key)
                 return cast("GCSFileSystem", fs)
 
-        fs = super().create_fs(**kwargs)
+        try:
+            fs = super().create_fs(**kwargs)
+        except ValueError as exc:
+            if anon is False and credential == "cache":
+                raise DefaultCredentialsError("No GCS credentials found") from exc
+            raise
         if anon is False and fs.credentials.credentials is None:
             _evict_fs(fs)
             raise DefaultCredentialsError("No GCS credentials found")

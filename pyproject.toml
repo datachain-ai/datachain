@@ -237,7 +237,7 @@ disable_error_code = "annotation-unchecked"
 files = ["src", "tests"]
 
 [tool.codespell]
-ignore-words-list = " "
+ignore-words-list = "cachable"
 skip = ["CODE_OF_CONDUCT.rst", "examples/**/*.ipynb", "tests/examples/wds_data.py"]
 
 [tool.ruff]
