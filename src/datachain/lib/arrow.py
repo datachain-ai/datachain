@@ -1437,7 +1437,7 @@ class ArrowGenerator(Generator):
 
     def _parquet_columns(self, file: File) -> list[str] | None:
         if (
-            file.is_deleted
+            file._is_deleted_object()
             or not self.prefetch_max_size
             or not is_parquet(self.kwargs.get("format"))
             or self.datachain_read

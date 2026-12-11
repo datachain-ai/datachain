@@ -2879,8 +2879,14 @@ class DataChain:
         """Calculate differences between two chains containing files.
 
         This method is specifically designed for file chains. It uses file `source`
-        and `path` to match files, and file `version` and `etag` to detect changes;
-        where both files have `md5`, it replaces `etag`.
+        and `path` to match files, and file `version`, `is_deleted` (when present on
+        both sides), and `etag` to detect changes; where both files have `md5`, it
+        replaces `etag`.
+
+        Intended for current-file snapshots with unique `(source, path)` keys. To
+        compare multi-version `versions="all"` histories, use
+        `diff(on=["file.source", "file.path", "file.version"])` or filter to unique
+        paths first.
 
         Parameters:
             other: Chain to compare against.
@@ -2912,12 +2918,28 @@ class DataChain:
             ```
         """
         on_file_signals = ["source", "path"]
-        compare_file_signals = ["version", "etag"]
+        right_on = right_on or on
+
+        def _has_file_is_deleted(chain: "DataChain", signal: str) -> bool:
+            try:
+                db_col = chain.signals_schema.to_db_col(f"{signal}.is_deleted")
+            except SignalResolvingError:
+                return False
+            return any(
+                info.field == "is_deleted"
+                and DEFAULT_DELIMITER.join(info.path) == db_col
+                for info in chain.signals_schema.added_file_columns()
+            )
+
+        # Keep "etag" last so `_by_md5` replaces it when both files carry MD5.
+        compare_file_signals = (
+            ["version", "is_deleted", "etag"]
+            if _has_file_is_deleted(self, on) and _has_file_is_deleted(other, right_on)
+            else ["version", "etag"]
+        )
 
         def get_file_signals(file: str, signals):
             return [f"{file}.{c}" for c in signals]
-
-        right_on = right_on or on
 
         on_cols = get_file_signals(on, on_file_signals)
         right_on_cols = get_file_signals(right_on, on_file_signals)
@@ -3648,6 +3670,25 @@ class DataChain:
             named = chain._query.filter(C(path_col).isnot(None))
             if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
                 raise ValueError("Files with the same name found")
+        elif placement in ("filepath", "fullpath"):
+            from datachain.client.fsspec import Client
+            from datachain.client.local import FileClient
+
+            is_local = Client.get_implementation(output) is FileClient
+            seen: set[str] = set()
+            with closing(chain.to_iter(signal)) as rows_iter:
+                for (file,) in rows_iter:
+                    if not isinstance(file, File):
+                        continue
+                    file._raise_if_deleted()
+                    dest = file._get_destination_suffix(placement)
+                    if is_local and "//" in dest:
+                        continue
+                    if dest in seen:
+                        raise ValueError(
+                            f"Multiple files map to the same destination path: '{dest}'"
+                        )
+                    seen.add(dest)
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}

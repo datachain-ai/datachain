@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field, ValidationError, create_model
 from sqlalchemy import and_, asc, cast, desc, nulls_last, or_
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
+    AsBoolean,
     BinaryExpression,
     BooleanClauseList,
     Cast,
@@ -341,6 +342,12 @@ def _is_file_owner(owner: Any, field: str | None = None) -> bool:
         and issubclass(orig, File)
         and (field is None or orig._inherits_added_field(field))
     )
+
+
+def _rebuild_unary(node: UnaryExpression, element: Any) -> Any:
+    if isinstance(node, AsBoolean):
+        return AsBoolean(element, node.operator, node.negate)
+    return element.operate(node.operator)
 
 
 def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelReader:
@@ -1791,7 +1798,7 @@ class SignalSchema:
                 joiner = or_ if node.operator is sa_operators.or_ else and_
                 return joiner(*[rebuild(c) for c in node.clauses])
             if isinstance(node, UnaryExpression) and node.operator is not None:
-                return rebuild(node.element).operate(node.operator)
+                return _rebuild_unary(node, rebuild(node.element))
             if isinstance(node, Cast):
                 return cast(rebuild(node.clause), node.typeclause.type)
             # other node types: rewrite columns in place, leave literals untouched

@@ -888,6 +888,33 @@ def test_added_file_columns_rejects_sibling_physical_name_collision(test_session
     with pytest.raises(SignalSchemaError, match=r"w\.file\.md5.*w\.file__md5"):
         dc.read_dataset("colliding_wrapper", session=test_session).to_values("w")
 
+    class DeletedWrapper(DataModel):
+        file: File
+        file__is_deleted: bool = True
+
+    class LegacyDeletedWrapper(DataModel):
+        file: LegacyFile
+        file__is_deleted: bool = True
+
+    ds_del = dc.read_values(
+        w=[LegacyDeletedWrapper(file=LegacyFile(path="p"), file__is_deleted=True)],
+        session=test_session,
+    ).save("colliding_deleted_wrapper")
+    raw_del_schema = SignalSchema({"w": DeletedWrapper}).serialize()
+    for ct in raw_del_schema.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and ct.get("name", "").startswith("File@"):
+            ct["fields"].pop("md5", None)
+            ct["fields"].pop("is_deleted", None)
+    metastore.update_dataset_version(
+        ds_del.dataset, ds_del.dataset.latest_version, feature_schema=raw_del_schema
+    )
+    with pytest.raises(
+        SignalSchemaError, match=r"w\.file\.is_deleted.*w\.file__is_deleted"
+    ):
+        dc.read_dataset("colliding_deleted_wrapper", session=test_session).to_values(
+            "w"
+        )
+
 
 def test_key_present_treats_empty_string_tag_as_absent():
     import sqlalchemy as sa

@@ -520,7 +520,8 @@ def test_non_parquet_exports_with_rows_for_deleted_objects(history, tmp_path):
         engine.dispose()
 
     with pytest.raises(FileError, match="object was deleted"):
-        ordered.to_storage(tmp_path / "storage_out")
+        ordered.filter(dc.C("file.version") != "1").to_storage(tmp_path / "storage_out")
+    assert not (tmp_path / "storage_out").exists()
 
 
 @pytest.mark.parametrize(
@@ -685,3 +686,43 @@ def test_read_storage_file_types_preserve_deleted_rows(
         rows[0].read_bytes()
     with pytest.raises(FileError, match="object was deleted"):
         rows[0].read()
+
+
+def test_negated_is_deleted_filter_and_optional_file(history, files, test_session):
+    import pandas as pd
+    import sqlalchemy as sa
+
+    for expr in (
+        ~dc.C("file.is_deleted"),
+        sa.not_(dc.C("file.is_deleted")),
+        ~history.c("file.is_deleted"),
+        sa.not_(history.c("file.is_deleted")),
+    ):
+        assert sorted(history.filter(expr).to_values("file.version")) == ["1", "2"]
+
+    assert history.filter(~~dc.C("file.is_deleted")).to_values("file.version") == ["m1"]
+    assert dc.C("p.negation_clause").name == "p__negation_clause"
+    with pytest.raises(AttributeError):
+        _ = dc.C("p").negation_clause
+
+    opt = dc.read_values(
+        id=[1, 2, 3],
+        file=[files[1], files[2], None],
+        output={"id": int, "file": File | None},
+        session=test_session,
+    )
+    for expr in (
+        ~dc.C("file.is_deleted"),
+        sa.not_(dc.C("file.is_deleted")),
+        ~opt.c("file.is_deleted"),
+        sa.not_(opt.c("file.is_deleted")),
+    ):
+        assert opt.filter(expr).to_values("id") == [1]
+
+    mutated = opt.mutate(alive=~dc.C("file.is_deleted")).order_by("id")
+    df = mutated.to_pandas(include_hidden=False)
+    assert [None if pd.isna(v) else bool(v) for v in df["alive"]] == [
+        True,
+        False,
+        None,
+    ]

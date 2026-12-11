@@ -117,14 +117,14 @@ class Node:
             source=StorageURI(f.source),
             path=f.path,
             etag=f.etag,
-            md5=f.md5,
+            md5=f.md5 if f._has_inherited_md5() else "",
             is_latest=f.is_latest,
             size=f.size,
             last_modified=f.last_modified,
             version=f.version,
             location=f.location,
             dir_type=DirType.FILE,
-            is_deleted=f.is_deleted,
+            is_deleted=f._is_deleted_object(),
         )
 
     @classmethod

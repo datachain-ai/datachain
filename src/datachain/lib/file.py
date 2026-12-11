@@ -285,6 +285,11 @@ class File(DataModel):
             and bool(self.md5)
         )
 
+    def _is_deleted_object(self) -> bool:
+        return (
+            type(self)._inherits_added_field("is_deleted") and self.is_deleted is True
+        )
+
     def __setstate__(self, state: dict[Any, Any]) -> None:
         super().__setstate__(state)
         for field, default in File._ADDED_COLUMNS.items():
@@ -591,7 +596,7 @@ class File(DataModel):
         return parent_path(self.path) if "/" in self.path else "."
 
     def _raise_if_deleted(self) -> None:
-        if self.is_deleted:
+        if self._is_deleted_object():
             raise FileError("object was deleted", self.source, self.path)
 
     @contextmanager
@@ -1127,10 +1132,12 @@ class File(DataModel):
     async def _prefetch(self, download_cb: "Callback | None" = None) -> bool:
         if self._catalog is None:
             raise RuntimeError("cannot prefetch file because catalog is not setup")
-        if self.is_deleted:
+        if self._is_deleted_object():
             return False
 
         file = self._prefetch_target()
+        if file._is_deleted_object():
+            return False
         client = self._catalog.get_client(file.source)
         await client._download(file, callback=download_cb or self._download_cb)
         file._set_stream(

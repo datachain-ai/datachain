@@ -1657,6 +1657,7 @@ def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
                 ["gs://bucket-aa/", "gs://bucket-bb/"],
                 versions=versions,
                 update=True,
+                anon=True,
                 delta=True,
                 delta_unsafe=True,
                 session=test_session,
@@ -1696,6 +1697,7 @@ def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
     dc.read_storage(
         ["gs://bucket-aa/", "gs://bucket-bb/"],
         versions=versions,
+        anon=True,
         session=test_session,
     ).select("file.path", "file.etag", "file.version").save(f"{ds_name}_no_src")
     with pytest.raises(DataChainParamsError, match="Delta keys must be present"):
@@ -1704,6 +1706,7 @@ def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
                 ["gs://bucket-aa/", "gs://bucket-bb/"],
                 versions=versions,
                 update=True,
+                anon=True,
                 delta=True,
                 delta_unsafe=True,
                 session=test_session,
@@ -1724,11 +1727,27 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
             output={"file": File, "opt_file": File | None, "val": int},
             session=test_session,
         )
-        .select_except("file.location", "file.md5", "opt_file.location", "opt_file.md5")
+        .select_except(
+            "file.location",
+            "file.md5",
+            "file.is_deleted",
+            "opt_file.location",
+            "opt_file.md5",
+            "opt_file.is_deleted",
+        )
         .save("old_partial_ds")
     )
     new_partial = dc.read_values(
-        file=[File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2")],
+        file=[
+            File(
+                source="gs://b",
+                path="b.txt",
+                size=6,
+                etag="e2",
+                md5="m2",
+                is_deleted=True,
+            )
+        ],
         opt_file=[File(source="gs://b", path="o.txt", size=3, etag="eo", md5="mo")],
         val=[2],
         output={"file": File, "opt_file": File | None, "val": int},
@@ -1736,8 +1755,14 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
     ).select_except("file.location", "opt_file.location")
 
     for merged in (old_partial.union(new_partial), new_partial.union(old_partial)):
-        rows = merged.order_by("val").to_list("val", "file.md5", "opt_file.md5")
-        assert rows == [(1, "", None), (2, "m2", "mo")]
+        rows = merged.order_by("val").to_list(
+            "val",
+            "file.md5",
+            "file.is_deleted",
+            "opt_file.md5",
+            "opt_file.is_deleted",
+        )
+        assert rows == [(1, "", False, None, None), (2, "m2", True, "mo", False)]
 
     # Missing a non-added File column still fails union().
     missing_size = dc.read_values(
@@ -1761,7 +1786,7 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
         dc.read_dataset(
             src_name, delta=True, delta_on="file.path", session=test_session
         )
-        .select_except("file.location", "file.md5")
+        .select_except("file.location", "file.md5", "file.is_deleted")
         .save(res_name)
     )
 
@@ -1789,9 +1814,11 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
     )
     # a.txt had md5 '' -> 'm1' with same etag/size: default compare skips reprocessing!
     assert processed == ["b.txt"]
-    assert updated.order_by("file.path").to_list("file.path", "file.md5") == [
-        ("a.txt", ""),
-        ("b.txt", "m2"),
+    assert updated.order_by("file.path").to_list(
+        "file.path", "file.md5", "file.is_deleted"
+    ) == [
+        ("a.txt", "", False),
+        ("b.txt", "m2", False),
     ]
 
 

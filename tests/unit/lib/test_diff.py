@@ -1060,3 +1060,103 @@ def test_diff_default_compare_ignores_empty_vs_populated_file_md5(test_session):
         "etag_mod.txt": CompareStatus.MODIFIED,
         "md5_mod.txt": CompareStatus.MODIFIED,
     }
+
+
+def test_file_diff_detects_is_deleted_change_and_preserves_md5_and_subclasses(
+    test_session,
+):
+    left = dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="same_meta.txt",
+                version="1",
+                etag="e2",
+                md5="m1",
+                is_deleted=False,
+            ),
+            File(
+                source="gs://b",
+                path="deleted_only.txt",
+                version="1",
+                etag="e1",
+                md5="m1",
+                is_deleted=True,
+            ),
+        ],
+        session=test_session,
+    )
+    right = dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="same_meta.txt",
+                version="1",
+                etag="e1",
+                md5="m1",
+                is_deleted=False,
+            ),
+            File(
+                source="gs://b",
+                path="deleted_only.txt",
+                version="1",
+                etag="e1",
+                md5="m1",
+                is_deleted=False,
+            ),
+        ],
+        session=test_session,
+    )
+    diff = left.file_diff(right, same=True, status_col="s")
+    assert dict(diff.to_list("file.path", "s")) == {
+        "same_meta.txt": CompareStatus.SAME,
+        "deleted_only.txt": CompareStatus.MODIFIED,
+    }
+
+    # Dropping file.is_deleted or overriding it in a subclass falls back cleanly.
+    no_del = left.select_except("file.is_deleted").file_diff(
+        right, same=True, status_col="s"
+    )
+    assert dict(no_del.to_list("file.path", "s")) == {
+        "same_meta.txt": CompareStatus.SAME,
+        "deleted_only.txt": CompareStatus.SAME,
+    }
+
+    class StrDeletedFile(File):
+        is_deleted: str = "no"  # type: ignore[assignment]
+
+    sub_left = dc.read_values(
+        file=[
+            StrDeletedFile(
+                source="s3://b", path="a", version="1", etag="e1", is_deleted="yes"
+            )
+        ],
+        session=test_session,
+    )
+    sub_right = dc.read_values(
+        file=[
+            StrDeletedFile(
+                source="s3://b", path="a", version="1", etag="e1", is_deleted="no"
+            )
+        ],
+        session=test_session,
+    )
+    assert sub_left.file_diff(sub_right, same=True, status_col="s").to_values("s") == [
+        CompareStatus.SAME
+    ]
+
+    # Multi-version histories compare cleanly with explicit version key in diff().
+    history = dc.read_values(
+        file=[
+            File(source="s3://b", path="a", version="v1", etag="e1", is_deleted=False),
+            File(source="s3://b", path="a", version="m1", etag="", is_deleted=True),
+        ],
+        session=test_session,
+    )
+    ver_diff = history.diff(
+        history,
+        on=["file.source", "file.path", "file.version"],
+        same=True,
+        status_col="s",
+    )
+    assert ver_diff.to_values("s") == [CompareStatus.SAME, CompareStatus.SAME]

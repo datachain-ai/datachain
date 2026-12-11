@@ -1450,3 +1450,35 @@ def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
     assert isinstance(obj, OwnedFile)
     assert obj.label == 7
     assert obj.md5 == "prior-checksum"
+
+
+def test_read_lance_strips_metadata_when_writer_advertised_is_deleted_is_dropped(
+    tmp_dir, test_session
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    path = tmp_dir / "modern_deleted_table.lance"
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_lance(path)
+    ds = lance.dataset(path)
+    ds.drop_columns(["file.is_deleted"])
+
+    decoded = arrow._decode_lance_schema(lance.dataset(path).schema)
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
+    loaded = dc.read_lance(path, session=test_session)
+    assert "file.is_deleted" not in loaded.signals_schema.values
+    (row_file,) = loaded.to_values("file")
+    assert not isinstance(row_file, File)
+    assert not hasattr(row_file, "is_deleted")

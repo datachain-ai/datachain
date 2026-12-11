@@ -618,11 +618,19 @@ def test_clone_without_file_signals():
 
 
 def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
-    plain = SignalSchema({"feature": int, "md5": str})
-    assert plain.clone_without_file_signals().values == {"feature": int, "md5": str}
+    plain = SignalSchema({"feature": int, "md5": str, "is_deleted": int})
+    assert plain.clone_without_file_signals().values == {
+        "feature": int,
+        "md5": str,
+        "is_deleted": int,
+    }
 
-    nested = SignalSchema({"file": File, "md5": str})
-    assert nested.clone_without_file_signals().values == {"file": File, "md5": str}
+    nested = SignalSchema({"file": File, "md5": str, "is_deleted": bool})
+    assert nested.clone_without_file_signals().values == {
+        "file": File,
+        "md5": str,
+        "is_deleted": bool,
+    }
 
 
 def test_clone_without_sys_signals():
