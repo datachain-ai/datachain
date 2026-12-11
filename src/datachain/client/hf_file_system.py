@@ -149,10 +149,10 @@ class PinnedHfFileSystem(HfFileSystem):
     ) -> HfFileSystemResolvedRepositoryPath | HfFileSystemResolvedBucketPath:
         # datasets/org/repo@main/a.txt with revision <sha> resolves as
         # datasets/org/repo@<sha>/a.txt; a bucket path has no revision
-        if uri := self._commit_uri(path, revision):
+        if commit := self._commit_uri(path, revision):
             # a commit can't move: skip the SDK's repo_info check
             return HfFileSystemResolvedRepositoryPath(
-                uri.type, uri.id, uri.revision, uri.path_in_repo
+                commit.type, commit.id, commit.revision or "", commit.path_in_repo
             )
         path = self._strip_protocol(path)
         if revision is None or path.startswith("buckets/"):
