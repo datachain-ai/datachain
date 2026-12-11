@@ -3138,13 +3138,21 @@ class DatasetQuery:
 
     def _session_reading(self, other: "DatasetQuery") -> Session:
         """This query's session, reading files of `other`'s storage sources
-        with the client configs they were listed with."""
-        ours = self.catalog.source_client_configs
-        theirs = other.catalog.source_client_configs
-        if theirs.keys() <= ours.keys():
+        with the client configs they were listed with, and its Lance tables with
+        their storage options."""
+        ours, theirs = self.catalog, other.catalog
+        if (
+            theirs.source_client_configs.keys() <= ours.source_client_configs.keys()
+            and theirs.lance_storage_options.keys() <= ours.lance_storage_options.keys()
+        ):
             return self.session
         catalog = self.catalog.copy()
-        catalog.source_client_configs = theirs | ours
+        catalog.source_client_configs = (
+            theirs.source_client_configs | ours.source_client_configs
+        )
+        catalog.lance_storage_options = (
+            theirs.lance_storage_options | ours.lance_storage_options
+        )
         return self.session._with_catalog(catalog)
 
     def union(self, dataset_query: "DatasetQuery") -> "DatasetQuery":

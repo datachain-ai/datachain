@@ -36,7 +36,8 @@ def _filter_fields(
         col_type = field.type
         anno, optional = unwrap_optional(output[name])
         if (
-            anno in (int, str, bool, bytes)
+            not isinstance(col_type, pa.BaseExtensionType)
+            and anno in (int, str, bool, bytes)
             and (optional or not field.nullable)
             and not pa.types.is_null(col_type)
             and not pa.types.is_uint64(col_type)
@@ -73,7 +74,9 @@ def _compare(
             and value
             and all(type(v) is kind for v in value)
         ):
-            return col.isin(value) if op is sa_op.in_op else ~col.isin(value)
+            # NULL is never a member, so NOT IN keeps it, as ClickHouse does
+            isin = col.is_valid() & col.isin(value)
+            return isin if op is sa_op.in_op else ~isin
         if op in (sa_op.between_op, sa_op.not_between_op):
             lo, hi = (literal(b) for b in right.clauses)
             if type(lo) is kind and type(hi) is kind:
@@ -105,7 +108,8 @@ def _arrow_predicate(
             else (inner if expr.operator is sa_op.is_true else ~inner)
         )
     if (field := _filter_field(expr, fields)) is not None and field[1] is bool:
-        return pc.field(field[0])
+        # a dictionary-encoded bool has no `invert`/`and` kernel; `==` decodes it
+        return pc.field(field[0]) == True  # noqa: E712
     if (
         isinstance(expr, BinaryExpression)
         # e.g. between(..., symmetric=True); "_" keys are SQLAlchemy internals
