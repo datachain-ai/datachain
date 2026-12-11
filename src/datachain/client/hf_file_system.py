@@ -111,7 +111,8 @@ class _PinnedStreamFile(HfFileSystemStreamFile):
             and (length := headers.get("Content-Length"))
             and str(length).isdigit()
         ):
-            known = getattr(self, "size", None)  # from the first full response
+            # from the first full response; reading .size can fetch metadata
+            known = vars(self).get("_size", vars(self).get("size"))
             if known is not None and int(length) != known:
                 raise OSError(f"{self.path} is {length} bytes, not {known} bytes")
             self.size = int(length)
