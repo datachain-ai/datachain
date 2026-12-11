@@ -2932,6 +2932,36 @@ class DatasetQuery:
 
         return sampled.limit(n)
 
+    @detach
+    def deterministic_sample(
+        self,
+        *,
+        seed: int,
+        is_frac: bool,
+        target: float | tuple[tuple[tuple[Any, ...], float], ...],
+        by_cols: tuple[str, ...] = (),
+        strata_cols: tuple[str, ...] = (),
+        prob_col: str | None = None,
+        keep_db_cols: tuple[str, ...] | None = None,
+    ) -> "Self":
+        from .sample import SQLSample
+
+        query = self.clone()
+        materialize = bool(by_cols and set(strata_cols) - set(by_cols) and self.steps)
+        query.steps.append(
+            SQLSample(
+                seed=seed,
+                is_frac=is_frac,
+                target=target,
+                by_cols=by_cols,
+                strata_cols=strata_cols,
+                prob_col=prob_col,
+                keep_db_cols=keep_db_cols,
+                materialize=materialize,
+            )
+        )
+        return query
+
     def clone(self, new_table=True) -> "Self":
         obj = copy(self)
         obj.steps = self.steps.copy()

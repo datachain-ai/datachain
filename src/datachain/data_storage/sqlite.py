@@ -1,8 +1,10 @@
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from functools import cached_property, partial, wraps
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
@@ -65,10 +67,12 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.base import Engine
     from sqlalchemy.schema import SchemaItem
     from sqlalchemy.sql._typing import _FromClauseArgument, _OnClauseArgument
-    from sqlalchemy.sql.elements import ColumnElement
+    from sqlalchemy.sql.elements import ClauseElement, ColumnElement
 
 
 logger = logging.getLogger("datachain")
+
+_SQLITE_ADAPTER_LOCK = threading.Lock()
 
 RETRY_START_SEC = 0.01
 RETRY_MAX_TIMES = 10
@@ -319,6 +323,21 @@ class SQLiteDatabaseEngine(DatabaseEngine):
             extend_existing=True,
         )
 
+    @classmethod
+    def compile_to_args(
+        cls, statement: "ClauseElement", **kwargs
+    ) -> tuple[str] | tuple[str, dict[str, Any]]:
+        args = super().compile_to_args(statement, **kwargs)
+        if len(args) == 2:
+            sql, params = args
+            if any(isinstance(v, datetime) for v in params.values()):
+                params = {
+                    k: adapt_datetime(v) if isinstance(v, datetime) else v
+                    for k, v in params.items()
+                }
+            return sql, params
+        return args
+
     @retry_sqlite_locks
     def execute(self, query) -> sqlite3.Cursor:
         if self.is_closed:
@@ -414,14 +433,24 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
         chunksize = self.max_variable_number // num_columns
 
-        return df.to_sql(
-            table_name,
-            self.db,
-            if_exists="append",
-            index=False,
-            method="multi",
-            chunksize=chunksize,
-        )
+        # pandas.io.sql.SQLiteTable._register_date_adapters() overwrites the
+        # global sqlite3 datetime adapter with val.isoformat(" "), which keeps
+        # timezone offsets and breaks comparisons against DataChain's naive UTC
+        # strings. Restore sqlite3's adapter table after to_sql completes.
+        with _SQLITE_ADAPTER_LOCK:
+            prev_adapters = sqlite3.adapters.copy()
+            try:
+                return df.to_sql(
+                    table_name,
+                    self.db,
+                    if_exists="append",
+                    index=False,
+                    method="multi",
+                    chunksize=chunksize,
+                )
+            finally:
+                sqlite3.adapters.clear()
+                sqlite3.adapters.update(prev_adapters)
 
     def cursor(self, factory=None):
         if factory is None:
