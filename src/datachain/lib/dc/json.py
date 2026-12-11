@@ -2,8 +2,8 @@ import copy
 import hashlib
 import os
 import re
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import cloudpickle
 from pydantic import BaseModel
@@ -43,12 +43,14 @@ class _ReadJson(Generator):
             (super().hash(include_body) + parse + schema).encode()
         ).hexdigest()
 
-    def project(self, names: set[str]) -> "_ReadJson | None":
+    def project(
+        self, names: set[str] | None, filters: Sequence[Any] = ()
+    ) -> "_ReadJson | None":
         """Return a copy storing only the model fields that ``names`` use, or None
         when nothing would be dropped. Rows are still validated by the whole model,
-        so a narrowed read keeps the same rows.
+        so a narrowed read keeps the same rows; JSON rows aren't filtered.
         """
-        if self.output is None or self.delta_key:
+        if names is None or self.output is None or self.delta_key:
             return None
         [(column, model)] = self.output.values.items()
         if not (isinstance(model, type) and issubclass(model, BaseModel)):

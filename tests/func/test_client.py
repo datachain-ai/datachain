@@ -1133,18 +1133,21 @@ def test_open_object_reads_without_listing_metadata(client, unknown):
 @pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
 @pytest.mark.parametrize("version_aware", [True], indirect=True)
 @pytest.mark.parametrize("size", [0, 7])
-def test_open_object_rejects_inconsistent_pinned_size(client, mocker, size):
+def test_open_object_rejects_inconsistent_pinned_size(cloud_type, client, mocker, size):
     file = client.get_file_info("dogs/dog1")
     file.size = size
     opened = mocker.spy(client.fs, "open")
     with pytest.raises(FileNotFoundError, match=f"size was {size}, now 4"):
-        client.open_object(file, use_cache=False)
-    assert opened.spy_return.closed
+        client.open_object(file, use_cache=False).read()
+    if cloud_type == "s3" and size:  # a stream of S3 opens nothing of s3fs
+        assert opened.call_count == 0
+    else:
+        assert opened.spy_return.closed
 
 
 @pytest.mark.parametrize(
     "cloud_type,metadata_calls",
-    [("s3", 1), ("gs", 1), ("azure", 2)],
+    [("s3", 0), ("gs", 1), ("azure", 2)],
     indirect=["cloud_type"],
 )
 @pytest.mark.parametrize("version_aware", [False, True], indirect=True)
