@@ -36,6 +36,7 @@ from sqlalchemy import and_, asc, cast, desc, nulls_last, or_
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
+    BindParameter,
     BooleanClauseList,
     Cast,
     Grouping,
@@ -46,6 +47,7 @@ from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain import json
 from datachain.func import literal
+from datachain.func.base import Function
 from datachain.func.func import Func
 from datachain.lib.convert.flatten import (
     classify_field,
@@ -1598,6 +1600,60 @@ class SignalSchema:
         col = Column(db_col)
         return nulls_last(desc(col) if descending else asc(col))
 
+    def _replace_expr_col(self, node: Any, typed_cols: Mapping[str, Column]) -> Any:
+        """Resolve an untyped Column or embedded Function bind node via the schema."""
+        if isinstance(node, BindParameter) and isinstance(node.value, Function):
+            col = node.value.get_column(self)
+            return col.element if isinstance(col, Label) else col
+        # readable arm path (C("block.name")) -> arm-qualified column
+        if not isinstance(node, Column):
+            return None
+        db_col = self.to_db_col(node.name)
+        if db_col in typed_cols:
+            return typed_cols[db_col]
+        if (err := self.multiarm_root_error(node.name)) is not None:
+            raise err
+        return None
+
+    def _rebuild_expr(  # noqa: PLR0911
+        self, node: Any, typed_cols: Mapping[str, Column]
+    ) -> Any:
+        """Reconstruct ``node`` recursively so SQLAlchemy recomputes cached types."""
+        if (replaced := self._replace_expr_col(node, typed_cols)) is not None:
+            return replaced
+        if isinstance(node, (Column, BindParameter)):
+            return node
+        if isinstance(node, Label):
+            return self._rebuild_expr(node.element, typed_cols).label(node.name)
+        if isinstance(node, Grouping):
+            return Grouping(self._rebuild_expr(node.element, typed_cols))
+        if isinstance(node, BinaryExpression):
+            if node.operator in (
+                sa_operators.between_op,
+                sa_operators.not_between_op,
+            ) and hasattr(node.right, "clauses"):
+                return self._rebuild_expr(node.left, typed_cols).operate(
+                    node.operator,
+                    *[self._rebuild_expr(c, typed_cols) for c in node.right.clauses],
+                    symmetric=bool(node.modifiers.get("symmetric")),
+                )
+            return self._rebuild_expr(node.left, typed_cols).operate(
+                node.operator, self._rebuild_expr(node.right, typed_cols)
+            )
+        if isinstance(node, BooleanClauseList):
+            joiner = or_ if node.operator is sa_operators.or_ else and_
+            return joiner(*[self._rebuild_expr(c, typed_cols) for c in node.clauses])
+        if isinstance(node, UnaryExpression) and node.operator is not None:
+            return self._rebuild_expr(node.element, typed_cols).operate(node.operator)
+        if isinstance(node, Cast):
+            return cast(
+                self._rebuild_expr(node.clause, typed_cols), node.typeclause.type
+            )
+        # other node types: rewrite columns/embedded Funcs in place
+        return replacement_traverse(
+            node, {}, lambda element, **_kw: self._replace_expr_col(element, typed_cols)
+        )
+
     def enrich_expr_types(self, expr: "ColumnExpr") -> "ColumnExpr":
         """Rebuild a ColumnExpr expression with typed columns from the schema.
 
@@ -1605,56 +1661,10 @@ class SignalSchema:
         expression tree replacing them with typed columns so SQLAlchemy propagates
         types correctly through operators.
         """
-
         typed_cols = {
             c.name: c for c in self.db_signals(as_columns=True) if isinstance(c, Column)
         }
-
-        def replace_col(node, **_kw):
-            # readable arm path (C("block.name")) -> arm-qualified column
-            if not isinstance(node, Column):
-                return None
-            db_col = self.to_db_col(node.name)
-            if db_col in typed_cols:
-                return typed_cols[db_col]
-            if (err := self.multiarm_root_error(node.name)) is not None:
-                raise err
-            return None
-
-        # Reconstruct explicitly so SQLAlchemy recomputes node types from rewritten
-        # children (a plain clone would keep stale cached types).
-        def rebuild(node):  # noqa: PLR0911
-            if isinstance(node, Column):
-                replaced = replace_col(node)
-                return node if replaced is None else replaced
-            if isinstance(node, Label):
-                return rebuild(node.element).label(node.name)
-            if isinstance(node, Grouping):
-                return Grouping(rebuild(node.element))
-            if isinstance(node, BinaryExpression):
-                if node.operator in (
-                    sa_operators.between_op,
-                    sa_operators.not_between_op,
-                ) and hasattr(node.right, "clauses"):
-                    return rebuild(node.left).operate(
-                        node.operator,
-                        *[rebuild(c) for c in node.right.clauses],
-                        symmetric=bool(node.modifiers.get("symmetric")),
-                    )
-                return rebuild(node.left).operate(node.operator, rebuild(node.right))
-            if isinstance(node, BooleanClauseList):
-                joiner = or_ if node.operator is sa_operators.or_ else and_
-                return joiner(*[rebuild(c) for c in node.clauses])
-            if isinstance(node, UnaryExpression) and node.operator is not None:
-                return rebuild(node.element).operate(node.operator)
-            if isinstance(node, Cast):
-                return cast(rebuild(node.clause), node.typeclause.type)
-            # other node types: rewrite columns in place, leave literals untouched
-            if any(isinstance(n, Column) for n in iterate(node)):
-                return replacement_traverse(node, {}, replace_col)
-            return node
-
-        return rebuild(expr)
+        return self._rebuild_expr(expr, typed_cols)
 
     @staticmethod
     def _optionalize(py_type: DataType, nullable: bool) -> DataType:
@@ -1664,8 +1674,10 @@ class SignalSchema:
 
     @staticmethod
     def _expr_references_nullable(expr: "ColumnExpr") -> bool:
+        from sqlalchemy.sql.elements import ColumnElement
+
         return any(
-            isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
+            isinstance(node, ColumnElement) and getattr(node.type, "dc_nullable", False)
             for node in iterate(expr)
         )
 

@@ -28,6 +28,7 @@ from datachain.sql.sqlite.base import (
     sqlite_byte_hamming_distance,
     sqlite_int_hash_64,
 )
+from datachain.sql.types import Float, SQLType
 from tests.utils import skip_if_not_sqlite
 
 
@@ -1256,3 +1257,58 @@ def test_get_result_type_raises_for_unsupported_operand_value():
         match=r"Unsupported value type to infer column type",
     ):
         expr.get_result_type(schema)
+
+
+def test_func_positional_init_compatibility():
+    from datachain.func.func import Func
+
+    w = func.window(partition_by="grp", order_by="ts")
+    fn = Func(
+        "row_number",
+        lambda: None,
+        None,
+        None,
+        None,
+        int,
+        None,
+        False,
+        False,
+        True,
+        w,
+        "rn",
+    )
+    assert fn.is_window is True
+    assert fn.window is w
+    assert fn.col_label == "rn"
+    assert fn.supports_window is False
+
+
+def test_has_window_recurses_nested_operands():
+    from datachain.func.func import Func
+
+    w = func.window(partition_by="grp", order_by="ts")
+    win = func.lag("v").over(w)
+
+    assert func.case((dc.C("grp") == "a", win), else_=0).has_window() is True
+    assert func.ifelse(dc.C("grp") == "a", 0, win).has_window() is True
+    assert func.case((dc.C("v") == win, 1), else_=0).has_window() is True
+    assert func.lag("v", 1, win).has_window() is True
+    assert Func("f", lambda x: x, cols=[[win]]).has_window() is True
+    assert Func("f", lambda x: x, kwargs={"nested": [win]}).has_window() is True
+
+    assert func.case((dc.C("grp") == "a", 1), else_=0).has_window() is False
+    assert func.ifelse(dc.C("grp") == "a", 1, 0).has_window() is False
+    assert func.lag("v", 1, 0).has_window() is False
+
+
+def test_sqltype_as_nullable_uses_type_copy_and_mixed_float_arithmetic():
+    t = Float()
+    nullable = SQLType.as_nullable(t)
+    assert repr(nullable.impl_instance) == "FLOAT()"
+    assert t.dc_nullable is False
+    assert nullable.dc_nullable is True
+
+    schema = SignalSchema({"s": str, "a": int, "b": float})
+    assert (strlen("s") * 0.1).get_result_type(schema) is float
+    assert (0.5 + func.min("a")).get_result_type(schema) is float
+    assert (func.min("a") + func.min("b")).get_result_type(schema) is float
