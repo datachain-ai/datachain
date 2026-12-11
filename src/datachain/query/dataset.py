@@ -65,7 +65,7 @@ from datachain.lib.listing import ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
-    generate_merge_root_mapping,
+    merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.progress import (
@@ -93,7 +93,6 @@ from datachain.utils import (
 if TYPE_CHECKING:
     from typing import Concatenate, Self
 
-    from sqlalchemy.sql.elements import KeyedColumnElement
     from sqlalchemy.sql.schema import Table
     from typing_extensions import ParamSpec
 
@@ -2146,17 +2145,8 @@ class SQLJoin(Step):
     rname: str
     left_tags: tuple[tuple[str, str], ...] = ()
     right_tags: tuple[tuple[str, str], ...] = ()
-
-    @staticmethod
-    def _split_db_name(name: str) -> tuple[str, str]:
-        if DEFAULT_DELIMITER in name:
-            head, tail = name.split(DEFAULT_DELIMITER, 1)
-            return head, tail
-        return name, ""
-
-    @classmethod
-    def _root_name(cls, name: str) -> str:
-        return cls._split_db_name(name)[0]
+    # None selects the SQL naming convention for joins without a schema plan.
+    right_renames: tuple[tuple[str, str], ...] | None = None
 
     def hash_inputs(self) -> str:
         predicates = (
@@ -2173,6 +2163,10 @@ class SQLJoin(Step):
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
         ]
+        if self.right_renames is not None:
+            parts.append(repr(self.right_renames).encode())
+        if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
+            parts.append(f"full_join_v{version}".encode())
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
@@ -2270,26 +2264,30 @@ class SQLJoin(Step):
         return bound
 
     def _map_right_columns(
-        self,
-        right_columns: "list[KeyedColumnElement[Any]]",
-        root_mapping: dict[str, str],
-        nullable: bool,
-    ) -> "list[KeyedColumnElement[Any]]":
-        mapped: list[KeyedColumnElement[Any]] = []
-        for column in right_columns:
-            original_name = column.name
-            column_root, column_tail = self._split_db_name(original_name)
-            mapped_root = root_mapping[column_root]
-            new_name = (
-                mapped_root
-                if not column_tail
-                else DEFAULT_DELIMITER.join([mapped_root, column_tail])
+        self, left_columns: list[ColumnElement], right_columns: list[ColumnElement]
+    ) -> list[ColumnElement]:
+        if self.right_renames is None:
+            paths = [c.name.partition(DEFAULT_DELIMITER) for c in right_columns]
+            roots = merge_root_mapping(
+                (c.name.partition(DEFAULT_DELIMITER)[0] for c in left_columns),
+                (root for root, _, _ in paths),
+                self.rname,
             )
-            if nullable:
-                column = _as_nullable_scalar(column)
-            if column.name != new_name:
-                column = column.label(new_name)
-            mapped.append(column)
+            renames = {
+                root + sep + tail: roots[root] + sep + tail for root, sep, tail in paths
+            }
+        else:
+            renames = dict(self.right_renames)
+
+        mapped = []
+        for col in right_columns:
+            # A column outside the plan is not a right signal (e.g. one left
+            # in SQL by a projection), so the merged schema can't read it.
+            if (target := renames.get(col.name)) is None:
+                continue
+            if not self.inner:
+                col = _as_nullable_scalar(col)
+            mapped.append(col if target == col.name else col.label(target))
         return mapped
 
     def apply(
@@ -2303,26 +2301,8 @@ class SQLJoin(Step):
         q2 = self.get_query(self.query2, temp_tables, self.right_tags)
 
         q1_columns = _drop_system_columns(q1.c)
-        existing_column_names = {c.name for c in q1_columns}
-        right_columns: list[KeyedColumnElement[Any]] = []
-        right_column_names: list[str] = []
-        for column in q2.c:
-            if column.name.startswith("sys__"):
-                continue
-            right_columns.append(column)
-            right_column_names.append(column.name)
-
-        root_mapping = generate_merge_root_mapping(
-            existing_column_names,
-            right_column_names,
-            extract_root=self._root_name,
-            prefix=self.rname,
-        )
-
-        # right side nullable for a left join, both sides for a full join
-        q2_columns = self._map_right_columns(
-            right_columns, root_mapping, nullable=not self.inner
-        )
+        right_columns = _drop_system_columns(q2.c)
+        q2_columns = self._map_right_columns(q1_columns, right_columns)
         if self.full:
             q1_columns = [_as_nullable_scalar(c) for c in q1_columns]
 
@@ -3174,6 +3154,7 @@ class DatasetQuery:
         rname="right_",
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
+        right_renames: tuple[tuple[str, str], ...] | None = None,
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3201,6 +3182,7 @@ class DatasetQuery:
                     rname,
                     left_tags,
                     right_tags,
+                    right_renames,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,

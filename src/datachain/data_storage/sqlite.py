@@ -22,9 +22,9 @@ from sqlalchemy import (
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
 from sqlalchemy.sql import func
-from sqlalchemy.sql.elements import BinaryExpression, BooleanClauseList
 from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Select
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 import datachain.sql.sqlite
 from datachain import json
@@ -46,6 +46,7 @@ from datachain.error import (
     OutdatedDatabaseSchemaError,
     TableMissingError,
 )
+from datachain.lib.utils import unique_name
 from datachain.namespace import Namespace
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -845,6 +846,8 @@ class SQLiteWarehouse(AbstractWarehouse):
     This is currently used for the local cli.
     """
 
+    FULL_JOIN_VERSION = 1  # keeps duplicate rows
+
     db: SQLiteDatabaseEngine
 
     def __init__(
@@ -1016,41 +1019,42 @@ class SQLiteWarehouse(AbstractWarehouse):
         """
         Join two tables together.
         """
+        joined = sqlalchemy.join(left, right, onclause, isouter=full or not inner)
+        left_rows = sqlalchemy.select(*columns).select_from(joined)
         if not full:
-            join_query = sqlalchemy.join(
-                left,
-                right,
-                onclause,
-                isouter=not inner,
-            )
-            return sqlalchemy.select(*columns).select_from(join_query)
+            return left_rows
 
-        left_right_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(left, right, onclause, isouter=True)
+        # SQLite can build an automatic lookup index for each LEFT JOIN.
+        marker = unique_name("__dc_present", {c.name.lower() for c in joined.left.c})
+        on_ids = {id(e) for e in iterate(joined.onclause)}
+        keys = [c for c in joined.left.c if id(c) in on_ids]
+        marked_left = (
+            sqlalchemy.select(*keys, sqlalchemy.literal(1).label(marker))
+            .select_from(joined.left)
+            .subquery()
         )
-        right_left_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(right, left, onclause, isouter=True)
-        )
+        # Right-only rows match no left row, so other left columns are NULL.
+        replacements = {
+            c: marked_left.c[c.name]
+            if id(c) in on_ids
+            else sqlalchemy.type_coerce(sqlalchemy.null(), c.type)
+            for c in joined.left.c
+        }
 
-        def add_left_rows_filter(exp: BinaryExpression):
-            """
-            Adds filter to right_left_join to remove unmatched left table rows by
-            getting column names that need to be NULL from BinaryExpressions in onclause
-            """
-            return right_left_join.where(
-                getattr(left.c, exp.left.name) == None  # type: ignore[union-attr] # noqa: E711
+        def rebind(expr):
+            return replacement_traverse(expr, {}, replacements.get)
+
+        right_only = (
+            sqlalchemy.select(*(rebind(c) for c in columns))
+            .select_from(
+                sqlalchemy.join(
+                    joined.right, marked_left, rebind(joined.onclause), isouter=True
+                )
             )
-
-        if isinstance(onclause, BinaryExpression):
-            right_left_join = add_left_rows_filter(onclause)
-
-        if isinstance(onclause, BooleanClauseList):
-            for c in onclause.get_children():
-                if isinstance(c, BinaryExpression):
-                    right_left_join = add_left_rows_filter(c)
-
-        union_cte = sqlalchemy.union(left_right_join, right_left_join).cte()
-        return sqlalchemy.select(*union_cte.c).select_from(union_cte)
+            .where(marked_left.c[marker].is_(None))
+        )
+        rows = left_rows.union_all(right_only).cte()
+        return sqlalchemy.select(*rows.c).select_from(rows)
 
     def _system_row_number_expr(self):
         return func.row_number().over()

@@ -2431,6 +2431,18 @@ class DataChain:
             ```
         )
         """
+        merged, _ = self._merge_with_renames(right_ds, on, right_on, inner, full, rname)
+        return merged
+
+    def _merge_with_renames(
+        self,
+        right_ds: "DataChain",
+        on: MergeColType | Sequence[MergeColType],
+        right_on: MergeColType | Sequence[MergeColType] | None,
+        inner: bool,
+        full: bool,
+        rname: str = "right_",
+    ) -> "tuple[Self, dict[str, str]]":
         if on is None:
             raise DatasetMergeError(["None"], None, "'on' must be specified")
 
@@ -2512,31 +2524,30 @@ class DataChain:
 
         def _model_tags(schema: "SignalSchema") -> tuple[tuple[str, str], ...]:
             return tuple(
-                (f"{k}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}", arm_selector(v))
+                (
+                    ColumnMeta.to_db_name(k) + DEFAULT_DELIMITER + TYPE_TAG_FIELD,
+                    arm_selector(v),
+                )
                 for k, v in schema.values.items()
                 if ModelStore.is_pydantic(v)
             )
 
+        merged, renames = signals_schema.merge_with_renames(
+            right_signals_schema, rname, left_nullable=full, right_nullable=not inner
+        )
+        left_tags = _model_tags(signals_schema) if full else ()
+        right_tags = _model_tags(right_signals_schema) if not inner else ()
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
             inner,
             full,
             rname,
-            left_tags=_model_tags(signals_schema) if full else (),
-            right_tags=_model_tags(right_signals_schema) if not inner else (),
+            left_tags=left_tags,
+            right_tags=right_tags,
+            right_renames=tuple(renames.items()),
         )
-        query.feature_schema = None
-        ds = self._evolve(query=query)
-
-        ds.signals_schema = signals_schema.merge(
-            right_signals_schema,
-            rname,
-            left_nullable=full,
-            right_nullable=not inner,
-        )
-
-        return ds
+        return self._evolve(query=query, signal_schema=merged), renames
 
     def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
         """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
