@@ -151,7 +151,9 @@ def _as_document(value: Any) -> Document:
     return Document(data, "application/pdf")
 
 
-def resolve(value: Any, type_: Media | None = None) -> Content:
+def resolve(
+    value: Any, type_: Media | None = None, *, suggest_type: bool = True
+) -> Content:
     """Resolve a column value to the modality the model receives.
 
     With no ``type_``, the value's type decides: image types become images and
@@ -163,7 +165,7 @@ def resolve(value: Any, type_: Media | None = None) -> Content:
     if type_ == "document":
         return _as_document(value)
     if type_ == "text":
-        return _as_text(value)
+        return _as_text(value, suggest_type=suggest_type)
     if isinstance(value, (ImageFile, VideoFrame)):
         return _as_image(value)
     if isinstance(value, (AudioFile, VideoFile)):
@@ -172,7 +174,7 @@ def resolve(value: Any, type_: Media | None = None) -> Content:
             "first (e.g. a VideoFragment from video.get_fragment(start, end), video "
             "frames, or an audio transcript) and pass that column"
         )
-    return _as_text(value)
+    return _as_text(value, suggest_type=suggest_type)
 
 
 def _jpeg(array: Any, max_edge: int) -> Image:
@@ -197,6 +199,8 @@ def _video_content(
     Locates frames by presentation timestamp (handling variable frame rates
     and non-zero start times), resizes each to ``max_edge`` px JPEG, skips
     duplicate frames, and prefixes each with ``[label t=<seconds>s]``.
+    Raises ``LLMError`` when ``start`` is past the container duration (when
+    duration metadata is present).
     """
     from datachain.lib.video import video_frames_at
 
@@ -245,7 +249,7 @@ def resolve_parts(
         return [resolve(value, type_)]
     if isinstance(value, VideoFragment):
         return _video_content(value, frames=frames, max_edge=max_edge, label=label)
-    part = resolve(value)
+    part = resolve(value, suggest_type=label is None)
     if label is None:
         return [part]
     if isinstance(part, Text):

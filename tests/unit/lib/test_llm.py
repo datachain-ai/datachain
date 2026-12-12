@@ -980,23 +980,56 @@ def test_multi_col_on_error_null(fake_llm):
 
 
 def test_multi_col_equality_arity_and_bind_snapshot(fake_llm):
+    import threading
+
     assert (
         llm.complete(["a", "b"])
         == llm.complete(("a", "b"))
         == llm.complete({"a": "a", "b": "b"})
     )
 
-    spec = llm.complete(["a", "b"], "prompt A", temperature=0.1)
-    f = bind(spec, llm="m")
+    class OpaqueClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+        def __repr__(self) -> str:
+            return "OpaqueClient()"
+
+    client = OpaqueClient()
+    llm_params = {"extra_body": {"mode": "A"}}
+    spec = llm.complete(
+        ["a", "b"], "prompt A", temperature=0.1, extra_body={"k": [1]}, client=client
+    )
+    assert isinstance(spec.col, dict)
+    spec.col["c"] = "extra"  # mutating live col dict must not break arity/identity
+    f = bind(spec, llm="m", llm_params=llm_params)
     spec.prompt = "prompt B"
     spec.params["temperature"] = 0.9
+    spec.params["extra_body"]["k"].append(2)
+    llm_params["extra_body"]["mode"] = "B"
 
     with pytest.raises(TypeError, match="expected 2 positional arguments"):
         f("only_one")
 
     assert f("x", "y") == "hello"
-    assert fake_llm.calls[-1]["messages"][0]["content"].startswith("prompt A")
-    assert fake_llm.calls[-1]["temperature"] == 0.1
+    call = fake_llm.calls[-1]
+    assert call["messages"][0]["content"].startswith("prompt A")
+    assert call["temperature"] == 0.1
+    assert call["extra_body"] == {"k": [1]}
+    assert call["client"] is client
+
+    # Nested llm_params dict is also snapshotted at bind time.
+    llm_params2 = {"extra_body": {"mode": "A"}}
+    f2 = bind(llm.complete("a"), llm="m", llm_params=llm_params2)
+    llm_params2["extra_body"]["mode"] = "B"
+    assert f2("x") == "hello"
+    assert fake_llm.calls[-1]["extra_body"] == {"mode": "A"}
+
+
+def test_multi_col_binary_bytes_error_does_not_suggest_type():
+    with pytest.raises(engine.LLMError, match="decode it to text first") as exc:
+        build_multi_messages(None, [("raw", b"\xff\xfe")])
+    assert "type=" not in str(exc.value)
 
 
 def test_on_error_null_identity_includes_retries_and_fallback():
