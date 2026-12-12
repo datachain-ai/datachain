@@ -41,7 +41,7 @@ Never use: `from datachain import File, C, func`
 - `.batch_map(result=my_batch_function, batch=32)` -- lists of inputs with one output per input; subclass `dc.BatchMapper` for model setup ([guide](https://docs.datachain.ai/guide/batch-inference/))
 - `.map(result=my_function)` -- Python operation per record (needs `settings(parallel=N)` for perf)
 - `.map(leak=dc.checks.secrets("col"))`, `dc.checks.canary()`, `dc.checks.sensors()`, `dc.checks.compatible()` -- deterministic zero-token checks (run before LLM calls)
-- `.settings(llm="provider/model").map(grade=dc.evals.judge("col", prompt))` -- LLM judge returning `Score` (errors and `"abstain"` stay distinct from `0.0` / `passed=False`)
+- `.settings(llm="openai/gpt-4o-mini").map(grade=dc.evals.judge("col", prompt))` -- LLM judge returning `Score` (errors and `"abstain"` stay distinct from `0.0` / `passed=False`)
 - `.gen(chunks=split_function)` -- expand one record to many
 - `.agg(summary=aggregate_fn, partition_by="group_col")` -- group and reduce
 - `.merge(other, on="key")` -- join two chains

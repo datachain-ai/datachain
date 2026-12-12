@@ -323,18 +323,47 @@ def sensors(
     tolerance: float = 0.1,
     meta_col: str | None = None,
 ) -> CheckSpec:
-    """Check MCAP topic publish rates against expected Hz.
+    """Check MCAP topic publish rates against expected Hz inside `.map()`.
 
-    Reads `col` (MCAP summary) by default. With `meta_col`, reads per-episode
-    counts and timestamps from `meta_col` instead (no `summary` column needed).
-    Missing or incomplete episode metadata fails with
-    `Finding(rule="insufficient_episode_metadata", ...)`.
+    Compares each topic's observed `messages / duration` rate against `expect`
+    locally with no model calls. Reads `col` (MCAP summary) by default, or
+    per-episode counts and timestamps from `meta_col` when set.
 
     Args:
         col: MCAP summary column name (default `"summary"`).
         expect: Mapping of `{topic: expected_hz}`.
         tolerance: Allowed relative error (default `0.1`, i.e. ±10%).
         meta_col: Optional episode metadata column (e.g. `"meta"`).
+
+    Returns:
+        A `Check` column on the chain with `passed: bool` and
+        `findings: list[Finding]` (rules: `"missing_topic"`,
+        `"rate_out_of_tolerance"`, `"no_summary"`, `"invalid_duration"`, etc.).
+
+    Example:
+        ```py
+        import datachain as dc
+        from datachain import checks
+
+        chain = dc.read_values(
+            summary=[
+                {"duration": 10.0, "topics": [{"topic": "/cam/rgb", "messages": 300}]},
+                {"duration": 10.0, "topics": [{"topic": "/cam/rgb", "messages": 120}]},
+            ]
+        )
+        checked = chain.map(
+            rates=checks.sensors("summary", expect={"/cam/rgb": 30.0}, tolerance=0.1)
+        )
+        print(checked.to_values("rates"))
+        # [
+        #     Check(passed=True, findings=[], source="checks.sensors"),
+        #     Check(
+        #         passed=False,
+        #         findings=[Finding(rule="rate_out_of_tolerance", detail="...", ...)],
+        #         source="checks.sensors",
+        #     ),
+        # ]
+        ```
     """
     return SensorsCheckSpec(
         col=col, expect=expect, tolerance=tolerance, meta_col=meta_col
@@ -351,7 +380,8 @@ def compatible(
 ) -> CheckSpec:
     """Check that a dataset source matches expected robot type, fps, and features.
 
-    Pass `like` to load expectations from a reference LeRobot dataset's
+    Validates LeRobot/robotics source metadata locally inside `.map()`. Pass
+    `like` to load expectations from a reference LeRobot dataset's
     `meta/info.json`, or pass `robot_type`, `fps`, and `features` directly.
 
     Args:
@@ -360,6 +390,36 @@ def compatible(
         robot_type: Expected robot type string (e.g. `"so101"`).
         fps: Expected frame rate in Hz.
         features: Expected feature specs (`{name: {"dtype": ..., "shape": ...}}`).
+
+    Returns:
+        A `Check` column on the chain with `passed: bool` and
+        `findings: list[Finding]` (rules: `"robot_type_mismatch"`,
+        `"fps_mismatch"`, `"missing_feature"`, `"feature_shape_mismatch"`, etc.).
+
+    Example:
+        ```py
+        import datachain as dc
+        from datachain import checks
+
+        chain = dc.read_values(
+            source=[
+                {"robot_type": "so101", "fps": 30.0},
+                {"robot_type": "aloha", "fps": 30.0},
+            ]
+        )
+        checked = chain.map(
+            compat=checks.compatible("source", robot_type="so101", fps=30.0)
+        )
+        print(checked.to_values("compat"))
+        # [
+        #     Check(passed=True, findings=[], source="checks.compatible"),
+        #     Check(
+        #         passed=False,
+        #         findings=[Finding(rule="robot_type_mismatch", detail="...", ...)],
+        #         source="checks.compatible",
+        #     ),
+        # ]
+        ```
     """
     return CompatibleCheckSpec(
         col=col,

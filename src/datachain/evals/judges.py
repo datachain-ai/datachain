@@ -852,8 +852,8 @@ def judge(
 ) -> JudgeSpec:
     """Score each row with an LLM judge inside `.map()`.
 
-    Uses per-call `llm=` or inherits `.settings(llm="provider/model")` at bind
-    time (raising `LLMConfigError` if neither is set). Errors go into
+    Uses per-call `llm=` or inherits `.settings(llm="openai/gpt-4o-mini")` at
+    bind time (raising `LLMConfigError` if neither is set). Errors go into
     `Score.error` and never become `0.0` or `passed=False`.
 
     Args:
@@ -871,23 +871,28 @@ def judge(
             for the input (+ context) per call/window.
         frames: Frames sampled from a `VideoFragment` input.
         max_edge: Longest side in pixels for sampled video frames.
-        llm: Per-call `"provider/model"` override over `.settings(llm=...)`.
+        llm: Per-call model override (e.g. `"anthropic/claude-haiku-4-5"`) over
+            `.settings(llm=...)`.
         retries: Transient provider error retry budget.
         fallback: Model string(s) tried if the primary model fails.
         **params: Extra arguments forwarded to the underlying model call.
+
+    Returns:
+        A column of `Score` values on the chain, each containing `value`,
+        `passed`, `verdict`, `rationale`, `error`, `usage`, `source`,
+        `config_hash`, and `input_hash`.
 
     Example:
         ```py
         import datachain as dc
         from datachain import evals
 
-        chain = dc.read_values(
-            question=["What is 2+2?"],
-            answer=["4"],
-        )
+        chain = dc.read_values(question=["What is 2+2?"], answer=["4"])
         scored = chain.settings(llm="openai/gpt-4o-mini").map(
-            ok=evals.judge("answer", "Is the answer correct?", context="question"),
+            grade=evals.judge("answer", "Is the answer correct?", context="question"),
         )
+        print(scored.to_values("grade"))
+        # [Score(value=1.0, passed=True, verdict="pass", rationale="...", ...)]
         ```
     """
     return JudgeSpec(

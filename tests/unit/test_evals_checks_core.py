@@ -12,7 +12,7 @@ import datachain as dc
 from datachain import checks, evals
 from datachain.checks import Check, Finding
 from datachain.evals import Issue, Outcome, Score
-from datachain.evals._judge import JudgeSpec, _compute_input_hash, _sanitize_error
+from datachain.evals.judges import JudgeSpec, _compute_input_hash, _sanitize_error
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import File, VideoFile, VideoFragment, VideoFrame
 from datachain.lib.mcap import McapSummary, McapTopic
@@ -502,7 +502,7 @@ def test_judge_rejects_batch_map(test_session):
             "assert 'numpy' not in sys.modules"
         ),
         (
-            "from datachain.evals._judge import Windowed; "
+            "from datachain.evals.judges import Windowed; "
             "import datachain as dc; "
             "assert callable(dc.evals.judge); "
             "assert dc.evals.Windowed is Windowed"

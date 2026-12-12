@@ -11,7 +11,7 @@ import pytest
 import datachain as dc
 from datachain import evals
 from datachain.evals import Score, Windowed
-from datachain.evals._judge import JudgeSpec, _sum_usage
+from datachain.evals.judges import JudgeSpec, _sum_usage
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import VideoFile, VideoFragment
 from datachain.llm import engine
@@ -52,9 +52,9 @@ class _LabeledFramesEpisode(DataModel):
 
 
 def _patch_multipart_parts(monkeypatch: pytest.MonkeyPatch) -> None:
-    real_resolve = evals._judge.resolve_parts
+    real_resolve = evals.judges.resolve_parts
     monkeypatch.setattr(
-        evals._judge,
+        evals.judges,
         "resolve_parts",
         lambda v, **kw: (
             v.to_parts()
@@ -221,7 +221,7 @@ def test_sum_usage_preserves_cache_reasoning_cost_and_bounds(fake_llm, test_sess
     assert overflow_cost is not None and overflow_cost.cost_usd is None
 
     # Default truncation preserves short context intact even on huge inputs.
-    from datachain.evals._judge import _apply_text_budget
+    from datachain.evals.judges import _apply_text_budget
     from datachain.llm.content import Text
 
     ref_ctx = "Context:\nReference answer: grade against this reference only."
