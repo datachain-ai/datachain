@@ -157,7 +157,14 @@ A coarser grain is right when the operation itself emits one unit per file (one 
 def detect_per_frame(file: dc.VideoFile, model) -> Iterator[Detection]:
     for frame in file.get_frames(step=...):
         for box in model(frame.get_np()).boxes:
-            yield Detection(source=file, frame_idx=..., timestamp=..., label=..., confidence=..., bbox=...)  # pass the source through
+            yield Detection(
+                source=file,
+                frame_idx=...,
+                timestamp=...,
+                label=...,
+                confidence=...,
+                bbox=...,
+            )  # pass the source through
 ```
 
 When the user needs a plain string path, keep the typed file and add the string as a second column.
@@ -460,9 +467,13 @@ dc.read_json("s3://bucket/ann.json", jmespath="images")
 dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
 # a row per MCAP file/episode; duration=10: windows; meta="{stem}.json": sidecars; allow_full_scan=True: no-summary fallback
-dc.read_mcap("s3://bucket/logs/", topics="/joint_states", meta="{stem}.json", delta=True)
+dc.read_mcap(
+    "s3://bucket/logs/", topics="/joint_states", meta="{stem}.json", delta=True
+)
 # LeRobot v3: single or multi-root campaigns, missing="keep"|"skip"|"raise", delta=True
-dc.read_lerobot(["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"], missing="keep", delta=True)
+dc.read_lerobot(
+    ["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"], missing="keep", delta=True
+)
 dc.read_pandas(df)
 dc.read_values(scores=[1.2, 3.4])
 dc.read_records([{"a": 1}], schema={"a": int})
@@ -525,16 +536,40 @@ chain.select_except("internal_id")
 chain.merge(other, on="id", right_on="meta.id")  # left join (default)
 chain.merge(other, on="id", inner=True)  # inner
 chain.merge(other, on="id", full=True)  # full outer
-chain.merge(other, on="id", validate="m:1")  # key-uniqueness validation ("1:1"|"1:m"|"m:1"|"m:m")
+chain.merge(
+    other, on="id", validate="m:1"
+)  # key-uniqueness validation ("1:1"|"1:m"|"m:1"|"m:m")
 chain.union(other)  # widens T <-> T | None and additive Optional columns/fields
 chain.subtract(other)
 chain.diff(other, on="id", compare=["score"])
 chain.file_diff(other)
 chain.fillna(0, label="unknown")  # constant defaults for bool/int/float/str
-chain.unnest("tags", output="tag", index="idx", keep_empty=True)  # native 1:N list expansion
-chain.group_runs(C("speed") > 10, time="t", partition_by="episode_id", max_gap=2.0, peak=func.max("speed"))
-chain.pair_by("task_id", score="score", value="answer", k=1, min_margin=0.2, names=("chosen", "rejected"), index="pair_idx")
-chain.sample({"train": 100, "val": 20}, by="episode_id", strata="split", seed=42, prob_col="sample_prob")
+chain.unnest(
+    "tags", output="tag", index="idx", keep_empty=True
+)  # native 1:N list expansion
+chain.group_runs(
+    C("speed") > 10,
+    time="t",
+    partition_by="episode_id",
+    max_gap=2.0,
+    peak=func.max("speed"),
+)
+chain.pair_by(
+    "task_id",
+    score="score",
+    value="answer",
+    k=1,
+    min_margin=0.2,
+    names=("chosen", "rejected"),
+    index="pair_idx",
+)
+chain.sample(
+    {"train": 100, "val": 20},
+    by="episode_id",
+    strata="split",
+    seed=42,
+    prob_col="sample_prob",
+)
 chain.sample(frac=0.1, seed=0)
 ```
 
@@ -545,8 +580,12 @@ chain.sample(frac=0.1, seed=0)
 ```python
 chain.map(col_name=fn)  # 1 input → 1 output record
 chain.batch_map(col_name=fn, batch=32)  # lists in, one output per input row
-chain.flat_map(col_name=fn, keep_empty=False, index="idx")  # 1 input → N output records (keeps parent columns)
-chain.fill_map(where=C("score") < 0.5, col_name=fn)  # conditional/backfill mapper only on matching/missing rows
+chain.flat_map(
+    col_name=fn, keep_empty=False, index="idx"
+)  # 1 input → N output records (keeps parent columns)
+chain.fill_map(
+    where=C("score") < 0.5, col_name=fn
+)  # conditional/backfill mapper only on matching/missing rows
 chain.gen(col_name=fn)  # advanced 1:N: replaces schema (drops parent columns)
 chain.agg(col_name=fn, partition_by="key")
 ```
@@ -609,7 +648,9 @@ chain.to_parquet("s3://bucket/shards/", max_shard_bytes=256 * 1024 * 1024)
 chain.to_csv("out.csv")
 chain.to_pytorch(transform=..., tokenizer=...)
 chain.to_lerobot(delta_timestamps={"observation.state": [-0.1, 0.0]}, stats="recompute")
-chain.to_storage("s3://output/", signal="file", placement="filepath")  # TreeFile defaults to placement="relpath"
+chain.to_storage(
+    "s3://output/", signal="file", placement="filepath"
+)  # TreeFile defaults to placement="relpath"
 chain.count()
 chain.sum("column")
 chain.avg("column")
@@ -891,17 +932,21 @@ class Analysis(BaseModel):
     confidence: float
     topics: list[str]
 
+
 def analyze(file: dc.File, client) -> Analysis:
     resp = client.messages.create(
         model="claude-sonnet-4-6", max_tokens=1024, messages=[...]
     )
     return Analysis.model_validate_json(resp.content[0].text)
 
-(dc.read_storage("s3://docs/")
-   .setup(client=anthropic.Anthropic)
-   .settings(parallel=8)
-   .map(result=analyze)
-   .save("analyzed"))
+
+(
+    dc.read_storage("s3://docs/")
+    .setup(client=anthropic.Anthropic)
+    .settings(parallel=8)
+    .map(result=analyze)
+    .save("analyzed")
+)
 ```
 
 **Metadata analytics (no Python needed):**
@@ -955,8 +1000,12 @@ checked = (
     .save("agent_evaluated")
 )
 
-summary = dc.evals.compare(checked, by="arm", metric="grade", baseline="v1", on="task_id")
-regressions = dc.evals.diff(checked, by="arm", baseline="v1", candidate="v2", on="task_id")
+summary = dc.evals.compare(
+    checked, by="arm", metric="grade", baseline="v1", on="task_id"
+)
+regressions = dc.evals.diff(
+    checked, by="arm", baseline="v1", candidate="v2", on="task_id"
+)
 detector_report = dc.evals.validate_detector(checked, pred="grade", gold="outcome")
 ```
 

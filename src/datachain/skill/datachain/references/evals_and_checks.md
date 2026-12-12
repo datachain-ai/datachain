@@ -19,7 +19,9 @@ scored = (
     .gen(clip=lambda file: file.get_fragments(duration=5), output=dc.VideoFragment)
     .settings(llm="openai/gpt-4o-mini", parallel=4)
     .map(
-        scene=dc.llm.complete("clip", schema=Scene, frames=12, max_edge=768, on_error="null"),
+        scene=dc.llm.complete(
+            "clip", schema=Scene, frames=12, max_edge=768, on_error="null"
+        ),
         label=dc.llm.classify("clip", into=["ok", "unsafe"], frames=8, on_error="null"),
         risk=dc.llm.score("clip", prompt="safety risk 0..1", frames=8, on_error="null"),
     )
@@ -60,7 +62,9 @@ judged = (
             kind="pass_fail",
             context="task",
             allow_abstain=True,
-            strategy=dc.evals.Windowed(overlap_tokens=512, max_windows=8, agg="all_pass"),
+            strategy=dc.evals.Windowed(
+                overlap_tokens=512, max_windows=8, agg="all_pass"
+            ),
             max_input_tokens=32_000,
         )
     )
