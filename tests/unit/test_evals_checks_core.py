@@ -120,7 +120,6 @@ def test_exports_and_builtin_models(test_session):
     assert not hasattr(evals, "compute_input_hash")
     assert sorted(checks.__all__) == [
         "Check",
-        "CheckSpec",
         "Finding",
         "canary",
         "compatible",

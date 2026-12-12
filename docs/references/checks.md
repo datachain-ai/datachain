@@ -1,65 +1,38 @@
 # Checks
 
-LLM calls are powerful, but slow and expensive. Many data quality, safety, and
-schema checks do not need a model at all—code can verify them locally,
-deterministically, and at zero token cost across millions of rows.
+LLM calls are slow and expensive; data quality, safety, and schema checks do
+not need a model. `datachain.checks` runs deterministic Python checks in
+parallel (`.settings(parallel=True)` or distributed `workers=N`) with zero
+tokens—and once saved, filtering and aggregating `Check` columns runs in SQL at
+database speed.
 
-`datachain.checks` provides fast, deterministic checks built to **complement**
-LLM pipelines and agents:
+Use checks to **complement** LLMs and agents: gate bad, leaked, or incompatible
+rows before calling [`datachain.evals`](evals.md) or [`datachain.llm`](llm.md),
+or pair deterministic pass/fail signals with LLM verdicts in the same chain.
 
-- **Gate before calling an LLM:** drop leaked credentials, contaminated
-  benchmark canaries, broken sensor streams, or mismatched dataset schemas
-  before spending tokens on [`datachain.evals`](evals.md) or
-  [`datachain.llm`](llm.md).
-- **Pair with LLM verdicts:** combine cheap deterministic pass/fail signals
-  with LLM judge scores in the same chain, or expose them as reliable,
-  reproducible guardrails for AI agents.
-
-## How checks work
-
-Pass any check to `.map(name=checks.<check>(...))`. DataChain runs it on each
-row—using regex rules, substring/GUID scanners, or metadata math with no model
-calls—and adds a typed `Check` column:
-
-- `passed: bool` — `True` when no issues were found, `False` otherwise.
-- `findings: list[Finding]` — every violation found on that row, with `rule`,
-  `detail` (always `"[redacted]"` for secrets), optional character `offset`,
-  and `file`.
-- `source: str` — check identifier (e.g. `"checks.secrets"`).
-
-## Quickstart
+Pass a check to `.map(name=checks.<check>(...))` to add a typed `Check` column
+with `passed: bool`, `findings: list[Finding]` (`rule`, `detail`, `offset`,
+`file`), and `source: str`.
 
 ```python
 import datachain as dc
 from datachain import C, checks, evals
 
-chain = dc.read_values(
-    text=[
-        "Normal user reply with no secrets.",
-        "Oops: sk-live1234567890abcdefghij",
-    ],
+checked = (
+    dc.read_values(text=["Normal reply", "Oops: sk-live1234567890abcdefghij"])
+    .settings(parallel=True)
+    .map(leak=checks.secrets("text"))
 )
+# [Check(passed=True, findings=[], ...),
+#  Check(passed=False, findings=[Finding(rule="openai", detail="[redacted]", offset=6)], ...)]
 
-checked = chain.map(leak=checks.secrets("text"))
-print(checked.to_values("leak"))
-# [
-#     Check(passed=True, findings=[], source="checks.secrets"),
-#     Check(
-#         passed=False,
-#         findings=[Finding(rule="openai", detail="[redacted]", offset=6, file=None)],
-#         source="checks.secrets",
-#     ),
-# ]
-
-# Only send clean rows to an LLM judge:
+# Filter in SQL, then spend LLM tokens only on clean rows:
 scored = (
     checked.filter(C("leak.passed"))
     .settings(llm="openai/gpt-4o-mini")
     .map(grade=evals.judge("text", "Is the reply helpful?"))
 )
 ```
-
-## API Reference
 
 ::: datachain.checks.Finding
 
