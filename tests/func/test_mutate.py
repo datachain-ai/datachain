@@ -226,10 +226,10 @@ def test_mutate_with_window_functions(test_session):
 @pytest.mark.parametrize(
     "format, field, data",
     [
-        ("json", "xY", '[{"xY": 0}, {"xY": 7}]'),
-        ("json", "x_y", '[{"x_y": 0}, {"x_y": 7}]'),
-        ("json", "item.xY", '[{"item": {"xY": 0}}, {"item": {"xY": 7}}]'),
-        ("jsonl", "xY", '{"xY": 0}\n{"xY": 7}\n'),
+        ("json", "xY", '[{"xY": 7}, {"xY": 0}]'),
+        ("json", "x_y", '[{"x_y": 7}, {"x_y": 0}]'),
+        ("json", "item.xY", '[{"item": {"xY": 7}}, {"item": {"xY": 0}}]'),
+        ("jsonl", "xY", '{"xY": 7}\n{"xY": 0}\n'),
     ],
 )
 def test_mutate_preserves_json_field_names_and_values(
@@ -240,9 +240,19 @@ def test_mutate_preserves_json_field_names_and_values(
     chain = dc.read_json(path, format=format, session=test_session)
     source = f"{format}.{field}"
 
-    result = chain.mutate(out=dc.C(source)).order_by("out").to_pandas(flatten=True)
+    result = chain.mutate(out=dc.C(source)).order_by(source).to_pandas(flatten=True)
 
     assert result.to_dict("list") == {source: [0, 7], "out": [0, 7]}
+
+
+def test_mutate_copies_mixed_case_json_subtree(tmp_dir, test_session):
+    path = tmp_dir / "input.json"
+    path.write_text('[{"myItem": {"xY": 7, "z": 3}, "other": 1}]')
+    chain = dc.read_json(path, session=test_session)
+
+    result = chain.mutate(Out=dc.C("json.myItem")).select("Out").to_pandas()
+
+    assert result.to_dict("list") == {("Out", "xY"): [7], ("Out", "z"): [3]}
 
 
 def test_mutate_keeps_nested_column_on_rename(test_session):
