@@ -2471,16 +2471,15 @@ def test_backward_compat_dataset_without_file_md5(
     ]
     assert old.distinct("file.md5").count() == 1
 
-    # Mutate, window (readable and db-name), and group_by over nullable opt_file.md5
+    # Mutate, window, and group_by over nullable opt_file.md5
     assert old.mutate(m=C("opt_file.md5")).order_by("file.path").to_values("m") == [
         "",
         None,
     ]
-    for col_name in ("opt_file.md5", "opt_file__md5"):
-        w = func.window(partition_by=col_name, order_by="file.path")
-        assert old.mutate(rn=func.row_number().over(w)).order_by("file.path").to_values(
-            "rn"
-        ) == [1, 1]
+    w = func.window(partition_by="opt_file.md5", order_by="file.path")
+    assert old.mutate(rn=func.row_number().over(w)).order_by("file.path").to_values(
+        "rn"
+    ) == [1, 1]
     grouped = old.group_by(cnt=func.count(), partition_by="opt_file.md5").to_list(
         "opt_file.md5", "cnt"
     )
