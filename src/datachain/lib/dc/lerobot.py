@@ -76,17 +76,20 @@ def read_lerobot(
         )
         ```
     """
-    from .records import read_records
+    from .records import _read_records
     from .storage import read_storage
 
     listing = read_storage(
         path, type="video", session=session, settings=settings, **kwargs
     )
+    listing._query.resolve_listing()
     files = {f.path: f for f in cast("list[VideoFile]", listing.to_values("file"))}
     root, info = _read_info(files, path)
     table = _read_episodes(files, root, path)
     schema, records = _episode_records(table, info, files, root, path)
-    return read_records(records, schema, session=listing.session, settings=settings)
+    return _read_records(
+        records, schema, listing.session, settings, source=listing._query.starting_step
+    )
 
 
 def _read_info(files: dict[str, "VideoFile"], path) -> tuple[str, dict]:
