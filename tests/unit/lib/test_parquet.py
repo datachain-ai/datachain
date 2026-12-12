@@ -1549,3 +1549,66 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
     assert dc.read_parquet(
         p2.as_uri(), columns=["w.my__file.md5"], output=["m"], session=test_session
     ).to_values("m") == [""]
+
+
+def test_read_parquet_rejects_dropped_writer_advertised_md5(tmp_dir, test_session):
+    from datachain.lib.dc import DatasetPrepareError
+
+    path = tmp_dir / "modern_dropped.parquet"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
+        session=test_session,
+    ).to_parquet(path)
+    t = pq.read_table(path)
+    pq.write_table(
+        t.drop_columns(["file.md5"]).replace_schema_metadata(t.schema.metadata), path
+    )
+
+    with pytest.raises(DatasetPrepareError, match=r"missing file\.md5"):
+        dc.read_parquet(path.as_uri(), session=test_session)
+
+
+def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_session):
+    import json
+
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    from datachain.lib.utils import DataChainParamsError
+
+    path = tmp_dir / "nullable_union_empty_tag.parquet"
+    dc.read_values(
+        u=[File(source="gs://b", path="a.txt", etag="e1", md5="m1"), 7, None],
+        output={"u": File | int | None},
+        session=test_session,
+    ).to_parquet(path)
+    t = pq.read_table(path)
+    meta = dict(t.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            ct["fields"].pop("md5", None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    tag_idx = t.schema.get_field_index("u._type_tag")
+    t = t.set_column(
+        tag_idx, "u._type_tag", pa.array(["File", "int", ""], type=pa.string())
+    )
+    pq.write_table(t.drop_columns(["u.File.md5"]).replace_schema_metadata(meta), path)
+
+    assert dc.read_parquet(
+        path.as_uri(), columns=["u.File.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None, None]
+
+    # Unknown non-empty arm tags are still rejected.
+    bad_path = tmp_dir / "nullable_union_bad_tag.parquet"
+    t_bad = t.set_column(
+        tag_idx, "u._type_tag", pa.array(["File", "int", "Bogus"], type=pa.string())
+    )
+    pq.write_table(
+        t_bad.drop_columns(["u.File.md5"]).replace_schema_metadata(meta), bad_path
+    )
+    with pytest.raises(DataChainParamsError):
+        dc.read_parquet(
+            bad_path.as_uri(),
+            columns=["u.File.md5"],
+            output=["m"],
+            session=test_session,
+        ).to_values("m")

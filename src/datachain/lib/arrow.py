@@ -1566,6 +1566,12 @@ class ArrowGenerator(Generator):
     ):
         if self.datachain_read:
             _check_type_tags(file, ds.schema)
+            _check_dropped_writer_fields(
+                file,
+                ds._physical_schema
+                if isinstance(ds, (_LanceDataset, _LanceTableDataset))
+                else ds.schema,
+            )
 
         use_datachain_schema = _written_by_datachain(ds.schema)
         if self.written_by_datachain not in (None, use_datachain_schema):
@@ -1960,6 +1966,7 @@ def file_schemas(chain: "DataChain", **kwargs) -> list[pa.Schema]:
         with safe_closing(_file_dataset(file, kwargs, metadata_only=True)) as ds:
             schema = ds.schema
         _check_type_tags(file, schema)
+        _check_dropped_writer_fields(file, schema)
         return schema
 
     # one remote footer read per file
@@ -2499,6 +2506,28 @@ def _check_type_tags(file: File, schema: pa.Schema) -> None:
                 f"'{file.path}' has no {tag}, as it was written before union "
                 "types. Export it again to read it."
             )
+
+
+def _check_dropped_writer_fields(file: File, schema: pa.Schema) -> None:
+    """Raise when a file's writer metadata advertised an added ``File`` field
+    that is missing from the file's physical columns."""
+    if (signal_schema := _get_datachain_schema(schema)) is None:
+        return
+    present = set(schema.names)
+    custom_types = _serialized_custom_types(schema)
+    dropped = [
+        col
+        for info in signal_schema.added_file_columns()
+        if (col := ".".join(info.path)) not in present
+        and not _writer_lacked_field(custom_types, info.owner, info.field)
+        and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
+    ]
+    if dropped:
+        cols = ", ".join(dropped)
+        raise ValueError(
+            f"'{file.path}' is missing {cols} advertised in its DataChain "
+            "schema metadata; export or drop the stale metadata to read it."
+        )
 
 
 def _build_model(model: type["BaseModel"], values: dict[str, Any]) -> "BaseModel":

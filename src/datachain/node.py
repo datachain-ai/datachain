@@ -66,6 +66,18 @@ class Node:
     md5: str = ""
     is_deleted: bool = False
 
+    def __setstate__(self, state: Any) -> None:
+        if isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
+            slot_state = state[1]
+        elif isinstance(state, dict):
+            slot_state = state
+        else:
+            raise TypeError(f"Unsupported Node state: {type(state).__name__}")
+        for name, value in slot_state.items():
+            object.__setattr__(self, name, value)
+        if not hasattr(self, "md5"):
+            object.__setattr__(self, "md5", "")
+
     @property
     def is_dir(self) -> bool:
         return self.dir_type == DirType.DIR

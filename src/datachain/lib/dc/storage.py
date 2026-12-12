@@ -235,6 +235,10 @@ def read_storage(
     )
 
 
+def _gcs_bucket(uri: str) -> str:
+    return uri.split("://", 1)[1].split("/", 1)[0]
+
+
 def _delta_keys(uris, client_config, on, compare, right_on=None):
     """The default delta key on GCS: a generation, or MD5 without versions,
     changes with the content, not with metadata, which changes the etag.
@@ -244,9 +248,18 @@ def _delta_keys(uris, client_config, on, compare, right_on=None):
     if default:
         on = tuple(on)
     if gcs and default and compare is None and right_on is None:
+        multi_bucket = len({_gcs_bucket(os.fspath(u)) for u in uris}) > 1
         if client_config.get("version_aware") is False:
-            return ("file.source", "file.path"), ("file.size", "file.etag"), True
-        return ("file.source", "file.path", "file.version"), "file.size", False
+            key: str | tuple[str, ...] = (
+                ("file.source", "file.path") if multi_bucket else "file.path"
+            )
+            return key, ("file.size", "file.etag"), True
+        key = (
+            ("file.source", "file.path", "file.version")
+            if multi_bucket
+            else ("file.path", "file.version")
+        )
+        return key, "file.size", False
     return on, compare, False
 
 

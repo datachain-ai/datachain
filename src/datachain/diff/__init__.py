@@ -212,6 +212,12 @@ def _compare(  # noqa: C901
     def right_column(name: str) -> Column:
         return C(renames[name])
 
+    synthesized_md5 = (
+        left._query._synthesized_added_file_columns()
+        | right._query._synthesized_added_file_columns()
+        if default_compare
+        else set()
+    )
     default_md5_cols = (
         {
             DEFAULT_DELIMITER.join(info.path)
@@ -223,6 +229,7 @@ def _compare(  # noqa: C901
             for info in right_schema.added_file_columns()
             if info.field == "md5"
         }
+        & synthesized_md5
         if default_compare
         else set()
     )
