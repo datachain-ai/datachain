@@ -3,12 +3,12 @@ from typing import Any
 
 from datachain.llm.content import DEFAULT_FRAMES, DEFAULT_MAX_EDGE, Media
 from datachain.llm.engine import LLMError
-from datachain.llm.spec import LLMConfigError, LLMSpec, OnError
+from datachain.llm.spec import ColInput, LLMConfigError, LLMSpec, OnError
 from datachain.llm.types import Usage
 
 
 def complete(
-    col: str,
+    col: ColInput,
     prompt: str | None = None,
     *,
     schema: Any = None,
@@ -23,24 +23,27 @@ def complete(
     on_error: OnError = "raise",
     **params: Any,
 ) -> LLMSpec:
-    """Generate text or extract a structured object from a column.
+    """Generate text or extract a structured object from one or more columns.
 
     Output is ``str`` when no ``schema`` is given and the Pydantic ``schema`` model
     when it is. A ``list[Model]`` schema returns many items: use ``.gen()`` to fan
     them out (one row each) or ``.map()`` to keep them as one ``list[Model]`` column.
 
     Args:
-        col (str): Input column. Its type decides the encoding (text files and
-            strings as text, images/frames as vision input); for raw ``bytes`` or
-            an untyped ``File`` set ``type``. See the Inputs section.
+        col (str | Sequence[str] | Mapping[str, str]): Input column, ordered
+            sequence of columns, or ``{label: column}`` mapping. Each column's
+            type decides its encoding (text files and strings as text,
+            images/frames as vision input, ``VideoFragment`` as sampled frames);
+            for raw ``bytes`` or an untyped ``File`` in a single column set
+            ``type``. See the Inputs section.
         prompt (str | None): Instruction text added before the input.
         schema (type | None): Pydantic model (or ``list[Model]``) for structured
             output. When omitted, the output is plain ``str``.
         context (str | None): Column whose value is serialized into the prompt.
-        type ("text" | "image" | "document" | None): Override how ``col`` is
-            encoded. Needed for raw ``bytes`` or an untyped ``File``: e.g.
-            ``type="image"`` for an image-bytes column, ``type="document"`` for
-            a PDF (sent to a document-capable model).
+        type ("text" | "image" | "document" | None): Override how a single
+            ``col`` is encoded. Needed for raw ``bytes`` or an untyped ``File``:
+            e.g. ``type="image"`` for an image-bytes column, ``type="document"``
+            for a PDF (sent to a document-capable model).
         llm (str | None): Per-call model override, taking precedence over
             ``settings(llm=...)``.
         retries (int): Transient and schema-validation retry budget.
@@ -51,8 +54,7 @@ def complete(
             both columns:
             ``.map(llm.complete(...), output={"res": Scene | None, "tok": Usage})``
             (or ``output=["res", "tok"]`` to infer types).
-        frames (int): Frames sampled from a ``VideoFragment`` input (or passed to
-            an ``__llm_content__`` hook).
+        frames (int): Frames sampled from each ``VideoFragment`` input.
         max_edge (int): Longest side, in pixels, of each sampled video frame.
         on_error ("raise" | "null"): ``"null"`` stores ``None`` for a row whose
             input cannot be read or whose model call fails (no rows in
@@ -87,7 +89,7 @@ def complete(
 
 
 def classify(
-    col: str,
+    col: ColInput,
     into: Sequence[str],
     prompt: str | None = None,
     *,
@@ -102,15 +104,16 @@ def classify(
     on_error: OnError = "raise",
     **params: Any,
 ) -> LLMSpec:
-    """Categorize a column into exactly one of the given labels.
+    """Categorize one or more columns into exactly one of the given labels.
 
     Args:
-        col (str): Input column passed to the model.
+        col (str | Sequence[str] | Mapping[str, str]): Input column, sequence of
+            columns, or ``{label: column}`` mapping passed to the model.
         into (list[str]): Allowed categories; the output is constrained to one.
         prompt (str | None): Optional extra guidance added to the instruction.
         context (str | None): Column whose value is serialized into the prompt.
-        type ("text" | "image" | "document" | None): Override how ``col`` is encoded
-            (see ``complete``).
+        type ("text" | "image" | "document" | None): Override how a single ``col``
+            is encoded (see ``complete``).
         llm (str | None): Per-call model override.
         retries (int): Transient and schema-validation retry budget.
         fallback (str | list[str] | None): Model string(s) tried on failure.
@@ -143,7 +146,7 @@ def classify(
 
 
 def score(
-    col: str,
+    col: ColInput,
     prompt: str | None = None,
     *,
     context: str | None = None,
@@ -157,14 +160,15 @@ def score(
     on_error: OnError = "raise",
     **params: Any,
 ) -> LLMSpec:
-    """Numeric scoring of a column against a prompt.
+    """Numeric scoring of one or more columns against a prompt.
 
     Args:
-        col (str): Input column passed to the model.
+        col (str | Sequence[str] | Mapping[str, str]): Input column, sequence of
+            columns, or ``{label: column}`` mapping passed to the model.
         prompt (str | None): The scoring criterion (e.g. ``"accident risk 0..1"``).
         context (str | None): Column whose value is serialized into the prompt.
-        type ("text" | "image" | "document" | None): Override how ``col`` is encoded
-            (see ``complete``).
+        type ("text" | "image" | "document" | None): Override how a single ``col``
+            is encoded (see ``complete``).
         llm (str | None): Per-call model override.
         retries (int): Transient and schema-validation retry budget.
         fallback (str | list[str] | None): Model string(s) tried on failure.

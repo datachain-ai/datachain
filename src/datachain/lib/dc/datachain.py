@@ -1665,7 +1665,13 @@ class DataChain:
         name = self.name or ""
 
         orig_specs = [s for s in (func, *signal_map.values()) if s is not None]
-        if params is None:
+        bound_specs = [s for s in orig_specs if isinstance(s, BoundSpec)]
+        if bound_specs:
+            if params is not None:
+                raise DataChainParamsError(
+                    "params= cannot be used with a BoundSpec (e.g. datachain.llm); "
+                    "pass input columns to the spec directly"
+                )
             params = self._bound_udf_params(func, signal_map)
         func = self._bind_udf_settings(func, target_class)
         signal_map = {
@@ -1683,7 +1689,7 @@ class DataChain:
         )
         if (
             not is_generator
-            and any(getattr(spec, "on_error", None) == "null" for spec in orig_specs)
+            and any(getattr(spec, "on_error", None) == "null" for spec in bound_specs)
             and sign.output_schema.values
         ):
             first_name, first_type = next(iter(sign.output_schema.values.items()))

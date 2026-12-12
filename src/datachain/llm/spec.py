@@ -1,8 +1,9 @@
+import copy
 import logging
 import re
 import warnings
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel
@@ -15,6 +16,7 @@ from datachain.llm.content import (
     MEDIA_VALUES,
     Media,
     build_messages,
+    build_multi_messages,
     to_text,
     validate_sampling,
 )
@@ -27,6 +29,51 @@ logger = logging.getLogger("datachain")
 
 OnError = Literal["raise", "null"]
 ON_ERROR_VALUES = get_args(OnError)
+ColInput = str | Sequence[str] | Mapping[str, str]
+
+
+def _normalize_multi_col(col: Any) -> tuple[tuple[str, str], ...]:
+    if isinstance(col, Mapping):
+        if not col:
+            raise ValueError("col mapping must not be empty")
+        items = tuple(col.items())
+        if not all(
+            isinstance(k, str) and k and isinstance(v, str) and v for k, v in items
+        ):
+            raise ValueError(
+                "col mapping must map non-empty string labels to column names"
+            )
+        return items
+    if isinstance(col, Sequence) and not isinstance(col, (str, bytes, bytearray)):
+        if not col:
+            raise ValueError("col sequence must not be empty")
+        cols = tuple(col)
+        if not all(isinstance(c, str) and c for c in cols):
+            raise ValueError("col sequence must contain non-empty column names")
+        return tuple((c, c) for c in cols)
+    raise ValueError(
+        "col must be a column name, sequence of column names, or "
+        f"{{label: column}} mapping, got {col!r}"
+    )
+
+
+def _make_multi_runner(
+    n_inputs: int,
+    has_context: bool,
+    _id: tuple,
+    invoke: Callable[[tuple[Any, ...], Any], Any],
+) -> Callable:
+    expected = n_inputs + int(has_context)
+
+    def run(*values, _id=_id):
+        if len(values) != expected:
+            raise TypeError(
+                f"expected {expected} positional arguments, got {len(values)}"
+            )
+        return invoke(values[:n_inputs], values[n_inputs] if has_context else None)
+
+    run.__defaults__ = (_id,)  # hash_callable reads positional defaults only
+    return run
 
 
 class LLMConfigError(engine.LLMError):
@@ -94,7 +141,7 @@ class LLMSpec(BoundSpec):
     """
 
     kind: Literal["complete", "classify", "score", "embed"]
-    col: str
+    col: ColInput
     prompt: str | None = None
     schema: Any = None
     into: list[str] | None = None
@@ -108,8 +155,34 @@ class LLMSpec(BoundSpec):
     max_edge: int = DEFAULT_MAX_EDGE
     on_error: OnError = "raise"
     params: dict[str, Any] = field(default_factory=dict)
+    _multi_cols: tuple[tuple[str, str], ...] | None = field(
+        init=False, default=None, repr=False, compare=False
+    )
+
+    def _validate_col(self) -> None:
+        if isinstance(self.col, str):
+            input_cols = [self.col]
+        else:
+            if self.kind == "embed":
+                raise ValueError("llm.embed() expects a single column name")
+            self._multi_cols = _normalize_multi_col(self.col)
+            self.col = dict(self._multi_cols)
+            input_cols = [c for _, c in self._multi_cols]
+            if len(set(input_cols)) != len(input_cols):
+                raise ValueError("col must not contain duplicate column names")
+            if self.type is not None:
+                raise ValueError(
+                    "type= can only be used with a single column name; "
+                    "multi-column inputs rely on typed columns"
+                )
+        if self.context_col is not None:
+            if not isinstance(self.context_col, str) or not self.context_col:
+                raise ValueError("context must be a non-empty column name")
+            if self.context_col in input_cols:
+                raise ValueError("col and context must be different columns")
 
     def __post_init__(self) -> None:
+        self._validate_col()
         if self.schema is not None:
             elem = _element_type(self.schema)[0]
             if not (isinstance(elem, type) and issubclass(elem, BaseModel)):
@@ -150,8 +223,6 @@ class LLMSpec(BoundSpec):
                 "fallback must be a model string or a list of model strings, "
                 f"got {self.fallback!r}"
             )
-        if self.context_col is not None and self.context_col == self.col:
-            raise ValueError("col and context must be different columns")
         reserved = engine.RESERVED_PARAMS & set(self.params)
         if reserved:
             raise ValueError(
@@ -197,12 +268,14 @@ class LLMSpec(BoundSpec):
         runtime (e.g. credentials) and is not part of the key; put output-affecting
         params in the dict form of ``llm_params`` or in per-call kwargs so they are
         captured here. Well-known credential keys are stripped so secrets never
-        enter the key. ``retries`` and ``fallback`` are excluded (reliability
-        policy, not part of the request) so changing them resumes from the
-        checkpoint instead of re-running primary-answered rows. ``frames``,
-        ``max_edge``, and ``on_error`` enter the key only when changed from their
-        defaults, so keys of existing specs stay stable while separating
-        ``on_error="null"`` checkpoints from ``on_error="raise"``.
+        enter the key. ``retries`` and ``fallback`` are excluded under
+        ``on_error="raise"`` (reliability policy, not part of the request) so
+        changing them resumes from the checkpoint instead of re-running
+        primary-answered rows; under ``on_error="null"`` they enter the key so
+        adding a fallback or raising retries replays previously failed ``None``
+        rows. ``frames``, ``max_edge``, and ``on_error`` enter the key only when
+        changed from their defaults, so keys of existing specs stay stable while
+        separating ``on_error="null"`` checkpoints from ``on_error="raise"``.
         """
         schema_repr: Any = None
         if self.schema is not None:
@@ -215,13 +288,14 @@ class LLMSpec(BoundSpec):
         if isinstance(llm_params, dict):
             params = {**llm_params, **self.params}
         params = _without_secrets(params)
+        col_key: Any = self._multi_cols if self._multi_cols is not None else self.col
         key: tuple = (
             self.kind,
             model,
             self.prompt,
             schema_repr,
             tuple(self.into) if self.into else None,
-            self.col,
+            col_key,
             self.context_col,
             self.type,
             self.include_usage,
@@ -230,7 +304,16 @@ class LLMSpec(BoundSpec):
         if (self.frames, self.max_edge) != (DEFAULT_FRAMES, DEFAULT_MAX_EDGE):
             key += (("frames", self.frames), ("max_edge", self.max_edge))
         if self.on_error != "raise":
-            key += (("on_error", self.on_error),)
+            fallback_key = (
+                tuple(self.fallback)
+                if isinstance(self.fallback, list)
+                else self.fallback
+            )
+            key += (
+                ("on_error", self.on_error),
+                ("retries", self.retries),
+                ("fallback", fallback_key),
+            )
         return key
 
     def _resolve_model(self, settings: "Settings") -> str:
@@ -255,15 +338,21 @@ class LLMSpec(BoundSpec):
     def _run(
         self,
         model: str,
-        params: dict[str, Any],
+        get_params: Callable[[], dict[str, Any]],
         value: Any,
         context: Any,
         to_many: bool,
     ) -> Any:
-        if value is None:  # no input, no model call: propagate None (empty in .gen())
+        empty = (
+            all(v is None for v in value)
+            if self._multi_cols is not None
+            else value is None
+        )
+        if empty:  # no input, no model call: propagate None (empty in .gen())
             return self._empty(to_many)
+        resolved_params = get_params()
         try:
-            result, usage = self._call(model, params, value, context)
+            result, usage = self._call(model, resolved_params, value, context)
         except ImportError:
             raise
         except Exception as exc:
@@ -299,14 +388,27 @@ class LLMSpec(BoundSpec):
                 model, to_text(value), self.retries, self.fallback, params
             )
 
-        messages = build_messages(
-            self._build_prompt(),
-            value,
-            self.type,
-            context,
-            frames=self.frames,
-            max_edge=self.max_edge,
-        )
+        if self._multi_cols is not None:
+            items = [
+                (label, v)
+                for (label, _), v in zip(self._multi_cols, value, strict=True)
+            ]
+            messages = build_multi_messages(
+                self._build_prompt(),
+                items,
+                context,
+                frames=self.frames,
+                max_edge=self.max_edge,
+            )
+        else:
+            messages = build_messages(
+                self._build_prompt(),
+                value,
+                self.type,
+                context,
+                frames=self.frames,
+                max_edge=self.max_edge,
+            )
         if self.kind == "classify":
             return engine.classify(
                 model,
@@ -364,10 +466,20 @@ class LLMSpec(BoundSpec):
 
     def bind(self, ctx: BindContext) -> Callable:
         self._validate_target(ctx.target)
-        spec = self
+        # Snapshot mutable config so edits after .map(spec) cannot diverge from `_id`.
+        spec = replace(
+            self,
+            into=list(self.into) if self.into is not None else None,
+            fallback=(
+                list(self.fallback)
+                if isinstance(self.fallback, list)
+                else self.fallback
+            ),
+            params=copy.deepcopy(self.params),
+        )
         # .gen() fans a list schema into rows; .map() keeps the whole value.
         to_many = getattr(ctx.target, "is_output_batched", False)
-        model = self._resolve_model(ctx.settings)
+        model = spec._resolve_model(ctx.settings)
         llm_params = ctx.settings.llm_params
         resolved: list[dict[str, Any]] = []
 
@@ -383,21 +495,36 @@ class LLMSpec(BoundSpec):
             return resolved[0]
 
         # `_id` default arg bakes the cache key into the UDF hash (via __defaults__).
-        _id = self.identity(model, llm_params)
-        if self.context_col:
+        _id = spec.identity(model, llm_params)
+        if spec._multi_cols is not None:
+
+            def invoke(values: tuple[Any, ...], context: Any) -> Any:
+                return spec._run(model, params, values, context, to_many)
+
+            runner = _make_multi_runner(
+                len(spec._multi_cols), spec.context_col is not None, _id, invoke
+            )
+            return spec._stamp(runner, to_many)
+
+        if spec.context_col:
 
             def run_with_context(value, context, _id=_id):
-                return spec._run(model, params(), value, context, to_many)
+                return spec._run(model, params, value, context, to_many)
 
-            return self._stamp(run_with_context, to_many)
+            return spec._stamp(run_with_context, to_many)
 
         def run(value, _id=_id):
-            return spec._run(model, params(), value, None, to_many)
+            return spec._run(model, params, value, None, to_many)
 
-        return self._stamp(run, to_many)
+        return spec._stamp(run, to_many)
 
     def input_columns(self) -> list[str]:
-        return [self.col, self.context_col] if self.context_col else [self.col]
+        if self._multi_cols is not None:
+            cols = [c for _, c in self._multi_cols]
+        else:
+            assert isinstance(self.col, str)
+            cols = [self.col]
+        return [*cols, self.context_col] if self.context_col else cols
 
     @property
     def output_count(self) -> int:
