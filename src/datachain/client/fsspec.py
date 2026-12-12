@@ -110,6 +110,7 @@ class _CheckedFile(AbstractBufferedFile):
             path=f.path,
             size=f.size,
             etag=f.etag,
+            md5=f.md5 if f._has_inherited_md5() else "",
             version=self._listed_version,
         )
         return reopen, (listed, cache_type, self.blocksize, self.loc, f.version)
@@ -139,6 +140,7 @@ class Client(ABC):
     # True when the bytes at a version id are never replaced, only appended to.
     # Then a changed size means the file changed, and a changed etag alone doesn't.
     PINNED_VERSION_IS_IMMUTABLE: ClassVar[bool] = False
+    SUPPORTS_MD5: ClassVar[bool] = False
     READS_CHECKED: ClassVar[bool] = False  # whether it has ``_checked_fetch``
     # Set by a listing writer: what a listing child makes of a page's rows before
     # sending them, a picklable function. The parent's own pages stay rows.
@@ -310,10 +312,13 @@ class Client(ABC):
         kwargs.update(self._version_kwargs(version_id))
         return self.fs.sign(self.get_uri(path), expiration=expires, **kwargs)
 
-    async def get_current_etag(self, file: "File") -> str:
+    async def _get_current_file(self, file: "File") -> "File":
         full_path = file.get_fs_path()
         info = await self.fs._info(full_path, **self._file_info_kwargs(file.version))
-        return self.info_to_file(info, file.path).etag
+        return self.info_to_file(info, file.path)
+
+    async def get_current_etag(self, file: "File") -> str:
+        return (await self._get_current_file(file)).etag
 
     def get_file_info(self, path: str, version_id: str | None = None) -> "File":
         self.validate_file_path(path)
@@ -623,6 +628,7 @@ class Client(ABC):
         content_length: str | int | None = None,
         etag: str = "",
         version: str | None = None,
+        md5: str = "",
     ) -> bytes | None:
         """What a checked fetch returns, out of the response to its request.
         ``read`` gives the body, and is awaited only for a response whose status
@@ -665,8 +671,17 @@ class Client(ABC):
                 f"Content-Length {content_length!r}, version {version!r})"
             )
         if not self._is_pinned(file) or not version:
-            # a response that doesn't name the version is the file's by its etag
-            self._check_etag(file, etag)
+            if (
+                not self._is_pinned(file)
+                and self.SUPPORTS_MD5
+                and file._has_inherited_md5()
+                and md5
+            ):
+                if md5 != file.md5:
+                    raise self._changed(file, f"md5 was {file.md5}, now {md5}")
+            else:
+                # a response that doesn't name the version is the file's by its etag
+                self._check_etag(file, etag)
         if sized and size >= 0 and size != file.size:
             raise self._changed(file, f"size was {file.size}, now {size}")
         if sized and size < 0 and end is not None and end > file.size:
@@ -824,6 +839,14 @@ class Client(ABC):
             size = int(info["size"]) if info is not None else await self.get_size(file)
             if size != file.size:
                 change = f"size was {file.size}, now {size}"
+        elif not pinned and self.SUPPORTS_MD5 and file._has_inherited_md5():
+            md5 = (
+                self.info_to_file(info, file.path).md5
+                if info is not None
+                else (await self._get_current_file(file)).md5
+            )
+            if md5 != file.md5:
+                change = f"md5 was {file.md5}, now {md5}"
         elif not pinned and file.etag:
             etag = (
                 self.info_to_file(info, file.path).etag

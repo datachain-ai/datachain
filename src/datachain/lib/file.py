@@ -1,5 +1,7 @@
 import errno
+import functools
 import hashlib
+import inspect
 import io
 import logging
 import os
@@ -247,6 +249,8 @@ class File(DataModel):
             Defaults to Unix epoch (`1970-01-01T00:00:00`).
         location (dict | list[dict], optional): The location of the file.
             Defaults to `None`.
+        md5 (str): Hex-encoded MD5 of the file content, when provided by the
+            storage backend (GCS). Defaults to an empty string.
     """
 
     source: str = Field(default="")
@@ -257,6 +261,38 @@ class File(DataModel):
     is_latest: bool = Field(default=True)
     last_modified: datetime = Field(default=TIME_ZERO)
     location: dict | list[dict] | None = Field(default=None)
+    md5: str = Field(default="")
+
+    # fields added after the first eight, with what older datasets read as
+    _ADDED_COLUMNS: ClassVar[dict[str, Any]] = {"md5": ""}
+
+    @staticmethod
+    @functools.lru_cache(maxsize=1024)
+    def _class_inherits_added_field(model_cls: type, field: str) -> bool:
+        for base in model_cls.__mro__:
+            if base is File:
+                return True
+            if field in base.__dict__ or field in inspect.get_annotations(base):
+                return False
+        return False
+
+    @classmethod
+    def _inherits_added_field(cls, field: str) -> bool:
+        """Whether ``cls`` inherits ``File.<field>`` without overriding it."""
+        return File._class_inherits_added_field(cls, field)
+
+    def _has_inherited_md5(self) -> bool:
+        return (
+            type(self)._inherits_added_field("md5")
+            and isinstance(self.md5, str)
+            and bool(self.md5)
+        )
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        for field, default in File._ADDED_COLUMNS.items():
+            if field not in self.__dict__ and type(self)._inherits_added_field(field):
+                self.__dict__[field] = default
 
     _datachain_column_types: ClassVar[dict[str, Any]] = {
         "source": String,
@@ -267,6 +303,7 @@ class File(DataModel):
         "is_latest": Boolean,
         "last_modified": DateTime,
         "location": JSON,
+        "md5": String,
     }
     _hidden_fields: ClassVar[list[str]] = [
         "source",
@@ -275,6 +312,7 @@ class File(DataModel):
         "is_latest",
         "last_modified",
         "location",
+        "md5",
     ]
 
     _unique_id_keys: ClassVar[list[str]] = [
@@ -1197,7 +1235,8 @@ class File(DataModel):
         return self._catalog.get_client(self.source).fs
 
     def get_hash(self) -> str:
-        fingerprint = f"{self.source}/{self.path}/{self.version}/{self.etag}"
+        digest = self.md5 if self._has_inherited_md5() else self.etag
+        fingerprint = f"{self.source}/{self.path}/{self.version}/{digest}"
         if self.location:
             fingerprint += f"/{self.location}"
         return sha256(fingerprint.encode()).hexdigest()
@@ -1249,6 +1288,7 @@ class File(DataModel):
             version="",
             is_latest=True,
             last_modified=TIME_ZERO,
+            md5="",
         )
         res._set_stream(self._catalog)
         return res
@@ -1303,6 +1343,7 @@ class FileRow(NamedTuple):
     is_latest: bool = True
     last_modified: datetime = TIME_ZERO
     location: dict | list[dict] | None = None
+    md5: str = ""
 
     # File's path helpers, which read only ``path``: no File is built
     @property

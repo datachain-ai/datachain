@@ -617,6 +617,60 @@ def test_clone_without_file_signals():
     assert signals["age"] is float
 
 
+def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
+    plain = SignalSchema({"feature": int, "md5": str})
+    assert plain.clone_without_file_signals().values == {"feature": int, "md5": str}
+
+    nested = SignalSchema({"file": File, "md5": str})
+    assert nested.clone_without_file_signals().values == {"file": File, "md5": str}
+
+    # Base legacy file field names keep main's behavior; only added fields are guarded.
+    partial_flat = SignalSchema({"path": str, "md5": str, "label": int})
+    assert partial_flat.clone_without_file_signals().values == {
+        "md5": str,
+        "label": int,
+    }
+
+
+def test_reconstructed_file_subclass_preserves_inherited_md5_semantics(test_session):
+    import datachain as dc
+    from datachain.diff import CompareStatus
+
+    class RemoteFile(File):
+        label: str = ""
+
+    class CustomIntMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    serialized = SignalSchema(
+        {"file": RemoteFile, "custom": CustomIntMd5File}
+    ).serialize()
+    ModelStore.remove(RemoteFile)
+    ModelStore.remove(CustomIntMd5File)
+    try:
+        restored = SignalSchema.deserialize(serialized)
+        reconstructed = restored.values["file"]
+        reconstructed_custom = restored.values["custom"]
+
+        assert issubclass(reconstructed, File)
+        assert reconstructed._inherits_added_field("md5") is True
+        assert reconstructed_custom._inherits_added_field("md5") is False
+
+        f1 = reconstructed(source="gs://b", path="a", etag="e1", md5="m1", label="x")
+        f2 = reconstructed(source="gs://b", path="a", etag="e2", md5="m1", label="x")
+        assert f1._has_inherited_md5() is True
+        assert f1.get_hash() == f2.get_hash()
+
+        left = dc.read_values(file=[f1], session=test_session)
+        right = dc.read_values(file=[f2], session=test_session)
+        assert left.file_diff(right, same=True, status_col="s").to_values("s") == [
+            CompareStatus.SAME
+        ]
+    finally:
+        ModelStore.register(RemoteFile)
+        ModelStore.register(CustomIntMd5File)
+
+
 def test_clone_without_sys_signals():
     schema = SignalSchema({"sys": Sys, "name": str, "age": float})
 
@@ -1710,6 +1764,7 @@ def test_signal_resolving_type_error_with_unpicklable_field():
                 "file__is_latest",
                 "file__last_modified",
                 "file__location",
+                "file__md5",
             ],
         ),
     ],
@@ -1884,7 +1939,7 @@ def test_column_types(column_type, signal_type):
         ),
         (
             {"file": File},
-            "26a08b3793e738814f199c89c4582f9bde052ff3dcba84c2020535063df4c36c",
+            "5a71b72d9d0fdae9d1bceceb8e24f2bb75f853a7002634063928ceff2ed4f7a1",
         ),
         (
             {},

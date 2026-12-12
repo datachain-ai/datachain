@@ -289,7 +289,7 @@ def _build_source_replay_input(
     source_ds, version = source_info
     latest_version = source_ds.latest_version
 
-    from datachain.diff import CompareStatus
+    from datachain.diff import CompareStatus, _compare
     from datachain.lib.dc import C
 
     current_only = source_query.listing_fn is not None
@@ -301,11 +301,15 @@ def _build_source_replay_input(
         names = {name.casefold() for name in source.signals_schema.values}
         while status_col.casefold() in names:
             status_col = "_" + status_col
-        changes = source.diff(
+        md5 = ("file.md5", "file.md5") if spec.compare_md5 else None
+        changes = _compare(
+            source,
             previous,
             on=spec.on,
             compare=spec.compare,
+            same=False,
             status_col=status_col,
+            md5=md5,
         )._persist(preserve_hash=True)
         replay = changes.filter(C(status_col) != CompareStatus.DELETED).select_except(
             status_col
@@ -325,7 +329,25 @@ def _build_source_replay_input(
     )
 
 
-def delta_retry_update(
+def _all_sources_in_dependencies(
+    delta_sources: Sequence["DatasetQuery"],
+    dependencies: list[DatasetDependency | None],
+) -> bool:
+    for source in delta_sources:
+        assert source.starting_step is not None
+        ds = source.starting_step.dataset
+        if not any(
+            d
+            and d.name == ds.name
+            and d.project == ds.project.name
+            and d.namespace == ds.project.namespace.name
+            for d in dependencies
+        ):
+            return False
+    return True
+
+
+def delta_retry_update(  # noqa: PLR0911
     dc: "DataChain",
     namespace_name: str,
     project_name: str,
@@ -374,6 +396,11 @@ def delta_retry_update(
         if d is None or not d.removed
     ]
     latest_dataset = read_dataset_record(dataset, latest_version, dc.session)
+    if not _all_sources_in_dependencies(delta_sources, dependencies):
+        _validate_result_keys(dc, delta_sources)
+        return None, None, True
+    _validate_result_keys(latest_dataset, delta_sources)
+    _validate_result_keys(dc, delta_sources)
     updated_versions: dict[tuple[str, str, str], str] = {}
     result_key = _get_shared_result_key(delta_sources)
 

@@ -23,6 +23,7 @@ file: File@v1
     is_latest: bool
     last_modified: datetime
     location: Union[dict, list[dict], NoneType]
+    md5: str
 ```
 
 `File` classes include various metadata fields describing the underlying file,

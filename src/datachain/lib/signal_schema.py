@@ -212,6 +212,7 @@ class CustomType(BaseModel):
     bases: list[tuple[str, str, str | None]]
     hidden_fields: list[str] | None = None
     partial_fingerprint: str | None = None
+    excluded_added_fields: list[str] | None = None
 
     @classmethod
     def deserialize(cls, data: dict[str, Any], type_name: str) -> "CustomType":
@@ -237,6 +238,7 @@ def create_feature_model(
     *,
     partial_fingerprint: str | None = None,
     hidden_fields: list[str] | None = None,
+    excluded_added_fields: list[str] | None = None,
     module: str | None = None,
 ) -> type[BaseModel]:
     """
@@ -282,6 +284,8 @@ def create_feature_model(
         model._partial_fingerprint = partial_fingerprint  # type: ignore[attr-defined]
     if hidden_fields is not None:
         model._hidden_fields = hidden_fields  # type: ignore[attr-defined]
+    if excluded_added_fields:
+        model._excluded_file_fields = tuple(excluded_added_fields)  # type: ignore[attr-defined]
     if module is not None:
         model._modelstore_module = module  # type: ignore[attr-defined]
 
@@ -312,6 +316,35 @@ def _tag_col(prefix: str) -> str:
 # Whether a key node holds a value: its ``(tag, arm)`` discriminator is set (arm
 # None) or names ``arm``; None when the node always holds one.
 KeyPresence = tuple[str, str | None] | None
+
+
+class AddedFileColumn(NamedTuple):
+    path: list[str]
+    field: str
+    presence: KeyPresence
+    owner: type
+    tagged_parent: "tuple[list[str], UnionLayout, Any] | None"
+
+
+def _is_file_owner(owner: Any, field: str | None = None) -> bool:
+    """Whether ``owner`` is ``File``, a ``File`` subclass, or a partial of one
+    that did not override ``field``."""
+    if not isinstance(owner, type):
+        return False
+    if issubclass(owner, File):
+        return field is None or owner._inherits_added_field(field)
+    if getattr(owner, "_partial_fingerprint", None) is None:
+        return False
+    base_name = getattr(owner, "_modelstore_base_name", owner.__name__)
+    orig_name, sep, _ = base_name.partition("Partial_")
+    if not sep or not orig_name:
+        return False
+    orig = ModelStore.get(orig_name)
+    return (
+        orig is not None
+        and issubclass(orig, File)
+        and (field is None or orig._inherits_added_field(field))
+    )
 
 
 def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelReader:
@@ -409,6 +442,9 @@ class SignalSchema:
             bases=bases,
             hidden_fields=getattr(fr, "_hidden_fields", []),
             partial_fingerprint=getattr(fr, "_partial_fingerprint", None),
+            excluded_added_fields=list(excluded)
+            if (excluded := getattr(fr, "_excluded_file_fields", ()))
+            else None,
         )
         custom_types[version_name] = ct.model_dump(exclude_none=True)
 
@@ -496,6 +532,12 @@ class SignalSchema:
                 ct.bases
                 or ModelStore.get_module(fr) != BUILTIN_MODELS.get(model_name)
                 or fr.model_fields.keys() == ct.fields.keys()
+                or (
+                    issubclass(fr, File)
+                    and fr.model_fields.keys() - File._ADDED_COLUMNS.keys()
+                    <= ct.fields.keys()
+                    <= fr.model_fields.keys()
+                )
             ):
                 return fr
 
@@ -516,12 +558,23 @@ class SignalSchema:
                     if base_model:
                         break
 
+            if base_model is not None and issubclass(base_model, File):
+                for added_field in File._ADDED_COLUMNS:
+                    if (
+                        added_field in fields
+                        and added_field in base_model.model_fields
+                        and fields[added_field]
+                        == base_model.model_fields[added_field].annotation
+                    ):
+                        del fields[added_field]
+
             return create_feature_model(
                 type_name,
                 fields,
                 base=base_model,
                 hidden_fields=ct.hidden_fields,
                 partial_fingerprint=ct.partial_fingerprint,
+                excluded_added_fields=ct.excluded_added_fields,
                 module=module,
             )
         return ModelStore.get(model_name, target_version)
@@ -1391,6 +1444,42 @@ class SignalSchema:
         """The closest optional model or union holding ``path``, as its dotted name,
         its layout and the arm ``path`` is in; None when there is none. ``path`` is
         present only when that parent's ``_type_tag`` selects the arm."""
+        if "." in path:
+            parts = path.split(".")
+            cur_tree: dict[str, Any] | None = self.tree
+            closest: tuple[str, UnionLayout, Any] | None = None
+            idx = 0
+            while idx < len(parts) - 1 and cur_tree is not None:
+                key = None
+                end = idx + 1
+                for k in range(len(parts) - 1, idx, -1):
+                    cand = ".".join(parts[idx:k])
+                    if cand in cur_tree:
+                        key, end = cand, k
+                        break
+                if key is None:
+                    return None
+                node_type, sub = cur_tree[key]
+                layout = union_layout(node_type)
+                parent_name = ".".join(parts[:end])
+                if layout is not None and layout.use_slots:
+                    if sub is None or end >= len(parts):
+                        break
+                    arm_entry = sub.get(parts[end])
+                    if arm_entry is None:
+                        break
+                    arm_type, arm_sub = arm_entry
+                    closest = (parent_name, layout, arm_type)
+                    cur_tree = arm_sub
+                    idx = end + 1
+                else:
+                    if layout is not None:
+                        closest = (parent_name, layout, layout.arms[0])
+                    cur_tree = sub
+                    idx = end
+            return closest
+        if path in self.tree:
+            return None
         db_col = ColumnMeta.to_db_name(path)
         for prefix, layout in self._tagged_ancestors(db_col):
             if prefix == db_col:
@@ -1442,6 +1531,114 @@ class SignalSchema:
                 return _tag_col(prefix), arm.split(DEFAULT_DELIMITER)[0]
             return _tag_col(prefix), None
         return None
+
+    def added_file_columns(self) -> list[AddedFileColumn]:
+        """Added ``File`` fields in this schema, with path, owner, and presence."""
+        found: list[AddedFileColumn] = []
+
+        def walk(
+            tree: dict[str, Any],
+            prefix: list[str],
+            presence: KeyPresence,
+            owner: type | None,
+            tagged: "tuple[list[str], UnionLayout, Any] | None",
+        ) -> None:
+            for field, (type_, subtree) in tree.items():
+                path = [*prefix, *field.split(".")]
+                if subtree is not None:
+                    layout = union_layout(type_)
+                    tag = _tag_col(DEFAULT_DELIMITER.join(path))
+                    if layout is not None and layout.use_slots:
+                        for arm, (arm_type, arm_tree) in subtree.items():
+                            if arm_tree is not None:
+                                arm_inner, _ = unwrap_optional(arm_type)
+                                walk(
+                                    arm_tree,
+                                    [*path, arm],
+                                    (tag, arm),
+                                    ModelStore.to_pydantic(arm_inner),
+                                    (path, layout, arm_type),
+                                )
+                    else:
+                        inner, _ = unwrap_optional(type_)
+                        walk(
+                            subtree,
+                            path,
+                            (tag, None) if layout else presence,
+                            ModelStore.to_pydantic(inner),
+                            (path, layout, layout.arms[0]) if layout else tagged,
+                        )
+                    continue
+                if (
+                    len(path) >= 2
+                    and field in File._ADDED_COLUMNS
+                    and owner is not None
+                    and _is_file_owner(owner, field)
+                    and type_ == File.model_fields[field].annotation
+                ):
+                    found.append(AddedFileColumn(path, field, presence, owner, tagged))
+
+        walk(self.tree, [], None, None, None)
+        return found
+
+    def _walk_model_node(
+        self, path: Sequence[str]
+    ) -> tuple[type | None, KeyPresence] | None:
+        """Resolve model owner and presence for structured model path ``path``."""
+        cur_tree: dict[str, Any] | None = self.tree
+        presence: KeyPresence = None
+        owner: type | None = None
+        prefix: list[str] = []
+        idx = 0
+        while idx < len(path) and cur_tree is not None:
+            key = None
+            end = idx + 1
+            for k in range(len(path), idx, -1):
+                cand = ".".join(path[idx:k])
+                if cand in cur_tree:
+                    key, end = cand, k
+                    break
+            if key is None:
+                return None
+            node_type, sub = cur_tree[key]
+            prefix = [*prefix, *key.split(".")]
+            layout = union_layout(node_type)
+            tag = _tag_col(DEFAULT_DELIMITER.join(prefix))
+            if layout is not None and layout.use_slots:
+                if sub is None or end >= len(path):
+                    return None
+                arm = path[end]
+                arm_entry = sub.get(arm)
+                if arm_entry is None:
+                    return None
+                arm_type, arm_sub = arm_entry
+                arm_inner, _ = unwrap_optional(arm_type)
+                owner = ModelStore.to_pydantic(arm_inner)
+                presence = (tag, arm)
+                prefix = [*prefix, arm]
+                cur_tree = arm_sub
+                idx = end + 1
+            else:
+                inner, _ = unwrap_optional(node_type)
+                owner = ModelStore.to_pydantic(inner)
+                if layout is not None:
+                    presence = (tag, None)
+                cur_tree = sub
+                idx = end
+        return (owner, presence) if idx == len(path) else None
+
+    def file_owner(self, path: Sequence[str], field: str | None = None) -> type | None:
+        node = self._walk_model_node(path)
+        if node is not None and _is_file_owner(node[0], field):
+            return node[0]
+        return None
+
+    def has_file_owner(self, path: Sequence[str], field: str | None = None) -> bool:
+        return self.file_owner(path, field) is not None
+
+    def presence_for_path(self, path: Sequence[str]) -> KeyPresence:
+        node = self._walk_model_node(path)
+        return None if node is None else node[1]
 
     def reject_union_keys(self, method: str, *paths: str) -> None:
         """Raise when a diff key touches a multi-arm union: the comparison runs over
@@ -1699,10 +1896,14 @@ class SignalSchema:
 
     def clone_without_file_signals(self) -> "SignalSchema":
         schema = copy.deepcopy(self.values)
-
+        base_file_fields = (
+            File._datachain_column_types.keys() - File._ADDED_COLUMNS.keys()
+        )
+        has_flat_file = base_file_fields <= schema.keys()
         for signal in File._datachain_column_types:
-            if signal in schema:
-                del schema[signal]
+            if signal in File._ADDED_COLUMNS and not has_flat_file:
+                continue
+            schema.pop(signal, None)
         return SignalSchema(schema)
 
     def mutate(self, args_map: dict) -> "SignalSchema":
@@ -2211,7 +2412,25 @@ class SignalSchema:
                 f"Empty field set when building partial for {model.__name__}"
             )
 
+            excluded_added = tuple(
+                sorted(
+                    {
+                        *getattr(model, "_excluded_file_fields", ()),
+                        *(
+                            fname
+                            for fname in File._ADDED_COLUMNS
+                            if fname in model.model_fields
+                            and fname not in field_types
+                            and _is_file_owner(model, fname)
+                        ),
+                    }
+                )
+            )
             fingerprint = compute_model_fingerprint(model, selection)
+            if excluded_added:
+                fingerprint = hashlib.sha256(
+                    f"{fingerprint}:excl={','.join(excluded_added)}".encode()
+                ).hexdigest()
             base_name, _ = ModelStore.parse_name_version(ModelStore.get_name(model))
             base_partial_name = f"{base_name}Partial_{fingerprint[:10]}"
             base_hidden_fields = getattr(model, "_hidden_fields", [])
@@ -2228,6 +2447,7 @@ class SignalSchema:
                     hidden_fields=[
                         fname for fname in base_hidden_fields if fname in field_types
                     ],
+                    excluded_added_fields=list(excluded_added) or None,
                 )
             elif getattr(existing, "_partial_fingerprint", None) == fingerprint:
                 partial_model = existing  # type: ignore[assignment]
