@@ -44,6 +44,7 @@ class LeRobotSource(DataModel):
     fps: float
     codebase_version: str
     features_json: str
+    video_fields: dict[str, str] | None = None
     tasks_file: File | None = None
     stats: File | None = None
 
@@ -773,6 +774,10 @@ def read_lerobot(
     videos_model = dict_to_data_model(
         "LeRobotVideos", dict.fromkeys(keys, cast("Any", VideoFragment | None))
     )
+    # A persisted dynamic model retains its field names but can lose its aliases.
+    aliases = videos_model._model_fields_by_aliases()  # type: ignore[attr-defined]
+    for campaign in campaigns.values():
+        campaign.source.video_fields = {k: aliases[k][0] for k in campaign.video_keys}
     output: dict[str, Any] = {
         "uid": str,
         "source_uri": str,

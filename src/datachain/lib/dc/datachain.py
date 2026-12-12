@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     import pandas as pd
+    import torch.utils.data
     from sqlalchemy.orm import Session as OrmSession
     from typing_extensions import ParamSpec
 
@@ -2377,6 +2378,41 @@ class DataChain:
                 objs = read(row)
                 signals_schema.set_file_streams(objs, catalog, cache)
                 yield tuple(objs)
+
+    def to_lerobot(
+        self,
+        *,
+        delta_timestamps: dict[str, list[float]] | None = None,
+        stats: Literal["recompute", "source", "merge"] = "recompute",
+        tolerance_s: float = 1e-4,
+        transform: Callable | None = None,
+        video_backend: str | None = None,
+    ) -> "torch.utils.data.Dataset":
+        """Return a PyTorch `LeRobotDataset` for the selected LeRobot episodes.
+
+        Raises `ValueError` if campaigns have mismatched `fps` or features.
+        Each sample includes `dc_uid` matching the source episode's `uid`.
+        Missing cameras yield zero tensors and `<key>_is_missing=True`; filter
+        `C("issues") == []` before training stock LeRobot policies.
+        For shuffled `DataLoader` workloads on remote storage, enable
+        `.settings(cache=True)` before `.to_lerobot()` so parquet shards are cached
+        locally across random episode accesses.
+
+        Args:
+            delta_timestamps: Per-feature offsets in seconds. Clamps to episode
+                bounds and adds `<key>_is_pad` masks.
+            stats: `"recompute"` (exact stats on selected frames, no video decode),
+                `"source"` (reuse campaign `stats.json`), or `"merge"` (pool
+                campaign moments; raises `ValueError` on quantiles).
+            tolerance_s: Max timestamp alignment error in seconds.
+            transform: Callable applied to each sample dict.
+            video_backend: Video decoder backend (default `"pyav"`).
+        """
+        from datachain.lib.lerobot_dataset import LeRobotDataset
+
+        return LeRobotDataset(
+            self, delta_timestamps, stats, tolerance_s, transform, video_backend
+        )
 
     def to_pytorch(
         self,
