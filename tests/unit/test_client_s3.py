@@ -1468,3 +1468,243 @@ def test_has_explicit_credentials_detects_client_kwargs_and_skips_auto_anon(
     assert session_cfg.get("anon") is None
     assert list_cfg.get("anon") is None
     probe.assert_not_called()
+
+
+def test_s3_cached_works_without_fsspec_2026_7_private_attrs(monkeypatch):
+    from datachain.client.s3 import _S3Cached, _S3FileSystem
+
+    class _LegacyCached(_S3Cached):
+        def __getattribute__(self, name):
+            if name in ("_check_instance_cache", "_instantiation_lock"):
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    class _LegacyS3FS(_S3FileSystem, metaclass=_LegacyCached):
+        pass
+
+    monkeypatch.setattr(ClientS3, "FS_CLASS", _LegacyS3FS)
+    fs1 = ClientS3.create_fs(anon=True)
+    fs2 = ClientS3.create_fs(anon=True)
+    assert fs1 is fs2
+    assert fs1.anon is True
+
+
+def test_explicit_client_kwargs_creds_override_conf_aliases_without_leak(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "aws_access_key_id": "OLD-KEY",
+            "aws_secret_access_key": "OLD-SECRET",
+            "aws_session_token": "OLD-TOKEN",
+        },
+    )
+
+    fs = ClientS3.create_fs(
+        anon=False,
+        client_kwargs={
+            "aws_access_key_id": "NEW-KEY",
+            "aws_secret_access_key": "NEW-SECRET",
+        },
+        skip_instance_cache=True,
+    )
+    raw_pickle = pickle.dumps(fs)
+    raw_json = fs.to_json()
+    for old in ("OLD-KEY", "OLD-SECRET", "OLD-TOKEN"):
+        assert old not in str(fs.storage_options)
+        assert old.encode() not in raw_pickle
+        assert old not in raw_json
+
+    fs.connect()
+    creds = fs.s3._request_signer._credentials
+    assert (creds.access_key, creds.secret_key, creds.token) == (
+        "NEW-KEY",
+        "NEW-SECRET",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"key": "OLD-KEY", "secret": "OLD-SECRET", "token": "OLD-TOKEN"},
+        {
+            "client_kwargs": {
+                "aws_access_key_id": "OLD-KEY",
+                "aws_secret_access_key": "OLD-SECRET",
+                "aws_session_token": "OLD-TOKEN",
+            }
+        },
+    ],
+)
+def test_explicit_partial_credentials_drop_inherited_session_token(
+    monkeypatch, configured
+):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "s3", configured)
+    fs = ClientS3.create_fs(
+        anon=False,
+        aws_access_key_id="NEW-KEY",
+        aws_secret_access_key="NEW-SECRET",  # noqa: S106
+        skip_instance_cache=True,
+    )
+    assert "OLD-TOKEN" not in str(fs.storage_options)
+    assert b"OLD-TOKEN" not in pickle.dumps(fs)
+
+    fs.connect()
+    creds = fs.s3._request_signer._credentials
+    assert (creds.access_key, creds.secret_key, creds.token) == (
+        "NEW-KEY",
+        "NEW-SECRET",
+        None,
+    )
+
+
+def test_anon_true_scrubs_configured_s3_secrets_from_serialization(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "aws_access_key_id": "OLD-KEY",
+            "aws_secret_access_key": "OLD-SECRET",
+            "client_kwargs": {
+                "aws_session_token": "OLD-TOKEN",
+                "verify": False,
+            },
+        },
+    )
+
+    fs = ClientS3.create_fs(anon=True, skip_instance_cache=True)
+    raw_pickle = pickle.dumps(fs)
+    raw_json = fs.to_json()
+    for secret in ("OLD-KEY", "OLD-SECRET", "OLD-TOKEN"):
+        assert secret not in str(fs.storage_options)
+        assert secret.encode() not in raw_pickle
+        assert secret not in raw_json
+    assert fs.client_kwargs == {"verify": False}
+
+
+def test_explicit_region_and_use_ssl_override_conf_client_kwargs_and_keep_verify(
+    monkeypatch,
+):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {"client_kwargs": {"region_name": "us-west-1", "use_ssl": False}},
+    )
+
+    fs = ClientS3.create_fs(
+        region_name="eu-west-1",
+        use_ssl=True,
+        client_kwargs={"verify": True},
+        key="k",
+        secret="s",  # noqa: S106
+        anon=False,
+        skip_instance_cache=True,
+    )
+    fs.connect()
+
+    assert fs.client_kwargs == {"verify": True}
+    assert fs.s3._endpoint.host == "https://s3.eu-west-1.amazonaws.com"
+
+
+def test_same_call_endpoint_url_takes_precedence_over_client_kwargs_endpoint():
+    fs = ClientS3.create_fs(
+        endpoint_url="http://top:9000",
+        client_kwargs={"endpoint_url": "http://nested:9000", "verify": False},
+        anon=True,
+        skip_instance_cache=True,
+    )
+    fs.connect()
+
+    assert fs.client_kwargs == {"verify": False}
+    assert fs.s3._endpoint.host == "http://top:9000"
+
+
+def test_explicit_endpoint_url_none_preserves_configured_client_kwargs_endpoint(
+    monkeypatch,
+):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf, "s3", {"client_kwargs": {"endpoint_url": "http://conf:9000"}}
+    )
+    fs = ClientS3.create_fs(endpoint_url=None, anon=True, skip_instance_cache=True)
+    fs.connect()
+
+    assert fs.s3._endpoint.host == "http://conf:9000"
+
+
+def test_connect_does_not_mutate_global_conf_retries_or_break_cache(monkeypatch):
+    from fsspec.config import conf
+
+    from datachain.client.s3 import _S3FileSystem
+
+    monkeypatch.setattr(_S3FileSystem, "_cache", {})
+    monkeypatch.setitem(conf, "s3", {"config_kwargs": {"retries": {"max_attempts": 2}}})
+
+    fs1 = ClientS3.create_fs(anon=True)
+    fs1.connect()
+    assert conf["s3"]["config_kwargs"]["retries"] == {"max_attempts": 2}
+
+    fs2 = ClientS3.create_fs(anon=True)
+    assert fs2 is fs1
+
+    monkeypatch.setitem(
+        conf, "s3", {"config_kwargs": {"retries": {"total_max_attempts": 1}}}
+    )
+    fs3 = ClientS3.create_fs(
+        anon=True,
+        config_kwargs={"retries": {"mode": "standard"}},
+        skip_instance_cache=True,
+    )
+    assert fs3.config_kwargs["retries"] == {
+        "total_max_attempts": 1,
+        "mode": "standard",
+    }
+
+
+def test_s3_named_profile_with_credentials_skips_auto_anon(monkeypatch):
+    from datachain.client.fsspec import BucketStatus
+    from datachain.lib.storage_config import client_configs
+
+    monkeypatch.setattr("datachain.client.s3._CREDENTIAL_CHECKS", {})
+
+    class _FakeSession:
+        def __init__(self, profile=None):
+            self.profile = profile
+
+        def get_credentials(self):
+            return object() if self.profile == "reader" else None
+
+    monkeypatch.setattr("datachain.client.s3.Session", _FakeSession)
+
+    probe = MagicMock(return_value=BucketStatus(exists=True, access="anonymous"))
+    monkeypatch.setattr(ClientS3, "bucket_status", probe)
+
+    reader_cfg, _ = client_configs(
+        ["s3://public/a"],
+        session=None,
+        anon=None,
+        client_config={"profile": "reader"},
+        versions=False,
+    )
+    assert reader_cfg == {"profile": "reader"}
+    probe.assert_not_called()
+
+    ep_cfg, _ = client_configs(
+        ["s3://public/a"],
+        session=None,
+        anon=None,
+        client_config={"profile": "endpoint-only"},
+        versions=False,
+    )
+    assert ep_cfg == {"profile": "endpoint-only", "anon": True}
+    probe.assert_called_once()

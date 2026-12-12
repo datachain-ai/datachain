@@ -1089,6 +1089,18 @@ def test_lance_storage_options_merge_the_given_options(uri, cfg, so, expected):
     assert arrow._lance_storage_options(uri, cfg, so) == expected
 
 
+def test_lance_storage_options_applies_fsspec_gcs_anon_config(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "gs", {"anon": True})
+    assert arrow._lance_storage_options("gs://public/a.lance", {}) == {
+        "google_skip_signature": "true"
+    }
+    assert arrow._lance_storage_options(
+        "gs://public/a.lance", {}, {"google_service_account": "/sa.json"}
+    ) == {"google_service_account": "/sa.json"}
+
+
 @pytest.mark.parametrize("storage_version", ["2.0", None])
 def test_read_lance_blob_columns_as_bytes(tmp_dir, test_session, storage_version):
     rl = partial(dc.read_lance, session=test_session)

@@ -324,6 +324,35 @@ _AZURE_CONNECTION_KEYS = {
 }
 
 
+def _resolve_lance_source_config(
+    scheme: str, config: dict[str, Any] | None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    src, opts = dict(config or {}), {}
+    if scheme == "s3":
+        from datachain.client.s3 import ClientS3
+
+        src = ClientS3._apply_config(src)
+        src |= (src.get("config_kwargs") or {}) | (src.get("client_kwargs") or {})
+    elif scheme == "gs":
+        from datachain.client.gcs import GCSClient
+
+        src = GCSClient._apply_config(src)
+        if isinstance(tok := src.get("token"), dict):
+            opts["google_service_account_key"] = json.dumps(tok)
+        elif isinstance(tok, str) and tok not in _GCSFS_TOKEN_MODES:
+            opts["google_service_account"] = tok
+    elif scheme == "az":
+        from datachain.client.azure import AzureClient
+
+        src = AzureClient._apply_config(src)
+        if conn := src.get("connection_string"):
+            parts = dict(p.split("=", 1) for p in conn.split(";") if "=" in p)
+            for key, name in _AZURE_CONNECTION_KEYS.items():
+                if src.get(name) is None:
+                    src[name] = parts.get(key)
+    return src, opts
+
+
 def _lance_storage_options(
     uri: str,
     config: dict[str, Any] | None,
@@ -342,25 +371,7 @@ def _lance_storage_options(
             if storage_options
             else None
         )
-    src, opts = dict(config or {}), {}
-    if scheme == "s3":
-        from datachain.client.s3 import ClientS3
-
-        ClientS3._normalize_s3_kwargs(src)
-        src |= (src.get("config_kwargs") or {}) | (src.get("client_kwargs") or {})
-    elif scheme == "gs":
-        from datachain.client.gcs import GCSClient
-
-        GCSClient._normalize_gcs_kwargs(src)
-        if isinstance(tok := src.get("token"), dict):
-            opts["google_service_account_key"] = json.dumps(tok)
-        elif isinstance(tok, str) and tok not in _GCSFS_TOKEN_MODES:
-            opts["google_service_account"] = tok
-    elif scheme == "az" and (conn := src.get("connection_string")):
-        parts = dict(p.split("=", 1) for p in conn.split(";") if "=" in p)
-        for key, name in _AZURE_CONNECTION_KEYS.items():
-            if src.get(name) is None:
-                src[name] = parts.get(key)
+    src, opts = _resolve_lance_source_config(scheme, config)
     prefix, aliases = _LANCE_PREFIX[scheme], _LANCE_ALIASES[scheme]
     opts |= {
         k: str(v) for k, v in src.items() if k.startswith(prefix) and v is not None

@@ -89,3 +89,19 @@ def test_s3_bucket_status_probes_do_not_use_listing_retry_config(monkeypatch):
         assert not is_listing
         assert max_attempts != 11
         assert retry_mode != "adaptive"
+
+
+def test_s3_bucket_status_overrides_global_asynchronous_config(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "s3", {"asynchronous": True})
+    seen_async = []
+
+    def head(fs, name):
+        seen_async.append(fs.asynchronous)
+        fs.connect()
+        return (403, None) if fs.anon else (200, None)
+
+    monkeypatch.setattr("datachain.client.s3._head_bucket", head)
+    assert ClientS3.bucket_status("b", key="k", secret="s").access == "authenticated"  # noqa: S106
+    assert seen_async == [False, False]
