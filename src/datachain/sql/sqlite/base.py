@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -8,14 +9,17 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from contextlib import closing
-from datetime import MAXYEAR, MINYEAR, UTC, date, datetime
+from datetime import UTC, date, datetime
 from types import MappingProxyType
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.elements import Label
-from sqlalchemy.sql.functions import func
+from sqlalchemy.sql.expression import case
+from sqlalchemy.sql.functions import FunctionElement, func
+from sqlalchemy.sql.visitors import iterate
 
 from datachain import json
 from datachain.sql.functions import (
@@ -26,14 +30,17 @@ from datachain.sql.functions import (
     random,
     string,
 )
+from datachain.sql.functions import datetime as sql_datetime
+from datachain.sql.functions import json as sql_json
 from datachain.sql.functions import path as sql_path
 from datachain.sql.selectable import Values, base_values_compiler
 from datachain.sql.sqlite.types import (
     SQLiteTypeConverter,
     register_type_converters,
 )
-from datachain.sql.types import DateTime as DCDateTime
 from datachain.sql.types import (
+    JSON,
+    Array,
     DBDefaults,
     TypeDefaults,
     datetime_cast_input_error_message,
@@ -42,6 +49,7 @@ from datachain.sql.types import (
     register_type_defaults,
     validate_datetime_cast_input_type,
 )
+from datachain.sql.types import DateTime as DCDateTime
 from datachain.utils import parent_path
 
 logger = logging.getLogger("datachain")
@@ -81,38 +89,24 @@ def setup():
     register_type_defaults("sqlite", TypeDefaults())
     register_db_defaults("sqlite", DBDefaults())
 
-    compiles(sql_path.parent, "sqlite")(compile_path_parent)
-    compiles(sql_path.name, "sqlite")(compile_path_name)
-    compiles(sql_path.file_stem, "sqlite")(compile_path_file_stem)
-    compiles(sql_path.file_ext, "sqlite")(compile_path_file_ext)
-    compiles(array.length, "sqlite")(compile_array_length)
-    compiles(array.contains, "sqlite")(compile_array_contains)
-    compiles(array.slice, "sqlite")(compile_array_slice)
-    compiles(array.join, "sqlite")(compile_array_join)
+    for cls in _SQLITE_FORWARDERS:
+        compiles(cls, "sqlite")(_compile_forwarded)
+    compiles(sql_json.json_extract, "sqlite")(compile_json_extract)
     compiles(array.get_element, "sqlite")(compile_array_get_element)
-    compiles(string.length, "sqlite")(compile_string_length)
-    compiles(string.split, "sqlite")(compile_string_split)
-    compiles(string.regexp_replace, "sqlite")(compile_string_regexp_replace)
-    compiles(string.replace, "sqlite")(compile_string_replace)
-    compiles(string.byte_hamming_distance, "sqlite")(compile_byte_hamming_distance)
     compiles(conditional.greatest, "sqlite")(compile_greatest)
     compiles(conditional.least, "sqlite")(compile_least)
     compiles(Values, "sqlite")(compile_values)
-    compiles(random.rand, "sqlite")(compile_rand)
-    compiles(aggregate.avg, "sqlite")(compile_avg)
-    compiles(aggregate.group_concat, "sqlite")(compile_group_concat)
     compiles(aggregate.any_value, "sqlite")(compile_any_value)
-    compiles(aggregate.collect, "sqlite")(compile_collect)
     compiles(sa.Cast, "sqlite")(compile_cast)
-    compiles(numeric.bit_and, "sqlite")(compile_bitwise_and)
-    compiles(numeric.bit_or, "sqlite")(compile_bitwise_or)
-    compiles(numeric.bit_xor, "sqlite")(compile_bitwise_xor)
-    compiles(numeric.bit_rshift, "sqlite")(compile_bitwise_rshift)
-    compiles(numeric.bit_lshift, "sqlite")(compile_bitwise_lshift)
-    compiles(numeric.int_hash_64, "sqlite")(compile_int_hash_64)
-    compiles(numeric.bit_hamming_distance, "sqlite")(compile_bit_hamming_distance)
-    compiles(string.string_hash, "sqlite")(compile_string_hash)
-    compiles(aggregate.xor_agg, "sqlite")(compile_xor_agg)
+    for agg_cls in (
+        aggregate.arg_max,
+        aggregate.arg_min,
+        aggregate.stddev_samp,
+        aggregate.stddev_pop,
+        aggregate.pass_at_k,
+        aggregate.pass_hat_k,
+    ):
+        compiles(agg_cls, "sqlite")(compile_dc_aggregate)
 
     with closing(sqlite3.connect(":memory:")) as _usearch_conn:
         usearch_available = load_usearch_extension(_usearch_conn)
@@ -278,6 +272,190 @@ class SqliteXorAggregate:
         return self.result
 
 
+def _sqlite_order_key(val: Any) -> tuple[int, Any]:
+    """Map a non-NULL Python value to SQLite's storage-class sort order."""
+    if isinstance(val, (int, float)):
+        return (1, val)
+    if isinstance(val, str):
+        return (2, val)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return (3, bytes(val))
+    return (4, str(val))
+
+
+class _SqliteArgExtremum:
+    """SQLite custom aggregate returning val at the extreme non-NULL order."""
+
+    _is_max: bool
+
+    def __init__(self) -> None:
+        self.best_key: Any = None
+        self.best_val: Any = None
+
+    def step(self, val: Any, order: Any, *extra: Any) -> None:
+        if order is None or (isinstance(order, float) and math.isnan(order)):
+            return
+        key: Any = _sqlite_order_key(order)
+        if extra:
+            tb = extra[0]
+            missing = tb is None or (isinstance(tb, float) and math.isnan(tb))
+            tb_key: tuple[Any, ...] = (
+                (0 if self._is_max else 1,)
+                if missing
+                else (1 if self._is_max else 0, _sqlite_order_key(tb))
+            )
+            key = (key, tb_key)
+        if self.best_key is None or (
+            key > self.best_key if self._is_max else key < self.best_key
+        ):
+            self.best_key, self.best_val = key, val
+
+    def finalize(self) -> Any:
+        return self.best_val
+
+
+class SqliteArgMax(_SqliteArgExtremum):
+    _is_max = True
+
+
+class SqliteArgMin(_SqliteArgExtremum):
+    _is_max = False
+
+
+_STDDEV_SCALE_THRESHOLD = 1e150
+_STDDEV_SCALE_FACTOR = 2.0**768
+
+
+class _SqliteStddev:
+    """Single-pass O(1)-memory Welford standard deviation aggregate."""
+
+    _ddof: int
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.mean = self.m2 = 0.0
+        self.scale = 1.0
+        self.has_non_finite = False
+
+    def step(self, value: Any) -> None:
+        if value is None or self.has_non_finite:
+            return
+        x = float(value)
+        if not math.isfinite(x):
+            self.has_non_finite = True
+            return
+        if self.scale == 1.0 and abs(x) > _STDDEV_SCALE_THRESHOLD:
+            self.scale = _STDDEV_SCALE_FACTOR
+            self.mean /= _STDDEV_SCALE_FACTOR
+            self.m2 = (self.m2 / _STDDEV_SCALE_FACTOR) / _STDDEV_SCALE_FACTOR
+        xs = x if self.scale == 1.0 else x / self.scale
+        self.count += 1
+        delta = xs - self.mean
+        self.mean += delta / self.count
+        self.m2 += delta * (xs - self.mean)
+
+    def finalize(self) -> float | None:
+        if self.has_non_finite or self.count <= self._ddof:
+            return None
+        if not math.isfinite(self.m2):
+            return float("inf") if self.m2 > 0 else None
+        return self.scale * math.sqrt(max(self.m2, 0.0) / (self.count - self._ddof))
+
+
+class SqliteStddevSamp(_SqliteStddev):
+    _ddof = 1
+
+
+class SqliteStddevPop(_SqliteStddev):
+    _ddof = 0
+
+
+def _as_integral_count(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and val.is_integer() else None
+    return val
+
+
+def _stirling_log_comb_ratio(n_i: int, m_i: int, k_i: int, d_i: int) -> float:
+    """Cancellation-free Stirling log-ratio for ``min(k_i, n_i - m_i) > 10_000``."""
+    nk, r_i = n_i - k_i, m_i - k_i
+    log_mn = math.log1p(-d_i / n_i) if d_i <= m_i else math.log(m_i / n_i)
+    log_nkn = math.log1p(-k_i / n_i) if k_i <= nk else math.log(nk / n_i)
+    if r_i <= 10_000:
+        return min(
+            0.0,
+            math.fsum(
+                (
+                    (m_i + 0.5) * log_mn,
+                    (nk + 0.5) * log_nkn,
+                    (r_i + 0.5) * math.log(n_i) - r_i + 0.5 * math.log(2.0 * math.pi),
+                    -math.lgamma(r_i + 1),
+                    1 / (12 * m_i) + 1 / (12 * nk) - 1 / (12 * n_i),
+                )
+            ),
+        )
+    term1 = (
+        ((2 * r_i + 1) * k_i * d_i) / (2 * n_i * r_i)
+        if k_i * d_i * 10**20 < n_i * r_i
+        else (r_i + 0.5) * math.log1p((k_i * d_i) / (n_i * r_i))
+    )
+    s12 = -((k_i * d_i * (n_i + r_i)) / (12 * m_i * r_i * n_i * nk))
+    return min(0.0, math.fsum([term1, k_i * log_mn, d_i * log_nkn, s12]))
+
+
+def _log_comb_ratio(n_i: int, m_i: int, k_i: int) -> float:
+    """Compute ``log(C(m_i, k_i) / C(n_i, k_i)) <= 0`` for ``1 <= k_i <= m_i < n_i``."""
+    f = n_i - m_i
+    steps, num = (k_i, f) if k_i <= f else (f, k_i)
+    if steps > 10_000:
+        return _stirling_log_comb_ratio(n_i, m_i, k_i, f)
+    log_ratio = 0.0
+    for i in range(steps):
+        den = n_i - i
+        ratio = num / den
+        if ratio <= 0.5:
+            log_ratio += math.log1p(-ratio)
+        elif (frac := (den - num) / den) <= 0.0:
+            return -math.inf
+        else:
+            log_ratio += math.log(frac)
+    return min(0.0, log_ratio)
+
+
+def _sqlite_pass_k(n: Any, c: Any, k: Any, *, is_hat: bool) -> float | None:
+    n_i, c_i, k_i = _as_integral_count(n), _as_integral_count(c), _as_integral_count(k)
+    if (
+        n_i is None
+        or c_i is None
+        or k_i is None
+        or k_i < 1
+        or n_i < k_i
+        or not 0 <= c_i <= n_i
+    ):
+        return None
+    m_i = c_i if is_hat else n_i - c_i
+    if m_i < k_i:
+        return 0.0 if is_hat else 1.0
+    if m_i == n_i:
+        return 1.0 if is_hat else 0.0
+    if k_i == 1:
+        return c_i / n_i
+    lr = _log_comb_ratio(n_i, m_i, k_i)
+    return math.exp(lr) if is_hat else 0.0 - math.expm1(lr)
+
+
+def sqlite_pass_at_k(n: Any, c: Any, k: Any) -> float | None:
+    """Unbiased Chen et al. pass@k estimator."""
+    return _sqlite_pass_k(n, c, k, is_hat=False)
+
+
+def sqlite_pass_hat_k(n: Any, c: Any, k: Any) -> float | None:
+    """Unbiased pass^k consistency estimator: C(c, k) / C(n, k)."""
+    return _sqlite_pass_k(n, c, k, is_hat=True)
+
+
 def sqlite_bit_hamming_distance(a: int, b: int) -> int:
     """Calculate the Hamming distance between two integers."""
     diff = (a & MAX_INT64) ^ (b & MAX_INT64)
@@ -314,36 +492,29 @@ def sqlite_datetime_cast(value):
     return _serialize_datetime(parsed)
 
 
-def _normalize_datetime_for_storage(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value
+def sqlite_timestamp_diff(end: str, start: str) -> float:
+    def _parse(val: str) -> datetime:
+        if not isinstance(val, str):
+            raise TypeError(
+                "timestamp_diff() requires datetime arguments, "
+                f"got {type(val).__name__}"
+            )
+        try:
+            return _normalize_datetime_for_read(datetime.fromisoformat(val))
+        except ValueError as err:
+            raise ValueError(
+                f"timestamp_diff() received invalid ISO datetime value: {val!r}"
+            ) from err
 
-    try:
-        return value.astimezone(UTC).replace(tzinfo=None)
-    except (OverflowError, ValueError, OSError):
-        if value.year == MAXYEAR:
-            return datetime.max.replace(tzinfo=UTC).replace(tzinfo=None)
-        if value.year == MINYEAR:
-            return datetime.min.replace(tzinfo=UTC).replace(tzinfo=None)
-        raise
+    return (_parse(end) - _parse(start)).total_seconds()
 
 
 def _normalize_datetime_for_read(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-
-    try:
-        return value.astimezone(UTC)
-    except (OverflowError, ValueError, OSError):
-        if value.year == MAXYEAR:
-            return datetime.max.replace(tzinfo=UTC)
-        if value.year == MINYEAR:
-            return datetime.min.replace(tzinfo=UTC)
-        raise
+    return sql_datetime.normalize_datetime_utc(value).replace(tzinfo=UTC)
 
 
 def _serialize_datetime(value: datetime) -> str:
-    return _normalize_datetime_for_storage(value).isoformat(" ")
+    return sql_datetime.normalize_datetime_utc(value).isoformat(" ")
 
 
 def register_user_defined_sql_functions() -> None:
@@ -424,11 +595,31 @@ def register_user_defined_sql_functions() -> None:
 
     _registered_function_creators["string_functions"] = create_string_functions
 
+    def create_datetime_functions(conn):
+        _create_function(
+            conn, "timestamp_diff", 2, sqlite_timestamp_diff, deterministic=True
+        )
+
+    _registered_function_creators["datetime_functions"] = create_datetime_functions
+
     def create_hash_functions(conn):
         conn.create_function("string_hash", -1, sqlite_string_hash, deterministic=True)
         conn.create_aggregate("xor_agg", 1, SqliteXorAggregate)
 
     _registered_function_creators["hash_functions"] = create_hash_functions
+
+    def create_aggregate_functions(conn):
+        for name, cls in (("dc_arg_max", SqliteArgMax), ("dc_arg_min", SqliteArgMin)):
+            conn.create_aggregate(name, 2, cls)
+            conn.create_aggregate(name, 3, cls)
+        conn.create_aggregate("dc_stddev_samp", 1, SqliteStddevSamp)
+        conn.create_aggregate("dc_stddev_pop", 1, SqliteStddevPop)
+        _create_function(conn, "dc_pass_at_k", 3, sqlite_pass_at_k, deterministic=True)
+        _create_function(
+            conn, "dc_pass_hat_k", 3, sqlite_pass_hat_k, deterministic=True
+        )
+
+    _registered_function_creators["aggregate_functions"] = create_aggregate_functions
 
     def create_array_functions(conn):
         _create_function(
@@ -494,20 +685,40 @@ def path_file_ext(path):
     return func.dc_path_file_ext(path)
 
 
-def compile_path_parent(element, compiler, **kwargs):
-    return compiler.process(path_parent(*element.clauses.clauses), **kwargs)
+_SQLITE_FORWARDERS: dict[type, Callable[..., Any]] = {
+    sql_path.parent: path_parent,
+    sql_path.name: path_name,
+    sql_path.file_stem: path_file_stem,
+    sql_path.file_ext: path_file_ext,
+    array.length: func.json_array_length,
+    array.contains: func.json_array_contains,
+    array.slice: func.json_array_slice,
+    array.join: func.json_array_join,
+    string.length: func.length,
+    string.split: func.split,
+    string.regexp_replace: func.regexp_replace,
+    string.replace: func.replace,
+    string.byte_hamming_distance: func.byte_hamming_distance,
+    string.string_hash: func.string_hash,
+    random.rand: func.random,
+    aggregate.avg: func.avg,
+    aggregate.group_concat: func.aggregate_strings,
+    aggregate.collect: func.json_group_array,
+    aggregate.xor_agg: func.xor_agg,
+    numeric.bit_and: func.bitwise_and,
+    numeric.bit_or: func.bitwise_or,
+    numeric.bit_xor: func.bitwise_xor,
+    numeric.bit_rshift: func.bitwise_rshift,
+    numeric.bit_lshift: func.bitwise_lshift,
+    numeric.int_hash_64: func.int_hash_64,
+    numeric.bit_hamming_distance: func.bit_hamming_distance,
+    sql_datetime.timestamp_diff: func.timestamp_diff,
+}
 
 
-def compile_path_name(element, compiler, **kwargs):
-    return compiler.process(path_name(*element.clauses.clauses), **kwargs)
-
-
-def compile_path_file_stem(element, compiler, **kwargs):
-    return compiler.process(path_file_stem(*element.clauses.clauses), **kwargs)
-
-
-def compile_path_file_ext(element, compiler, **kwargs):
-    return compiler.process(path_file_ext(*element.clauses.clauses), **kwargs)
+def _compile_forwarded(element, compiler, **kwargs):
+    target = _SQLITE_FORWARDERS[type(element)]
+    return compiler.process(target(*element.clauses.clauses), **kwargs)
 
 
 def compile_cast(element, compiler, **kwargs):
@@ -517,6 +728,8 @@ def compile_cast(element, compiler, **kwargs):
             func.dt_cast(element.clause, type_=element.type),
             **kwargs,
         )
+    if isinstance(element.type, sa.BINARY):
+        return compiler.process(sa.cast(element.clause, sa.BLOB()), **kwargs)
 
     return compiler.visit_cast(element, **kwargs)
 
@@ -543,48 +756,15 @@ def compile_euclidean_distance(element, compiler, **kwargs):
     return f"euclidean_distance({compiler.process(element.clauses, **kwargs)})"
 
 
-def compile_bitwise_and(element, compiler, **kwargs):
-    return compiler.process(func.bitwise_and(*element.clauses.clauses), **kwargs)
-
-
-def compile_bitwise_or(element, compiler, **kwargs):
-    return compiler.process(func.bitwise_or(*element.clauses.clauses), **kwargs)
-
-
-def compile_bitwise_xor(element, compiler, **kwargs):
-    return compiler.process(func.bitwise_xor(*element.clauses.clauses), **kwargs)
-
-
-def compile_bitwise_rshift(element, compiler, **kwargs):
-    return compiler.process(func.bitwise_rshift(*element.clauses.clauses), **kwargs)
-
-
-def compile_bitwise_lshift(element, compiler, **kwargs):
-    return compiler.process(func.bitwise_lshift(*element.clauses.clauses), **kwargs)
-
-
-def compile_int_hash_64(element, compiler, **kwargs):
-    return compiler.process(func.int_hash_64(*element.clauses.clauses), **kwargs)
-
-
-def compile_bit_hamming_distance(element, compiler, **kwargs):
-    return compiler.process(
-        func.bit_hamming_distance(*element.clauses.clauses), **kwargs
-    )
-
-
-def compile_byte_hamming_distance(element, compiler, **kwargs):
-    return compiler.process(
-        func.byte_hamming_distance(*element.clauses.clauses), **kwargs
-    )
-
-
-def compile_string_hash(element, compiler, **kwargs):
-    return compiler.process(func.string_hash(*element.clauses.clauses), **kwargs)
-
-
-def compile_xor_agg(element, compiler, **kwargs):
-    return compiler.process(func.xor_agg(*element.clauses.clauses), **kwargs)
+def compile_dc_aggregate(element, compiler, **kwargs):
+    clauses = element.clauses.clauses
+    expr = getattr(func, f"dc_{element.name}")(*clauses)
+    if isinstance(element, (aggregate.arg_max, aggregate.arg_min)) and clauses:
+        val_type = getattr(clauses[0], "type", None)
+        if isinstance(val_type, (Array, JSON)):
+            fallback = "'[]'" if isinstance(val_type, Array) else "'{}'"
+            expr = func.coalesce(expr, sa.literal_column(fallback))
+    return compiler.process(expr, **kwargs)
 
 
 def py_json_array_length(arr):
@@ -623,6 +803,98 @@ def py_json_array_join(val, sep: str):
     return sep.join(json.loads(val))
 
 
+_SQL_AGGREGATE_FUNCS = (
+    aggregate.avg,
+    aggregate.group_concat,
+    aggregate.any_value,
+    aggregate.collect,
+    aggregate.xor_agg,
+    aggregate.arg_max,
+    aggregate.arg_min,
+    aggregate.stddev_samp,
+    aggregate.stddev_pop,
+    aggregate.pass_at_k,
+    aggregate.pass_hat_k,
+    sa.sql.functions.count,
+    sa.sql.functions.sum,
+)
+_SQL_AGGREGATE_NAMES = frozenset(
+    {
+        "aggregate_strings",
+        "any_value",
+        "arg_max",
+        "arg_min",
+        "avg",
+        "collect",
+        "count",
+        "dc_arg_max",
+        "dc_arg_min",
+        "dc_pass_at_k",
+        "dc_pass_hat_k",
+        "dc_stddev_pop",
+        "dc_stddev_samp",
+        "group_concat",
+        "json_group_array",
+        "json_group_object",
+        "pass_at_k",
+        "pass_hat_k",
+        "stddev_pop",
+        "stddev_samp",
+        "sum",
+        "total",
+        "xor_agg",
+    }
+)
+
+
+def _has_sql_window(expr: Any) -> bool:
+    return any(isinstance(node, sa.Over) for node in iterate(expr))
+
+
+def _has_sql_aggregate(expr: Any) -> bool:
+    for node in iterate(expr):
+        if isinstance(node, _SQL_AGGREGATE_FUNCS):
+            return True
+        if isinstance(node, FunctionElement):
+            name = (node.name or "").lower()
+            if name in _SQL_AGGREGATE_NAMES or (
+                name in {"min", "max"} and len(node.clauses.clauses) == 1
+            ):
+                return True
+    return False
+
+
+def compile_json_extract(element, compiler, **kwargs):
+    col, path = element.clauses
+    inline_col = _has_sql_window(col) or _has_sql_aggregate(col)
+    if inline_col:
+        # Evaluating windows or aggregates inside a 1-row correlated subquery
+        # collapses partitions/groups (or binds aggregates to the inner SELECT);
+        # inline the expression so SQLite evaluates it in the outer query.
+        doc = col
+    else:
+        # A one-row correlated SELECT evaluates even a volatile input just once.
+        source = sa.select(col.label("doc")).correlate_except().subquery()
+        doc = source.c.doc
+    kind = func.json_type(doc, path)
+    value = func.json_extract(doc, path)
+    if element.result_type is str:
+        extracted = case((kind == "text", value))
+    elif element.result_type is int:
+        extracted = case(
+            ((kind == "integer") & (func.typeof(value) == "integer"), value)
+        )
+    elif element.result_type is float:
+        extracted = case((kind.in_(("integer", "real")), sa.cast(value, sa.Float)))
+    else:
+        extracted = case((kind.in_(("true", "false")), value))
+
+    # SQLite evaluates CASE lazily, so invalid documents never reach JSON1.
+    valid_expr = case((func.json_valid(doc), extracted))
+    query = valid_expr if inline_col else sa.select(valid_expr).scalar_subquery()
+    return compiler.process(query, **kwargs)
+
+
 def compile_array_get_element(element, compiler, **kwargs):
     clauses = element.clauses.clauses
     if len(clauses) == 2:
@@ -635,40 +907,6 @@ def compile_array_get_element(element, compiler, **kwargs):
             )
             return compiler.process(fused, **kwargs)
     return compiler.process(func.json_array_get_element(*clauses), **kwargs)
-
-
-def compile_array_length(element, compiler, **kwargs):
-    return compiler.process(func.json_array_length(*element.clauses.clauses), **kwargs)
-
-
-def compile_array_contains(element, compiler, **kwargs):
-    return compiler.process(
-        func.json_array_contains(*element.clauses.clauses), **kwargs
-    )
-
-
-def compile_array_slice(element, compiler, **kwargs):
-    return compiler.process(func.json_array_slice(*element.clauses.clauses), **kwargs)
-
-
-def compile_array_join(element, compiler, **kwargs):
-    return compiler.process(func.json_array_join(*element.clauses.clauses), **kwargs)
-
-
-def compile_string_length(element, compiler, **kwargs):
-    return compiler.process(func.length(*element.clauses.clauses), **kwargs)
-
-
-def compile_string_split(element, compiler, **kwargs):
-    return compiler.process(func.split(*element.clauses.clauses), **kwargs)
-
-
-def compile_string_regexp_replace(element, compiler, **kwargs):
-    return f"regexp_replace({compiler.process(element.clauses, **kwargs)})"
-
-
-def compile_string_replace(element, compiler, **kwargs):
-    return compiler.process(func.replace(*element.clauses.clauses), **kwargs)
 
 
 def compile_greatest(element, compiler, **kwargs):
@@ -727,27 +965,11 @@ def compile_values(element, compiler, **kwargs):
     return base_values_compiler(lambda i: f"column{i}", element, compiler, **kwargs)
 
 
-def compile_rand(element, compiler, **kwargs):
-    return compiler.process(func.random(), **kwargs)
-
-
-def compile_avg(element, compiler, **kwargs):
-    return compiler.process(func.avg(*element.clauses.clauses), **kwargs)
-
-
-def compile_group_concat(element, compiler, **kwargs):
-    return compiler.process(func.aggregate_strings(*element.clauses.clauses), **kwargs)
-
-
 def compile_any_value(element, compiler, **kwargs):
     # use bare column to return any value from the group,
     # this is documented behavior for sqlite,
     # see https://www.sqlite.org/lang_select.html#bare_columns_in_an_aggregate_query
     return compiler.process(*element.clauses.clauses, **kwargs)
-
-
-def compile_collect(element, compiler, **kwargs):
-    return compiler.process(func.json_group_array(*element.clauses.clauses), **kwargs)
 
 
 USEARCH_SQLITE_ENV = "DATACHAIN_USEARCH_SQLITE"

@@ -80,6 +80,7 @@ from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
 from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
+from datachain.sql.functions import aggregate as sql_agg
 from datachain.sql.functions.random import rand
 from datachain.sql.types import SQLType, String
 from datachain.utils import (
@@ -3184,7 +3185,7 @@ class DatasetQuery:
 
     def sum(self, col: ColumnElement) -> int:
         query = self.clone()
-        query.steps.append(SQLSelect((f.sum(col),)))
+        query.steps.append(SQLSelect((sql_agg._sum(col),)))
         return query.as_scalar()
 
     def avg(self, col: ColumnElement) -> int:

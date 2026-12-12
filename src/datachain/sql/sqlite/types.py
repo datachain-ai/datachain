@@ -64,3 +64,6 @@ def register_type_converters():
 class SQLiteTypeConverter(TypeConverter):
     def array(self, item_type):
         return Array(item_type)
+
+    def binary(self):
+        return types.BLOB()

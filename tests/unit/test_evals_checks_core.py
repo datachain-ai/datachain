@@ -1,10 +1,12 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
@@ -15,6 +17,7 @@ from datachain import checks, evals
 from datachain.checks import Check, Finding
 from datachain.evals import Issue, Outcome, Score
 from datachain.evals._judge import _compute_input_hash, _sanitize_error
+from datachain.evals.stats import _mcnemar_exact_p
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import File, VideoFile, VideoFragment, VideoFrame
 from datachain.lib.mcap import McapSummary, McapTopic
@@ -117,7 +120,10 @@ def test_exports_and_builtin_models(test_session):
         "Outcome",
         "Score",
         "Windowed",
+        "compare",
+        "diff",
         "judge",
+        "validate_detector",
     ]
     assert not hasattr(evals, "compute_input_hash")
     assert sorted(checks.__all__) == [
@@ -1209,3 +1215,569 @@ def test_row_spec_bind_row_hashes_wrapped_fn_and_avoids_checkpoint_collision(
     reset_session_job_state()
     chain2.save("rowspec_out")
     assert dc.read_dataset("rowspec_out", session=test_session).to_values("y") == [7]
+
+
+# ---------------------------------------------------------------------------
+# evals.compare
+# ---------------------------------------------------------------------------
+
+
+def test_diagnostic_only_check_failures_are_unscored(test_session):
+    chain = dc.read_values(
+        arm=["a", "a", "a", "a", "a"],
+        chk=[
+            Check(passed=True, findings=[], source="checks.sensors"),
+            Check(
+                passed=False,
+                findings=[
+                    Finding(
+                        rule="insufficient_episode_metadata",
+                        detail="topic_counts missing",
+                    )
+                ],
+                source="checks.sensors",
+            ),
+            Check(
+                passed=False,
+                findings=[Finding(rule="missing_input", detail="empty input")],
+                source="checks.quality",
+            ),
+            Check(
+                passed=False,
+                findings=[Finding(rule="no_summary", detail="no footer")],
+                source="checks.sensors",
+            ),
+            Check(
+                passed=False,
+                findings=[
+                    Finding(rule="missing_input", detail="partial"),
+                    Finding(rule="missing_topic", detail="/cam/rgb missing"),
+                ],
+                source="checks.sensors",
+            ),
+        ],
+        session=test_session,
+    )
+    cmp_rows = evals.compare(
+        chain, by="arm", metric="chk", resamples=100, seed=0
+    ).to_list("group", "n", "mean", "n_excluded", "n_unscored")
+    assert len(cmp_rows) == 1
+    assert cmp_rows[0][0] == "a"
+    assert cmp_rows[0][1] == 2
+    assert math.isclose(cmp_rows[0][2], 0.5)
+    assert cmp_rows[0][3] == 0
+    assert cmp_rows[0][4] == 3
+
+
+def test_compare_errors_exclude_vs_as_failure_and_unscored(test_session):
+    chain = dc.read_values(
+        arm=["base", "base", "base", "base", "cand", "cand", "cand", "cand"],
+        outcome=[
+            Outcome(status="success"),
+            Outcome(status="failure"),
+            Outcome(status="error"),
+            None,
+            Outcome(status="success"),
+            Outcome(status="success"),
+            Outcome(status="error"),
+            Outcome(status="failure"),
+        ],
+        output={"arm": str, "outcome": Outcome | None},
+        session=test_session,
+    )
+    res_excl = evals.compare(
+        chain,
+        by="arm",
+        metric="outcome",
+        baseline="base",
+        errors="exclude",
+        resamples=500,
+        seed=42,
+    )
+    rows_excl = {
+        r[0]: r[1:]
+        for r in res_excl.to_list(
+            "group", "n", "mean", "delta", "n_excluded", "n_unscored", "n_unpaired"
+        )
+    }
+    # base: 1 success, 1 failure, 1 error (excluded), 1 None (unscored) -> n=2, mean=0.5
+    assert rows_excl["base"][0] == 2
+    assert math.isclose(rows_excl["base"][1], 0.5)
+    assert rows_excl["base"][2] == 0.0
+    assert rows_excl["base"][3] == 1
+    assert rows_excl["base"][4] == 1
+    # cand: 2 success, 1 failure, 1 error (excluded) -> n=3, mean=2/3
+    assert rows_excl["cand"][0] == 3
+    assert math.isclose(rows_excl["cand"][1], 2.0 / 3.0)
+    assert rows_excl["cand"][3] == 1
+
+    res_fail = evals.compare(
+        chain,
+        by="arm",
+        metric="outcome",
+        baseline="base",
+        errors="as_failure",
+        resamples=500,
+        seed=42,
+    )
+    rows_fail = {
+        r[0]: r[1:]
+        for r in res_fail.to_list("group", "n", "mean", "n_excluded", "n_unscored")
+    }
+    # base: error counts as 0.0 -> n=3, mean=1/3, n_excluded=0, n_unscored=1
+    assert rows_fail["base"][0] == 3
+    assert math.isclose(rows_fail["base"][1], 1.0 / 3.0)
+    assert rows_fail["base"][2] == 0
+    assert rows_fail["base"][3] == 1
+
+
+def test_compare_cluster_bootstrap_is_deterministic(test_session):
+    arms = ["base"] * 8 + ["cand"] * 8
+    tasks = ["t1", "t1", "t2", "t2", "t3", "t3", "t4", "t4"] * 2
+    vals = [
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+    ]
+    chain = dc.read_values(arm=arms, task=tasks, score=vals, session=test_session)
+    cols = (
+        "group",
+        "mean",
+        "ci_low",
+        "ci_high",
+        "delta",
+        "delta_ci_low",
+        "delta_ci_high",
+    )
+    r1 = list(
+        evals.compare(
+            chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            cluster_on="task",
+            resamples=1000,
+            seed=7,
+        ).to_list(*cols)
+    )
+    r2 = list(
+        evals.compare(
+            chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            cluster_on="task",
+            resamples=1000,
+            seed=7,
+        ).to_list(*cols)
+    )
+    assert r1 == r2
+    cand_row = next(r for r in r1 if r[0] == "cand")
+    assert cand_row[4] > 0.0  # positive delta
+    assert cand_row[5] <= cand_row[4] <= cand_row[6]
+
+
+def test_compare_paired_mcnemar_and_empty_on_guard(test_session):
+    # 10 paired tasks: base fails 9, cand passes 9 (b=0, c=9 -> p = 2 * 0.5^9 = 1/256).
+    # Plus empty "" and None on rows that MUST be rejected into n_unpaired.
+    tasks = [f"t{i}" for i in range(10)] + ["", None]
+    base_scores = [Score(passed=(i == 0)) for i in range(10)] + [
+        Score(passed=True),
+        Score(passed=True),
+    ]
+    cand_scores = [Score(passed=True) for _ in range(10)] + [
+        Score(passed=False),
+        Score(passed=False),
+    ]
+    chain = dc.read_values(
+        arm=["base"] * 12 + ["cand"] * 12,
+        task=tasks + tasks,
+        score=base_scores + cand_scores,
+        output={"arm": str, "task": str | None, "score": Score},
+        session=test_session,
+    )
+    res = evals.compare(
+        chain,
+        by="arm",
+        metric="score",
+        baseline="base",
+        on="task",
+        resamples=500,
+        seed=0,
+    )
+    rows = {
+        r[0]: {
+            "n": r[1],
+            "delta": r[2],
+            "p_value": r[3],
+            "n_unpaired": r[4],
+        }
+        for r in res.to_list("group", "n", "delta", "p_value", "n_unpaired")
+    }
+    assert rows["base"]["n"] == 10
+    assert rows["base"]["n_unpaired"] == 2
+    assert rows["cand"]["n"] == 10
+    assert rows["cand"]["n_unpaired"] == 2
+    assert math.isclose(rows["cand"]["delta"], 0.9)
+    assert math.isclose(rows["cand"]["p_value"], 2.0 * (0.5**9), rel_tol=1e-9)
+
+
+def test_compare_paired_partial_scores_sign_flip_and_threshold(test_session):
+    chain = dc.read_values(
+        arm=["base", "base", "cand", "cand"],
+        task=["t1", "t2", "t1", "t2"],
+        score=[
+            Score(value=0.5),
+            Score(value=0.2),
+            Score(value=0.8),
+            Score(value=0.6),
+        ],
+        session=test_session,
+    )
+    # Continuous paired scores with threshold=None use paired sign-flip test
+    res_cont = {
+        r[0]: (r[1], r[2], r[3])
+        for r in evals.compare(
+            chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="task",
+            resamples=100,
+        ).to_list("group", "mean", "delta", "p_value")
+    }
+    assert math.isclose(res_cont["base"][0], 0.35)
+    assert math.isclose(res_cont["cand"][0], 0.70)
+    assert math.isclose(res_cont["cand"][1], 0.35)
+    assert math.isclose(res_cont["cand"][2], 0.5)
+
+    # threshold=0.5 binarizes value >= 0.5 into pass rate (0.5 -> 1.0)
+    res_thr = {
+        r[0]: (r[1], r[2], r[3])
+        for r in evals.compare(
+            chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="task",
+            threshold=0.5,
+            resamples=100,
+        ).to_list("group", "mean", "delta", "p_value")
+    }
+    assert math.isclose(res_thr["base"][0], 0.5)
+    assert math.isclose(res_thr["cand"][0], 1.0)
+    assert math.isclose(res_thr["cand"][1], 0.5)
+    assert math.isclose(res_thr["cand"][2], 1.0)
+
+
+def test_compare_attempts_latest_and_all(test_session):
+    t1 = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 1, 1, 11, 0, tzinfo=UTC)
+    chain = dc.read_values(
+        arm=["base", "base", "cand", "cand"],
+        task=["t1", "t1", "t1", "t1"],
+        attempt=[1, 2, 1, 2],
+        finished=[t1, t2, t1, t2],
+        score=[
+            Score(passed=False),
+            Score(passed=True),  # latest for base -> True
+            Score(passed=True),
+            Score(passed=False),  # latest for cand -> False
+        ],
+        session=test_session,
+    )
+    # attempts="latest" picks attempt=2
+    res_latest = evals.compare(
+        chain,
+        by="arm",
+        metric="score",
+        baseline="base",
+        on="task",
+        attempts="latest",
+        resamples=100,
+    )
+    by_arm = dict(res_latest.to_list("group", "mean"))
+    assert by_arm["base"] == 1.0
+    assert by_arm["cand"] == 0.0
+
+    # attempts="all" without attempt in on -> ValueError
+    with pytest.raises(ValueError, match="attempt"):
+        evals.compare(
+            chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="task",
+            attempts="all",
+            resamples=100,
+        )
+
+    # attempts="all" with explicit ("task", "attempt") -> succeeds 1:1
+    res_all = evals.compare(
+        chain,
+        by="arm",
+        metric="score",
+        baseline="base",
+        on=("task", "attempt"),
+        attempts="all",
+        resamples=100,
+    )
+    by_arm_all = dict(res_all.to_list("group", "n"))
+    assert by_arm_all["base"] == 2
+    assert by_arm_all["cand"] == 2
+
+    # Duplicate ("task", "attempt") under attempts="all" -> ValueError
+    dup_chain = dc.read_values(
+        arm=["base", "base", "cand"],
+        task=["t1", "t1", "t1"],
+        attempt=[1, 1, 1],
+        score=[Score(passed=True), Score(passed=False), Score(passed=True)],
+        session=test_session,
+    )
+    with pytest.raises(ValueError, match="1:1"):
+        evals.compare(
+            dup_chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on=("task", "attempt"),
+            attempts="all",
+            resamples=100,
+        )
+
+
+def test_compare_holm_and_bonferroni_correction(test_session):
+    tasks = [f"t{i}" for i in range(10)]
+    base = [Score(passed=False)] * 10
+    cand1 = [Score(passed=True)] * 9 + [Score(passed=False)]  # c=9, p=2/512
+    cand2 = [Score(passed=True)] * 7 + [Score(passed=False)] * 3  # c=7, p=2/128
+    chain = dc.read_values(
+        arm=["base"] * 10 + ["c1"] * 10 + ["c2"] * 10,
+        task=tasks * 3,
+        score=base + cand1 + cand2,
+        session=test_session,
+    )
+    holm = {
+        r[0]: (r[1], r[2])
+        for r in evals.compare(
+            chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="task",
+            correction="holm",
+            resamples=100,
+        ).to_list("group", "p_value", "p_adj")
+    }
+    p1 = 2.0 * (0.5**9)
+    p2 = 2.0 * (0.5**7)
+    assert math.isclose(holm["c1"][0], p1)
+    assert math.isclose(holm["c1"][1], min(1.0, 2.0 * p1))
+    assert math.isclose(holm["c2"][0], p2)
+    assert math.isclose(holm["c2"][1], max(2.0 * p1, 1.0 * p2))
+
+    bonf = {
+        r[0]: r[1]
+        for r in evals.compare(
+            chain,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="task",
+            correction="bonferroni",
+            resamples=100,
+        ).to_list("group", "p_adj")
+    }
+    assert math.isclose(bonf["c2"], min(1.0, 2.0 * p2))
+
+
+def test_stats_regressions_pvalues_clusters_projections_and_types(test_session):
+    # #2: n=1 per group returns p_value=None (never 0.0).
+    c_tiny = dc.read_values(arm=["a", "b"], score=[0.0, 1.0], session=test_session)
+    tiny_res = dict(
+        evals.compare(
+            c_tiny, by="arm", metric="score", baseline="a", resamples=100
+        ).to_list("group", "p_value")
+    )
+    assert tiny_res["b"] is None
+
+    # #3: paired + cluster_on with 1 cluster returns p_value=None (not McNemar 1e-30).
+    n_pairs = 50
+    c_one_cl = dc.read_values(
+        arm=["base"] * n_pairs + ["cand"] * n_pairs,
+        pair=[f"p{i}" for i in range(n_pairs)] * 2,
+        task=["only_task"] * (2 * n_pairs),
+        score=[Score(passed=False)] * n_pairs + [Score(passed=True)] * n_pairs,
+        session=test_session,
+    )
+    cl_res = dict(
+        evals.compare(
+            c_one_cl,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="pair",
+            cluster_on="task",
+            resamples=100,
+        ).to_list("group", "p_value")
+    )
+    assert cl_res["cand"] is None
+
+    # #4: n_unpaired counts misses on BOTH sides + n_matched reported.
+    c_asym = dc.read_values(
+        arm=["base", "base", "cand"],
+        pair=["a", "b", "a"],
+        score=[Score(passed=True), Score(passed=False), Score(passed=True)],
+        session=test_session,
+    )
+    asym = {
+        r[0]: (r[1], r[2])
+        for r in evals.compare(
+            c_asym,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="pair",
+            resamples=50,
+        ).to_list("group", "n_unpaired", "n_matched")
+    }
+    assert asym["base"] == (1, None)
+    assert asym["cand"] == (1, 1)
+
+    # #5 & #33: duplicate column projections do not crash.
+    c_dup = dc.read_values(
+        arm=["a", "a", "b", "b"], v=[1.0, 0.0, 1.0, 1.0], session=test_session
+    )
+    assert (
+        len(
+            list(
+                evals.compare(
+                    c_dup, by="arm", metric="v", cluster_on="arm", resamples=50
+                ).to_values("group")
+            )
+        )
+        == 2
+    )
+
+    # #15: Outcome(status="incomplete") is unscored in compare().
+    c_inc = dc.read_values(
+        arm=["a", "a"],
+        outcome=[Outcome(status="success"), Outcome(status="incomplete")],
+        session=test_session,
+    )
+    inc_row = next(
+        iter(
+            evals.compare(c_inc, by="arm", metric="outcome", resamples=50).to_list(
+                "n", "mean", "n_unscored"
+            )
+        )
+    )
+    assert inc_row == (1, 1.0, 1)
+
+    # #16: datetime grouping column works without UdfError.
+    dt1 = datetime(2026, 1, 1, tzinfo=UTC)
+    dt2 = datetime(2026, 1, 2, tzinfo=UTC)
+    c_dt = dc.read_values(ts=[dt1, dt2], v=[1.0, 0.0], session=test_session)
+    dt_groups = set(
+        evals.compare(c_dt, by="ts", metric="v", resamples=50).to_values("group")
+    )
+    assert dt_groups == {dt1, dt2}
+
+    # #17: unpaired compare ignores unrelated attempt="training".
+    c_att = dc.read_values(
+        arm=["a", "a"],
+        attempt=["training", "training"],
+        v=[1.0, 0.0],
+        session=test_session,
+    )
+    att_n = list(
+        evals.compare(c_att, by="arm", metric="v", resamples=50).to_values("n")
+    )
+    assert att_n == [2]
+
+    # #18: paired cluster_on disagreement raises ValueError.
+    c_cl_bad = dc.read_values(
+        arm=["base", "cand"],
+        pair=["p1", "p1"],
+        task=["A", "B"],
+        score=[Score(passed=True), Score(passed=True)],
+        session=test_session,
+    )
+    with pytest.raises(ValueError, match="disagree on cluster_on"):
+        evals.compare(
+            c_cl_bad,
+            by="arm",
+            metric="score",
+            baseline="base",
+            on="pair",
+            cluster_on="task",
+            resamples=50,
+        )
+
+    # #19: cluster_on=None rows do not collapse into a single fake cluster.
+    c_none_cl = dc.read_values(
+        arm=["a", "a"],
+        task=[None, None],
+        v=[0.0, 1.0],
+        output={"arm": str, "task": str | None, "v": float},
+        session=test_session,
+    )
+    ci_row = next(
+        iter(
+            evals.compare(
+                c_none_cl, by="arm", metric="v", cluster_on="task", resamples=100
+            ).to_list("ci_low", "ci_high")
+        )
+    )
+    assert ci_row == (None, None)
+
+    # #34: attempts="all" without attempt key raises even on empty chain.
+    empty = dc.read_records(
+        [], schema={"arm": str, "task": str, "v": float}, session=test_session
+    )
+    with pytest.raises(ValueError, match="attempt"):
+        evals.compare(empty, by="arm", metric="v", on="task", attempts="all")
+
+    # #35: exact log-space McNemar works for n > 1000 without underflow.
+    p_big = _mcnemar_exact_p(500, 600)
+    assert 0.0 < p_big < 0.01
+
+
+def test_compare_diagnostic_sensor_failures_are_unscored(test_session):
+    bad_dur = checks.sensors("summary", expect={"/cam": 30.0}).evaluate(
+        McapSummary(topics=[], messages=0, start=0, end=0, duration=0.0)
+    )
+    bad_sum = checks.sensors("summary", expect={"/cam": 30.0}).evaluate(
+        {"duration": 1.0, "topics": [{"topic": "/cam", "messages": -1}]}
+    )
+    diag_chain = dc.read_values(
+        arm=["a", "a", "a"],
+        chk=[
+            Check(passed=True, findings=[], source="checks.sensors"),
+            bad_dur,
+            bad_sum,
+        ],
+        output={"arm": str, "chk": Check},
+        session=test_session,
+    )
+    cmp_row = next(
+        iter(
+            evals.compare(diag_chain, by="arm", metric="chk", resamples=0).to_list(
+                "n", "mean", "n_unscored"
+            )
+        )
+    )
+    assert cmp_row == (1, pytest.approx(1.0), 2)
