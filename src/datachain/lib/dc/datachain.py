@@ -7,7 +7,7 @@ import os
 import os.path
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
 from contextlib import closing
 from typing import (
@@ -1659,16 +1659,16 @@ class DataChain:
     def _udf_to_obj(
         self,
         target_class: type[UDFObjT],
-        func: Callable | UDFObjT | None,
+        func: Callable | BoundSpec | UDFObjT | None,
         params: str | Sequence[str] | None,
         output: OutputType,
-        signal_map: dict[str, Callable],
+        signal_map: Mapping[str, Callable | BoundSpec | UDFBase],
     ) -> UDFObjT:
         is_batch = target_class.is_input_batched
         is_generator = target_class.is_output_batched
         name = self.name or ""
 
-        bound_specs = [
+        bound_specs: list[BoundSpec] = [
             s for s in (func, *signal_map.values()) if isinstance(s, BoundSpec)
         ]
         if bound_specs:
@@ -1678,15 +1678,15 @@ class DataChain:
                     "pass input columns to the spec directly"
                 )
             params = self._bound_udf_params(func, signal_map)
-        func = self._bind_udf_settings(func, target_class)
-        signal_map = {
+        bound_func = self._bind_udf_settings(func, target_class)
+        bound_signal_map = {
             k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
         }
 
         sign = UdfSignature.parse(
             name,
-            signal_map,
-            func,
+            bound_signal_map,
+            bound_func,
             params,
             output,
             is_generator,
