@@ -294,6 +294,29 @@ def create_feature_model(
 _PLAIN_VALUE_TYPES = frozenset({str, int, float, bool, bytes, datetime, type(None)})
 
 
+def _obj_values(obj: Any) -> Sequence[Any]:
+    return flatten(obj) if isinstance(obj, BaseModel) else [obj]
+
+
+def _is_declared_model(obj: Any, anno: Any) -> bool:
+    kind = classify_field(anno)
+    return kind.is_model and isinstance(obj, kind.inner)
+
+
+def _cover_values(obj: BaseModel, annos: Sequence[Any]) -> Sequence[Any]:
+    fields = tuple(type(obj).model_fields)
+    if len(fields) != len(annos):
+        return flatten(obj)
+    out: list[Any] = []
+    for name, anno in zip(fields, annos, strict=True):
+        val = getattr(obj, name)
+        if union_layout(anno) is not None or classify_field(anno).is_model:
+            out.extend(flatten_value(val, anno))
+        else:
+            out.extend(_obj_values(val))
+    return out
+
+
 class SignalReader(NamedTuple):
     """How one signal is read: its annotation, its tagged-union layout or model when
     it has one, and the db columns feeding it, in order."""
@@ -784,13 +807,10 @@ class SignalSchema:
         column order, compiled once. A result may hold fewer values than
         declared (the arrow reader omits trailing signals), not more."""
         annos = list(self.values.values())
-        names = list(self.values)
+        names = tuple(self.values)
         size = len(annos)
         plain = self.plain_output()
         is_plain = _PLAIN_VALUE_TYPES.__contains__
-
-        def obj_values(obj: Any) -> Sequence[Any]:
-            return flatten(obj) if isinstance(obj, BaseModel) else [obj]
 
         def flatten_row(result: Any) -> tuple:
             if plain:
@@ -809,18 +829,28 @@ class SignalSchema:
                         "declared in output"
                     )
                 flat: list[Any] = []
+                last = len(result) - 1
+                is_short = len(result) < size
                 for i, (obj, anno) in enumerate(zip(result, annos, strict=False)):
                     # names[i:] are the signals a cover model at this position holds
-                    if union_value_match(obj, anno, names[i:]):
+                    if union_value_match(obj, anno, names[i:]) or _is_declared_model(
+                        obj, anno
+                    ):
                         flat.extend(flatten_value(obj, anno))
+                    elif is_short and i == last and isinstance(obj, BaseModel):
+                        flat.extend(_cover_values(obj, annos[i:]))
                     else:
-                        flat.extend(obj_values(obj))
+                        flat.extend(_obj_values(obj))
                 return tuple(flat)
             if isinstance(result, tuple):
                 return result
             if size == 1:
                 return flatten_value(result, annos[0])
-            return tuple(obj_values(result))
+            return tuple(
+                _cover_values(result, annos)
+                if isinstance(result, BaseModel)
+                else _obj_values(result)
+            )
 
         return flatten_row
 

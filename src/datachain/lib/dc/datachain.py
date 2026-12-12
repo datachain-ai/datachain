@@ -7,7 +7,7 @@ import os
 import os.path
 import sys
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Generator as IteratorGenerator
 from contextlib import closing
 from typing import (
@@ -53,6 +53,8 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
+    is_mapping_annotation,
+    is_sequence_annotation,
     union_layout,
     unwrap_optional,
 )
@@ -1386,14 +1388,14 @@ class DataChain:
                         "with output={...} to name all columns"
                     )
 
-        target_class = BatchMapper if batch is not None else Mapper
-        ctx = BindContext(self._settings, target_class, self.signals_schema)
-        bound_signal_map: dict[str, Callable | UDFBase] = {}
         bound_columns: dict[str, list[str]] = {}
         for k, v in signal_map.items():
-            bound_signal_map[k], cols = self._bind_udf(v, ctx)
-            if cols is not None:
-                bound_columns[k] = cols
+            if isinstance(v, BoundSpec):
+                bound_columns[k] = v.input_columns()
+        bound_signal_map: dict[str, Callable | UDFBase] = {
+            k: self._bind_udf_settings(v, BatchMapper if batch is not None else Mapper)
+            for k, v in signal_map.items()
+        }
         multi_mapper = _MultiSignalMapper(
             bound_signal_map, bound_columns=bound_columns, batched=batch is not None
         )
@@ -1447,7 +1449,7 @@ class DataChain:
 
     def _validate_flat_map_columns(
         self, output_schema: SignalSchema, index: str | None
-    ) -> str:
+    ) -> None:
         def _root(name: str) -> str:
             return name.split(".", 1)[0].split(DEFAULT_DELIMITER, 1)[0]
 
@@ -1463,11 +1465,8 @@ class DataChain:
             str(c).casefold(): str(c) for c in self.signals_schema.db_signals()
         }
 
-        def _check(
-            names: Iterable[str],
-            existing: dict[str, str],
-            *,
-            by_root: bool = False,
+        def _check_names(
+            names: Sequence[str], existing: dict[str, str], *, by_root: bool = False
         ) -> set[str]:
             seen: dict[str, str] = {}
             for name in names:
@@ -1495,39 +1494,36 @@ class DataChain:
                 seen[cf] = key
             return set(seen)
 
-        new_roots = _check(output_schema.values, existing_roots, by_root=True)
-        new_phys = _check((str(c) for c in output_schema.db_signals()), existing_phys)
+        new_roots = _check_names(
+            list(output_schema.values), existing_roots, by_root=True
+        )
+        new_phys = _check_names(
+            [str(c) for c in output_schema.db_signals()], existing_phys
+        )
 
-        if index is not None:
-            if (
-                not isinstance(index, str)
-                or not index.strip()
-                or index != index.strip()
-                or "." in index
-                or (DEFAULT_DELIMITER in index and not _is_sys(index))
-            ):
-                raise DataChainParamsError(
-                    f"Invalid index column name for flat_map(): {index!r}"
-                )
-            if _is_sys(index):
-                raise DataChainColumnError(
-                    index,
-                    f"Index column name '{index}' is reserved for system columns",
-                )
-            idx_cf = index.casefold()
-            if idx_cf in existing_roots or idx_cf in existing_phys:
-                raise DataChainColumnError(
-                    index, f"Index column '{index}' already exists"
-                )
-            if idx_cf in new_roots or idx_cf in new_phys:
-                raise DataChainColumnError(
-                    index, f"Index column '{index}' conflicts with output column"
-                )
-
-        col, n = "sys__parent_id", 1
-        while col in existing_phys:
-            col, n = f"sys__parent_id_{n}", n + 1
-        return col
+        if index is None:
+            return
+        if isinstance(index, str) and _is_sys(index):
+            raise DataChainColumnError(
+                index, f"Index column name '{index}' is reserved for system columns"
+            )
+        if (
+            not isinstance(index, str)
+            or not index.strip()
+            or index != index.strip()
+            or "." in index
+            or DEFAULT_DELIMITER in index
+        ):
+            raise DataChainParamsError(
+                f"Invalid index column name for flat_map(): {index!r}"
+            )
+        idx_cf = index.casefold()
+        if idx_cf in existing_roots or idx_cf in existing_phys:
+            raise DataChainColumnError(index, f"Index column '{index}' already exists")
+        if idx_cf in new_roots or idx_cf in new_phys:
+            raise DataChainColumnError(
+                index, f"Index column '{index}' conflicts with output column"
+            )
 
     def flat_map(
         self,
@@ -1539,45 +1535,42 @@ class DataChain:
         index: str | None = None,
         **signal_map: Any,
     ) -> "Self":
-        """Expand each row 1:N with a generator UDF while keeping parent columns
-        (unlike :meth:`gen`, which drops parent columns).
+        """Expand each row into multiple rows while keeping all existing columns.
 
-        Parameters:
-            func: Generator callable, :class:`Generator`, or ``BoundSpec``
-                yielding items per row. Cannot be combined with ``signal_map``.
-            params: Input column name(s) passed to ``func``. Defaults to the
-                function's parameter names.
-            output: Output type or ``{name: type}`` schema mapping. Defaults to
-                the return annotation; pass a single type when naming one signal
-                with ``**signal_map``.
-            keep_empty: Keep parent rows that emit zero items (fills outputs
-                with ``None`` and makes them ``Optional``; recommended for
-                ``delta=True`` pipelines).
-            index: Optional column name for the 0-based item index per parent row.
-            **signal_map: Single ``name=func`` entry to name the output column
-                (chain ``.flat_map(...)`` calls for multiple generators).
+        Input-output relationship: 1:N. Use `map()` for 1:1 transformations, or
+        `gen()` when you want to emit only the new columns without parent columns.
+
+        - `keep_empty=False` (default): parent rows yielding zero items are
+          dropped. With `keep_empty=True`, they are kept with `None` in scalar
+          and model outputs (and `[]`/`{}` in collection outputs).
+        - `index`: optional column name for the 0-based item index within each
+          parent row (`None` only on empty rows when `keep_empty=True`, so
+          checking `index` reliably identifies empty parents).
+        - Accepts one generator per call; chain `.flat_map(...)` for multiple.
 
         Example:
-            Simple generator UDF:
             ```py
-            def split_words(text: str) -> Iterator[str]:
-                yield from text.split()
+            def words(txt: str) -> Iterator[str]:
+                yield from txt.split()
 
-            chain = chain.flat_map(word=split_words)
-            ```
-
-            Keep empty parent rows and record the per-row item index:
-            ```py
-            chain = chain.flat_map(
-                word=split_words, index="step", keep_empty=True
+            chain = dc.read_values(
+                doc=["a",   "b", "c"],
+                txt=["x y", "",  "z"],
             )
+            chain.flat_map(tok=words)
+            # doc: ["a", "a", "c"], tok: ["x", "y", "z"]
+
+            chain.flat_map(tok=words, index="pos", keep_empty=True)
+            # doc: ["a", "a", "b",  "c"]
+            # tok: ["x", "y", None, "z"]
+            # pos: [0,   1,   None, 0]
             ```
         """
         if not isinstance(keep_empty, bool):
             raise DataChainParamsError(
                 f"flat_map() keep_empty must be a bool, got {type(keep_empty).__name__}"
             )
-        self._validate_signal_map_entries("flat_map", signal_map)
+        self._validate_signal_map_entries("flat_map", signal_map, allow_batch=False)
         if len(signal_map) > 1:
             keys = ", ".join(signal_map)
             raise DataChainParamsError(
@@ -1596,20 +1589,45 @@ class DataChain:
                 )
 
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
+        udf_obj.udf_kind = "flat_map"
         if keep_empty:
-            udf_obj.declared_output = udf_obj.output
-            udf_obj.output = SignalSchema(
-                {
-                    k: SignalSchema._optionalize(v, True)
-                    for k, v in udf_obj.output.values.items()
-                }
+            promoted: dict[str, Any] = {}
+            promoted_models = False
+            for k, v in udf_obj.output.values.items():
+                inner, _ = unwrap_optional(v)
+                if (
+                    inner in (list, dict)
+                    or is_sequence_annotation(inner)
+                    or is_mapping_annotation(inner)
+                ):
+                    promoted[k] = v
+                else:
+                    promoted_type = SignalSchema._optionalize(v, True)
+                    if (
+                        union_layout(v) is None
+                        and union_layout(promoted_type) is not None
+                    ):
+                        promoted_models = True
+                    promoted[k] = promoted_type
+            udf_obj.output = SignalSchema(promoted)
+            udf_obj._reject_record_batch = promoted_models
+
+        self._validate_flat_map_columns(udf_obj.output, index)
+        if index is not None:
+            self._check_delta_key_mutation("flat_map()", {index: None})
+        if keep_empty:
+            self._check_delta_key_mutation(
+                "flat_map()", dict.fromkeys(udf_obj.output.values, None)
             )
-        parent_id_col = self._validate_flat_map_columns(udf_obj.output, index)
+        else:
+            udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
+                udf_obj.output, keep_parent=True
+            )
 
         udf_adapter = udf_obj.to_udf_wrapper(
             self._settings.batch_size,
             settings=self._settings,
-            parent_id_col=parent_id_col,
+            flat_map=True,
             index_col=index,
             keep_empty=keep_empty,
         )
@@ -1640,6 +1658,9 @@ class DataChain:
         It returns a chain itself with new signals.
 
         Input-output relationship: 1:N
+
+        Emits only the newly produced columns. To expand rows while keeping all
+        existing parent columns, use `flat_map()`.
 
         This method is similar to `map()`, uses the same list of parameters, but with
         one key differences: It produces a sequence of rows for each input row (like
@@ -1685,22 +1706,28 @@ class DataChain:
         return specs
 
     def _delta_key_columns(
-        self, output: SignalSchema
+        self, output: SignalSchema, *, keep_parent: bool = False
     ) -> tuple[list[tuple[str, str]], list[tuple[KeyPresence, KeyPresence]]]:
         """Input/output key columns and optional-model presence a `gen` must keep."""
         pairs: list[tuple[str, str]] = []
         presence: list[tuple[KeyPresence, KeyPresence]] = []
         for on, result_on in self._delta_key_specs():
-            for key in (on, result_on):  # the key may already be renamed
-                try:
-                    columns, present = _paired_key_columns(
-                        self.signals_schema, key, output, result_on
-                    )
-                    pairs.extend(columns)
-                    presence.extend(present)
-                    break
-                except (SignalResolvingError, DataChainParamsError):
-                    continue
+            key_groups = (
+                [([on_i], [res_i]) for on_i, res_i in zip(on, result_on, strict=True)]
+                if keep_parent
+                else [(on, result_on)]
+            )
+            for on_group, res_group in key_groups:
+                for key in (on_group, res_group):  # the key may already be renamed
+                    try:
+                        columns, present = _paired_key_columns(
+                            self.signals_schema, key, output, res_group
+                        )
+                        pairs.extend(columns)
+                        presence.extend(present)
+                        break
+                    except (SignalResolvingError, DataChainParamsError):
+                        continue
         return list(dict.fromkeys(pairs)), list(dict.fromkeys(presence))
 
     @delta_disabled
@@ -1856,15 +1883,14 @@ class DataChain:
         is_generator = target_class.is_output_batched
         name = self.name or ""
 
-        ctx = BindContext(self._settings, target_class, self.signals_schema)
-        bound_func, spec_cols = self._bind_udf(func, ctx)
-        bound_signal_map: dict[str, Any] = {}
-        for k, v in signal_map.items():
-            bound_signal_map[k], cols = self._bind_udf(v, ctx)
-            if spec_cols is None and cols is not None:
-                spec_cols = cols
         if params is None:
-            params = spec_cols
+            params = self._bound_udf_params(func, signal_map)
+        bound_func: Callable | UDFBase | None = self._bind_udf_settings(
+            func, target_class
+        )
+        bound_signal_map: dict[str, Any] = {
+            k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
+        }
 
         sign = UdfSignature.parse(
             name,
@@ -1883,18 +1909,28 @@ class DataChain:
 
         return target_class._create(sign, params_schema)
 
-    @staticmethod
-    def _bind_udf(func: Any, ctx: BindContext) -> tuple[Any, list[str] | None]:
-        """Bind a `BoundSpec` against `ctx` (returning its bound callable and input
-        columns) or shallow-copy a `UDFBase` so each chain owns its instance.
+    def _bind_udf_settings(self, func, target_class):
+        """Resolve a `BoundSpec` (e.g. a `datachain.llm` operation) into a concrete
+        callable, handing it the chain settings and target verb via a `BindContext`
+        so it can pick up `settings(llm=...)` and choose its shape from the verb.
+        A UDF instance is copied, so each chain configures its own instance.
         """
         if isinstance(func, BoundSpec):
-            bound = func.bind(ctx)
-            cols = getattr(bound, "_dc_input_columns", None)
-            return bound, (
-                list(cols) if cols is not None else func.resolve_input_columns(ctx)
-            )
-        return (copy.copy(func) if isinstance(func, UDFBase) else func), None
+            return func.bind(BindContext(settings=self._settings, target=target_class))
+        if isinstance(func, UDFBase):
+            return copy.copy(func)
+        return func
+
+    @staticmethod
+    def _bound_udf_params(func, signal_map) -> "Sequence[str] | None":
+        """Input columns declared by a BoundSpec (e.g. `datachain.llm`), used when
+        the verb is called without an explicit ``params=``. Lets a spec consume
+        nested/dotted columns that can't be expressed as signature names.
+        """
+        for spec in (func, *signal_map.values()):
+            if isinstance(spec, BoundSpec):
+                return spec.input_columns()
+        return None
 
     def _extend_to_data_model(self, method_name, *args, **kwargs):
         query_func = getattr(self._query, method_name)

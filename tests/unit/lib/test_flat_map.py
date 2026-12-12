@@ -1,5 +1,4 @@
-from collections.abc import Callable, Iterator
-from functools import partial
+from collections.abc import Iterator
 
 import pyarrow as pa
 import pytest
@@ -7,8 +6,7 @@ from sqlalchemy.engine.default import DefaultDialect
 
 import datachain as dc
 from datachain import C, DataModel, File, Generator, Mapper, func
-from datachain.lib.settings import Settings
-from datachain.lib.udf import BatchMapper, BindContext, BoundSpec, GeneratorSpec
+from datachain.lib.udf import BatchMapper, UdfError
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.dataset import FlatMapStep
 from tests.utils import reset_session_job_state
@@ -58,68 +56,6 @@ class WordSplitterGen(Generator):
 class ParallelSplitGen(Generator):
     def process(self, val: int) -> Iterator[int]:
         yield from (val * 10 + i for i in range(val))
-
-
-class TokenizeSpec(GeneratorSpec):
-    col, meta_col, spec_name, return_type = "text", "meta", "test.tokenize", TextChunk
-
-    def __init__(self, upper: bool = False) -> None:
-        self.upper = upper
-
-    def input_columns(self) -> list[str]:
-        return [self.col]
-
-    def resolve_input_columns(self, ctx: BindContext) -> list[str]:
-        has_m = bool(ctx.schema and self.meta_col in ctx.schema.values)
-        return [self.col, self.meta_col] if has_m else [self.col]
-
-    def bind(self, ctx: BindContext) -> Callable:
-        self._validate_target(ctx.target)
-        cols = self.resolve_input_columns(ctx)
-        has_meta, upper = len(cols) == 2, self.upper
-
-        def run(text: str, meta: ParentMeta | None = None) -> Iterator[TextChunk]:
-            pfx = f"{meta.source_id}:" if has_meta and meta is not None else ""
-            for tok in text.split():
-                val = f"{pfx}{tok.upper() if upper else tok}"
-                yield TextChunk(text=val, length=len(val))
-
-        return self._bind_generator(run, (self.col, tuple(cols), upper), ctx=ctx)
-
-
-class DummyRowSpec(BoundSpec):
-    spec_name, return_type, output_count = "test.dummy_row", str, 1  # type: ignore[assignment]
-
-    def input_columns(self) -> list[str]:
-        return ["text"]
-
-    def resolve_input_columns(self, ctx: BindContext) -> list[str]:
-        has_p = bool(ctx.schema and "prefix" in ctx.schema.values)
-        return ["prefix", "text"] if has_p else ["text"]
-
-    def bind(self, ctx: BindContext) -> Callable:
-        t = ctx.target
-        if t and (
-            getattr(t, "is_output_batched", False)
-            or getattr(t, "is_input_batched", False)
-        ):
-            raise PE(f"{self.spec_name}() processes one row; use .map()")
-        fn = lambda a, b=None: a.upper() if b is None else f"{a}:{b}"  # noqa: E731
-        return self._wrap_bound(fn, "dummy", self.spec_name, str, ctx=ctx)
-
-
-class _FnGenSpec(GeneratorSpec):
-    spec_name, return_type = "test.fn_spec", int
-
-    def __init__(self, fn: Callable[[int], Iterator[int]]) -> None:
-        self.fn = fn
-
-    def input_columns(self) -> list[str]:
-        return ["n"]
-
-    def bind(self, ctx: BindContext) -> Callable:
-        self._validate_target(ctx.target)
-        return self._bind_generator(self.fn, "fixed-cache-id", ctx=ctx)
 
 
 class _DummyMapper(Mapper):
@@ -293,10 +229,13 @@ def test_flat_map_keep_empty_scalar_datamodel_and_explicit_none(test_session):
     ).to_list() == [(1, box, 0), (2, None, None)]
 
 
-def test_flat_map_record_batch_and_keep_empty_promotion(test_session):
-    class TaggedBox(DataModel):
-        a: str
-        items: list[int]
+def test_flat_map_record_batch_and_keep_empty_collections(test_session):
+    class EmptyModel(DataModel):
+        pass
+
+    class Cover(DataModel):
+        box: Box
+        extra: str
 
     rb = pa.record_batch
     base = dc.read_values(n=[1, 2], session=test_session)
@@ -313,6 +252,11 @@ def test_flat_map_record_batch_and_keep_empty_promotion(test_session):
     ).order_by("n", "idx")
     assert got_nums.to_list() == [(1, 10, 0), (1, 11, 1), (1, 12, 2), (2, None, None)]
 
+    got_no_idx = base.flat_map(val=emit_nums, output=int, keep_empty=False).order_by(
+        "n", "val"
+    )
+    assert got_no_idx.to_list() == [(1, 10), (1, 11), (1, 12)]
+
     def emit_box(n: int) -> Iterator[pa.RecordBatch]:
         if n == 1:
             yield rb([["hi"], [42]], names=["a", "b"])
@@ -323,31 +267,132 @@ def test_flat_map_record_batch_and_keep_empty_promotion(test_session):
 
     got_f = base.flat_map(box=emit_box, output=Box, keep_empty=False, index="idx")
     assert got_f.to_list() == [(1, Box(a="hi", b=42), 0)]
-    got_t = base.flat_map(box=emit_box, output=Box, keep_empty=True, index="idx")
-    assert got_t.order_by("n").to_list() == [(1, Box(a="hi", b=42), 0), (2, None, None)]
+    with pytest.raises(UdfError, match="RecordBatch"):
+        base.flat_map(box=emit_box, output=Box, keep_empty=True).to_list()
 
-    multi = rb(
-        [["t1"], ["Box"], ["hi"], [7], ["s1"], [2.5]],
-        names=["t", "opt_tag", "oa", "ob", "mt", "mw"],
-    )
-    res_multi = base.flat_map(
-        lambda n: [multi] if n == 1 else [],
-        output={"tag": str, "opt_box": Box | None, "meta": SubMeta},
+    # Covering BaseModel with multi-signal output + keep_empty=True preserves _type_tag,
+    # both standalone and in a tuple tail, and drops subclass extra fields.
+    class SubBox(Box):
+        extra_field: int = 777
+
+    def emit_cover(n: int) -> Iterator[Cover]:
+        if n == 1:
+            yield Cover(box=SubBox(a="x", b=1), extra="e")
+
+    got_cov = base.flat_map(
+        emit_cover, output={"box": Box, "extra": str}, keep_empty=True, index="idx"
+    ).order_by("n")
+    assert got_cov.to_list() == [
+        (1, Box(a="x", b=1), "e", 0),
+        (2, None, None, None),
+    ]
+
+    def emit_tail_cover(n: int) -> Iterator[tuple[int, Cover]]:
+        if n == 1:
+            yield (10, Cover(box=SubBox(a="y", b=2), extra="t"))
+
+    got_tail = base.flat_map(
+        emit_tail_cover,
+        output={"tag": int, "box": Box, "extra": str},
+        keep_empty=True,
+    ).order_by("n")
+    assert got_tail.to_list() == [
+        (1, 10, Box(a="y", b=2), "t"),
+        (2, None, None, None),
+    ]
+
+    # Reordered fields and BaseModel method names must stay positional (no name lookup).
+    class Reordered(DataModel):
+        b: int
+        a: int
+
+    assert dc.read_values(n=[1], session=test_session).flat_map(
+        lambda n: [Reordered(b=1, a=2)], output={"a": int, "b": int}
+    ).to_list() == [(1, 1, 2)]
+    assert dc.read_values(n=[1], session=test_session).flat_map(
+        lambda n: [Reordered(b=3, a=4)], output={"copy": int, "a": int}
+    ).to_list() == [(1, 3, 4)]
+
+    # Renamed positional covering model under keep_empty=True preserves _type_tag.
+    assert base.flat_map(
+        emit_cover, output={"renamed": Box, "text": str}, keep_empty=True
+    ).order_by("n").to_list() == [(1, Box(a="x", b=1), "e"), (2, None, None)]
+
+    # Tuple-tail model with a self-named union field must not be treated as a cover;
+    # non-union tuple subclasses must project to declared fields too.
+    class SelfNamed(DataModel):
+        box: int | str
+
+    one = dc.read_values(n=[1], session=test_session)
+    assert one.map(
+        lambda n: (n, SelfNamed(box=7)), output={"tag": int, "box": SelfNamed}
+    ).to_list("tag", "box") == [(1, SelfNamed(box=7))]
+    assert one.flat_map(
+        lambda n: [(SubBox(a="z", b=n), 99)],
+        output={"box": Box, "num": int},
+        keep_empty=False,
+    ).to_list() == [(1, Box(a="z", b=1), 99)]
+
+    # Collections stay non-optional ([]/{}); Optional collections preserve their schema.
+    # File and EmptyModel become None.
+    def emit_coll(
+        n: int,
+    ) -> Iterator[
+        tuple[
+            list[str],
+            list[int] | None,
+            list[int | str],
+            dict[str, int],
+            dict,
+            File,
+            EmptyModel,
+        ]
+    ]:
+        if n == 1:
+            yield (
+                ["a"],
+                [9],
+                [1, "x"],
+                {"k": 1},
+                {"raw": 2},
+                File(source="file://", path="p.txt"),
+                EmptyModel(),
+            )
+
+    got_coll = base.flat_map(
+        emit_coll,
+        output={
+            "tags": list[str],
+            "opt_nums": list[int] | None,
+            "mixed": list[int | str],
+            "meta": dict[str, int],
+            "raw": dict,
+            "f": File,
+            "empty": EmptyModel,
+        },
         keep_empty=True,
         index="idx",
-    )
-    assert res_multi.order_by("n").to_list() == [
-        (1, "t1", Box(a="hi", b=7), SubMeta(tag="s1", weight=2.5), 0),
-        (2, None, None, None, None),
-    ]
-    res_tag = base.flat_map(
-        box=lambda n: [rb([["k"], [[1, 2]]], names=["a", "items"])] if n == 1 else [],
-        output=TaggedBox,
-        keep_empty=True,
-    )
-    assert res_tag.order_by("n").to_list() == [
-        (1, TaggedBox(a="k", items=[1, 2])),
-        (2, None),
+    ).order_by("n")
+    assert got_coll.schema["tags"] == list[str]
+    assert got_coll.schema["opt_nums"] == (list[int] | None)
+    assert got_coll.schema["mixed"] == list[int | str]
+    assert got_coll.schema["meta"] == dict[str, int]
+    assert got_coll.schema["raw"] is dict
+    assert got_coll.schema["f"] == (File | None)
+    assert got_coll.schema["empty"] == (EmptyModel | None)
+    assert got_coll.to_list() == [
+        (
+            1,
+            ["a"],
+            [9],
+            [1, "x"],
+            {"k": 1},
+            {"raw": 2},
+            File(source="file://", path="p.txt"),
+            EmptyModel(),
+            0,
+        ),
+        (2, [], [], [], {}, {}, None, None, None),
     ]
 
 
@@ -443,61 +488,6 @@ def test_flat_map_parallel(test_session_tmpfile):
     ]
 
 
-def test_flat_map_generator_spec_and_schema_context(test_session):
-    s, spec, row_spec = test_session, TokenizeSpec(upper=True), DummyRowSpec()
-    assert spec._bind_generator(lambda x: [x], "id")._dc_input_columns == ["text"]
-    assert row_spec._wrap_bound(
-        lambda x: x, "id", row_spec.spec_name, str
-    )._dc_input_columns == ["text"]
-
-    src = dc.read_values(
-        id=[1, 2],
-        text=["hi", ""],
-        meta=[
-            ParentMeta(source_id="s1", score=1.0),
-            ParentMeta(source_id="s2", score=2.0),
-        ],
-        session=s,
-    )
-    wm = src.flat_map(chunk=spec, keep_empty=True, index="idx")
-    assert wm.schema == {**src.schema, "chunk": TextChunk | None, "idx": int | None}
-    assert wm.order_by("id").to_list("id", "chunk", "idx") == [
-        (1, TextChunk(text="s1:HI", length=5), 0),
-        (2, None, None),
-    ]
-
-    no_meta = dc.read_values(id=[1], text=["alpha"], session=s)
-    assert no_meta.flat_map(chunk=spec, index="idx").to_list("chunk", "idx") == [
-        (TextChunk(text="ALPHA", length=5), 0)
-    ]
-    assert no_meta.gen(chunk=spec).to_list("chunk") == [
-        (TextChunk(text="ALPHA", length=5),)
-    ]
-    assert dc.read_values(prefix=["p1"], text=["a b"], session=s).map(
-        res=row_spec
-    ).to_list("prefix", "res") == [("p1", "p1:a b")]
-    assert no_meta.map(res=row_spec).to_list("res") == [("ALPHA",)]
-
-    bare = _FnGenSpec(_split)  # type: ignore[arg-type]
-    bare.return_type = Iterator
-    assert (
-        bare.bind(
-            BindContext(settings=Settings(), target=dc.Generator)
-        ).__annotations__["return"]
-        is Iterator
-    )
-
-    for fn in (
-        lambda: no_meta.map(chunk=spec),
-        lambda: no_meta.batch_map(chunk=spec, batch=1),
-        lambda: no_meta.agg(chunk=spec, partition_by="id"),
-    ):
-        with pytest.raises(PE, match=r"use \.flat_map\(\) or \.gen\(\)"):
-            fn()
-    with pytest.raises(PE, match=r"use \.map\(\)"):
-        no_meta.flat_map(out=row_spec)
-
-
 def test_flat_map_delta_incremental_updates(test_session):
     processed: list[int] = []
     s = test_session
@@ -517,21 +507,67 @@ def test_flat_map_delta_incremental_updates(test_session):
         .save("delta_out")
     )
     v1 = run_delta()
-    assert sorted(processed) == [1, 2] and v1.order_by("uid", "idx").to_list(
-        "uid", "item", "idx"
-    ) == [(1, "a", 0), (1, "b", 1), (2, None, None)]
+    assert sorted(processed) == [1, 2]
+    assert v1.order_by("uid", "idx").to_list("uid", "item", "idx") == [
+        (1, "a", 0),
+        (1, "b", 1),
+        (2, None, None),
+    ]
 
-    dc.read_values(
-        uid=[1, 2, 3], payload=["a,b", "x", ""], version=[1, 2, 1], session=s
-    ).save("delta_src")
+    # Update row 2, add row 3, delete row 1.
+    dc.read_values(uid=[2, 3], payload=["x", ""], version=[2, 1], session=s).save(
+        "delta_src"
+    )
     processed.clear()
     v2 = run_delta()
-    assert sorted(processed) == [2, 3] and v2.order_by("uid", "idx").to_list(
-        "uid", "item", "idx"
-    ) == [(1, "a", 0), (1, "b", 1), (2, "x", 0), (3, None, None)]
+    assert sorted(processed) == [2, 3]
+    assert v2.order_by("uid", "idx").to_list("uid", "item", "idx") == [
+        (2, "x", 0),
+        (3, None, None),
+    ]
+
+    # delta_result_on protection: index, keep_empty=True, and mutated key are blocked
+    # (including partial composite delta_result_on where one key comes from parent).
+    ds_res = dc.read_dataset(
+        "delta_src", delta=True, delta_on="uid", delta_result_on="out_uid", session=s
+    )
+    with pytest.raises(PE, match="can't change delta key"):
+        ds_res.flat_map(item=expand, index="out_uid")
+    with pytest.raises(PE, match="can't change delta key"):
+        ds_res.flat_map(out_uid=lambda uid: [uid], output=int, keep_empty=True)
+    with pytest.raises(PE, match=r"flat_map\(\).*can't change delta key"):
+        ds_res.flat_map(out_uid=lambda uid: [uid + 100], output=int).to_list()
+
+    ds_comp = dc.read_dataset(
+        "delta_src",
+        delta=True,
+        delta_on=("uid", "version"),
+        delta_result_on=("uid", "out_ver"),
+        session=s,
+    )
+    with pytest.raises(PE, match=r"flat_map\(\).*can't change delta key"):
+        ds_comp.flat_map(out_ver=lambda version: [version + 1], output=int).to_list()
+    comp_v1 = ds_comp.flat_map(out_ver=lambda version: [version], output=int).save(
+        "delta_comp_out"
+    )
+    assert comp_v1.order_by("uid").to_list("uid", "out_ver") == [(2, 2), (3, 1)]
+    dc.read_values(uid=[3], payload=[""], version=[1], session=s).save("delta_src")
+    comp_v2 = (
+        dc.read_dataset(
+            "delta_src",
+            delta=True,
+            delta_on=("uid", "version"),
+            delta_result_on=("uid", "out_ver"),
+            session=s,
+        )
+        .flat_map(out_ver=lambda version: [version], output=int)
+        .save("delta_comp_out")
+    )
+    assert comp_v2.order_by("uid").to_list("uid", "out_ver") == [(3, 1)]
 
 
-def test_flat_map_checkpoint_resume(test_session_tmpfile, monkeypatch):
+@pytest.mark.parametrize("keep_empty", [True, False])
+def test_flat_map_checkpoint_resume(test_session_tmpfile, monkeypatch, keep_empty):
     monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
     dc.read_values(num=[1, 2, 3, 4], session=test_session_tmpfile).save("cp_src")
     processed, fail = [], True
@@ -544,11 +580,12 @@ def test_flat_map_checkpoint_resume(test_session_tmpfile, monkeypatch):
         if num != 2:
             yield num * 10
 
+    out_name = f"cp_out_{keep_empty}"
     run_cp = lambda: (  # noqa: E731
         dc.read_dataset("cp_src", session=test_session_tmpfile)
         .settings(batch_size=1)
-        .flat_map(val=gen_or_fail, index="idx", keep_empty=True)
-        .save("cp_out")
+        .flat_map(val=gen_or_fail, index="idx", keep_empty=keep_empty)
+        .save(out_name)
     )
     reset_session_job_state()
     with pytest.raises(RuntimeError, match="boom at 3"):
@@ -559,10 +596,14 @@ def test_flat_map_checkpoint_resume(test_session_tmpfile, monkeypatch):
     processed.clear()
     reset_session_job_state()
     resumed = run_cp()
-    # Rows 1 and 2 (empty sentinel) were committed and must not be re-processed.
-    assert sorted(processed) == [3, 4] and resumed.order_by("num").to_list(
-        "num", "val", "idx"
-    ) == [(1, 10, 0), (2, None, None), (3, 30, 0), (4, 40, 0)]
+    # Rows 1 and 2 (committed even when empty) must not be re-processed.
+    assert sorted(processed) == [3, 4]
+    expected = (
+        [(1, 10, 0), (2, None, None), (3, 30, 0), (4, 40, 0)]
+        if keep_empty
+        else [(1, 10, 0), (3, 30, 0), (4, 40, 0)]
+    )
+    assert resumed.order_by("num").to_list("num", "val", "idx") == expected
 
 
 @pytest.mark.parametrize(
@@ -591,6 +632,7 @@ def test_flat_map_checkpoint_resume(test_session_tmpfile, monkeypatch):
         (False, {"a": _split, "b": _split}, PE, r"chain \.flat_map\(\.\.\.\)"),
         (True, {"a": _split}, PE, "can't combine 'func'"),
         (False, {"parallel": 2}, PE, "settings\\(parallel="),
+        (False, {"word": _split, "batch": 32}, PE, "Named outputs must be functions"),
         (False, {"word": 42}, PE, "is not callable"),
         (False, {"word": _DummyMapper()}, PE, "requires a Generator"),
         (False, {"word": _DummyBatchMapper()}, PE, "requires a Generator"),
@@ -647,69 +689,6 @@ def test_flat_map_query_hash_distinctness(test_session):
     )
     # Already-Optional output must still hash differently for keep_empty=False vs True.
     assert qh(w=fn1_opt, keep_empty=False) != qh(w=fn1_opt, keep_empty=True)
-    assert qh(w=TokenizeSpec(upper=False)) != qh(w=TokenizeSpec(upper=True))
-
-
-def test_flat_map_generator_spec_callable_hashing_and_checkpoints(
-    test_session_tmpfile, monkeypatch
-):
-    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
-
-    def add(n: int, *, k: int = 0) -> Iterator[int]:
-        yield n + k
-
-    def mul(n: int, *, k: int = 1) -> Iterator[int]:
-        yield n * k
-
-    def same_qn(offset: int) -> Callable[[int], Iterator[int]]:
-        def r0(n: int) -> Iterator[int]:
-            yield n
-
-        def r10(n: int) -> Iterator[int]:
-            yield n + 10
-
-        run = r0 if offset == 0 else r10
-        run.__qualname__ = run.__name__ = "run"
-        return run
-
-    src = dc.read_values(n=[1, 2], session=test_session_tmpfile).save("spec_hash_src")
-    uh = lambda c, inc: c._query.steps[-1].udf.hash(include_body=inc)  # noqa: E731
-    qh = lambda fn: src.flat_map(out=_FnGenSpec(fn))._query.hash()  # noqa: E731
-
-    ca, cb = src.flat_map(out=_FnGenSpec(add)), src.flat_map(out=_FnGenSpec(mul))
-    assert ca._query.hash() != cb._query.hash()
-    assert uh(ca, True) != uh(cb, True) and uh(ca, False) != uh(cb, False)
-
-    # Same-qualname body edit invalidates checkpoints while keeping partial identity.
-    cv1, cv2 = (
-        src.flat_map(out=_FnGenSpec(same_qn(0))),
-        src.flat_map(out=_FnGenSpec(same_qn(10))),
-    )
-    assert uh(cv1, True) != uh(cv2, True) and uh(cv1, False) == uh(cv2, False)
-
-    reset_session_job_state()
-    assert sorted(cv1.save("spec_out").to_list()) == [(1, 1), (2, 2)]
-    reset_session_job_state()
-    assert sorted(cv2.save("spec_out").to_list()) == [(1, 11), (2, 12)]
-
-    # Partials and unhashable inner callables must stay deterministic and distinct.
-    p, o = partial, object
-    p10, pmul = p(add, k=10), p(mul, k=10)
-    assert qh(p10) == qh(p(add, k=10)) != qh(p(add, k=20)) and qh(p10) != qh(pmul)
-    c_p10, c_pmul = (
-        src.flat_map(out=_FnGenSpec(p10)),
-        src.flat_map(out=_FnGenSpec(pmul)),
-    )
-    assert uh(c_p10, False) != uh(c_pmul, False)
-    assert sorted(c_p10.to_list()) == [(1, 11), (2, 12)]
-
-    for sa, sb, diff in (
-        (len, len, ord),
-        (p(len), p(len), p(ord)),
-        (p(add, o()), p(add, o()), p(mul, o())),
-        (p(add, o(), k=10), p(add, o(), k=10), p(add, o(), k=20)),
-    ):
-        assert qh(sa) == qh(sb) and qh(sa) != qh(diff)
 
 
 def test_flat_map_preserves_existing_sys_prefixed_user_columns(test_session):

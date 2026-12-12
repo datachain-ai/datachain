@@ -30,9 +30,34 @@ def analyze(file: dc.File, client) -> Analysis:
 
 Runs a function on a batch of records per call, such as a model that encodes many images at once, and adds one result to each record. See [Batched Inference](batch-inference.md).
 
+### Flat mapper: flat_map()
+
+Expands each record into multiple records while keeping all existing parent columns. Use `keep_empty=True` to keep parent rows that yield zero items, and `index=` to add a 0-based per-parent item index.
+
+```python
+from collections.abc import Iterator
+
+import datachain as dc
+
+
+def words(txt: str) -> Iterator[str]:
+    yield from txt.split()
+
+chain = dc.read_values(
+    doc=["a", "b", "c"],
+    txt=["x y", "", "z"],
+)
+
+chain.flat_map(tok=words)
+# doc: ["a", "a", "c"], tok: ["x", "y", "z"]
+
+chain.flat_map(tok=words, index="pos", keep_empty=True)
+# doc: ["a", "a", "b", "c"], tok: ["x", "y", None, "z"], pos: [0, 1, None, 0]
+```
+
 ### Generator: gen()
 
-Expands one record into multiple records. One video produces thousands of frames, one PDF yields many chunks.
+Expands one record into multiple records, emitting only the newly produced columns (use `flat_map()` to keep parent columns). One video produces thousands of frames, one PDF yields many chunks.
 
 ```python
 import datachain as dc
@@ -155,7 +180,7 @@ chain = (
 
 ## Class-Based Lifecycle
 
-When `.setup()` is not enough (you need `teardown()`, shared mutable state across records, or multi-resource initialization), use the `dc.Mapper`, `dc.BatchMapper`, `dc.Generator`, and `dc.Aggregator` base classes:
+When `.setup()` is not enough (you need `teardown()`, shared mutable state across records, or multi-resource initialization), use the `dc.Mapper`, `dc.BatchMapper`, `dc.Generator` (for `gen()` and `flat_map()`), and `dc.Aggregator` base classes:
 
 ```python
 import datachain as dc

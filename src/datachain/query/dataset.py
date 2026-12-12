@@ -67,7 +67,7 @@ from datachain.lib.signal_schema import (
     SignalSchema,
     merge_root_mapping,
 )
-from datachain.lib.udf import _get_cache, _Progress
+from datachain.lib.udf import FLAT_MAP_PARENT_ID, _get_cache, _Progress
 from datachain.progress import (
     CombinedDownloadCallback,
     TqdmCombinedDownloadCallback,
@@ -1775,19 +1775,19 @@ class FlatMapStep(UDFStep):
         return CheckpointStepType.UDF_GEN
 
     def create_output_table(self, name: str) -> "Table":
-        parent_id_col = self.udf.parent_id_col or "sys__parent_id"
         columns = [
-            sqlalchemy.Column(col_name, col_type, index=(col_name == parent_id_col))
+            sqlalchemy.Column(col_name, col_type)
             for col_name, col_type in self.udf.output.items()
         ]
-        return self.warehouse.create_udf_table(columns, name=name)
+        return self.warehouse.create_dataset_rows_table(
+            name, columns=tuple(columns), if_not_exists=True
+        )
 
     def create_result_query(
         self, udf_table, query: Select
     ) -> tuple[QueryGeneratorFunc, list[ColumnElement]]:
         subq = query.subquery()
         sys_names = ("sys__id", "sys__rand")
-        parent_id_col = self.udf.parent_id_col or "sys__parent_id"
         parent_cols = [
             c.label(c.name)
             for c in subq.c
@@ -1797,7 +1797,7 @@ class FlatMapStep(UDFStep):
         new_cols = [
             c.label(c.name)
             for c in udf_table.c
-            if c.name not in sys_names and c.name != parent_id_col
+            if c.name not in sys_names and c.name != FLAT_MAP_PARENT_ID
         ]
         _check_udf_column_conflicts(
             {c.name for c in parent_cols}, {c.name for c in new_cols}
@@ -1805,7 +1805,9 @@ class FlatMapStep(UDFStep):
         all_cols: list[ColumnElement] = [*sys_cols, *parent_cols, *new_cols]
 
         def q(*columns):
-            joined = udf_table.join(subq, subq.c.sys__id == udf_table.c[parent_id_col])
+            joined = udf_table.join(
+                subq, subq.c.sys__id == udf_table.c[FLAT_MAP_PARENT_ID]
+            )
             return sqlalchemy.select(*(columns or all_cols)).select_from(joined)
 
         return q, all_cols

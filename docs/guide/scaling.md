@@ -8,7 +8,7 @@ This page shows how to make a chain run faster: use more processes, use more mac
 
 ## Parallel Execution
 
-`map()`, `gen()`, `agg()` and `batch_map()` run your Python function on the rows. These Python operations, also called UDFs, run in a single process by default. To use more of the machine, set `parallel`:
+`map()`, `flat_map()`, `gen()`, `agg()` and `batch_map()` run your Python function on the rows. These Python operations, also called UDFs, run in a single process by default. To use more of the machine, set `parallel`:
 
 ```python
 import datachain as dc
@@ -104,7 +104,7 @@ Datasets keep references to the files in your storage, not copies of them. A fil
 
 ## Async Prefetch
 
-Prefetch downloads files before the operation needs them. By default, `map()` and `gen()` download up to 16 files ahead in each process, up to 512 MiB in total. At least 4 files stay ahead however large they are, so with large files the total can be higher.
+Prefetch downloads files before the operation needs them. By default, `map()`, `flat_map()` and `gen()` download up to 16 files ahead in each process, up to 512 MiB in total. At least 4 files stay ahead however large they are, so with large files the total can be higher.
 
 `prefetch=N` sets the number of files and removes the 512 MiB limit. `prefetch_bytes` sets the size limit; a file larger than it downloads alone. `prefetch=0` turns prefetch off.
 
@@ -153,7 +153,7 @@ In Studio, the cache can be on a shared volume, so all workers read the same fil
 Checkpoints let a rerun of a script skip the work an earlier run finished. There are two kinds:
 
 - **Dataset checkpoints** skip a `save()` when the chain that produces the dataset has not changed.
-- **Operation checkpoints** save the progress of `map()`, `gen()`, `batch_map()` and `agg()` with `partition_by`. If one fails partway, the next run processes only the remaining rows.
+- **Operation checkpoints** save the progress of `map()`, `flat_map()`, `gen()`, `batch_map()` and `agg()` with `partition_by`. If one fails partway, the next run processes only the remaining rows.
 
 Checkpoints work when you run a script, with `python script.py` or `datachain job run script.py`. In Studio, **Run** ignores checkpoints and **Resume** continues from the last checkpoint. To ignore checkpoints in a shell run, set `DATACHAIN_IGNORE_CHECKPOINTS`:
 

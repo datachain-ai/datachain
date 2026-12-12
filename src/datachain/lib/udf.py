@@ -1,6 +1,5 @@
 import hashlib
 import inspect
-import json
 import logging
 import sys
 import threading
@@ -10,29 +9,27 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass, fields, is_dataclass
-from datetime import date
-from datetime import time as dt_time
-from enum import Enum
+from dataclasses import dataclass
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
 from itertools import islice
 from operator import itemgetter
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, get_origin
-from uuid import UUID
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import attrs
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
-from pydantic import BaseModel
 
 from datachain.asyn import AsyncMapper
 from datachain.cache import temporary_cache
 from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
-from datachain.lib.convert.flatten import iter_field_columns
-from datachain.lib.data_model import arm_selector, union_arms, union_layout
+from datachain.lib.data_model import (
+    is_mapping_annotation,
+    is_sequence_annotation,
+    union_arms,
+    unwrap_optional,
+)
 from datachain.lib.file import File, FileError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
@@ -47,6 +44,8 @@ from datachain.query.batch import (
 from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.sql.types import Int64, SQLType, UInt64
 from datachain.utils import TIME_ZERO, internal, safe_closing
+
+FLAT_MAP_PARENT_ID = "sys__parent_id"
 
 logger = logging.getLogger("datachain")
 
@@ -72,12 +71,11 @@ T = TypeVar("T", bound=Sequence[Any])
 @dataclass
 class BindContext:
     """Context handed to a ``BoundSpec`` when it is attached to a verb. Carries the
-    chain settings, target UDF class, and optional schema; new fields (catalog,
-    session, ...) can be added here without changing the ``bind`` signature."""
+    chain settings and the target UDF class; new fields (catalog, session, ...) can
+    be added here without changing the ``bind`` signature."""
 
     settings: "Settings"
     target: Any = None  # the verb's UDF class (Mapper/Generator/Aggregator)
-    schema: SignalSchema | None = None
 
 
 class BoundSpec(ABC):
@@ -94,296 +92,10 @@ class BoundSpec(ABC):
         """Return the chain columns this spec reads, in the order the bound
         callable expects them. Must be stable across ``bind()``."""
 
-    def resolve_input_columns(self, ctx: BindContext) -> list[str]:
-        """Return the chain columns this spec reads for ``ctx``. Defaults to
-        ``self.input_columns()``; specs whose inputs depend on ``ctx.schema``
-        may override this."""
-        return self.input_columns()
-
-    def _wrap_bound(
-        self,
-        fn: Callable,
-        cache_id: Any,
-        spec_name: str,
-        return_type: Any = inspect.Signature.empty,
-        ctx: BindContext | None = None,
-        input_columns: Sequence[str] | None = None,
-    ) -> Callable:
-        cols = list(
-            input_columns
-            if input_columns is not None
-            else self.resolve_input_columns(ctx)
-            if ctx is not None
-            else self.input_columns()
-        )
-
-        def run(*vals, _id=cache_id):
-            return fn(*vals)
-
-        if return_type is not inspect.Signature.empty:
-            run.__annotations__["return"] = return_type
-        run.__name__ = run.__qualname__ = spec_name.replace(".", "_")
-        run._dc_wrapped_fn = fn  # type: ignore[attr-defined]
-        run._dc_input_columns = cols  # type: ignore[attr-defined]
-        return run
-
     @property
     @abstractmethod
     def output_count(self) -> int:
         """How many chain columns the bound callable produces per row."""
-
-
-class _UnhashableError(Exception):
-    pass
-
-
-def _canonical_container(
-    val: Any,
-    include_body: bool,
-    seen: set[int],
-    *,
-    allow_unhashable: bool,
-) -> Any:
-    cls = type(val)
-    tag = f"{cls.__module__}.{cls.__qualname__}"
-    if isinstance(val, (list, tuple, set, frozenset)):
-        items = [
-            _canonical_arg(v, include_body, seen, allow_unhashable=allow_unhashable)
-            for v in val
-        ]
-        if isinstance(val, (set, frozenset)):
-            items.sort(key=json.dumps)
-        return [cls.__name__, items]
-    if isinstance(val, dict):
-        pairs = [
-            (
-                _canonical_arg(
-                    k, include_body, seen, allow_unhashable=allow_unhashable
-                ),
-                _canonical_arg(
-                    v, include_body, seen, allow_unhashable=allow_unhashable
-                ),
-            )
-            for k, v in val.items()
-        ]
-        return ["dict", sorted(pairs, key=lambda kv: json.dumps(kv[0]))]
-    if isinstance(val, BaseModel) or (is_dataclass(val) and not isinstance(val, type)):
-        names = (
-            cls.model_fields
-            if isinstance(val, BaseModel)
-            else (f.name for f in fields(val))
-        )
-        return [
-            tag,
-            _canonical_arg(
-                {k: getattr(val, k) for k in names},
-                include_body,
-                seen,
-                allow_unhashable=allow_unhashable,
-            ),
-        ]
-    if allow_unhashable:
-        # Avoid object repr()/str() which may embed 0x... memory addresses.
-        return ["unhashable", tag]
-    raise _UnhashableError
-
-
-def _canonical_callable(
-    val: Any, include_body: bool, seen: set[int], *, allow_unhashable: bool
-) -> Any:
-    if (hashed := _hash_callable_chain(val, include_body)) is not None:
-        return ["callable", hashed]
-    if not allow_unhashable:
-        raise _UnhashableError
-    return ["callable", _fallback_callable_repr(val, include_body, seen)]
-
-
-def _canonical_arg(
-    val: Any,
-    include_body: bool,
-    seen: set[int],
-    *,
-    allow_unhashable: bool = False,
-) -> Any:
-    cls = type(val)
-    tag = f"{cls.__module__}.{cls.__qualname__}"
-    if val is None or isinstance(val, (bool, int, str)):
-        return [cls.__name__, val]
-    if isinstance(val, (float, bytes, bytearray, Path, UUID, date, dt_time)):
-        raw = (
-            bytes(val).hex()
-            if isinstance(val, (bytes, bytearray))
-            else val.isoformat()
-            if isinstance(val, (date, dt_time))
-            else repr(val)
-            if isinstance(val, float)
-            else str(val)
-        )
-        return [tag, raw]
-    if isinstance(val, Enum):
-        return [
-            tag,
-            _canonical_arg(
-                val.value, include_body, seen, allow_unhashable=allow_unhashable
-            ),
-        ]
-    if callable(val):
-        return _canonical_callable(
-            val, include_body, seen, allow_unhashable=allow_unhashable
-        )
-    if (obj_id := id(val)) in seen:
-        if not allow_unhashable:
-            raise _UnhashableError
-        return ["cycle", tag]
-    seen.add(obj_id)
-    try:
-        return _canonical_container(
-            val, include_body, seen, allow_unhashable=allow_unhashable
-        )
-    finally:
-        seen.remove(obj_id)
-
-
-def _fallback_callable_repr(
-    val: Any, include_body: bool, seen: set[int] | None = None
-) -> Any:
-    """Deterministic representation for unhashable callables inside wrappers."""
-    seen = set() if seen is None else seen
-    if isinstance(val, partial):
-        func_hash = _hash_callable_chain(val.func, include_body, _wrapped=True)
-        func_repr = (
-            ["hash", func_hash]
-            if func_hash is not None
-            else _fallback_callable_repr(val.func, include_body, seen)
-        )
-        return [
-            "partial",
-            func_repr,
-            _canonical_arg(val.args, include_body, seen, allow_unhashable=True),
-            _canonical_arg(val.keywords, include_body, seen, allow_unhashable=True),
-        ]
-    mod = getattr(val, "__module__", "") or ""
-    qual = getattr(val, "__qualname__", getattr(val, "__name__", "")) or ""
-    if mod or qual:
-        return ["builtin", mod, qual]
-    cls = type(val)
-    return ["callable_obj", f"{cls.__module__}.{cls.__qualname__}"]
-
-
-def _hash_callable_chain(
-    fn: Any,
-    include_body: bool,
-    seen: set[int] | None = None,
-    *,
-    _wrapped: bool = False,
-) -> str | None:
-    seen = set() if seen is None else seen
-    if id(fn) in seen:
-        return None
-    seen.add(id(fn))
-    if isinstance(fn, partial):
-        if (
-            target_hash := _hash_callable_chain(
-                fn.func, include_body, seen, _wrapped=_wrapped
-            )
-        ) is None:
-            return None
-        try:
-            payload = json.dumps(
-                [
-                    target_hash,
-                    _canonical_arg(fn.args, include_body, set()),
-                    _canonical_arg(fn.keywords, include_body, set()),
-                ],
-                separators=(",", ":"),
-            )
-        except _UnhashableError:
-            return None
-        return hashlib.sha256(payload.encode()).hexdigest()
-
-    target = fn if inspect.isfunction(fn) or inspect.ismethod(fn) else fn.__call__
-    if not hasattr(target, "__code__"):
-        try:
-            inspect.getsourcelines(target)
-        except (OSError, TypeError):
-            return None
-
-    parts = [hash_callable(fn, include_body=include_body)]
-    inner = getattr(fn, "_dc_wrapped_fn", None)
-    if (inner is not None or _wrapped) and (
-        kwdefaults := getattr(target, "__kwdefaults__", None)
-    ):
-        # Plain user functions never included __kwdefaults__ in hash_callable();
-        # hash kwonly defaults only on BoundSpec wrappers (_id=cache_id) and
-        # callables wrapped inside them, with deterministic unhashable fallback.
-        kw_raw = json.dumps(
-            _canonical_arg(kwdefaults, include_body, set(), allow_unhashable=True),
-            separators=(",", ":"),
-        )
-        parts.append(hashlib.sha256(kw_raw.encode()).hexdigest())
-    if inner is not None:
-        inner_hash = _hash_callable_chain(inner, include_body, seen, _wrapped=True)
-        if inner_hash is None:
-            inner_raw = json.dumps(
-                _fallback_callable_repr(inner, include_body), separators=(",", ":")
-            )
-            inner_hash = hashlib.sha256(inner_raw.encode()).hexdigest()
-        parts.append(inner_hash)
-    return (
-        parts[0]
-        if len(parts) == 1
-        else hashlib.sha256(b"".join(bytes.fromhex(p) for p in parts)).hexdigest()
-    )
-
-
-def _hash_udf_callable(func: Callable, include_body: bool = True) -> str:
-    """Hash ``func`` and any wrapped callable captured by ``BoundSpec._wrap_bound``."""
-    return _hash_callable_chain(func, include_body) or hash_callable(
-        func, include_body=include_body
-    )
-
-
-class GeneratorSpec(BoundSpec):
-    """Base for 1:N per-row specs usable in ``.flat_map()`` / ``.gen()``.
-
-    ``return_type`` specifies the per-emitted-item type (or an explicit
-    ``Iterator[T]`` annotation) and is attached as the generator return type
-    annotation when binding.
-    """
-
-    spec_name: str = "spec"
-    return_type: Any = Any
-
-    def _validate_target(self, target: Any) -> None:
-        if target is not None and (
-            not getattr(target, "is_output_batched", False)
-            or getattr(target, "is_input_batched", False)
-        ):
-            raise DataChainParamsError(
-                f"{self.spec_name}() yields multiple rows per input; "
-                "use .flat_map() or .gen()"
-            )
-
-    def _bind_generator(
-        self,
-        fn: Callable,
-        cache_id: Any,
-        ctx: BindContext | None = None,
-        *,
-        input_columns: Sequence[str] | None = None,
-    ) -> Callable:
-        ret = self.return_type
-        if ret is Any:
-            ret = inspect.Signature.empty
-        elif ret is not inspect.Signature.empty:
-            iter_cls = get_origin(ret) or ret
-            if not (inspect.isclass(iter_cls) and issubclass(iter_cls, Iterator)):
-                ret = Iterator[ret]  # type: ignore[valid-type]
-        return self._wrap_bound(fn, cache_id, self.spec_name, ret, ctx, input_columns)
-
-    @property
-    def output_count(self) -> int:
-        return 1
 
 
 def reject_var_params(
@@ -543,7 +255,7 @@ def output_value_error(
             f" Note: UDF call returned {num_values} {value_word} "
             f"while {width} {are_word} expected per output definition"
         )
-        if udf_kind in ("agg", "gen"):
+        if udf_kind in ("agg", "gen", "flat_map"):
             msg += (
                 f", {udf_kind}() UDFs usually use yield and have return type Iterator."
             )
@@ -565,59 +277,6 @@ class OutputRows:
         self.udf_kind = udf.udf_kind
         self.flatten = udf.output.row_flattener()
         self.codec: RowCodec = warehouse.row_codec(spec.values())
-        self._batch_plan = self._build_batch_plan(
-            getattr(udf, "declared_output", None), udf.output
-        )
-
-    @staticmethod
-    def _build_batch_plan(
-        declared: SignalSchema | None, storage: SignalSchema
-    ) -> list[tuple[str | None, int]] | None:
-        """Per-signal ``(promoted_tag, n_declared_cols)`` when ``keep_empty``
-        promoted one or more ``DataModel`` signals to ``Optional``."""
-        if declared is None:
-            return None
-        plan: list[tuple[str | None, int]] = []
-        for name, storage_type in storage.values.items():
-            if (declared_type := declared.values.get(name)) is None:
-                return None
-            n_fields = sum(
-                1 for _ in iter_field_columns(declared_type, tuple(name.split(".")))
-            )
-            tag = (
-                arm_selector(layout.arms[0])
-                if union_layout(declared_type) is None
-                and (layout := union_layout(storage_type)) is not None
-                else None
-            )
-            plan.append((tag, n_fields))
-        return plan if any(tag is not None for tag, _ in plan) else None
-
-    def promote_batch(self, batch: "pa.RecordBatch") -> "pa.RecordBatch":
-        """Insert ``_type_tag`` columns for ``keep_empty``-promoted models without
-        shifting existing Arrow fields positionally."""
-        if self._batch_plan is None:
-            return batch
-        pa = sys.modules["pyarrow"]
-        n, num_cols = batch.num_rows, batch.num_columns
-        cols: list[Any] = []
-        idx = 0
-        for tag, n_fields in self._batch_plan:
-            if tag is not None:
-                present = idx < num_cols if n_fields > 0 else idx <= num_cols
-                cols.append(
-                    pa.repeat(pa.scalar(tag, type=pa.string()), n)
-                    if present
-                    else pa.nulls(n, type=pa.string())
-                )
-            cols.extend(
-                batch.column(i) if i < num_cols else pa.nulls(n)
-                for i in range(idx, idx + n_fields)
-            )
-            idx += n_fields
-        return pa.RecordBatch.from_arrays(
-            cols, names=[str(i) for i in range(len(cols))]
-        )
 
     def __call__(self, result: Any) -> tuple:
         """One UDF result as a stored row."""
@@ -644,13 +303,22 @@ class OutputRows:
             raise output_value_error(e, self.names, self.schema) from e.__cause__
 
 
+def _empty_signal_value(tp: Any) -> Any:
+    inner, _ = unwrap_optional(tp)
+    if inner is list or is_sequence_annotation(inner):
+        return []
+    if inner is dict or is_mapping_annotation(inner):
+        return {}
+    return None
+
+
 @attrs.define(slots=False)
 class UDFAdapter:
     inner: "UDFBase"
     output: UDFOutputSpec
     batch_size: int | None = None
     batch: int | None = None
-    parent_id_col: str | None = None
+    flat_map: bool = False
     index_col: str | None = None
     keep_empty: bool = False
 
@@ -659,10 +327,8 @@ class UDFAdapter:
         parts = [inner_hash]
         if self.batch is not None:
             parts.append("batched")
-        if self.parent_id_col is not None:
-            parts.append(
-                f"flat_map:{self.parent_id_col}:{self.keep_empty}:{self.index_col!r}"
-            )
+        if self.flat_map:
+            parts.append(f"flat_map:{self.keep_empty}:{self.index_col!r}")
         if len(parts) == 1:
             return inner_hash
         return hashlib.sha256(":".join(parts).encode()).hexdigest()
@@ -694,7 +360,7 @@ class UDFAdapter:
                     pa = sys.modules["pyarrow"]
                     cols = [
                         *item.columns,
-                        pa.repeat(pa.scalar(row_id, type=pa.int64()), n),
+                        pa.repeat(pa.scalar(row_id, type=pa.uint64()), n),
                     ]
                     if has_index:
                         cols.append(pa.array(range(idx, idx + n), type=pa.int64()))
@@ -722,15 +388,18 @@ class UDFAdapter:
             download_cb,
             processed_cb,
         )
-        if self.parent_id_col is None:
+        if not self.flat_map:
             yield from inner_results
             return
 
-        empty_row = (
-            OutputRows(self.inner, catalog.warehouse).encode(())
-            if self.keep_empty
-            else None
-        )
+        empty_row: tuple | None = None
+        if self.keep_empty:
+            empty_vals = [
+                _empty_signal_value(tp) for tp in self.inner.output.values.values()
+            ]
+            empty_row = OutputRows(self.inner, catalog.warehouse)(
+                empty_vals[0] if len(empty_vals) == 1 else tuple(empty_vals)
+            )
 
         with safe_closing(inner_results):
             for part_key, part_rows in inner_results:  # type: ignore[misc]
@@ -791,7 +460,7 @@ class UDFBase(AbstractUDF):
 
     is_input_batched = False
     is_output_batched = False
-    udf_kind = "map"  # named in output errors: map, gen or agg
+    udf_kind = "map"  # named in output errors: map, gen, flat_map or agg
     _prefetch: int = 0
     _prefetch_bytes: int | None = None
     _prefetch_min_rows: int = 1
@@ -800,7 +469,6 @@ class UDFBase(AbstractUDF):
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
     _func: Callable | None = None
-    declared_output: SignalSchema | None = None
 
     def __init__(self):
         self.params: SignalSchema | None = None
@@ -847,7 +515,7 @@ class UDFBase(AbstractUDF):
         func_to_hash = self._func or self.process
 
         parts = [
-            _hash_udf_callable(func_to_hash, include_body=include_body),
+            hash_callable(func_to_hash, include_body=include_body),
             self.params.hash() if self.params else "",
             self.output.hash(),
         ]
@@ -897,7 +565,6 @@ class UDFBase(AbstractUDF):
     ):
         self.params = params
         self.output = sign.output_schema
-        self.declared_output = None
         self._func = func
 
     @classmethod
@@ -948,15 +615,15 @@ class UDFBase(AbstractUDF):
         batch: int | None = None,
         settings: "Settings | None" = None,
         *,
-        parent_id_col: str | None = None,
+        flat_map: bool = False,
         index_col: str | None = None,
         keep_empty: bool = False,
     ) -> UDFAdapter:
         if settings is not None:
             self._configure_prefetch(settings)
         spec = dict(self.output.to_udf_spec())
-        if parent_id_col is not None:
-            spec[parent_id_col] = UInt64
+        if flat_map:
+            spec[FLAT_MAP_PARENT_ID] = UInt64
         if index_col is not None:
             spec[index_col] = SQLType.as_nullable(Int64()) if keep_empty else Int64()
         return UDFAdapter(
@@ -964,7 +631,7 @@ class UDFBase(AbstractUDF):
             spec,
             batch_size,
             batch,
-            parent_id_col=parent_id_col,
+            flat_map=flat_map,
             index_col=index_col,
             keep_empty=keep_empty,
         )
@@ -1579,7 +1246,7 @@ class _MultiSignalMapper(Mapper):
         parts = [
             fn.hash(include_body=include_body)
             if isinstance(fn, UDFBase)
-            else _hash_udf_callable(fn, include_body=include_body)
+            else hash_callable(fn, include_body=include_body)
             for fn in self._signal_map.values()
         ]
         # _bound_columns carries the chain-column routing for BoundSpec entries;
@@ -1603,7 +1270,7 @@ def _key_presence_values(
 
 
 class Generator(UDFBase):
-    """Inherit from this class to pass to `DataChain.gen()`.
+    """Inherit from this class to pass to `DataChain.gen()` or `DataChain.flat_map()`.
 
     `process()` gets one row's values and yields any number of results. Each
     becomes a new row.
@@ -1615,6 +1282,7 @@ class Generator(UDFBase):
     # (input, output) columns of a delta key each output row must keep
     delta_key: "Sequence[tuple[str, str]]" = ()
     delta_key_presence: "Sequence[tuple[KeyPresence, KeyPresence]]" = ()
+    _reject_record_batch: bool = False
 
     def read_columns(self) -> list[str]:
         keys = [spec[0] for spec, _ in self.delta_key_presence if spec is not None]
@@ -1682,19 +1350,24 @@ class Generator(UDFBase):
                     from datachain.delta import delta_key_changed_error
 
                     raise delta_key_changed_error(
-                        column.split(DEFAULT_DELIMITER)[0], "gen()"
+                        column.split(DEFAULT_DELIMITER)[0], f"{self.udf_kind}()"
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":
             for result_obj in result_objs:
                 pa = sys.modules.get("pyarrow")  # a batch implies pyarrow is loaded
                 if pa is not None and isinstance(result_obj, pa.RecordBatch):
-                    promoted = output_rows.promote_batch(result_obj)
+                    if self._reject_record_batch:
+                        raise UdfError(
+                            "flat_map(keep_empty=True) does not support "
+                            "pyarrow.RecordBatch with promoted DataModel outputs; "
+                            "yield model instances or declare Optional[...] in output"
+                        )
                     if key is not None:
-                        columns = (c.to_pylist() for c in promoted.columns)
+                        columns = (c.to_pylist() for c in result_obj.columns)
                         for values in zip(*columns, strict=True):
                             _check_delta_key(key, values)
-                    encoded = output_rows.encode_batch(promoted)
+                    encoded = output_rows.encode_batch(result_obj)
                     if isinstance(encoded, pa.RecordBatch):
                         yield encoded
                     else:

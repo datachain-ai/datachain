@@ -4,7 +4,6 @@ import tarfile
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,26 +16,17 @@ import datachain as dc
 from datachain import Generator, Mapper
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import ArrowRow, File
-from datachain.lib.settings import (
-    AUTO_PREFETCH,
-    AUTO_PREFETCH_BYTES,
-    DEFAULT_PREFETCH,
-    Settings,
-)
+from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.tar import build_tar_member
 from datachain.lib.udf import (
-    BindContext,
-    BoundSpec,
     JsonSerializationError,
     UDFBase,
     UdfError,
     UdfRunError,
-    _hash_udf_callable,
 )
 from datachain.lib.utils import DataChainError
 from datachain.query import dataset
-from tests.utils import reset_session_job_state
 
 from .test_udf_signature import get_sign
 
@@ -784,65 +774,3 @@ def test_prefetch_skips_parent_files_over_max_size(
     assert res == [6]
     shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
     assert not test_session.catalog.cache.contains(shard)
-
-
-def test_unhashable_kwonly_default_produces_deterministic_udf_hash(
-    test_session_tmpfile, monkeypatch
-):
-    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
-    calls: list[int] = []
-
-    class _ClientA:
-        pass
-
-    class _ClientB:
-        pass
-
-    class _ClientSpec(BoundSpec):
-        output_count = 1  # type: ignore[assignment]
-
-        def __init__(self, client: Any, scale: int) -> None:
-            self.client, self.scale = client, scale
-
-        def input_columns(self) -> list[str]:
-            return ["x"]
-
-        def bind(self, ctx: BindContext):
-            client, scale = self.client, self.scale
-
-            def transform(x: int, *, client=client, scale: int = scale) -> int:
-                calls.append(x)
-                return x * scale
-
-            return self._wrap_bound(
-                transform, (client, scale), "test.client_spec", int, ctx=ctx
-            )
-
-    def spec(scale=2, cls=_ClientA):
-        return _ClientSpec(cls(), scale)
-
-    ctx, h = BindContext(settings=Settings(), target=Mapper), _hash_udf_callable
-    fn_a, fn_b, fn_s, fn_c = (
-        spec().bind(ctx),
-        spec().bind(ctx),
-        spec(3).bind(ctx),
-        spec(cls=_ClientB).bind(ctx),
-    )
-    for inc in (True, False):
-        assert h(fn_a, inc) == h(fn_b, inc)
-        assert h(fn_a, inc) != h(fn_s, inc)
-        assert h(fn_a, inc) != h(fn_c, inc)
-
-    src = dc.read_values(x=[1, 2], session=test_session_tmpfile).save("kwdefault_src")
-    c_a, c_b = src.map(y=spec()), src.map(y=spec())
-    assert c_a._query.hash() == c_b._query.hash()
-    assert c_a._query.steps[-1].udf.hash(False) == c_b._query.steps[-1].udf.hash(False)
-
-    reset_session_job_state()
-    assert sorted(c_a.save("kwdefault_out").to_values("y")) == [2, 4]
-    assert sorted(calls) == [1, 2]
-
-    calls.clear()
-    reset_session_job_state()
-    assert sorted(src.map(y=spec()).save("kwdefault_out").to_values("y")) == [2, 4]
-    assert calls == []
