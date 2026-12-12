@@ -284,13 +284,11 @@ def test_to_parquet_shard_dir_guards_and_file_uri(tmp_path, test_session):
     chain.to_parquet(upper_target.as_uri().replace("file://", "FILE://", 1))
     assert upper_target.exists()
 
-    # Long basename (near NAME_MAX) stages safely with short temp name.
-    long_target = tmp_path / ("a" * 230 + ".parquet")
-    chain.to_parquet(long_target)
-    assert long_target.exists()
-
-    # Existing regular file permissions and symlinks are preserved on overwrite.
+    # Existing regular file permissions, symlinks, and long basenames on POSIX.
     if os.name != "nt":
+        long_target = tmp_path / ("a" * 230 + ".parquet")
+        chain.to_parquet(long_target)
+        assert long_target.exists()
         priv = tmp_path / "private.parquet"
         chain.to_parquet(priv)
         os.chmod(priv, 0o600)
@@ -395,9 +393,10 @@ def test_to_parquet_remote_fsspec_sharding(tmp_path, test_session):
 
         def ls(self, path, detail=True, **kwargs):
             entries = local_fs.ls(self._map(path), detail=detail, **kwargs)
-            prefix = str(root) + "/"
+            prefix = root.as_posix().rstrip("/") + "/"
             for e in entries:
-                e["name"] = "bucket/" + e["name"].removeprefix(prefix)
+                name = e["name"].replace("\\", "/")
+                e["name"] = "bucket/" + name.removeprefix(prefix)
             return entries
 
         def makedirs(self, path, exist_ok=False):
