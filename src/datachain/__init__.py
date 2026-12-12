@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from datachain.lazy import lazy_exports
 
 if TYPE_CHECKING:
-    from datachain import func, llm
+    from datachain import checks, evals, func, llm
     from datachain.client import BucketStatus, bucket_status
     from datachain.error import DataChainSkipException
     from datachain.lib.data_model import DataModel, DataType, is_chain_type
@@ -113,11 +113,13 @@ _LAZY = {
     "VideoFragment": "datachain.lib.file:VideoFragment",
     "VideoFrame": "datachain.lib.file:VideoFrame",
     "bucket_status": "datachain.client:bucket_status",
+    "checks": "datachain.checks",
     "create_project": "datachain.lib.projects:create",
     "datasets": "datachain.lib.dc:datasets",
     "delete_dataset": "datachain.lib.dc:delete_dataset",
     "delete_namespace": "datachain.lib.namespaces:delete_namespace",
     "describe": "datachain.lib.dc:describe",
+    "evals": "datachain.evals",
     "func": "datachain.func",
     "is_chain_type": "datachain.lib.data_model:is_chain_type",
     "is_local": "datachain.lib.dc:is_local",
@@ -185,11 +187,13 @@ __all__ = [
     "VideoFragment",
     "VideoFrame",
     "bucket_status",
+    "checks",
     "create_project",
     "datasets",
     "delete_dataset",
     "delete_namespace",
     "describe",
+    "evals",
     "func",
     "is_chain_type",
     "is_local",

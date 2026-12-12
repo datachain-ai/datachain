@@ -146,6 +146,8 @@ nav:
               - String: references/functions/string.md
               - Window: references/functions/window.md
           - LLM: references/llm.md
+          - Evals: references/evals.md
+          - Checks: references/checks.md
           - Toolkit: references/toolkit.md
       - 📖 CLI Reference:
           - Overview: commands/index.md

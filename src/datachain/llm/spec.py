@@ -147,6 +147,83 @@ def _without_secrets(value: Any) -> Any:
     return value
 
 
+_MAX_ERROR_LEN = 240
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@")
+_URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s\"']+")
+_AUTH_SECRET_RE = re.compile(
+    r"(?i)(?:"
+    r"\bbearer\s+[^\s,;\"']+"
+    r"|[\"']?\b(?:api[_-]?key|token|secret|password)\b[\"']?"
+    r"\s*[=:]\s*(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s,;\"']+)"
+    r"|\bsk-[A-Za-z0-9_-]{8,}"
+    r")"
+)
+
+
+def _sanitize_error(exc: Exception) -> str:
+    msg = _URL_USERINFO_RE.sub(r"\1", str(exc))
+    msg = _URL_QUERY_RE.sub(r"\1?[redacted]", msg)
+    msg = _AUTH_SECRET_RE.sub("[redacted]", msg)
+    full = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return full[: _MAX_ERROR_LEN - 3] + "..." if len(full) > _MAX_ERROR_LEN else full
+
+
+def _validate_call_args(
+    *,
+    col: ColInput | None,
+    context_col: str | None,
+    retries: int,
+    fallback: str | list[str] | None,
+    frames: int,
+    max_edge: int,
+    params: dict[str, Any],
+    reserved: frozenset[str] = engine.RESERVED_PARAMS,
+    owner: str = "datachain.llm",
+) -> None:
+    if not isinstance(retries, int) or isinstance(retries, bool):
+        raise ValueError(  # noqa: TRY004 - a config value error, not a type guard
+            f"retries must be an int, got {retries!r}"
+        )
+    if retries < 0:
+        raise ValueError(f"retries must be >= 0, got {retries}")
+    validate_sampling(frames, max_edge)
+    if fallback is not None and not (
+        isinstance(fallback, str)
+        or (isinstance(fallback, list) and all(isinstance(m, str) for m in fallback))
+    ):
+        raise ValueError(
+            "fallback must be a model string or a list of model strings, "
+            f"got {fallback!r}"
+        )
+    if isinstance(col, str) and context_col is not None and context_col == col:
+        raise ValueError("col and context must be different columns")
+    bad = reserved & set(params)
+    if bad:
+        raise ValueError(
+            f"these are managed by {owner} and cannot be passed as params: "
+            f"{sorted(bad)}"
+        )
+
+
+def _lazy_params(
+    llm_params: Any, extra: dict[str, Any]
+) -> Callable[[], dict[str, Any]]:
+    resolved: list[dict[str, Any]] = []
+
+    def params() -> dict[str, Any]:
+        # Resolve credentials once per worker, then overlay per-call params.
+        if not resolved:
+            base = llm_params() if callable(llm_params) else llm_params
+            if base is not None and not isinstance(base, dict):
+                raise TypeError(
+                    f"llm_params must resolve to a dict, got {type(base).__name__}"
+                )
+            resolved.append({**(base or {}), **extra})
+        return resolved[0]
+
+    return params
+
+
 @dataclass
 class LLMSpec(BoundSpec):
     """A configured `datachain.llm` operation, used inside `.map()` / `.gen()`.
@@ -216,34 +293,19 @@ class LLMSpec(BoundSpec):
             raise ValueError(
                 f"type must be 'text', 'image', or 'document', got {self.type!r}"
             )
-        if not isinstance(self.retries, int) or isinstance(self.retries, bool):
-            raise ValueError(  # noqa: TRY004 - a config value error, not a type guard
-                f"retries must be an int, got {self.retries!r}"
-            )
-        if self.retries < 0:
-            raise ValueError(f"retries must be >= 0, got {self.retries}")
-        validate_sampling(self.frames, self.max_edge)
         if self.on_error not in ON_ERROR_VALUES:
             raise ValueError(
                 f"on_error must be 'raise' or 'null', got {self.on_error!r}"
             )
-        if self.fallback is not None and not (
-            isinstance(self.fallback, str)
-            or (
-                isinstance(self.fallback, list)
-                and all(isinstance(m, str) for m in self.fallback)
-            )
-        ):
-            raise ValueError(
-                "fallback must be a model string or a list of model strings, "
-                f"got {self.fallback!r}"
-            )
-        reserved = engine.RESERVED_PARAMS & set(self.params)
-        if reserved:
-            raise ValueError(
-                "these are managed by datachain.llm and cannot be passed as params: "
-                f"{sorted(reserved)}"
-            )
+        _validate_call_args(
+            col=self.col,
+            context_col=self.context_col,
+            retries=self.retries,
+            fallback=self.fallback,
+            frames=self.frames,
+            max_edge=self.max_edge,
+            params=self.params,
+        )
 
     def _can_fan_out(self) -> bool:
         """`complete(schema=list[...])` can produce many items from one input."""
@@ -374,10 +436,9 @@ class LLMSpec(BoundSpec):
             if self.on_error != "null":
                 raise
             logger.warning(
-                "llm.%s failed for a row, storing None (on_error='null'): %s: %s",
+                "llm.%s failed for a row, storing None (on_error='null'): %s",
                 self.kind,
-                type(exc).__name__,
-                exc,
+                _sanitize_error(exc),
             )
             return self._empty(to_many)
         if to_many:  # .gen(): fan the list out, one row per item
@@ -501,18 +562,7 @@ class LLMSpec(BoundSpec):
             if isinstance(ctx.settings.llm_params, dict)
             else ctx.settings.llm_params
         )
-        resolved: list[dict[str, Any]] = []
-
-        def params() -> dict[str, Any]:
-            # Resolve credentials once per worker, then overlay per-call params.
-            if not resolved:
-                base = llm_params() if callable(llm_params) else llm_params
-                if base is not None and not isinstance(base, dict):
-                    raise TypeError(
-                        f"llm_params must resolve to a dict, got {type(base).__name__}"
-                    )
-                resolved.append({**(base or {}), **spec.params})
-            return resolved[0]
+        params = _lazy_params(llm_params, spec.params)
 
         # `_id` default arg bakes the cache key into the UDF hash (via __defaults__).
         _id = spec.identity(model, llm_params)
