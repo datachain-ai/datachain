@@ -225,7 +225,7 @@ DataChain saves the file listing of a storage path and reuses it for 4 hours. Li
 
 ## Vectorized Operations
 
-Operations such as `filter()`, `mutate()`, `fillna()`, `group_by()` and `order_by()` run as SQL in the database, with no Python code per row. So do the [built-in functions](functions.md). Use them instead of a Python operation whenever they can do the job.
+Operations such as `filter()`, `mutate()`, `fillna()`, `group_by()` and `order_by()` run directly in the query engine, with no Python code per row. So do the [built-in functions](functions.md). Use them instead of a Python operation whenever they can do the job.
 
 ## Dataset Reuse
 
@@ -268,5 +268,5 @@ Set environment variables in your shell. For a Studio job, set them in the "Envi
 | Checkpoints | Work lost when a run fails | Automatic when you run a script |
 | Delta updates | Processing unchanged files again | `read_storage(..., update=True, delta=True)` |
 | Bucket listing cache | Repeated listing of a bucket | Automatic, for 4 hours |
-| Vectorized operations | Python work that SQL can do | `filter()`, `mutate()`, `fillna()`, `group_by()` and built-in functions |
+| Vectorized operations | Running Python on every row | `filter()`, `mutate()`, `fillna()`, `group_by()` and built-in functions |
 | Dataset reuse | Computing earlier steps again | `save()` and `read_dataset()`, or `persist()` |
