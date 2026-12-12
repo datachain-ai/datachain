@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, create_mode
 
 from datachain import json
 from datachain.lib.utils import DataChainError
-from datachain.llm.types import Usage
+from datachain.llm.types import Usage, _cost_float, _token_int
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,18 +78,47 @@ def _finish_reason(response: Any) -> str:
 def _tokens(response: Any) -> tuple[int, int]:
     u = getattr(response, "usage", None)
     return (
-        getattr(u, "prompt_tokens", 0) or 0,
-        getattr(u, "completion_tokens", 0) or 0,
+        _token_int(_uget(u, "prompt_tokens")) or 0,
+        _token_int(_uget(u, "completion_tokens")) or 0,
+    )
+
+
+def _uget(obj: Any, key: str) -> Any:
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+
+def _pick(fn: "Callable[[Any], Any]", *sources: tuple[Any, ...]) -> Any:
+    return next(
+        (v for o, *ks in sources for k in ks if (v := fn(_uget(o, k))) is not None),
+        None,
     )
 
 
 def _usage(response: Any) -> Usage:
     input_tokens, output_tokens = _tokens(response)
     model = getattr(response, "model", None)
+    u = getattr(response, "usage", None)
+    c_det = _uget(u, "completion_tokens_details") or _uget(u, "output_tokens_details")
+    hidden = getattr(response, "_hidden_params", None)
     return Usage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         model=model if isinstance(model, str) else "",
+        cache_read_tokens=_pick(
+            _token_int,
+            (u, "cache_read_tokens", "cache_read_input_tokens", "cached_tokens"),
+            (_uget(u, "prompt_tokens_details"), "cached_tokens"),
+        ),
+        reasoning_tokens=_pick(
+            _token_int,
+            (u, "reasoning_tokens"),
+            (c_det, "reasoning_tokens", "thinking_tokens"),
+        ),
+        cost_usd=_pick(
+            _cost_float,
+            (u, "cost_usd", "cost"),
+            (hidden if isinstance(hidden, dict) else None, "response_cost"),
+        ),
     )
 
 
@@ -176,9 +205,14 @@ def _complete_and_parse(
 ) -> tuple[Any, Usage]:
     # a bad parse won't fix on retry; litellm handles transient errors
     resp = _litellm().completion(**kwargs)
-    if _finish_reason(resp) == "length":
-        raise _truncated_error(name)
-    return parse(_content(resp)), _usage(resp)
+    usage = _usage(resp)
+    try:
+        if _finish_reason(resp) == "length":
+            raise _truncated_error(name)
+        return parse(_content(resp)), usage
+    except Exception as exc:
+        exc.usage = usage  # type: ignore[attr-defined]
+        raise
 
 
 def complete_structured(

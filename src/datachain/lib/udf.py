@@ -95,6 +95,61 @@ class BoundSpec(ABC):
         """Optional spec-level validation of resolved output column types."""
 
 
+class RowSpec(BoundSpec):
+    """Base for 1:1 per-row specs usable in ``.map()`` / ``.fill_map()``."""
+
+    spec_name: str = "spec"
+    return_type: Any = Any
+
+    def _validate_target(self, target: Any) -> None:
+        if target is not None and (
+            getattr(target, "is_output_batched", False)
+            or getattr(target, "is_input_batched", False)
+        ):
+            raise DataChainParamsError(
+                f"{self.spec_name}() processes one row at a time; "
+                "use .map() or .fill_map()"
+            )
+
+    def _bind_row(
+        self, fn: Callable, cache_id: Any, ctx: BindContext | None = None
+    ) -> Callable:
+        n_cols = len(self.input_columns())
+        if n_cols == 1:
+
+            def run_1(v0, _id=cache_id):
+                return fn(v0)
+
+            wrapped: Callable = run_1
+        elif n_cols == 2:
+
+            def run_2(v0, v1, _id=cache_id):
+                return fn(v0, v1)
+
+            wrapped = run_2
+        else:
+            raise ValueError(
+                f"{self.spec_name}() supports 1 or 2 input columns, got {n_cols}"
+            )
+        wrapped.__annotations__["return"] = self.return_type
+        wrapped.__name__ = wrapped.__qualname__ = self.spec_name.replace(".", "_")
+        wrapped._dc_wrapped_fn = fn  # type: ignore[attr-defined]
+        return wrapped
+
+    @property
+    def output_count(self) -> int:
+        return 1
+
+
+def _hash_udf_callable(func: Callable, include_body: bool = True) -> str:
+    """Hash ``func`` and any wrapped callable captured by ``RowSpec._bind_row``."""
+    h = hash_callable(func, include_body=include_body)
+    if (inner := getattr(func, "_dc_wrapped_fn", None)) is None:
+        return h
+    inner_h = _hash_udf_callable(inner, include_body=include_body)
+    return hashlib.sha256(bytes.fromhex(h) + bytes.fromhex(inner_h)).hexdigest()
+
+
 def reject_var_params(
     udf_func: "Callable | UDFBase", label: str, *, columns_explicit: bool = False
 ) -> None:
@@ -451,7 +506,7 @@ class UDFBase(AbstractUDF):
         func_to_hash = self._func or self.process
 
         parts = [
-            hash_callable(func_to_hash, include_body=include_body),
+            _hash_udf_callable(func_to_hash, include_body=include_body),
             self.params.hash() if self.params else "",
             self.output.hash(),
         ]
@@ -1172,7 +1227,7 @@ class _MultiSignalMapper(Mapper):
             fn_hash = (
                 fn.hash(include_body=include_body)
                 if isinstance(fn, UDFBase)
-                else hash_callable(fn, include_body=include_body)
+                else _hash_udf_callable(fn, include_body=include_body)
             )
             parts.append(hashlib.sha256(f"{name}:{fn_hash}".encode()).hexdigest())
         # _bound_columns carries the chain-column routing for BoundSpec entries;

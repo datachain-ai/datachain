@@ -261,6 +261,19 @@ def to_text(value: Any) -> str:
     return _as_text(value, suggest_type=False).text
 
 
+def _single_user_message(parts: list[ContentPart]) -> list[dict[str, Any]]:
+    if all(p["type"] == "text" for p in parts):
+        content: Any = "\n\n".join(p["text"] for p in parts)
+        if not content.strip():
+            raise LLMError(
+                "cannot send an empty message; the input column rendered to "
+                "empty text and there is no prompt"
+            )
+    else:
+        content = parts
+    return [{"role": "user", "content": content}]
+
+
 def _format_messages(
     prompt: str | None,
     resolved: Sequence[Content],
@@ -272,17 +285,7 @@ def _format_messages(
     parts.extend(p.as_part() for p in resolved)
     if context is not None and (ctx := to_text(context)):
         parts.append(Text(f"Context:\n{ctx}").as_part())
-
-    if all(p["type"] == "text" for p in parts):
-        content: Any = "\n\n".join(p["text"] for p in parts)
-        if not content.strip():
-            raise LLMError(
-                "cannot send an empty message; the input column rendered to "
-                "empty text and there is no prompt"
-            )
-    else:
-        content = parts
-    return [{"role": "user", "content": content}]
+    return _single_user_message(parts)
 
 
 def build_messages(
