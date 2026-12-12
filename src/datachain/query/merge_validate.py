@@ -11,6 +11,18 @@ if TYPE_CHECKING:
     from datachain.query.dataset import DatasetQuery, SQLJoin
 
 
+def _flatten_keys(keys: list[ColumnElement]) -> list[ColumnElement]:
+    scalar_keys: list[ColumnElement] = []
+    for k in keys:
+        if isinstance(k, sa.sql.elements.Label):
+            scalar_keys.extend(_flatten_keys([k.element]))
+        elif isinstance(k, sa.sql.elements.Tuple):
+            scalar_keys.extend(_flatten_keys(list(k.clauses)))
+        else:
+            scalar_keys.append(k)
+    return scalar_keys
+
+
 @frozen
 class MergeValidation:
     mode: str
@@ -49,12 +61,7 @@ class MergeValidation:
         keys = self.left_keys if side == "left" else self.right_keys
         q1, q2 = (source, None) if side == "left" else (None, source)
         bound_keys = [join.bind_and_validate_expression(k, q1, q2) for k in keys]
-        scalar_keys: list[ColumnElement] = []
-        for k in bound_keys:
-            if isinstance(k, sa.sql.elements.Tuple):
-                scalar_keys.extend(k.clauses)
-            else:
-                scalar_keys.append(k)
+        scalar_keys = _flatten_keys(bound_keys)
         key_subq = (
             sa.select(*(k.label(f"_k{i}") for i, k in enumerate(scalar_keys)))
             .select_from(source)

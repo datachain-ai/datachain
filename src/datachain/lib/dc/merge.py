@@ -110,6 +110,7 @@ def _rebind_merge_keys(
     keys: Sequence[MergeColType],
     old_table: Any,
     new_ds: "DataChain",
+    errors: list[str] | None = None,
 ) -> list[MergeColType]:
     new_table = new_ds._query.table
 
@@ -118,7 +119,9 @@ def _rebind_merge_keys(
             try:
                 return new_ds.c(element.name)
             except ValueError:
-                column = Column(element.name, element.type)
+                if errors is not None:
+                    errors.append(f"{_get_merge_error_str(element)} in right")
+                column = sqlalchemy.column(element.name, element.type)
                 column.table = new_table
                 return column
         return None
@@ -147,11 +150,11 @@ def _prepare_merge_keys(
     on_keys = _validate_merge_on(on, left_ds)
     if not on_keys:
         raise DatasetMergeError(
-            on_keys,
+            orig_on,
             right_on,
             (
                 "'on' must be 'str', 'Func' or 'Sequence' object "
-                f"but got type '{type(on_keys)}'"
+                f"but got type '{type(orig_on)}'"
             ),
         )
 
@@ -159,6 +162,8 @@ def _prepare_merge_keys(
     cloned_right = left_ds._query.table.name == right_table.name
     if cloned_right:
         right_ds = right_ds.clone()
+
+    errors: list[str] = []
 
     if right_on is not None:
         right_keys = _validate_merge_on(right_on, right_ds)
@@ -174,12 +179,12 @@ def _prepare_merge_keys(
                 on_keys, right_on, "'on' and 'right_on' must have the same length'"
             )
         if cloned_right:
-            right_keys = _rebind_merge_keys(right_keys, right_table, right_ds)
+            right_keys = _rebind_merge_keys(right_keys, right_table, right_ds, errors)
     else:
         right_keys = _validate_merge_on(orig_on, right_ds)
-        right_keys = _rebind_merge_keys(right_keys, left_ds._query.table, right_ds)
-
-    errors: list[str] = []
+        right_keys = _rebind_merge_keys(
+            right_keys, left_ds._query.table, right_ds, errors
+        )
 
     def _resolve(
         ds: "DataChain",

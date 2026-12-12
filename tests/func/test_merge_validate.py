@@ -155,6 +155,24 @@ def test_merge_validate_expression_and_constant_keys(test_session):
         .to_list()
     ) == [("aa1", 1, "xx1", 1), ("bb2", 2, "yy2", 2)]
 
+    assert (
+        l_code.merge(
+            r_code,
+            on=sa.tuple_(
+                l_code.c("k"),
+                sa.tuple_(l_code.c("k"), sa.func.substr(l_code.c("code"), 3, 1)),
+            ).label("nested_key"),
+            right_on=sa.tuple_(
+                r_code.c("k"),
+                sa.tuple_(r_code.c("k"), sa.func.substr(r_code.c("code"), 3, 1)),
+            ).label("nested_key"),
+            inner=True,
+            validate="1:1",
+        )
+        .order_by("k")
+        .to_list()
+    ) == [("aa1", 1, "xx1", 1), ("bb2", 2, "yy2", 2)]
+
 
 def test_merge_implicit_right_on_resolves_union_and_func_per_side(test_session):
     class A(DataModel):
@@ -388,6 +406,14 @@ def test_merge_validate_aliases_hash_errors_self_join_and_empty(test_session):
             on=left.c("id"),
             validate="m:1",
         )
+    with pytest.raises(DatasetMergeError, match=r"id.*in right"):
+        left.merge(
+            dc.read_values(other=[1, 2], session=test_session),
+            on=left.c("id") + 1,
+            validate="m:1",
+        )
+    with pytest.raises(DatasetMergeError, match=r"got type '<class 'int'>'"):
+        left.merge(right, on=123)  # type: ignore[arg-type]
 
     unique = dc.read_values(id=[1, 2], val=["a", "b"], session=test_session)
     assert len(unique.merge(unique, on="id", validate="1:1").to_list()) == 2
