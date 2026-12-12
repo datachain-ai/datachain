@@ -89,7 +89,6 @@ from datachain.project import Project
 from datachain.query import Session
 from datachain.query.dataset import (
     DatasetQuery,
-    MergeValidation,
     PartitionByType,
     RegenerateSystemColumns,
     UnionSchemaMismatchError,
@@ -109,16 +108,12 @@ from datachain.utils import (
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
 from .utils import (
-    DatasetMergeError,
     DatasetPrepareError,
     MergeColType,
     MergeValidateType,
     OutputType,
     Sys,
-    _get_merge_error_str,
-    _normalize_merge_validate,
-    _rebind_merge_keys,
-    _validate_merge_on,
+    _prepare_merge_keys,
     is_studio,
     resolve_columns,
 )
@@ -2425,15 +2420,10 @@ class DataChain:
             inner (bool): Whether to run inner join or outer join.
             full (bool): Whether to run full outer join.
             rname (str): Name prefix for conflicting signal names.
-            validate: Optional key-uniqueness check run lazily in SQL before
-                joining: `"one_to_one"` / `"1:1"` (checks both sides),
-                `"one_to_many"` / `"1:m"` (checks left), `"many_to_one"` /
-                `"m:1"` (checks right), or `"many_to_many"` / `"m:m"` (explicit
-                no-op). Raises `DatasetMergeError` if duplicate non-`None`
-                join keys are found (`NULL` keys are ignored; non-deterministic
-                inputs such as `.sample()` should be `.save()`d first; `NaN`
-                float keys are stored as `NULL` on SQLite but grouped on
-                ClickHouse).
+            validate: Optional key-uniqueness check: `"1:1"` / `"one_to_one"`
+                (both sides), `"1:m"` / `"one_to_many"` (left), `"m:1"` /
+                `"many_to_one"` (right), or `"m:m"` / `"many_to_many"` (no-op).
+                Raises `DatasetMergeError` on duplicate non-`None` keys.
 
         Examples:
             ```py
@@ -2463,86 +2453,9 @@ class DataChain:
         rname: str = "right_",
         validate: MergeValidateType | None = None,
     ) -> "tuple[Self, dict[str, str]]":
-        normalized_validate = _normalize_merge_validate(validate)
-
-        if on is None:
-            raise DatasetMergeError(["None"], None, "'on' must be specified")
-
-        orig_on = on
-        orig_right_on = right_on
-
-        on = _validate_merge_on(on, self)
-        if not on:
-            raise DatasetMergeError(
-                on,
-                right_on,
-                (
-                    "'on' must be 'str', 'Func' or 'Sequence' object "
-                    f"but got type '{type(on)}'"
-                ),
-            )
-
-        right_table = right_ds._query.table
-        cloned_right = self._query.table.name == right_table.name
-        if cloned_right:
-            right_ds = right_ds.clone()
-
-        if right_on is not None:
-            right_keys = _validate_merge_on(right_on, right_ds)
-            if not right_keys:
-                raise DatasetMergeError(
-                    on,
-                    right_on,
-                    "'right_on' must be 'str', 'Func' or 'Sequence' object"
-                    f" but got type '{type(right_on)}'",
-                )
-            if len(right_keys) != len(on):
-                raise DatasetMergeError(
-                    on, right_on, "'on' and 'right_on' must have the same length'"
-                )
-            if cloned_right:
-                right_keys = _rebind_merge_keys(right_keys, right_table, right_ds)
-        else:
-            right_keys = _validate_merge_on(orig_on, right_ds)
-            right_keys = _rebind_merge_keys(right_keys, self._query.table, right_ds)
-
-        errors = []
-
-        def _resolve(
-            ds: DataChain,
-            col: str | Function | ColumnExpr,
-            side: str | None,
-        ):
-            try:
-                if isinstance(col, Function):
-                    return ds.c(col.get_column())
-                return ds.c(col) if isinstance(col, (str, C)) else col
-            except ValueError:
-                if side:
-                    errors.append(f"{_get_merge_error_str(col)} in {side}")
-
-        left_resolved = [_resolve(self, left, "left") for left in on]
-        right_resolved = [_resolve(right_ds, right, "right") for right in right_keys]
-
-        if errors:
-            raise DatasetMergeError(
-                on, right_on, f"Could not resolve {', '.join(errors)}"
-            )
-
-        if normalized_validate is not None and any(
-            isinstance(k, sqlalchemy.sql.elements.Null)
-            for k in (*left_resolved, *right_resolved)
-        ):
-            raise DatasetMergeError(
-                orig_on,
-                orig_right_on,
-                "Cannot validate merge with a literal NULL join key",
-            )
-
-        ops = [
-            left == right
-            for left, right in zip(left_resolved, right_resolved, strict=False)
-        ]
+        right_ds, ops, validation = _prepare_merge_keys(
+            self, right_ds, on, right_on, validate
+        )
 
         # Note: merge drops sys signals from both sides, make sure to not include it
         # in the resulting schema
@@ -2564,17 +2477,6 @@ class DataChain:
         )
         left_tags = _model_tags(signals_schema) if full else ()
         right_tags = _model_tags(right_signals_schema) if not inner else ()
-        validation = (
-            MergeValidation(
-                normalized_validate,
-                tuple(left_resolved),
-                tuple(right_resolved),
-                orig_on,
-                orig_right_on,
-            )
-            if normalized_validate is not None
-            else None
-        )
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
