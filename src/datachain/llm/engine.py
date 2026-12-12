@@ -85,7 +85,12 @@ def _tokens(response: Any) -> tuple[int, int]:
 
 def _usage(response: Any) -> Usage:
     input_tokens, output_tokens = _tokens(response)
-    return Usage(input_tokens=input_tokens, output_tokens=output_tokens)
+    model = getattr(response, "model", None)
+    return Usage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model=model if isinstance(model, str) else "",
+    )
 
 
 def _strip_fences(text: str) -> str:

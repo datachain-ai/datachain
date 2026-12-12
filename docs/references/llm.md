@@ -1,7 +1,7 @@
 # LLM Operations
 
 `datachain.llm` provides named LLM operations over chain columns, parallel to
-[`datachain.func`](func.md). Where `func` transpiles to SQL, `llm` calls a model:
+[`datachain.func`](func.md). Where `func` runs directly in the query engine, `llm` calls a model:
 each operation runs one (expensive) model call per row and materializes the result
 as a typed, cached, lineage-tracked column.
 
@@ -44,9 +44,10 @@ matching `read_storage(type=...)` is usually all you need:
 | `str`, Pydantic model | text (a model → JSON) |
 | `TextFile` (`type="text"`) | text |
 | `ImageFile` (`type="image"`), video frame | image (needs a vision model) |
+| `VideoFragment` | `frames` sampled images, each after a `[path t=1.25s]` label |
 | `File` (untyped) | text (`read_text`; errors if the bytes are binary) |
 | `bytes` | text (errors if not UTF-8) |
-| `AudioFile` / `VideoFile` | error; decode first (extract frames or a transcript) |
+| `AudioFile` / `VideoFile` | error; decode first (a fragment, frames, or a transcript) |
 
 ```python
 # ImageFile is encoded as an image automatically; no type= needed:
@@ -83,6 +84,33 @@ document raises. Embed a text column or a caption you generated, then vector-sea
 .map(vec=llm.embed("caption"))  # -> list[float]
 ```
 
+### Video
+
+A `VideoFragment` is sampled at `frames` evenly spaced timestamps across
+`[start, end)` (default `8`), resized to `max_edge` px on the longest side
+(default `768`), and sent as timestamp-labeled JPEGs:
+
+```python
+.map(verdict=llm.classify("clip", into=["ok", "unsafe"], frames=16))
+```
+
+### Multiple columns
+
+If the model needs more than one column at once (for example, two cameras and a
+text note), pass a list of column names—or a `{label: column}` dict to give each
+input a short label:
+
+```python
+.map(verdict=llm.classify(
+    {"top": "videos.top", "wrist": "videos.wrist", "notes": "notes"},
+    into=["ok", "unsafe"],
+    frames=16,
+))
+```
+
+This works in `complete`, `classify`, and `score`. Any `None` column is skipped;
+if all of them are `None`, the model call is skipped.
+
 ## Model selection
 
 The model is chosen once with `.settings(llm="provider/model")` and inherited by
@@ -100,20 +128,24 @@ output-affecting params in the dict form or in per-call keyword arguments.
 
 Pass `include_usage=True` to capture token counts for a call. The function then
 returns a tuple `(value, dc.llm.Usage)`, so you name both columns with the
-multi-output form (the value column keeps its plain type, no wrapper):
+multi-output form (use `Scene | None` or `output=["res", "tok"]` when inputs
+can be `None` or `on_error="null"` is set):
 
 ```python
 .map(
     llm.complete("file", schema=Scene, include_usage=True),
-    output={"res": Scene, "tok": dc.llm.Usage},
+    output={"res": Scene | None, "tok": dc.llm.Usage},
 )
-# res: Scene   (res.risk works),  tok: Usage
+# res: Scene | None   (or output=["res", "tok"]),  tok: Usage
 ```
 
-`Usage` has `input_tokens` and `output_tokens`. Aggregate on it afterwards:
+`Usage` records `input_tokens`, `output_tokens`, and `model` (the provider's
+reported model, showing when a `fallback` answered). Aggregate on it afterwards:
 
 ```python
-chain.agg(in_tok=dc.func.sum("tok.input_tokens"))
+chain.sum("tok.input_tokens")
+# or per group:
+chain.group_by(in_tok=dc.func.sum("tok.input_tokens"), partition_by="group")
 ```
 
 Notes:
@@ -137,11 +169,13 @@ Reliability is layered:
   calls), caches them, and retries transient fetch errors; tune with
   `.settings(prefetch=N)`.
 - **Model calls**: guarded per call with `retries=` and `fallback=`.
+- **Rows**: pass `on_error="null"` (default `"raise"`) to log a warning and store
+  `None` (emit no rows in `.gen()`) on unreadable inputs or failed calls.
 
 Materialized `llm.*` columns are cached and versioned, so re-running a chain reads
 the stored result instead of re-calling the model; the cache invalidates when any
 output-affecting input changes (model, prompt, schema, the input column, `type`,
-params, ...).
+`frames`, `max_edge`, `on_error`, params, ...).
 
 ## No fused predicate
 
@@ -164,3 +198,5 @@ hard boolean so re-thresholding stays free:
 ::: datachain.llm.score
 
 ::: datachain.llm.embed
+
+::: datachain.llm.Usage

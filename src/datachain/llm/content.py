@@ -1,18 +1,37 @@
 import base64
+import math
 import mimetypes
+from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel
 
-from datachain.lib.file import AudioFile, File, ImageFile, VideoFile, VideoFrame
+from datachain.lib.file import (
+    AudioFile,
+    File,
+    ImageFile,
+    VideoFile,
+    VideoFragment,
+    VideoFrame,
+)
 from datachain.llm.engine import LLMError
 
 Media = Literal["text", "image", "document"]
 MEDIA_VALUES = get_args(Media)
 
+DEFAULT_FRAMES = 8
+DEFAULT_MAX_EDGE = 768
+JPEG_QUALITY = 85
+
 ContentPart = dict[str, Any]
+
+
+def validate_sampling(frames: int, max_edge: int) -> None:
+    for name, value in (("frames", frames), ("max_edge", max_edge)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f"{name} must be a positive int, got {value!r}")
 
 
 def _data_uri(data: bytes, mime: str) -> str:
@@ -132,7 +151,9 @@ def _as_document(value: Any) -> Document:
     return Document(data, "application/pdf")
 
 
-def resolve(value: Any, type_: Media | None = None) -> Content:
+def resolve(
+    value: Any, type_: Media | None = None, *, suggest_type: bool = True
+) -> Content:
     """Resolve a column value to the modality the model receives.
 
     With no ``type_``, the value's type decides: image types become images and
@@ -144,34 +165,111 @@ def resolve(value: Any, type_: Media | None = None) -> Content:
     if type_ == "document":
         return _as_document(value)
     if type_ == "text":
-        return _as_text(value)
+        return _as_text(value, suggest_type=suggest_type)
     if isinstance(value, (ImageFile, VideoFrame)):
         return _as_image(value)
     if isinstance(value, (AudioFile, VideoFile)):
         raise LLMError(
             f"{type(value).__name__} cannot be sent to the model directly; decode it "
-            "first (e.g. extract video frames or an audio transcript) and pass that "
-            "column"
+            "first (e.g. a VideoFragment from video.get_fragment(start, end), video "
+            "frames, or an audio transcript) and pass that column"
         )
-    return _as_text(value)
+    return _as_text(value, suggest_type=suggest_type)
+
+
+def _jpeg(array: Any, max_edge: int) -> Image:
+    from PIL import Image as PILImage
+
+    img = PILImage.fromarray(array)
+    img.thumbnail((max_edge, max_edge))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+    return Image(buf.getvalue(), "image/jpeg")
+
+
+def _video_content(
+    fragment: VideoFragment,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+    label: str | None = None,
+) -> list[Content]:
+    """Sample ``frames`` evenly spaced frames from a ``VideoFragment``.
+
+    Locates frames by presentation timestamp (handling variable frame rates
+    and non-zero start times), resizes each to ``max_edge`` px JPEG, skips
+    duplicate frames, and prefixes each with ``[label t=<seconds>s]``.
+    Raises ``LLMError`` when ``start`` is past the container duration (when
+    duration metadata is present).
+    """
+    from datachain.lib.video import video_frames_at
+
+    validate_sampling(frames, max_edge)
+    start, end = fragment.start, fragment.end
+    if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end <= start:
+        raise LLMError(
+            f"invalid video fragment range [{start}, {end}) for '{fragment.video.path}'"
+        )
+    step = (end - start) / frames
+    stamps = [start + (i + 0.5) * step for i in range(frames)]
+    label = label or fragment.video.path
+
+    decoded = video_frames_at(fragment.video, stamps)
+    if all(time < start for time, _ in decoded):
+        info = fragment.video.get_info()
+        if info.duration > 0 and start >= info.duration:
+            raise LLMError(
+                f"video fragment range [{start}, {end}) is past the end of "
+                f"'{fragment.video.path}' (duration {info.duration:.2f}s)"
+            )
+
+    parts: list[Content] = []
+    seen: set[float] = set()
+    for time, array in decoded:
+        if (key := round(time, 6)) in seen:
+            continue
+        seen.add(key)
+        parts.append(Text(f"[{label} t={time:.2f}s]"))
+        parts.append(_jpeg(array, max_edge))
+    return parts
+
+
+def resolve_parts(
+    value: Any,
+    type_: Media | None = None,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+    label: str | None = None,
+) -> list[Content]:
+    """Resolve a column value to content parts; ``VideoFragment`` expands to
+    sampled frames when ``type_`` is unset. When ``label`` is given, text is
+    prefixed with ``[label]`` and non-video media is preceded by ``[label]``."""
+    if type_ is not None:
+        return [resolve(value, type_)]
+    if isinstance(value, VideoFragment):
+        return _video_content(value, frames=frames, max_edge=max_edge, label=label)
+    part = resolve(value, suggest_type=label is None)
+    if label is None:
+        return [part]
+    if isinstance(part, Text):
+        return [Text(f"[{label}]\n{part.text}")]
+    return [Text(f"[{label}]"), part]
 
 
 def to_text(value: Any) -> str:
     return _as_text(value, suggest_type=False).text
 
 
-def build_messages(
+def _format_messages(
     prompt: str | None,
-    value: Any,
-    type_: Media | None = None,
+    resolved: Sequence[Content],
     context: Any = None,
 ) -> list[dict[str, Any]]:
-    """Build a single-user-message chat payload, collapsing to plain text when
-    nothing multimodal is present."""
     parts: list[ContentPart] = []
     if prompt:
         parts.append(Text(prompt).as_part())
-    parts.append(resolve(value, type_).as_part())
+    parts.extend(p.as_part() for p in resolved)
     if context is not None and (ctx := to_text(context)):
         parts.append(Text(f"Context:\n{ctx}").as_part())
 
@@ -185,3 +283,49 @@ def build_messages(
     else:
         content = parts
     return [{"role": "user", "content": content}]
+
+
+def build_messages(
+    prompt: str | None,
+    value: Any,
+    type_: Media | None = None,
+    context: Any = None,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+) -> list[dict[str, Any]]:
+    """Build a single-user-message chat payload, collapsing to plain text when
+    nothing multimodal is present."""
+    resolved = resolve_parts(value, type_, frames=frames, max_edge=max_edge)
+    return _format_messages(prompt, resolved, context)
+
+
+def build_multi_messages(
+    prompt: str | None,
+    items: Sequence[tuple[str, Any]],
+    context: Any = None,
+    *,
+    frames: int = DEFAULT_FRAMES,
+    max_edge: int = DEFAULT_MAX_EDGE,
+) -> list[dict[str, Any]]:
+    """Build a single-user-message chat payload from ordered ``(label, value)``
+    inputs, skipping ``None`` entries."""
+    resolved: list[Content] = []
+    has_content = bool(prompt and prompt.strip())
+    for label, value in items:
+        if value is None:
+            continue
+        parts = resolve_parts(value, frames=frames, max_edge=max_edge, label=label)
+        prefix = f"[{label}]\n"
+        if any(
+            not isinstance(p, Text) or p.text.removeprefix(prefix).strip()
+            for p in parts
+        ):
+            has_content = True
+        resolved.extend(parts)
+    if not has_content and not (context is not None and to_text(context).strip()):
+        raise LLMError(
+            "cannot send an empty message; the input column rendered to "
+            "empty text and there is no prompt"
+        )
+    return _format_messages(prompt, resolved, context)
