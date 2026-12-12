@@ -22,7 +22,7 @@ DataChain's API is organized into several modules:
 - [Python Operations](./udf.md) - Python functions and class-based operations
 - [Functions](./func.md) - Built-in functions for data manipulation and analysis
 - [LLM](./llm.md) - LLM operations over chain columns
-- [Evals](./evals.md) - LLM judges and evaluation models
+- [Evals](./evals.md) - LLM judges, evaluation models, and eval analytics
 - [Checks](./checks.md) - Fast deterministic data and safety checks
 - [Torch](./torch.md) - PyTorch data loading utilities
 - [Toolkit](./toolkit.md) - Functions for common DS/ML operations
