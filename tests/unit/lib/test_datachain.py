@@ -1409,7 +1409,7 @@ def test_map_multiple_signals_rejects_non_mapper_udf(test_session):
             yield (name.upper(),)
 
     chain = dc.read_values(name=["foo"], session=test_session)
-    with pytest.raises(DataChainParamsError, match=r"use \.gen"):
+    with pytest.raises(DataChainParamsError, match=r"use \.flat_map"):
         chain.map(bad=SomeGen(), ok=lambda name: name.lower())
 
 
