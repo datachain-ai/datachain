@@ -726,3 +726,61 @@ def test_negated_is_deleted_filter_and_optional_file(history, files, test_sessio
         False,
         None,
     ]
+
+
+def test_arrow_row_and_file_dataset_reject_deleted_parquet_and_lance(
+    tmp_path, test_session
+):
+    import lance
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from datachain.lib.arrow import _file_dataset
+    from datachain.lib.file import ArrowRow
+
+    tbl = pa.table({"x": [10, 20]})
+    pq_path = tmp_path / "data.parquet"
+    pq.write_table(tbl, pq_path)
+    lance_file = tmp_path / "data.lance"
+    with lance.file.LanceFileWriter(str(lance_file), tbl.schema) as w:
+        for b in tbl.to_batches():
+            w.write_batch(b)
+    lance_tbl = tmp_path / "tbl.lance"
+    lance.write_dataset(tbl, lance_tbl)
+
+    deleted_pq = File(
+        source=tmp_path.as_uri(),
+        path="data.parquet",
+        size=pq_path.stat().st_size,
+        is_deleted=True,
+    )
+    deleted_pq._set_stream(test_session.catalog)
+    test_session.catalog.cache.store_data(deleted_pq, pq_path.read_bytes())
+
+    with pytest.raises(FileError, match="object was deleted"):
+        ArrowRow(file=deleted_pq, index=0, kwargs={"format": "parquet"}).read()
+    with pytest.raises(FileError, match="object was deleted"):
+        _file_dataset(deleted_pq, {"format": "parquet"})
+    with pytest.raises(FileError, match="object was deleted"):
+        _file_dataset(deleted_pq, {"format": "parquet"}, metadata_only=True)
+
+    deleted_lf = File(
+        source=tmp_path.as_uri(),
+        path="data.lance",
+        size=lance_file.stat().st_size,
+        is_deleted=True,
+    )
+    deleted_lf._set_stream(test_session.catalog)
+    with pytest.raises(FileError, match="object was deleted"):
+        ArrowRow(file=deleted_lf, index=0, kwargs={"format": "lance"}).read()
+    with pytest.raises(FileError, match="object was deleted"):
+        _file_dataset(deleted_lf, {"format": "lance"}, metadata_only=True)
+
+    deleted_lt = File(source=tmp_path.as_uri(), path="tbl.lance", is_deleted=True)
+    deleted_lt._set_stream(test_session.catalog)
+    with pytest.raises(FileError, match="object was deleted"):
+        ArrowRow(
+            file=deleted_lt,
+            index=0,
+            kwargs={"lance_table": {"source": tmp_path.as_uri(), "path": "tbl.lance"}},
+        ).read()

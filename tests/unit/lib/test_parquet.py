@@ -1567,6 +1567,32 @@ def test_read_parquet_rejects_dropped_writer_advertised_md5(tmp_dir, test_sessio
     with pytest.raises(DatasetPrepareError, match=r"missing file\.md5"):
         dc.read_parquet(path.as_uri(), session=test_session)
 
+    del_path = tmp_dir / "modern_dropped_is_deleted.parquet"
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_parquet(del_path)
+    t_del = pq.read_table(del_path)
+    pq.write_table(
+        t_del.drop_columns(["file.is_deleted"]).replace_schema_metadata(
+            t_del.schema.metadata
+        ),
+        del_path,
+    )
+
+    with pytest.raises(DatasetPrepareError, match=r"missing file\.is_deleted"):
+        dc.read_parquet(del_path.as_uri(), session=test_session)
+
 
 def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_session):
     import json

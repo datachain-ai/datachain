@@ -1867,6 +1867,7 @@ def _file_dataset(
     parts: tuple[int, list[tuple[int, bytes]]] | None = None,
     metadata_only: bool = False,
 ) -> Dataset | _LanceDataset:
+    file._raise_if_deleted()
     if is_lance(kwargs.get("format")):
         return _LanceDataset(
             file, schema, datachain_read=datachain_read, metadata_only=metadata_only

@@ -643,12 +643,14 @@ def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
 def test_reconstructed_file_subclass_preserves_inherited_md5_semantics(test_session):
     import datachain as dc
     from datachain.diff import CompareStatus
+    from datachain.lib.file import FileError
 
     class RemoteFile(File):
         label: str = ""
 
     class CustomIntMd5File(File):
         md5: int = 17  # type: ignore[assignment]
+        is_deleted: str = "no"  # type: ignore[assignment]
 
     serialized = SignalSchema(
         {"file": RemoteFile, "custom": CustomIntMd5File}
@@ -662,18 +664,35 @@ def test_reconstructed_file_subclass_preserves_inherited_md5_semantics(test_sess
 
         assert issubclass(reconstructed, File)
         assert reconstructed._inherits_added_field("md5") is True
+        assert reconstructed._inherits_added_field("is_deleted") is True
         assert reconstructed_custom._inherits_added_field("md5") is False
+        assert reconstructed_custom._inherits_added_field("is_deleted") is False
 
         f1 = reconstructed(source="gs://b", path="a", etag="e1", md5="m1", label="x")
         f2 = reconstructed(source="gs://b", path="a", etag="e2", md5="m1", label="x")
+        f_del = reconstructed(
+            source="gs://b",
+            path="a",
+            etag="e1",
+            md5="m1",
+            is_deleted=True,
+            label="x",
+        )
         assert f1._has_inherited_md5() is True
         assert f1.get_hash() == f2.get_hash()
+        assert f_del._is_deleted_object() is True
+        with pytest.raises(FileError, match="object was deleted"):
+            f_del._raise_if_deleted()
 
         left = dc.read_values(file=[f1], session=test_session)
         right = dc.read_values(file=[f2], session=test_session)
+        deleted_chain = dc.read_values(file=[f_del], session=test_session)
         assert left.file_diff(right, same=True, status_col="s").to_values("s") == [
             CompareStatus.SAME
         ]
+        assert deleted_chain.file_diff(left, same=True, status_col="s").to_values(
+            "s"
+        ) == [CompareStatus.MODIFIED]
     finally:
         ModelStore.register(RemoteFile)
         ModelStore.register(CustomIntMd5File)

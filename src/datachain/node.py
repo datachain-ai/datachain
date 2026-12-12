@@ -77,6 +77,8 @@ class Node:
             object.__setattr__(self, name, value)
         if not hasattr(self, "md5"):
             object.__setattr__(self, "md5", "")
+        if not hasattr(self, "is_deleted"):
+            object.__setattr__(self, "is_deleted", False)
 
     @property
     def is_dir(self) -> bool:

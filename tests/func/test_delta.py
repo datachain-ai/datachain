@@ -1822,19 +1822,32 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
         )
         assert rows == [(1, "", False, None, None), (2, "m2", True, "mo", False)]
 
-    # Explicit modern select_except("file.md5") must NOT silently widen in union().
+    # Explicit modern select_except("file.md5") or ("file.is_deleted") must NOT
+    # silently widen in union().
     modern_full = dc.read_values(
-        file=[File(source="gs://b", path="m.txt", size=1, etag="em", md5="mm")],
+        file=[
+            File(
+                source="gs://b",
+                path="m.txt",
+                size=0,
+                version="deleted:2",
+                etag="em",
+                md5="mm",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
         session=test_session,
     )
-    modern_no_md5 = modern_full.select_except("file.md5")
-    with pytest.raises(UnionSchemaMismatchError):
-        modern_no_md5.union(modern_full)
-    with pytest.raises(UnionSchemaMismatchError):
-        modern_full.union(modern_no_md5)
-    saved_no_md5 = modern_no_md5.save("modern_no_md5_ds")
-    with pytest.raises(UnionSchemaMismatchError):
-        dc.read_dataset(saved_no_md5.name, session=test_session).union(modern_full)
+    for dropped in ("file.md5", "file.is_deleted"):
+        modern_dropped = modern_full.select_except(dropped)
+        with pytest.raises(UnionSchemaMismatchError):
+            modern_dropped.union(modern_full)
+        with pytest.raises(UnionSchemaMismatchError):
+            modern_full.union(modern_dropped)
+        saved_dropped = modern_dropped.save(f"modern_no_{dropped.split('.')[1]}_ds")
+        with pytest.raises(UnionSchemaMismatchError):
+            dc.read_dataset(saved_dropped.name, session=test_session).union(modern_full)
 
     # Missing a non-added File column still fails union().
     missing_size = dc.read_values(
@@ -1957,6 +1970,7 @@ def test_single_bucket_gcs_delta_allows_legacy_result_without_file_source(
             dc.read_storage(
                 "gs://single-bkt/",
                 update=True,
+                anon=True,
                 delta=True,
                 session=test_session,
             )

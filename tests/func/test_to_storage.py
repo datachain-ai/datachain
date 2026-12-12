@@ -640,3 +640,38 @@ def test_to_storage_filepath_rejects_cross_bucket_collision(test_session, tmp_pa
     with pytest.raises(ValueError, match=r"same destination path.*dir/p\.txt"):
         chain.to_storage(out, placement="filepath")
     assert not out.exists()
+
+
+@pytest.mark.parametrize("placement", ["fullpath", "filepath"])
+@pytest.mark.parametrize("num_threads", [1, 4])
+def test_to_storage_allows_repeated_identical_file_rows_and_single_to_iter_pass(
+    test_session, tmp_path, mocker, placement, num_threads
+):
+    from datachain.lib.dc import DataChain
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "img.jpg").write_bytes(b"img-bytes")
+    (src / "other.jpg").write_bytes(b"other-bytes")
+
+    listed = {
+        f.path: f
+        for f in dc.read_storage(src.as_uri(), session=test_session).to_values("file")
+    }
+    annotations = dc.read_values(
+        ann_id=[1, 2, 3, 4],
+        file=[
+            listed["img.jpg"],
+            listed["img.jpg"],
+            listed["img.jpg"],
+            listed["other.jpg"],
+        ],
+        session=test_session,
+    )
+    spy = mocker.spy(DataChain, "to_iter")
+    out = tmp_path / f"out_{placement}_{num_threads}"
+    annotations.to_storage(out, placement=placement, num_threads=num_threads)
+
+    assert spy.call_count == 1
+    assert (out / "img.jpg").read_bytes() == b"img-bytes"
+    assert (out / "other.jpg").read_bytes() == b"other-bytes"

@@ -928,6 +928,21 @@ def test_added_file_columns_rejects_sibling_physical_name_collision(test_session
             "w"
         )
 
+    class UpperDeletedWrapper(DataModel):
+        file: File
+        file__IS_DELETED: bool = True  # noqa: N815
+
+    upper_del_table = sa.Table(
+        "legacy_upper_deleted_collision",
+        md,
+        sa.Column("w__file__path", sa.String),
+        sa.Column("w__file__IS_DELETED", sa.Boolean),
+    )
+    with pytest.raises(
+        SignalSchemaError, match=r"w\.file\.is_deleted.*w\.file__IS_DELETED"
+    ):
+        _added_file_columns(upper_del_table, SignalSchema({"w": UpperDeletedWrapper}))
+
 
 def test_key_present_treats_empty_string_tag_as_absent():
     import sqlalchemy as sa

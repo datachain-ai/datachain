@@ -56,7 +56,7 @@ from datachain.lib.data_model import (
     union_layout,
     unwrap_optional,
 )
-from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileExporter
+from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.settings import Settings
@@ -3669,30 +3669,7 @@ class DataChain:
         chain = self.persist()
         count = chain.count()
 
-        if placement == "filename":
-            path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-            named = chain._query.filter(C(path_col).isnot(None))
-            if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
-                raise ValueError("Files with the same name found")
-        elif placement in ("filepath", "fullpath"):
-            from datachain.client.fsspec import Client
-            from datachain.client.local import FileClient
-
-            is_local = Client.get_implementation(output) is FileClient
-            seen: set[str] = set()
-            with closing(chain.to_iter(signal)) as rows_iter:
-                for (file,) in rows_iter:
-                    if not isinstance(file, File):
-                        continue
-                    file._raise_if_deleted()
-                    dest = file._get_destination_suffix(placement)
-                    if is_local and "//" in dest:
-                        continue
-                    if dest in seen:
-                        raise ValueError(
-                            f"Multiple files map to the same destination path: '{dest}'"
-                        )
-                    seen.add(dest)
+        _preflight_to_storage(chain, signal, output, placement)
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
@@ -4022,3 +3999,132 @@ class DataChain:
             ```
         """
         return self.to_iter()
+
+
+def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
+    try:
+        return schema.to_db_col(f"{signal}.{field}")
+    except SignalResolvingError:
+        return None
+
+
+def _preflight_to_storage(
+    chain: DataChain,
+    signal: str,
+    output: str | os.PathLike[str],
+    placement: FileExportPlacement,
+) -> None:
+    if placement == "filename":
+        filename_path_col = chain.signals_schema.to_db_col(f"{signal}.path")
+        named = chain._query.filter(C(filename_path_col).isnot(None))
+        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
+            raise ValueError("Files with the same name found")
+
+    schema = chain.signals_schema
+    source_col = _resolve_file_db_col(schema, signal, "source")
+    path_col = _resolve_file_db_col(schema, signal, "path")
+    deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
+    has_inherited_deleted = bool(
+        deleted_col
+        and any(
+            info.field == "is_deleted"
+            and DEFAULT_DELIMITER.join(info.path) == deleted_col
+            for info in schema.added_file_columns()
+        )
+    )
+    check_collision = placement in ("filepath", "fullpath")
+    if not has_inherited_deleted and not check_collision:
+        return
+
+    db = chain._query.catalog.warehouse.db
+    subq = chain._query.apply_steps().select().subquery()
+
+    if has_inherited_deleted and deleted_col and deleted_col in subq.c:
+        src_expr = (
+            subq.c[source_col]
+            if source_col and source_col in subq.c
+            else sqlalchemy.literal("")
+        )
+        pth_expr = (
+            subq.c[path_col]
+            if path_col and path_col in subq.c
+            else sqlalchemy.literal("")
+        )
+        stmt = (
+            sqlalchemy.select(src_expr, pth_expr)
+            .where(subq.c[deleted_col] == sqlalchemy.true())
+            .limit(1)
+        )
+        if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
+            raise FileError(
+                "object was deleted",
+                deleted_row[0] or "",
+                deleted_row[1] or "",
+            )
+
+    if check_collision:
+        _check_to_storage_collisions(
+            db, subq, schema, signal, output, placement, source_col, path_col
+        )
+
+
+def _check_to_storage_collisions(
+    db: Any,
+    subq: Any,
+    schema: SignalSchema,
+    signal: str,
+    output: str | os.PathLike[str],
+    placement: FileExportPlacement,
+    source_col: str | None,
+    path_col: str | None,
+) -> None:
+    version_col = _resolve_file_db_col(schema, signal, "version")
+    etag_col = _resolve_file_db_col(schema, signal, "etag")
+    cols = (source_col, path_col, version_col, etag_col)
+    if not all(cols) or not set(cols) <= set(subq.c.keys()):
+        return
+
+    from datachain.client.fsspec import Client
+    from datachain.client.local import FileClient
+
+    assert source_col and path_col and version_col and etag_col
+    is_local = Client.get_implementation(output) is FileClient
+    src = sqlalchemy.func.coalesce(subq.c[source_col], "")
+    pth = subq.c[path_col]
+    ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
+    etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
+
+    where = [pth.isnot(None), pth != ""]
+    if is_local:
+        where.append(~pth.contains("//"))
+
+    diff_obj = (
+        (sqlalchemy.func.min(src) != sqlalchemy.func.max(src))
+        | (sqlalchemy.func.min(ver) != sqlalchemy.func.max(ver))
+        | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
+    )
+    if placement == "fullpath":
+        dest_src = sqlalchemy.case((src.like("file://%"), ""), else_=src)
+        collision_stmt = (
+            sqlalchemy.select(sqlalchemy.func.min(src), pth)
+            .where(*where)
+            .group_by(dest_src, pth)
+            .having(diff_obj)
+            .limit(1)
+        )
+        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+            dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
+                placement
+            )
+            raise ValueError(
+                f"Multiple files map to the same destination path: '{dest}'"
+            )
+    else:
+        collision_stmt = (
+            sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
+        )
+        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+            dest = str(row[0]).lstrip("/")
+            raise ValueError(
+                f"Multiple files map to the same destination path: '{dest}'"
+            )

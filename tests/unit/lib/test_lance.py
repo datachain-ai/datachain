@@ -1499,3 +1499,32 @@ def test_read_lance_multi_table_rejects_dropped_writer_md5(tmp_dir, test_session
 
     with pytest.raises(ValueError, match=r"missing file\.md5"):
         dc.read_lance([t1, t2], session=test_session).to_values("file")
+
+
+def test_read_lance_multi_table_rejects_dropped_writer_is_deleted(
+    tmp_dir, test_session
+):
+    t1 = tmp_dir / "a_intact_del.lance"
+    t2 = tmp_dir / "b_altered_del.lance"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
+        session=test_session,
+    ).to_lance(t1)
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_lance(t2)
+    lance.dataset(t2).drop_columns(["file.is_deleted"])
+
+    with pytest.raises(ValueError, match=r"missing file\.is_deleted"):
+        dc.read_lance([t1, t2], session=test_session).to_values("file")
