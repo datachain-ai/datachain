@@ -3,7 +3,7 @@ import re
 import types
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Container, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import PurePosixPath
 from string import ascii_lowercase, ascii_uppercase
 from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin
@@ -39,30 +39,19 @@ class DataChainColumnError(DataChainParamsError):
         super().__init__(f"Error for column {col_name}: {msg}")
 
 
-# SQLite ignores ASCII case in identifiers but keeps other characters distinct.
-_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
-
-
-def assert_unique_export_columns(
-    paths: "Sequence[Sequence[str]]", delimiter: str, *, case_sensitive: bool = True
-) -> None:
-    seen: dict[str, tuple[str, str]] = {}
+def assert_unique_export_columns(paths: "Sequence[Sequence[str]]", delimiter: str):
+    seen: dict[str, str] = {}
     for path in paths:
         parts = [p for p in path if p]
         dotted = ".".join(parts)
         flat = delimiter.join(parts)
-        key = flat if case_sensitive else flat.translate(_ASCII_LOWER)
-        if key in seen:
-            other_flat, other = seen[key]
-            conflict = (
-                f"differs from '{other}' only by case"
-                if flat != other_flat
-                else f"maps to the same export column as '{other}'"
-            )
+        if flat in seen:
             raise DataChainColumnError(
-                dotted, f"{conflict}. Rename one of the columns."
+                dotted,
+                f"maps to the same export column as '{seen[flat]}'; "
+                "rename one of the columns",
             )
-        seen[key] = flat, dotted
+        seen[flat] = dotted
 
 
 def callable_name(obj: object) -> str:
@@ -113,10 +102,19 @@ def normalize_col_names(col_names: Sequence[str]) -> dict[str, str]:
     return new_col_names
 
 
-def unique_name(name: str, taken: Container[str]) -> str:
+_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def column_key(name: str) -> str:
+    """Compare identifiers as SQLite does, ignoring only ASCII case."""
+    return name.translate(_ASCII_LOWER)
+
+
+def unique_name(name: str, taken: Iterable[str]) -> str:
     """Return `name`, or the first `cN_name` that is not taken."""
+    used = {column_key(n) for n in taken}
     new_name, i = name, 0
-    while new_name in taken:
+    while column_key(new_name) in used:
         new_name, i = f"c{i}_{name}", i + 1
     return new_name
 

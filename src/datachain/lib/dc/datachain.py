@@ -118,6 +118,7 @@ from .utils import (
     _validate_merge_on,
     is_studio,
     resolve_columns,
+    validate_column_names,
 )
 
 logger = logging.getLogger("datachain")
@@ -551,6 +552,8 @@ class DataChain:
             settings = self._settings
         if signal_schema is None:
             signal_schema = copy.deepcopy(self.signals_schema)
+        else:
+            validate_column_names(signal_schema)
         if _sys is None:
             _sys = self._sys
         return type(self)(

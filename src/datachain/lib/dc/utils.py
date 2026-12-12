@@ -11,7 +11,7 @@ from datachain.error import DataChainSkipException
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
 from datachain.func import base
 from datachain.lib.data_model import DataModel, DataType
-from datachain.lib.utils import DataChainParamsError
+from datachain.lib.utils import DataChainColumnError, DataChainParamsError, column_key
 from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
 from datachain.utils import getenv_bool
 
@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from typing import Concatenate
 
     from typing_extensions import ParamSpec
+
+    from datachain.lib.signal_schema import SignalSchema
 
     from .datachain import DataChain
 
@@ -200,3 +202,31 @@ class Sys(DataModel):
 
     id: int
     rand: int
+
+
+_SYSTEM_COLUMNS = {
+    f"sys{DEFAULT_DELIMITER}{field}": f"sys.{field}" for field in Sys.model_fields
+}
+
+
+def validate_column_names(schema: "SignalSchema") -> None:
+    """Check the stored leaf names, including system columns added on save."""
+    seen: dict[str, str] = {}
+    for path, _, has_subtree, _ in schema.get_flat_tree():
+        if has_subtree:
+            continue
+        key = column_key(DEFAULT_DELIMITER.join(path))
+        name = ".".join(path)
+        if key in _SYSTEM_COLUMNS and name != _SYSTEM_COLUMNS[key]:
+            raise DataChainColumnError(
+                name, f"conflicts with reserved system column '{_SYSTEM_COLUMNS[key]}'."
+            )
+        if key in seen:
+            other = seen[key]
+            conflict = (
+                f"differs from '{other}' only by case"
+                if name != other and column_key(name) == column_key(other)
+                else f"maps to the same export column as '{other}'"
+            )
+            raise DataChainColumnError(name, f"{conflict}. Rename one of the columns.")
+        seen[key] = name

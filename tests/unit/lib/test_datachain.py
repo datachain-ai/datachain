@@ -4078,6 +4078,7 @@ def test_read_csv_with_source_column_into_column_keeps_its_name(tmp_dir, test_se
         ({"output": ["source", "n"]}, "source"),
         ({"output": {"source": str, "n": int}}, "source"),
         ({"column": "source"}, "source.a"),
+        ({"column": "SOURCE"}, "SOURCE.a"),
     ],
 )
 def test_read_csv_with_output_named_source_names_new_source_c0_source(

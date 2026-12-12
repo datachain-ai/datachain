@@ -82,6 +82,7 @@ from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
 from datachain.lib.utils import (
     DataChainColumnError,
     DataChainParamsError,
+    column_key,
     type_to_str,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, C, Column, ColumnExpr, ColumnMeta
@@ -160,20 +161,21 @@ class SetupError(SignalSchemaError):
 def merge_root_mapping(
     left_roots: Iterable[str], right_roots: Iterable[str], prefix: str
 ) -> dict[str, str]:
-    used = set(left_roots)
+    used = {column_key(root) for root in left_roots}
     roots = dict.fromkeys(right_roots)
+    reserved = {column_key(root) for root in roots}
     mapping = {}
     for root in roots:
         target = root
-        if root in used:
+        if column_key(root) in used:
             base = prefix if root in prefix else prefix + root
             target = base
             suffix = 0
-            while target in used or target in roots:
+            while column_key(target) in used or column_key(target) in reserved:
                 suffix += 1
                 target = f"{base}_{suffix}"
         mapping[root] = target
-        used.add(target)
+        used.add(column_key(target))
     return mapping
 
 

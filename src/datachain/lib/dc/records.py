@@ -7,14 +7,11 @@ import sqlalchemy
 from datachain.error import RowEncodeError
 from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
 from datachain.lib.data_model import DataType, is_chain_type, validate_chain_type
+from datachain.lib.dc.utils import validate_column_names
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import output_value_error
-from datachain.lib.utils import (
-    DataChainParamsError,
-    assert_unique_export_columns,
-)
+from datachain.lib.utils import DataChainParamsError
 from datachain.query import Session
-from datachain.query.schema import DEFAULT_DELIMITER
 
 if TYPE_CHECKING:
     from typing_extensions import ParamSpec
@@ -241,11 +238,7 @@ def read_records(
         to_insert = []
 
     signal_schema = SignalSchema(schema)
-    assert_unique_export_columns(
-        [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
-        DEFAULT_DELIMITER,
-        case_sensitive=False,
-    )
+    validate_column_names(signal_schema)
     flat: Iterable[dict] = to_insert
     if plan := _flatten_plan(signal_schema):
         flat = (_flatten_record(rec, plan, signal_schema) for rec in to_insert)

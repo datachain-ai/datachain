@@ -23,6 +23,7 @@ from typing_extensions import TypedDict
 from datachain import Column, DataModel, Sys, func
 from datachain.lib.convert.flatten import flatten
 from datachain.lib.data_model import is_mapping_annotation
+from datachain.lib.dc.utils import validate_column_names
 from datachain.lib.file import File, TextFile
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import (
@@ -1497,6 +1498,32 @@ def test_resolve_types_errors():
     for t, m in bogus_types_messages.items():
         with pytest.raises(ValueError, match=m):
             SignalSchema._resolve_type(t, {})
+
+
+@pytest.mark.parametrize("flat", ["a__b", "A__b"])
+def test_column_collision_reports_literal_and_nested_paths(flat):
+    class Nested(BaseModel):
+        b: int
+
+    schema = SignalSchema({"a": Nested, flat: int})
+    with pytest.raises(
+        DataChainColumnError, match=rf"{flat}.*same export column.*a\.b"
+    ):
+        validate_column_names(schema)
+
+
+def test_union_arm_columns_differing_only_by_case():
+    class Foo(BaseModel):
+        x: int
+
+    class FOO(BaseModel):
+        x: int
+
+    schema = SignalSchema({"value": Foo | FOO})
+    with pytest.raises(DataChainColumnError, match="only by case") as exc:
+        validate_column_names(schema)
+    assert "value.Foo.x" in str(exc.value)
+    assert "value.FOO.x" in str(exc.value)
 
 
 def test_db_signals():
