@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import pickle
+import random
 import subprocess
 import threading
 import time
@@ -38,6 +39,8 @@ from datachain.client.azure import (
 )
 from datachain.lib.file import File, FileRow
 from datachain.lib.storage_config import client_configs
+from datachain.utils import TIME_ZERO
+from tests.utils import listing_pages
 
 _FAKE_SAS = "https://account.blob.core.windows.net/mycontainer/blob.txt?sv=x&sig=y"
 _VER = "ver-abc-123"
@@ -1977,3 +1980,249 @@ def test_account_host_allowed_when_connection_string_overrides_on_old_adlfs(
         connection_string=conn_str,
     )
     assert not fs.anon
+
+
+def _version_blob(name, second, current):
+    flag = "<IsCurrentVersion>true</IsCurrentVersion>" if current else ""
+    return (
+        f"<Blob><Name>{name}</Name>"
+        f"<VersionId>2026-10-01T00:00:0{second}.0000000Z</VersionId>{flag}"
+        "<Properties><Last-Modified>Thu, 01 Oct 2026 00:00:00 GMT</Last-Modified>"
+        "<Etag>0x8DC</Etag><Content-Length>1</Content-Length></Properties></Blob>"
+    )
+
+
+def _listed_versions(pages):
+    class Pages:
+        def __init__(self, at):
+            self.at = at
+            self.continuation_token = str(at + 1) if at + 1 < len(pages) else None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            blobs = "".join(pages[self.at])
+            self._response = fromstring(  # noqa: S314
+                f"<EnumerationResults><Blobs>{blobs}</Blobs></EnumerationResults>"
+            )
+            return self._response
+
+    container = MagicMock()
+    container.__aenter__ = AsyncMock(return_value=container)
+    container.__aexit__ = AsyncMock(return_value=False)
+    container.list_blob_names.return_value.by_page.side_effect = (
+        lambda continuation_token=None: Pages(int(continuation_token or 0))
+    )
+    client = AzureClient("mycontainer", {}, MagicMock())
+    client._fs = MagicMock(version_aware=True)
+    client._fs.service_client.get_container_client.return_value = container
+
+    return [r for page in sync(get_loop(), listing_pages, client) for r in page.rows]
+
+
+def test_rows_for_deleted_objects_for_keys_without_a_current_version():
+    pages = [
+        [_version_blob("a", 1, False), _version_blob("a", 2, False)],
+        [_version_blob("a", 3, False), _version_blob("b", 1, True)],
+        [
+            _version_blob("c", 1, False),
+            _version_blob("c", 2, True),
+            _version_blob("d", 1, False),
+        ],
+    ]
+
+    rows = _listed_versions(pages)
+    deleted = [(r.path, r.version, r.last_modified) for r in rows if r.is_deleted]
+
+    assert sorted(r.path for r in rows if not r.is_deleted) == list("aaabccd")
+    assert deleted == [
+        ("a", "deleted:2026-10-01T00:00:03.0000000Z", TIME_ZERO),
+        ("d", "deleted:2026-10-01T00:00:01.0000000Z", TIME_ZERO),
+    ]
+    assert all(
+        (r.size, r.etag, r.is_latest) == (0, "", False) for r in rows if r.is_deleted
+    )
+
+
+def test_an_empty_page_keeps_a_key_open():
+    pages = [[_version_blob("a", 1, False)], [], [_version_blob("a", 2, True)]]
+
+    rows = _listed_versions(pages)
+
+    assert [(r.path, r.is_deleted) for r in rows] == [("a", False), ("a", False)]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_rows_for_deleted_objects_survive_ranges_that_split_in_flight(seed, mocker):
+    mocker.patch("datachain.client.ranges.LIST_WORKERS", 8)
+    mocker.patch("datachain.client.ranges.YOUNG_PAGES", 1)
+    rng = random.Random(seed)  # noqa: S311
+    names = sorted(
+        {"".join(rng.choices("ab0123", k=rng.randint(1, 5))) for _ in range(150)}
+    )
+    blobs, versions, deletes, at = [], [], [], 0
+    for name in names:
+        live = rng.random() < 0.6
+        count = rng.choice([1, 1, 2, 4, 9])
+        for i in range(count):
+            at += 1
+            version = f"2026-10-01T00:00:00.{at:07}Z"
+            current = live and i == count - 1
+            flag = "<IsCurrentVersion>true</IsCurrentVersion>" if current else ""
+            blobs.append(
+                (
+                    name,
+                    (
+                        f"<Blob><Name>{name}</Name><VersionId>{version}</VersionId>"
+                        f"{flag}<Properties><Last-Modified>Thu, 01 Oct 2026"
+                        " 00:00:00 GMT</Last-Modified><Content-Length>1"
+                        "</Content-Length></Properties></Blob>"
+                    ),
+                )
+            )
+            versions.append((name, version))
+        if not live:
+            deletes.append((name, f"deleted:{version}"))
+
+    class Pages:
+        """Tokens are positions in the container, as on Azure."""
+
+        def __init__(self, start_from, page_size, token):
+            self.page_size = page_size
+            self.at = int(token) if token else sum(n < start_from for n, _ in blobs)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(rng.random() / 200)
+            end = self.at + self.page_size
+            self.continuation_token = str(end) if end < len(blobs) else None
+            self._response = fromstring(  # noqa: S314
+                "<EnumerationResults><Blobs>"
+                f"{''.join(b for _, b in blobs[self.at : end])}"
+                "</Blobs></EnumerationResults>"
+            )
+            return self._response
+
+    def list_blob_names(*, results_per_page, start_from="", **_):
+        lister = MagicMock()
+        lister.by_page.side_effect = lambda continuation_token=None: Pages(
+            start_from, results_per_page, continuation_token
+        )
+        return lister
+
+    container = MagicMock()
+    container.__aenter__ = AsyncMock(return_value=container)
+    container.__aexit__ = AsyncMock(return_value=False)
+    container.list_blob_names.side_effect = list_blob_names
+    client = AzureClient("mycontainer", {}, MagicMock())
+    client._fs = MagicMock(version_aware=True)
+    client._fs.service_client.get_container_client.return_value = container
+    client.LIST_PAGE_SIZE = 4
+
+    async def listed():
+        return [r async for page in client.scandir("") for r in page]
+
+    rows = sync(get_loop(), listed)
+
+    assert sorted((r.path, r.version) for r in rows if not r.is_deleted) == versions
+    assert sorted((r.path, r.version) for r in rows if r.is_deleted) == deletes
+
+
+def test_azure_deleted_rows_via_list_and_read_storage(test_session, monkeypatch):
+    import datachain as dc
+    from datachain.lib.file import FileError
+
+    pages = [
+        [
+            _version_blob("dir/live.txt", 1, False),
+            _version_blob("dir/live.txt", 2, True),
+            _version_blob("dir/gone.txt", 1, False),
+            _version_blob("dir/gone.txt", 2, False),
+        ]
+    ]
+
+    class Pages:
+        def __init__(self, at):
+            self.at = at
+            self.continuation_token = None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            blobs = "".join(pages[self.at])
+            self._response = fromstring(  # noqa: S314
+                f"<EnumerationResults><Blobs>{blobs}</Blobs></EnumerationResults>"
+            )
+            return self._response
+
+    container = MagicMock()
+    container.__aenter__ = AsyncMock(return_value=container)
+    container.__aexit__ = AsyncMock(return_value=False)
+    container.list_blob_names.return_value.by_page.side_effect = (
+        lambda continuation_token=None: Pages(0)
+    )
+    fake_fs = MagicMock(version_aware=True)
+    fake_fs.service_client.get_container_client.return_value = container
+    monkeypatch.setattr(
+        AzureClient, "create_fs", classmethod(lambda cls, **kw: fake_fs)
+    )
+
+    listing = dc.list_storage(
+        "az://mycontainer/dir/",
+        versions="all",
+        anon=True,
+        session=test_session,
+        client_config={"account_name": "acct"},
+    )
+    rows = listing.to_list()
+    assert sorted((r.path, r.version, r.is_deleted, r.last_modified) for r in rows) == [
+        (
+            "dir/gone.txt",
+            "2026-10-01T00:00:01.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+        (
+            "dir/gone.txt",
+            "2026-10-01T00:00:02.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+        (
+            "dir/gone.txt",
+            "deleted:2026-10-01T00:00:02.0000000Z",
+            True,
+            TIME_ZERO,
+        ),
+        (
+            "dir/live.txt",
+            "2026-10-01T00:00:01.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+        (
+            "dir/live.txt",
+            "2026-10-01T00:00:02.0000000Z",
+            False,
+            datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        ),
+    ]
+
+    chain = dc.read_storage(
+        "az://mycontainer/dir/",
+        versions="all",
+        anon=True,
+        session=test_session,
+        client_config={"account_name": "acct"},
+    )
+    (deleted_file,) = chain.filter(dc.C("file.is_deleted")).to_values("file")
+    assert deleted_file.path == "dir/gone.txt"
+    assert deleted_file.version == "deleted:2026-10-01T00:00:02.0000000Z"
+    assert deleted_file.last_modified == TIME_ZERO
+    assert deleted_file.size == 0
+    with pytest.raises(FileError, match="object was deleted"):
+        deleted_file.read_bytes()

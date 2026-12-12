@@ -179,6 +179,7 @@ def pyarrow_fs(
     format,
     parts: tuple[int, list[tuple[int, bytes]]] | None = None,
 ):
+    file._raise_if_deleted()
     client = file._catalog.get_client(file.source)  # type: ignore[union-attr]
     if isinstance(client.fs, LocalFileSystem):
         client.check_unchanged(file)
@@ -573,6 +574,23 @@ def _flat_fields(
             yield f.with_name(prefix + f.name).with_nullable(nullable or f.nullable)
 
 
+def _serialized_custom_types(schema: pa.Schema | None) -> dict[str, Any]:
+    if not _written_by_datachain(schema):
+        return {}
+    raw = json.loads(schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    custom_types = raw.get("_custom_types")
+    return custom_types if isinstance(custom_types, dict) else {}
+
+
+def _writer_lacked_field(custom_types: dict[str, Any], owner: type, field: str) -> bool:
+    entry = custom_types.get(ModelStore.get_name(owner))
+    if not isinstance(entry, dict):
+        return True
+    raw_fields = entry.get("fields")
+    fields = raw_fields if isinstance(raw_fields, dict) else entry
+    return field not in fields
+
+
 def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
     schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
     flat = pa.schema(
@@ -587,9 +605,23 @@ def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
     if (signal_schema := _get_datachain_schema(schema)) is not None:
         # a table changed since DataChain wrote it keeps the old metadata
         written = export_schema(signal_schema)
-        if not dc_read and [(f.name, f.type) for f in flat] != [
-            (f.name, f.type) for f in written
-        ]:
+        present = {f.name for f in flat}
+        custom_types = _serialized_custom_types(schema)
+        added = {
+            ".".join(info.path)
+            for info in signal_schema.added_file_columns()
+            if _writer_lacked_field(custom_types, info.owner, info.field)
+            and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
+        }
+        expected = [
+            (f.name, f.type)
+            for f in written
+            if f.name in present or f.name not in added
+        ]
+        if not dc_read and (
+            len(flat) != len(expected)
+            or {f.name: f.type for f in flat} != dict(expected)
+        ):
             meta = {
                 k: v
                 for k, v in (schema.metadata or {}).items()
@@ -1405,7 +1437,8 @@ class ArrowGenerator(Generator):
 
     def _parquet_columns(self, file: File) -> list[str] | None:
         if (
-            not self.prefetch_max_size
+            file._is_deleted_object()
+            or not self.prefetch_max_size
             or not is_parquet(self.kwargs.get("format"))
             or self.datachain_read
             or file._caching_enabled
@@ -1486,6 +1519,7 @@ class ArrowGenerator(Generator):
         with self._parts_lock:
             _, reserved, parts = self._parts.pop(id(file), (None, 0, None))
         try:
+            file._raise_if_deleted()
             if file._caching_enabled and not lance_fragment:
                 file.ensure_cached()
             if parts is None and (columns := self._parquet_columns(file)):
@@ -1532,6 +1566,12 @@ class ArrowGenerator(Generator):
     ):
         if self.datachain_read:
             _check_type_tags(file, ds.schema)
+            _check_dropped_writer_fields(
+                file,
+                ds._physical_schema
+                if isinstance(ds, (_LanceDataset, _LanceTableDataset))
+                else ds.schema,
+            )
 
         use_datachain_schema = _written_by_datachain(ds.schema)
         if self.written_by_datachain not in (None, use_datachain_schema):
@@ -1687,16 +1727,38 @@ class ArrowGenerator(Generator):
         model, schema = self.output_schema, ds.schema
         paths = self.columns or list(model.model_fields)
         parents: dict[str, ParentTag] = {}
-        if self.columns is not None and (
-            signal_schema := _get_datachain_schema(schema)
-        ):
+        signal_schema = _get_datachain_schema(schema)
+        if self.columns is not None and signal_schema:
             parents = _parent_tags(signal_schema, schema.names, paths)
         names = [
             ".".join(column)
             for info, path in zip(model.model_fields.values(), paths, strict=True)
             for column in iter_field_columns(info.annotation, (path,))
         ]
-        wanted = {*names, *(tag for tag, _, _ in parents.values())}
+        added_defaults: dict[str, tuple[Any, ParentTag | None]] = {}
+        if signal_schema:
+            present = set(schema.names)
+            wanted_names = set(names)
+            custom_types = _serialized_custom_types(schema)
+            for info in signal_schema.added_file_columns():
+                col = ".".join(info.path)
+                if col in present or col not in wanted_names:
+                    continue
+                if not _writer_lacked_field(custom_types, info.owner, info.field):
+                    continue
+                parent_prefix = ".".join(info.path[:-1]) + "."
+                if not any(c.startswith(parent_prefix) for c in present):
+                    continue
+                parent_tag: ParentTag | None = None
+                if info.tagged_parent is not None:
+                    p_parts, layout, arm = info.tagged_parent
+                    parent_tag = (f"{'.'.join(p_parts)}.{TYPE_TAG_FIELD}", layout, arm)
+                added_defaults[col] = (File._ADDED_COLUMNS[info.field], parent_tag)
+        wanted = {
+            *names,
+            *(tag for tag, _, _ in parents.values()),
+            *(tag[0] for _, tag in added_defaults.values() if tag is not None),
+        }
         kw["columns"] = [c for c in schema.names if c in wanted]
         json_cols = json_columns(schema) or json_columns(self.input_schema)
         for start, batch in self._batches(ds, kw):
@@ -1710,6 +1772,15 @@ class ArrowGenerator(Generator):
                 values[f"{path}.{TYPE_TAG_FIELD}"] = [
                     t if arm_for_tag(layout, t) is arm else None for t in values[tag]
                 ]
+            for col, (default, parent_tag) in added_defaults.items():
+                if parent_tag is None:
+                    values[col] = [default] * batch.num_rows
+                else:
+                    tag, layout, arm = parent_tag
+                    values[col] = [
+                        default if arm_for_tag(layout, t) is arm else None
+                        for t in values[tag]
+                    ]
             absent = [ABSENT] * batch.num_rows
             # An output with no fields still takes one object per row.
             columns = [values.get(n, absent) for n in names] or [absent]
@@ -1796,6 +1867,7 @@ def _file_dataset(
     parts: tuple[int, list[tuple[int, bytes]]] | None = None,
     metadata_only: bool = False,
 ) -> Dataset | _LanceDataset:
+    file._raise_if_deleted()
     if is_lance(kwargs.get("format")):
         return _LanceDataset(
             file, schema, datachain_read=datachain_read, metadata_only=metadata_only
@@ -1895,6 +1967,7 @@ def file_schemas(chain: "DataChain", **kwargs) -> list[pa.Schema]:
         with safe_closing(_file_dataset(file, kwargs, metadata_only=True)) as ds:
             schema = ds.schema
         _check_type_tags(file, schema)
+        _check_dropped_writer_fields(file, schema)
         return schema
 
     # one remote footer read per file
@@ -2434,6 +2507,28 @@ def _check_type_tags(file: File, schema: pa.Schema) -> None:
                 f"'{file.path}' has no {tag}, as it was written before union "
                 "types. Export it again to read it."
             )
+
+
+def _check_dropped_writer_fields(file: File, schema: pa.Schema) -> None:
+    """Raise when a file's writer metadata advertised an added ``File`` field
+    that is missing from the file's physical columns."""
+    if (signal_schema := _get_datachain_schema(schema)) is None:
+        return
+    present = set(schema.names)
+    custom_types = _serialized_custom_types(schema)
+    dropped = [
+        col
+        for info in signal_schema.added_file_columns()
+        if (col := ".".join(info.path)) not in present
+        and not _writer_lacked_field(custom_types, info.owner, info.field)
+        and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
+    ]
+    if dropped:
+        cols = ", ".join(dropped)
+        raise ValueError(
+            f"'{file.path}' is missing {cols} advertised in its DataChain "
+            "schema metadata; export or drop the stale metadata to read it."
+        )
 
 
 def _build_model(model: type["BaseModel"], values: dict[str, Any]) -> "BaseModel":

@@ -346,7 +346,7 @@ def arm_for_tag(layout: "UnionLayout", tag: Any) -> Any:
     for arm in layout.arms:
         if arm_selector(arm) == tag:
             return arm
-    if tag is None:
+    if tag is None or (tag == "" and layout.has_none):
         return None
     if not isinstance(tag, str):
         return _arm_for_index_tag(layout, tag)
