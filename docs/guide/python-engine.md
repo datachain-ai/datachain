@@ -65,7 +65,7 @@ Like `flat_map()`, expands one record into multiple records, but **replaces** th
 ```python
 chain = (
     dc.read_storage("s3://bucket/videos/", type="video")
-    .gen(frame=lambda file: file.get_frames(step=30))
+    .gen(frame=lambda file: file.get_frames(step=30), output=dc.VideoFrame)
     .save("video_frames")
 )
 ```
