@@ -389,6 +389,50 @@ def test_azure_bucket_status_step2_http_500_reraises(
 
 
 @patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_strips_query_from_account_host(mock_blob_svc, monkeypatch):
+    _clear_azure_env(monkeypatch)
+    assert AzureClient.bucket_status(
+        "c",
+        account_name="pubacct",
+        account_host="pubacct.blob.core.windows.net?sv=1&sig=secret",
+    ) == BucketStatus(True, "anonymous")
+    mock_blob_svc.assert_called_once_with(
+        account_url="https://pubacct.blob.core.windows.net"
+    )
+
+
+@pytest.mark.parametrize(
+    "conn_str",
+    [
+        "BlobEndpoint=https://acct.blob.core.windows.net",
+        "BlobEndpoint=https://acct.blob.core.windows.net?foo=bar",
+    ],
+    ids=["bare-endpoint", "non-sas-query"],
+)
+@patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_endpoint_only_ignores_unused_env_key(
+    mock_blob_svc, monkeypatch, conn_str
+):
+    _clear_azure_env(monkeypatch)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "a2V5")
+
+    unsigned_fs = MagicMock(
+        credential=None,
+        account_key="a2V5",
+        sas_token=None,
+        connection_string=conn_str,
+    )
+    unsigned_fs.service_client.credential = None
+    unsigned_fs.service_client.url = "https://acct.blob.core.windows.net"
+    unsigned_fs._info = AsyncMock(return_value={})
+    with patch.object(AzureClient, "create_fs", return_value=unsigned_fs):
+        assert AzureClient.bucket_status(
+            "c", connection_string=conn_str, anon=False
+        ) == BucketStatus(True, "anonymous")
+    mock_blob_svc.assert_not_called()
+
+
+@patch("datachain.client.azure.BlobServiceClient")
 @patch.object(AzureClient, "FS_CLASS")
 def test_azure_bucket_status_public_access_not_permitted_falls_through(
     mock_fs_cls, mock_blob_svc, monkeypatch

@@ -1782,3 +1782,198 @@ def test_retained_explicit_anon_client_never_reevaluates(no_azure_env, mocker):
     assert asyncio.run(client._get_fs()) is first
     assert client.fs is first
     probe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (500, b'{"error":"server_error","error_description":"IMDS internal error"}'),
+        (429, b'{"error":"too_many_requests","error_description":"throttled"}'),
+    ],
+    ids=["imds-500", "imds-429"],
+)
+def test_real_imds_reachable_500_or_429_fails_fast_without_caching(
+    no_azure_env, mocker, status, body
+):
+    from azure.core.pipeline.transport import RequestsTransport
+
+    from datachain.client import azure as azure_mod
+
+    probe_reply = _make_imds_response(
+        400, b'{"error":"invalid_request"}', "application/json"
+    )
+    err_reply = _make_imds_response(status, body, "application/json")
+    mocker.patch.object(RequestsTransport, "send", side_effect=[probe_reply, err_reply])
+    with pytest.raises(ClientAuthenticationError, match="Token request error"):
+        AzureClient.create_fs(account_name="private", **_ONLY_MI_KWARGS)
+    assert azure_mod._CREDENTIAL_CHECKS == {}
+
+
+def test_real_dac_auth_denial_takes_precedence_over_earlier_cli_timeout(
+    no_azure_env, mocker
+):
+    from datachain.client import azure as azure_mod
+
+    now = mocker.patch("datachain.client.azure.time.monotonic", return_value=0.0)
+
+    def fake_which(name):
+        return f"/usr/bin/{name}" if name in ("az", "azd") else None
+
+    mode = "absent"
+
+    def fake_check_output(args, **kwargs):
+        exe = os.path.basename(args[0])
+        if mode == "absent":
+            if exe == "az":
+                raise subprocess.CalledProcessError(
+                    1, args, stderr="ERROR: Please run 'az login' to setup account."
+                )
+            raise subprocess.CalledProcessError(
+                1, args, stderr="not logged in, run `azd auth login` to login"
+            )
+        if exe == "az":
+            raise subprocess.TimeoutExpired("az", 10)
+        raise subprocess.CalledProcessError(
+            1, args, stderr="ERROR: AADSTS53003: Blocked by Conditional Access."
+        )
+
+    mocker.patch("shutil.which", side_effect=fake_which)
+    mocker.patch("subprocess.check_output", side_effect=fake_check_output)
+    opts = {
+        "exclude_environment_credential": True,
+        "exclude_workload_identity_credential": True,
+        "exclude_managed_identity_credential": True,
+        "exclude_shared_token_cache_credential": True,
+        "exclude_visual_studio_code_credential": True,
+        "exclude_powershell_credential": True,
+        "exclude_broker_credential": True,
+    }
+
+    # Fresh probe: az timeout + azd AADSTS53003 raises ClientAuthenticationError.
+    mode = "timeout_then_denial"
+    with pytest.raises(ClientAuthenticationError, match="AADSTS53003"):
+        AzureClient.create_fs(account_name="priv", **opts)
+    assert azure_mod._CREDENTIAL_CHECKS == {}
+
+    # Expired negative-cache refresh: must NOT renew negative cache on azd denial.
+    mode = "absent"
+    assert AzureClient.create_fs(account_name="pub", **opts).anon
+    mode = "timeout_then_denial"
+    now.return_value = 61.0
+    with pytest.raises(ClientAuthenticationError, match="AADSTS53003"):
+        AzureClient.create_fs(account_name="pub2", **opts)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync-fs", "async-get-fs"])
+def test_retained_auto_anon_client_preserves_fs_on_reeval_failure(
+    no_azure_env, mocker, caplog, use_async
+):
+    now = mocker.patch("datachain.client.azure.time.monotonic", return_value=0.0)
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate",
+        side_effect=[True, ClientAuthenticationError("transient denial")],
+    )
+    client = AzureClient("mycontainer", {"account_name": "keepanon"}, None)
+    first = asyncio.run(client._get_fs()) if use_async else client.fs
+    assert first.anon
+
+    # Expired deadline: sync metadata helpers must not trigger re-evaluation.
+    now.return_value = 61.0
+    assert client._is_version_aware() is True
+    assert client.rel_path("mycontainer/a.txt") == "a.txt"
+    assert probe.call_count == 1
+
+    # Re-evaluation via fs / _get_fs keeps existing anon fs and advances deadline.
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        kept = asyncio.run(client._get_fs()) if use_async else client.fs
+    assert kept is first
+    assert probe.call_count == 2
+    assert "keeping anonymous mode" in caplog.text
+
+    now.return_value = 70.0
+    assert (asyncio.run(client._get_fs()) if use_async else client.fs) is first
+    assert probe.call_count == 2
+
+
+def test_pickled_auto_anon_client_drops_host_clock_deadline(no_azure_env, mocker):
+    now = mocker.patch("datachain.client.azure.time.monotonic", return_value=1000000.0)
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate", side_effect=[True, False]
+    )
+    client = AzureClient("mycontainer", {"account_name": "clockshift"}, None)
+    assert client.fs.anon
+    raw = pickle.dumps(client)
+
+    # Restored on another host whose monotonic clock is much smaller, with fresh cache.
+    from datachain.client import azure as azure_mod
+
+    azure_mod._CREDENTIAL_CHECKS.clear()
+    now.return_value = 1000.0
+    restored = pickle.loads(raw)  # noqa: S301
+    assert restored._fs is None
+    assert restored._fs_auto_anon_retry_at is None
+    assert not restored.fs.anon
+    assert probe.call_count == 2
+
+
+def test_failing_warning_log_handler_does_not_strand_waiters(no_azure_env, mocker):
+    started, release = threading.Event(), threading.Event()
+
+    def slow_probe(_credential):
+        started.set()
+        assert release.wait(5)
+        return True
+
+    mocker.patch("datachain.client.azure._cannot_authenticate", side_effect=slow_probe)
+    mocker.patch(
+        "datachain.client.azure.logger.warning",
+        side_effect=RuntimeError("log handler boom"),
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(AzureClient.create_fs, account_name="a")
+        assert started.wait(5)
+        waiter = pool.submit(AzureClient.create_fs, account_name="b")
+        time.sleep(0.05)
+        release.set()
+        with pytest.raises(RuntimeError, match="log handler boom"):
+            owner.result(timeout=5)
+        assert waiter.result(timeout=5).anon
+
+
+def test_parse_connection_string_fallback_on_import_error(mocker):
+    import builtins
+
+    from datachain.client.azure import _parse_connection_string
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "azure.storage.blob._shared.base_client":
+            raise ImportError("moved")
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=fake_import)
+    url, has_creds = _parse_connection_string(
+        "DefaultEndpointsProtocol=http;AccountName=acct;AccountKey=a2V5"
+    )
+    assert url == "https://acct.blob.core.windows.net"
+    assert has_creds is True
+    url2, has_creds2 = _parse_connection_string(
+        "BlobEndpoint=https://acct.blob.core.windows.net?foo=bar"
+    )
+    assert url2 == "https://acct.blob.core.windows.net"
+    assert has_creds2 is False
+
+
+def test_account_host_allowed_when_connection_string_overrides_on_old_adlfs(
+    no_azure_env, mocker
+):
+    mocker.patch("datachain.client.azure._ADLFS_SUPPORTS_ACCOUNT_HOST", False)
+    conn_str = "BlobEndpoint=https://acct.blob.core.windows.net;AccountKey=a2V5;"
+    fs = AzureClient.create_fs(
+        account_name="acct",
+        account_host="ignored.example.test",
+        connection_string=conn_str,
+    )
+    assert not fs.anon
