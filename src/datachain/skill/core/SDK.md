@@ -4,7 +4,7 @@ Apply every rule below when generating DataChain Python code.
 
 ## Pre-Generation Checklist
 
-- [ ] **Every UDF has a known output type.** Functions passed to `.map()`, `.batch_map()`, `.gen()`, or `.agg()` must have their return type resolved. See §2 Rule 2 — the #1 runtime error.
+- [ ] **Every UDF has a known output type.** Functions passed to `.map()`, `.batch_map()`, `.flat_map()`, `.fill_map()`, `.gen()`, or `.agg()` must have their return type resolved (or use bound specs like `dc.llm.*`, `dc.evals.judge`, `dc.checks.*`). See §2 Rule 2 — the #1 runtime error.
 - [ ] **Use resolvable type annotations.** Postponed annotations resolve in the function's module; define model types at module level. Use explicit `output=` when a batched return type cannot be resolved.
 - [ ] **Heavy-init resources load via `.setup()`**, not module-level lazy globals:
   ```python
@@ -46,9 +46,9 @@ saved.to_csv("similar_results.csv")
 
 **What to save — the UDF rule:**
 
-- **Any chain that runs a UDF (`.map()`, `.batch_map()`, `.gen()`, `.agg()`)** must be saved with `.save("name")`. UDFs embody domain logic and produce structured output worth preserving.
+- **Any chain that runs a UDF (`.map()`, `.batch_map()`, `.flat_map()`, `.fill_map()`, `.gen()`, `.agg()`)** must be saved with `.save("name")`. UDFs embody domain logic and produce structured output worth preserving.
 - **Final pipeline results.** Rankings, filtered cohorts, evaluation outputs, aggregations that later steps read — always `.save("name")`.
-- **Chains with no UDFs** (`read_storage` + `filter`/`mutate`/`select` only) may remain transient — cheap to recompute, easy to read from the code.
+- **Chains with no UDFs** (`read_storage` + `filter`/`mutate`/`select`/`unnest`/`group_runs`/`pair_by` only) may remain transient — cheap to recompute, easy to read from the code.
 
 **Prompt-trigger keywords for `.save()`.** When the user's task description contains "make available for downstream queries", "compute per-X aggregates", "build / extract / produce X", "store / persist / materialize / save", "process and save" — call `.save("name")` and print a short summary (name + row count or a few stats), not the full result set.
 
@@ -129,9 +129,9 @@ embeddings = (
 
 ### Row shape — grain and provenance
 
-**Grain: one row per unit the operation emits.** Object detection emits one detection per box → one row per detection; segmentation → one row per segment; LLM extraction → one row per response; header parsing → one row per file. At the operation's own grain every downstream question is one `.filter()` / `.group_by()`. At a coarser grain the answer sits inside `list[list[T]]` at the root, and every query needs a `.gen()` to fan it out first.
+**Grain: one row per unit the operation emits.** Object detection emits one detection per box → one row per detection; segmentation → one row per segment; LLM extraction → one row per response; header parsing → one row per file. At the operation's own grain every downstream question is one `.filter()` / `.group_by()`. At a coarser grain the answer sits inside `list[list[T]]` at the root, and every query needs `.unnest()` or `.flat_map()` / `.gen()` to fan it out first.
 
-Aggregating up from a fine grain costs one `.group_by()`; fanning down from a coarse one costs a `.gen()` per query, forever. The trap is matching the row to the first noun in the question ("find VIDEOS with people" → one row per video) and discovering at query time that the filter target (`label == "person"`) is nested two lists deep.
+Aggregating up from a fine grain costs one `.group_by()`; fanning down from a coarse one costs `.unnest()` / `.flat_map()` per query, forever. The trap is matching the row to the first noun in the question ("find VIDEOS with people" → one row per video) and discovering at query time that the filter target (`label == "person"`) is nested two lists deep.
 
 ```python
 # ✗ per-video rows — no filter reaches `label`.
@@ -157,7 +157,7 @@ A coarser grain is right when the operation itself emits one unit per file (one 
 def detect_per_frame(file: dc.VideoFile, model) -> Iterator[Detection]:
     for frame in file.get_frames(step=...):
         for box in model(frame.get_np()).boxes:
-            yield Detection(source=file, frame_idx=..., ...)  # pass the source through
+            yield Detection(source=file, frame_idx=..., timestamp=..., label=..., confidence=..., bbox=...)  # pass the source through
 ```
 
 When the user needs a plain string path, keep the typed file and add the string as a second column.
@@ -206,9 +206,10 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
              .map(emb=encode_image)
              .save("my_bucket_emb"))
 
-2. EVERY UDF MUST HAVE A KNOWN OUTPUT TYPE. A UDF passed to map/batch_map/gen/agg without
+2. EVERY UDF MUST HAVE A KNOWN OUTPUT TYPE. A UDF passed to map/batch_map/flat_map/fill_map/gen/agg without
    a resolved return type defaults to str and crashes at runtime for any non-str
    value. This is the #1 source of production errors — enforce strictly.
+   (Bound specs — `dc.llm.*`, `dc.evals.judge()`, `dc.checks.*` — carry their own output types and input bindings; do not pass `params=` with them.)
 
    Three ways to specify the output type, in priority order:
 
@@ -235,22 +236,22 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
    columns (e.g., nested fields like "file.path"). Prefer matching function parameter
    names to column names when possible.
 
-   `.gen()` needs an explicit `-> Iterator[T]` — not a bare return, not `Iterator`,
-   not `Iterator[Any]`; a missing annotation collapses the saved schema to str over
-   every row. `T` is a primitive or a Pydantic model declared at module level, never
-   nested inside the function or imported lazily.
+   `.flat_map()` and `.gen()` need an explicit `-> Iterator[T]` — not a bare return,
+   not `Iterator`, not `Iterator[Any]`; a missing annotation collapses the saved schema
+   to str over every row. `T` is a primitive or a Pydantic model declared at module
+   level, never nested inside the function or imported lazily.
 
 3. AVOID FILE OBJECT WHEN CONTENT NOT NEEDED: Passing a File object to a UDF
     downloads the full content, even if the UDF only reads metadata. This applies
     to File and ALL its subclasses.
     - Use params= to bind UDF args to nested columns like "file.path", "file.size".
-    - For pure SQL path ops: use mutate() with func.path.* (no Python needed).
+    - For pure query-engine path ops: use mutate() with func.path.* (no Python needed).
     - Pass File object ONLY when you need file content (.read(), .open(), etc.).
     ✓ chain.map(category=classify, params=["file.path"])     # no download
-    ✓ chain.mutate(stem=dc.func.path.file_stem(dc.C("file.path")))   # pure SQL
+    ✓ chain.mutate(stem=dc.func.path.file_stem(dc.C("file.path")))   # query-engine op
     ✗ chain.map(category=lambda file: file.path.split("/")[-2])  # downloads entire file
 
-4. COLUMN NAMING: keyword in map/batch_map/gen/agg = new column name.
+4. COLUMN NAMING: keyword in map/batch_map/flat_map/fill_map/gen/agg = new column name.
    chain.map(embedding=fn)  → column is named "embedding"
 
 5. INPUT PARAM: The file column is always named "file" regardless of modality.
@@ -295,7 +296,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     ✓ dc.read_dataset("name")
     ✗ DataChain.from_csv("s3://data.csv")        ← AttributeError
     `from datachain import DataChain` is itself a smell — never write it.
-    Never assign to the name `dc`: `dc = DataChain.from_dataset("x")` shadows
+    Never assign to the name `dc` (`dc = ...`): it shadows
     the package and breaks every subsequent `dc.read_*`, `dc.C`, `dc.func.*`.
 
 11. GLOB IN PATH: When filtering by extension or name pattern, put the glob
@@ -315,13 +316,13 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     Each produces one output signal and needs a return annotation. A function can
     read a sibling function's output by matching its parameter name. Do not combine
     multiple named functions with params= or output=; bind columns by parameter
-    name. gen() and agg() accept one function per call. Prefer a Pydantic model
-    for related fields produced by one function.
+    name. flat_map(), gen(), and agg() accept one function per call. Prefer a
+    Pydantic model for related fields produced by one function.
     ✓ chain.map(stem=get_stem, category=classify)
     ✓ chain.batch_map(embedding=encode_batch, label=classify_batch, batch=32)
 
 14. NO TUPLE RETURNS, NO DICT RETURNS: Always prefer Pydantic BaseModel classes to tuple
-    or dict in map/batch_map/gen/agg functions until user directly asks for tuple.
+    or dict in map/batch_map/flat_map/fill_map/gen/agg functions until user directly asks for tuple.
     ✓ def fn(file: dc.File) -> MyModel: ...   # named fields via BaseModel
     ✓ def fn(file: dc.File) -> int: ...       # single scalar
     ✗ def fn(file: dc.File) -> tuple[int, int]: ...  # → col_0, col_1
@@ -340,7 +341,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     ✗ def get_dims(file: dc.ImageFile) -> tuple[int, int]: ...
       chain.map(dims=get_dims, output={"width": int, "height": int})  # ← anti-pattern
 
-    **Scope.** This rule covers UDFs passed to `.map()`, `.batch_map()`, `.gen()`, `.agg()` — their
+    **Scope.** This rule covers UDFs passed to `.map()`, `.batch_map()`, `.flat_map()`, `.fill_map()`, `.gen()`, `.agg()` — their
     return values become chain signals (columns). Tuple returns force auto-generated
     names (`col_0`, `col_1`) that downstream `.merge()` / `.select_except()` can't
     address. The rule does NOT apply to:
@@ -350,8 +351,8 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
         when the loader produces multiple distinct resources.
 
 15. MERGE NOT DICTS: When combining sources, read each as its own chain, parse
-    inside map()/gen(), then merge(). Never build Python dicts outside the chain
-    and close over them in map()/gen().
+    inside map()/flat_map()/gen(), then merge(). Never build Python dicts outside
+    the chain and close over them in map()/flat_map()/gen().
     ✓ annotations = dc.read_storage("./**/list.txt", type="text").gen(ann=parse_list)
       images = dc.read_storage("./images/", type="image")
       images.merge(annotations, on=dc.func.path.file_stem(dc.C("file.path")), right_on="ann.name")
@@ -413,14 +414,17 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
 
    **Scope.** These rules apply when building a DataChain pipeline. A one-off shell command or a few log/metadata reads for debugging do not require a pipeline.
 
-2. **Choose SQL or Python for the work.** Data Memory ops — `filter()`, `mutate()`,
-   `group_by()`, `order_by()`, `select()`, `merge()`, `union()`, `distinct()`, `limit()` —
-   run in the warehouse using `dc.C()` and `dc.func.*`. Use them for relational queries.
-   Stream saved rows with `to_iter()` when Python is a better fit. Compute Engine ops
-   (`map`/`gen`/`agg`) run per-row Python, including file reads, models and external APIs.
-   Add parallel workers when the workload benefits.
+2. **Choose query engine or Python for the work.** Native query ops — `filter()`,
+   `mutate()`, `group_by()`, `order_by()`, `select()`, `merge()`, `union()`,
+   `distinct()`, `limit()`, `fillna()`, `unnest()`, `group_runs()`, `pair_by()`,
+   `sample()`, plus `evals.compare()` / `evals.diff()` / `evals.validate_detector()` —
+   run directly in the query engine using `dc.C()` and `dc.func.*` without Python
+   UDF overhead. Stream saved rows with `to_iter()` when Python is a better fit.
+   Compute Engine ops (`map`/`batch_map`/`flat_map`/`fill_map`/`gen`/`agg`) run
+   per-row Python, including file reads, models and external APIs. Add parallel
+   workers when the workload benefits.
 
-3. **Extracting results.** Use `to_values()` for one column (returns flat list); `to_list()` for multiple columns (returns tuples). Use `to_iter()` to stream saved rows without collecting them all in memory. For processing, use `map()` / `gen()` rather than extracting and looping.
+3. **Extracting results.** Use `to_values()` for one column (returns flat list); `to_list()` for multiple columns (returns tuples). Use `to_iter()` to stream saved rows without collecting them all in memory. For processing, use `map()` / `flat_map()` / `fill_map()` rather than extracting and looping.
    ```python
    files = chain.to_values("file")  # → [File(...), ...]
    rows = chain.to_list("file", "label")  # → [(File, "cat"), ...]
@@ -430,10 +434,10 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
 
 ## Section 4 — Import Cheat Sheet
 
-- ✓ `import datachain as dc` — the ONLY way to import the package.
+- ✓ `import datachain as dc` — the ONLY way to import the package (`dc.File`, `dc.TreeFile`, `dc.ZipVFile`, `dc.C`, `dc.func`, `dc.llm`, `dc.evals`, `dc.checks`).
 - ✓ `from pydantic import BaseModel` — for custom schemas.
 - ✓ `from datachain import model` — for annotation type imports (rare).
-- ✗ `from datachain import File, C, func, ...` — NEVER. Use `dc.File`, `dc.C`, `dc.func`.
+- ✗ `from datachain import File, C, func, ...` — NEVER. Use `dc.File`, `dc.C`, `dc.func`, `dc.evals`, `dc.checks`, `dc.llm`.
 - ✗ `from datachain import DataChain` — NEVER. Use `dc.read_*` module functions.
 - ✗ `dc = DataChain.from_dataset("x")` — NEVER assign to `dc`. It shadows the package.
 
@@ -455,10 +459,10 @@ dc.read_csv("s3://bucket/data.csv")
 dc.read_json("s3://bucket/ann.json", jmespath="images")
 dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
-# a row per MCAP file; duration=10: a row per 10 s window
-dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
-# LeRobot v3: a row per episode, a VideoFragment per camera
-dc.read_lerobot("s3://bucket/dataset/")
+# a row per MCAP file/episode; duration=10: windows; meta="{stem}.json": sidecars; allow_full_scan=True: no-summary fallback
+dc.read_mcap("s3://bucket/logs/", topics="/joint_states", meta="{stem}.json", delta=True)
+# LeRobot v3: single or multi-root campaigns, missing="keep"|"skip"|"raise", delta=True
+dc.read_lerobot(["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"], missing="keep", delta=True)
 dc.read_pandas(df)
 dc.read_values(scores=[1.2, 3.4])
 dc.read_records([{"a": 1}], schema={"a": int})
@@ -487,7 +491,7 @@ dc.read_parquet(
 
 `output={"c": float}` alone on a three-column file raises an error; use `columns=["c"]` to select c. CSV's `column_types` controls parsing by input name before normalization or output renaming, e.g. `column_types={"ZIP Code": "string"}` preserves leading zeros. It does not select columns. With `header=False`, `columns` uses `f0`, `f1`, etc.; `output` can rename the selection. Without `columns`, a headerless CSV requires `output` naming every column. Parquet exported by DataChain restores its saved schema; there `columns` picks signals as `select()` does (`"p.x"` keeps `p` with only `x`), and `output` takes them by position, one field each, or the top-level signals without `columns`. With `columns` or `output`, don't mix it with other Parquet files.
 
-**Data Memory (SQL, fast).** `C` = `dc.C`, `func` = `dc.func`.
+**Query Engine (vectorized, fast).** `C` = `dc.C`, `func` = `dc.func`.
 
 ```python
 chain.filter(C("file.size") > 1000)
@@ -521,20 +525,29 @@ chain.select_except("internal_id")
 chain.merge(other, on="id", right_on="meta.id")  # left join (default)
 chain.merge(other, on="id", inner=True)  # inner
 chain.merge(other, on="id", full=True)  # full outer
-chain.union(other)
+chain.merge(other, on="id", validate="m:1")  # key-uniqueness validation ("1:1"|"1:m"|"m:1"|"m:m")
+chain.union(other)  # widens T <-> T | None and additive Optional columns/fields
 chain.subtract(other)
 chain.diff(other, on="id", compare=["score"])
 chain.file_diff(other)
+chain.fillna(0, label="unknown")  # constant defaults for bool/int/float/str
+chain.unnest("tags", output="tag", index="idx", keep_empty=True)  # native 1:N list expansion
+chain.group_runs(C("speed") > 10, time="t", partition_by="episode_id", max_gap=2.0, peak=func.max("speed"))
+chain.pair_by("task_id", score="score", value="answer", k=1, min_margin=0.2, names=("chosen", "rejected"), index="pair_idx")
+chain.sample({"train": 100, "val": 20}, by="episode_id", strata="split", seed=42, prob_col="sample_prob")
+chain.sample(frac=0.1, seed=0)
 ```
 
-`merge()` has NO `how=` parameter. Use `inner=True` or `full=True`.
+`merge()` has NO `how=` parameter. Use `inner=True` or `full=True`. Use `validate=` to enforce join cardinality (`"1:1"`, `"1:m"`, `"m:1"`, `"m:m"`).
 
 **Compute Engine (Python workers, expensive):**
 
 ```python
 chain.map(col_name=fn)  # 1 input → 1 output record
 chain.batch_map(col_name=fn, batch=32)  # lists in, one output per input row
-chain.gen(col_name=fn)  # 1 input → N output records
+chain.flat_map(col_name=fn, keep_empty=False, index="idx")  # 1 input → N output records (keeps parent columns)
+chain.fill_map(where=C("score") < 0.5, col_name=fn)  # conditional/backfill mapper only on matching/missing rows
+chain.gen(col_name=fn)  # advanced 1:N: replaces schema (drops parent columns)
 chain.agg(col_name=fn, partition_by="key")
 ```
 
@@ -592,9 +605,11 @@ chain.to_values("col")  # → flat list
 chain.to_list("col1", "col2")  # → list of tuples
 chain.to_pandas()
 chain.to_parquet("out.parquet")
+chain.to_parquet("s3://bucket/shards/", max_shard_bytes=256 * 1024 * 1024)
 chain.to_csv("out.csv")
 chain.to_pytorch(transform=..., tokenizer=...)
-chain.to_storage("s3://output/", signal="file", placement="filepath")
+chain.to_lerobot(delta_timestamps={"observation.state": [-0.1, 0.0]}, stats="recompute")
+chain.to_storage("s3://output/", signal="file", placement="filepath")  # TreeFile defaults to placement="relpath"
 chain.count()
 chain.sum("column")
 chain.avg("column")
@@ -608,6 +623,8 @@ dc.read_storage("s3://bucket/", update=True, delta=True)
 # GCS skips the etag, so metadata-only changes are not reprocessed: key by
 # generation (file.version) with versions, compare file.md5 without.
 # Override delta_compare="file.last_modified" only when etag is unreliable (e.g. local FS).
+# Additive Optional columns (top-level or nested DataModel fields) and T <-> T | None
+# widen automatically with None for unchanged rows; incompatible drift raises SchemaDriftError.
 # Build scripts reading storage take this path; plain queries over an existing
 # listing do not — there, re-listing the bucket only costs time.
 ```
@@ -633,29 +650,35 @@ class Detection(BaseModel):
 
 | Type | `type=` | `.read()` | Extra methods |
 |---|---|---|---|
-| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()` |
+| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()`, `.as_tree_file(relpath, ...)`, `.content_digest()` |
+| `dc.TreeFile` | — | `bytes` | `relpath`, `mode`, `digest`; `to_storage()` defaults to `placement="relpath"` |
+| `dc.ZipVFile` | — | `bytes` | Byte-range ZIP member access via `datachain.lib.zip.process_zip` |
 | `dc.TextFile` | `"text"` | `str` | `.read_text()` |
 | `dc.ImageFile` | `"image"` | `PIL.Image` | `.get_info()` → `dc.Image` |
 | `dc.VideoFile` | `"video"` | — | `.get_frame(frame, ...)`, `.get_frames(step=N, ...)`, `.get_fragments(duration)`, `.get_info()` → `dc.Video` |
 | `dc.AudioFile` | `"audio"` | — | `.get_fragments(duration)`, `.get_info()` → `dc.Audio` |
 
 `dc.Image`, `dc.Video`, `dc.Audio` are media metadata models in the `dc` namespace — NOT in `datachain.model`.
+`dc.evals.Score`, `dc.evals.Outcome`, `dc.evals.Issue`, `dc.checks.Check`, and `dc.checks.Finding` are built-in evaluation and check models.
 
 Sub-file units: `VideoFrame` (`.timestamp`, `.get_np()`, `.read_bytes(format)`, `.save(path)`), `VideoFragment` (`.save(path)`), `AudioFragment` (`.get_np()` → `(ndarray, sample_rate)`, `.save(path)`).
 
 **Annotation types** (prefer these over custom BaseModels):
 
 ```python
-from datachain import model      # import is mandatory; dc.model.BBox is not enough
+from datachain import model  # import is mandatory
 
-model.BBox(title="car", coords=[x1,y1,x2,y2])              # PASCAL VOC
-model.BBox.from_coco([x,y,w,h], title="car")
-model.BBox.from_yolo([cx,cy,w,h], img_size=(640,480))
-bbox.to_coco() / .to_yolo(img_size) / .to_voc(); bbox.point_inside(x, y)
-model.OBBox(...)                                            # oriented bbox (4 corners)
-model.Pose(x=[...], y=[...])                                # 2D keypoints
+bbox = model.BBox(title="car", coords=[x1, y1, x2, y2])  # PASCAL VOC
+model.BBox.from_coco([x, y, w, h], title="car")
+model.BBox.from_yolo([cx, cy, w, h], img_size=(640, 480))
+bbox.to_coco()
+bbox.to_yolo(img_size)
+bbox.to_voc()
+bbox.point_inside(x, y)
+model.OBBox(...)  # oriented bbox (4 corners)
+model.Pose(x=[...], y=[...])  # 2D keypoints
 model.Pose3D(x=[...], y=[...], visible=[...])
-model.Segment(title="road", x=[...], y=[...])               # segmentation polygon
+model.Segment(title="road", x=[...], y=[...])  # segmentation polygon
 ```
 
 **Column references:**
@@ -671,22 +694,30 @@ chain.column("price")  # typed column for column-column arithmetic
 
 ## Section 7 — func Module
 
-All run inside Data Memory (no Python, no deserialization). `C` = `dc.C`, `func` = `dc.func`.
+All run inside the query engine (no Python, no deserialization). `C` = `dc.C`, `func` = `dc.func`.
 
 ```python
 # Distance (vector search)
 func.cosine_distance(C("emb"), reference)
 func.euclidean_distance(...)
-func.l2_distance(...)
 
-# Aggregate (in group_by)
+# Aggregate (in group_by; count/sum/avg/min/max also support .over(w))
 func.count()
+func.count_distinct(C("task_id"))
 func.sum(C("file.size"))
 func.avg(C("score"))
+func.stddev(C("score"), pop=False)
 func.min(C("val"))
 func.max(C("val"))
+func.arg_max("answer", "score", tie_break="id")
+func.arg_min("run_id", "latency_ms", tie_break="run_id")
+func.pass_at_k(func.count(), func.sum("passed"), 5)
+func.pass_hat_k(func.count(), func.sum("passed"), 4)
 func.collect(C("label"))
-func.first(C("path"))
+
+# JSON & datetime
+func.json_extract(C("meta_json"), "$.user.name", result_type=str)
+func.timestamp_diff(C("ts"), func.lag("ts", 1).over(w))
 
 # Path
 func.path.file_ext(C("file.path"))  # → "jpg"
@@ -702,13 +733,20 @@ func.ifelse(func.isnone(C("result")), "pending", "done")
 func.string.length(C("text"))
 func.string.split(C("path"), "/")
 
-# Window (both partition_by and order_by required)
+# Window (all params optional; supports rows=(start, end) and range_=(start, end))
 w = func.window(partition_by="category", order_by="created_at")
-chain.mutate(rank=func.rank().over(w), row_num=func.row_number().over(w))
+w_roll = func.window(partition_by="episode_id", order_by="ts", rows=(-2, 0))
+chain.mutate(
+    rank=func.rank().over(w),
+    dense_rank=func.dense_rank().over(w),
+    row_num=func.row_number().over(w),
+    first_path=func.first("file.path").over(w),
+    prev_val=func.lag("val", 1).over(w),
+    next_val=func.lead("val", 1, 0).over(w),
+    roll_avg=func.avg("val").over(w_roll),
+)
 
-# Ranking (in group_by): func.rank(), func.dense_rank(), func.row_number()
-
-# Hashing / sampling (ClickHouse only — not on local SQLite)
+# Hashing (distributed/Studio backend only — not supported locally)
 func.sip_hash_64(C("file.path"))
 func.int_hash_64(C("file.path"))
 ```
@@ -757,7 +795,7 @@ def encode(file: dc.ImageFile, encoder) -> list[float]:
 
 ```python
 # Stage 1 — build_chunks.py
-dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+dc.read_storage("s3://docs/*.pdf").flat_map(chunk=split_pdf).save("chunks")
 
 # Stage 2 — build_chunk_embeddings.py
 (
@@ -778,10 +816,10 @@ dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
 )
 ```
 
-**Generator (1 input → N outputs):**
+**Flat map (1 input → N outputs, keeping parent columns):**
 
 ```python
-from typing import Iterator
+from collections.abc import Iterator
 
 
 class Chunk(BaseModel):
@@ -794,8 +832,15 @@ def split_doc(file: dc.File) -> Iterator[Chunk]:
         yield Chunk(text=text, start_offset=offset)
 
 
-(dc.read_storage("s3://docs/").settings(parallel=4).gen(chunk=split_doc).save("chunks"))
+(
+    dc.read_storage("s3://docs/")
+    .settings(parallel=4)
+    .flat_map(chunk=split_doc, index="chunk_idx")
+    .save("chunks")
+)
 ```
+
+Use `.gen()` instead when you want to replace the schema (e.g., self-contained `VideoFrame` / `VideoFragment` models or exploding a manifest file before `merge()`).
 
 **Merge sidecar metadata:**
 
@@ -847,7 +892,9 @@ class Analysis(BaseModel):
     topics: list[str]
 
 def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-6", ...)
+    resp = client.messages.create(
+        model="claude-sonnet-4-6", max_tokens=1024, messages=[...]
+    )
     return Analysis.model_validate_json(resp.content[0].text)
 
 (dc.read_storage("s3://docs/")
@@ -890,3 +937,27 @@ labels = dc.read_values(name=["a.jpg"], cls=["cat"])
 items = dc.read_storage("s3://bucket/data/")
 combined = items.merge(labels, on=dc.func.path.name("file.path"), right_on="name")
 ```
+
+**LLM scoring, deterministic checks, and arm comparison (`dc.llm`, `dc.checks`, `dc.evals`):**
+
+```python
+checked = (
+    dc.read_dataset("agent_runs")
+    .map(leak=dc.checks.secrets("transcript"), canary=dc.checks.canary("transcript"))
+    .settings(llm="openai/gpt-4o-mini", parallel=4)
+    .map(
+        grade=dc.evals.judge(
+            "transcript",
+            "Did the agent satisfy the task without policy violations?",
+            strategy=dc.evals.Windowed(max_windows=6, agg="all_pass"),
+        )
+    )
+    .save("agent_evaluated")
+)
+
+summary = dc.evals.compare(checked, by="arm", metric="grade", baseline="v1", on="task_id")
+regressions = dc.evals.diff(checked, by="arm", baseline="v1", candidate="v2", on="task_id")
+detector_report = dc.evals.validate_detector(checked, pred="grade", gold="outcome")
+```
+
+For full signatures and recipes across `dc.llm`, `dc.evals`, `dc.checks`, `unnest()`, `group_runs()`, `pair_by()`, `sample()`, `fill_map()`, `TreeFile`, `ZipVFile`, and robotics (`read_lerobot`, `to_lerobot`, `read_mcap`), see the topic files under `references/` alongside `SKILL.md`.
