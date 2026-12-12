@@ -333,6 +333,16 @@ def test_fill_map_collections_where_and_typing_compat(test_session):
     def make_union_list(x: int) -> list[int | str]:
         return [x, "ok"]
 
+    def make_bare_dict(x: int) -> dict:
+        return {"x": x}
+
+    class Bag(DataModel):
+        tags: list[int]
+        mixed: list[int | str]
+
+    def make_bag(x: int) -> Bag:
+        return Bag(tags=[x], mixed=[x, "a"])
+
     base = dc.read_values(x=[1, 2], a=[[10], None], session=test_session)
     for fn in (make_list, make_typing_list):
         res_where = base.fill_map(where=C("x") == 2, a=fn)
@@ -342,16 +352,27 @@ def test_fill_map_collections_where_and_typing_compat(test_session):
         with pytest.raises(DataChainParamsError, match="collection column"):
             base.fill_map(a=fn)
 
-    # New collection columns (including JSON-backed union lists) get empty defaults.
+    # New collection columns (including JSON-backed union lists, bare dicts,
+    # and nested DataModel leaves) get empty defaults on unmatched rows.
     new_cols = dc.read_values(x=[1, 2], session=test_session).fill_map(
-        where=C("x") == 1, items=make_list, meta=make_dict, mixed=make_union_list
+        where=C("x") == 1,
+        items=make_list,
+        meta=make_dict,
+        mixed=make_union_list,
+        raw=make_bare_dict,
+        bag=make_bag,
     )
     assert new_cols.signals_schema.values["items"] == list[int]
     assert new_cols.signals_schema.values["meta"] == dict[str, int]
     assert new_cols.signals_schema.values["mixed"] == list[int | str]
-    assert sorted(new_cols.to_list("x", "items", "meta", "mixed")) == [
-        (1, [1], {"v": 1}, [1, "ok"]),
-        (2, [], {}, []),
+    assert new_cols.signals_schema.values["raw"] is dict
+    assert sorted(new_cols.to_list("x", "items", "meta", "mixed", "raw")) == [
+        (1, [1], {"v": 1}, [1, "ok"], {"x": 1}),
+        (2, [], {}, [], {}),
+    ]
+    assert sorted(new_cols.to_list("x", "bag.mixed")) == [
+        (1, [1, "a"]),
+        (2, []),
     ]
 
 
@@ -424,14 +445,32 @@ def test_fill_map_one_percent_only_processes_masked_rows(test_session):
 
 
 def test_fill_map_self_read_and_float_nan(test_session):
-    # Single-signal fill_map can read its own previous column value under where=.
-    res = dc.read_values(
+    base = dc.read_values(
         id=[1, 2],
         score=[0.9, 0.2],
         label=["good", "bad"],
         session=test_session,
-    ).fill_map(where=C("score") < 0.5, label=lambda label: f"fixed:{label}")
+    )
+    # Single-signal fill_map can read its own previous column value under where=.
+    res = base.fill_map(where=C("score") < 0.5, label=lambda label: f"fixed:{label}")
     assert sorted(res.to_list("id", "label")) == [(1, "good"), (2, "fixed:bad")]
+
+    # Multi-signal forbids self-read; sibling entries read freshly computed output.
+    with pytest.raises(DataChainParamsError, match="same name as its own output"):
+        base.fill_map(
+            where=C("score") < 0.5,
+            label=lambda label: f"fixed:{label}",
+            tag=lambda id: f"t{id}",
+        )
+    sib = base.fill_map(
+        where=C("score") < 0.5,
+        label=lambda id: f"new:{id}",
+        tag=lambda label: f"from:{label}",
+    )
+    assert sorted(sib.to_list("id", "label", "tag")) == [
+        (1, "good", None),
+        (2, "new:2", "from:new:2"),
+    ]
 
     # Float NaN is treated as missing in both fill_map(where=None) and fillna().
     calls: list[int] = []

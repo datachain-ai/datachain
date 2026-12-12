@@ -1902,17 +1902,21 @@ class UDFSignal(UDFStep):
             else:
                 result_cols.append(c)
 
+        leaf_types = {
+            DEFAULT_DELIMITER.join(path): typ
+            for path, typ, has_subtree, _ in self.udf.inner.output.get_flat_tree()
+            if not has_subtree
+        }
         for c in signal_cols:
             if c.name in original_names:
                 continue
             if isinstance(c.type, (Array, JSON)) and not getattr(
                 c.type, "dc_nullable", False
             ):
-                py_type = self.udf.inner.output.values.get(c.name)
-                if (
-                    isinstance(c.type, JSON)
-                    and py_type is not None
-                    and is_sequence_annotation(unwrap_optional(py_type)[0])
+                py_type = leaf_types.get(c.name)
+                py_inner = unwrap_optional(py_type)[0] if py_type is not None else None
+                if isinstance(c.type, JSON) and (
+                    py_inner is list or is_sequence_annotation(py_inner)
                 ):
                     default_expr = sa.text("'[]'")
                 else:
@@ -3534,7 +3538,6 @@ class DatasetQuery:
         self,
         udf: "UDFAdapter",
         partition_by: PartitionByType | None = None,
-        mask_col: str | None = None,
         # Parameters from Settings
         cache: bool = False,
         parallel: int | None = None,
@@ -3547,6 +3550,8 @@ class DatasetQuery:
         namespace: str | None = None,
         project: str | None = None,
         input_schema: SignalSchema | None = None,
+        *,
+        mask_col: str | None = None,
     ) -> "Self":
         """
         Adds one or more signals based on the results from the provided UDF.

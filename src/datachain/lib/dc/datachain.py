@@ -1312,7 +1312,8 @@ class DataChain:
         - `where=None`: fills `None` (and `NaN` for `float`) in one existing
           column, or runs on all rows for new columns.
         - `where=<expr>`: runs where `True`; else keeps value (or `None` / empty
-          collection if new).
+          collection if new). In multi-signal calls, functions can read earlier
+          outputs from the same call, but cannot read their own target column.
 
         Example:
             ```py
