@@ -19,8 +19,8 @@ def _write_video(path, n_frames):
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), "w") as container:
         stream = container.add_stream("mpeg4", rate=FPS)
-        stream.width = stream.height = 16
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
         for i in range(n_frames):
             image = np.full((16, 16, 3), i * 20, dtype=np.uint8)
             container.mux(stream.encode(av.VideoFrame.from_ndarray(image, "rgb24")))

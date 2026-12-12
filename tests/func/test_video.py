@@ -143,9 +143,9 @@ def _add_video_stream(
     gop: int | None = None,
 ):
     stream = cast("av.VideoStream", container.add_stream(codec, rate=fps))
-    stream.width = width
-    stream.height = height
-    stream.pix_fmt = "yuv420p"
+    stream.codec_context.width = width
+    stream.codec_context.height = height
+    stream.codec_context.pix_fmt = "yuv420p"
     if set_time_base:
         stream.time_base = Fraction(1, fps)
     if gop is not None:
@@ -154,7 +154,11 @@ def _add_video_stream(
 
 
 def _mux_video_frame(container, stream, pixel_value: int, pts: int | None, fps: int):
-    image = np.full((stream.height, stream.width, 3), pixel_value, dtype=np.uint8)
+    image = np.full(
+        (stream.codec_context.height, stream.codec_context.width, 3),
+        pixel_value,
+        dtype=np.uint8,
+    )
     frame = av.VideoFrame.from_ndarray(image, format="rgb24")
     if pts is not None:
         frame.pts = pts
@@ -337,7 +341,7 @@ def audio_first_video(tmp_path) -> GeneratedVideo:
     container = av.open(str(path), "w")
     sample_rate = 44100
     audio_stream = container.add_stream("aac", rate=sample_rate)
-    audio_stream.layout = "mono"
+    audio_stream.codec_context.layout = "mono"
 
     fps = 2
     video_stream = _add_video_stream(container, "mpeg4", fps)
