@@ -413,6 +413,15 @@ def test_default_package_round_trip_and_reference_reachability(
         (dest / name).relative_to(tmp_path).as_posix()
         for name in ("SKILL.md", "SDK.md", ".datachain-installed")
     }
+    references_src = _skills_src() / "datachain" / "references"
+    if references_src.is_dir():
+        expected.update(
+            (dest / "references" / path.relative_to(references_src))
+            .relative_to(tmp_path)
+            .as_posix()
+            for path in references_src.rglob("*")
+            if path.is_file()
+        )
     if companion_path:
         expected.add((base / companion_path).relative_to(tmp_path).as_posix())
 

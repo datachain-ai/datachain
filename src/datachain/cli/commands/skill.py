@@ -4,9 +4,14 @@ import sys
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 SKILLS = ("datachain",)
 _INSTALL_MARKER = ".datachain-installed"
+_REF_DIR = "references"
 # Retired instructions must be removed so agents do not keep following them.
 RETIRED_SKILLS = ("jobs", "core", "knowledge")
 
@@ -154,11 +159,101 @@ def _sweep_retired(
         print(f"Removed old skills: {', '.join(removed)}")
 
 
-def _write_text_atomic(path: Path, content: str) -> None:
+def _stage_atomic(path: Path, writer: "Callable[[Path], int]") -> None:
     with TemporaryDirectory(dir=path.parent) as staging:
         temporary = Path(staging) / path.name
-        temporary.write_text(content, encoding="utf-8")
+        writer(temporary)
         temporary.replace(path)
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    _stage_atomic(path, lambda p: p.write_text(content, encoding="utf-8"))
+
+
+def _write_bytes_atomic(path: Path, content: bytes) -> None:
+    _stage_atomic(path, lambda p: p.write_bytes(content))
+
+
+def _collect_references(ref_src: Path) -> list[tuple[Path, Path]]:
+    if ref_src.is_symlink():
+        raise ValueError(f"Refusing symlinked references directory: {ref_src}")
+    if not ref_src.exists():
+        return []
+    if not ref_src.is_dir():
+        raise ValueError(f"Expected references directory: {ref_src}")
+
+    root = ref_src.resolve()
+    entries: list[tuple[Path, Path]] = []
+
+    def _walk(current: Path) -> None:
+        for entry in sorted(current.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                raise ValueError(f"Refusing symlink in skill references: {entry}")
+            rel = entry.relative_to(ref_src)
+            if any(part in ("", ".", "..") for part in rel.parts):
+                raise ValueError(f"Unsafe reference path: {rel}")
+            if not entry.resolve().is_relative_to(root):
+                raise ValueError(f"Reference escapes root directory: {entry}")
+            if entry.is_dir():
+                _walk(entry)
+            elif entry.is_file():
+                entries.append((rel, entry))
+
+    _walk(ref_src)
+    return entries
+
+
+def _ensure_ref_target(dest_refs: Path, dest_root: Path, rel: Path) -> Path:
+    curr = dest_refs
+    for part in rel.parts[:-1]:
+        curr = curr / part
+        if curr.is_symlink():
+            raise ValueError(f"Refusing symlink in destination references: {curr}")
+        curr.mkdir(exist_ok=True)
+    target = dest_refs / rel
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink target in destination references: {target}")
+    if not target.parent.resolve().is_relative_to(dest_root):
+        raise ValueError(f"Destination reference escapes target directory: {target}")
+    return target
+
+
+def _prune_stale_references(dest_refs: Path, expected: set[Path]) -> None:
+    for path in sorted(dest_refs.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if path.is_symlink() or path.is_file():
+            if path.relative_to(dest_refs) not in expected:
+                path.unlink()
+        elif path.is_dir():
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+
+
+def _install_references(entries: list[tuple[Path, Path]], dest: Path) -> None:
+    dest_refs = dest / _REF_DIR
+    if dest_refs.is_symlink():
+        raise ValueError(f"Refusing symlinked destination references: {dest_refs}")
+    if not entries:
+        if dest_refs.exists():
+            shutil.rmtree(dest_refs)
+        return
+    if dest_refs.exists() and not dest_refs.is_dir():
+        raise ValueError(f"Expected directory at destination references: {dest_refs}")
+
+    dest_refs.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_refs.resolve()
+    for rel, src_file in entries:
+        target = _ensure_ref_target(dest_refs, dest_root, rel)
+        if src_file.suffix.lower() == ".md":
+            _write_text_atomic(
+                target,
+                _resolve_placeholders(src_file.read_text(encoding="utf-8"), dest),
+            )
+        else:
+            _write_bytes_atomic(target, src_file.read_bytes())
+
+    _prune_stale_references(dest_refs, {rel for rel, _ in entries})
 
 
 def _write_companion(
@@ -218,6 +313,7 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
             missing.append(skill_name)
             continue
 
+        ref_entries = _collect_references(src / _REF_DIR)
         dest = skills_dir / skill_name
         fresh = not dest.exists()
         dest.mkdir(parents=True, exist_ok=True)
@@ -233,6 +329,7 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
                     (src / "SKILL.md").read_text(encoding="utf-8"), dest
                 ),
             )
+            _install_references(ref_entries, dest)
             if commands_dir is not None:
                 _write_companion(src, dest, commands_dir, command_ext)
         except BaseException:
