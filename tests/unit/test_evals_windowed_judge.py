@@ -10,8 +10,8 @@ import pytest
 
 import datachain as dc
 from datachain import evals
-from datachain.evals import JudgeSpec, Score, Windowed
-from datachain.evals._judge import _sum_usage
+from datachain.evals import Score, Windowed
+from datachain.evals._judge import JudgeSpec, _sum_usage
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import VideoFile, VideoFragment
 from datachain.llm import engine
@@ -196,7 +196,21 @@ def test_sum_usage_preserves_cache_reasoning_cost_and_bounds(fake_llm, test_sess
     assert mixed.output_tokens == 14
     assert mixed.cache_read_tokens == 150
     assert mixed.reasoning_tokens == 12
-    assert mixed.cost_usd == pytest.approx(0.02)
+    # Partial cost (first window unknown) stays None rather than a subtotal.
+    assert mixed.cost_usd is None
+
+    all_priced = _sum_usage(
+        [
+            Usage(input_tokens=20, output_tokens=7, model="m", cost_usd=0.015),
+            Usage(input_tokens=5, output_tokens=2, model="m", cost_usd=0.005),
+        ]
+    )
+    assert all_priced is not None and all_priced.cost_usd == pytest.approx(0.02)
+    # Missing entire window usage (None) must also keep aggregate cost_usd None.
+    missing_win = _sum_usage(
+        [None, Usage(input_tokens=5, output_tokens=2, model="m", cost_usd=0.03)]
+    )
+    assert missing_win is not None and missing_win.cost_usd is None
 
     overflow_cost = _sum_usage(
         [
@@ -205,6 +219,17 @@ def test_sum_usage_preserves_cache_reasoning_cost_and_bounds(fake_llm, test_sess
         ]
     )
     assert overflow_cost is not None and overflow_cost.cost_usd is None
+
+    # Default truncation preserves short context intact even on huge inputs.
+    from datachain.evals._judge import _apply_text_budget
+    from datachain.llm.content import Text
+
+    ref_ctx = "Context:\nReference answer: grade against this reference only."
+    for mode in ("head_tail", "tail"):
+        kept = _apply_text_budget(
+            [Text("x" * 200_000)], [Text(ref_ctx)], max_input_tokens=200, strategy=mode
+        )
+        assert kept[-1].text == ref_ctx
 
     responses = iter(
         [
@@ -1028,7 +1053,7 @@ def test_windowed_any_fail_error_and_abstain_precedence(
 
 
 @pytest.mark.parametrize(
-    ("outcomes", "allow_abstain", "expected"),
+    ("outcomes", "allow_abstain", "expected_calls", "expected"),
     [
         (
             [
@@ -1037,6 +1062,7 @@ def test_windowed_any_fail_error_and_abstain_precedence(
                 {"value": 0.7, "rationale": "ok"},
             ],
             False,
+            2,
             {"value": None, "passed": None, "error_substr": ("503", "[window 2/3]")},
         ),
         (
@@ -1046,6 +1072,7 @@ def test_windowed_any_fail_error_and_abstain_precedence(
                 {"abstain": False, "value": 0.7, "rationale": "ok"},
             ],
             True,
+            3,
             {
                 "verdict": "abstain",
                 "value": None,
@@ -1061,19 +1088,20 @@ def test_windowed_any_fail_error_and_abstain_precedence(
                 {"abstain": False, "value": 0.7, "rationale": "ok"},
             ],
             True,
+            2,
             {
                 "value": None,
                 "passed": None,
                 "verdict": None,
                 "rationale": None,
                 "error_substr": ("[window 2/3]", "missing_value"),
-                "input_tokens": 33,
+                "input_tokens": 22,
             },
         ),
     ],
 )
 def test_windowed_numeric_error_and_abstain_never_coerce_to_zero(
-    fake_llm, test_session, outcomes, allow_abstain, expected
+    fake_llm, test_session, outcomes, allow_abstain, expected_calls, expected
 ):
     _mock_completion_seq(fake_llm, outcomes, prompt_tokens=11, completion_tokens=7)
     score = _eval_one(
@@ -1085,10 +1113,10 @@ def test_windowed_numeric_error_and_abstain_never_coerce_to_zero(
         max_input_tokens=20,
         strategy=Windowed(overlap_tokens=5, agg="min"),
     )
-    assert len(fake_llm.calls) == 3
+    assert len(fake_llm.calls) == expected_calls
     _assert_score(score, **expected)
     if allow_abstain and expected.get("verdict") is None:
-        assert score.usage is not None and score.usage.output_tokens == 21
+        assert score.usage is not None and score.usage.output_tokens == 14
 
 
 def test_windowed_import_error_propagates(fake_llm, test_session):

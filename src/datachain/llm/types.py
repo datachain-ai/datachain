@@ -24,12 +24,17 @@ def _cost_float(value: Any) -> float | None:
 
 def _sum_tokens(values: Iterable[Any]) -> int | None:
     vals = [v for x in values if (v := _token_int(x)) is not None]
-    return _token_int(sum(vals)) if vals else None
+    return min(sum(vals), _INT64_MAX) if vals else None
 
 
 def _sum_costs(values: Iterable[Any]) -> float | None:
-    vals = [v for x in values if (v := _cost_float(x)) is not None]
-    return _cost_float(sum(vals)) if vals else None
+    raw = list(values)
+    if not raw:
+        return None
+    parsed = [_cost_float(v) for v in raw]
+    if any(v is None for v in parsed):
+        return None
+    return _cost_float(sum(v for v in parsed if v is not None))
 
 
 class Usage(BaseModel):

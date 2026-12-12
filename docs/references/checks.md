@@ -1,6 +1,6 @@
 # Checks
 
-`datachain.checks` provides deterministic, zero-token checks for `.map()` and `.fill_map()`.
+`datachain.checks` provides deterministic, zero-token checks for `.map()`.
 Each check returns a `Check` column (`passed` and `findings`).
 
 ::: datachain.checks.Finding

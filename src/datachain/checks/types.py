@@ -12,11 +12,7 @@ class Finding(DataModel):
 
 
 class Check(DataModel):
-    """Result of a deterministic zero-token check (`dc.checks.*`).
-
-    In `evals.compare()`, `Check(passed=True)` counts as `1.0` and
-    `Check(passed=False)` counts as `0.0`.
-    """
+    """Result of a deterministic zero-token check (`dc.checks.*`)."""
 
     passed: bool
     findings: list[Finding]

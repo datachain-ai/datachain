@@ -1,28 +1,27 @@
-import hashlib
 import json
 import logging
 import os
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
 from typing import Any, cast
 
 import pytest
-from pydantic import create_model
+from pydantic import ConfigDict
 
 import datachain as dc
 from datachain import checks, evals
 from datachain.checks import Check, Finding
 from datachain.evals import Issue, Outcome, Score
-from datachain.evals._judge import _compute_input_hash, _sanitize_error
+from datachain.evals._judge import JudgeSpec, _compute_input_hash, _sanitize_error
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import File, VideoFile, VideoFragment, VideoFrame
 from datachain.lib.mcap import McapSummary, McapTopic
 from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
-from datachain.lib.udf import BindContext, RowSpec
+from datachain.lib.settings import Settings
+from datachain.lib.udf import BindContext
 from datachain.lib.utils import DataChainParamsError
 from datachain.llm import engine
-from datachain.llm.spec import LLMConfigError, _canonical
+from datachain.llm.spec import LLMConfigError
 from datachain.llm.types import Usage
 from tests.llm_fakes import FakeLiteLLM
 from tests.utils import reset_session_job_state
@@ -68,7 +67,7 @@ def _run_judge(
     output: dict[str, Any] | None = None,
     llm_settings: str | None = None,
     llm_params: Any = None,
-    spec: evals.JudgeSpec | None = None,
+    spec: JudgeSpec | None = None,
     prompt: str = "Check",
     **judge_kwargs: Any,
 ) -> list[Score]:
@@ -113,7 +112,6 @@ def test_exports_and_builtin_models(test_session):
     assert hasattr(dc, "checks")
     assert sorted(evals.__all__) == [
         "Issue",
-        "JudgeSpec",
         "Outcome",
         "Score",
         "Windowed",
@@ -240,12 +238,12 @@ def test_judge_rejects_misplaced_params(kwarg, val, expected_hint):
     assert expected_hint in str(exc_info.value)
 
     with pytest.raises(ValueError) as spec_exc:
-        evals.JudgeSpec("text", "Is it good?", params={kwarg: val})
+        JudgeSpec("text", "Is it good?", params={kwarg: val})
     assert expected_hint in str(spec_exc.value)
 
 
 def test_judge_identity_determinism_and_secret_stripping(fake_llm, test_session):
-    def _j(**overrides: Any) -> evals.JudgeSpec:
+    def _j(**overrides: Any) -> JudgeSpec:
         defaults: dict[str, Any] = {
             "col": "x",
             "prompt": "prompt",
@@ -257,7 +255,8 @@ def test_judge_identity_determinism_and_secret_stripping(fake_llm, test_session)
 
     base = _j()
     assert base.identity() == _j(api_key="sk-secret").identity()
-    assert base.identity() == _j(retries=5).identity()
+    # Raising retries invalidates cached error scores.
+    assert base.identity() != _j(retries=5).identity()
     for empty_fb in ("", []):
         assert base.identity() == _j(fallback=empty_fb).identity()
 
@@ -294,7 +293,7 @@ def test_judge_identity_determinism_and_secret_stripping(fake_llm, test_session)
     s_fb_b = _run_judge(
         test_session, ["hi"], fallback="anthropic/claude-3-5-sonnet", **kw
     )[0]
-    assert s_base.config_hash == s_retry.config_hash
+    assert s_base.config_hash != s_retry.config_hash
     assert s_fb_a.config_hash != s_base.config_hash
     assert s_fb_a.config_hash != s_fb_b.config_hash
 
@@ -312,33 +311,6 @@ def test_judge_identity_determinism_and_secret_stripping(fake_llm, test_session)
         llm_params={"temperature": 0.9, "api_key": "sk-2"},
     )[0]
     assert p1.config_hash != p2.config_hash
-
-
-def test_judge_identity_payload_for_default_allow_abstain():
-    spec = evals.judge("x", "prompt", llm="openai/gpt-4o-mini")
-    expected_payload = {
-        "llm": "openai/gpt-4o-mini",
-        "col": "x",
-        "context_col": None,
-        "prompt": "prompt",
-        "kind": "pass_fail",
-        "allow_abstain": False,
-        "frames": spec.frames,
-        "max_edge": spec.max_edge,
-        "max_input_tokens": 32_000,
-        "strategy": "head_tail",
-        "params": repr(_canonical({})),
-    }
-    expected_hash = hashlib.sha256(
-        json.dumps(expected_payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    assert spec.identity() == expected_hash
-    assert (
-        evals.judge(
-            "x", "prompt", llm="openai/gpt-4o-mini", allow_abstain=False
-        ).identity()
-        == expected_hash
-    )
 
 
 def test_judge_pass_fail_none_and_bytes_handling(fake_llm, test_session):
@@ -530,19 +502,15 @@ def test_judge_rejects_batch_map(test_session):
             "assert 'numpy' not in sys.modules"
         ),
         (
-            "from datachain.evals._judge import JudgeSpec, Windowed; "
+            "from datachain.evals._judge import Windowed; "
             "import datachain as dc; "
             "assert callable(dc.evals.judge); "
-            "assert dc.evals.JudgeSpec is JudgeSpec; "
             "assert dc.evals.Windowed is Windowed"
         ),
         (
-            "import datachain as dc; "
-            "assert callable(dc.evals.judge); "
-            "from datachain.evals._judge import JudgeSpec, Windowed; "
-            "assert callable(dc.evals.judge); "
-            "assert dc.evals.JudgeSpec is JudgeSpec; "
-            "assert dc.evals.Windowed is Windowed"
+            "import sys, datachain.checks as ch; "
+            "assert ch.Check.__name__ == 'Check'; "
+            "assert 'datachain.checks.security' not in sys.modules"
         ),
     ],
 )
@@ -580,6 +548,58 @@ def test_error_sanitization_and_llm_on_error_null_logging(
     assert "json_secret_123" not in err_quoted
     assert "single_secret_456" not in err_quoted
 
+    err_extra = _sanitize_error(
+        RuntimeError(
+            "Authorization: Basic dXNlcjpwYXNz "
+            "postgres://alice:pw@db.example/app "
+            "AIzaSyA123456789012345678901234567890 "
+            "ghp_1234567890abcdef123456 "
+            "hf_1234567890abcdef1234 "
+            "AKIAIOSFODNN7REALKEY "
+            "password=123456 max token: 8192"
+        )
+    )
+    for leaked in (
+        "dXNlcjpwYXNz",
+        "alice:pw",
+        "AIzaSyA",
+        "ghp_1234567890",
+        "hf_1234567890",
+        "AKIAIOSFODNN7REALKEY",
+        "123456",
+    ):
+        assert leaked not in err_extra
+    assert "max token: 8192" in err_extra
+
+    err_prefixed = _sanitize_error(
+        RuntimeError(
+            '{"Authorization": "Basic dXNlcjpwYXNz"} '
+            'x-aws-secret-access-key: wJalrXU {\\"api_key\\": \\"esc_secret\\"} '
+            "OPENAI_API_KEY=custom_key_999 client_secret=oauth_secret "
+            'db_password=pg_pass_1 {"api_key": "unterminated_secret'
+        )
+    )
+    for leaked in (
+        "dXNlcjpwYXNz",
+        "wJalrXU",
+        "esc_secret",
+        "custom_key_999",
+        "oauth_secret",
+        "pg_pass_1",
+        "unterminated_secret",
+    ):
+        assert leaked not in err_prefixed
+
+    plain_msg = "Basic auth failed; use basic authentication; bearer of bad news"
+    assert plain_msg in _sanitize_error(RuntimeError(plain_msg))
+
+    import time
+
+    for adv in ("A" * 100_000, "https://" * 10_000):
+        t0 = time.perf_counter()
+        _sanitize_error(RuntimeError(adv))
+        assert (time.perf_counter() - t0) < 0.2
+
     def _boom(**kwargs):
         raise RuntimeError(
             "failed GET https://user:pw@s3.example/obj?X-Amz-Signature=SECRET123 "
@@ -613,9 +633,6 @@ def test_error_sanitization_and_llm_on_error_null_logging(
 def test_score_verdict_and_lossless_fields_roundtrip(test_session):
     default_score = Score(value=1.0, passed=True)
     assert default_score.verdict is None
-    assert default_score.verdict_source is None
-    assert default_score.metadata_json is None
-    assert default_score.citations_json is None
 
     abstain_score = Score(
         value=None,
@@ -623,16 +640,9 @@ def test_score_verdict_and_lossless_fields_roundtrip(test_session):
         verdict="abstain",
         rationale="video occluded",
     )
-    lossless_score = Score(
-        value=1.0,
-        passed=True,
-        verdict="pass",
-        verdict_source="llm_judge",
-        metadata_json='{"rubric": "v2"}',
-        citations_json='[{"step": 3}]',
-    )
+    pass_score = Score(value=1.0, passed=True, verdict="pass")
     rows = dc.read_values(
-        score=[default_score, abstain_score, lossless_score],
+        score=[default_score, abstain_score, pass_score],
         session=test_session,
     ).to_values("score")
     assert rows[0].verdict is None
@@ -643,9 +653,6 @@ def test_score_verdict_and_lossless_fields_roundtrip(test_session):
     assert rows[1].error is None
     assert rows[1].rationale == "video occluded"
     assert rows[2].verdict == "pass"
-    assert rows[2].verdict_source == "llm_judge"
-    assert rows[2].metadata_json == '{"rubric": "v2"}'
-    assert rows[2].citations_json == '[{"step": 3}]'
 
     from datachain.lib.signal_schema import SignalSchema
 
@@ -848,16 +855,15 @@ def test_checks_sensors_summary_and_meta_col(test_session):
         end_log_time_ns=10_000_000_000,
         topic_counts=None,
     )
+    # meta_col works on chains that do NOT have a summary column at all.
     mres = (
         dc.read_values(
-            summary=[None, good_summary, good_summary],
             meta=[good_meta, incomplete_meta, None],
-            output={"summary": McapSummary | None, "meta": _MockEpisodeMeta | None},
+            output={"meta": _MockEpisodeMeta | None},
             session=test_session,
         )
         .map(
             s=checks.sensors(
-                "summary",
                 expect={"/cam/rgb": 30.0, "/joint_states": 100.0},
                 tolerance=0.1,
                 meta_col="meta",
@@ -870,6 +876,12 @@ def test_checks_sensors_summary_and_meta_col(test_session):
     assert [f.rule for f in mres[1].findings] == ["insufficient_episode_metadata"]
     assert mres[2].passed is False
     assert [f.rule for f in mres[2].findings] == ["insufficient_episode_metadata"]
+
+    # Exact float tolerance boundary (77/10 = 7.7 Hz = 7.0 + 10%) must pass.
+    boundary = checks.sensors(expect={"/a": 7.0}, tolerance=0.1).evaluate(
+        {"duration": 10.0, "topics": [{"topic": "/a", "messages": 77}]}
+    )
+    assert boundary.passed is True
 
 
 def _bad_summary(duration: Any, messages: Any = 30) -> dict[str, Any]:
@@ -885,26 +897,26 @@ def _bad_meta(count: Any, end_ns: int = 1_000_000_000) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("meta_col", "values", "expected_rule"),
+    ("meta_col", "val", "expected_rule"),
     [
-        (None, (_bad_summary(float("nan"), 300),), "invalid_duration"),
+        (None, _bad_summary(float("nan"), 300), "invalid_duration"),
         (
             None,
-            (McapSummary(topics=[], messages=0, start=0, end=0, duration=0.0),),
+            McapSummary(topics=[], messages=0, start=0, end=0, duration=0.0),
             "invalid_duration",
         ),
-        (None, (_bad_summary(10**400),), "invalid_duration"),
-        (None, (_bad_summary(1.0, -1),), "invalid_summary"),
-        (None, (_bad_summary(1.0, float("inf")),), "invalid_summary"),
-        (None, (_bad_summary(1.0, 9.9),), "invalid_summary"),
-        ("meta", (None, _bad_meta("not_an_int")), "insufficient_episode_metadata"),
-        ("meta", (None, _bad_meta(9.9)), "insufficient_episode_metadata"),
-        ("meta", (None, _bad_meta(30, 10**400)), "insufficient_episode_metadata"),
+        (None, _bad_summary(10**400), "invalid_duration"),
+        (None, _bad_summary(1.0, -1), "invalid_summary"),
+        (None, _bad_summary(1.0, float("inf")), "invalid_summary"),
+        (None, _bad_summary(1.0, 9.9), "invalid_summary"),
+        ("meta", _bad_meta("not_an_int"), "insufficient_episode_metadata"),
+        ("meta", _bad_meta(9.9), "insufficient_episode_metadata"),
+        ("meta", _bad_meta(30, 10**400), "insufficient_episode_metadata"),
     ],
 )
-def test_checks_sensors_invalid_inputs(meta_col, values, expected_rule):
+def test_checks_sensors_invalid_inputs(meta_col, val, expected_rule):
     res = checks.sensors("summary", expect={"/cam": 30.0}, meta_col=meta_col).evaluate(
-        *values
+        val
     )
     assert res.passed is False
     assert [f.rule for f in res.findings] == [expected_rule]
@@ -1022,51 +1034,56 @@ def test_checks_compatible_validation_and_edge_cases(tmp_path):
             assert [f.rule for f in chk.findings] == [expected_rule]
 
 
-def test_checks_identity_asdict_and_col_validation_stability():
+def test_checks_input_columns_immutability_and_validation(tmp_path):
     sec = checks.secrets("text", rules=["openai", "github"], allow=["a"])
     can_default = checks.canary("text")
-    can_custom = checks.canary("text", strings=["foo"], include_defaults=False)
     sen = checks.sensors(
         "summary", expect={"/cam": 30.0}, tolerance=0.2, meta_col="meta"
     )
-    comp = checks.compatible(
-        robot_type="so101",
-        fps=30.0,
-        features={"a": {"dtype": "float32", "shape": [2]}},
-    )
+    feats = {"a": {"dtype": "float32", "shape": [1, 0], "names": ("x", "y")}}
+    comp = checks.compatible(robot_type="so101", fps=30.0, features=feats)
 
-    assert list(asdict(sec)) == ["col", "rules", "allow"]
-    assert list(asdict(can_default)) == ["col", "strings", "include_defaults"]
-    assert list(asdict(sen)) == ["col", "expect", "tolerance", "meta_col", "spec_name"]
-    assert list(asdict(comp)) == [
-        "col",
-        "like",
-        "robot_type",
-        "fps",
-        "features",
-        "spec_name",
-    ]
     assert sec.input_columns() == ["text"]
     assert can_default.input_columns() == ["text"]
-    assert sen.input_columns() == ["summary", "meta"]
+    assert sen.input_columns() == ["meta"]
     assert comp.input_columns() == ["source"]
 
-    assert (
-        can_default.identity()
-        == "99e49a17c8a224442af38cbc8020b5ab4fa45d1c3c3f8d422fdbf9eaed52b1c5"
-    )
-    assert (
-        can_custom.identity()
-        == "867fe2e8f05bc8fc1fc86d59efabb2dedd34661396f86a79b437d9471238a719"
-    )
-    assert (
-        sen.identity()
-        == "301177bdb7fdbbad1c7accdd370484c208bf67ac7d1b4a14351f1bc00d1d629a"
-    )
-    assert (
-        comp.identity()
-        == "989946b6fe6b7045f1a100b30d6524972552aba7be1f4334ff42c7df35a6fe30"
-    )
+    # Mutating caller features or spec after bind() must not affect bound check.
+    feats["a"]["shape"].append(99)
+    bound_sen = checks.sensors(expect={"/cam": 30.0})
+    fn_sen = bound_sen.bind(BindContext(Settings(), None))
+    bound_sen.expect["/cam"] = 999.0  # type: ignore[attr-defined]
+    assert fn_sen(
+        {"duration": 1.0, "topics": [{"topic": "/cam", "messages": 30}]}
+    ).passed
+
+    # bool must not match int inside list shapes or dict names; tuple names match list.
+    assert not comp.evaluate(
+        {
+            "robot_type": "so101",
+            "fps": 30.0,
+            "features": {
+                "a": {"dtype": "float32", "shape": [True, False], "names": ["x", "y"]}
+            },
+        }
+    ).passed
+    dict_comp = checks.compatible(features={"a": {"names": {"k": [1]}}})
+    assert not dict_comp.evaluate({"features": {"a": {"names": {"k": [True]}}}}).passed
+    assert comp.evaluate(
+        {
+            "robot_type": "so101",
+            "fps": 30.0,
+            "features": {
+                "a": {"dtype": "float32", "shape": [1, 0], "names": ["x", "y"]}
+            },
+        }
+    ).passed
+
+    # Path objects work for like=.
+    info_dir = tmp_path / "ds_path"
+    (info_dir / "meta").mkdir(parents=True)
+    (info_dir / "meta" / "info.json").write_text(json.dumps({"fps": 20.0}))
+    assert checks.compatible(like=info_dir).evaluate({"fps": 20.0}).passed
 
     for bad_col in ("", None):
         for fn in (
@@ -1077,63 +1094,66 @@ def test_checks_identity_asdict_and_col_validation_stability():
         ):
             with pytest.raises(ValueError, match="col must be a non-empty column name"):
                 fn(bad_col)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="meta_col"):
+        checks.sensors(expect={"/cam": 30.0}, meta_col="")
 
 
-def test_judge_spec_subclass_extensibility(test_session):
-    @dataclass
-    class CustomJudgeSpec(evals.JudgeSpec):
-        strategy: Any = "custom"
-        spec_name: str = "custom.judge"
+def test_judge_bind_params_isolation_and_input_hash_edge_cases(tmp_path):
+    calls = 0
 
-        def _validate_strategy(self) -> None:
-            if self.strategy != "custom":
-                super()._validate_strategy()
+    def _boom_params():
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("sts expired")
 
-        def _validate_bind(self, ctx: BindContext) -> None:
-            assert ctx.settings is not None
-
-        def _run_strategy(self, model, params, value, context, common):
-            if value == "refuse":
-                return self._refuse("insufficient_evidence", common)
-            if value == "boom":
-                raise RuntimeError("boom")
-            verdict_cls = create_model(
-                "CitedVerdict",
-                __base__=self._verdict_schema(),
-                citations=(list[int] | None, None),
-            )
-            verdict = verdict_cls(verdict="pass", rationale="ok", citations=[1, 2])
-            return self._verdict_to_score(
-                verdict,
-                Usage(input_tokens=3, output_tokens=2, model=model),
-                common,
-                citations_json="[1, 2]",
-            )
-
-    spec = CustomJudgeSpec(col="text", prompt="Check", allow_abstain=True)
-    assert "text" in spec.input_columns()
-    assert CustomJudgeSpec.compute_input_hash(
-        "a"
-    ) != CustomJudgeSpec.compute_input_hash("b")
-    assert "verdict" in CustomJudgeSpec.verdict_field_desc(
-        "pass_fail", allow_abstain=True
+    fn = evals.judge("text", "ok?").bind(
+        BindContext(Settings(llm="openai/gpt-4o-mini", llm_params=_boom_params), None)
     )
-    assert CustomJudgeSpec.truncate_text("hello world", 5) == "hello"
+    assert fn.__name__ == "evals_judge"
+    # None input must not invoke llm_params.
+    missing = fn(None)
+    assert missing.error == "missing_input"
+    assert calls == 0
+    # Callable llm_params failure is isolated in Score.error.
+    failed = fn("hello")
+    assert failed.error == "RuntimeError: sts expired"
+    assert calls == 1
 
-    rows = (
-        dc.read_values(text=["ok", "refuse", "boom"], session=test_session)
-        .settings(llm="openai/gpt-4o-mini")
-        .map(res=spec)
-        .to_values("res")
+    # Invalid context rejected at construction.
+    for bad_ctx in ("", 123):
+        with pytest.raises(ValueError, match="context"):
+            evals.judge("text", "ok?", context=bad_ctx)  # type: ignore[arg-type]
+
+    # Extra fields, dict key types/order, sets, cycles, and local file edits.
+    class _Extra(DataModel):
+        model_config = ConfigDict(extra="allow")
+        x: int
+
+    assert _compute_input_hash(_Extra(x=1, a="1")) != _compute_input_hash(
+        _Extra(x=1, a="2")
     )
-    assert rows[0].passed is True
-    assert rows[0].citations_json == "[1, 2]"
-    assert rows[0].usage == Usage(
-        input_tokens=3, output_tokens=2, model="openai/gpt-4o-mini"
+    assert _compute_input_hash({1: "a"}) != _compute_input_hash({"1": "a"})
+    assert _compute_input_hash({1: "a", "1": "b"}) == _compute_input_hash(
+        {"1": "b", 1: "a"}
     )
-    assert rows[1].verdict == "abstain"
-    assert rows[1].rationale == "insufficient_evidence"
-    assert rows[2].error == "RuntimeError: boom"
+    assert _compute_input_hash({1, 2, 3}) == _compute_input_hash({3, 1, 2})
+    cyc: dict[str, Any] = {}
+    cyc["self"] = cyc
+    assert isinstance(_compute_input_hash(cyc), str)
+
+    p = tmp_path / "local.txt"
+    p.write_text("aaa")
+    h1 = _compute_input_hash(File.at(p))
+    p.write_text("bbb")
+    h2 = _compute_input_hash(File.at(p))
+    assert h1 != h2
+    # Empty File(path="") inside context/model must not raise FileError.
+    assert isinstance(
+        _compute_input_hash(
+            "hello", _ModelWithFileAndLabel(file=File(path=""), label="x")
+        ),
+        str,
+    )
 
 
 def test_judge_fallback_change_avoids_checkpoint_reuse(
@@ -1177,50 +1197,3 @@ def test_judge_fallback_change_avoids_checkpoint_reuse(
     assert len(loaded) == 1
     assert loaded[0].passed is False
     assert loaded[0].rationale == "fallback_b"
-
-
-def test_row_spec_bind_row_hashes_wrapped_fn_and_avoids_checkpoint_collision(
-    test_session, monkeypatch
-):
-    class _AddSpec(RowSpec):
-        spec_name = "custom.add"
-        return_type = int
-
-        def __init__(self, fn):
-            self._fn = fn
-
-        def input_columns(self) -> list[str]:
-            return ["x"]
-
-        def bind(self, ctx: BindContext):
-            return self._bind_row(self._fn, cache_id="shared-cache-id", ctx=ctx)
-
-    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
-    monkeypatch.delenv("DATACHAIN_IGNORE_CHECKPOINTS", raising=False)
-
-    dc.read_values(x=[5], session=test_session).save("rowspec_src")
-
-    def add_one(x: int) -> int:
-        return x + 1
-
-    def add_two(x: int) -> int:
-        return x + 2
-
-    chain1 = dc.read_dataset("rowspec_src", session=test_session).map(
-        y=_AddSpec(add_one)
-    )
-    chain2 = dc.read_dataset("rowspec_src", session=test_session).map(
-        y=_AddSpec(add_two)
-    )
-    udf1 = chain1._query.steps[-1].udf.inner
-    udf2 = chain2._query.steps[-1].udf.inner
-    assert udf1.hash(include_body=True) != udf2.hash(include_body=True)
-    assert udf1.hash(include_body=False) != udf2.hash(include_body=False)
-
-    reset_session_job_state()
-    chain1.save("rowspec_out")
-    assert dc.read_dataset("rowspec_out", session=test_session).to_values("y") == [6]
-
-    reset_session_job_state()
-    chain2.save("rowspec_out")
-    assert dc.read_dataset("rowspec_out", session=test_session).to_values("y") == [7]

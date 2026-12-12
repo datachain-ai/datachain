@@ -857,6 +857,29 @@ def analyze(file: dc.File, client) -> Analysis:
    .save("analyzed"))
 ```
 
+**Deterministic checks and LLM judging (`dc.checks.*` vs `dc.evals.judge()` vs `dc.llm.*`):**
+
+Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `sensors`, `compatible`), `dc.evals.judge()` for rubric verdicts (`Score` keeps `error` and `verdict="abstain"` separate from `0.0` / `passed=False`), and `dc.llm.*` for general generation or structured extraction.
+
+```python
+scored = (
+    dc.read_values(question=["2+2?"], answer=["4"])
+    .settings(llm="openai/gpt-4o-mini")
+    .map(
+        leak=dc.checks.secrets("answer"),
+        grade=dc.evals.judge(
+            "answer",
+            "Is the answer correct?",
+            context="question",
+            allow_abstain=True,
+        ),
+    )
+    .save("eval_scores")
+)
+# Inspect errors/abstentions separately from failed verdicts:
+errors = scored.filter(dc.C("grade.error").isnot(None))
+```
+
 **Metadata analytics (no Python needed):**
 
 ```python

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
@@ -8,8 +9,9 @@ from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from pydantic import BaseModel, Field
 
 from datachain.evals.types import Score, ScoreVerdict
-from datachain.lib.file import File
-from datachain.lib.udf import BindContext, RowSpec
+from datachain.lib.file import File, FileError
+from datachain.lib.udf import BindContext, BoundSpec
+from datachain.lib.utils import DataChainParamsError
 from datachain.llm import engine
 from datachain.llm.content import (
     DEFAULT_FRAMES,
@@ -45,7 +47,7 @@ WINDOW_AGGS = get_args(WindowAgg)
 
 @dataclass(frozen=True)
 class Windowed:
-    """Windowed splitting config for :func:`datachain.evals.judge`.
+    """Windowed splitting config for `evals.judge`.
 
     Args:
         overlap_tokens: Token overlap between adjacent windows (`>= 0`,
@@ -60,8 +62,9 @@ class Windowed:
               first error, then `"abstain"`).
             - `"all_pass"`: stops early on the first non-`"pass"` window
               (`"fail"`, `"abstain"`, or error).
-            - `"min"` / `"max"`: evaluates all windows and takes the min/max
-              score (or first error / `"abstain"`).
+            - `"min"` / `"max"`: takes the min/max score across windows,
+              stopping early on the first error (scanning past `"abstain"` so
+              a later error still takes precedence).
     """
 
     overlap_tokens: int = 512
@@ -84,7 +87,8 @@ class Windowed:
 JudgeStrategy = Literal["head_tail", "tail", "windowed"] | Windowed
 
 _CHARS_PER_TOKEN = 4
-_MAX_MEDIA_LABEL_CHARS = 128
+_MAX_MEDIA_LABEL_CHARS = 256
+_LOCAL_HASH_MAX_BYTES = 10 * 1024 * 1024
 _TRUNCATE_MARKER = "\n...[truncated]...\n"
 _MISPLACED_JUDGE_PARAMS: dict[str, str] = {
     "overlap_tokens": "strategy=Windowed(overlap_tokens=...)",
@@ -145,32 +149,78 @@ def _truncate_chars(
     return text[:head] + _TRUNCATE_MARKER + text[-(keep - head) :]
 
 
-def _value_fingerprint(value: Any) -> Any:  # noqa: PLR0911
+def _file_fingerprint(value: File) -> dict[str, Any]:
+    fp: dict[str, Any] = {
+        "kind": "file",
+        "hash": value.get_hash(),
+        "size": value.size,
+    }
+    if (
+        value.path
+        and not value.etag
+        and (not value.source or value.source.startswith("file://"))
+    ):
+        try:
+            fs_path = value.get_fs_path()
+            st = os.stat(fs_path)
+            fp["size"] = st.st_size
+            if st.st_size <= _LOCAL_HASH_MAX_BYTES:
+                with open(fs_path, "rb") as f:
+                    fp["sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+            else:
+                fp["mtime_ns"] = st.st_mtime_ns
+        except (OSError, FileError):
+            pass
+    return fp
+
+
+def _value_fingerprint(value: Any, _seen: frozenset[int] = frozenset()) -> Any:  # noqa: PLR0911
     if value is None:
         return {"kind": "none"}
     if isinstance(value, File):
-        return {"kind": "file", "hash": value.get_hash(), "size": value.size}
-    if isinstance(value, BaseModel):
-        return {
-            "kind": "model",
-            "type": type(value).__qualname__,
-            "fields": {
-                name: _value_fingerprint(getattr(value, name))
-                for name in type(value).model_fields
-            },
-        }
+        return _file_fingerprint(value)
     if isinstance(value, bytes):
         return {"kind": "bytes", "sha256": hashlib.sha256(value).hexdigest()}
-    if isinstance(value, dict):
-        return {
-            "kind": "dict",
-            "items": sorted(
-                ((str(k), _value_fingerprint(v)) for k, v in value.items()),
-                key=lambda kv: kv[0],
-            ),
-        }
-    if isinstance(value, (list, tuple)):
-        return {"kind": "seq", "items": [_value_fingerprint(v) for v in value]}
+    if isinstance(value, (BaseModel, dict, list, tuple, set, frozenset)):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return {"kind": "cycle"}
+        seen = _seen | {obj_id}
+        if isinstance(value, BaseModel):
+            fields = {
+                name: _value_fingerprint(getattr(value, name), seen)
+                for name in type(value).model_fields
+            }
+            if value.model_extra:
+                fields["__extra__"] = {
+                    k: _value_fingerprint(v, seen)
+                    for k, v in sorted(value.model_extra.items())
+                }
+            return {"kind": "model", "type": type(value).__qualname__, "fields": fields}
+        if isinstance(value, dict):
+            items = [
+                (
+                    type(k).__qualname__,
+                    json.dumps(
+                        _value_fingerprint(k, seen),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    _value_fingerprint(v, seen),
+                )
+                for k, v in value.items()
+            ]
+            items.sort(key=lambda item: (item[0], item[1]))
+            return {"kind": "dict", "items": items}
+        if isinstance(value, (set, frozenset)):
+            encoded = sorted(
+                json.dumps(
+                    _value_fingerprint(v, seen), sort_keys=True, separators=(",", ":")
+                )
+                for v in value
+            )
+            return {"kind": "set", "items": encoded}
+        return {"kind": "seq", "items": [_value_fingerprint(v, seen) for v in value]}
     return {"kind": "value", "type": type(value).__qualname__, "text": str(value)}
 
 
@@ -184,27 +234,78 @@ def _compute_input_hash(value: Any, context: Any = None) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def _is_media_label(parts: list[Any], idx: int, max_chars: int) -> bool:
+    part = parts[idx]
+    return (
+        isinstance(part, Text)
+        and idx + 1 < len(parts)
+        and not isinstance(parts[idx + 1], Text)
+        and bool(part.text.strip())
+        and len(part.text) <= max_chars
+    )
+
+
 def _apply_text_budget(
-    parts: list[Any], max_input_tokens: int, strategy: TruncateMode
+    input_parts: list[Any],
+    ctx_parts: list[Any],
+    max_input_tokens: int,
+    strategy: TruncateMode,
 ) -> list[Any]:
     budget = max_input_tokens * _CHARS_PER_TOKEN
-    text_pos = [i for i, p in enumerate(parts) if isinstance(p, Text)]
-    total = sum(len(parts[i].text) for i in text_pos)
-    if total <= budget or not text_pos:
-        return parts
-    out = list(parts)
-    rem_budget, rem_total = budget, total
+    all_parts = [*input_parts, *ctx_parts]
+    total_all = sum(len(p.text) for p in all_parts if isinstance(p, Text))
+    if total_all <= budget:
+        return all_parts
+
+    pinned_idx = {
+        i
+        for i in range(len(input_parts))
+        if _is_media_label(input_parts, i, _MAX_MEDIA_LABEL_CHARS)
+    }
+    text_pos = [
+        i
+        for i, p in enumerate(input_parts)
+        if isinstance(p, Text) and i not in pinned_idx
+    ]
+    pinned_chars = sum(len(input_parts[i].text) for i in pinned_idx)
+    avail = max(0, budget - pinned_chars)
+
+    # Preserve short context intact (capped at half of avail when input needs space).
+    kept_ctx = list(ctx_parts)
+    ctx_chars = sum(len(p.text) for p in kept_ctx if isinstance(p, Text))
+    input_total = sum(len(input_parts[i].text) for i in text_pos)
+    if kept_ctx and ctx_chars > 0:
+        max_ctx = max(0, avail - input_total)
+        ctx_cap = max(max_ctx, avail // 2) if text_pos else avail
+        if ctx_chars > ctx_cap:
+            ctx_text = kept_ctx[0].text
+            prefix = "Context:\n" if ctx_text.startswith("Context:\n") else ""
+            body_cap = max(0, ctx_cap - len(prefix))
+            truncated_ctx = (
+                prefix + _truncate_chars(ctx_text[len(prefix) :], body_cap, strategy)
+                if body_cap > 0
+                else _truncate_chars(ctx_text, ctx_cap, strategy)
+            )
+            kept_ctx = [Text(truncated_ctx)] if truncated_ctx else []
+            ctx_chars = len(truncated_ctx)
+
+    out = list(input_parts)
+    rem_budget = max(0, avail - ctx_chars)
+    rem_total = input_total
     for idx, pos in enumerate(text_pos):
-        text = parts[pos].text
+        text = input_parts[pos].text
         alloc = (
             rem_budget
             if idx == len(text_pos) - 1
-            else max(0, int(rem_budget * (len(text) / rem_total)))
+            else max(0, int(rem_budget * (len(text) / max(1, rem_total))))
         )
         out[pos] = Text(_truncate_chars(text, alloc, strategy))
         rem_budget = max(0, rem_budget - len(out[pos].text))
         rem_total = max(1, rem_total - len(text))
-    return out
+
+    combined = [*out, *kept_ctx]
+    non_empty = [p for p in combined if not (isinstance(p, Text) and not p.text)]
+    return non_empty or combined
 
 
 def _verdict_field_desc(kind: JudgeKind, *, allow_abstain: bool) -> str:
@@ -242,12 +343,7 @@ def _partition_windowed_parts(
     while i < len(input_parts):
         part = input_parts[i]
         if isinstance(part, Text):
-            if (
-                i + 1 < len(input_parts)
-                and not isinstance(input_parts[i + 1], Text)
-                and part.text.strip()
-                and len(part.text) <= max_label
-            ):
+            if _is_media_label(input_parts, i, max_label):
                 pinned.extend((part, input_parts[i + 1]))
                 pinned_chars += len(part.text)
                 i += 2
@@ -270,16 +366,15 @@ def _sum_usage(usages: list[Usage | None]) -> Usage | None:
         model=next(iter(models)) if len(models) == 1 else "",
         cache_read_tokens=_sum_tokens(u.cache_read_tokens for u in present),
         reasoning_tokens=_sum_tokens(u.reasoning_tokens for u in present),
-        cost_usd=_sum_costs(u.cost_usd for u in present),
+        cost_usd=_sum_costs(u.cost_usd if u is not None else None for u in usages),
     )
 
 
-def _error_score(
-    exc: Exception, common: dict[str, Any], *, owner: str = "evals.judge"
-) -> Score:
+def _error_score(exc: Exception, common: dict[str, Any]) -> Score:
     safe_err = _sanitize_error(exc)
-    logger.warning("%s failed for a row, recording Score.error: %s", owner, safe_err)
-    usage: Usage | None = getattr(exc, "usage", None)
+    logger.warning("evals.judge failed for a row, recording Score.error: %s", safe_err)
+    raw_usage = getattr(exc, "usage", None)
+    usage = raw_usage if isinstance(raw_usage, Usage) else None
     source = usage.model if usage is not None and usage.model else common["source"]
     return Score(error=safe_err, usage=usage, **{**common, "source": source})
 
@@ -330,8 +425,8 @@ def _normalize_strategy(
 
 
 @dataclass
-class JudgeSpec(RowSpec):
-    """A configured ``evals.judge()`` operation for ``.map()``."""
+class JudgeSpec(BoundSpec):
+    """A configured `evals.judge()` operation for `.map()`."""
 
     col: str
     prompt: str
@@ -346,33 +441,14 @@ class JudgeSpec(RowSpec):
     retries: int = 2
     fallback: str | list[str] | None = None
     params: dict[str, Any] = field(default_factory=dict)
-    spec_name: str = field(default="evals.judge", init=False)
-    return_type: Any = field(default=Score, init=False)
-
-    compute_input_hash = staticmethod(_compute_input_hash)
-    truncate_text = staticmethod(_truncate_chars)
-    verdict_field_desc = staticmethod(_verdict_field_desc)
-
-    def _misplaced_params(self) -> dict[str, str]:
-        return _MISPLACED_JUDGE_PARAMS
-
-    def _reserved_params(self) -> frozenset[str]:
-        return _JUDGE_RESERVED_PARAMS | frozenset(self._misplaced_params())
-
-    def _validate_strategy(self) -> None:
-        self.strategy = _normalize_strategy(
-            self.strategy, self.kind, self.max_input_tokens
-        )
-
-    def _validate_bind(self, ctx: BindContext) -> None:
-        """Optional bind-time schema/settings validation hook for subclasses."""
-
-    def _verdict_schema(self) -> type[BaseModel]:
-        return _VERDICT_SCHEMAS[(self.kind, self.allow_abstain)]
 
     def __post_init__(self) -> None:
         if not isinstance(self.col, str) or not self.col:
             raise ValueError("col must be a non-empty column name")
+        if self.context_col is not None and (
+            not isinstance(self.context_col, str) or not self.context_col
+        ):
+            raise ValueError("context must be a non-empty column name")
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ValueError("prompt must be a non-empty string")
         if self.llm is not None and (
@@ -393,16 +469,16 @@ class JudgeSpec(RowSpec):
             raise ValueError(
                 f"max_input_tokens must be an int >= 1, got {self.max_input_tokens!r}"
             )
-        self._validate_strategy()
-        misplaced_map = self._misplaced_params()
-        misplaced = sorted(misplaced_map.keys() & self.params.keys())
+        self.strategy = _normalize_strategy(
+            self.strategy, self.kind, self.max_input_tokens
+        )
+        misplaced = sorted(_MISPLACED_JUDGE_PARAMS.keys() & self.params.keys())
         if misplaced:
             hints = "; ".join(
-                f"{name} -> pass via {misplaced_map[name]}" for name in misplaced
+                f"{name} -> pass via {_MISPLACED_JUDGE_PARAMS[name]}"
+                for name in misplaced
             )
-            raise ValueError(
-                f"unsupported {self.spec_name}() keyword argument(s): {hints}"
-            )
+            raise ValueError(f"unsupported evals.judge() keyword argument(s): {hints}")
         _validate_call_args(
             col=self.col,
             context_col=self.context_col,
@@ -411,15 +487,15 @@ class JudgeSpec(RowSpec):
             frames=self.frames,
             max_edge=self.max_edge,
             params=self.params,
-            reserved=self._reserved_params(),
-            owner=f"datachain.{self.spec_name}",
+            reserved=_JUDGE_RESERVED_PARAMS,
+            owner="datachain.evals.judge",
         )
 
     def _resolve_model(self, settings: "Settings") -> str:
         model = self.llm or settings.llm
         if not model or (isinstance(model, str) and not model.strip()):
             raise LLMConfigError(
-                f"no model configured for {self.spec_name}(); set one with "
+                "no model configured for evals.judge(); set one with "
                 '.settings(llm="provider/model") or a per-call llm="provider/model".'
             )
         return model
@@ -442,6 +518,7 @@ class JudgeSpec(RowSpec):
             "prompt": self.prompt,
             "kind": self.kind,
             "allow_abstain": self.allow_abstain,
+            "retries": self.retries,
             "frames": self.frames,
             "max_edge": self.max_edge,
             "max_input_tokens": self.max_input_tokens,
@@ -461,28 +538,24 @@ class JudgeSpec(RowSpec):
         return payload
 
     def identity(self, model: str | None = None, llm_params: Any = None) -> str:
-        """Deterministic config hash over all judge settings affecting output."""
+        """Deterministic config hash over static judge settings.
+
+        Callable `llm_params` are excluded from the hash (they are evaluated at
+        worker startup for credentials/tokens).
+        """
         payload = self._identity_payload(model, llm_params)
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
-
-    def _error_score(self, exc: Exception, common: dict[str, Any]) -> Score:
-        return _error_score(exc, common, owner=self.spec_name)
 
     def _verdict_to_score(
         self,
         verdict: BaseModel,
         usage: Usage | None,
         common: dict[str, Any],
-        *,
-        source_model: str = "",
-        citations_json: str | None = None,
     ) -> Score:
         fields: dict[str, Any] = {
             **common,
-            "source": (
-                source_model or (usage.model if usage else "") or common["source"]
-            ),
+            "source": (usage.model if usage else "") or common["source"],
             "usage": usage,
             "rationale": verdict.rationale or None,  # type: ignore[attr-defined]
         }
@@ -508,8 +581,6 @@ class JudgeSpec(RowSpec):
             return Score(**fields)
         else:
             fields["value"] = verdict.value  # type: ignore[attr-defined]
-        if citations_json is not None:
-            fields["citations_json"] = citations_json
         return Score(**fields)
 
     def _call_window(
@@ -526,7 +597,7 @@ class JudgeSpec(RowSpec):
             verdict, usage = engine.complete_structured(
                 model,
                 messages,
-                self._verdict_schema(),
+                _VERDICT_SCHEMAS[(self.kind, self.allow_abstain)],
                 self.retries,
                 self.fallback,
                 params,
@@ -535,7 +606,7 @@ class JudgeSpec(RowSpec):
         except ImportError:
             raise
         except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score.error
-            return self._error_score(exc, common)
+            return _error_score(exc, common)
 
     def _aggregate_windows(
         self,
@@ -558,8 +629,11 @@ class JudgeSpec(RowSpec):
                 else f"[window {i}/{n_windows}]"
                 for i, s in enumerate(scores, 1)
             )
+            sources = {s.source for s in scores if s.source}
+            source = next(iter(sources)) if len(sources) == 1 else common["source"]
             return scores[0].model_copy(
                 update={
+                    "source": source,
                     "rationale": rationale,
                     "usage": _sum_usage([s.usage for s in scores]),
                 }
@@ -640,10 +714,16 @@ class JudgeSpec(RowSpec):
             )
             scores.append(win)
             if (
-                strategy.agg == "any_fail" and win.error is None and win.passed is False
-            ) or (
-                strategy.agg == "all_pass"
-                and (win.error is not None or win.passed is not True)
+                (
+                    strategy.agg == "any_fail"
+                    and win.error is None
+                    and win.passed is False
+                )
+                or (
+                    strategy.agg == "all_pass"
+                    and (win.error is not None or win.passed is not True)
+                )
+                or (strategy.agg in ("min", "max") and win.error is not None)
             ):
                 return _window_result(idx, win, n_windows, scores, common)
         return self._aggregate_windows(strategy, scores, n_windows, common)
@@ -671,14 +751,14 @@ class JudgeSpec(RowSpec):
         if self.strategy == "windowed":
             raise AssertionError("strategy='windowed' should be normalized")
         parts = _apply_text_budget(
-            [*input_parts, *ctx_parts], self.max_input_tokens, self.strategy
+            input_parts, ctx_parts, self.max_input_tokens, self.strategy
         )
         return self._call_window(model, params, parts, common)
 
     def _run(
         self,
         model: str,
-        params: dict[str, Any],
+        params: dict[str, Any] | Callable[[], dict[str, Any]],
         value: Any,
         context: Any = None,
         *,
@@ -687,24 +767,32 @@ class JudgeSpec(RowSpec):
         common: dict[str, Any] = {
             "source": model,
             "config_hash": (
-                self.identity(model, params) if config_hash is None else config_hash
+                self.identity(model, None if callable(params) else params)
+                if config_hash is None
+                else config_hash
             ),
             "input_hash": "",
         }
         try:
-            common["input_hash"] = self.compute_input_hash(value, context)
+            common["input_hash"] = _compute_input_hash(value, context)
             if value is None:
                 return Score(error="missing_input", **common)
-            return self._run_strategy(model, params, value, context, common)
+            resolved_params = params() if callable(params) else params
+            return self._run_strategy(model, resolved_params, value, context, common)
         except ImportError:
             raise
         except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score.error
-            return self._error_score(exc, common)
+            return _error_score(exc, common)
 
     def bind(self, ctx: BindContext) -> Callable:
-        self._validate_target(ctx.target)
+        if ctx.target is not None and (
+            getattr(ctx.target, "is_output_batched", False)
+            or getattr(ctx.target, "is_input_batched", False)
+        ):
+            raise DataChainParamsError(
+                "evals.judge() processes one row at a time; use .map()"
+            )
         model = self._resolve_model(ctx.settings)
-        self._validate_bind(ctx)
         llm_params = (
             _snapshot(ctx.settings.llm_params)
             if isinstance(ctx.settings.llm_params, dict)
@@ -721,14 +809,29 @@ class JudgeSpec(RowSpec):
             params=_snapshot(self.params),
         )
         params = _lazy_params(llm_params, spec.params)
-        return spec._bind_row(
-            lambda *vals: spec._run(model, params(), *vals, config_hash=config_hash),
-            config_hash,
-            ctx=ctx,
-        )
+
+        if spec.context_col:
+
+            def run_with_context(value, context, _id=config_hash) -> Score:
+                return spec._run(model, params, value, context, config_hash=config_hash)
+
+            fn: Callable = run_with_context
+        else:
+
+            def run(value, _id=config_hash) -> Score:
+                return spec._run(model, params, value, None, config_hash=config_hash)
+
+            fn = run
+
+        fn.__name__ = fn.__qualname__ = "evals_judge"
+        return fn
 
     def input_columns(self) -> list[str]:
         return [self.col, self.context_col] if self.context_col else [self.col]
+
+    @property
+    def output_count(self) -> int:
+        return 1
 
 
 def judge(
@@ -754,7 +857,7 @@ def judge(
     `Score.error` and never become `0.0` or `passed=False`.
 
     Args:
-        col: Input column to judge (text, image, video, document, or model).
+        col: Input column to judge (text, image, video, or model).
         prompt: Grading instructions.
         kind: `"pass_fail"` (sets `passed` and `0.0`/`1.0`) or `"score"` (numeric).
         context: Optional extra column sent as context.
@@ -769,21 +872,21 @@ def judge(
         frames: Frames sampled from a `VideoFragment` input.
         max_edge: Longest side in pixels for sampled video frames.
         llm: Per-call `"provider/model"` override over `.settings(llm=...)`.
-        retries: Transient and schema-validation retry budget.
+        retries: Transient provider error retry budget.
         fallback: Model string(s) tried if the primary model fails.
         **params: Extra arguments forwarded to the underlying model call.
 
     Example:
         ```py
+        import datachain as dc
         from datachain import evals
 
+        chain = dc.read_values(
+            question=["What is 2+2?"],
+            answer=["4"],
+        )
         scored = chain.settings(llm="openai/gpt-4o-mini").map(
             ok=evals.judge("answer", "Is the answer correct?", context="question"),
-            trace_ok=evals.judge(
-                "transcript",
-                "Flag any policy violation.",
-                strategy=evals.Windowed(max_windows=6, agg="all_pass"),
-            ),
         )
         ```
     """

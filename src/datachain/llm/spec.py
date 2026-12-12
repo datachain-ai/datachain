@@ -200,20 +200,33 @@ def _without_secrets(value: Any) -> Any:
 
 
 _MAX_ERROR_LEN = 240
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@")
-_URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s\"']+")
+_MAX_SANITIZE_INPUT_LEN = 4096
+_URL_USERINFO_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,15}://)[^/\s@]+@"
+)
+_URL_QUERY_RE = re.compile(r"(?<![A-Za-z])(https?://[^\s?#]+)\?[^\s\"']+")
+_QUOTED_OR_BARE = (
+    r"(?:\\?\"(?:[^\"\\]|\\.)*(?:\\?\"|$)|\\?'(?:[^'\\]|\\.)*(?:\\?'|$)|[^\s,;\"']+)"
+)
 _AUTH_SECRET_RE = re.compile(
     r"(?i)(?:"
-    r"\bbearer\s+[^\s,;\"']+"
-    r"|[\"']?\b(?:api[_-]?key|token|secret|password)\b[\"']?"
-    r"\s*[=:]\s*(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s,;\"']+)"
-    r"|\bsk-[A-Za-z0-9_-]{8,}"
+    r"\\?[\"']?\bauthorization\b\\?[\"']?\s*[:=]\s*"
+    r"\\?[\"']?(?:bearer|basic|token)\s+[^\s,;\"'\\]+\\?[\"']?"
+    r"|\bbearer\s+(?!of\b|auth(?:entication|orization)?\b|token\b)[^\s,;\"']{4,}"
+    r"|\\?[\"']?\b(?:\w+[_-]){0,4}(?:api[_-]?key|secret|password)(?:[_-]\w+){0,4}\b"
+    r"\\?[\"']?\s*[=:]\s*" + _QUOTED_OR_BARE + r"|\\?[\"']?\b(?:\w+[_-]){0,4}token\b"
+    r"\\?[\"']?\s*[=:]\s*(?!\d+(?:[\s,;)\]}]|$))"
+    + _QUOTED_OR_BARE
+    + r"|\b(?:sk-[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,}"
+    r"|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{12,}|xox[abpr]-[A-Za-z0-9-]{10,}"
+    r"|hf_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b"
     r")"
 )
 
 
 def _sanitize_error(exc: Exception) -> str:
-    msg = _URL_USERINFO_RE.sub(r"\1", str(exc))
+    msg = str(exc)[:_MAX_SANITIZE_INPUT_LEN]
+    msg = _URL_USERINFO_RE.sub(r"\1", msg)
     msg = _URL_QUERY_RE.sub(r"\1?[redacted]", msg)
     msg = _AUTH_SECRET_RE.sub("[redacted]", msg)
     full = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__

@@ -96,7 +96,27 @@ def test_pep_604_union_syntax():
 
 
 def test_list_of_optional_literal_is_nullable_element():
+    from datachain.lib.signal_schema import SignalSchema
+
     sql_type = python_to_sql(list[Literal["a", "b"] | None])
     assert sql_type.to_dict() == Array(SQLType.as_nullable(String)).to_dict()
     lit_none_list = python_to_sql(list[Literal["a", None]])  # noqa: PYI061
     assert lit_none_list.to_dict() == Array(SQLType.as_nullable(String)).to_dict()
+
+    # Numeric literal unions, list[Literal union], bare list, nested Literal[None].
+    assert python_to_sql(Literal[1] | Literal[2]) == Int64  # noqa: PYI030
+    assert (
+        python_to_sql(list[Literal[1] | Literal[2]]).to_dict()  # noqa: PYI030
+        == Array(Int64).to_dict()
+    )
+    assert SignalSchema({"items": list}).is_nullable_column("items", list) is False
+    lit_union = str | Literal["pending", None]  # noqa: PYI051, PYI061
+    assert SignalSchema({"s": lit_union}).is_nullable_column("s", lit_union) is True
+    assert (
+        SignalSchema({"x": Literal[1]}).hash()
+        != SignalSchema({"x": Literal["1"]}).hash()
+    )
+    assert (
+        SignalSchema({"x": Literal[1, None] | None}).serialize()["x"]  # noqa: PYI061
+        == "Optional[int]"
+    )
