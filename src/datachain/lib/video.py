@@ -169,8 +169,8 @@ def _stream_video_info(
     container, video_stream, *, include_rotation: bool = False
 ) -> Video:
     fps = _video_fps(video_stream)
-    width = int(video_stream.width or 0)
-    height = int(video_stream.height or 0)
+    width = int(video_stream.codec_context.width or 0)
+    height = int(video_stream.codec_context.height or 0)
     rotation = (
         _video_stream_rotation(container, video_stream) if include_rotation else 0
     )

@@ -710,8 +710,10 @@ def _noise_mp4() -> bytes:
     buf = io.BytesIO()
     with av.open(buf, "w", format="mp4") as container:
         stream = container.add_stream("mpeg4", rate=30)
-        stream.width, stream.height, stream.pix_fmt = 640, 480, "yuv420p"
-        stream.bit_rate = 100_000_000
+        stream.codec_context.width = 640
+        stream.codec_context.height = 480
+        stream.codec_context.pix_fmt = "yuv420p"
+        stream.codec_context.bit_rate = 100_000_000
         rng = np.random.default_rng(0)
         for _ in range(60):
             pixels = rng.integers(0, 256, (480, 640, 3), np.uint8)
@@ -936,8 +938,10 @@ def test_video_info_http_server_without_range_support(
 
     with av.open(str(tmp_path / "v.mp4"), "w") as container:
         stream = container.add_stream("mpeg4", rate=30)
-        stream.width, stream.height, stream.pix_fmt = 320, 240, "yuv420p"
-        stream.bit_rate = 20_000_000
+        stream.codec_context.width = 320
+        stream.codec_context.height = 240
+        stream.codec_context.pix_fmt = "yuv420p"
+        stream.codec_context.bit_rate = 20_000_000
         rng = np.random.default_rng(0)
         for _ in range(30):
             pixels = rng.integers(0, 256, (240, 320, 3), np.uint8)

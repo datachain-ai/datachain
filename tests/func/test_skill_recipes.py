@@ -172,8 +172,8 @@ def _write_video(path, seconds):
     av = pytest.importorskip("av")
     with av.open(str(path), "w") as container:
         stream = container.add_stream("mpeg4", rate=1)
-        stream.width = stream.height = 16
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
         for _ in range(seconds):
             container.mux(stream.encode(av.VideoFrame(16, 16, "yuv420p")))
         container.mux(stream.encode())
