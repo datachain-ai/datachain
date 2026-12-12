@@ -472,7 +472,7 @@ def test_read_of_an_unpinned_file_changed_since_listed_fails(
         requests.clear()
         # a file with no bytes answers a range with no etag
         with pytest.raises(
-            FileNotFoundError, match=r"changed .* \((etag|size) was"
+            FileNotFoundError, match=r"changed .* \((etag|md5|size) was"
         ) as e:
             read(file)
         [request] = requests
@@ -502,6 +502,8 @@ def test_unpinned_read_that_cannot_be_checked_is_left_to_the_stream(
     file = listed("cat", pinned=False)
     target = file if field in ("size", "etag") else client.fs
     monkeypatch.setattr(target, field, value, raising=False)
+    if cloud_type == "gs" and field == "etag" and not value:
+        monkeypatch.setattr(file, "md5", "", raising=False)
 
     if field == "etag" and value:
         with pytest.raises(FileNotFoundError, match=r"changed .* \(etag was"):

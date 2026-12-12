@@ -745,10 +745,10 @@ def _row_prefetch_targets(
     to_fetch: list[File] = []
     targets: list[tuple[File, bool]] = []
     for obj in _row_files(row, batch_columns):
-        if not obj.path:
+        if not obj.path or obj._is_deleted_object():
             continue
         target = obj._prefetch_target()
-        if not target.path:
+        if not target.path or target._is_deleted_object():
             continue
         member = target is not obj
         if not member:  # a snapshot to evict, as the UDF may change its file
@@ -1291,10 +1291,16 @@ class Generator(UDFBase):
     async def _prefetch_file(
         self, file: File, download_cb: Callback | None = None
     ) -> bool:
+        if file._is_deleted_object():
+            return False
         target = file._prefetch_target()
-        if not target.path or (
-            self.prefetch_max_size is not None
-            and not 0 < target.size <= self.prefetch_max_size
+        if (
+            not target.path
+            or target._is_deleted_object()
+            or (
+                self.prefetch_max_size is not None
+                and not 0 < target.size <= self.prefetch_max_size
+            )
         ):
             return False
         return await target._prefetch(download_cb)

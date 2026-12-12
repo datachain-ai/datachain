@@ -606,6 +606,8 @@ chain.avg("column")
 ```python
 dc.read_storage("s3://bucket/", update=True, delta=True)
 # Defaults: delta_on=("file.path", "file.etag", "file.version"); delta_compare=None.
+# GCS skips the etag, so metadata-only changes are not reprocessed: key by
+# generation (file.version) with versions, compare file.md5 without.
 # Override delta_compare="file.last_modified" only when etag is unreliable (e.g. local FS).
 # Build scripts reading storage take this path; plain queries over an existing
 # listing do not — there, re-listing the bucket only costs time.

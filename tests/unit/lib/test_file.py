@@ -1350,6 +1350,82 @@ def test_cached_partial_read_looks_its_cache_path_up_once(catalog, mocker):
     assert get_path.call_count == 1
 
 
+def test_unpickle_legacy_file_without_md5():
+    import pickle
+
+    for cls in (File, ImageFile):
+        obj = cls(
+            source="gs://b", path="a.txt", etag="e1", md5="dropme", is_deleted=True
+        )
+        state = obj.__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k not in ("md5", "is_deleted")
+        }
+        restored = cls.__new__(cls)
+        restored.__setstate__(state)
+        assert restored.md5 == ""
+        assert restored.is_deleted is False
+        assert (
+            restored.get_hash()
+            == cls(source="gs://b", path="a.txt", etag="e1").get_hash()
+        )
+        roundtripped = pickle.loads(pickle.dumps(restored))  # noqa: S301
+        assert (roundtripped.md5, roundtripped.is_deleted) == ("", False)
+
+    class CustomAddedFieldsFile(File):
+        md5: int = 17  # type: ignore[assignment]
+        is_deleted: str = "no"  # type: ignore[assignment]
+
+    custom = CustomAddedFieldsFile(
+        source="gs://b", path="a.txt", etag="e1", md5=42, is_deleted="no"
+    )
+    restored_custom = CustomAddedFieldsFile.__new__(CustomAddedFieldsFile)
+    restored_custom.__setstate__(custom.__getstate__())
+    assert restored_custom.md5 == 42
+    assert restored_custom.is_deleted == "no"
+
+
+def test_file_subclass_overriding_is_deleted_is_not_treated_as_deleted(
+    tmp_path, test_session
+):
+    from fsspec.asyn import sync
+
+    import datachain as dc
+    from datachain import Generator
+    from datachain.asyn import get_loop
+    from datachain.lib.udf import _row_prefetch_targets
+
+    class Mine(File):
+        is_deleted: str = "no"  # type: ignore[assignment]
+
+    (tmp_path / "a.txt").write_bytes(b"hello")
+    mine = Mine(source=tmp_path.as_uri(), path="a.txt", size=5, is_deleted="no")
+    mine._set_stream(test_session.catalog)
+
+    assert mine._is_deleted_object() is False
+    assert mine.read_bytes() == b"hello"
+    assert mine.read_text() == "hello"
+    with mine.open("rb") as f:
+        assert f.read() == b"hello"
+
+    to_fetch, targets = _row_prefetch_targets([mine], None)
+    assert len(to_fetch) == 1 and len(targets) == 1
+
+    class DummyGen(Generator):
+        def process(self, file: File):
+            yield file.path
+
+    assert sync(get_loop(), DummyGen()._prefetch_file, mine) is True
+
+    res = (
+        dc.read_values(file=[mine], session=test_session)
+        .settings(prefetch=2)
+        .map(data=lambda file: file.read_bytes(), output=bytes)
+        .to_values("data")
+    )
+    assert res == [b"hello"]
+
+
 @pytest.mark.parametrize("file_type", [File, TextFile])
 def test_read_text_of_a_file_without_a_catalog_is_the_catalog_error(file_type):
     with pytest.raises(RuntimeError, match="catalog is not set"):

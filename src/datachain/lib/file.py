@@ -1,5 +1,7 @@
 import errno
+import functools
 import hashlib
+import inspect
 import io
 import logging
 import os
@@ -247,6 +249,10 @@ class File(DataModel):
             Defaults to Unix epoch (`1970-01-01T00:00:00`).
         location (dict | list[dict], optional): The location of the file.
             Defaults to `None`.
+        md5 (str): Hex-encoded MD5 of the file content, when provided by the
+            storage backend (GCS). Defaults to an empty string.
+        is_deleted (bool): True for a row for a deleted object of
+            ``read_storage(versions="all")``. Defaults to `False`.
     """
 
     source: str = Field(default="")
@@ -257,6 +263,44 @@ class File(DataModel):
     is_latest: bool = Field(default=True)
     last_modified: datetime = Field(default=TIME_ZERO)
     location: dict | list[dict] | None = Field(default=None)
+    md5: str = Field(default="")
+    is_deleted: bool = Field(default=False)
+
+    # fields added after the first eight, with what older datasets read as
+    _ADDED_COLUMNS: ClassVar[dict[str, Any]] = {"md5": "", "is_deleted": False}
+
+    @staticmethod
+    @functools.lru_cache(maxsize=1024)
+    def _class_inherits_added_field(model_cls: type, field: str) -> bool:
+        for base in model_cls.__mro__:
+            if base is File:
+                return True
+            if field in base.__dict__ or field in inspect.get_annotations(base):
+                return False
+        return False
+
+    @classmethod
+    def _inherits_added_field(cls, field: str) -> bool:
+        """Whether ``cls`` inherits ``File.<field>`` without overriding it."""
+        return File._class_inherits_added_field(cls, field)
+
+    def _has_inherited_md5(self) -> bool:
+        return (
+            type(self)._inherits_added_field("md5")
+            and isinstance(self.md5, str)
+            and bool(self.md5)
+        )
+
+    def _is_deleted_object(self) -> bool:
+        return (
+            type(self)._inherits_added_field("is_deleted") and self.is_deleted is True
+        )
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        for field, default in File._ADDED_COLUMNS.items():
+            if field not in self.__dict__ and type(self)._inherits_added_field(field):
+                self.__dict__[field] = default
 
     _datachain_column_types: ClassVar[dict[str, Any]] = {
         "source": String,
@@ -267,6 +311,8 @@ class File(DataModel):
         "is_latest": Boolean,
         "last_modified": DateTime,
         "location": JSON,
+        "md5": String,
+        "is_deleted": Boolean,
     }
     _hidden_fields: ClassVar[list[str]] = [
         "source",
@@ -275,6 +321,8 @@ class File(DataModel):
         "is_latest",
         "last_modified",
         "location",
+        "md5",
+        "is_deleted",
     ]
 
     _unique_id_keys: ClassVar[list[str]] = [
@@ -553,6 +601,10 @@ class File(DataModel):
         """
         return parent_path(self.path) if "/" in self.path else "."
 
+    def _raise_if_deleted(self) -> None:
+        if self._is_deleted_object():
+            raise FileError("object was deleted", self.source, self.path)
+
     @contextmanager
     def open(
         self,
@@ -598,6 +650,7 @@ class File(DataModel):
         if not writing and not write_cfg.is_empty():
             raise ValueError("write metadata options are only valid in write modes")
 
+        self._raise_if_deleted()
         if self.location and writing:
             raise VFileError(
                 "Writing to virtual file is not supported",
@@ -651,6 +704,7 @@ class File(DataModel):
         cache: bool = True,
         client: "Client | None" = None,
     ) -> Iterator["BinaryIO"]:
+        self._raise_if_deleted()
         if self._catalog is None:
             raise RuntimeError("Cannot open file: catalog is not set")
         if self.location:
@@ -710,6 +764,7 @@ class File(DataModel):
     def _open_checked_read(self, length: int = -1) -> Iterator["BinaryIO"]:
         """A stream to read the first ``length`` bytes from, or all: the bytes of
         the client's one checked request, or the stream of ``_open_read``."""
+        self._raise_if_deleted()
         block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
         if type(self)._open_read is not File._open_read:
             with self._open_read(block_size=block_size, cache=length < 0) as stream:
@@ -830,6 +885,7 @@ class File(DataModel):
         """
         if self._catalog is None:
             raise RuntimeError("Cannot save file: catalog is not set")
+        self._raise_if_deleted()
 
         destination = stringify_path(destination)
         client, rel_path = self._resolve_destination(destination, client_config)
@@ -972,6 +1028,7 @@ class File(DataModel):
         """
         if self._catalog is None:
             raise RuntimeError("Cannot export file: catalog is not set")
+        self._raise_if_deleted()
 
         self._caching_enabled = use_cache
 
@@ -1081,8 +1138,12 @@ class File(DataModel):
     async def _prefetch(self, download_cb: "Callback | None" = None) -> bool:
         if self._catalog is None:
             raise RuntimeError("cannot prefetch file because catalog is not setup")
+        if self._is_deleted_object():
+            return False
 
         file = self._prefetch_target()
+        if file._is_deleted_object():
+            return False
         client = self._catalog.get_client(file.source)
         await client._download(file, callback=download_cb or self._download_cb)
         file._set_stream(
@@ -1197,7 +1258,8 @@ class File(DataModel):
         return self._catalog.get_client(self.source).fs
 
     def get_hash(self) -> str:
-        fingerprint = f"{self.source}/{self.path}/{self.version}/{self.etag}"
+        digest = self.md5 if self._has_inherited_md5() else self.etag
+        fingerprint = f"{self.source}/{self.path}/{self.version}/{digest}"
         if self.location:
             fingerprint += f"/{self.location}"
         return sha256(fingerprint.encode()).hexdigest()
@@ -1212,6 +1274,7 @@ class File(DataModel):
         if self._catalog is None:
             raise RuntimeError("Cannot resolve file: catalog is not set")
 
+        self._raise_if_deleted()
         if self.location:
             raise VFileError(
                 "Resolving a virtual file is not supported",
@@ -1249,6 +1312,7 @@ class File(DataModel):
             version="",
             is_latest=True,
             last_modified=TIME_ZERO,
+            md5="",
         )
         res._set_stream(self._catalog)
         return res
@@ -1303,6 +1367,8 @@ class FileRow(NamedTuple):
     is_latest: bool = True
     last_modified: datetime = TIME_ZERO
     location: dict | list[dict] | None = None
+    md5: str = ""
+    is_deleted: bool = False
 
     # File's path helpers, which read only ``path``: no File is built
     @property
@@ -2300,6 +2366,7 @@ class ArrowRow(DataModel):
     @contextmanager
     def open(self):
         """Stream row contents from indexed file."""
+        self.file._raise_if_deleted()
         from pyarrow.csv import ParseOptions, ReadOptions
         from pyarrow.dataset import CsvFileFormat
 

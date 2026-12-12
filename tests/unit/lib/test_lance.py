@@ -1089,6 +1089,138 @@ def test_lance_storage_options_merge_the_given_options(uri, cfg, so, expected):
     assert arrow._lance_storage_options(uri, cfg, so) == expected
 
 
+def test_lance_storage_options_applies_fsspec_gcs_anon_config(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "gs", {"anon": True})
+    assert arrow._lance_storage_options("gs://public/a.lance", {}) == {
+        "google_skip_signature": "true"
+    }
+    assert arrow._lance_storage_options(
+        "gs://public/a.lance", {}, {"google_service_account": "/sa.json"}
+    ) == {"google_service_account": "/sa.json"}
+
+
+def test_lance_azure_connection_string_overrides_conf_account_and_key(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "az",
+        {
+            "account_name": "defaultaccount",
+            "account_key": "defaultkey",
+            "sas_token": "defaultsas",
+        },
+    )
+    opts = arrow._lance_storage_options(
+        "az://container/tbl.lance",
+        {"connection_string": "AccountName=callaccount;AccountKey=callkey"},
+    )
+    assert opts == {
+        "azure_storage_account_name": "callaccount",
+        "azure_storage_account_key": "callkey",
+    }
+
+
+def test_lance_s3_explicit_storage_options_strip_inherited_session_token(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {"key": "OLD-KEY", "secret": "OLD-SECRET", "token": "OLD-TOKEN"},
+    )
+    opts = arrow._lance_storage_options(
+        "s3://bucket/tbl.lance",
+        {},
+        {"AWS_ACCESS_KEY_ID": "NEW-KEY", "AWS_SECRET_ACCESS_KEY": "NEW-SECRET"},
+    )
+    assert opts == {
+        "AWS_ACCESS_KEY_ID": "NEW-KEY",
+        "AWS_SECRET_ACCESS_KEY": "NEW-SECRET",
+    }
+
+
+def test_lance_s3_explicit_config_credentials_override_conf_anon_true(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "s3", {"anon": True})
+    opts = arrow._lance_storage_options(
+        "s3://bucket/tbl.lance", {"key": "EK", "secret": "ES"}
+    )
+    assert opts == {"aws_access_key_id": "EK", "aws_secret_access_key": "ES"}
+
+
+def test_lance_azure_connection_string_sdk_semantics_and_ini_bool(monkeypatch):
+    from fsspec.config import conf
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance",
+        {"connection_string": "accountname=callacct;accountkey=callkey"},
+    ) == {
+        "azure_storage_account_name": "callacct",
+        "azure_storage_account_key": "callkey",
+    }
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance",
+        {
+            "connection_string": (
+                "DefaultEndpointsProtocol=https;AccountName=govacct;"
+                "AccountKey=govkey;EndpointSuffix=core.usgovcloudapi.net"
+            )
+        },
+    ) == {
+        "azure_storage_account_name": "govacct",
+        "azure_storage_account_key": "govkey",
+        "azure_storage_endpoint": "https://govacct.blob.core.usgovcloudapi.net",
+    }
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance", {"connection_string": "UseDevelopmentStorage=true"}
+    ) == {"azure_storage_use_emulator": "true"}
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance",
+        {
+            "connection_string": (
+                "BlobEndpoint=https://acct.blob.core.windows.net/c?sv=2023&sig=abc"
+            )
+        },
+    ) == {
+        "azure_storage_endpoint": "https://acct.blob.core.windows.net/c",
+        "azure_storage_sas_key": "sv=2023&sig=abc",
+    }
+
+    monkeypatch.setitem(conf, "az", {"anon": "false", "account_name": "acct"})
+    assert arrow._lance_storage_options("az://c/tbl.lance", {}) == {
+        "azure_storage_account_name": "acct"
+    }
+
+
+def test_lance_s3_short_aliases_and_single_field_override(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {"key": "OLDK", "secret": "OLDS", "token": "OLDT"},
+    )
+    assert arrow._lance_storage_options(
+        "s3://b/tbl.lance",
+        {},
+        {"access_key_id": "NK", "secret_access_key": "NS"},
+    ) == {"access_key_id": "NK", "secret_access_key": "NS"}
+
+    monkeypatch.setitem(conf, "s3", {"key": "OLDK", "secret": "OLDS"})
+    assert arrow._lance_storage_options(
+        "s3://b/tbl.lance",
+        {},
+        {"aws_secret_access_key": "NS"},
+    ) == {"aws_access_key_id": "OLDK", "aws_secret_access_key": "NS"}
+
+
 @pytest.mark.parametrize("storage_version", ["2.0", None])
 def test_read_lance_blob_columns_as_bytes(tmp_dir, test_session, storage_version):
     rl = partial(dc.read_lance, session=test_session)
@@ -1192,3 +1324,339 @@ def test_read_lance_probes_a_bucket_once(tmp_dir, test_session, mocker):
     paths = [(tmp_dir / "a.lance").as_uri(), (tmp_dir / "b.lance").as_uri()]
     assert dc.read_lance(paths, session=test_session).to_values("a") == [1, 1]
     assert probe.call_count == 1
+
+
+@pytest.mark.parametrize("as_table", [False, True])
+def test_read_lance_hydrates_legacy_file_without_md5(tmp_dir, test_session, as_table):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    chain = dc.read_values(
+        file=[
+            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
+            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
+        ],
+        opt_file=[
+            File(source="gs://b", path="opt.txt", size=3, etag="eo", md5="mo"),
+            None,
+        ],
+        output={"file": File, "opt_file": File | None},
+        session=test_session,
+    )
+    src = tmp_dir / "current.lance"
+    chain.to_lance(src, table=False)
+
+    raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
+    new_fields, new_cols = [], []
+    for f, col in zip(raw.schema, raw.columns, strict=True):
+        if pa.types.is_struct(f.type):
+            sub_fields = [sf for sf in f.type if sf.name != "md5"]
+            sub_arrs = [col.combine_chunks().field(sf.name) for sf in sub_fields]
+            new_fields.append(pa.field(f.name, pa.struct(sub_fields)))
+            new_cols.append(pa.StructArray.from_arrays(sub_arrs, fields=sub_fields))
+        else:
+            new_fields.append(f)
+            new_cols.append(col)
+
+    meta = dict(raw.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            ct["fields"].pop("md5", None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    legacy_schema = pa.schema(new_fields, metadata=meta)
+    legacy_table = pa.Table.from_arrays(new_cols, schema=legacy_schema)
+
+    target = tmp_dir / ("legacy_table.lance" if as_table else "legacy_file.lance")
+    if as_table:
+        lance.write_dataset(legacy_table, target)
+    else:
+        with LanceFileWriter(str(target), legacy_schema) as w:
+            for b in legacy_table.to_batches():
+                w.write_batch(b)
+            w.add_schema_metadata(
+                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
+                meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
+            )
+
+    loaded = dc.read_lance(target, session=test_session).order_by("file.path")
+    files = loaded.to_values("file")
+    assert all(isinstance(f, File) for f in files)
+    assert [(f.path, f.md5) for f in files] == [("a.txt", ""), ("b.txt", "")]
+    opts = loaded.to_values("opt_file")
+    assert isinstance(opts[0], File) and opts[0].md5 == ""
+    assert opts[1] is None
+
+    assert dc.read_lance(target, columns=["file.md5"], session=test_session).to_values(
+        "file.md5"
+    ) == ["", ""]
+    assert dc.read_lance(
+        target, columns=["file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", ""]
+    assert dc.read_lance(
+        target, columns=["opt_file.md5"], output=["m"], session=test_session
+    ).to_values("m") == ["", None]
+
+    # Externally dropping a real File column still strips stale DataChain metadata.
+    broken_fields = [
+        pa.field(
+            f.name,
+            pa.struct([sf for sf in f.type if sf.name != "path"]),
+        )
+        if f.name == "file"
+        else f
+        for f in legacy_schema
+    ]
+    decoded = arrow._decode_lance_schema(pa.schema(broken_fields, metadata=meta))
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
+
+
+@pytest.mark.parametrize("as_table", [False, True])
+@pytest.mark.parametrize("drop_fields", [("is_deleted",), ("md5", "is_deleted")])
+def test_read_lance_hydrates_legacy_file_without_is_deleted(
+    tmp_dir, test_session, as_table, drop_fields
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    chain = dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="a.txt",
+                size=5,
+                etag="e1",
+                md5="m1",
+                is_deleted=False,
+            ),
+            File(
+                source="gs://b",
+                path="b.txt",
+                size=6,
+                etag="e2",
+                md5="m2",
+                is_deleted=False,
+            ),
+        ],
+        opt_file=[
+            File(
+                source="gs://b",
+                path="opt.txt",
+                size=3,
+                etag="eo",
+                md5="mo",
+                is_deleted=False,
+            ),
+            None,
+        ],
+        output={"file": File, "opt_file": File | None},
+        session=test_session,
+    )
+    src = tmp_dir / "current_del.lance"
+    chain.to_lance(src, table=False)
+
+    raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
+    drop_set = set(drop_fields)
+    new_fields, new_cols = [], []
+    for f, col in zip(raw.schema, raw.columns, strict=True):
+        if pa.types.is_struct(f.type):
+            sub_fields = [sf for sf in f.type if sf.name not in drop_set]
+            sub_arrs = [col.combine_chunks().field(sf.name) for sf in sub_fields]
+            new_fields.append(pa.field(f.name, pa.struct(sub_fields)))
+            new_cols.append(pa.StructArray.from_arrays(sub_arrs, fields=sub_fields))
+        else:
+            new_fields.append(f)
+            new_cols.append(col)
+
+    meta = dict(raw.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            for field in drop_set:
+                ct["fields"].pop(field, None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    legacy_schema = pa.schema(new_fields, metadata=meta)
+    legacy_table = pa.Table.from_arrays(new_cols, schema=legacy_schema)
+
+    decoded = arrow._decode_lance_schema(legacy_schema)
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY in (decoded.metadata or {})
+
+    suffix = "_".join(drop_fields)
+    target = tmp_dir / (
+        f"legacy_{suffix}_table.lance" if as_table else f"legacy_{suffix}_file.lance"
+    )
+    if as_table:
+        lance.write_dataset(legacy_table, target)
+    else:
+        with LanceFileWriter(str(target), legacy_schema) as w:
+            for b in legacy_table.to_batches():
+                w.write_batch(b)
+            w.add_schema_metadata(
+                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
+                meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
+            )
+
+    loaded = dc.read_lance(target, session=test_session).order_by("file.path")
+    files = loaded.to_values("file")
+    assert all(isinstance(f, File) for f in files)
+    assert [(f.path, f.is_deleted) for f in files] == [
+        ("a.txt", False),
+        ("b.txt", False),
+    ]
+    opts = loaded.to_values("opt_file")
+    assert isinstance(opts[0], File) and opts[0].is_deleted is False
+    assert opts[1] is None
+
+    assert dc.read_lance(
+        target, columns=["file.is_deleted"], session=test_session
+    ).to_values("file.is_deleted") == [False, False]
+    assert dc.read_lance(
+        target, columns=["file.is_deleted"], output=["d"], session=test_session
+    ).to_values("d") == [False, False]
+    assert dc.read_lance(
+        target, columns=["opt_file.is_deleted"], output=["d"], session=test_session
+    ).to_values("d") == [False, None]
+
+
+def test_read_lance_strips_metadata_when_writer_advertised_md5_is_dropped(
+    tmp_dir, test_session
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    path = tmp_dir / "modern_table.lance"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="abc123")],
+        session=test_session,
+    ).to_lance(path)
+    ds = lance.dataset(path)
+    ds.drop_columns(["file.md5"])
+
+    decoded = arrow._decode_lance_schema(lance.dataset(path).schema)
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
+    loaded = dc.read_lance(path, session=test_session)
+    assert "file.md5" not in loaded.signals_schema.values
+    (row_file,) = loaded.to_values("file")
+    assert not isinstance(row_file, File)
+
+
+def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
+    tmp_dir, test_session
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    class OwnedFile(File):
+        label: int = 42
+        md5: str = "prior-checksum"
+
+    src = tmp_dir / "owned_cur.lance"
+    dc.read_values(
+        f=[OwnedFile(source="gs://b", path="a.txt", label=7, md5="prior-checksum")],
+        session=test_session,
+    ).to_lance(src, table=False)
+
+    raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
+    # Reorder struct fields so label comes before md5.
+    f_field = raw.schema.field("f")
+    f_arr = raw.column("f").combine_chunks()
+    reordered = [sf for sf in f_field.type if sf.name not in ("label", "md5")] + [
+        f_field.type.field("label"),
+        f_field.type.field("md5"),
+    ]
+    struct_arr = pa.StructArray.from_arrays(
+        [f_arr.field(sf.name) for sf in reordered], fields=reordered
+    )
+    reordered_schema = pa.schema(
+        [pa.field("f", pa.struct(reordered))], metadata=raw.schema.metadata
+    )
+    reordered_table = pa.Table.from_arrays([struct_arr], schema=reordered_schema)
+
+    target = tmp_dir / "owned_legacy_order.lance"
+    with LanceFileWriter(str(target), reordered_schema) as w:
+        for b in reordered_table.to_batches():
+            w.write_batch(b)
+        w.add_schema_metadata(
+            DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
+            raw.schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
+        )
+
+    loaded = dc.read_lance(target, session=test_session)
+    (obj,) = loaded.to_values("f")
+    assert isinstance(obj, OwnedFile)
+    assert obj.label == 7
+    assert obj.md5 == "prior-checksum"
+
+
+def test_read_lance_strips_metadata_when_writer_advertised_is_deleted_is_dropped(
+    tmp_dir, test_session
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    path = tmp_dir / "modern_deleted_table.lance"
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_lance(path)
+    ds = lance.dataset(path)
+    ds.drop_columns(["file.is_deleted"])
+
+    decoded = arrow._decode_lance_schema(lance.dataset(path).schema)
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
+    loaded = dc.read_lance(path, session=test_session)
+    assert "file.is_deleted" not in loaded.signals_schema.values
+    (row_file,) = loaded.to_values("file")
+    assert not isinstance(row_file, File)
+    assert not hasattr(row_file, "is_deleted")
+
+
+def test_read_lance_multi_table_rejects_dropped_writer_md5(tmp_dir, test_session):
+    t1 = tmp_dir / "a_intact.lance"
+    t2 = tmp_dir / "b_altered.lance"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
+        session=test_session,
+    ).to_lance(t1)
+    dc.read_values(
+        file=[File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2")],
+        session=test_session,
+    ).to_lance(t2)
+    lance.dataset(t2).drop_columns(["file.md5"])
+
+    with pytest.raises(ValueError, match=r"missing file\.md5"):
+        dc.read_lance([t1, t2], session=test_session).to_values("file")
+
+
+def test_read_lance_multi_table_rejects_dropped_writer_is_deleted(
+    tmp_dir, test_session
+):
+    t1 = tmp_dir / "a_intact_del.lance"
+    t2 = tmp_dir / "b_altered_del.lance"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
+        session=test_session,
+    ).to_lance(t1)
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_lance(t2)
+    lance.dataset(t2).drop_columns(["file.is_deleted"])
+
+    with pytest.raises(ValueError, match=r"missing file\.is_deleted"):
+        dc.read_lance([t1, t2], session=test_session).to_values("file")

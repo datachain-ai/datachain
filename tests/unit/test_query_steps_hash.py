@@ -14,6 +14,7 @@ from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import Aggregator, Generator, Mapper
 from datachain.lib.udf_signature import UdfSignature
 from datachain.query.dataset import (
+    DeltaSpec,
     QueryStep,
     RowGenerator,
     SQLCount,
@@ -31,6 +32,18 @@ from datachain.query.dataset import (
     Subtract,
     UDFSignal,
 )
+
+
+def test_md5_delta_mode_preserves_existing_hashes():
+    spec = DeltaSpec(on="file.path", compare=("file.size", "file.etag"))
+    legacy = ("file.path", None, ("file.size", "file.etag"), None, False)
+    assert spec.hash() == hashlib.sha256(repr(legacy).encode("utf-8")).hexdigest()
+    assert (
+        spec.hash()
+        != DeltaSpec(
+            on="file.path", compare=("file.size", "file.etag"), compare_md5=True
+        ).hash()
+    )
 
 
 class CustomFeature(BaseModel):
