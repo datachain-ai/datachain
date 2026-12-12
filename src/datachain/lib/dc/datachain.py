@@ -1639,7 +1639,11 @@ class DataChain:
             else SignalSchema({})
         )
         return self._evolve(
-            query=self._query.flat_map(udf_adapter, **self._settings.to_dict()),
+            query=self._query.flat_map(
+                udf_adapter,
+                input_schema=self.signals_schema,
+                **self._settings.to_dict(),
+            ),
             signal_schema=(
                 SignalSchema({"sys": Sys})
                 | self.signals_schema

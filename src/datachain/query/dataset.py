@@ -3482,7 +3482,14 @@ class DatasetQuery:
     @detach
     def flat_map(self, udf: "UDFAdapter", **kwargs: Any) -> "Self":
         query = self.clone()
-        step_keys = ("cache", "parallel", "workers", "min_task_size", "batch_size")
+        step_keys = (
+            "cache",
+            "parallel",
+            "workers",
+            "min_task_size",
+            "batch_size",
+            "input_schema",
+        )
         query.steps.append(
             FlatMapStep(
                 udf,
