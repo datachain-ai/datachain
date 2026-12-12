@@ -152,14 +152,16 @@ Mutate does NOT accept lambdas or Python callables; use `map()` for those. See t
 
 ```python
 chain = dc.read_values(
-    count=[1,    None],
+    count=[1, None],
     limit=[None, 2],
     label=["ok", None],
 )
 
-chain.fillna(label="unknown")           # label: ["ok", "unknown"]
-chain.fillna(0)                         # count: [1, 0], limit: [0, 2], label: ["ok", None]
-chain.fillna(0, limit=-1, label="n/a")  # count: [1, 0], limit: [-1, 2], label: ["ok", "n/a"]
+chain.fillna(label="unknown")  # label: ["ok", "unknown"]
+chain.fillna(0)  # count: [1, 0], limit: [0, 2], label: ["ok", None]
+chain.fillna(
+    0, limit=-1, label="n/a"
+)  # count: [1, 0], limit: [-1, 2], label: ["ok", "n/a"]
 ```
 
 For computed defaults or complex types, use [`fill_map()`](python-engine.md#conditional-mapper-fill_map).

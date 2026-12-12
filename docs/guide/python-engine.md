@@ -36,17 +36,15 @@ Python counterpart to [`fillna()`](operations.md#fill-missing-values-fillna). Ru
 
 ```python
 chain = dc.read_values(
-    query=["hi",     "hello", "hey"],
-    label=["cached", None,    "old"],
-    score=[0.9,      None,    0.2],
+    query=["hi", "hello", "hey"],
+    label=["cached", None, "old"],
+    score=[0.9, None, 0.2],
 )
 
 chain = chain.fill_map(label=lambda query: f"new:{query}")
 # label: ["cached", "new:hello", "old"]
 
-chain = chain.fill_map(
-    where=dc.C("score") < 0.5, label=lambda query: f"retry:{query}"
-)
+chain = chain.fill_map(where=dc.C("score") < 0.5, label=lambda query: f"retry:{query}")
 # label: ["cached", "new:hello", "retry:hey"]
 ```
 
