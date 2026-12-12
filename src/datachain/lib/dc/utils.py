@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from typing_extensions import ParamSpec
 
+    from datachain.query.dataset import MergeValidation
+
     from .datachain import DataChain
 
     P = ParamSpec("P")
@@ -194,6 +196,112 @@ def _rebind_merge_keys(
         replacement_traverse(key, {}, rebind) if isinstance(key, ColumnExpr) else key
         for key in keys
     ]
+
+
+def _prepare_merge_keys(
+    left_ds: "DataChain",
+    right_ds: "DataChain",
+    on: MergeColType | Sequence[MergeColType],
+    right_on: MergeColType | Sequence[MergeColType] | None,
+    validate: MergeValidateType | None = None,
+) -> "tuple[DataChain, list[Any], MergeValidation | None]":
+    normalized_validate = _normalize_merge_validate(validate)
+
+    if on is None:
+        raise DatasetMergeError(["None"], None, "'on' must be specified")
+
+    orig_on = on
+    orig_right_on = right_on
+
+    on_keys = _validate_merge_on(on, left_ds)
+    if not on_keys:
+        raise DatasetMergeError(
+            on_keys,
+            right_on,
+            (
+                "'on' must be 'str', 'Func' or 'Sequence' object "
+                f"but got type '{type(on_keys)}'"
+            ),
+        )
+
+    right_table = right_ds._query.table
+    cloned_right = left_ds._query.table.name == right_table.name
+    if cloned_right:
+        right_ds = right_ds.clone()
+
+    if right_on is not None:
+        right_keys = _validate_merge_on(right_on, right_ds)
+        if not right_keys:
+            raise DatasetMergeError(
+                on_keys,
+                right_on,
+                "'right_on' must be 'str', 'Func' or 'Sequence' object"
+                f" but got type '{type(right_on)}'",
+            )
+        if len(right_keys) != len(on_keys):
+            raise DatasetMergeError(
+                on_keys, right_on, "'on' and 'right_on' must have the same length'"
+            )
+        if cloned_right:
+            right_keys = _rebind_merge_keys(right_keys, right_table, right_ds)
+    else:
+        right_keys = _validate_merge_on(orig_on, right_ds)
+        right_keys = _rebind_merge_keys(right_keys, left_ds._query.table, right_ds)
+
+    errors: list[str] = []
+
+    def _resolve(
+        ds: "DataChain",
+        col: str | Function | ColumnExpr,
+        side: str,
+    ):
+        try:
+            if isinstance(col, Function):
+                return ds.c(col.get_column())
+            return ds.c(col) if isinstance(col, (str, Column)) else col
+        except ValueError:
+            errors.append(f"{_get_merge_error_str(col)} in {side}")
+            return None
+
+    left_resolved = [_resolve(left_ds, left, "left") for left in on_keys]
+    right_resolved = [_resolve(right_ds, right, "right") for right in right_keys]
+
+    if errors:
+        raise DatasetMergeError(
+            on_keys, right_on, f"Could not resolve {', '.join(errors)}"
+        )
+
+    if normalized_validate is not None and any(
+        isinstance(k, sqlalchemy.sql.elements.Null)
+        for k in (*left_resolved, *right_resolved)
+    ):
+        raise DatasetMergeError(
+            orig_on,
+            orig_right_on,
+            "Cannot validate merge with a literal NULL join key",
+        )
+
+    ops = [
+        left == right
+        for left, right in zip(left_resolved, right_resolved, strict=False)
+    ]
+
+    if normalized_validate is None:
+        return right_ds, ops, None
+
+    from datachain.query.dataset import MergeValidation
+
+    return (
+        right_ds,
+        ops,
+        MergeValidation(
+            normalized_validate,
+            tuple(left_resolved),
+            tuple(right_resolved),
+            orig_on,
+            orig_right_on,
+        ),
+    )
 
 
 def _validate_merge_on(
