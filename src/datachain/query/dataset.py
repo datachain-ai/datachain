@@ -6,6 +6,7 @@ import secrets
 import string
 import subprocess
 import sys
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
@@ -67,6 +68,7 @@ from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
     SignalSchemaError,
+    SignalSchemaWarning,
     merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
@@ -415,9 +417,12 @@ class QueryStep:
         schema = self.dataset.get_version(self.dataset_version).feature_schema
         if not schema and is_listing_dataset(self.dataset.name):
             schema = SignalSchema({"file": File}).serialize()
-        return _added_file_columns(
-            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SignalSchemaWarning)
+            sig_schema = (
+                SignalSchema.deserialize(schema) if schema else SignalSchema({})
+            )
+        return _added_file_columns(table, sig_schema)
 
     def _step_result(
         self, table: "Table", alias_name: str | None = None

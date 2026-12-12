@@ -113,9 +113,11 @@ def _safe_union(
     right: "DataChain",
     context: str,
 ) -> "DataChain":
+    from datachain.lib.utils import DataChainColumnError
+
     try:
         return left.union(right)
-    except UnionSchemaMismatchError as exc:
+    except (UnionSchemaMismatchError, DataChainColumnError) as exc:
         message, has_drift = _format_schema_drift_message(
             context,
             left.signals_schema,
@@ -123,7 +125,9 @@ def _safe_union(
         )
         if has_drift:
             raise SchemaDriftError(message) from exc
-        raise
+        raise SchemaDriftError(
+            f"Delta update failed: schema drift detected while {context}: {exc}."
+        ) from exc
 
 
 def _read_source(

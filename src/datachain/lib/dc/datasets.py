@@ -129,6 +129,9 @@ def read_dataset(
             everything. This saves time by skipping files that were already processed in
             previous versions. The optimization is working when a new version of the
             dataset is created.
+            New `Optional` columns (top-level or nested `DataModel` fields) are
+            widened automatically with `None` for unchanged rows; incompatible
+            schema changes raise `SchemaDriftError`.
             Default is False.
         delta_on: Field(s) that uniquely identify each record in the source data.
             Used to detect which records are new or changed.

@@ -27,6 +27,9 @@ from datachain.utils import internal
 _skip_optional_promotion: ContextVar[bool] = ContextVar(
     "_skip_optional_promotion", default=False
 )
+_skip_model_registration: ContextVar[bool] = ContextVar(
+    "_skip_model_registration", default=False
+)
 
 
 @contextmanager
@@ -41,6 +44,20 @@ def skip_optional_promotion() -> Iterator[None]:
         yield
     finally:
         _skip_optional_promotion.reset(token)
+
+
+@contextmanager
+def skip_model_registration() -> Iterator[None]:
+    """Suppress automatic ``ModelStore.register()`` inside
+    ``__pydantic_init_subclass__`` so dynamically constructed models can attach
+    version, base-name, and overwrite-protection metadata before a single explicit
+    registration.
+    """
+    token = _skip_model_registration.set(True)
+    try:
+        yield
+    finally:
+        _skip_model_registration.reset(token)
 
 
 StandardType = (
@@ -88,7 +105,8 @@ class DataModel(BaseModel):
     def __pydantic_init_subclass__(cls):
         """It automatically registers every declared DataModel child class."""
         promote_default_none(cls)
-        ModelStore.register(cls)
+        if not _skip_model_registration.get():
+            ModelStore.register(cls)
 
     @staticmethod
     def register(models: DataType | Sequence[DataType]):
