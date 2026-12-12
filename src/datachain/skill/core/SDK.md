@@ -306,7 +306,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
 
 12. SINGLE FILE vs MULTI FILE: Use the right API.
     - One known file: dc.File.at() / dc.TextFile.at() / dc.ImageFile.at()
-    - One known CSV/JSON/Parquet: dc.read_csv() / dc.read_json() / dc.read_parquet()
+    - One known CSV/JSON/Parquet/Lance: dc.read_csv() / dc.read_json() / dc.read_parquet() / dc.read_lance()
     - A small fixed set: one read_storage() with a glob pattern.
     - Many files in a directory: dc.read_storage()
     read_storage() is for directory listing — don't use it for a single known file.
@@ -407,7 +407,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
 
 1. **Always use DataChain for data file access.** NEVER use stdlib (`os.walk`, `os.listdir`, `glob.glob`, `pathlib.Path.iterdir()`, `.glob()`, `.rglob()`) to discover or traverse DATA files. They lose lineage, skip prefetch/cache, and can't be materialized as a typed dataset.
    - Single known file: `dc.File.at()` / `dc.TextFile.at()` / `dc.ImageFile.at()`
-   - Single CSV/JSON/Parquet: `dc.read_csv()` / `dc.read_json()` / `dc.read_parquet()`
+   - Single CSV/JSON/Parquet/Lance: `dc.read_csv()` / `dc.read_json()` / `dc.read_parquet()` / `dc.read_lance()`
    - Many files: `dc.read_storage()` (vectorised, preserves lineage)
    - Glob: use `dc.read_storage("path/**/*.ext")`, NOT `glob.glob`
 
@@ -605,6 +605,8 @@ chain.avg("column")
 ```python
 dc.read_storage("s3://bucket/", update=True, delta=True)
 # Defaults: delta_on=("file.path", "file.etag", "file.version"); delta_compare=None.
+# GCS skips the etag, so metadata-only changes are not reprocessed: key by
+# generation (file.version) with versions, compare file.md5 without.
 # Override delta_compare="file.last_modified" only when etag is unreliable (e.g. local FS).
 # Build scripts reading storage take this path; plain queries over an existing
 # listing do not — there, re-listing the bucket only costs time.

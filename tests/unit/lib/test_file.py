@@ -3,6 +3,7 @@ import json
 import os
 import posixpath
 import tarfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -1226,3 +1227,206 @@ def test_subclass_private_attributes_keep_their_values():
 
     assert file._catalog is catalog
     assert file._caching_enabled
+
+
+def test_read_of_a_tar_member_resolves_no_client_of_its_own_source(catalog):
+    data = b"tar member"
+    raw = make_tar({"member.bin": data})
+    parent = File(
+        source="s3://bucket", path="member-archive.tar", size=len(raw), etag="m1"
+    )
+    catalog.cache.store_data(parent, raw)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        member = build_tar_member(parent, archive.getmember("member.bin"))
+    member.source = "virtual://mount"
+    member._set_stream(catalog, caching_enabled=False)
+
+    assert member.read() == data
+    assert member.read_bytes(3) == data[:3]
+
+
+@pytest.fixture
+def checked_bytes(catalog, monkeypatch):
+    def checked_bytes(contents, *files):
+        read_checked = Mock(return_value=contents)
+        for file in files:
+            file._set_stream(catalog, False)
+            client = type(catalog.get_client(file.source))
+            monkeypatch.setattr(client, "read_checked", read_checked)
+        return read_checked
+
+    return checked_bytes
+
+
+@pytest.mark.parametrize(
+    "contents,kwargs",
+    [
+        (b"a\r\nb\rc\n", {}),
+        (b"a\r\nb\rc\n", {"newline": ""}),
+        (b"a\r\nb\rc\n", {"newline": "\n"}),
+        (b"a\r\nb\rc\n", {"newline": "\r\n"}),
+        ("żółw\n".encode(), {"encoding": "utf-8"}),
+        ("żółw\n".encode("utf-16"), {"encoding": "utf-16"}),
+        ("żółw\n".encode("cp1250"), {"encoding": "cp1250"}),
+        (b"\xff\xfeab", {"encoding": "utf-8", "errors": "ignore"}),
+        (b"\xff\xfeab", {"encoding": "utf-8", "errors": "replace"}),
+        (b"\xff\xfeab", {"encoding": "ascii", "errors": "backslashreplace"}),
+        (b"\xff\xfeab", {"encoding": "utf-8"}),
+        (b"ab", {"line_buffering": True, "write_through": True}),
+        (b"ab", {"encoding": "no-such-encoding"}),
+        (b"ab", {"newline": "x"}),
+        (b"ab", {"encoding": 1}),
+    ],
+)
+@pytest.mark.parametrize("file_type", [File, TextFile])
+def test_read_text_of_checked_bytes_is_what_a_text_stream_reads(
+    tmp_path, checked_bytes, contents, kwargs, file_type
+):
+    (tmp_path / "text").write_bytes(contents)
+    file = file_type(path="text", source=f"file://{tmp_path}")
+    read_checked = checked_bytes(contents, file)
+
+    def outcome(read):
+        try:
+            return read()
+        except (LookupError, TypeError, ValueError) as e:
+            return type(e), str(e)
+
+    def stream_read():
+        with file.open(mode="r", **kwargs) as stream:
+            return stream.read()
+
+    expected = outcome(stream_read)
+    options_fail = isinstance(expected, tuple) and expected[0] is not UnicodeDecodeError
+
+    assert outcome(lambda: file.read_text(**kwargs)) == expected
+    assert read_checked.call_count == (0 if options_fail else 1)
+
+
+def test_read_of_a_file_with_its_own_open_is_read_through_it(tmp_path, checked_bytes):
+    class View(TextFile):
+        @contextmanager
+        def open(self, mode="r", **open_kwargs):
+            yield io.StringIO("view")
+
+    class Raw(File):
+        opened: int = 0
+
+        @contextmanager
+        def _open_read(self, *, block_size=None, cache=True):
+            self.opened += 1
+            yield io.BytesIO(b"view")
+
+    class Text(TextFile):
+        opened: int = 0
+
+        @contextmanager
+        def _open_read(self, *, block_size=None, client=None):
+            self.opened += 1
+            yield io.BytesIO(b"view")
+
+    (tmp_path / "text").write_bytes(b"wire")
+    view = View(path="text", source=f"file://{tmp_path}")
+    raw = Raw(path="text", source=f"file://{tmp_path}")
+    text = Text(path="text", source=f"file://{tmp_path}")
+    read_checked = checked_bytes(b"wire", view, raw, text)
+
+    assert view.read() == view.read_text() == "view"
+    assert raw.read() == b"view"
+    assert raw.read_bytes(2) == b"vi"
+    assert text.read() == text.read_text() == "view"
+    assert (raw.opened, text.opened) == (2, 2)
+    assert read_checked.call_count == 0
+
+
+def test_cached_partial_read_looks_its_cache_path_up_once(catalog, mocker):
+    data = b"cached bytes"
+    file = File(source="s3://bucket", path="cached.bin", size=len(data), etag="c1")
+    catalog.cache.store_data(file, data)
+    file._set_stream(catalog, caching_enabled=False)
+    get_path = mocker.spy(type(catalog.cache), "get_path")
+
+    assert file.read_bytes(6) == data[:6]
+    assert get_path.call_count == 1
+
+
+def test_unpickle_legacy_file_without_md5():
+    import pickle
+
+    for cls in (File, ImageFile):
+        obj = cls(
+            source="gs://b", path="a.txt", etag="e1", md5="dropme", is_deleted=True
+        )
+        state = obj.__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k not in ("md5", "is_deleted")
+        }
+        restored = cls.__new__(cls)
+        restored.__setstate__(state)
+        assert restored.md5 == ""
+        assert restored.is_deleted is False
+        assert (
+            restored.get_hash()
+            == cls(source="gs://b", path="a.txt", etag="e1").get_hash()
+        )
+        roundtripped = pickle.loads(pickle.dumps(restored))  # noqa: S301
+        assert (roundtripped.md5, roundtripped.is_deleted) == ("", False)
+
+    class CustomAddedFieldsFile(File):
+        md5: int = 17  # type: ignore[assignment]
+        is_deleted: str = "no"  # type: ignore[assignment]
+
+    custom = CustomAddedFieldsFile(
+        source="gs://b", path="a.txt", etag="e1", md5=42, is_deleted="no"
+    )
+    restored_custom = CustomAddedFieldsFile.__new__(CustomAddedFieldsFile)
+    restored_custom.__setstate__(custom.__getstate__())
+    assert restored_custom.md5 == 42
+    assert restored_custom.is_deleted == "no"
+
+
+def test_file_subclass_overriding_is_deleted_is_not_treated_as_deleted(
+    tmp_path, test_session
+):
+    from fsspec.asyn import sync
+
+    import datachain as dc
+    from datachain import Generator
+    from datachain.asyn import get_loop
+    from datachain.lib.udf import _row_prefetch_targets
+
+    class Mine(File):
+        is_deleted: str = "no"  # type: ignore[assignment]
+
+    (tmp_path / "a.txt").write_bytes(b"hello")
+    mine = Mine(source=tmp_path.as_uri(), path="a.txt", size=5, is_deleted="no")
+    mine._set_stream(test_session.catalog)
+
+    assert mine._is_deleted_object() is False
+    assert mine.read_bytes() == b"hello"
+    assert mine.read_text() == "hello"
+    with mine.open("rb") as f:
+        assert f.read() == b"hello"
+
+    to_fetch, targets = _row_prefetch_targets([mine], None)
+    assert len(to_fetch) == 1 and len(targets) == 1
+
+    class DummyGen(Generator):
+        def process(self, file: File):
+            yield file.path
+
+    assert sync(get_loop(), DummyGen()._prefetch_file, mine) is True
+
+    res = (
+        dc.read_values(file=[mine], session=test_session)
+        .settings(prefetch=2)
+        .map(data=lambda file: file.read_bytes(), output=bytes)
+        .to_values("data")
+    )
+    assert res == [b"hello"]
+
+
+@pytest.mark.parametrize("file_type", [File, TextFile])
+def test_read_text_of_a_file_without_a_catalog_is_the_catalog_error(file_type):
+    with pytest.raises(RuntimeError, match="catalog is not set"):
+        file_type(path="a").read_text(encoding="no-such-encoding")

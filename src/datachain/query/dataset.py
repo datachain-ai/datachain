@@ -61,11 +61,13 @@ from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
 from datachain.lib.data_model import NULLABLE_SCALARS
-from datachain.lib.listing import ensure_listing, is_listing_dataset
+from datachain.lib.file import File
+from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
-    generate_merge_root_mapping,
+    SignalSchemaError,
+    merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.progress import (
@@ -76,6 +78,7 @@ from datachain.progress import (
 from datachain.project import Project
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
+from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
 from datachain.sql.types import SQLType, String
@@ -92,7 +95,6 @@ from datachain.utils import (
 if TYPE_CHECKING:
     from typing import Concatenate, Self
 
-    from sqlalchemy.sql.elements import KeyedColumnElement
     from sqlalchemy.sql.schema import Table
     from typing_extensions import ParamSpec
 
@@ -322,6 +324,7 @@ class DeltaSpec:
     compare: str | Sequence[str] | None = None
     delta_retry: bool | str | None = None
     delta_unsafe: bool = False
+    compare_md5: bool = False
 
     @staticmethod
     def _normalize_hash_value(
@@ -339,7 +342,57 @@ class DeltaSpec:
             self.delta_retry,
             self.delta_unsafe,
         )
-        return hashlib.sha256(repr(normalized).encode("utf-8")).hexdigest()
+        signature = (normalized, "md5") if self.compare_md5 else normalized
+        return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
+
+
+def _added_file_column_expr(
+    field: str, presence: KeyPresence, columns: Any = None
+) -> ColumnElement:
+    sql_type = File._datachain_column_types[field]()
+    value: Any = sa.literal(File._ADDED_COLUMNS[field])
+    if presence is not None:
+        value = sa.case((_key_present(columns, presence), value), else_=sa.null())
+        sql_type = SQLType.as_nullable(sql_type)
+    return sa.type_coerce(value, sql_type)
+
+
+def _check_added_file_column_collisions(signals: SignalSchema) -> None:
+    added = signals.added_file_columns()
+    if not added:
+        return
+    leaf_paths_by_db: dict[str, list[list[str]]] = {}
+    for path, _, has_subtree, _ in signals.get_flat_tree(include_sentinels=True):
+        if not has_subtree:
+            leaf_paths_by_db.setdefault(
+                DEFAULT_DELIMITER.join(path).casefold(), []
+            ).append(path)
+    for info in added:
+        db_name = DEFAULT_DELIMITER.join(info.path)
+        for other in leaf_paths_by_db.get(db_name.casefold(), ()):
+            if other != info.path:
+                raise SignalSchemaError(
+                    f"Physical column name collision on '{db_name}': added File field "
+                    f"'{'.'.join(info.path)}' collides with existing signal "
+                    f"'{'.'.join(other)}'"
+                )
+
+
+def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
+    """Defaults for new File fields, preserving optional/union presence."""
+    _check_added_file_column_collisions(signals)
+    cols = []
+    for info in signals.added_file_columns():
+        name = DEFAULT_DELIMITER.join(info.path)
+        if name in table.c:
+            continue
+        parent = DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
+        if not any(column.name.startswith(parent) for column in table.c):
+            continue
+        cols.append(
+            _added_file_column_expr(info.field, info.presence, table.c).label(name)
+        )
+    return cols
 
 
 @frozen
@@ -356,21 +409,47 @@ class QueryStep:
             self.dataset_version,
         )
 
-    def apply(self) -> "StepResult":
-        def q(*columns):
-            return sqlalchemy.select(*columns)
+    def _added_file_columns(self, table: "Table") -> list:
+        """Defaults of the ``File`` columns the stored table lacks, for the
+        signals of this version's schema: NULL under a NULL ``Optional[File]``."""
+        schema = self.dataset.get_version(self.dataset_version).feature_schema
+        if not schema and is_listing_dataset(self.dataset.name):
+            schema = SignalSchema({"file": File}).serialize()
+        return _added_file_columns(
+            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
+        )
 
+    def _step_result(
+        self, table: "Table", alias_name: str | None = None
+    ) -> "StepResult":
+        if not (added := self._added_file_columns(table)):
+            source: sa.FromClause = table.alias(alias_name) if alias_name else table
+
+            def q(*columns):
+                return sqlalchemy.select(*columns)
+        else:
+            source = (
+                sa.select(*table.c, *added)
+                .select_from(table)
+                .subquery(alias_name or table.name)
+            )
+            base_query = sqlalchemy.select(*source.c).select_from(source)
+
+            def q(*columns):
+                return base_query.with_only_columns(*columns)
+
+        return step_result(
+            q,
+            source.columns,
+            dependencies=[(self.dataset, self.dataset_version)],
+        )
+
+    def apply(self) -> "StepResult":
         self._record_access()
         dr = self.catalog.warehouse.dataset_rows(self.dataset, self.dataset_version)
         # Use a short alias with dataset ID suffix for uniqueness and SQL brevity
         ds_id = dr.table.name.rsplit("_", 1)[-1]
-        aliased_table = dr.table.alias(f"__ds_t_{ds_id}")
-
-        return step_result(
-            q,
-            aliased_table.columns,
-            dependencies=[(self.dataset, self.dataset_version)],
-        )
+        return self._step_result(dr.table, f"__ds_t_{ds_id}")
 
     def hash(self) -> str:
         version = self.dataset.get_version(self.dataset_version)
@@ -388,8 +467,9 @@ def _key_present(columns: Any, presence: KeyPresence) -> ColumnElement:
     if presence is None:
         return sa.true()
     tag, arm = presence
-    is_set = columns[tag].is_not(None)
-    return is_set if arm is None else sa.and_(is_set, columns[tag] == arm)
+    col = C(tag) if columns is None else columns[tag]
+    is_set = sa.and_(col.is_not(None), col != "")
+    return is_set if arm is None else sa.and_(is_set, col == arm)
 
 
 @frozen
@@ -572,6 +652,7 @@ class UDFStep(Step, ABC):
     workers: bool | int = False
     min_task_size: int | None = None
     batch_size: int | None = None
+    input_schema: SignalSchema | None = attrs.field(default=None, kw_only=True)
 
     @property
     def is_single_partition_aggregator(self) -> bool:
@@ -642,6 +723,19 @@ class UDFStep(Step, ABC):
                     f"Unexpected column '{table_col.name}' in input table"
                 )
 
+        if self.input_schema is not None and any(
+            name not in table.c for name in orig_col_types
+        ):
+            added = [
+                col
+                for col in _added_file_columns(table, self.input_schema)
+                if col.name in orig_col_types
+            ]
+            if added:
+                projected = (
+                    sa.select(*select_columns, *added).select_from(table).subquery()
+                )
+                return sqlalchemy.select(*projected.c)
         return sqlalchemy.select(*select_columns).select_from(table)
 
     @abstractmethod
@@ -2145,17 +2239,8 @@ class SQLJoin(Step):
     rname: str
     left_tags: tuple[tuple[str, str], ...] = ()
     right_tags: tuple[tuple[str, str], ...] = ()
-
-    @staticmethod
-    def _split_db_name(name: str) -> tuple[str, str]:
-        if DEFAULT_DELIMITER in name:
-            head, tail = name.split(DEFAULT_DELIMITER, 1)
-            return head, tail
-        return name, ""
-
-    @classmethod
-    def _root_name(cls, name: str) -> str:
-        return cls._split_db_name(name)[0]
+    # None selects the SQL naming convention for joins without a schema plan.
+    right_renames: tuple[tuple[str, str], ...] | None = None
 
     def hash_inputs(self) -> str:
         predicates = (
@@ -2172,6 +2257,10 @@ class SQLJoin(Step):
             repr(self.left_tags).encode("utf-8"),
             repr(self.right_tags).encode("utf-8"),
         ]
+        if self.right_renames is not None:
+            parts.append(repr(self.right_renames).encode())
+        if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
+            parts.append(f"full_join_v{version}".encode())
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
@@ -2269,26 +2358,30 @@ class SQLJoin(Step):
         return bound
 
     def _map_right_columns(
-        self,
-        right_columns: "list[KeyedColumnElement[Any]]",
-        root_mapping: dict[str, str],
-        nullable: bool,
-    ) -> "list[KeyedColumnElement[Any]]":
-        mapped: list[KeyedColumnElement[Any]] = []
-        for column in right_columns:
-            original_name = column.name
-            column_root, column_tail = self._split_db_name(original_name)
-            mapped_root = root_mapping[column_root]
-            new_name = (
-                mapped_root
-                if not column_tail
-                else DEFAULT_DELIMITER.join([mapped_root, column_tail])
+        self, left_columns: list[ColumnElement], right_columns: list[ColumnElement]
+    ) -> list[ColumnElement]:
+        if self.right_renames is None:
+            paths = [c.name.partition(DEFAULT_DELIMITER) for c in right_columns]
+            roots = merge_root_mapping(
+                (c.name.partition(DEFAULT_DELIMITER)[0] for c in left_columns),
+                (root for root, _, _ in paths),
+                self.rname,
             )
-            if nullable:
-                column = _as_nullable_scalar(column)
-            if column.name != new_name:
-                column = column.label(new_name)
-            mapped.append(column)
+            renames = {
+                root + sep + tail: roots[root] + sep + tail for root, sep, tail in paths
+            }
+        else:
+            renames = dict(self.right_renames)
+
+        mapped = []
+        for col in right_columns:
+            # A column outside the plan is not a right signal (e.g. one left
+            # in SQL by a projection), so the merged schema can't read it.
+            if (target := renames.get(col.name)) is None:
+                continue
+            if not self.inner:
+                col = _as_nullable_scalar(col)
+            mapped.append(col if target == col.name else col.label(target))
         return mapped
 
     def apply(
@@ -2302,26 +2395,8 @@ class SQLJoin(Step):
         q2 = self.get_query(self.query2, temp_tables, self.right_tags)
 
         q1_columns = _drop_system_columns(q1.c)
-        existing_column_names = {c.name for c in q1_columns}
-        right_columns: list[KeyedColumnElement[Any]] = []
-        right_column_names: list[str] = []
-        for column in q2.c:
-            if column.name.startswith("sys__"):
-                continue
-            right_columns.append(column)
-            right_column_names.append(column.name)
-
-        root_mapping = generate_merge_root_mapping(
-            existing_column_names,
-            right_column_names,
-            extract_root=self._root_name,
-            prefix=self.rname,
-        )
-
-        # right side nullable for a left join, both sides for a full join
-        q2_columns = self._map_right_columns(
-            right_columns, root_mapping, nullable=not self.inner
-        )
+        right_columns = _drop_system_columns(q2.c)
+        q2_columns = self._map_right_columns(q1_columns, right_columns)
         if self.full:
             q1_columns = [_as_nullable_scalar(c) for c in q1_columns]
 
@@ -2550,12 +2625,38 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     return used
 
 
+def _read_filters(steps: Sequence[Step]) -> list[Any]:
+    """Return the filters that apply to a read's rows as it emits them."""
+    filters: list[Any] = []
+    kept: set[str] | None = None  # the columns the selects so far keep
+    for step in steps:
+        if isinstance(step, SQLFilter):
+            used = step.used_columns()
+            # SQLite reads a quoted name no select kept as a string
+            if used is None or (kept is not None and not used <= kept):
+                break
+            filters.extend(step.parse_cols(step.expressions))
+        elif isinstance(step, SQLSelect):
+            if not all(isinstance(a, str) or plain_column(a) for a in step.args):
+                break
+            if (names := step.used_columns()) is not None:
+                kept = names if kept is None else kept & names
+        elif not isinstance(step, SQLOrderBy):
+            break
+    return filters
+
+
 def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
         and step.udf.inner.projectable
-        and (used := _used_columns(later_steps)) is not None
-        and (projected := step.udf.inner.project(used)) is not None
+        and (
+            projected := step.udf.inner.project(
+                _used_columns(later_steps),
+                _read_filters(later_steps),
+            )
+        )
+        is not None
     ):
         assert projected.output is not None
         udf = attrs.evolve(
@@ -2599,6 +2700,7 @@ class DatasetQuery:
         self.column_types: dict[str, Any] | None = None
         self.before_steps: list[Callable] = []
         self.listing_fn: Callable | None = None
+        self.require_complete_listing = False
         self.update = update
         self.checkpoints_enabled = checkpoints_enabled
 
@@ -2752,6 +2854,15 @@ class DatasetQuery:
 
             # at this point we know what is our starting listing dataset name
             self._set_starting_step(self.listing_ds[0])
+        if self.require_complete_listing and self.starting_step is not None:
+            version = self.starting_step.dataset.get_version(
+                self.starting_step.dataset_version
+            )
+            if not (version.content_hash or "").endswith(VERSIONS_COMPLETE):
+                raise ValueError(
+                    "Saved listing has no verified version history; use update=True "
+                    "with versions='all' to refresh it"
+                )
 
     def resolve_all_listings(self) -> None:
         """Recursively resolve listings for this query and all sub-queries."""
@@ -3101,6 +3212,35 @@ class DatasetQuery:
         query.steps.append(SQLGroupBy(cols, group_by))
         return query
 
+    def _synthesized_added_file_columns(self) -> set[str]:
+        """DB column names synthesized from ``File._ADDED_COLUMNS`` for a legacy
+        stored table that physically lacked them."""
+        cols: set[str] = set()
+        if (step := self.starting_step) is not None:
+            version = step.dataset.get_version(step.dataset_version)
+            schema_dict = version.feature_schema
+            if not schema_dict and is_listing_dataset(step.dataset.name):
+                schema_dict = SignalSchema({"file": File}).serialize()
+            if schema_dict:
+                signals = SignalSchema.deserialize(schema_dict)
+                if added := signals.added_file_columns():
+                    dr = step.catalog.warehouse.dataset_rows(
+                        step.dataset, step.dataset_version
+                    )
+                    for info in added:
+                        name = DEFAULT_DELIMITER.join(info.path)
+                        parent = (
+                            DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
+                        )
+                        if name not in dr.table.c and any(
+                            c.name.startswith(parent) for c in dr.table.c
+                        ):
+                            cols.add(name)
+        for s in self.steps:
+            for sub in s.sub_queries:
+                cols |= sub._synthesized_added_file_columns()
+        return cols
+
     def _check_same_database(self, other: "DatasetQuery") -> None:
         """An in-memory chain and a persistent one live in different databases."""
         if self.catalog.in_memory != other.catalog.in_memory:
@@ -3111,13 +3251,21 @@ class DatasetQuery:
 
     def _session_reading(self, other: "DatasetQuery") -> Session:
         """This query's session, reading files of `other`'s storage sources
-        with the client configs they were listed with."""
-        ours = self.catalog.source_client_configs
-        theirs = other.catalog.source_client_configs
-        if theirs.keys() <= ours.keys():
+        with the client configs they were listed with, and its Lance tables with
+        their storage options."""
+        ours, theirs = self.catalog, other.catalog
+        if (
+            theirs.source_client_configs.keys() <= ours.source_client_configs.keys()
+            and theirs.lance_storage_options.keys() <= ours.lance_storage_options.keys()
+        ):
             return self.session
         catalog = self.catalog.copy()
-        catalog.source_client_configs = theirs | ours
+        catalog.source_client_configs = (
+            theirs.source_client_configs | ours.source_client_configs
+        )
+        catalog.lance_storage_options = (
+            theirs.lance_storage_options | ours.lance_storage_options
+        )
         return self.session._with_catalog(catalog)
 
     def union(self, dataset_query: "DatasetQuery") -> "DatasetQuery":
@@ -3139,6 +3287,7 @@ class DatasetQuery:
         rname="right_",
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
+        right_renames: tuple[tuple[str, str], ...] | None = None,
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3166,6 +3315,7 @@ class DatasetQuery:
                     rname,
                     left_tags,
                     right_tags,
+                    right_renames,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,
@@ -3202,6 +3352,7 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
     ) -> "Self":
         """
         Adds one or more signals based on the results from the provided UDF.
@@ -3228,6 +3379,7 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query
@@ -3261,6 +3413,7 @@ class DatasetQuery:
         prefetch: int | None = None,
         namespace: str | None = None,
         project: str | None = None,
+        input_schema: SignalSchema | None = None,
     ) -> "Self":
         query = self.clone()
         steps = query.steps
@@ -3275,6 +3428,7 @@ class DatasetQuery:
                 min_task_size=min_task_size,
                 cache=cache,
                 batch_size=batch_size,
+                input_schema=input_schema,
             )
         )
         return query

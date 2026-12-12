@@ -118,9 +118,9 @@ class FileClient(Client):
             use_symlinks=use_symlinks,
         )
 
-    async def get_current_etag(self, file: "File") -> str:
+    async def _get_current_file(self, file: "File") -> "File":
         info = self.fs.info(file.get_fs_path())
-        return self.info_to_file(info, file.path).etag
+        return self.info_to_file(info, file.path)
 
     @staticmethod
     def validate_file_path(path: str) -> None:
@@ -211,7 +211,14 @@ class FileClient(Client):
             raise FileNotFoundError(full_path)
         return int(size)
 
-    async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+    async def get_file(
+        self,
+        lpath,
+        rpath,
+        callback,
+        version_id: str | None = None,
+        expected_size: int | None = None,
+    ):
         return self.fs.get_file(
             lpath,
             rpath,

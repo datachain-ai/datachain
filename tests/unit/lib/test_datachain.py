@@ -3750,8 +3750,8 @@ def _narrowed_json_fields(monkeypatch) -> list[list[str]]:
     narrowed: list[list[str]] = []
     project = _ReadJson.project
 
-    def spy(self, names):
-        if (projected := project(self, names)) is not None:
+    def spy(self, names, filters=()):
+        if (projected := project(self, names, filters)) is not None:
             [model] = projected.output.values.values()
             narrowed.append(list(model.model_fields))
         return projected
@@ -5753,6 +5753,8 @@ def test_schema_flatten(test_session):
         "file.is_latest": bool,
         "file.last_modified": dt.datetime,
         "file.location": File.model_fields["location"].annotation,
+        "file.md5": str,
+        "file.is_deleted": bool,
         "nested.label": str,
         "nested.fr.nnn": str,
         "nested.fr.count": int,
@@ -5767,6 +5769,8 @@ def test_schema_flatten(test_session):
         "  is_latest: bool\n"
         "  last_modified: datetime\n"
         "  location: Union[dict, list[dict], NoneType]\n"
+        "  md5: str\n"
+        "  is_deleted: bool\n"
         "nested: MyNested\n"
         "  label: str\n"
         "  fr: MyFr\n"
@@ -7834,6 +7838,8 @@ def test_union_does_not_break_schema_order(test_session):
         "file__is_latest",
         "file__last_modified",
         "file__location",
+        "file__md5",
+        "file__is_deleted",
         "meta__name",
         "meta__count",
     ]

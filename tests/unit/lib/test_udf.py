@@ -774,3 +774,71 @@ def test_prefetch_skips_parent_files_over_max_size(
     assert res == [6]
     shard = File(source=tmp_path.as_uri(), path="shard.tar", size=len(raw))
     assert not test_session.catalog.cache.contains(shard)
+
+
+def test_deleted_rows_do_not_consume_prefetch_budget_or_throttle(
+    test_session, tmp_path, mocker
+):
+    from fsspec.asyn import sync
+
+    from datachain.asyn import get_loop
+    from datachain.lib.udf import _row_prefetch_targets
+    from datachain.utils import TIME_ZERO
+
+    azure_deleted = File(
+        source="az://container",
+        path="deleted.bin",
+        size=0,
+        version="deleted:2026-10-01T00:00:01.0000000Z",
+        is_latest=False,
+        last_modified=TIME_ZERO,
+        is_deleted=True,
+    )
+    assert _row_prefetch_targets([azure_deleted], None) == ([], [])
+
+    class DummyGen(Generator):
+        def process(self, file: File):
+            yield file.path
+
+    spy = mocker.spy(File, "_prefetch_target")
+    assert sync(get_loop(), DummyGen()._prefetch_file, azure_deleted) is False
+    assert spy.call_count == 0
+
+    live_files = _write(tmp_path, 300, 300, 300, 300, 300)
+    for f in live_files:
+        f.size = 300
+        f.last_modified = datetime(2024, 1, 1, tzinfo=UTC)
+
+    deleted_rows = [
+        File(
+            source="az://container",
+            path=f"deleted_{i}.bin",
+            size=0,
+            version=f"deleted:{i}",
+            is_latest=False,
+            last_modified=TIME_ZERO,
+            is_deleted=True,
+        )
+        for i in range(2)
+    ]
+    mixed = [deleted_rows[0], live_files[0], deleted_rows[1], *live_files[1:]]
+    cache = test_session.catalog.cache
+    counted: list[File] = []
+
+    def held(file: File) -> int:
+        if file.is_deleted or counted:
+            return 0
+        counted.append(file)
+        deadline = time.monotonic() + 5
+        while sum(map(cache.contains, live_files)) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        return sum(map(cache.contains, live_files))
+
+    res = (
+        dc.read_values(file=mixed, session=test_session)
+        .settings(cache=True, prefetch=4, prefetch_bytes=1000)
+        .map(n=held, output=int)
+        .to_values("n")
+    )
+    assert max(res) == 3

@@ -52,11 +52,10 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
-    field_annotation,
     union_layout,
     unwrap_optional,
 )
-from datachain.lib.file import EXPORT_FILES_MAX_THREADS, ArrowRow, File, FileExporter
+from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.settings import Settings
@@ -85,7 +84,6 @@ from datachain.lib.utils import (
     DataChainColumnError,
     DataChainParamsError,
     assert_unique_export_columns,
-    unique_name,
 )
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -95,6 +93,7 @@ from datachain.query.dataset import (
     PartitionByType,
     RegenerateSystemColumns,
     UnionSchemaMismatchError,
+    _added_file_column_expr,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import path as pathfunc
@@ -105,10 +104,10 @@ from datachain.utils import (
     env2bool,
     inside_notebook,
     internal,
+    safe_closing,
 )
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
-from .parquet import DEFAULT_PARQUET_CHUNK_SIZE
 from .utils import (
     DatasetMergeError,
     DatasetPrepareError,
@@ -127,6 +126,8 @@ C = Column
 
 _T = TypeVar("_T")
 UDFObjT = TypeVar("UDFObjT", bound=UDFBase)
+
+DEFAULT_PARQUET_CHUNK_SIZE = 100_000
 
 # Frozen name for the temp similarity-score column (must be deterministic
 # across runs so chain hashes stay stable for checkpoint reuse).
@@ -1323,6 +1324,7 @@ class DataChain:
                 udf_obj.to_udf_wrapper(
                     self._settings.batch_size, batch=batch, settings=self._settings
                 ),
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=sys_schema | self.signals_schema | udf_obj.output,
@@ -1471,6 +1473,7 @@ class DataChain:
                 udf_obj.to_udf_wrapper(
                     self._settings.batch_size, settings=self._settings
                 ),
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
@@ -1646,6 +1649,7 @@ class DataChain:
                 udf_obj.to_udf_wrapper(self._settings.batch_size),
                 partition_by=processed_partition_by,
                 is_aggregator=True,
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
@@ -2225,7 +2229,6 @@ class DataChain:
         self,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         include_sentinels: bool = False,
-        max_row_group_bytes: int | None = None,
     ) -> tuple[list[str], Iterator[list[list[Any]]]]:
         """Returns column names and the results as an iterator that provides chunks,
         with each chunk containing a list of columns, where each column contains a
@@ -2235,44 +2238,23 @@ class DataChain:
         ``include_sentinels`` keeps the ``_type_tag`` discriminator, which round-trip
         formats (parquet) need to reconstruct a multi-arm union.
         """
-        from .parquet import _estimate_value_bytes, _validate_positive_int
-
-        chunk_size = _validate_positive_int("chunk_size", chunk_size)
-        if max_row_group_bytes is not None:
-            max_row_group_bytes = _validate_positive_int(
-                "max_row_group_bytes", max_row_group_bytes
-            )
-
         headers, _ = self._effective_signals_schema.get_headers_with_length(
             include_sentinels=include_sentinels
         )
         column_names = [".".join(filter(None, header)) for header in headers]
 
-        results_iter = self._leaf_values(include_sentinels=include_sentinels)
+        def column_chunks() -> Iterator[list[list[Any]]]:
+            with safe_closing(
+                self._leaf_values(include_sentinels=include_sentinels)
+            ) as results_iter:
+                for chunk in batched(results_iter, chunk_size):
+                    yield (
+                        [list(col) for col in zip(*chunk, strict=True)]
+                        if column_names
+                        else []
+                    )
 
-        def _row_batches() -> Iterator[Sequence[tuple[Any, ...]]]:
-            if max_row_group_bytes is None:
-                yield from batched(results_iter, chunk_size)
-                return
-            batch: list[tuple[Any, ...]] = []
-            batch_bytes = 0
-            for row in results_iter:
-                row_bytes = sum(_estimate_value_bytes(v) for v in row)
-                if batch and (
-                    len(batch) >= chunk_size
-                    or batch_bytes + row_bytes > max_row_group_bytes
-                ):
-                    yield batch
-                    batch, batch_bytes = [], 0
-                batch.append(row)
-                batch_bytes += row_bytes
-            if batch:
-                yield batch
-
-        return column_names, (
-            [list(col) for col in zip(*chunk, strict=True)] if column_names else []
-            for chunk in _row_batches()
-        )
+        return column_names, column_chunks()
 
     @overload
     def results(self) -> list[tuple[Any, ...]]: ...
@@ -2452,6 +2434,18 @@ class DataChain:
             ```
         )
         """
+        merged, _ = self._merge_with_renames(right_ds, on, right_on, inner, full, rname)
+        return merged
+
+    def _merge_with_renames(
+        self,
+        right_ds: "DataChain",
+        on: MergeColType | Sequence[MergeColType],
+        right_on: MergeColType | Sequence[MergeColType] | None,
+        inner: bool,
+        full: bool,
+        rname: str = "right_",
+    ) -> "tuple[Self, dict[str, str]]":
         if on is None:
             raise DatasetMergeError(["None"], None, "'on' must be specified")
 
@@ -2533,31 +2527,30 @@ class DataChain:
 
         def _model_tags(schema: "SignalSchema") -> tuple[tuple[str, str], ...]:
             return tuple(
-                (f"{k}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}", arm_selector(v))
+                (
+                    ColumnMeta.to_db_name(k) + DEFAULT_DELIMITER + TYPE_TAG_FIELD,
+                    arm_selector(v),
+                )
                 for k, v in schema.values.items()
                 if ModelStore.is_pydantic(v)
             )
 
+        merged, renames = signals_schema.merge_with_renames(
+            right_signals_schema, rname, left_nullable=full, right_nullable=not inner
+        )
+        left_tags = _model_tags(signals_schema) if full else ()
+        right_tags = _model_tags(right_signals_schema) if not inner else ()
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
             inner,
             full,
             rname,
-            left_tags=_model_tags(signals_schema) if full else (),
-            right_tags=_model_tags(right_signals_schema) if not inner else (),
+            left_tags=left_tags,
+            right_tags=right_tags,
+            right_renames=tuple(renames.items()),
         )
-        query.feature_schema = None
-        ds = self._evolve(query=query)
-
-        ds.signals_schema = signals_schema.merge(
-            right_signals_schema,
-            rname,
-            left_nullable=full,
-            right_nullable=not inner,
-        )
-
-        return ds
+        return self._evolve(query=query, signal_schema=merged), renames
 
     def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
         """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
@@ -2633,6 +2626,75 @@ class DataChain:
             )
         return left, right
 
+    def _align_added_file_columns_for_union(
+        self, other: "Self"
+    ) -> tuple["Self", "Self"]:
+        """Synthesize missing ``File._ADDED_COLUMNS`` on a narrower ``FilePartial``."""
+
+        def _widen(narrow: "Self", wide: "Self") -> "Self":
+            n_schema = narrow.signals_schema.clone_without_sys_signals()
+            w_schema = wide.signals_schema.clone_without_sys_signals()
+            by_root: dict[str, list[Any]] = {}
+            for info in w_schema.added_file_columns():
+                by_root.setdefault(info.path[0], []).append(info)
+            if not by_root:
+                return narrow
+            n_db = set(cast("list[str]", n_schema.db_signals()))
+            to_add: dict[str, Any] = {}
+            new_values = dict(n_schema.values)
+            for root, infos in by_root.items():
+                if root not in n_schema.values or root not in w_schema.values:
+                    continue
+                w_inner, _ = unwrap_optional(w_schema.values[root])
+                _, n_opt = unwrap_optional(n_schema.values[root])
+                widened_type = (w_inner | None) if n_opt else w_inner
+                n_cols = set(
+                    cast(
+                        "list[str]",
+                        SignalSchema({root: n_schema.values[root]}).db_signals(),
+                    )
+                )
+                w_cols = set(
+                    cast("list[str]", SignalSchema({root: widened_type}).db_signals())
+                )
+                missing = w_cols - n_cols
+                if not missing or not (n_cols <= w_cols):
+                    continue
+                added_map = {DEFAULT_DELIMITER.join(i.path): i for i in infos}
+                if not (missing <= added_map.keys()):
+                    continue
+                root_add: dict[str, Any] = {}
+                valid = True
+                for db_name in missing:
+                    info = added_map[db_name]
+                    parent_path = info.path[:-1]
+                    parent_prefix = (
+                        DEFAULT_DELIMITER.join(parent_path) + DEFAULT_DELIMITER
+                    )
+                    owner = n_schema.file_owner(parent_path, info.field)
+                    if (
+                        owner is None
+                        or getattr(owner, "_partial_fingerprint", None) is None
+                        or info.field in getattr(owner, "_excluded_file_fields", ())
+                        or not any(c.startswith(parent_prefix) for c in n_db)
+                    ):
+                        valid = False
+                        break
+                    presence = n_schema.presence_for_path(parent_path)
+                    root_add[db_name] = _added_file_column_expr(info.field, presence)
+                if valid and root_add:
+                    to_add.update(root_add)
+                    new_values[root] = widened_type
+            if not to_add:
+                return narrow
+            schema = SignalSchema(new_values)
+            return narrow._evolve(
+                query=narrow._query.mutate(new_schema=schema, **to_add),
+                signal_schema=schema,
+            )
+
+        return _widen(self, other), _widen(other, self)
+
     @delta_disabled
     def union(self, other: "Self") -> "Self":
         """Return the set union of the two datasets.
@@ -2640,7 +2702,8 @@ class DataChain:
         Parameters:
             other: chain whose rows will be added to `self`.
         """
-        left, right = self._align_optional_for_union(other)
+        left, right = self._align_added_file_columns_for_union(other)
+        left, right = left._align_optional_for_union(right)
         self_schema = left.signals_schema
         other_schema = right.signals_schema
         # report a union-vs-other mismatch by signal name, not leaked arm columns
@@ -2819,7 +2882,14 @@ class DataChain:
         """Calculate differences between two chains containing files.
 
         This method is specifically designed for file chains. It uses file `source`
-        and `path` to match files, and file `version` and `etag` to detect changes.
+        and `path` to match files, and file `version`, `is_deleted` (when present on
+        both sides), and `etag` to detect changes; where both files have `md5`, it
+        replaces `etag`.
+
+        Intended for current-file snapshots with unique `(source, path)` keys. To
+        compare multi-version `versions="all"` histories, use
+        `diff(on=["file.source", "file.path", "file.version"])` or filter to unique
+        paths first.
 
         Parameters:
             other: Chain to compare against.
@@ -2851,19 +2921,38 @@ class DataChain:
             ```
         """
         on_file_signals = ["source", "path"]
-        compare_file_signals = ["version", "etag"]
+        right_on = right_on or on
+
+        def _has_file_is_deleted(chain: "DataChain", signal: str) -> bool:
+            try:
+                db_col = chain.signals_schema.to_db_col(f"{signal}.is_deleted")
+            except SignalResolvingError:
+                return False
+            return any(
+                info.field == "is_deleted"
+                and DEFAULT_DELIMITER.join(info.path) == db_col
+                for info in chain.signals_schema.added_file_columns()
+            )
+
+        # Keep "etag" last so `_by_md5` replaces it when both files carry MD5.
+        compare_file_signals = (
+            ["version", "is_deleted", "etag"]
+            if _has_file_is_deleted(self, on) and _has_file_is_deleted(other, right_on)
+            else ["version", "etag"]
+        )
 
         def get_file_signals(file: str, signals):
             return [f"{file}.{c}" for c in signals]
-
-        right_on = right_on or on
 
         on_cols = get_file_signals(on, on_file_signals)
         right_on_cols = get_file_signals(right_on, on_file_signals)
         compare_cols = get_file_signals(on, compare_file_signals)
         right_compare_cols = get_file_signals(right_on, compare_file_signals)
 
-        return self.diff(
+        from datachain.diff import _compare
+
+        return _compare(
+            self,
             other,
             on_cols,
             right_on=right_on_cols,
@@ -2874,6 +2963,7 @@ class DataChain:
             modified=modified,
             same=same,
             status_col=status_col,
+            md5=(f"{on}.md5", f"{right_on}.md5"),
         )
 
     def to_pandas(
@@ -2990,18 +3080,18 @@ class DataChain:
                 A list of names infers types. Fields map by position, with exactly one
                 field per column read. Use `columns` to select inputs by name.
                 Omit to infer names and types or restore a saved DataChain schema.
-                For Parquet written by DataChain, each field takes one signal
-                picked by `columns`, or one top-level signal.
+                For Parquet or Lance written by DataChain, each field takes one
+                signal picked by `columns`, or one top-level signal.
             column: Generated column name.
             model_name: Generated model name.
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
             columns: Input columns to read, in order. Accepts original or normalized
-                names, e.g. "ZIP Code" or "zip_code". For Parquet exported by DataChain,
-                it picks signals as `select()` does, e.g. "p.x". Omit to read only the
-                columns the chain uses; all are read with `output` or `column`, or
-                for Parquet exported by DataChain.
+                names, e.g. "ZIP Code" or "zip_code". For Parquet or Lance exported by
+                DataChain, it picks signals as `select()` does, e.g. "p.x". Omit to read
+                only the columns the chain uses; all are read with `output` or `column`,
+                or for Parquet or Lance exported by DataChain.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3021,23 +3111,13 @@ class DataChain:
             )  # x receives c; y receives a
             ```
         """
-        import pyarrow as pa
         from pyarrow.dataset import CsvFileFormat, JsonFileFormat
 
-        from datachain.lib.arrow import (
-            PARTIAL_READ_PREFETCH_MAX_SIZE,
-            ArrowGenerator,
-            file_schemas,
-            fix_pyarrow_format,
-            infer_output,
-            is_parquet,
-            read_columns,
-        )
+        from datachain.lib.arrow import _tabular_generator, fix_pyarrow_format
 
-        parse_options = kwargs.pop("parse_options", None)
         # pyarrow reads Parquet when no format is given.
         format = kwargs["format"] = fix_pyarrow_format(
-            kwargs.get("format") or "parquet", parse_options
+            kwargs.get("format") or "parquet", kwargs.get("parse_options")
         )
 
         if (
@@ -3054,70 +3134,10 @@ class DataChain:
         if "file" not in self.schema or not self.count():
             raise DatasetPrepareError(self.name, "no files to parse.")
 
-        schema, read, written_by_datachain = None, None, None
-        col_names = output if isinstance(output, Sequence) else None
-        infer = bool(col_names) or not output
-        # A model built from types has no validators; one passed as output may.
-        from_types = infer or isinstance(output, dict)
-        try:
-            if infer:
-                schemas = file_schemas(self, **kwargs, parse_options=parse_options)
-                # A source a file written by DataChain stores is replaced by
-                # this read's, unless the read goes under its own column.
-                schema, output, read = infer_output(
-                    schemas, col_names, columns, source and not column
-                )
-
-            if isinstance(output, dict):
-                model = dict_to_data_model(model_name or column or "", output)
-            else:
-                model = output  # type: ignore[assignment]
-
-            if not infer:
-                read, schema = read_columns(
-                    self,
-                    columns,
-                    model,
-                    source and not column,
-                    **kwargs,
-                    parse_options=parse_options,
-                )
-                written_by_datachain = schema is not None
-        except (ValueError, pa.ArrowTypeError) as e:
-            raise DatasetPrepareError(self.name, e) from e
-
-        if column:
-            output = {column: model}  # type: ignore[dict-item]
-        else:
-            output = {
-                name: field_annotation(info)  # type: ignore[misc]
-                for name, info in model.model_fields.items()
-            }
-
-        if source:
-            # The data keeps its names, so on a clash the source signal is renamed.
-            name = unique_name("source", output)  # type: ignore[arg-type]
-            output = {name: ArrowRow} | output  # type: ignore[assignment,operator]
-
-        # Prefetch downloads whole files, so a partial read prefetches only small ones.
-        partial = nrows or (columns is not None and is_parquet(format))
-        projectable = infer and not col_names and not column and columns is None
-        return self.gen(  # type: ignore[arg-type]
-            ArrowGenerator(
-                schema,
-                model,
-                source,
-                nrows,
-                columns=read,
-                written_by_datachain=written_by_datachain,
-                output_from_types=from_types,
-                parse_options=parse_options,
-                prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None,
-                projectable=projectable,
-                **kwargs,
-            ),
-            output=output,
+        gen, out = _tabular_generator(
+            self, output, column, model_name, source, columns, nrows, **kwargs
         )
+        return self.gen(gen, params="file", output=out)  # type: ignore[arg-type]
 
     def to_parquet(
         self,
@@ -3130,36 +3150,36 @@ class DataChain:
         max_shard_bytes: int | None = None,
         **kwargs,
     ) -> None:
-        """Save chain to parquet file or sharded parquet directory with SignalSchema.
+        """Save chain to a Parquet file, partitioned dataset, or sharded directory.
+
+        Column types are derived from the chain schema, so empty chains and
+        null-first chunks keep their exact types. Dynamic collections (`dict`,
+        `list[dict]`, mixed-type lists, and nested model lists) are stored as
+        Arrow JSON columns (`arrow.json`) so keys are never dropped across chunks.
+        A `Union` signal is written with its `_type_tag` column, which names the
+        arm each value holds; dropping that column loses arm types on read-back.
 
         Parameters:
-            path: Path, directory (when ``max_shard_bytes`` is set), or file-like
-                binary object to save the file. Supports local paths as well as
-                remote paths, such as s3:// or hf:// with fsspec.
+            path: Local path, remote URI (`s3://`, `gs://`, `hf://`), or binary
+                file-like object. Treated as an output directory when
+                `partition_cols` or `max_shard_bytes` is set.
             partition_cols: Column names by which to partition the dataset.
-            chunk_size: Maximum number of rows per chunk/row group to read and
-                convert to columnar data, to avoid running out of memory.
-            fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
-                when writing (e.g., s3://, gs://, hf://), fsspec-specific options
-                are supported.
-            max_row_group_bytes: Optional approximate byte limit per buffered chunk /
-                row group. When set, flushes a chunk before adding a row that would
-                exceed this byte budget (always yielding at least 1 row per chunk).
-            max_shard_bytes: Optional soft target (Arrow in-memory byte budget) per
-                output shard file. A single row exceeding this budget still gets its
-                own shard, and Parquet footer metadata (including ``SignalSchema``) is
-                not counted, so written file sizes can exceed ``max_shard_bytes``.
-                When set, treats ``path`` as a directory and writes
-                ``part-00000.parquet``, ``part-00001.parquet``, ... Cannot be combined
-                with ``partition_cols`` or a file-like binary object.
-
-        A `Union` signal is written with its `_type_tag` column, which names the arm
-        each value holds. Dropping that column loses the arm types on read-back.
+            chunk_size: Maximum rows buffered per row group.
+            fs_kwargs: Optional kwargs forwarded to the fsspec filesystem.
+            max_row_group_bytes: Approximate uncompressed byte cap per row group
+                (always writes at least 1 row). Defaults to
+                `min(32 MiB, max_shard_bytes)` when `max_shard_bytes` is set.
+            max_shard_bytes: Target compressed file size in bytes per output shard
+                (`part-00000.parquet`, `part-00001.parquet`, ...). A single row
+                group larger than this still gets its own shard. Cannot be
+                combined with `partition_cols` or a file-like object.
 
         Example:
             ```py
+            import datachain as dc
+
+            chain = dc.read_values(id=[1, 2, 3], text=["a", "b", "c"])
             chain.to_parquet("out.parquet", max_row_group_bytes=64 * 1024 * 1024)
-            # Soft target per shard (writes part-00000.parquet, ...)
             chain.to_parquet("shards/", max_shard_bytes=256 * 1024 * 1024)
             ```
         """
@@ -3173,6 +3193,55 @@ class DataChain:
             fs_kwargs=fs_kwargs,
             max_row_group_bytes=max_row_group_bytes,
             max_shard_bytes=max_shard_bytes,
+            **kwargs,
+        )
+
+    def to_lance(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
+        fs_kwargs: dict[str, Any] | None = None,
+        mode: Literal["create", "overwrite"] = "create",
+        table: bool = True,
+        storage_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Save chain to a Lance table or standalone `.lance` data file.
+
+        `DataModel` signals are stored as Arrow `struct` columns so field paths
+        such as `p.x` work natively in Lance, LanceDB, and DuckDB.
+
+        Parameters:
+            path: Target path or storage URI (`s3://`, `gs://`, `az://`, or `hf://`
+                with `table=False`).
+            chunk_size: Rows per chunk to bound memory while reading the chain.
+            fs_kwargs: Storage configuration (fsspec key names) forwarded to
+                fsspec or translated for Lance.
+            mode: `"create"` (default, fails with `FileExistsError` if target
+                exists) or `"overwrite"` (commits a new table version or replaces
+                the standalone file).
+            table: If `True` (default), write a versioned Lance table directory;
+                if `False`, write a single standalone `.lance` v2 file via fsspec.
+            storage_options: Lance storage options for tables (Lance key names),
+                merged over translated `fs_kwargs`.
+            kwargs: Forwarded to `write_fragments` or `LanceFileWriter`.
+        """
+        from datachain.lib.arrow import write_lance
+
+        # a backslash ends a name on POSIX
+        target = File.at(os.fspath(path).rstrip("/" + os.sep), session=self.session)
+        _, column_chunks = self.to_columnar_data_with_names(
+            chunk_size, include_sentinels=True
+        )
+        write_lance(
+            target,
+            self._effective_signals_schema,
+            column_chunks,
+            mode=mode,
+            table=table,
+            fs_kwargs=fs_kwargs,
+            storage_options=storage_options,
             **kwargs,
         )
 
@@ -3534,11 +3603,8 @@ class DataChain:
                 Falls back to `'copy'` if symlinking fails.
             num_threads: number of threads to use for exporting files.
                 By default, it uses 5 threads.
-            anon: If True, we will treat cloud bucket as a public one. Default behavior
-                depends on the previous session configuration (e.g. happens in the
-                initial `read_storage`) and particular cloud storage client
-                implementation (e.g. S3 fallbacks to anonymous access if no credentials
-                were found).
+            anon: True writes without credentials; False requires credentials;
+                None (default) leaves the client config as is.
             client_config: Optional configuration for the destination storage client
 
         Example:
@@ -3553,11 +3619,7 @@ class DataChain:
         chain = self.persist()
         count = chain.count()
 
-        if placement == "filename":
-            path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-            named = chain._query.filter(C(path_col).isnot(None))
-            if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
-                raise ValueError("Files with the same name found")
+        _preflight_to_storage(chain, signal, output, placement)
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
@@ -3887,3 +3949,132 @@ class DataChain:
             ```
         """
         return self.to_iter()
+
+
+def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
+    try:
+        return schema.to_db_col(f"{signal}.{field}")
+    except SignalResolvingError:
+        return None
+
+
+def _preflight_to_storage(
+    chain: DataChain,
+    signal: str,
+    output: str | os.PathLike[str],
+    placement: FileExportPlacement,
+) -> None:
+    if placement == "filename":
+        filename_path_col = chain.signals_schema.to_db_col(f"{signal}.path")
+        named = chain._query.filter(C(filename_path_col).isnot(None))
+        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
+            raise ValueError("Files with the same name found")
+
+    schema = chain.signals_schema
+    source_col = _resolve_file_db_col(schema, signal, "source")
+    path_col = _resolve_file_db_col(schema, signal, "path")
+    deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
+    has_inherited_deleted = bool(
+        deleted_col
+        and any(
+            info.field == "is_deleted"
+            and DEFAULT_DELIMITER.join(info.path) == deleted_col
+            for info in schema.added_file_columns()
+        )
+    )
+    check_collision = placement in ("filepath", "fullpath")
+    if not has_inherited_deleted and not check_collision:
+        return
+
+    db = chain._query.catalog.warehouse.db
+    subq = chain._query.apply_steps().select().subquery()
+
+    if has_inherited_deleted and deleted_col and deleted_col in subq.c:
+        src_expr = (
+            subq.c[source_col]
+            if source_col and source_col in subq.c
+            else sqlalchemy.literal("")
+        )
+        pth_expr = (
+            subq.c[path_col]
+            if path_col and path_col in subq.c
+            else sqlalchemy.literal("")
+        )
+        stmt = (
+            sqlalchemy.select(src_expr, pth_expr)
+            .where(subq.c[deleted_col] == sqlalchemy.true())
+            .limit(1)
+        )
+        if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
+            raise FileError(
+                "object was deleted",
+                deleted_row[0] or "",
+                deleted_row[1] or "",
+            )
+
+    if check_collision:
+        _check_to_storage_collisions(
+            db, subq, schema, signal, output, placement, source_col, path_col
+        )
+
+
+def _check_to_storage_collisions(
+    db: Any,
+    subq: Any,
+    schema: SignalSchema,
+    signal: str,
+    output: str | os.PathLike[str],
+    placement: FileExportPlacement,
+    source_col: str | None,
+    path_col: str | None,
+) -> None:
+    version_col = _resolve_file_db_col(schema, signal, "version")
+    etag_col = _resolve_file_db_col(schema, signal, "etag")
+    cols = (source_col, path_col, version_col, etag_col)
+    if not all(cols) or not set(cols) <= set(subq.c.keys()):
+        return
+
+    from datachain.client.fsspec import Client
+    from datachain.client.local import FileClient
+
+    assert source_col and path_col and version_col and etag_col
+    is_local = Client.get_implementation(output) is FileClient
+    src = sqlalchemy.func.coalesce(subq.c[source_col], "")
+    pth = subq.c[path_col]
+    ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
+    etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
+
+    where = [pth.isnot(None), pth != ""]
+    if is_local:
+        where.append(~pth.contains("//"))
+
+    diff_obj = (
+        (sqlalchemy.func.min(src) != sqlalchemy.func.max(src))
+        | (sqlalchemy.func.min(ver) != sqlalchemy.func.max(ver))
+        | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
+    )
+    if placement == "fullpath":
+        dest_src = sqlalchemy.case((src.like("file://%"), ""), else_=src)
+        collision_stmt = (
+            sqlalchemy.select(sqlalchemy.func.min(src), pth)
+            .where(*where)
+            .group_by(dest_src, pth)
+            .having(diff_obj)
+            .limit(1)
+        )
+        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+            dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
+                placement
+            )
+            raise ValueError(
+                f"Multiple files map to the same destination path: '{dest}'"
+            )
+    else:
+        collision_stmt = (
+            sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
+        )
+        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+            dest = str(row[0]).lstrip("/")
+            raise ValueError(
+                f"Multiple files map to the same destination path: '{dest}'"
+            )

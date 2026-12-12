@@ -9,16 +9,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import lru_cache
 from itertools import combinations
-from typing import (
-    Annotated,
-    Any,
-    ClassVar,
-    Literal,
-    NamedTuple,
-    Union,
-    get_args,
-    get_origin,
-)
+from typing import Any, ClassVar, Literal, NamedTuple, Union, get_args, get_origin
 
 from pydantic import AliasChoices, BaseModel, Field, create_model
 from pydantic.fields import FieldInfo
@@ -171,7 +162,7 @@ def _origin_accepts(container: type, t: Any) -> bool:
     refuse `issubclass` outright -- TypedDicts and non-method protocols raise --
     and for those the answer is simply no.
     """
-    orig = get_origin(unwrap_annotated(t))
+    orig = get_origin(t)
     if not inspect.isclass(orig):
         return False
     try:
@@ -207,72 +198,8 @@ def is_tuple_annotation(t: Any) -> bool:
     the container predicates. `Sequence[X]` is satisfiable by a tuple but is not
     one, and rebuilding an ordinary list as a tuple would be wrong.
     """
-    orig = get_origin(unwrap_annotated(t))
+    orig = get_origin(t)
     return inspect.isclass(orig) and issubclass(orig, tuple)
-
-
-class OpaqueJson:
-    """Marker for ``Annotated`` fields stored as JSON strings in Arrow/Parquet."""
-
-
-def _is_opaque_marker(m: Any) -> bool:
-    return m is OpaqueJson or isinstance(m, OpaqueJson)
-
-
-def _has_opaque_marker(t: Any) -> bool:
-    while get_origin(t) is Annotated:
-        if any(_is_opaque_marker(m) for m in get_args(t)[1:]):
-            return True
-        t = get_args(t)[0]
-    return False
-
-
-def field_annotation(f_info: FieldInfo) -> Any:
-    """Return ``f_info.annotation`` with ``OpaqueJson`` re-attached if hoisted."""
-    anno = f_info.annotation
-    if anno is not None and any(_is_opaque_marker(m) for m in f_info.metadata):
-        return Annotated[anno, OpaqueJson]
-    return anno
-
-
-def is_opaque_json_type(t: Any) -> bool:
-    """Whether ``t`` carries the ``OpaqueJson`` marker (e.g. ``File.location``)."""
-    if _has_opaque_marker(t):
-        return True
-    base, _ = unwrap_optional(t, strip_annotated=False)
-    if _has_opaque_marker(base):
-        return True
-    if get_origin(base) in (Union, types.UnionType):
-        non_none = [a for a in get_args(base) if a is not type(None)]
-        return bool(non_none) and all(_has_opaque_marker(a) for a in non_none)
-    return False
-
-
-def _is_bare_dict_atom(t: Any) -> bool:
-    t = unwrap_annotated(t)
-    if t is dict:
-        return True
-    origin, args = get_origin(t), get_args(t)
-    if origin is dict:
-        return not args or args == (Any, Any)
-    if origin is list and len(args) == 1:
-        elem, _ = unwrap_optional(args[0])
-        return elem is dict or (
-            get_origin(elem) is dict
-            and (not get_args(elem) or get_args(elem) == (Any, Any))
-        )
-    return False
-
-
-def is_bare_dict_json_shape(t: Any) -> bool:
-    """Whether ``t`` is bare ``dict``, ``list[dict]``, or a union of them."""
-    base, _ = unwrap_optional(t)
-    if _is_bare_dict_atom(base):
-        return True
-    if get_origin(base) in (Union, types.UnionType):
-        non_none = [a for a in get_args(base) if a is not type(None)]
-        return bool(non_none) and all(_is_bare_dict_atom(a) for a in non_none)
-    return False
 
 
 def annotation_parts(t: Any) -> tuple[Any, ...]:
@@ -280,7 +207,6 @@ def annotation_parts(t: Any) -> tuple[Any, ...]:
 
     `list[X]` -> `(X,)`, `dict[K, V]` -> `(K, V)`, `X | None` -> `(X,)`.
     """
-    t = unwrap_annotated(t)
     if get_origin(t) in (Union, types.UnionType):
         return tuple(a for a in get_args(t) if a is not type(None))
     if is_mapping_annotation(t) or is_sequence_annotation(t):
@@ -295,7 +221,6 @@ def key_needs_json_decode(t: Any) -> bool:
     and needs decoding, but a key type that can be a plain string must not --
     `"foo"` is not valid JSON.
     """
-    t = unwrap_annotated(t)
     if t is str or t is Any:
         return False
     if get_origin(t) in (Union, types.UnionType):
@@ -305,30 +230,19 @@ def key_needs_json_decode(t: Any) -> bool:
     return True
 
 
-def unwrap_annotated(t: Any) -> Any:
-    """Strip outer ``typing.Annotated`` wrappers, returning the underlying type."""
-    while get_origin(t) is Annotated:
-        t = get_args(t)[0]
-    return t
+def unwrap_optional(t: Any) -> tuple[Any, bool]:
+    """Unwrap a type that includes `None` to `(non_none, True)`.
 
-
-def unwrap_optional(t: Any, *, strip_annotated: bool = True) -> tuple[Any, bool]:
-    """Unwrap ``Optional`` (and outer ``Annotated``) to ``(non_none, is_optional)``.
-
-    Handles `Optional[X]`, `Union[X, None]`, and PEP-604 `X | None`, stripping
-    `typing.Annotated` wrappers when `strip_annotated` is True. Multi-arg unions
-    like `Union[A, B, None]` return `(Union[A, B], True)`; non-Optional and
-    None-free unions return `(base, False)`.
+    Handles `Optional[X]`, `Union[X, None]`, and PEP-604 `X | None`. Multi-arg
+    unions like `Union[A, B, None]` return `(Union[A, B], True)`; non-Optional and
+    None-free unions return `(t, False)`.
     """
-    if strip_annotated:
-        t = unwrap_annotated(t)
     orig = get_origin(t)
     args = get_args(t)
     if orig in (Union, types.UnionType) and type(None) in args:
         non_none = tuple(a for a in args if a is not type(None))
         if len(non_none) == 1:
-            inner = unwrap_annotated(non_none[0]) if strip_annotated else non_none[0]
-            return inner, True
+            return non_none[0], True
         return Union[non_none], True  # type: ignore[return-value]  # noqa: UP007
     return t, False
 
@@ -342,13 +256,9 @@ NULLABLE_SCALARS: "tuple[type, ...]" = (int, float, str, bool, bytes, datetime)
 def union_arms(anno: Any) -> tuple[list[Any], bool]:
     """``(non_none_arms, has_none)``, arms sorted by type string for a deterministic,
     order-independent column layout (``Union[int, str]`` == ``Union[str, int]``)."""
-    anno = unwrap_annotated(anno)
     if get_origin(anno) in (Union, types.UnionType):
         args = get_args(anno)
-        non_none = sorted(
-            (unwrap_annotated(a) for a in args if a is not type(None)),
-            key=type_to_str,
-        )
+        non_none = sorted((a for a in args if a is not type(None)), key=type_to_str)
         return non_none, type(None) in args
     return [anno], False
 
@@ -375,7 +285,7 @@ TYPE_TAG_FIELD = "_type_tag"
 def union_layout(anno: Any) -> "UnionLayout | None":
     """Tagged-union layout, or None when no ``_type_tag`` is needed (plain leaf,
     ``Optional[basic]``, plain model, or a union with a non-taggable arm)."""
-    return _union_layout(unwrap_annotated(anno))
+    return _union_layout(anno)
 
 
 @lru_cache(maxsize=4096)
@@ -436,7 +346,7 @@ def arm_for_tag(layout: "UnionLayout", tag: Any) -> Any:
     for arm in layout.arms:
         if arm_selector(arm) == tag:
             return arm
-    if tag is None:
+    if tag is None or (tag == "" and layout.has_none):
         return None
     if not isinstance(tag, str):
         return _arm_for_index_tag(layout, tag)
@@ -519,7 +429,6 @@ def promote_default_none(model: type[BaseModel]) -> None:
 
 def is_chain_type(t: type) -> bool:
     """Return true if type is supported by `DataChain`."""
-    t = unwrap_annotated(t)
     if ModelStore.is_pydantic(t):
         return True
     if any(t is ft or t is get_args(ft)[0] for ft in get_args(StandardType)):
@@ -678,7 +587,7 @@ def _literal_discriminator(arms: Sequence[type[BaseModel]]) -> bool:
     """Whether some field is a ``Literal`` in every arm with disjoint values, which is
     what lets pydantic pick the arm by value."""
     for name in set.intersection(*(set(arm.model_fields) for arm in arms)):
-        annos = [unwrap_annotated(arm.model_fields[name].annotation) for arm in arms]
+        annos = [arm.model_fields[name].annotation for arm in arms]
         if any(get_origin(anno) is not Literal for anno in annos):
             continue
         values = [frozenset(get_args(anno)) for anno in annos]

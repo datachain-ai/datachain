@@ -12,7 +12,6 @@ from datachain.lib.data_model import (
     NULLABLE_SCALARS,
     is_mapping_annotation,
     is_sequence_annotation,
-    unwrap_annotated,
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
@@ -75,11 +74,7 @@ def python_to_sql(typ):  # noqa: PLR0911
             non_none_arg = args[0] if args[0] is not type(None) else args[1]
             return python_to_sql(non_none_arg)
 
-        if all(
-            unwrap_annotated(arg) is str
-            or get_origin(unwrap_annotated(arg)) in (Literal, LiteralEx)
-            for arg in args
-        ):
+        if all(arg is str or get_origin(arg) in (Literal, LiteralEx) for arg in args):
             return String
 
         if _is_json_inside_union(orig, args):
@@ -91,7 +86,7 @@ def python_to_sql(typ):  # noqa: PLR0911
 def _list_to_array(typ, args):
     if args is None:
         raise TypeError(f"Cannot resolve type '{typ}' for flattening features")
-    args0 = unwrap_annotated(args[0])
+    args0 = args[0]
     if ModelStore.is_pydantic(args0):
         return Array(JSON())
 
@@ -126,23 +121,15 @@ def list_of_args_to_type(args) -> SQLType:
 def _is_json_inside_union(orig, args) -> bool:
     if orig in (Union, UnionType) and len(args) >= 2:
         # List in JSON: Union[dict, list[dict]]
-        args_no_nones = [
-            unwrap_annotated(arg)
-            for arg in args
-            if arg != type(None)  # noqa: E721
-        ]
+        args_no_nones = [arg for arg in args if arg != type(None)]  # noqa: E721
         if len(args_no_nones) == 2:
             args_no_dicts = [arg for arg in args_no_nones if arg is not dict]
             if len(args_no_dicts) == 1 and get_origin(args_no_dicts[0]) is list:
                 arg = get_args(args_no_dicts[0])
-                if len(arg) == 1 and unwrap_annotated(arg[0]) is dict:
+                if len(arg) == 1 and arg[0] is dict:
                     return True
 
         # List of objects: Union[MyClass, OtherClass]
-        if any(
-            inspect.isclass(base := unwrap_annotated(arg))
-            and issubclass(base, BaseModel)
-            for arg in args
-        ):
+        if any(inspect.isclass(arg) and issubclass(arg, BaseModel) for arg in args):
             return True
     return False

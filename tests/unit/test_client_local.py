@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -58,6 +59,25 @@ def test_put_in_cache_stale_etag_raises_when_client_ignores_versions(tmp_path, c
     file = File(source=client.uri, path="file.bin", version="v1", etag="stale-etag")
     with pytest.raises(FileNotFoundError, match="changed on the source"):
         client.put_in_cache(file)
+
+
+def test_local_check_unchanged_uses_etag_when_file_carries_user_md5(tmp_path, catalog):
+    client = FileClient.from_source(str(tmp_path), catalog.cache)
+    fpath = tmp_path / "file.bin"
+    fpath.write_bytes(b"hello")
+    current_etag = fpath.stat().st_mtime.hex()
+    stale_etag = (fpath.stat().st_mtime - 1).hex()
+
+    file = File(
+        source=client.uri, path="file.bin", etag=current_etag, md5="user-supplied-md5"
+    )
+    client.check_unchanged(file)
+    file._set_stream(catalog)
+    assert file.read_bytes() == b"hello"
+
+    stale = file.model_copy(update={"etag": stale_etag})
+    with pytest.raises(FileNotFoundError, match=f"etag was {re.escape(stale_etag)}"):
+        client.check_unchanged(stale)
 
 
 def test_put_in_cache_stale_local_etag_reports_raw_value_and_mtime(tmp_path, catalog):

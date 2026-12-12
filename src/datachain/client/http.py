@@ -127,7 +127,14 @@ class HTTPClient(Client):
         # support fail on read-ahead blocks past the first one.
         return super()._open_remote(file, 0 if block_size == 0 else None)
 
-    async def get_file(self, lpath, rpath, callback, version_id: str | None = None):
+    async def get_file(
+        self,
+        lpath,
+        rpath,
+        callback,
+        version_id: str | None = None,
+        expected_size: int | None = None,
+    ):
         return await self.fs._get_file(lpath, rpath, callback=callback)
 
     async def _fetch_dir(self, prefix: str, pbar, result_queue) -> set[str]:

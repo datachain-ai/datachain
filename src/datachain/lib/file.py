@@ -1,5 +1,7 @@
 import errno
+import functools
 import hashlib
+import inspect
 import io
 import logging
 import os
@@ -12,7 +14,7 @@ from datetime import datetime
 from functools import partial
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 from urllib.parse import urlparse
 
 from fsspec import Callback
@@ -25,7 +27,7 @@ from datachain import json
 from datachain.client import fileslice
 from datachain.client.writeconfig import WriteConfig
 from datachain.fs.utils import path_to_fsspec_uri
-from datachain.lib.data_model import DataModel, OpaqueJson
+from datachain.lib.data_model import DataModel
 from datachain.lib.utils import DataChainError, rebase_path
 from datachain.nodes_thread_pool import NodesThreadPool
 from datachain.sql.types import JSON, Boolean, DateTime, Int, String
@@ -247,6 +249,10 @@ class File(DataModel):
             Defaults to Unix epoch (`1970-01-01T00:00:00`).
         location (dict | list[dict], optional): The location of the file.
             Defaults to `None`.
+        md5 (str): Hex-encoded MD5 of the file content, when provided by the
+            storage backend (GCS). Defaults to an empty string.
+        is_deleted (bool): True for a row for a deleted object of
+            ``read_storage(versions="all")``. Defaults to `False`.
     """
 
     source: str = Field(default="")
@@ -256,7 +262,45 @@ class File(DataModel):
     etag: str = Field(default="")
     is_latest: bool = Field(default=True)
     last_modified: datetime = Field(default=TIME_ZERO)
-    location: Annotated[dict | list[dict] | None, OpaqueJson] = Field(default=None)
+    location: dict | list[dict] | None = Field(default=None)
+    md5: str = Field(default="")
+    is_deleted: bool = Field(default=False)
+
+    # fields added after the first eight, with what older datasets read as
+    _ADDED_COLUMNS: ClassVar[dict[str, Any]] = {"md5": "", "is_deleted": False}
+
+    @staticmethod
+    @functools.lru_cache(maxsize=1024)
+    def _class_inherits_added_field(model_cls: type, field: str) -> bool:
+        for base in model_cls.__mro__:
+            if base is File:
+                return True
+            if field in base.__dict__ or field in inspect.get_annotations(base):
+                return False
+        return False
+
+    @classmethod
+    def _inherits_added_field(cls, field: str) -> bool:
+        """Whether ``cls`` inherits ``File.<field>`` without overriding it."""
+        return File._class_inherits_added_field(cls, field)
+
+    def _has_inherited_md5(self) -> bool:
+        return (
+            type(self)._inherits_added_field("md5")
+            and isinstance(self.md5, str)
+            and bool(self.md5)
+        )
+
+    def _is_deleted_object(self) -> bool:
+        return (
+            type(self)._inherits_added_field("is_deleted") and self.is_deleted is True
+        )
+
+    def __setstate__(self, state: dict[Any, Any]) -> None:
+        super().__setstate__(state)
+        for field, default in File._ADDED_COLUMNS.items():
+            if field not in self.__dict__ and type(self)._inherits_added_field(field):
+                self.__dict__[field] = default
 
     _datachain_column_types: ClassVar[dict[str, Any]] = {
         "source": String,
@@ -267,6 +311,8 @@ class File(DataModel):
         "is_latest": Boolean,
         "last_modified": DateTime,
         "location": JSON,
+        "md5": String,
+        "is_deleted": Boolean,
     }
     _hidden_fields: ClassVar[list[str]] = [
         "source",
@@ -275,6 +321,8 @@ class File(DataModel):
         "is_latest",
         "last_modified",
         "location",
+        "md5",
+        "is_deleted",
     ]
 
     _unique_id_keys: ClassVar[list[str]] = [
@@ -553,6 +601,10 @@ class File(DataModel):
         """
         return parent_path(self.path) if "/" in self.path else "."
 
+    def _raise_if_deleted(self) -> None:
+        if self._is_deleted_object():
+            raise FileError("object was deleted", self.source, self.path)
+
     @contextmanager
     def open(
         self,
@@ -598,6 +650,7 @@ class File(DataModel):
         if not writing and not write_cfg.is_empty():
             raise ValueError("write metadata options are only valid in write modes")
 
+        self._raise_if_deleted()
         if self.location and writing:
             raise VFileError(
                 "Writing to virtual file is not supported",
@@ -651,6 +704,7 @@ class File(DataModel):
         cache: bool = True,
         client: "Client | None" = None,
     ) -> Iterator["BinaryIO"]:
+        self._raise_if_deleted()
         if self._catalog is None:
             raise RuntimeError("Cannot open file: catalog is not set")
         if self.location:
@@ -706,10 +760,58 @@ class File(DataModel):
                 return value
         return None
 
+    @contextmanager
+    def _open_checked_read(self, length: int = -1) -> Iterator["BinaryIO"]:
+        """A stream to read the first ``length`` bytes from, or all: the bytes of
+        the client's one checked request, or the stream of ``_open_read``."""
+        self._raise_if_deleted()
+        block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
+        if type(self)._open_read is not File._open_read:
+            with self._open_read(block_size=block_size, cache=length < 0) as stream:
+                yield stream
+            return
+        file, client = self, None
+        if self._catalog is not None and not self.location:
+            client = self._catalog.get_client(self.source)
+            if client.READS_CHECKED:
+                file = self.model_copy()  # the caller's file can change during the read
+            if not (length < 0 and file._caching_enabled):
+                checked = client.READS_CHECKED
+                if checked and (cached := client.cache.get_path(file)):
+                    with open(cached, "rb") as stream:
+                        yield stream
+                    return
+                data = client.read_checked(file, length)
+                if data is not None:
+                    file._download_cb.relative_update(len(data))
+                    yield io.BytesIO(data)
+                    return
+        with file._open_read(
+            block_size=block_size, cache=length < 0, client=client
+        ) as stream:
+            yield stream
+
+    def _read_text_checked(self, open_kwargs: dict[str, Any]) -> str | None:
+        """``read_text`` over ``_open_checked_read``, or None for a read to leave to
+        ``open``: a subclass's, one with an option of it, or one of no catalog."""
+        cls = type(self)
+        own = cls._open_read is File._open_read and cls.open in (
+            File.open,
+            TextFile.open,
+        )
+        options = open_kwargs.keys() - set(self._TEXT_WRAPPER_ALLOWED)
+        if self._catalog is None or not own or options:
+            return None
+        io.TextIOWrapper(io.BytesIO(), **open_kwargs)  # its errors before a download
+        with (
+            self._open_checked_read() as f,
+            self._wrap_text(f, "r", open_kwargs=open_kwargs) as stream,
+        ):
+            return stream.read()
+
     def read_bytes(self, length: int = -1):
         """Returns file contents as bytes."""
-        block_size = min(length, PARTIAL_READ_BLOCK_SIZE) if length > 0 else None
-        with self._open_read(block_size=block_size, cache=length < 0) as stream:
+        with self._open_checked_read(length) as stream:
             return stream.read(length)
 
     def read_text(self, **open_kwargs):
@@ -719,6 +821,8 @@ class File(DataModel):
             Extra keyword arguments forwarded to ``open(mode="r", ...)``
             (e.g. ``encoding="utf-8"``, ``errors="ignore"``)
         """
+        if (text := self._read_text_checked(open_kwargs)) is not None:
+            return text
         with self.open(mode="r", **open_kwargs) as stream:
             return stream.read()
 
@@ -781,6 +885,7 @@ class File(DataModel):
         """
         if self._catalog is None:
             raise RuntimeError("Cannot save file: catalog is not set")
+        self._raise_if_deleted()
 
         destination = stringify_path(destination)
         client, rel_path = self._resolve_destination(destination, client_config)
@@ -923,6 +1028,7 @@ class File(DataModel):
         """
         if self._catalog is None:
             raise RuntimeError("Cannot export file: catalog is not set")
+        self._raise_if_deleted()
 
         self._caching_enabled = use_cache
 
@@ -1032,8 +1138,12 @@ class File(DataModel):
     async def _prefetch(self, download_cb: "Callback | None" = None) -> bool:
         if self._catalog is None:
             raise RuntimeError("cannot prefetch file because catalog is not setup")
+        if self._is_deleted_object():
+            return False
 
         file = self._prefetch_target()
+        if file._is_deleted_object():
+            return False
         client = self._catalog.get_client(file.source)
         await client._download(file, callback=download_cb or self._download_cb)
         file._set_stream(
@@ -1148,7 +1258,8 @@ class File(DataModel):
         return self._catalog.get_client(self.source).fs
 
     def get_hash(self) -> str:
-        fingerprint = f"{self.source}/{self.path}/{self.version}/{self.etag}"
+        digest = self.md5 if self._has_inherited_md5() else self.etag
+        fingerprint = f"{self.source}/{self.path}/{self.version}/{digest}"
         if self.location:
             fingerprint += f"/{self.location}"
         return sha256(fingerprint.encode()).hexdigest()
@@ -1163,6 +1274,7 @@ class File(DataModel):
         if self._catalog is None:
             raise RuntimeError("Cannot resolve file: catalog is not set")
 
+        self._raise_if_deleted()
         if self.location:
             raise VFileError(
                 "Resolving a virtual file is not supported",
@@ -1200,6 +1312,7 @@ class File(DataModel):
             version="",
             is_latest=True,
             last_modified=TIME_ZERO,
+            md5="",
         )
         res._set_stream(self._catalog)
         return res
@@ -1254,6 +1367,8 @@ class FileRow(NamedTuple):
     is_latest: bool = True
     last_modified: datetime = TIME_ZERO
     location: dict | list[dict] | None = None
+    md5: str = ""
+    is_deleted: bool = False
 
     # File's path helpers, which read only ``path``: no File is built
     @property
@@ -1315,6 +1430,8 @@ class TextFile(File):
         **open_kwargs : Any
             Extra keyword arguments forwarded to ``open()`` (e.g. encoding).
         """
+        if (text := self._read_text_checked(open_kwargs)) is not None:
+            return text
         with self.open(**open_kwargs) as stream:
             return stream.read()
 
@@ -2249,12 +2366,23 @@ class ArrowRow(DataModel):
     @contextmanager
     def open(self):
         """Stream row contents from indexed file."""
+        self.file._raise_if_deleted()
         from pyarrow.csv import ParseOptions, ReadOptions
-        from pyarrow.dataset import CsvFileFormat, dataset
+        from pyarrow.dataset import CsvFileFormat
 
-        from datachain.lib.arrow import fix_pyarrow_format, pyarrow_fs
+        from datachain.lib.arrow import (
+            _file_dataset,
+            _LanceTableDataset,
+            _open_lance_dataset,
+            fix_pyarrow_format,
+        )
+        from datachain.utils import safe_closing
 
         kwargs = dict(self.kwargs)
+        if tbl := kwargs.pop("lance_table", None):
+            ds: Any = _LanceTableDataset(_open_lance_dataset(self.file, tbl))
+            yield next(ds.take([self.index]).to_reader())
+            return
         if csv := kwargs.pop("csv", None):
             parse = ParseOptions(**csv["parse_options"])
             if csv.get("skip_invalid_rows"):
@@ -2269,14 +2397,8 @@ class ArrowRow(DataModel):
 
         if self.file._caching_enabled:
             self.file.ensure_cached()
-            path = self.file.get_local_path()
-            ds = dataset(path, **kwargs)
-        else:
-            path = self.file.get_fs_path()
-            fs = pyarrow_fs(self.file, kwargs.get("format"))
-            ds = dataset(path, filesystem=fs, **kwargs)
-
-        yield next(ds.take([self.index]).to_reader())
+        with safe_closing(_file_dataset(self.file, kwargs)) as ds:
+            yield next(ds.take([self.index]).to_reader())
 
     def read(self):
         """Returns row contents as dict.
@@ -2285,8 +2407,16 @@ class ArrowRow(DataModel):
         file again from the start up to this row, and not every reader option is
         kept, e.g. column types.
         """
+        from datachain.lib.arrow import column_values, json_columns
+
         with self.open() as record_batch:
-            return record_batch.to_pylist(maps_as_pydicts="strict")[0]
+            names = json_columns(record_batch.schema)
+            return {
+                name: column_values(column, name in names)[0]
+                for name, column in zip(
+                    record_batch.schema.names, record_batch.columns, strict=True
+                )
+            }
 
 
 def get_file_type(type_: FileType = "binary") -> type[File]:
