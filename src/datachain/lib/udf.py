@@ -439,8 +439,8 @@ class UDFBase(AbstractUDF):
         ```
 
         With `include_body=False`, the function body is left out: only its
-        module, name and defaults count. Lambdas always include their bytecode,
-        since they all share the name `<lambda>`.
+        module, name and defaults count. Lambdas always include their bytecode
+        and constants, since they all share the name `<lambda>`.
         """
         # Hash user code: either _func (function-based) or process method (class-based)
         func_to_hash = self._func or self.process
