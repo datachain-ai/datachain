@@ -110,7 +110,7 @@ class _CheckedFile(AbstractBufferedFile):
             path=f.path,
             size=f.size,
             etag=f.etag,
-            md5=f.md5,
+            md5=f.md5 if f._has_inherited_md5() else "",
             version=self._listed_version,
         )
         return reopen, (listed, cache_type, self.blocksize, self.loc, f.version)

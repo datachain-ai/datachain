@@ -1028,35 +1028,52 @@ def test_file_diff_ignores_overridden_md5_subclass_field(test_session):
         assert diff.to_values("s") == [CompareStatus.MODIFIED]
 
 
-def test_diff_default_compare_ignores_empty_vs_populated_file_md5(test_session):
-    left = dc.read_values(
+def test_diff_default_compare_scopes_empty_md5_suppression_to_legacy_tables(
+    test_session,
+):
+    from tests.func.test_delta import _strip_file_md5_from_stored_dataset
+
+    # Between two modern tables that both physically hold file__md5, '' -> 'abc' is M.
+    modern_v1 = dc.read_values(
+        file=[File(source="gs://b", path="p", size=5, etag="e1", md5="")],
+        session=test_session,
+    ).save("modern_md5_v1")
+    modern_v2 = dc.read_values(
+        file=[File(source="gs://b", path="p", size=5, etag="e1", md5="abc")],
+        session=test_session,
+    ).save("modern_md5_v2")
+    assert modern_v2.diff(
+        modern_v1, on="file.path", same=True, status_col="s"
+    ).to_values("s") == [CompareStatus.MODIFIED]
+
+    # Against a legacy table lacking file__md5, compare=None skips '' -> md5.
+    dc.read_values(
         file=[
-            File(source="gs://b", path="same.txt", size=5, etag="e1", md5=""),
-            File(source="gs://b", path="etag_mod.txt", size=5, etag="e2", md5=""),
-            File(source="gs://b", path="md5_mod.txt", size=5, etag="e1", md5="m1"),
+            File(source="gs://b", path="same.txt", size=5, etag="e1", md5="drop"),
+            File(source="gs://b", path="etag_mod.txt", size=5, etag="e2", md5="drop"),
         ],
         session=test_session,
-    )
-    right = dc.read_values(
+    ).save("legacy_md5_src")
+    _strip_file_md5_from_stored_dataset(test_session, "legacy_md5_src")
+    legacy = dc.read_dataset("legacy_md5_src", session=test_session)
+
+    upgraded = dc.read_values(
         file=[
             File(source="gs://b", path="same.txt", size=5, etag="e1", md5="abc123"),
             File(source="gs://b", path="etag_mod.txt", size=5, etag="e1", md5="abc123"),
-            File(source="gs://b", path="md5_mod.txt", size=5, etag="e1", md5="m2"),
         ],
         session=test_session,
     )
-    default_diff = left.diff(right, on="file.path", same=True, status_col="s")
+    default_diff = upgraded.diff(legacy, on="file.path", same=True, status_col="s")
     assert dict(default_diff.to_list("file.path", "s")) == {
         "same.txt": CompareStatus.SAME,
         "etag_mod.txt": CompareStatus.MODIFIED,
-        "md5_mod.txt": CompareStatus.MODIFIED,
     }
 
-    explicit_diff = left.diff(
-        right, on="file.path", compare="file.md5", same=True, status_col="s"
+    explicit_diff = upgraded.diff(
+        legacy, on="file.path", compare="file.md5", same=True, status_col="s"
     )
     assert dict(explicit_diff.to_list("file.path", "s")) == {
         "same.txt": CompareStatus.MODIFIED,
         "etag_mod.txt": CompareStatus.MODIFIED,
-        "md5_mod.txt": CompareStatus.MODIFIED,
     }

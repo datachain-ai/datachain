@@ -329,7 +329,25 @@ def _build_source_replay_input(
     )
 
 
-def delta_retry_update(
+def _all_sources_in_dependencies(
+    delta_sources: Sequence["DatasetQuery"],
+    dependencies: list[DatasetDependency | None],
+) -> bool:
+    for source in delta_sources:
+        assert source.starting_step is not None
+        ds = source.starting_step.dataset
+        if not any(
+            d
+            and d.name == ds.name
+            and d.project == ds.project.name
+            and d.namespace == ds.project.namespace.name
+            for d in dependencies
+        ):
+            return False
+    return True
+
+
+def delta_retry_update(  # noqa: PLR0911
     dc: "DataChain",
     namespace_name: str,
     project_name: str,
@@ -378,6 +396,9 @@ def delta_retry_update(
         if d is None or not d.removed
     ]
     latest_dataset = read_dataset_record(dataset, latest_version, dc.session)
+    if not _all_sources_in_dependencies(delta_sources, dependencies):
+        _validate_result_keys(dc, delta_sources)
+        return None, None, True
     _validate_result_keys(latest_dataset, delta_sources)
     _validate_result_keys(dc, delta_sources)
     updated_versions: dict[tuple[str, str, str], str] = {}

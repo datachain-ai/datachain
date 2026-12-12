@@ -1344,3 +1344,20 @@ def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
     assert isinstance(obj, OwnedFile)
     assert obj.label == 7
     assert obj.md5 == "prior-checksum"
+
+
+def test_read_lance_multi_table_rejects_dropped_writer_md5(tmp_dir, test_session):
+    t1 = tmp_dir / "a_intact.lance"
+    t2 = tmp_dir / "b_altered.lance"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
+        session=test_session,
+    ).to_lance(t1)
+    dc.read_values(
+        file=[File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2")],
+        session=test_session,
+    ).to_lance(t2)
+    lance.dataset(t2).drop_columns(["file.md5"])
+
+    with pytest.raises(ValueError, match=r"missing file\.md5"):
+        dc.read_lance([t1, t2], session=test_session).to_values("file")

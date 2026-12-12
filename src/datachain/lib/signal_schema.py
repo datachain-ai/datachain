@@ -212,6 +212,7 @@ class CustomType(BaseModel):
     bases: list[tuple[str, str, str | None]]
     hidden_fields: list[str] | None = None
     partial_fingerprint: str | None = None
+    excluded_added_fields: list[str] | None = None
 
     @classmethod
     def deserialize(cls, data: dict[str, Any], type_name: str) -> "CustomType":
@@ -237,6 +238,7 @@ def create_feature_model(
     *,
     partial_fingerprint: str | None = None,
     hidden_fields: list[str] | None = None,
+    excluded_added_fields: list[str] | None = None,
     module: str | None = None,
 ) -> type[BaseModel]:
     """
@@ -282,6 +284,8 @@ def create_feature_model(
         model._partial_fingerprint = partial_fingerprint  # type: ignore[attr-defined]
     if hidden_fields is not None:
         model._hidden_fields = hidden_fields  # type: ignore[attr-defined]
+    if excluded_added_fields:
+        model._excluded_file_fields = tuple(excluded_added_fields)  # type: ignore[attr-defined]
     if module is not None:
         model._modelstore_module = module  # type: ignore[attr-defined]
 
@@ -438,6 +442,9 @@ class SignalSchema:
             bases=bases,
             hidden_fields=getattr(fr, "_hidden_fields", []),
             partial_fingerprint=getattr(fr, "_partial_fingerprint", None),
+            excluded_added_fields=list(excluded)
+            if (excluded := getattr(fr, "_excluded_file_fields", ()))
+            else None,
         )
         custom_types[version_name] = ct.model_dump(exclude_none=True)
 
@@ -551,12 +558,23 @@ class SignalSchema:
                     if base_model:
                         break
 
+            if base_model is not None and issubclass(base_model, File):
+                for added_field in File._ADDED_COLUMNS:
+                    if (
+                        added_field in fields
+                        and added_field in base_model.model_fields
+                        and fields[added_field]
+                        == base_model.model_fields[added_field].annotation
+                    ):
+                        del fields[added_field]
+
             return create_feature_model(
                 type_name,
                 fields,
                 base=base_model,
                 hidden_fields=ct.hidden_fields,
                 partial_fingerprint=ct.partial_fingerprint,
+                excluded_added_fields=ct.excluded_added_fields,
                 module=module,
             )
         return ModelStore.get(model_name, target_version)
@@ -1609,9 +1627,14 @@ class SignalSchema:
                 idx = end
         return (owner, presence) if idx == len(path) else None
 
-    def has_file_owner(self, path: Sequence[str], field: str | None = None) -> bool:
+    def file_owner(self, path: Sequence[str], field: str | None = None) -> type | None:
         node = self._walk_model_node(path)
-        return node is not None and _is_file_owner(node[0], field)
+        if node is not None and _is_file_owner(node[0], field):
+            return node[0]
+        return None
+
+    def has_file_owner(self, path: Sequence[str], field: str | None = None) -> bool:
+        return self.file_owner(path, field) is not None
 
     def presence_for_path(self, path: Sequence[str]) -> KeyPresence:
         node = self._walk_model_node(path)
@@ -1876,9 +1899,11 @@ class SignalSchema:
         base_file_fields = (
             File._datachain_column_types.keys() - File._ADDED_COLUMNS.keys()
         )
-        if base_file_fields <= schema.keys():
-            for signal in File._datachain_column_types:
-                schema.pop(signal, None)
+        has_flat_file = base_file_fields <= schema.keys()
+        for signal in File._datachain_column_types:
+            if signal in File._ADDED_COLUMNS and not has_flat_file:
+                continue
+            schema.pop(signal, None)
         return SignalSchema(schema)
 
     def mutate(self, args_map: dict) -> "SignalSchema":
@@ -2387,7 +2412,25 @@ class SignalSchema:
                 f"Empty field set when building partial for {model.__name__}"
             )
 
+            excluded_added = tuple(
+                sorted(
+                    {
+                        *getattr(model, "_excluded_file_fields", ()),
+                        *(
+                            fname
+                            for fname in File._ADDED_COLUMNS
+                            if fname in model.model_fields
+                            and fname not in field_types
+                            and _is_file_owner(model, fname)
+                        ),
+                    }
+                )
+            )
             fingerprint = compute_model_fingerprint(model, selection)
+            if excluded_added:
+                fingerprint = hashlib.sha256(
+                    f"{fingerprint}:excl={','.join(excluded_added)}".encode()
+                ).hexdigest()
             base_name, _ = ModelStore.parse_name_version(ModelStore.get_name(model))
             base_partial_name = f"{base_name}Partial_{fingerprint[:10]}"
             base_hidden_fields = getattr(model, "_hidden_fields", [])
@@ -2404,6 +2447,7 @@ class SignalSchema:
                     hidden_fields=[
                         fname for fname in base_hidden_fields if fname in field_types
                     ],
+                    excluded_added_fields=list(excluded_added) or None,
                 )
             elif getattr(existing, "_partial_fingerprint", None) == fingerprint:
                 partial_model = existing  # type: ignore[assignment]

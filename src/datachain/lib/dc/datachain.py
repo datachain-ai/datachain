@@ -2672,8 +2672,12 @@ class DataChain:
                     parent_prefix = (
                         DEFAULT_DELIMITER.join(parent_path) + DEFAULT_DELIMITER
                     )
-                    if not n_schema.has_file_owner(parent_path, info.field) or not any(
-                        c.startswith(parent_prefix) for c in n_db
+                    owner = n_schema.file_owner(parent_path, info.field)
+                    if (
+                        owner is None
+                        or getattr(owner, "_partial_fingerprint", None) is None
+                        or info.field in getattr(owner, "_excluded_file_fields", ())
+                        or not any(c.startswith(parent_prefix) for c in n_db)
                     ):
                         valid = False
                         break

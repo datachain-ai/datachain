@@ -364,10 +364,12 @@ def _check_added_file_column_collisions(signals: SignalSchema) -> None:
     leaf_paths_by_db: dict[str, list[list[str]]] = {}
     for path, _, has_subtree, _ in signals.get_flat_tree(include_sentinels=True):
         if not has_subtree:
-            leaf_paths_by_db.setdefault(DEFAULT_DELIMITER.join(path), []).append(path)
+            leaf_paths_by_db.setdefault(
+                DEFAULT_DELIMITER.join(path).casefold(), []
+            ).append(path)
     for info in added:
         db_name = DEFAULT_DELIMITER.join(info.path)
-        for other in leaf_paths_by_db.get(db_name, ()):
+        for other in leaf_paths_by_db.get(db_name.casefold(), ()):
             if other != info.path:
                 raise SignalSchemaError(
                     f"Physical column name collision on '{db_name}': added File field "
@@ -3199,6 +3201,35 @@ class DatasetQuery:
         query = self.clone()
         query.steps.append(SQLGroupBy(cols, group_by))
         return query
+
+    def _synthesized_added_file_columns(self) -> set[str]:
+        """DB column names synthesized from ``File._ADDED_COLUMNS`` for a legacy
+        stored table that physically lacked them."""
+        cols: set[str] = set()
+        if (step := self.starting_step) is not None:
+            version = step.dataset.get_version(step.dataset_version)
+            schema_dict = version.feature_schema
+            if not schema_dict and is_listing_dataset(step.dataset.name):
+                schema_dict = SignalSchema({"file": File}).serialize()
+            if schema_dict:
+                signals = SignalSchema.deserialize(schema_dict)
+                if added := signals.added_file_columns():
+                    dr = step.catalog.warehouse.dataset_rows(
+                        step.dataset, step.dataset_version
+                    )
+                    for info in added:
+                        name = DEFAULT_DELIMITER.join(info.path)
+                        parent = (
+                            DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
+                        )
+                        if name not in dr.table.c and any(
+                            c.name.startswith(parent) for c in dr.table.c
+                        ):
+                            cols.add(name)
+        for s in self.steps:
+            for sub in s.sub_queries:
+                cols |= sub._synthesized_added_file_columns()
+        return cols
 
     def _check_same_database(self, other: "DatasetQuery") -> None:
         """An in-memory chain and a persistent one live in different databases."""

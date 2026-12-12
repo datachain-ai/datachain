@@ -831,6 +831,10 @@ def test_added_file_columns_rejects_sibling_physical_name_collision(test_session
         file: File
         file__md5: str = "labels"
 
+    class UpperCaseWrapper(DataModel):
+        file: File
+        file__MD5: str = "labels"  # noqa: N815
+
     md = sa.MetaData()
     table = sa.Table(
         "legacy_collision",
@@ -840,6 +844,15 @@ def test_added_file_columns_rejects_sibling_physical_name_collision(test_session
     )
     with pytest.raises(SignalSchemaError, match=r"w\.file\.md5.*w\.file__md5"):
         _added_file_columns(table, SignalSchema({"w": Wrapper}))
+
+    case_table = sa.Table(
+        "legacy_case_collision",
+        md,
+        sa.Column("w__file__path", sa.String),
+        sa.Column("w__file__MD5", sa.String),
+    )
+    with pytest.raises(SignalSchemaError, match=r"w\.file\.md5.*w\.file__MD5"):
+        _added_file_columns(case_table, SignalSchema({"w": UpperCaseWrapper}))
 
     top_table = sa.Table(
         "legacy_top_collision",

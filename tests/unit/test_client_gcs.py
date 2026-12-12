@@ -841,6 +841,17 @@ def test_checked_file_reduce_preserves_md5():
     assert args[0].md5 == file.md5
     assert args[0].etag == file.etag
 
+    class IntMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    custom = IntMd5File(
+        source="gs://foo", path="blob.txt", size=42, etag="e1", md5=17, version=""
+    )
+    custom_stream = _CheckedFile(client, custom, AsyncMock(), loc=0, cache_type="none")
+    _, custom_args = custom_stream.__reduce__()
+    assert custom_args[0].md5 == ""
+    assert custom_args[0].etag == "e1"
+
 
 @pytest.mark.parametrize(
     "goog_hash",

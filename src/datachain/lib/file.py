@@ -1,4 +1,5 @@
 import errno
+import functools
 import hashlib
 import inspect
 import io
@@ -265,15 +266,20 @@ class File(DataModel):
     # fields added after the first eight, with what older datasets read as
     _ADDED_COLUMNS: ClassVar[dict[str, Any]] = {"md5": ""}
 
-    @classmethod
-    def _inherits_added_field(cls, field: str) -> bool:
-        """Whether ``cls`` inherits ``File.<field>`` without overriding it."""
-        for base in cls.__mro__:
+    @staticmethod
+    @functools.lru_cache(maxsize=1024)
+    def _class_inherits_added_field(model_cls: type, field: str) -> bool:
+        for base in model_cls.__mro__:
             if base is File:
                 return True
             if field in base.__dict__ or field in inspect.get_annotations(base):
                 return False
         return False
+
+    @classmethod
+    def _inherits_added_field(cls, field: str) -> bool:
+        """Whether ``cls`` inherits ``File.<field>`` without overriding it."""
+        return File._class_inherits_added_field(cls, field)
 
     def _has_inherited_md5(self) -> bool:
         return (

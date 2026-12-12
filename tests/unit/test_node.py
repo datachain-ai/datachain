@@ -52,3 +52,25 @@ def test_node_positional_constructor_preserves_version():
     assert f.etag == "tag"
     assert f.version == "gen"
     assert f.md5 == ""
+
+
+def test_unpickle_legacy_node_without_md5():
+    import pickle
+
+    node = Node(1, 2, "p", "tag", "gen")
+    state = node.__getstate__()
+    slot_dict = state[1] if isinstance(state, tuple) else state
+    legacy_state = {k: v for k, v in slot_dict.items() if k != "md5"}
+
+    restored = Node.__new__(Node)
+    restored.__setstate__(legacy_state)
+    assert restored.md5 == ""
+    assert restored.to_file().version == "gen"
+    assert restored.to_file().md5 == ""
+
+    restored_tuple = Node.__new__(Node)
+    restored_tuple.__setstate__((None, legacy_state))
+    assert restored_tuple.md5 == ""
+
+    roundtrip = pickle.loads(pickle.dumps(node))  # noqa: S301
+    assert roundtrip == node

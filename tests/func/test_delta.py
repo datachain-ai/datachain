@@ -1424,6 +1424,20 @@ def test_delta_gen_keeps_keys_in_file_rows(test_session, changed):
             None,
             "gcs_unversioned",
         ),
+        (
+            ["gs://b1/d/", "gs://b2/d/"],
+            {},
+            DEFAULT_DELTA_ON,
+            None,
+            "gcs_multi",
+        ),
+        (
+            ["gs://b1/d/", "gs://b2/d/"],
+            {"version_aware": False},
+            DEFAULT_DELTA_ON,
+            None,
+            "gcs_multi_unversioned",
+        ),
         (["gs://b/d/", "s3://b/d/"], {}, DEFAULT_DELTA_ON, None, "default"),
         (["s3://b/d/"], {}, DEFAULT_DELTA_ON, None, "default"),
         (["gs://b/d/"], {}, "file.path", None, "default"),
@@ -1434,8 +1448,14 @@ def test_delta_keys_on_gcs_follow_generation(
     uris, client_config, on, compare, expected
 ):
     keys = {
-        "gcs": (("file.source", "file.path", "file.version"), "file.size", False),
-        "gcs_unversioned": (
+        "gcs": (("file.path", "file.version"), "file.size", False),
+        "gcs_unversioned": ("file.path", ("file.size", "file.etag"), True),
+        "gcs_multi": (
+            ("file.source", "file.path", "file.version"),
+            "file.size",
+            False,
+        ),
+        "gcs_multi_unversioned": (
             ("file.source", "file.path"),
             ("file.size", "file.etag"),
             True,
@@ -1713,10 +1733,45 @@ def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
         )
 
 
+def _make_stored_legacy_file_partial(session, ds_name: str) -> None:
+    """Rewrite a saved dataset's FilePartial_* metadata to match a pre-upgrade
+    writer (no excluded_added_fields, distinct legacy partial name)."""
+    from datachain.lib.model_store import ModelStore
+
+    ds = session.catalog.get_dataset(ds_name, versions=None)
+    ver = ds.get_version(ds.latest_version)
+    schema = dict(ver.feature_schema)
+    raw_ct = dict(schema.get("_custom_types", {}))
+    renamed: dict[str, str] = {}
+    new_ct: dict[str, Any] = {}
+    for type_name, entry in raw_ct.items():
+        if isinstance(entry, dict) and entry.get("excluded_added_fields"):
+            clean = {k: v for k, v in entry.items() if k != "excluded_added_fields"}
+            base_name, ver_num = ModelStore.parse_name_version(type_name)
+            legacy_name = f"FilePartial_legacy{len(new_ct)}@v{ver_num}"
+            clean["name"] = legacy_name
+            clean["partial_fingerprint"] = f"legacy{len(new_ct)}"
+            renamed[type_name] = legacy_name
+            new_ct[legacy_name] = clean
+            if (existing := ModelStore.get(base_name, ver_num)) is not None:
+                ModelStore.remove(existing)
+        else:
+            new_ct[type_name] = entry
+    for sig, val in list(schema.items()):
+        if isinstance(val, str):
+            for old_name, legacy_name in renamed.items():
+                val = val.replace(old_name, legacy_name)
+            schema[sig] = val
+    schema["_custom_types"] = new_ct
+    session.catalog.metastore.update_dataset_version(
+        ds, ds.latest_version, feature_schema=schema
+    )
+
+
 def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
     from datachain.query.dataset import UnionSchemaMismatchError
 
-    old_partial = (
+    (
         dc.read_values(
             file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="drop")],
             opt_file=[None],
@@ -1727,6 +1782,9 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
         .select_except("file.location", "file.md5", "opt_file.location", "opt_file.md5")
         .save("old_partial_ds")
     )
+    _make_stored_legacy_file_partial(test_session, "old_partial_ds")
+    old_partial = dc.read_dataset("old_partial_ds", session=test_session)
+
     new_partial = dc.read_values(
         file=[File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2")],
         opt_file=[File(source="gs://b", path="o.txt", size=3, etag="eo", md5="mo")],
@@ -1739,6 +1797,20 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
         rows = merged.order_by("val").to_list("val", "file.md5", "opt_file.md5")
         assert rows == [(1, "", None), (2, "m2", "mo")]
 
+    # Explicit modern select_except("file.md5") must NOT silently widen in union().
+    modern_full = dc.read_values(
+        file=[File(source="gs://b", path="m.txt", size=1, etag="em", md5="mm")],
+        session=test_session,
+    )
+    modern_no_md5 = modern_full.select_except("file.md5")
+    with pytest.raises(UnionSchemaMismatchError):
+        modern_no_md5.union(modern_full)
+    with pytest.raises(UnionSchemaMismatchError):
+        modern_full.union(modern_no_md5)
+    saved_no_md5 = modern_no_md5.save("modern_no_md5_ds")
+    with pytest.raises(UnionSchemaMismatchError):
+        dc.read_dataset(saved_no_md5.name, session=test_session).union(modern_full)
+
     # Missing a non-added File column still fails union().
     missing_size = dc.read_values(
         file=[File(source="gs://b", path="c.txt", size=1, etag="e3", md5="m3")],
@@ -1750,13 +1822,14 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
     with pytest.raises(UnionSchemaMismatchError):
         old_partial.union(missing_size)
 
-    # Delta pipeline with select_except("file.location") upgrades smoothly.
+    # Delta pipeline with pre-upgrade select_except("file.location") upgrades smoothly.
     src_name = "partial_delta_src"
     res_name = "partial_delta_res"
     dc.read_values(
-        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="")],
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="drop")],
         session=test_session,
     ).save(src_name)
+    _strip_file_md5_from_stored_dataset(test_session, src_name)
     (
         dc.read_dataset(
             src_name, delta=True, delta_on="file.path", session=test_session
@@ -1764,6 +1837,7 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
         .select_except("file.location", "file.md5")
         .save(res_name)
     )
+    _make_stored_legacy_file_partial(test_session, res_name)
 
     dc.read_values(
         file=[
@@ -1787,12 +1861,90 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
         .select_except("file.location", "tag")
         .save(res_name)
     )
-    # a.txt had md5 '' -> 'm1' with same etag/size: default compare skips reprocessing!
+    # Legacy src lacked file__md5: default compare skips reprocessing unchanged a.txt!
     assert processed == ["b.txt"]
     assert updated.order_by("file.path").to_list("file.path", "file.md5") == [
         ("a.txt", ""),
         ("b.txt", "m2"),
     ]
+
+
+def test_delta_modern_empty_to_populated_md5_replays_filtered_rows(test_session):
+    dc.read_values(
+        file=[File(source="gs://b", path="p", size=5, etag="e1", md5="")],
+        session=test_session,
+    ).save("modern_delta_md5_src")
+    (
+        dc.read_dataset(
+            "modern_delta_md5_src",
+            delta=True,
+            delta_on="file.path",
+            session=test_session,
+        )
+        .filter(C("file.md5") != "")
+        .save("modern_delta_md5_out")
+    )
+    dc.read_values(
+        file=[File(source="gs://b", path="p", size=5, etag="e1", md5="abc")],
+        session=test_session,
+    ).save("modern_delta_md5_src")
+    res = (
+        dc.read_dataset(
+            "modern_delta_md5_src",
+            delta=True,
+            delta_on="file.path",
+            session=test_session,
+        )
+        .filter(C("file.md5") != "")
+        .save("modern_delta_md5_out")
+    )
+    assert res.to_list("file.path", "file.md5") == [("p", "abc")]
+
+
+def test_delta_rebuilds_unrelated_existing_result_dataset(test_session):
+    dc.read_values(legacy=[1], session=test_session).save("unrelated_target")
+    dc.read_values(id=[7], session=test_session).save("unrelated_src")
+    rebuilt = dc.read_dataset(
+        "unrelated_src", delta=True, delta_on="id", session=test_session
+    ).save("unrelated_target")
+    assert rebuilt.to_values("id") == [7]
+
+
+def test_single_bucket_gcs_delta_allows_legacy_result_without_file_source(
+    test_session, monkeypatch
+):
+    from datachain.client.gcs import GCSClient
+    from datachain.lib.listing import file_row
+
+    files = [
+        File(source="gs://single-bkt", path="a.txt", size=1, version="1", etag="e1")
+    ]
+
+    async def scan(self, *args, **kwargs):
+        yield [file_row(f) for f in files]
+
+    monkeypatch.setattr(GCSClient, "scandir", scan)
+
+    def run():
+        return (
+            dc.read_storage(
+                "gs://single-bkt/",
+                update=True,
+                delta=True,
+                session=test_session,
+            )
+            .select("file.path", "file.etag", "file.version")
+            .save("single_bkt_no_src")
+        )
+
+    first = run()
+    assert first.to_values("file.path") == ["a.txt"]
+
+    files.append(
+        File(source="gs://single-bkt", path="b.txt", size=2, version="2", etag="e2")
+    )
+    second = run()
+    assert sorted(second.to_values("file.path")) == ["a.txt", "b.txt"]
 
 
 @pytest.mark.parametrize(
