@@ -602,3 +602,76 @@ def test_to_storage_empty_segments_with_flat_placement(cloud_test_catalog, place
     finally:
         client.fs.rm(f"{client.name}/{key}")
         client.fs.invalidate_cache()
+
+
+@pytest.mark.parametrize("placement", ["fullpath", "filepath"])
+def test_to_storage_rejects_duplicate_destination_paths_before_writing(
+    test_session, tmp_path, placement
+):
+    v1 = File(source="s3://bucket", path="p.txt", version="v1", etag="e1", size=2)
+    v2 = File(source="s3://bucket", path="p.txt", version="v2", etag="e2", size=2)
+    test_session.catalog.cache.store_data(v1, b"v1")
+    test_session.catalog.cache.store_data(v2, b"v2")
+
+    versions = dc.read_values(file=[v1, v2], session=test_session).settings(cache=True)
+    out = tmp_path / f"out_{placement}"
+    with pytest.raises(ValueError, match="same destination path"):
+        versions.to_storage(out, placement=placement)
+    assert not out.exists() or not any(out.rglob("*"))
+
+    # Distinct etags can still be exported with placement="etag".
+    etag_out = tmp_path / f"out_etag_{placement}"
+    versions.to_storage(etag_out, placement="etag")
+    assert {p.name: p.read_bytes() for p in etag_out.iterdir()} == {
+        "e1.txt": b"v1",
+        "e2.txt": b"v2",
+    }
+
+
+def test_to_storage_filepath_rejects_cross_bucket_collision(test_session, tmp_path):
+    chain = dc.read_values(
+        file=[
+            File(source="s3://bucket-a", path="dir/p.txt", etag="e1"),
+            File(source="s3://bucket-b", path="dir/p.txt", etag="e2"),
+        ],
+        session=test_session,
+    )
+    out = tmp_path / "out_cross"
+    with pytest.raises(ValueError, match=r"same destination path.*dir/p\.txt"):
+        chain.to_storage(out, placement="filepath")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("placement", ["fullpath", "filepath"])
+@pytest.mark.parametrize("num_threads", [1, 4])
+def test_to_storage_allows_repeated_identical_file_rows_and_single_to_iter_pass(
+    test_session, tmp_path, mocker, placement, num_threads
+):
+    from datachain.lib.dc import DataChain
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "img.jpg").write_bytes(b"img-bytes")
+    (src / "other.jpg").write_bytes(b"other-bytes")
+
+    listed = {
+        f.path: f
+        for f in dc.read_storage(src.as_uri(), session=test_session).to_values("file")
+    }
+    annotations = dc.read_values(
+        ann_id=[1, 2, 3, 4],
+        file=[
+            listed["img.jpg"],
+            listed["img.jpg"],
+            listed["img.jpg"],
+            listed["other.jpg"],
+        ],
+        session=test_session,
+    )
+    spy = mocker.spy(DataChain, "to_iter")
+    out = tmp_path / f"out_{placement}_{num_threads}"
+    annotations.to_storage(out, placement=placement, num_threads=num_threads)
+
+    assert spy.call_count == 1
+    assert (out / "img.jpg").read_bytes() == b"img-bytes"
+    assert (out / "other.jpg").read_bytes() == b"other-bytes"

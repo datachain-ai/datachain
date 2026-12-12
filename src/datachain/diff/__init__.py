@@ -1,11 +1,11 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING, cast
 
 import sqlalchemy as sa
 
 from datachain.func import ifelse
-from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import String
@@ -30,6 +30,11 @@ class CompareStatus(StrEnum):
 
 def _differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
     return sa.func.coalesce(left != right, left.is_(None) != right.is_(None))
+
+
+def _md5_differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
+    both = sa.func.coalesce(sa.and_(left != "", right != ""), sa.false())
+    return sa.and_(both, _differs(left, right))
 
 
 def _check_status_col(name: str | None, schema: SignalSchema) -> None:
@@ -139,9 +144,11 @@ def _compare(  # noqa: C901
     modified: bool = True,
     same: bool = True,
     status_col: str | None = None,
+    md5: tuple[str, str] | None = None,
 ) -> "DataChain":
     """Comparing two chains by identifying rows that are added, deleted, modified
-    or same"""
+    or same. ``md5`` names a File's left and right MD5 signals: where both are
+    set, they decide instead of the last ``compare`` pair (the etag)."""
     schema = left.signals_schema.clone_without_sys_signals()
 
     def _to_list(obj: str | Sequence[str] | None) -> list[str] | None:
@@ -173,6 +180,7 @@ def _compare(  # noqa: C901
     left.signals_schema.reject_union_keys("diff", *on)
     right.signals_schema.reject_union_keys("diff", *(right_on or on))
 
+    default_compare = not compare
     if compare:
         compare, right_compare = _pair_leaves(
             schema, right_schema, compare, right_compare or compare
@@ -204,11 +212,41 @@ def _compare(  # noqa: C901
     def right_column(name: str) -> Column:
         return C(renames[name])
 
+    synthesized_md5 = (
+        left._query._synthesized_added_file_columns()
+        | right._query._synthesized_added_file_columns()
+        if default_compare
+        else set()
+    )
+    default_md5_cols = (
+        {
+            DEFAULT_DELIMITER.join(info.path)
+            for info in schema.added_file_columns()
+            if info.field == "md5"
+        }
+        & {
+            DEFAULT_DELIMITER.join(info.path)
+            for info in right_schema.added_file_columns()
+            if info.field == "md5"
+        }
+        & synthesized_md5
+        if default_compare
+        else set()
+    )
+
     modified_cond = (
         sa.or_(
-            *(
-                _differs(C(lc), right_column(rc))
-                for lc, rc in zip(compare, right_compare or (), strict=False)
+            *_by_md5(
+                [
+                    _md5_differs(C(lc), right_column(rc))
+                    if lc == rc and lc in default_md5_cols
+                    else _differs(C(lc), right_column(rc))
+                    for lc, rc in zip(compare, right_compare or (), strict=False)
+                ],
+                schema,
+                right_schema,
+                right_column,
+                md5,
             )
         )
         if compare
@@ -335,3 +373,36 @@ def compare_and_split(
         chains[CompareStatus.SAME.value] = filter_by_status(CompareStatus.SAME)
 
     return chains
+
+
+def _is_file_md5_col(schema: SignalSchema, db_col: str) -> bool:
+    return any(
+        info.field == "md5" and DEFAULT_DELIMITER.join(info.path) == db_col
+        for info in schema.added_file_columns()
+    )
+
+
+def _by_md5(
+    differs: list[sa.ColumnElement[bool]],
+    left: SignalSchema,
+    right: SignalSchema,
+    right_column: Callable[[str], Column],
+    md5: tuple[str, str] | None,
+) -> list[sa.ColumnElement[bool]]:
+    """``differs`` with its last item, the etag, replaced by comparing the MD5
+    signals ``md5`` where both rows have one."""
+    if not md5:
+        return differs
+    try:
+        lm = cast("list[str]", left.resolve(md5[0]).db_signals())[0]
+        rm = cast("list[str]", right.resolve(md5[1]).db_signals())[0]
+    except SignalResolvingError:
+        return differs
+    if not (_is_file_md5_col(left, lm) and _is_file_md5_col(right, rm)):
+        return differs
+    left_md5, right_md5 = C(lm), right_column(rm)
+    both = sa.func.coalesce(sa.and_(left_md5 != "", right_md5 != ""), sa.false())
+    return [
+        *differs[:-1],
+        sa.case((both, _differs(left_md5, right_md5)), else_=differs[-1]),
+    ]

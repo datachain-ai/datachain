@@ -2,9 +2,10 @@ import asyncio
 import functools
 import gzip
 import io
+import random
 import threading
 from dataclasses import replace
-from datetime import timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,6 +29,7 @@ from datachain.client import Client
 from datachain.client.gcs import GCSClient, split_range
 from datachain.client.writeconfig import WriteConfig
 from datachain.lib.file import File
+from tests.utils import listing_pages
 
 
 @pytest.mark.parametrize("block_size", [None, 256 * 1024])
@@ -570,10 +572,16 @@ def gcs_stub_url():
             first, last = rng.removeprefix("bytes=").split("-")
             start, end = int(first), int(last or end)
             headers["Content-Range"] = f"bytes {start}-{end}/{len(_GZIPPED)}"
+        response_headers = [
+            (k, item)
+            for k, v in headers.items()
+            if v is not None
+            for item in (v if isinstance(v, list) else [v])
+        ]
         return web.Response(
             status=206 if rng else 200,
             body=_GZIPPED[start : end + 1],
-            headers={k: v for k, v in headers.items() if v is not None},
+            headers=response_headers,
         )
 
     app = web.Application()
@@ -937,16 +945,18 @@ def test_failed_bucket_type_lookup_can_be_retried(stub_client, legacy_lookup):
 def test_listing_asks_for_every_field_it_reads(version_aware):
     client = _make_client()
     client._fs.version_aware = version_aware
-    item = _Recording(
-        name="a", size="1", generation="7", etag="e", updated="2026-10-01T00:00:00Z"
-    )
-    client._fs._call = AsyncMock(return_value={"items": [item]})
+    items = [
+        _Recording(_gen("a", 1, 1, deleted=2)),
+        _Recording(_gen("a", 2, 2)),
+    ]
+    client._fs._call = AsyncMock(return_value={"items": items})
 
     sync(get_loop(), client._list_page, "", "", None)
 
     fields = client._fs._call.call_args.kwargs["fields"]
     assert fields == GCSClient.LIST_FIELDS
-    assert item.read <= set(fields.removeprefix("items(").split(")")[0].split(","))
+    sent = set(fields.removeprefix("items(").split(")")[0].split(","))
+    assert set().union(*(i.read for i in items)) <= sent
 
 
 @pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)
@@ -1642,3 +1652,406 @@ def test_gcs_bucket_status_handles_forbidden_oserror_and_step1_reset(monkeypatch
     monkeypatch.setattr(GCSClient, "create_fs", MagicMock(return_value=anon_reset))
     with pytest.raises(ConnectionResetError):
         GCSClient.bucket_status("b")
+
+
+def test_gcs_md5_decoded_to_hex_and_absent_fallback():
+    import base64
+
+    md5_hex = "d41d8cd98f00b204e9800998ecf8427e"
+    md5_b64 = base64.b64encode(bytes.fromhex(md5_hex)).decode()
+    client = _make_client()
+
+    with_md5 = {
+        "name": "a.txt",
+        "size": "5",
+        "generation": "7",
+        "etag": "e1",
+        "md5Hash": md5_b64,
+        "updated": "2026-10-01T00:00:00Z",
+    }
+    assert client._file_row(with_md5).md5 == md5_hex
+    assert client.info_to_file(with_md5, "a.txt").md5 == md5_hex
+
+    composite = {k: v for k, v in with_md5.items() if k != "md5Hash"}
+    assert client._file_row(composite).md5 == ""
+    assert client.info_to_file(composite, "a.txt").md5 == ""
+
+
+def test_gcs_unpinned_check_unchanged_uses_md5_when_present():
+    import base64
+
+    md5_1 = "d41d8cd98f00b204e9800998ecf8427e"
+    md5_2 = "098f6bcd4621d373cade4e832627b4f6"
+    b64_1 = base64.b64encode(bytes.fromhex(md5_1)).decode()
+    b64_2 = base64.b64encode(bytes.fromhex(md5_2)).decode()
+
+    client = _make_client()
+    remote_info = {
+        "name": "gs://foo/blob.txt",
+        "size": 42,
+        "etag": "etag-after-acl-change",
+        "md5Hash": b64_1,
+        "updated": "2024-01-02T00:00:00Z",
+    }
+    client._fs._info = AsyncMock(return_value=remote_info)
+
+    file = File(source="gs://foo", path="blob.txt", etag="old-etag", md5=md5_1)
+    client.check_unchanged(file)
+    client.check_unchanged(file, info=remote_info)
+
+    changed_info = {**remote_info, "md5Hash": b64_2}
+    client._fs._info = AsyncMock(return_value=changed_info)
+    with pytest.raises(FileNotFoundError, match=f"md5 was {md5_1}, now {md5_2}"):
+        client.check_unchanged(file)
+    with pytest.raises(FileNotFoundError, match=f"md5 was {md5_1}, now {md5_2}"):
+        client.check_unchanged(file, info=changed_info)
+
+    composite = File(source="gs://foo", path="blob.txt", etag="old-etag", md5="")
+    with pytest.raises(
+        FileNotFoundError, match="etag was old-etag, now etag-after-acl-change"
+    ):
+        client.check_unchanged(composite, info=remote_info)
+
+
+def test_file_get_hash_uses_md5_when_present():
+    g1 = File(source="gs://b", path="a.txt", etag="e1", md5="abc123")
+    g2 = File(source="gs://b", path="a.txt", etag="e2", md5="abc123")
+    g3 = File(source="gs://b", path="a.txt", etag="e2", md5="def456")
+    assert g1.get_hash() == g2.get_hash()
+    assert g1.get_hash() != g3.get_hash()
+
+    s1 = File(source="s3://b", path="a.txt", etag="e1")
+    s2 = File(source="s3://b", path="a.txt", etag="e2")
+    assert s1.get_hash() != s2.get_hash()
+
+
+def _gen(name, generation, created, deleted=None, updated=None):
+    item = {
+        "name": name,
+        "generation": str(generation),
+        "etag": f"e{generation}",
+        "size": "1",
+        "timeCreated": f"2026-10-01T00:00:0{created}Z",
+        "updated": f"2026-10-01T00:00:0{created if updated is None else updated}Z",
+    }
+    if deleted is not None:
+        item["timeDeleted"] = f"2026-10-01T00:00:0{deleted}Z"
+    return item
+
+
+def test_file_row_preserves_noncurrent_metadata_update_time():
+    client = _make_client()
+    client._fs.version_aware = True
+
+    live = client._file_row(_gen("a", 2, 2, updated=9))
+    noncurrent = client._file_row(_gen("a", 1, 1, deleted=2, updated=9))
+
+    assert (live.last_modified.second, noncurrent.last_modified.second) == (9, 9)
+
+
+def test_rows_for_deleted_objects_from_generations_across_pages():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        side_effect=[
+            # overwritten at 2, deleted at 3, recreated at 4, deleted at 5
+            {"items": [_gen("a", 1, 1, 2)], "nextPageToken": "t"},
+            {
+                "items": [
+                    _gen("a", 2, 2, 3, updated=9),
+                    _gen("a", 3, 4, 5),
+                    _gen("b", 9, 1),
+                ]
+            },
+        ]
+    )
+
+    pages = sync(get_loop(), listing_pages, client)
+    rows = [
+        (r.path, r.version, r.is_deleted, r.last_modified.second)
+        for page in pages
+        for r in page.rows
+    ]
+
+    assert [page.last for page in pages] == ["a", "b"]
+    assert [len(page.rows) for page in pages] == [1, 4]
+    assert rows == [
+        ("a", "1", False, 1),
+        ("a", "2", False, 9),
+        ("a", "3", False, 4),
+        ("a", "deleted:3", True, 5),
+        ("b", "9", False, 1),
+    ]
+
+
+def test_live_generation_prevents_deleted_row_across_pages():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        side_effect=[
+            # fake-gcs-server lists the current generation first
+            {"items": [_gen("a", 2, 2), _gen("a", 1, 1, 2)], "nextPageToken": "t"},
+            {"items": [_gen("b", 3, 1)]},
+        ]
+    )
+
+    pages = sync(get_loop(), listing_pages, client)
+
+    rows = [(r.path, r.version, r.is_deleted) for page in pages for r in page.rows]
+    assert sorted(rows) == [("a", "1", False), ("a", "2", False), ("b", "3", False)]
+
+
+@pytest.mark.parametrize(
+    "items,expected",
+    [
+        ([_gen("a", 1, 1, 2), _gen("a", 3, 3)], []),
+        ([_gen("a", 10, 2, 3), _gen("a", 20, 3), _gen("a", 30, 1, 2)], []),
+        ([_gen("a", 10, 4, 5), _gen("a", 30, 1, 2)], [("deleted:10", 5)]),
+        ([_gen("a", 9, 1, 5), _gen("a", 10, 2, 5)], [("deleted:10", 5)]),
+        ([_gen("a", 10, 2, 5), _gen("a", 9, 1, 5)], [("deleted:10", 5)]),
+    ],
+)
+def test_deleted_fact_does_not_assume_complete_or_chronological_generations(
+    items, expected
+):
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(return_value={"items": items})
+    pages = sync(get_loop(), listing_pages, client)
+    assert [
+        (row.version, row.last_modified.second)
+        for page in pages
+        for row in page.rows
+        if row.is_deleted
+    ] == expected
+
+
+def test_live_generation_after_empty_page_prevents_deleted_row():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        side_effect=[
+            {"items": [_gen("a", 1, 1, 2)], "nextPageToken": "one"},
+            {"items": [], "nextPageToken": "two"},
+            {"items": [_gen("a", 3, 3)]},
+        ]
+    )
+    pages = sync(get_loop(), listing_pages, client)
+    assert not any(row.is_deleted for page in pages for row in page.rows)
+
+
+def test_page_past_hi_holds_no_generation():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        return_value={
+            "items": [_gen("a", 1, 1, 2)],
+            "prefixes": ["z/"],
+            "nextPageToken": "t",
+        }
+    )
+
+    page = sync(get_loop(), client._list_page, "", "", None, "b")
+
+    assert [(r.path, r.version, r.is_deleted) for r in page.rows] == [
+        ("a", "1", False),
+        ("a", "deleted:1", True),
+    ]
+
+
+def _random_generations(rng):
+    """Generations of random names: each is overwritten or deleted after a
+    while, or stays live; and the rows for deleted objects they make."""
+    t0, items, deletes, generation = (
+        datetime(2026, 10, 1, tzinfo=UTC),
+        [],
+        [],
+        0,
+    )
+    for name in sorted(
+        {"".join(rng.choices("ab0123", k=rng.randint(1, 5))) for _ in range(150)}
+    ):
+        t = 0
+        count = rng.choice([1, 1, 2, 4, 9])
+        for i in range(count):
+            generation += 1
+            item = {
+                "name": name,
+                "generation": str(generation),
+                "etag": "e",
+                "size": "1",
+            }
+            item["timeCreated"] = item["updated"] = (
+                t0 + timedelta(seconds=t)
+            ).isoformat()
+            t += 1
+            if i < count - 1 or rng.random() < 0.5:
+                deleted = rng.random() < 0.5 or i == count - 1
+                item["timeDeleted"] = (t0 + timedelta(seconds=t)).isoformat()
+                if deleted:
+                    t += 1  # the next generation comes later
+            items.append(item)
+        if items[-1].get("timeDeleted"):
+            deletes.append((name, f"deleted:{generation}"))
+    return items, deletes
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_rows_for_deleted_objects_survive_ranges_that_split_in_flight(seed, mocker):
+    mocker.patch("datachain.client.ranges.LIST_WORKERS", 8)
+    mocker.patch("datachain.client.ranges.YOUNG_PAGES", 1)
+    rng = random.Random(seed)  # noqa: S311
+    items, deletes = _random_generations(rng)
+
+    async def call(*_, **query):
+        await asyncio.sleep(rng.random() / 200)
+        start, end = query["startOffset"], query["endOffset"]
+        chosen = [
+            d
+            for d in items
+            if (start is None or d["name"] >= start)
+            and (end is None or d["name"] < end)
+        ]
+        at, size = int(query["pageToken"] or 0), query["maxResults"]
+        page = {"items": chosen[at : at + size]}
+        if at + size < len(chosen):
+            page["nextPageToken"] = str(at + size)
+        return page
+
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = call
+    client.LIST_PAGE_SIZE = 4
+
+    async def listed():
+        return [r async for page in client.scandir("") for r in page]
+
+    rows = sync(get_loop(), listed)
+
+    assert sorted((r.path, r.version) for r in rows if not r.is_deleted) == sorted(
+        (d["name"], d["generation"]) for d in items
+    )
+    assert sorted((r.path, r.version) for r in rows if r.is_deleted) == sorted(deletes)
+
+
+def test_checked_file_reduce_preserves_md5():
+    from datachain.client.fsspec import _CheckedFile
+
+    client = _make_client()
+    file = File(
+        source="gs://foo",
+        path="blob.txt",
+        size=42,
+        etag="e1",
+        md5="d41d8cd98f00b204e9800998ecf8427e",
+        version="",
+    )
+    stream = _CheckedFile(client, file, AsyncMock(), loc=4, cache_type="none")
+    reopen, args = stream.__reduce__()
+    assert reopen == client._checked_file
+    assert args[0].md5 == file.md5
+    assert args[0].etag == file.etag
+
+    class IntMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    custom = IntMd5File(
+        source="gs://foo", path="blob.txt", size=42, etag="e1", md5=17, version=""
+    )
+    custom_stream = _CheckedFile(client, custom, AsyncMock(), loc=0, cache_type="none")
+    _, custom_args = custom_stream.__reduce__()
+    assert custom_args[0].md5 == ""
+    assert custom_args[0].etag == "e1"
+
+
+@pytest.mark.parametrize(
+    "goog_hash",
+    [
+        "crc32c=AAAAAA==, md5=1B2M2Y8AsgTpgAmY7PhCfg==",
+        ["crc32c=AAAAAA==", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="],
+    ],
+    ids=["single-header", "multiple-headers"],
+)
+def test_checked_read_unpinned_gcs_uses_x_goog_hash_md5_on_etag_change(
+    stub_client, stub_file, monkeypatch, mocker, goog_hash
+):
+    md5_hex = "d41d8cd98f00b204e9800998ecf8427e"
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"etag-after-metadata-edit"')
+    monkeypatch.setitem(_MEDIA_HEADERS, "x-goog-hash", goog_hash)
+    file = stub_file(version="", etag="e1", md5=md5_hex)
+    requests = mocker.spy(aiohttp.ClientSession, "_request")
+
+    assert stub_client.read_checked(file) == _GZIPPED
+    assert stub_client.read_checked(file, 16) == _GZIPPED[:16]
+    assert file.read_bytes() == _GZIPPED
+    assert all(_is_media(call) for call in requests.call_args_list)
+
+
+def test_checked_read_unpinned_gcs_fails_when_x_goog_hash_md5_differs(
+    stub_client, stub_file, monkeypatch
+):
+    import base64
+
+    md5_old = "d41d8cd98f00b204e9800998ecf8427e"
+    md5_new = "098f6bcd4621d373cade4e832627b4f6"
+    b64_new = base64.b64encode(bytes.fromhex(md5_new)).decode()
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e1"')
+    monkeypatch.setitem(
+        _MEDIA_HEADERS, "x-goog-hash", f"crc32c=AAAAAA==, md5={b64_new}"
+    )
+    file = stub_file(version="", etag="e1", md5=md5_old)
+
+    with pytest.raises(FileNotFoundError, match=f"md5 was {md5_old}, now {md5_new}"):
+        stub_client.read_checked(file)
+
+
+def test_checked_read_unpinned_gcs_falls_back_when_x_goog_hash_lacks_md5(
+    stub_client, stub_file, monkeypatch
+):
+    import base64
+
+    md5_hex = "d41d8cd98f00b204e9800998ecf8427e"
+    md5_b64 = base64.b64encode(bytes.fromhex(md5_hex)).decode()
+    monkeypatch.setitem(_MEDIA_HEADERS, "x-goog-hash", "crc32c=AAAAAA==")
+
+    # Composite object (md5=""): strong etag validates directly.
+    composite = stub_file(version="", etag="e1", md5="")
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e1"')
+    assert stub_client.read_checked(composite) == _GZIPPED
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e2"')
+    with pytest.raises(FileNotFoundError, match="etag was e1, now e2"):
+        stub_client.read_checked(composite)
+
+    # Non-composite object whose response lacks md5=: matching strong etag succeeds,
+    # while a changed etag returns None so gcsfs verifies md5Hash via JSON metadata.
+    file = stub_file(version="", etag="e1", md5=md5_hex)
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"e1"')
+    assert stub_client.read_checked(file) == _GZIPPED
+
+    monkeypatch.setitem(_MEDIA_HEADERS, "ETag", '"etag-after-metadata-edit"')
+    monkeypatch.setitem(_METADATA, "etag", "etag-after-metadata-edit")
+    monkeypatch.setitem(_METADATA, "md5Hash", md5_b64)
+    assert stub_client.read_checked(file) is None
+    assert file.read_bytes() == _GZIPPED
+
+    # Overwritten with a composite object (no md5Hash in metadata): gcsfs fails.
+    monkeypatch.setitem(_METADATA, "md5Hash", None)
+    assert stub_client.read_checked(file) is None
+    with pytest.raises(FileNotFoundError, match=f"md5 was {md5_hex}, now "):
+        file.read_bytes()
+
+
+def test_file_subclass_overriding_md5_keeps_etag_hash():
+    class IntMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    class TaggedFile(File):
+        md5: str = "n/a"
+
+    a1 = IntMd5File(source="gs://b", path="a.txt", etag="e1", md5=17)
+    a2 = IntMd5File(source="gs://b", path="a.txt", etag="e2", md5=17)
+    assert a1.get_hash() != a2.get_hash()
+
+    t1 = TaggedFile(source="gs://b", path="a.txt", etag="e1", md5="same")
+    t2 = TaggedFile(source="gs://b", path="a.txt", etag="e2", md5="same")
+    assert t1.get_hash() != t2.get_hash()

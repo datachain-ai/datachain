@@ -4,7 +4,8 @@ from datachain.client import Client
 from datachain.query.session import Session
 
 
-def _backends_have_auth_config(uris, client_config: dict | None) -> bool:
+def _backends_have_credentials(uris, client_config: dict | None) -> bool:
+    """True if any backend behind ``uris`` has explicit credentials or auth mode."""
     seen: set[type[Client]] = set()
     for uri in uris:
         try:
@@ -71,7 +72,7 @@ def client_configs(
         anon = config.get("anon")
     if (
         anon is None
-        and not _backends_have_auth_config(uris, config)
+        and not _backends_have_credentials(uris, config)
         and _all_buckets_anonymous(uris, config)
     ):
         anon = True
