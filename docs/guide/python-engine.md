@@ -32,7 +32,7 @@ Runs a function on a batch of records per call, such as a model that encodes man
 
 ### Conditional mapper: fill_map()
 
-Python counterpart to [`fillna()`](operations.md#fill-missing-values-fillna). Runs functions only on rows where the target column is `None` (default) or where `where=<expr>` is `True`, keeping existing values untouched to avoid redundant compute or LLM calls.
+Python counterpart to [`fillna()`](operations.md#fill-missing-values-fillna). Runs functions only on rows where the target column is missing (`None`, or `NaN` for `float`) or where `where=<expr>` is `True`, keeping existing values untouched to avoid redundant compute or LLM calls. For multiple existing columns without `where`, chain `.fill_map(...)` calls.
 
 ```python
 chain = dc.read_values(

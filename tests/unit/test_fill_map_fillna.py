@@ -6,7 +6,6 @@ from pydantic import BaseModel
 
 import datachain as dc
 from datachain import C, DataModel, File, func, llm
-from datachain.data_storage.sqlite import SQLiteWarehouse
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.lib.udf import BindContext, BoundSpec, Mapper
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
@@ -231,14 +230,21 @@ def test_fill_map_multiple_signals_and_mapper_subclass(test_session):
         fn_calls.append(n)
         return n * 3
 
-    res = dc.read_values(
+    base = dc.read_values(
         n=[1, 2, 3],
         x=["a", "b", "c"],
         prefixed=["keep-a", None, "keep-c"],
         tripled=[None, 20, None],
         session=test_session,
-    ).fill_map(prefixed=InspectPrefixMapper(mapper_calls), tripled=calc)
+    )
+    # Multi-signal without where raises a helpful hint to chain calls or pass where=.
+    with pytest.raises(DataChainParamsError, match="one existing signal"):
+        base.fill_map(prefixed=InspectPrefixMapper(mapper_calls), tripled=calc)
 
+    # Chained single-signal fills compute only each column's missing rows.
+    res = base.fill_map(prefixed=InspectPrefixMapper(mapper_calls)).fill_map(
+        tripled=calc
+    )
     assert sorted(res.to_list("n", "prefixed", "tripled")) == [
         (1, "keep-a", 3),
         (2, "m:b", 20),
@@ -247,6 +253,22 @@ def test_fill_map_multiple_signals_and_mapper_subclass(test_session):
     assert mapper_calls == ["b"]
     assert seen_names == [["prefixed"]]
     assert sorted(fn_calls) == [1, 3]
+
+    # Multi-signal with explicit where runs all callables in one pass on matching rows.
+    mapper_calls.clear()
+    fn_calls.clear()
+    res_where = base.fill_map(
+        where=C("n") == 2,
+        prefixed=InspectPrefixMapper(mapper_calls),
+        tripled=calc,
+    )
+    assert sorted(res_where.to_list("n", "prefixed", "tripled")) == [
+        (1, "keep-a", None),
+        (2, "m:b", 6),
+        (3, "keep-c", None),
+    ]
+    assert mapper_calls == ["b"]
+    assert fn_calls == [2]
 
 
 def test_fill_map_temp_columns_absent_and_collision_safe(test_session):
@@ -278,7 +300,10 @@ def test_fill_map_schema_order_unannotated_empty_and_reserved_name(test_session)
     chain = dc.read_values(
         z=[1, 2], score=[None, 2.5], a=["x", "y"], session=test_session
     )
-    res = chain.fill_map(score=lambda z: z * 1.5, params=inc)
+    with pytest.raises(DataChainParamsError, match="cannot mix existing and new"):
+        chain.fill_map(score=lambda z: z * 1.5, params=inc)
+
+    res = chain.fill_map(score=lambda z: z * 1.5).fill_map(params=inc)
     assert res.signals_schema.values["score"] == (float | None)
     assert [k for k in res.signals_schema.values if k != "sys"] == [
         "z",
@@ -295,25 +320,35 @@ def test_fill_map_schema_order_unannotated_empty_and_reserved_name(test_session)
     ]
 
 
-def test_fill_map_preserves_optional_list_and_typing_compat(test_session):
-    def make_list(x: int) -> list[int] | None:
+def test_fill_map_collections_where_and_typing_compat(test_session):
+    def make_list(x: int) -> list[int]:
         return [x]
 
     def make_typing_list(x: int) -> List[int]:  # noqa: UP006
         return [x]
 
-    is_sqlite = isinstance(test_session.catalog.warehouse, SQLiteWarehouse)
+    def make_dict(x: int) -> dict[str, int]:
+        return {"v": x}
+
+    base = dc.read_values(x=[1, 2], a=[[10], None], session=test_session)
     for fn in (make_list, make_typing_list):
-        base = dc.read_values(x=[1, 2], a=[[10], None], session=test_session)
         res_where = base.fill_map(where=C("x") == 2, a=fn)
         assert res_where.signals_schema.values["a"] == (list[int] | None)
         assert sorted(res_where.to_list("x", "a")) == [(1, [10]), (2, [2])]
 
-        res = base.fill_map(a=fn)
-        assert res.signals_schema.values["a"] == (list[int] | None)
-        # ClickHouse stores Array(T) without Nullable, coercing None -> [].
-        expected = [(1, [10]), (2, [2])] if is_sqlite else [(1, [10]), (2, [])]
-        assert sorted(res.to_list("x", "a")) == expected
+        with pytest.raises(DataChainParamsError, match="collection column"):
+            base.fill_map(a=fn)
+
+    # New collection columns under where= stay non-optional with empty defaults.
+    new_cols = dc.read_values(x=[1, 2], session=test_session).fill_map(
+        where=C("x") == 1, items=make_list, meta=make_dict
+    )
+    assert new_cols.signals_schema.values["items"] == list[int]
+    assert new_cols.signals_schema.values["meta"] == dict[str, int]
+    assert sorted(new_cols.to_list("x", "items", "meta")) == [
+        (1, [1], {"v": 1}),
+        (2, [], {}),
+    ]
 
 
 def test_fill_map_setup_collision_mask_and_passthrough(test_session):
@@ -326,17 +361,127 @@ def test_fill_map_setup_collision_mask_and_passthrough(test_session):
         assert sorted(c.to_list("x", "y")) == [(1, 10), (2, 2)]
 
 
-def test_fill_map_skipped_row_does_not_prefetch_missing_file(test_session, tmp_path):
+def test_fill_map_prefetch_runs_only_on_matched_rows(test_session, tmp_path):
+    (tmp_path / "real1.txt").write_bytes(b"hello")
+    (tmp_path / "real2.txt").write_bytes(b"world!!")
     missing = File(source=tmp_path.as_uri(), path="does_not_exist.txt")
+    real1 = File(source=tmp_path.as_uri(), path="real1.txt")
+    real2 = File(source=tmp_path.as_uri(), path="real2.txt")
 
     def read_file(file: File) -> int:
         return len(file.read())
 
     for prefetch in (None, 2):
-        chain = dc.read_values(file=[missing], y=[1], session=test_session)
+        chain = dc.read_values(
+            id=[1, 2, 3],
+            file=[missing, real1, real2],
+            y=[99, None, None],
+            session=test_session,
+        )
         if prefetch is not None:
             chain = chain.settings(prefetch=prefetch)
-        assert chain.fill_map(y=read_file).to_list("y") == [(1,)]
+        filled = chain.fill_map(y=read_file)
+        udf_step = next(
+            s for s in reversed(filled._query.steps) if isinstance(s, UDFStep)
+        )
+        if prefetch is not None:
+            assert udf_step.udf.prefetch == prefetch
+        assert sorted(filled.to_list("id", "y")) == [(1, 99), (2, 5), (3, 7)]
+
+    # Non-optional int column with where=None is rejected.
+    with pytest.raises(DataChainParamsError, match="requires an optional"):
+        dc.read_values(file=[missing], y=[1], session=test_session).fill_map(
+            y=read_file
+        )
+
+
+def test_fill_map_one_percent_only_processes_masked_rows(test_session):
+    calls: list[int] = []
+
+    def compute(id: int) -> int:
+        calls.append(id)
+        return id * 10
+
+    n = 100
+    vals = [None if i == 42 else i for i in range(n)]
+    chain = dc.read_values(id=list(range(n)), val=vals, session=test_session)
+    res = chain.fill_map(val=compute)
+    rows = dict(res.to_list("id", "val"))
+    assert calls == [42]
+    assert rows[42] == 420
+    assert rows[0] == 0
+    assert rows[99] == 99
+
+    # Zero matching rows skips UDF completely.
+    calls.clear()
+    res_none = chain.fill_map(where=C("id") < 0, val=compute)
+    assert dict(res_none.to_list("id", "val"))[42] is None
+    assert calls == []
+
+
+def test_fill_map_self_read_and_float_nan(test_session):
+    # Single-signal fill_map can read its own previous column value under where=.
+    res = dc.read_values(
+        id=[1, 2],
+        score=[0.9, 0.2],
+        label=["good", "bad"],
+        session=test_session,
+    ).fill_map(where=C("score") < 0.5, label=lambda label: f"fixed:{label}")
+    assert sorted(res.to_list("id", "label")) == [(1, "good"), (2, "fixed:bad")]
+
+    # Float NaN is treated as missing in both fill_map(where=None) and fillna().
+    calls: list[int] = []
+
+    def fix_score(id: int) -> float:
+        calls.append(id)
+        return float(id) * 10.0
+
+    fchain = dc.read_values(
+        id=[1, 2, 3],
+        score=[1.5, float("nan"), 3.5],
+        session=test_session,
+    )
+    filled_map = fchain.fill_map(score=fix_score)
+    assert sorted(filled_map.to_list("id", "score")) == [(1, 1.5), (2, 20.0), (3, 3.5)]
+    assert calls == [2]
+
+    filled_na = fchain.fillna(score=0.0)
+    assert sorted(filled_na.to_list("id", "score")) == [(1, 1.5), (2, 0.0), (3, 3.5)]
+
+    filled_pos = fchain.fillna(-1.0)
+    assert sorted(filled_pos.to_list("id", "score")) == [(1, 1.5), (2, -1.0), (3, 3.5)]
+
+
+def test_fill_map_checkpoint_resume(test_session):
+    calls: list[int] = []
+    fail_once = {"armed": True}
+
+    def flaky(id: int) -> int:
+        calls.append(id)
+        if id == 15 and fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RuntimeError("transient error")
+        return id * 100
+
+    ids = list(range(20))
+    vals = [None if i in (5, 15) else i for i in ids]
+    dc.read_values(id=ids, val=vals, session=test_session).save("cp_fill_src")
+
+    src = dc.read_dataset("cp_fill_src", session=test_session).settings(batch_size=1)
+    with pytest.raises(RuntimeError, match="transient error"):
+        src.fill_map(val=flaky).save("cp_fill_dst")
+
+    calls.clear()
+    src.fill_map(val=flaky).save("cp_fill_dst")
+    # Row 5 was already checkpointed; only row 15 runs on retry; other 18 never run.
+    assert calls == [15]
+    out = dict(
+        dc.read_dataset("cp_fill_dst", session=test_session).to_list("id", "val")
+    )
+    assert out[5] == 500
+    assert out[15] == 1500
+    assert out[0] == 0
+    assert out[19] == 19
 
 
 def test_fill_map_protects_delta_keys(test_session):
@@ -441,7 +586,7 @@ def test_fill_map_union_type_order_and_single_new_column_validation(test_session
         (1, "u-1"),
         (2, "twenty"),
     ]
-    res_items = chain.fill_map(items=fix_nested)
+    res_items = chain.fill_map(where=C("id") == 2, items=fix_nested)
     assert sorted(res_items.to_list("id", "items")) == [(1, [1, "a"]), (2, [2])]
 
     def ret_tuple(id: int) -> tuple[int, int]:

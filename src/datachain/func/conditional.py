@@ -436,18 +436,40 @@ class _CoalesceFunc(Func):
         return False
 
 
+def _is_null_or_nan(c: Any) -> Any:
+    return sql_or(c.is_(None), c != c)  # noqa: PLR0124
+
+
 def _coalesce_literal(
     col: str | Column,
     default: Any,
     result_type: "DataType",
 ) -> Func:
-    """SQL ``COALESCE(col, literal(default))`` with non-nullable ``result_type``."""
+    """SQL ``COALESCE`` (or NaN-aware ``CASE`` for float) with non-nullable result."""
     lit = sql_literal(default)
     lit.type = python_to_sql(result_type)()
+    if result_type is float:
+        return _CoalesceFunc(
+            "coalesce",
+            inner=lambda c, val: sql_case((_is_null_or_nan(c), val), else_=c),
+            cols=[col],
+            args=[lit],
+            result_type=result_type,
+        )
     return _CoalesceFunc(
         "coalesce",
         inner=sa_func.coalesce,
         cols=[col],
         args=[lit],
         result_type=result_type,
+    )
+
+
+def _is_missing_float(col: str | Column) -> Func:
+    """True when a float column is SQL NULL or IEEE 754 NaN."""
+    return _CoalesceFunc(
+        "is_missing_float",
+        inner=lambda c: sql_case((_is_null_or_nan(c), True), else_=False),
+        cols=[col],
+        result_type=bool,
     )

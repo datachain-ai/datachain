@@ -148,7 +148,7 @@ Mutate does NOT accept lambdas or Python callables; use `map()` for those. See t
 
 ### Fill Missing Values: fillna()
 
-`fillna()` replaces `None` (not `NaN`) in scalar columns (`bool`, `int`, `float`, `str`) with constant defaults. Pass per-column defaults, a positional default for all nullable columns of matching type, or both:
+`fillna()` replaces missing values (`None`, and `NaN` for `float`) in scalar columns (`bool`, `int`, `float`, `str`) with constant defaults. Pass per-column defaults, a positional default for all matching columns, or both:
 
 ```python
 chain = dc.read_values(
