@@ -28,7 +28,7 @@ The Skill is the agent-side instruction package. Installing it places files into
 
 Agents inspect saved datasets with `dc.datasets()`, `dc.describe()` and `dc.read_dataset()`. The skill does not maintain local markdown summaries.
 
-Compute runs locally. `map()`, `gen()`, and `agg()` execute on the developer's machine through the in-process [Compute Engine](compute-engine.md) with parallel threads and async prefetch. Single-machine reach.
+Compute runs locally. `map()`, `flat_map()`, `gen()`, and `agg()` execute on the developer's machine through the in-process [Compute Engine](compute-engine.md) with parallel threads and async prefetch. Single-machine reach.
 
 Local datasets remain available across sessions. For a shared team catalog, see Studio MCP below.
 

@@ -197,23 +197,25 @@ Columns: `file.*`, `img.embedding`, `img.width`, `img.height`. If decode failure
 ### Video frames
 
 `VideoFile.get_frames(step=...)` yields frames with `.timestamp` and `.get_np()` for pixel arrays.
-Save each selected timestamp with its source video so it can be read again later:
+Use `flat_map()` to emit one row per frame while automatically keeping the source video `file` (and delta keys):
 
 ```python
+from collections.abc import Iterator
+
 import datachain as dc
 
 
-def frames(file: dc.VideoFile):
+def timestamps(file: dc.VideoFile) -> Iterator[float]:
     for frame in file.get_frames(step=10):
-        yield file, frame.timestamp
+        yield frame.timestamp
 
 
-dc.read_storage("s3://bucket/videos/", type="video").gen(
-    frames, output={"file": dc.VideoFile, "timestamp": float}
+dc.read_storage("s3://bucket/videos/", type="video").flat_map(
+    timestamp=timestamps
 ).save("video_frames")
 ```
 
-Keep the source `file` in generator outputs when using file-delta updates.
+For self-contained `VideoFrame` / `VideoFragment` outputs (which already embed `video: VideoFile`), use `.gen()` to avoid duplicating `file` columns.
 
 ### MCAP robot logs
 

@@ -24,7 +24,12 @@ from datachain.asyn import AsyncMapper
 from datachain.cache import temporary_cache
 from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
-from datachain.lib.data_model import union_arms
+from datachain.lib.data_model import (
+    is_mapping_annotation,
+    is_sequence_annotation,
+    union_arms,
+    unwrap_optional,
+)
 from datachain.lib.file import File, FileError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
@@ -37,7 +42,10 @@ from datachain.query.batch import (
     RowsOutputBatch,
 )
 from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.sql.types import Int64, SQLType, UInt64
 from datachain.utils import TIME_ZERO, internal, safe_closing
+
+FLAT_MAP_PARENT_ID = "sys__parent_id"
 
 logger = logging.getLogger("datachain")
 
@@ -247,7 +255,7 @@ def output_value_error(
             f" Note: UDF call returned {num_values} {value_word} "
             f"while {width} {are_word} expected per output definition"
         )
-        if udf_kind in ("agg", "gen"):
+        if udf_kind in ("agg", "gen", "flat_map"):
             msg += (
                 f", {udf_kind}() UDFs usually use yield and have return type Iterator."
             )
@@ -295,18 +303,35 @@ class OutputRows:
             raise output_value_error(e, self.names, self.schema) from e.__cause__
 
 
+def _empty_signal_value(tp: Any) -> Any:
+    inner, _ = unwrap_optional(tp)
+    if inner is list or is_sequence_annotation(inner):
+        return []
+    if inner is dict or is_mapping_annotation(inner):
+        return {}
+    return None
+
+
 @attrs.define(slots=False)
 class UDFAdapter:
     inner: "UDFBase"
     output: UDFOutputSpec
     batch_size: int | None = None
     batch: int | None = None
+    flat_map: bool = False
+    index_col: str | None = None
+    keep_empty: bool = False
 
     def hash(self, include_body: bool = True) -> str:
         inner_hash = self.inner.hash(include_body=include_body)
-        if self.batch is None:
+        parts = [inner_hash]
+        if self.batch is not None:
+            parts.append("batched")
+        if self.flat_map:
+            parts.append(f"flat_map:{self.keep_empty}:{self.index_col!r}")
+        if len(parts) == 1:
             return inner_hash
-        return hashlib.sha256(f"{inner_hash}:batched".encode()).hexdigest()
+        return hashlib.sha256(":".join(parts).encode()).hexdigest()
 
     def get_batching(self, use_partitioning: bool = False) -> BatchingStrategy:
         if use_partitioning:
@@ -318,6 +343,34 @@ class UDFAdapter:
             return Batch(self.batch)
         raise ValueError(f"invalid batch size {self.batch}")
 
+    def _flat_map_rows(
+        self,
+        row_id: Any,
+        part_rows: "Iterable[UDFResult | pa.RecordBatch]",
+        empty_row: tuple | None,
+    ) -> "Iterator[UDFResult | pa.RecordBatch]":
+        idx = 0
+        has_index = self.index_col is not None
+        with safe_closing(part_rows):
+            for item in part_rows:
+                if isinstance(item, tuple):
+                    yield (*item, row_id, idx) if has_index else (*item, row_id)
+                    idx += 1
+                elif n := item.num_rows:
+                    pa = sys.modules["pyarrow"]
+                    cols = [
+                        *item.columns,
+                        pa.repeat(pa.scalar(row_id, type=pa.uint64()), n),
+                    ]
+                    if has_index:
+                        cols.append(pa.array(range(idx, idx + n), type=pa.int64()))
+                    idx += n
+                    yield pa.RecordBatch.from_arrays(
+                        cols, names=[str(i) for i in range(len(cols))]
+                    )
+        if idx == 0 and empty_row is not None:
+            yield (*empty_row, row_id, None) if has_index else (*empty_row, row_id)
+
     def run(
         self,
         udf_fields: "Sequence[str]",
@@ -327,7 +380,7 @@ class UDFAdapter:
         download_cb: Callback = DEFAULT_CALLBACK,
         processed_cb: Callback = DEFAULT_CALLBACK,
     ) -> Iterator[Iterable[UDFResult] | UDFPart]:
-        yield from self.inner.run(
+        inner_results = self.inner.run(
             udf_fields,
             udf_inputs,
             catalog,
@@ -335,6 +388,22 @@ class UDFAdapter:
             download_cb,
             processed_cb,
         )
+        if not self.flat_map:
+            yield from inner_results
+            return
+
+        empty_row: tuple | None = None
+        if self.keep_empty:
+            empty_vals = [
+                _empty_signal_value(tp) for tp in self.inner.output.values.values()
+            ]
+            empty_row = OutputRows(self.inner, catalog.warehouse)(
+                empty_vals[0] if len(empty_vals) == 1 else tuple(empty_vals)
+            )
+
+        with safe_closing(inner_results):
+            for part_key, part_rows in inner_results:  # type: ignore[misc]
+                yield part_key, self._flat_map_rows(part_key, part_rows, empty_row)
 
     @property
     def prefetch(self) -> int:
@@ -391,7 +460,7 @@ class UDFBase(AbstractUDF):
 
     is_input_batched = False
     is_output_batched = False
-    udf_kind = "map"  # named in output errors: map, gen or agg
+    udf_kind = "map"  # named in output errors: map, gen, flat_map or agg
     _prefetch: int = 0
     _prefetch_bytes: int | None = None
     _prefetch_min_rows: int = 1
@@ -545,14 +614,26 @@ class UDFBase(AbstractUDF):
         batch_size: int | None = None,
         batch: int | None = None,
         settings: "Settings | None" = None,
+        *,
+        flat_map: bool = False,
+        index_col: str | None = None,
+        keep_empty: bool = False,
     ) -> UDFAdapter:
         if settings is not None:
             self._configure_prefetch(settings)
+        spec = dict(self.output.to_udf_spec())
+        if flat_map:
+            spec[FLAT_MAP_PARENT_ID] = UInt64
+        if index_col is not None:
+            spec[index_col] = SQLType.as_nullable(Int64()) if keep_empty else Int64()
         return UDFAdapter(
             self,
-            self.output.to_udf_spec(),
+            spec,
             batch_size,
             batch,
+            flat_map=flat_map,
+            index_col=index_col,
+            keep_empty=keep_empty,
         )
 
     def run(
@@ -1074,7 +1155,7 @@ class _MultiSignalMapper(Mapper):
                     f"{self._method_name}() entry {name!r} is a "
                     f"{type(fn).__name__}; only "
                     "Mapper subclasses (or plain callables) are supported "
-                    "in multi-signal .map() - use .gen() / .agg() for "
+                    "in multi-signal .map() - use .flat_map() / .gen() / .agg() for "
                     "other UDF types"
                 )
             sig_target = fn.process
@@ -1189,7 +1270,7 @@ def _key_presence_values(
 
 
 class Generator(UDFBase):
-    """Inherit from this class to pass to `DataChain.gen()`.
+    """Inherit from this class to pass to `DataChain.flat_map()` or `DataChain.gen()`.
 
     `process()` gets one row's values and yields any number of results. Each
     becomes a new row.
@@ -1201,6 +1282,7 @@ class Generator(UDFBase):
     # (input, output) columns of a delta key each output row must keep
     delta_key: "Sequence[tuple[str, str]]" = ()
     delta_key_presence: "Sequence[tuple[KeyPresence, KeyPresence]]" = ()
+    _reject_record_batch: bool = False
 
     def read_columns(self) -> list[str]:
         keys = [spec[0] for spec, _ in self.delta_key_presence if spec is not None]
@@ -1274,13 +1356,19 @@ class Generator(UDFBase):
                     from datachain.delta import delta_key_changed_error
 
                     raise delta_key_changed_error(
-                        column.split(DEFAULT_DELIMITER)[0], "gen()"
+                        column.split(DEFAULT_DELIMITER)[0], f"{self.udf_kind}()"
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":
             for result_obj in result_objs:
                 pa = sys.modules.get("pyarrow")  # a batch implies pyarrow is loaded
                 if pa is not None and isinstance(result_obj, pa.RecordBatch):
+                    if self._reject_record_batch:
+                        raise UdfError(
+                            "flat_map(keep_empty=True) does not support "
+                            "pyarrow.RecordBatch with promoted DataModel outputs; "
+                            "yield model instances or declare Optional[...] in output"
+                        )
                     if key is not None:
                         columns = (c.to_pylist() for c in result_obj.columns)
                         for values in zip(*columns, strict=True):

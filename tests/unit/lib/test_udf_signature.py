@@ -1,5 +1,5 @@
 import typing as t
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import pytest
@@ -207,11 +207,16 @@ def test_udf_typed_param():
     assert sign.output_schema.values == {"s1": int}
 
 
-def test_unparameterized_iterator_defaults_to_str():
-    def iter_func(p1) -> t.Iterator:
+@pytest.mark.parametrize(
+    ("ret_type", "is_generator"),
+    [(t.Iterator, False), (Iterator, True)],
+)
+def test_unparameterized_iterator_defaults_to_str(ret_type, is_generator):
+    def iter_func(p1):
         yield "never"
 
-    sign = get_sign(s1=iter_func)
+    iter_func.__annotations__["return"] = ret_type
+    sign = UdfSignature.parse("test", {"s1": iter_func}, is_generator=is_generator)
     assert sign.output_schema.values == {"s1": str}
 
 

@@ -14,7 +14,7 @@ A `save()` followed by `read_dataset()` creates a stage boundary:
 import datachain as dc
 
 # Stage 1: Extract chunks from PDFs
-dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+dc.read_storage("s3://docs/*.pdf").flat_map(chunk=split_pdf).save("chunks")
 
 # Stage 2: Generate embeddings
 dc.read_dataset("chunks").setup(model=lambda: load_embedding_model()).settings(

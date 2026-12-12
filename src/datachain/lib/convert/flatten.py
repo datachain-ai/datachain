@@ -127,6 +127,8 @@ def flatten_value(value, anno) -> tuple:
     if kind.is_model:
         if value is None:  # outer-merge pad
             return tuple(_emit_absent(kind.inner))
+        if isinstance(value, kind.inner):
+            return tuple(_flatten_model(kind.inner, value, []))
         if isinstance(value, BaseModel):
             return flatten(value)
     return (value,)

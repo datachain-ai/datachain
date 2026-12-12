@@ -589,10 +589,10 @@ class DataChain:
                 process; in `batch_map()`, the number of batches. Defaults to 16
                 files, or 2 batches. Set to 0 for UDFs that read only part of a
                 file, such as `get_info()`.
-            prefetch_bytes: Total size of files downloaded ahead of `map()` and
-                `gen()`, per process. Defaults to 512 MiB unless `prefetch` is set,
-                while still keeping 4 files ahead, however large. Parent files,
-                such as tar shards, stay downloaded until the UDF ends.
+            prefetch_bytes: Total size of files downloaded ahead of `map()`,
+                `flat_map()`, and `gen()`, per process. Defaults to 512 MiB unless
+                `prefetch` is set, while still keeping 4 files ahead, however large.
+                Parent files, such as tar shards, stay downloaded until the UDF ends.
             parallel: Number of processes to use for processing user-defined functions
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
@@ -1273,20 +1273,17 @@ class DataChain:
             raise DataChainParamsError("batch_map() batch must be a positive integer")
         return self._map(func, params, output, signal_map, batch=batch)
 
-    def _map(
-        self,
-        func: Callable | None,
-        params: str | Sequence[str] | None,
-        output: OutputType,
+    @staticmethod
+    def _validate_signal_map_entries(
+        method: str,
         signal_map: dict[str, Any],
-        batch: int | None = None,
-    ) -> "Self":
-        target_class = BatchMapper if batch is not None else Mapper
-        method = "batch_map" if batch is not None else "map"
+        *,
+        allow_batch: bool = True,
+    ) -> None:
         for name, fn in signal_map.items():
             if callable(fn) or isinstance(fn, (UDFBase, BoundSpec)):
                 continue
-            if name == "batch" and batch is None:
+            if allow_batch and name == "batch":
                 hint = "Use batch_map(..., batch=N) for batched calls."
             elif name == "batch_size":
                 hint = (
@@ -1300,6 +1297,18 @@ class DataChain:
             raise DataChainParamsError(
                 f"{method}() entry {name!r} is not callable. {hint}"
             )
+
+    def _map(
+        self,
+        func: Callable | None,
+        params: str | Sequence[str] | None,
+        output: OutputType,
+        signal_map: dict[str, Any],
+        batch: int | None = None,
+    ) -> "Self":
+        target_class = BatchMapper if batch is not None else Mapper
+        method = "batch_map" if batch is not None else "map"
+        self._validate_signal_map_entries(method, signal_map, allow_batch=batch is None)
         for fn in (func, *signal_map.values()):
             if (
                 isinstance(fn, Mapper) and fn.is_input_batched != (batch is not None)
@@ -1438,31 +1447,84 @@ class DataChain:
                 is_batch=True,
             )
 
+    def flat_map(
+        self,
+        func: Callable | Generator | BoundSpec | None = None,
+        params: str | Sequence[str] | None = None,
+        output: OutputType = None,
+        *,
+        keep_empty: bool = False,
+        index: str | None = None,
+        **signal_map: Any,
+    ) -> "Self":
+        """Expand each row into multiple rows while keeping all existing columns.
+
+        Input-output relationship: 1:N. Use `map()` for 1:1 transformations, or
+        `gen()` when you want to emit only the new columns without parent columns.
+
+        - `keep_empty=False` (default): parent rows yielding zero items are
+          dropped. With `keep_empty=True`, they are kept with `None` in scalar
+          and model outputs (and `[]`/`{}` in collection outputs).
+        - `index`: optional column name for the 0-based item index within each
+          parent row (`None` only on empty rows when `keep_empty=True`, so
+          checking `index` reliably identifies empty parents).
+        - Accepts one generator per call; chain `.flat_map(...)` for multiple.
+
+        Example:
+            ```py
+            def words(txt: str) -> Iterator[str]:
+                yield from txt.split()
+
+            chain = dc.read_values(
+                doc=["a",   "b", "c"],
+                txt=["x y", "",  "z"],
+            )
+            chain.flat_map(tok=words)
+            # doc: ["a", "a", "c"], tok: ["x", "y", "z"]
+
+            chain.flat_map(tok=words, index="pos", keep_empty=True)
+            # doc: ["a", "a", "b",  "c"]
+            # tok: ["x", "y", None, "z"]
+            # pos: [0,   1,   None, 0]
+            ```
+        """
+        from .flat_map import apply_flat_map
+
+        return apply_flat_map(
+            self,
+            func,
+            params,
+            output,
+            keep_empty=keep_empty,
+            index=index,
+            signal_map=signal_map,
+        )
+
     def gen(
         self,
-        func: Callable | Generator | None = None,
+        func: Callable | Generator | BoundSpec | None = None,
         params: str | Sequence[str] | None = None,
         output: OutputType = None,
         **signal_map,
     ) -> "Self":
-        r"""Apply a function to each row to create new rows (with potentially new
-        signals). The function needs to return a new objects for each of the new rows.
-        It returns a chain itself with new signals.
+        """Expand each row into multiple rows, replacing existing columns with
+        only the newly produced ones.
 
-        Input-output relationship: 1:N
-
-        This method is similar to `map()`, uses the same list of parameters, but with
-        one key differences: It produces a sequence of rows for each input row (like
-        extracting multiple file records from a single tar file or bounding boxes from a
-        single image file).
+        Input-output relationship: 1:N (advanced). For most 1:N tasks where you
+        want to keep parent columns, use `flat_map()` instead. Use `gen()` when
+        you want a fresh schema — for example, self-contained sub-file models
+        like `VideoFrame` or `VideoFragment`, or exploding a manifest file into
+        records before `merge()`.
 
         Example:
             ```py
-            chain = chain.gen(
-                line=lambda file: [l for l in file.read().split("\n")],
-                output=str,
+            chain = (
+                dc.read_storage("s3://bucket/videos/", type="video")
+                .gen(
+                    frame=lambda file: file.get_frames(step=30), output=dc.VideoFrame
+                )
+                .save("video_frames")
             )
-            chain.save("new_dataset")
             ```
         """
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
@@ -1496,22 +1558,28 @@ class DataChain:
         return specs
 
     def _delta_key_columns(
-        self, output: SignalSchema
+        self, output: SignalSchema, *, keep_parent: bool = False
     ) -> tuple[list[tuple[str, str]], list[tuple[KeyPresence, KeyPresence]]]:
         """Input/output key columns and optional-model presence a `gen` must keep."""
         pairs: list[tuple[str, str]] = []
         presence: list[tuple[KeyPresence, KeyPresence]] = []
         for on, result_on in self._delta_key_specs():
-            for key in (on, result_on):  # the key may already be renamed
-                try:
-                    columns, present = _paired_key_columns(
-                        self.signals_schema, key, output, result_on
-                    )
-                    pairs.extend(columns)
-                    presence.extend(present)
-                    break
-                except (SignalResolvingError, DataChainParamsError):
-                    continue
+            key_groups = (
+                [([on_i], [res_i]) for on_i, res_i in zip(on, result_on, strict=True)]
+                if keep_parent
+                else [(on, result_on)]
+            )
+            for on_group, res_group in key_groups:
+                for key in (on_group, res_group):  # the key may already be renamed
+                    try:
+                        columns, present = _paired_key_columns(
+                            self.signals_schema, key, output, res_group
+                        )
+                        pairs.extend(columns)
+                        presence.extend(present)
+                        break
+                    except (SignalResolvingError, DataChainParamsError):
+                        continue
         return list(dict.fromkeys(pairs)), list(dict.fromkeys(presence))
 
     @delta_disabled
@@ -1533,8 +1601,8 @@ class DataChain:
         For fixed-size inference batches preserving input rows and columns,
         use batch_map() instead.
 
-        This method bears similarity to `gen()` and `map()`, employing a comparable set
-        of parameters, yet differs in two crucial aspects:
+        This method bears similarity to `flat_map()`, `gen()`, and `map()`, employing a
+        comparable set of parameters, yet differs in two crucial aspects:
 
         1. The `partition_by` parameter: This specifies the column name or a list of
            column names that determine the grouping criteria for aggregation.
@@ -1659,10 +1727,10 @@ class DataChain:
     def _udf_to_obj(
         self,
         target_class: type[UDFObjT],
-        func: Callable | UDFObjT | None,
+        func: Callable | BoundSpec | UDFObjT | None,
         params: str | Sequence[str] | None,
         output: OutputType,
-        signal_map: dict[str, Callable],
+        signal_map: dict[str, Any],
     ) -> UDFObjT:
         is_batch = target_class.is_input_batched
         is_generator = target_class.is_output_batched
@@ -1670,15 +1738,17 @@ class DataChain:
 
         if params is None:
             params = self._bound_udf_params(func, signal_map)
-        func = self._bind_udf_settings(func, target_class)
-        signal_map = {
+        bound_func: Callable | UDFBase | None = self._bind_udf_settings(
+            func, target_class
+        )
+        bound_signal_map: dict[str, Any] = {
             k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
         }
 
         sign = UdfSignature.parse(
             name,
-            signal_map,
-            func,
+            bound_signal_map,
+            bound_func,
             params,
             output,
             is_generator,

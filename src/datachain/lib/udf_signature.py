@@ -241,6 +241,12 @@ class UdfSignature:  # noqa: PLW1641
                     f"unknown output type: {output}. List of signals or dict of"
                     " signals to function are expected.",
                 )
+            if not signal_name:
+                raise UdfSignatureError(
+                    chain,
+                    "signal name is not specified."
+                    " Define it as signal name 's1=func' or in 'output'",
+                )
             udf_output_map = {signal_name: output}
         return udf_output_map
 
@@ -280,13 +286,12 @@ class UdfSignature:  # noqa: PLW1641
             output_types: list[type] = []
         else:
             orig = get_origin(anno)
-            is_batch_list = is_batch_map and orig is list and bool(get_args(anno))
-            if is_batch_list:
+            iter_cls = orig or anno
+            is_iter_type = inspect.isclass(iter_cls) and issubclass(iter_cls, Iterator)
+            if is_batch_map and orig is list and get_args(anno):
                 anno = get_args(anno)[0]
                 orig = get_origin(anno)
-            elif is_batch_map and not (
-                inspect.isclass(orig) and issubclass(orig, Iterator)
-            ):
+            elif is_batch_map and not is_iter_type:
                 raise UdfSignatureError(
                     chain,
                     f"batch_map() function {callable_name(func)!r} must return "
@@ -295,13 +300,10 @@ class UdfSignature:  # noqa: PLW1641
                     "use map() for scalar functions or output= "
                     "to specify the output row type",
                 )
-            if (
-                not is_batch_list
-                and inspect.isclass(orig)
-                and issubclass(orig, Iterator)
-            ):
+            elif is_iter_type:
                 args = get_args(anno)
-                # For typing.Iterator without type args, default to DEFAULT_RETURN_TYPE
+                # For Iterator / typing.Iterator without type args,
+                # default to DEFAULT_RETURN_TYPE
                 if len(args) == 0:
                     is_iterator = True
                     anno = UdfSignature.DEFAULT_RETURN_TYPE
@@ -309,7 +311,9 @@ class UdfSignature:  # noqa: PLW1641
                 else:
                     # typing.Generator[T, S, R] has 3 args; allow that shape
                     if len(args) > 1 and not (
-                        issubclass(orig, Generator) and len(args) == 3
+                        inspect.isclass(iter_cls)
+                        and issubclass(iter_cls, Generator)
+                        and len(args) == 3
                     ):
                         raise UdfSignatureError(
                             chain,

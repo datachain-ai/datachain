@@ -4,7 +4,7 @@ Apply every rule below when generating DataChain Python code.
 
 ## Pre-Generation Checklist
 
-- [ ] **Every UDF has a known output type.** Functions passed to `.map()`, `.batch_map()`, `.gen()`, or `.agg()` must have their return type resolved. See §2 Rule 2 — the #1 runtime error.
+- [ ] **Every UDF has a known output type.** Functions passed to `.map()`, `.batch_map()`, `.flat_map()`, `.gen()`, or `.agg()` must have their return type resolved. See §2 Rule 2 — the #1 runtime error.
 - [ ] **Use resolvable type annotations.** Postponed annotations resolve in the function's module; define model types at module level. Use explicit `output=` when a batched return type cannot be resolved.
 - [ ] **Heavy-init resources load via `.setup()`**, not module-level lazy globals:
   ```python
@@ -46,7 +46,7 @@ saved.to_csv("similar_results.csv")
 
 **What to save — the UDF rule:**
 
-- **Any chain that runs a UDF (`.map()`, `.batch_map()`, `.gen()`, `.agg()`)** must be saved with `.save("name")`. UDFs embody domain logic and produce structured output worth preserving.
+- **Any chain that runs a UDF (`.map()`, `.batch_map()`, `.flat_map()`, `.gen()`, `.agg()`)** must be saved with `.save("name")`. UDFs embody domain logic and produce structured output worth preserving.
 - **Final pipeline results.** Rankings, filtered cohorts, evaluation outputs, aggregations that later steps read — always `.save("name")`.
 - **Chains with no UDFs** (`read_storage` + `filter`/`mutate`/`select` only) may remain transient — cheap to recompute, easy to read from the code.
 
@@ -129,9 +129,9 @@ embeddings = (
 
 ### Row shape — grain and provenance
 
-**Grain: one row per unit the operation emits.** Object detection emits one detection per box → one row per detection; segmentation → one row per segment; LLM extraction → one row per response; header parsing → one row per file. At the operation's own grain every downstream question is one `.filter()` / `.group_by()`. At a coarser grain the answer sits inside `list[list[T]]` at the root, and every query needs a `.gen()` to fan it out first.
+**Grain: one row per unit the operation emits.** Object detection emits one detection per box → one row per detection; segmentation → one row per segment; LLM extraction → one row per response; header parsing → one row per file. At the operation's own grain every downstream question is one `.filter()` / `.group_by()`. At a coarser grain the answer sits inside `list[list[T]]` at the root, and every query needs a `.flat_map()` to fan it out first.
 
-Aggregating up from a fine grain costs one `.group_by()`; fanning down from a coarse one costs a `.gen()` per query, forever. The trap is matching the row to the first noun in the question ("find VIDEOS with people" → one row per video) and discovering at query time that the filter target (`label == "person"`) is nested two lists deep.
+Aggregating up from a fine grain costs one `.group_by()`; fanning down from a coarse one costs a `.flat_map()` per query, forever. The trap is matching the row to the first noun in the question ("find VIDEOS with people" → one row per video) and discovering at query time that the filter target (`label == "person"`) is nested two lists deep.
 
 ```python
 # ✗ per-video rows — no filter reaches `label`.
@@ -235,7 +235,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
    columns (e.g., nested fields like "file.path"). Prefer matching function parameter
    names to column names when possible.
 
-   `.gen()` needs an explicit `-> Iterator[T]` — not a bare return, not `Iterator`,
+   `.flat_map()` and `.gen()` need an explicit `-> Iterator[T]` — not a bare return, not `Iterator`,
    not `Iterator[Any]`; a missing annotation collapses the saved schema to str over
    every row. `T` is a primitive or a Pydantic model declared at module level, never
    nested inside the function or imported lazily.
@@ -250,7 +250,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     ✓ chain.mutate(stem=dc.func.path.file_stem(dc.C("file.path")))   # pure SQL
     ✗ chain.map(category=lambda file: file.path.split("/")[-2])  # downloads entire file
 
-4. COLUMN NAMING: keyword in map/batch_map/gen/agg = new column name.
+4. COLUMN NAMING: keyword in map/batch_map/flat_map/gen/agg = new column name.
    chain.map(embedding=fn)  → column is named "embedding"
 
 5. INPUT PARAM: The file column is always named "file" regardless of modality.
@@ -273,7 +273,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
 
 7. PREFETCH FOR FILE-READING UDFs: Prefetch downloads whole files, never
    attributes such as file.path and file.size. For partial reads (get_info(),
-   read_bytes(n) with n > 0), set prefetch=0. For map() and gen() reading whole
+   read_bytes(n) with n > 0), set prefetch=0. For map(), flat_map(), and gen() reading whole
    files, keep the default (prefetch=16, 512 MiB read-ahead target); set 1 for
    very large files. For batch_map, prefetch counts batches: start with 1 or 2 and budget
    their combined file sizes. Up to 2 × prefetch + 1 batches can be on local
@@ -315,13 +315,13 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     Each produces one output signal and needs a return annotation. A function can
     read a sibling function's output by matching its parameter name. Do not combine
     multiple named functions with params= or output=; bind columns by parameter
-    name. gen() and agg() accept one function per call. Prefer a Pydantic model
+    name. flat_map(), gen(), and agg() accept one function per call. Prefer a Pydantic model
     for related fields produced by one function.
     ✓ chain.map(stem=get_stem, category=classify)
     ✓ chain.batch_map(embedding=encode_batch, label=classify_batch, batch=32)
 
 14. NO TUPLE RETURNS, NO DICT RETURNS: Always prefer Pydantic BaseModel classes to tuple
-    or dict in map/batch_map/gen/agg functions until user directly asks for tuple.
+    or dict in map/batch_map/flat_map/gen/agg functions until user directly asks for tuple.
     ✓ def fn(file: dc.File) -> MyModel: ...   # named fields via BaseModel
     ✓ def fn(file: dc.File) -> int: ...       # single scalar
     ✗ def fn(file: dc.File) -> tuple[int, int]: ...  # → col_0, col_1
@@ -340,7 +340,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     ✗ def get_dims(file: dc.ImageFile) -> tuple[int, int]: ...
       chain.map(dims=get_dims, output={"width": int, "height": int})  # ← anti-pattern
 
-    **Scope.** This rule covers UDFs passed to `.map()`, `.batch_map()`, `.gen()`, `.agg()` — their
+    **Scope.** This rule covers UDFs passed to `.map()`, `.batch_map()`, `.flat_map()`, `.gen()`, `.agg()` — their
     return values become chain signals (columns). Tuple returns force auto-generated
     names (`col_0`, `col_1`) that downstream `.merge()` / `.select_except()` can't
     address. The rule does NOT apply to:
@@ -350,8 +350,8 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
         when the loader produces multiple distinct resources.
 
 15. MERGE NOT DICTS: When combining sources, read each as its own chain, parse
-    inside map()/gen(), then merge(). Never build Python dicts outside the chain
-    and close over them in map()/gen().
+    inside map()/flat_map()/gen(), then merge(). Never build Python dicts outside the chain
+    and close over them in map()/flat_map()/gen().
     ✓ annotations = dc.read_storage("./**/list.txt", type="text").gen(ann=parse_list)
       images = dc.read_storage("./images/", type="image")
       images.merge(annotations, on=dc.func.path.file_stem(dc.C("file.path")), right_on="ann.name")
@@ -417,10 +417,10 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
    `group_by()`, `order_by()`, `select()`, `merge()`, `union()`, `distinct()`, `limit()` —
    run in the warehouse using `dc.C()` and `dc.func.*`. Use them for relational queries.
    Stream saved rows with `to_iter()` when Python is a better fit. Compute Engine ops
-   (`map`/`gen`/`agg`) run per-row Python, including file reads, models and external APIs.
+   (`map`/`flat_map`/`gen`/`agg`) run per-row Python, including file reads, models and external APIs.
    Add parallel workers when the workload benefits.
 
-3. **Extracting results.** Use `to_values()` for one column (returns flat list); `to_list()` for multiple columns (returns tuples). Use `to_iter()` to stream saved rows without collecting them all in memory. For processing, use `map()` / `gen()` rather than extracting and looping.
+3. **Extracting results.** Use `to_values()` for one column (returns flat list); `to_list()` for multiple columns (returns tuples). Use `to_iter()` to stream saved rows without collecting them all in memory. For processing, use `map()` / `flat_map()` rather than extracting and looping.
    ```python
    files = chain.to_values("file")  # → [File(...), ...]
    rows = chain.to_list("file", "label")  # → [(File, "cat"), ...]
@@ -534,7 +534,8 @@ chain.file_diff(other)
 ```python
 chain.map(col_name=fn)  # 1 input → 1 output record
 chain.batch_map(col_name=fn, batch=32)  # lists in, one output per input row
-chain.gen(col_name=fn)  # 1 input → N output records
+chain.flat_map(col_name=fn)  # 1 input → N output records (keeps parent columns)
+chain.gen(col_name=fn)  # advanced 1:N: replaces schema (drops parent columns)
 chain.agg(col_name=fn, partition_by="key")
 ```
 
@@ -757,7 +758,7 @@ def encode(file: dc.ImageFile, encoder) -> list[float]:
 
 ```python
 # Stage 1 — build_chunks.py
-dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+dc.read_storage("s3://docs/*.pdf").flat_map(chunk=split_pdf).save("chunks")
 
 # Stage 2 — build_chunk_embeddings.py
 (
@@ -778,10 +779,10 @@ dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
 )
 ```
 
-**Generator (1 input → N outputs):**
+**Flat map (1 input → N outputs, keeping parent columns):**
 
 ```python
-from typing import Iterator
+from collections.abc import Iterator
 
 
 class Chunk(BaseModel):
@@ -794,8 +795,15 @@ def split_doc(file: dc.File) -> Iterator[Chunk]:
         yield Chunk(text=text, start_offset=offset)
 
 
-(dc.read_storage("s3://docs/").settings(parallel=4).gen(chunk=split_doc).save("chunks"))
+(
+    dc.read_storage("s3://docs/")
+    .settings(parallel=4)
+    .flat_map(chunk=split_doc, index="chunk_idx")
+    .save("chunks")
+)
 ```
+
+Use `.gen()` instead when you want to replace the schema (e.g., self-contained `VideoFrame`/`VideoFragment` models or exploding a manifest file before `merge()`).
 
 **Merge sidecar metadata:**
 
