@@ -36,7 +36,7 @@ _FILLNA_ALLOWED: dict[type, tuple[type, ...]] = {
 
 
 def _is_collection_type(tp: Any) -> bool:
-    return is_sequence_annotation(tp) or is_mapping_annotation(tp)
+    return tp in (list, dict) or is_sequence_annotation(tp) or is_mapping_annotation(tp)
 
 
 def _normalize_type(tp: Any) -> Any:
