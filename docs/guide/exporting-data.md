@@ -28,6 +28,21 @@ chain.to_json("output/results.json")
 chain.to_storage("s3://bucket/output/", signal="file")
 ```
 
+### Parquet
+
+`to_parquet()` writes a chain to a local path or remote storage (`s3://`, `gs://`, `az://`, `hf://`), either as a single file or a partitioned dataset. It embeds the chain schema in Parquet metadata, so reading it back with `read_parquet()` preserves exact Python types (models, `File`, `dict`, `Union`, etc.) — unlike external Parquet files where types are inferred.
+
+```python
+chain.to_parquet("s3://bucket/results.parquet")
+chain.to_parquet("s3://bucket/by-label/", partition_cols=["label"])
+```
+
+For large exports, you can split the output into byte-bounded shards (`part-00000.parquet`, `part-00001.parquet`, ...) with `max_shard_bytes`, or cap row-group memory with `max_row_group_bytes`:
+
+```python
+chain.to_parquet("s3://bucket/shards/", max_shard_bytes=256 * 1024 * 1024)
+```
+
 ### Lance tables
 
 `to_lance()` requires `pip install 'datachain[lance]'`. It writes a versioned Lance table directory by default (`table=True`), storing `DataModel` signals as Arrow `struct` columns so nested fields such as `p.x` work natively in Lance, LanceDB, and DuckDB:

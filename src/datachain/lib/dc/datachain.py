@@ -4,7 +4,6 @@ import inspect
 import io
 import logging
 import os
-import os.path
 import sys
 import warnings
 from collections.abc import Callable, Iterator, Sequence
@@ -3146,102 +3145,50 @@ class DataChain:
         partition_cols: Sequence[str] | None = None,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         fs_kwargs: dict[str, Any] | None = None,
+        *,
+        max_row_group_bytes: int | None = None,
+        max_shard_bytes: int | None = None,
         **kwargs,
     ) -> None:
-        """Save chain to parquet file with SignalSchema metadata.
+        """Save chain to a Parquet file, partitioned dataset, or sharded directory.
+
+        Embeds the chain schema in Parquet metadata so `read_parquet()` restores
+        the exact Python types (models, `File`, `dict`, `Union`, etc.) on
+        round-trip. A `Union` signal is written with its `_type_tag` column;
+        dropping that column loses arm types on read-back.
 
         Parameters:
-            path: Path or a file-like binary object to save the file. This supports
-                local paths as well as remote paths, such as s3:// or hf:// with fsspec.
+            path: Local path, remote URI (`s3://`, `gs://`, `az://`, `hf://`), or
+                binary file-like object. Output directory when `partition_cols` or
+                `max_shard_bytes` is set.
             partition_cols: Column names by which to partition the dataset.
-            chunk_size: The chunk size of results to read and convert to columnar
-                data, to avoid running out of memory.
-            fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
-                when writing (e.g., s3://, gs://, hf://), fsspec-specific options
-                are supported.
+            chunk_size: Maximum rows buffered per row group.
+            fs_kwargs: Optional kwargs forwarded to the fsspec filesystem.
+            max_row_group_bytes: Soft uncompressed byte cap per row group.
+            max_shard_bytes: Target shard size in bytes (`part-00000.parquet`, ...).
+                Cannot be combined with `partition_cols` or file-like objects.
 
-        A `Union` signal is written with its `_type_tag` column, which names the arm
-        each value holds. Dropping that column loses the arm types on read-back.
+        Example:
+            ```py
+            import datachain as dc
+
+            chain = dc.read_values(id=[1, 2, 3], text=["a", "b", "c"])
+            chain.to_parquet("s3://bucket/out.parquet")
+            chain.to_parquet("s3://bucket/shards/", max_shard_bytes=256 * 1024 * 1024)
+            ```
         """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        from .parquet import to_parquet_chain
 
-        from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-
-        fsspec_fs = None
-
-        if isinstance(path, str) and "://" in path:
-            from datachain.client.fsspec import Client
-
-            client = Client.get_implementation(path)
-            storage = client.storage_uri(client.split_url(path)[0])
-            fs_kwargs = {
-                **self._query.catalog.client_config_for(storage),
-                **(fs_kwargs or {}),
-            }
-
-            if path.startswith("file://"):
-                # pyarrow does not handle file:// uris, and needs a direct path instead.
-                from urllib.parse import urlparse
-
-                path = urlparse(path).path
-                if sys.platform == "win32":
-                    path = os.path.normpath(path.lstrip("/"))
-
-            fsspec_fs = client.create_fs(**fs_kwargs)
-
-        _partition_cols = list(partition_cols) if partition_cols else None
-        signal_schema_metadata = json.dumps(
-            self._effective_signals_schema.serialize(), ensure_ascii=False
-        ).encode("utf-8")
-
-        column_names, column_chunks = self.to_columnar_data_with_names(
-            chunk_size, include_sentinels=True
+        to_parquet_chain(
+            self,
+            path,
+            partition_cols=partition_cols,
+            chunk_size=chunk_size,
+            fs_kwargs=fs_kwargs,
+            max_row_group_bytes=max_row_group_bytes,
+            max_shard_bytes=max_shard_bytes,
+            **kwargs,
         )
-
-        parquet_schema = None
-        parquet_writer = None
-        first_chunk = True
-
-        for chunk in column_chunks:
-            # pyarrow infers the best parquet schema from the python types of
-            # the input data.
-            table = pa.Table.from_pydict(
-                dict(zip(column_names, chunk, strict=False)),
-                schema=parquet_schema,
-            )
-
-            # Preserve any existing metadata, and add the DataChain SignalSchema.
-            existing_metadata = table.schema.metadata or {}
-            merged_metadata = {
-                **existing_metadata,
-                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY: signal_schema_metadata,
-            }
-            table = table.replace_schema_metadata(merged_metadata)
-            parquet_schema = table.schema
-
-            if _partition_cols:
-                # Write to a partitioned parquet dataset.
-                pq.write_to_dataset(
-                    table,
-                    root_path=path,
-                    partition_cols=_partition_cols,
-                    filesystem=fsspec_fs,
-                    **kwargs,
-                )
-            else:
-                if first_chunk:
-                    # Write to a single parquet file.
-                    parquet_writer = pq.ParquetWriter(
-                        path, parquet_schema, filesystem=fsspec_fs, **kwargs
-                    )
-                    first_chunk = False
-
-                assert parquet_writer
-                parquet_writer.write_table(table)
-
-        if parquet_writer:
-            parquet_writer.close()
 
     def to_lance(
         self,
