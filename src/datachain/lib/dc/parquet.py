@@ -170,8 +170,11 @@ class _ParquetSink:
                 if hasattr(stream, "discard"):
                     stream.discard()
             finally:
-                with suppress(Exception):
+                try:
                     stream.closed = True
+                except AttributeError:
+                    with suppress(Exception):
+                        stream.close()
 
     def _close_writer(self, *, abort: bool = False) -> None:
         writer, self._writer = self._writer, None
@@ -440,6 +443,11 @@ def read_parquet(
     **kwargs: Any,
 ) -> "DataChain":
     """Generate chain from Parquet files.
+
+    Files written with `to_parquet()` include embedded schema metadata, so
+    reading them back restores exact Python types (models, `File`, `dict`,
+    `Union`, etc.); for external Parquet files, types are inferred from the
+    file schema.
 
     Parameters:
         path: Local path or storage URI, e.g. `s3://`, `gs://`, `az://`, `hf://`.

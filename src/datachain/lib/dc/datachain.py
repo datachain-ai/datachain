@@ -3152,35 +3152,29 @@ class DataChain:
     ) -> None:
         """Save chain to a Parquet file, partitioned dataset, or sharded directory.
 
-        Column types are derived from the chain schema, so empty chains and
-        null-first chunks keep their exact types. Dynamic collections (`dict`,
-        `list[dict]`, mixed-type lists, and nested model lists) are stored as
-        Arrow JSON columns (`arrow.json`) so keys are never dropped across chunks.
-        A `Union` signal is written with its `_type_tag` column, which names the
-        arm each value holds; dropping that column loses arm types on read-back.
+        Embeds the chain schema in Parquet metadata so `read_parquet()` restores
+        the exact Python types (models, `File`, `dict`, `Union`, etc.) on
+        round-trip. A `Union` signal is written with its `_type_tag` column;
+        dropping that column loses arm types on read-back.
 
         Parameters:
-            path: Local path, remote URI (`s3://`, `gs://`, `hf://`), or binary
-                file-like object. Treated as an output directory when
-                `partition_cols` or `max_shard_bytes` is set.
+            path: Local path, remote URI (`s3://`, `gs://`, `az://`, `hf://`), or
+                binary file-like object. Output directory when `partition_cols` or
+                `max_shard_bytes` is set.
             partition_cols: Column names by which to partition the dataset.
             chunk_size: Maximum rows buffered per row group.
             fs_kwargs: Optional kwargs forwarded to the fsspec filesystem.
-            max_row_group_bytes: Approximate uncompressed byte cap per row group
-                (always writes at least 1 row). Defaults to
-                `min(32 MiB, max_shard_bytes)` when `max_shard_bytes` is set.
-            max_shard_bytes: Target compressed file size in bytes per output shard
-                (`part-00000.parquet`, `part-00001.parquet`, ...). A single row
-                group larger than this still gets its own shard. Cannot be
-                combined with `partition_cols` or a file-like object.
+            max_row_group_bytes: Soft uncompressed byte cap per row group.
+            max_shard_bytes: Target shard size in bytes (`part-00000.parquet`, ...).
+                Cannot be combined with `partition_cols` or file-like objects.
 
         Example:
             ```py
             import datachain as dc
 
             chain = dc.read_values(id=[1, 2, 3], text=["a", "b", "c"])
-            chain.to_parquet("out.parquet", max_row_group_bytes=64 * 1024 * 1024)
-            chain.to_parquet("shards/", max_shard_bytes=256 * 1024 * 1024)
+            chain.to_parquet("s3://bucket/out.parquet")
+            chain.to_parquet("s3://bucket/shards/", max_shard_bytes=256 * 1024 * 1024)
             ```
         """
         from .parquet import to_parquet_chain

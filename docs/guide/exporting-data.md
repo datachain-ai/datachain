@@ -28,19 +28,17 @@ chain.to_json("output/results.json")
 chain.to_storage("s3://bucket/output/", signal="file")
 ```
 
-### Parquet files and sharding
+### Parquet
 
-`to_parquet()` derives Arrow column types from the chain schema, so empty chains and null-first chunks preserve their types. Dynamic collections (`dict`, `list[dict]`, mixed-type lists, and nested model lists) are written as Arrow JSON columns (`arrow.json`) so keys are never dropped across chunks.
+`to_parquet()` embeds the chain schema in file metadata, so reading it back with `read_parquet()` preserves exact Python types (models, `File`, `dict`, `Union`, etc.) — unlike external Parquet files where types are inferred.
 
-For large exports, bound row-group and shard file sizes:
+For large exports, split the output into byte-bounded shards (`part-00000.parquet`, `part-00001.parquet`, ...):
 
 ```python
-chain.to_parquet("output/results.parquet", max_row_group_bytes=64 * 1024 * 1024)
-chain.to_parquet("output/shards/", max_shard_bytes=256 * 1024 * 1024)
+chain.to_parquet("s3://bucket/shards/", max_shard_bytes=256 * 1024 * 1024)
 ```
 
-- `max_shard_bytes` treats `path` as a directory and writes `part-00000.parquet`, `part-00001.parquet`, ... (cannot be combined with `partition_cols`).
-- `max_row_group_bytes` defaults to `min(32 MiB, max_shard_bytes)` when `max_shard_bytes` is set.
+You can also cap row-group memory with `max_row_group_bytes` (defaults to `min(32 MiB, max_shard_bytes)` when sharding). `max_shard_bytes` cannot be combined with `partition_cols`.
 
 ### Lance tables
 
