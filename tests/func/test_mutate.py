@@ -223,6 +223,28 @@ def test_mutate_with_window_functions(test_session):
     assert len(all_dogs) == 2
 
 
+@pytest.mark.parametrize(
+    "format, field, data",
+    [
+        ("json", "xY", '[{"xY": 0}, {"xY": 7}]'),
+        ("json", "x_y", '[{"x_y": 0}, {"x_y": 7}]'),
+        ("json", "item.xY", '[{"item": {"xY": 0}}, {"item": {"xY": 7}}]'),
+        ("jsonl", "xY", '{"xY": 0}\n{"xY": 7}\n'),
+    ],
+)
+def test_mutate_preserves_json_field_names_and_values(
+    tmp_dir, test_session, format, field, data
+):
+    path = tmp_dir / f"input.{format}"
+    path.write_text(data)
+    chain = dc.read_json(path, format=format, session=test_session)
+    source = f"{format}.{field}"
+
+    result = chain.mutate(out=dc.C(source)).order_by("out").to_pandas(flatten=True)
+
+    assert result.to_dict("list") == {source: [0, 7], "out": [0, 7]}
+
+
 def test_mutate_keeps_nested_column_on_rename(test_session):
     files = _create_test_files([("1.flac", 0), ("2.flac", 0), ("3.flac", 0)])
 
