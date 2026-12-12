@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
 from functools import wraps
 from types import GeneratorType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeVar, cast
 from uuid import uuid4
 
 import attrs
@@ -76,6 +76,7 @@ from datachain.progress import (
     tqdm,
 )
 from datachain.project import Project
+from datachain.query.merge_validate import MergeValidation
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
 from datachain.query.sql_filter import plain_column
@@ -2234,15 +2235,6 @@ def _as_nullable_scalar(column: Any) -> Any:
 
 
 @frozen
-class MergeValidation:
-    mode: str
-    left_keys: tuple[ColumnElement, ...]
-    right_keys: tuple[ColumnElement, ...]
-    on: Any
-    right_on: Any
-
-
-@frozen
 class SQLJoin(Step):
     catalog: "Catalog"
     query1: "DatasetQuery"
@@ -2404,93 +2396,6 @@ class SQLJoin(Step):
             mapped.append(col if target == col.name else col.label(target))
         return mapped
 
-    def _validate_key_sides(self) -> None:
-        assert self.validation is not None
-        left_name, right_name = self.query1.table.name, self.query2.table.name
-        for keys, expected, side in (
-            (self.validation.left_keys, left_name, "left"),
-            (self.validation.right_keys, right_name, "right"),
-        ):
-            for key in keys:
-                for el in sa.sql.visitors.iterate(key):
-                    if (
-                        isinstance(el, ColumnClause)
-                        and isinstance(el.table, TableClause)
-                        and el.table.name != expected
-                    ):
-                        from datachain.lib.dc.utils import DatasetMergeError
-
-                        raise DatasetMergeError(
-                            self.validation.on,
-                            self.validation.right_on,
-                            f"Validated merge {side} key cannot reference the "
-                            "opposite dataset",
-                        )
-
-    def _check_unique(
-        self,
-        source: sa.Subquery,
-        keys: tuple[ColumnElement, ...],
-        side: Literal["left", "right"],
-    ) -> None:
-        assert self.validation is not None
-        q1, q2 = (source, None) if side == "left" else (None, source)
-        bound_keys = [self.bind_and_validate_expression(k, q1, q2) for k in keys]
-        scalar_keys: list[ColumnElement] = []
-        for k in bound_keys:
-            if isinstance(k, sa.sql.elements.Tuple):
-                scalar_keys.extend(k.clauses)
-            else:
-                scalar_keys.append(k)
-        key_subq = (
-            sa.select(*(k.label(f"_k{i}") for i, k in enumerate(scalar_keys)))
-            .select_from(source)
-            .subquery()
-        )
-        key_cols = list(key_subq.c)
-        dup_query = (
-            sa.select(*key_cols)
-            .select_from(key_subq)
-            .where(sa.and_(*(c.is_not(None) for c in key_cols)))
-            .group_by(*key_cols)
-            .having(sa.func.count() > 1)
-            .limit(1)
-        )
-        with safe_closing(self.catalog.warehouse.db.execute(dup_query)) as rows:
-            if (dup_row := next(iter(rows), None)) is not None:
-                from datachain.lib.dc.utils import DatasetMergeError
-
-                dup_key = dup_row[0] if len(dup_row) == 1 else tuple(dup_row)
-                raise DatasetMergeError(
-                    self.validation.on,
-                    self.validation.right_on,
-                    f"Merge keys are not unique in {side} dataset "
-                    f"(duplicate key: {dup_key!r}); "
-                    f"not a {self.validation.mode} merge",
-                )
-
-    def _prepare_sides(self, temp_tables: list[str]) -> tuple[sa.Subquery, sa.Subquery]:
-        v = self.validation
-        if v is not None:
-            self._validate_key_sides()
-        check_l = v is not None and v.mode in ("one_to_one", "one_to_many")
-        check_r = v is not None and v.mode in ("one_to_one", "many_to_one")
-        sides: list[tuple[Literal["left", "right"], DatasetQuery, tuple, bool]] = [
-            ("left", self.query1, self.left_tags, check_l),
-            ("right", self.query2, self.right_tags, check_r),
-        ]
-        # Fail fast: when only right is validated (m:1), check it before running left.
-        if check_r and not check_l:
-            sides.reverse()
-        prepared: dict[str, sa.Subquery] = {}
-        for side, dq, tags, check in sides:
-            q = self.get_query(dq, temp_tables, tags)
-            if v is not None and check:
-                keys = v.left_keys if side == "left" else v.right_keys
-                self._check_unique(q, keys, side)
-            prepared[side] = q
-        return prepared["left"], prepared["right"]
-
     def apply(
         self,
         query_generator: QueryGenerator,
@@ -2498,7 +2403,11 @@ class SQLJoin(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1, q2 = self._prepare_sides(temp_tables)
+        if self.validation is not None:
+            q1, q2 = self.validation.prepare_sides(self, temp_tables)
+        else:
+            q1 = self.get_query(self.query1, temp_tables, self.left_tags)
+            q2 = self.get_query(self.query2, temp_tables, self.right_tags)
 
         q1_columns = _drop_system_columns(q1.c)
         right_columns = _drop_system_columns(q2.c)
