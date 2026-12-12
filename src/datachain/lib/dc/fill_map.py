@@ -1,18 +1,22 @@
 import inspect
 import itertools
 import math
-from collections.abc import Callable, Iterable, Iterator
 from types import UnionType
 from typing import TYPE_CHECKING, Annotated, Any, TypeVar, Union, get_args, get_origin
 
-from datachain.func.conditional import _coalesce_literal, ifelse
+from datachain.func.conditional import (
+    _coalesce_literal,
+    _is_missing_float,
+    ifelse,
+    isnone,
+)
 from datachain.func.func import Func
 from datachain.lib.data_model import unwrap_optional
-from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.signal_schema import SignalResolvingError
 from datachain.lib.udf import BoundSpec, Mapper, UDFBase, _MultiSignalMapper
 from datachain.lib.udf_signature import UdfSignature, _resolve_annotation
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
+from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
 
 if TYPE_CHECKING:
     from .datachain import DataChain
@@ -27,53 +31,8 @@ _FILLNA_ALLOWED: dict[type, tuple[type, ...]] = {
 }
 
 
-class _FillMapper(_MultiSignalMapper):
-    """Single-pass conditional Mapper powering `DataChain.fill_map()`.
-
-    Prefetch is disabled so skipped rows never download `File` inputs.
-    """
-
-    _prefetch: int = 0
-    _prefetch_bytes: int | None = None
-
-    def _configure_prefetch(self, settings: Any) -> None:
-        pass
-
-    def __init__(
-        self,
-        signal_map: dict[str, Callable | UDFBase],
-        *,
-        prev: dict[str, str],
-        mask: str | None = None,
-        bound_columns: dict[str, list[str]] | None = None,
-    ):
-        self._prev = prev
-        self._mask = mask
-        super().__init__(
-            signal_map,
-            bound_columns=bound_columns,
-            method_name="fill_map",
-        )
-        for col in ([mask] if mask else []) + list(prev.values()):
-            if col not in self.combined_params:
-                self.combined_params.append(col)
-
-    def _run_entry(
-        self, name: str, row_by_name: dict[str, Any], results: dict[str, Any]
-    ) -> Any:
-        old = row_by_name[self._prev[name]] if name in self._prev else None
-        run = bool(row_by_name[self._mask]) if self._mask else old is None
-        return super()._run_entry(name, row_by_name, results) if run else old
-
-    def _routing(self) -> str:
-        return repr(
-            (
-                list(self._signal_map),
-                sorted((k, tuple(v)) for k, v in self._bound_columns.items()),
-                sorted(self._prev.items()),
-                self._mask,
-            )
-        )
+def _is_collection_type(tp: Any) -> bool:
+    return tp in (list, dict) or get_origin(tp) in (list, dict)
 
 
 def _normalize_type(tp: Any) -> Any:
@@ -88,9 +47,7 @@ def _normalize_type(tp: Any) -> Any:
     return (origin, tuple(_normalize_type(a) for a in get_args(tp)))
 
 
-def _fresh_names(
-    chain: "DataChain", prefix: str, reserved: Iterable[str] = ()
-) -> Iterator[str]:
+def _fresh_mask_name(chain: "DataChain", reserved: set[str]) -> str:
     used = {
         s.lower()
         for s in (
@@ -100,32 +57,17 @@ def _fresh_names(
             *chain._setup,
         )
     }
-    return (n for i in itertools.count() if (n := f"{prefix}_{i}").lower() not in used)
+    return next(
+        n for i in itertools.count() if (n := f"_dc_fill_{i}").lower() not in used
+    )
 
 
-def _fill_output_type(
-    chain: "DataChain", name: str, anno: Any, *, has_where: bool
-) -> Any:
-    existing = chain.signals_schema.values
-    if name not in existing:
-        base = (
-            anno
-            if anno is not inspect.Signature.empty
-            else UdfSignature.DEFAULT_RETURN_TYPE
-        )
-        return base | None if has_where and not unwrap_optional(base)[1] else base
-
-    existing_type = existing[name]
-    existing_inner, existing_opt = unwrap_optional(existing_type)
-    if anno is inspect.Signature.empty or anno is Any:
-        return existing_type
-    udf_inner, udf_opt = unwrap_optional(anno)
-    if _normalize_type(existing_inner) != _normalize_type(udf_inner):
-        raise DataChainParamsError(
-            f"fill_map() target {name!r} has type {existing_type}, "
-            f"incompatible with callable return type {anno}"
-        )
-    return SignalSchema._optionalize(existing_inner, existing_opt or udf_opt)
+def _entry_return_annotation(chain: "DataChain", v: Any) -> Any:
+    fn = chain._bind_udf_settings(v, Mapper) if isinstance(v, BoundSpec) else v
+    sig_target = fn.process if isinstance(fn, UDFBase) else fn
+    return _resolve_annotation(
+        inspect.signature(sig_target).return_annotation, sig_target
+    )
 
 
 def _validate_entries(signal_map: dict[str, Any]) -> None:
@@ -160,37 +102,35 @@ def _validate_entries(signal_map: dict[str, Any]) -> None:
                 )
 
 
-def _prepare_entries(
-    chain: "DataChain", signal_map: dict[str, Any]
-) -> tuple[
-    dict[str, Callable | UDFBase],
-    dict[str, list[str]],
-    dict[str, Any],
-    dict[str, dict[str, Any]],
-]:
-    _validate_entries(signal_map)
-    bound_cols = {
-        k: v.input_columns() for k, v in signal_map.items() if isinstance(v, BoundSpec)
-    }
-    bound = {k: chain._bind_udf_settings(v, Mapper) for k, v in signal_map.items()}
-    annos: dict[str, Any] = {}
-    entry_params: dict[str, dict[str, Any]] = {}
-    for name, fn in bound.items():
-        sig_target = fn.process if isinstance(fn, UDFBase) else fn
-        sig = inspect.signature(sig_target)
-        annos[name] = _resolve_annotation(sig.return_annotation, sig_target)
-        if name in bound_cols:
-            entry_params[name] = dict.fromkeys(bound_cols[name], Any)
-        else:
-            entry_params[name] = {
-                p.name: (
-                    Any
-                    if p.annotation is inspect.Parameter.empty
-                    else _resolve_annotation(p.annotation, sig_target)
-                )
-                for p in sig.parameters.values()
-            }
-    return bound, bound_cols, annos, entry_params
+def _fill_output_type(chain: "DataChain", name: str, anno: Any) -> Any:
+    existing = chain.signals_schema.values
+    if name not in existing:
+        base = (
+            anno
+            if anno is not inspect.Signature.empty
+            else UdfSignature.DEFAULT_RETURN_TYPE
+        )
+        base_inner, base_opt = unwrap_optional(base)
+        if _is_collection_type(base_inner):
+            return base_inner
+        return base if base_opt else (base | None)
+
+    existing_type = existing[name]
+    existing_inner, existing_opt = unwrap_optional(existing_type)
+    if anno is inspect.Signature.empty or anno is Any:
+        return existing_type
+    udf_inner, udf_opt = unwrap_optional(anno)
+    if _normalize_type(existing_inner) != _normalize_type(udf_inner):
+        raise DataChainParamsError(
+            f"fill_map() target {name!r} has type {existing_type}, "
+            f"incompatible with callable return type {anno}"
+        )
+    if udf_opt and not existing_opt:
+        raise DataChainParamsError(
+            f"fill_map() target {name!r} is non-optional ({existing_type}), "
+            f"incompatible with optional return type {anno}"
+        )
+    return existing_type
 
 
 def fill_map_chain(
@@ -220,53 +160,79 @@ def fill_map_chain(
                 f"Invalid target signal name for fill_map(): {name!r}"
             )
     chain._check_delta_key_mutation("fill_map()", dict.fromkeys(signal_map, None))
+    _validate_entries(signal_map)
 
     existing = chain.signals_schema.values
-    if where is None and all(name not in existing for name in signal_map):
-        _validate_entries(signal_map)
-        return chain._map(None, None, None, signal_map)
+    existing_targets = [n for n in signal_map if n in existing]
+    new_targets = [n for n in signal_map if n not in existing]
 
-    bound, bound_cols, annos, entry_params = _prepare_entries(chain, signal_map)
+    if where is None:
+        if not existing_targets:
+            return chain._map(None, None, None, signal_map)
+        if new_targets:
+            raise DataChainParamsError(
+                "fill_map() without 'where' cannot mix existing and new signals; "
+                "pass where=... or split into separate calls"
+            )
+        if len(existing_targets) > 1:
+            raise DataChainParamsError(
+                "fill_map() without 'where' only supports one existing signal at a "
+                "time; chain .fill_map(a=...).fill_map(b=...) or pass where=..."
+            )
+        target = existing_targets[0]
+        inner, is_opt = unwrap_optional(existing[target])
+        if _is_collection_type(inner):
+            raise DataChainParamsError(
+                f"fill_map() without 'where' is not supported for collection column "
+                f"{target!r}; pass where=..."
+            )
+        if not is_opt and inner is not float:
+            raise DataChainParamsError(
+                f"fill_map() without 'where' requires an optional (or float) column, "
+                f"got {existing[target]} for {target!r}; pass where=..."
+            )
+        mask_expr: Func = (
+            _is_missing_float(target) if inner is float else isnone(target)
+        )
+    else:
+        mask_expr = ifelse(where, True, False)
+
     output_dict = {
-        name: _fill_output_type(chain, name, annos[name], has_where=where is not None)
-        for name in signal_map
+        name: _fill_output_type(chain, name, _entry_return_annotation(chain, fn))
+        for name, fn in signal_map.items()
     }
-    sibling_new = {k: v for k, v in output_dict.items() if k not in existing}
-    input_schema = (
-        chain.signals_schema | SignalSchema(sibling_new)
-        if sibling_new
-        else chain.signals_schema
-    )
-    for input_types in entry_params.values():
-        input_schema.slice(input_types, chain._setup)
 
-    names = _fresh_names(chain, "_dc_fill", reserved=signal_map)
-    prev = {name: next(names) for name in signal_map if name in existing}
-    mask = next(names) if where is not None else None
-    mutations: dict[str, Any] = {col: Column(name) for name, col in prev.items()}
-    if mask is not None:
-        assert where is not None
-        mutations[mask] = ifelse(where, True, False)
+    mask_col = _fresh_mask_name(chain, set(signal_map))
+    masked = chain._mutate("fill_map()", **{mask_col: mask_expr})
 
-    fill_mapper = _FillMapper(bound, prev=prev, mask=mask, bound_columns=bound_cols)
-    updated = chain._mutate("fill_map()", **mutations) if mutations else chain
-    udf_obj = updated._udf_to_obj(
-        Mapper,
-        fill_mapper,
-        params=fill_mapper.combined_params,
-        output=output_dict,
-        signal_map={},
-    )
-    updated = updated._add_udf(udf_obj)
-    final_order = [
-        *(k for k in existing if k != "sys"),
-        *(k for k in signal_map if k not in existing),
-    ]
-    return updated.select(*final_order)
+    if len(signal_map) == 1:
+        fn = next(iter(signal_map.values()))
+        udf_obj = masked._udf_to_obj(
+            Mapper, fn, params=None, output=output_dict, signal_map={}
+        )
+    else:
+        bound_cols = {
+            k: v.input_columns()
+            for k, v in signal_map.items()
+            if isinstance(v, BoundSpec)
+        }
+        bound = {k: masked._bind_udf_settings(v, Mapper) for k, v in signal_map.items()}
+        multi = _MultiSignalMapper(
+            bound, bound_columns=bound_cols, method_name="fill_map"
+        )
+        udf_obj = masked._udf_to_obj(
+            Mapper,
+            multi,
+            params=multi.combined_params,
+            output=output_dict,
+            signal_map={},
+        )
+
+    return masked._add_udf(udf_obj, mask_col=mask_col)
 
 
 def fillna_chain(chain: "T", value: Any = None, /, **col_defaults: Any) -> "T":
-    """Replace `None` values in scalar columns of `chain` with constant defaults."""
+    """Replace missing values in scalar columns of `chain` with constant defaults."""
     if value is None and not col_defaults:
         raise DataChainParamsError(
             "fillna() requires a default value or at least one column=default pair"
@@ -285,7 +251,11 @@ def fillna_chain(chain: "T", value: Any = None, /, **col_defaults: Any) -> "T":
         {
             c: value
             for c, t in schema.items()
-            if c != "sys" and unwrap_optional(t) == (type(value), True)
+            if c != "sys"
+            and (
+                unwrap_optional(t) == (type(value), True)
+                or (type(value) is float and unwrap_optional(t)[0] is float)
+            )
         }
         if value is not None
         else {}
@@ -324,7 +294,7 @@ def fillna_chain(chain: "T", value: Any = None, /, **col_defaults: Any) -> "T":
         coerced = inner(default)
         if isinstance(coerced, float) and math.isnan(coerced):
             raise ValueError(f"fillna() default for column {col!r} cannot be NaN")
-        if is_opt:
+        if is_opt or inner is float:
             mutations[col] = _coalesce_literal(col, coerced, inner)
 
     return chain._mutate("fillna()", **mutations) if mutations else chain

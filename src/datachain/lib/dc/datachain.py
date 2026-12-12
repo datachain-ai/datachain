@@ -1272,16 +1272,29 @@ class DataChain:
             raise DataChainParamsError("batch_map() batch must be a positive integer")
         return self._map(func, params, output, signal_map, batch=batch)
 
-    def _add_udf(self, udf_obj: Mapper, batch: int | None = None) -> "Self":
+    def _add_udf(
+        self,
+        udf_obj: Mapper,
+        batch: int | None = None,
+        mask_col: str | None = None,
+    ) -> "Self":
         sys_schema = SignalSchema({"sys": Sys})
+        base_schema = (
+            SignalSchema(
+                {k: v for k, v in self.signals_schema.values.items() if k != mask_col}
+            )
+            if mask_col is not None
+            else self.signals_schema
+        )
         return self._evolve(
             query=self._query.add_signals(
                 udf_obj.to_udf_wrapper(
                     self._settings.batch_size, batch=batch, settings=self._settings
                 ),
+                mask_col=mask_col,
                 **self._settings.to_dict(),
             ),
-            signal_schema=sys_schema | self.signals_schema | udf_obj.output,
+            signal_schema=sys_schema | base_schema | udf_obj.output,
         )
 
     def fill_map(
@@ -1296,8 +1309,10 @@ class DataChain:
         avoiding redundant compute/LLM calls. For constant scalar defaults, use
         the vectorized `fillna()` instead.
 
-        - `where=None`: runs where the target column is `None` (or all rows if new).
-        - `where=<expr>`: runs where `True`; else keeps value (or `None` if new).
+        - `where=None`: fills `None` (and `NaN` for `float`) in one existing
+          column, or runs on all rows for new columns.
+        - `where=<expr>`: runs where `True`; else keeps value (or `None` / empty
+          collection if new).
 
         Example:
             ```py
@@ -2127,12 +2142,11 @@ class DataChain:
         return self._mutate("mutate()", **kwargs)
 
     def fillna(self, value: Any = None, /, **col_defaults: Any) -> "Self":
-        """Replace `None` (not `NaN`) in scalar columns with constant defaults.
+        """Replace missing values (`None`, or `NaN` for `float`) with constant defaults.
 
         Vectorized over `bool`, `int`, `float`, and `str` columns. Pass
-        per-column defaults, a positional default for all nullable columns of
-        matching type, or both. For computed defaults or complex types, use
-        `fill_map()`.
+        per-column defaults, a positional default for all matching columns, or
+        both. For computed defaults or complex types, use `fill_map()`.
 
         Example:
             ```py

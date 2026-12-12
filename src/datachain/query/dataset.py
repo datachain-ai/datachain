@@ -79,7 +79,7 @@ from datachain.query.session import Session
 from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
-from datachain.sql.types import SQLType, String
+from datachain.sql.types import JSON, Array, SQLType, String
 from datachain.utils import (
     determine_processes,
     determine_workers,
@@ -572,6 +572,7 @@ class UDFStep(Step, ABC):
     workers: bool | int = False
     min_task_size: int | None = None
     batch_size: int | None = None
+    mask_col: str | None = attrs.field(default=None, kw_only=True)
 
     @property
     def is_single_partition_aggregator(self) -> bool:
@@ -586,22 +587,32 @@ class UDFStep(Step, ABC):
             str(self.is_generator).encode(),
             UDF_OUTPUT_FORMAT,
         ]
+        if self.mask_col is not None:
+            parts.append(b"\x00mask:")
+            parts.append(self.mask_col.encode())
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
     def used_columns(self) -> set[str] | None:
-        return _expr_columns(
-            (
-                *self.udf.inner.read_columns(),
-                *ensure_sequence(self.partition_by or ()),
-            )
-        )
+        cols: list[Any] = [
+            *self.udf.inner.read_columns(),
+            *ensure_sequence(self.partition_by or ()),
+        ]
+        if self.mask_col is not None:
+            cols.append(self.mask_col)
+        return _expr_columns(cols)
 
     @abstractmethod
     def create_output_table(self, name: str) -> "Table":
         """Method that creates a table where temp udf results will be saved"""
 
-    def get_input_query(self, input_table_name: str, original_query: Select) -> Select:
+    def get_input_query(
+        self,
+        input_table_name: str,
+        original_query: Select,
+        *,
+        apply_mask: bool = False,
+    ) -> Select:
         """Get a select query for UDF input."""
         # Table was created from original_query by create_pre_udf_table,
         # so they should have the same columns. However, get_table() reflects
@@ -642,7 +653,17 @@ class UDFStep(Step, ABC):
                     f"Unexpected column '{table_col.name}' in input table"
                 )
 
-        return sqlalchemy.select(*select_columns).select_from(table)
+        res = sqlalchemy.select(*select_columns).select_from(table)
+        if apply_mask and self.mask_col is not None:
+            res = res.where(table.c[self.mask_col] == True)  # noqa: E712
+        return res
+
+    def _count_input_rows(self, input_table: "Table", query: Select) -> int:
+        if self.mask_col is not None:
+            return self.warehouse.query_count(
+                self.get_input_query(input_table.name, query, apply_mask=True)
+            )
+        return self.warehouse.table_rows_count(input_table)
 
     @abstractmethod
     def create_result_query(
@@ -1254,7 +1275,7 @@ class UDFStep(Step, ABC):
         input_table = self.get_or_create_input_table(query, hash_input, job)
 
         # Log checkpoint event with row counts
-        rows_input = self.warehouse.table_rows_count(input_table)
+        rows_input = self._count_input_rows(input_table, query)
         output_rows_reused = self.warehouse.table_rows_count(output_table)
         self._log_event(
             job,
@@ -1364,7 +1385,7 @@ class UDFStep(Step, ABC):
         if self.partition_by is not None:
             input_query = query
         else:
-            input_query = self.get_input_query(input_table.name, query)
+            input_query = self.get_input_query(input_table.name, query, apply_mask=True)
 
         self.populate_udf_output_table(partial_output_table, input_query, parts=parts)
 
@@ -1375,7 +1396,11 @@ class UDFStep(Step, ABC):
         )
 
         if checkpoints_enabled and job:
-            rows_input = self.warehouse.table_rows_count(input_table)
+            rows_input = (
+                self.warehouse.query_count(input_query)
+                if self.mask_col is not None
+                else self.warehouse.table_rows_count(input_table)
+            )
             self._finish_checkpoint(
                 job,
                 partial_checkpoint,
@@ -1507,7 +1532,7 @@ class UDFStep(Step, ABC):
         else:
             processed = sa.select(partial_table.c.sys__id)
 
-        input_query = self.get_input_query(input_table.name, query)
+        input_query = self.get_input_query(input_table.name, query, apply_mask=True)
 
         # For aggregators with partition_by, use `query` which already has
         # partition columns joined (from _prepare_partition_query).
@@ -1523,7 +1548,11 @@ class UDFStep(Step, ABC):
 
                 # Count rows before populating with new rows
                 output_rows_reused = self.warehouse.table_rows_count(partial_table)
-                rows_input = self.warehouse.table_rows_count(input_table)
+                rows_input = (
+                    self.warehouse.query_count(unprocessed_input)
+                    if self.mask_col is not None
+                    else self.warehouse.table_rows_count(input_table)
+                )
                 rows_to_process = self.warehouse.query_count(unprocessed_query)
                 rows_reused = rows_input - rows_to_process  # input rows reused
 
@@ -1643,6 +1672,7 @@ class UDFSignal(UDFStep):
     workers: bool | int = False
     min_task_size: int | None = None
     batch_size: int | None = None
+    mask_col: str | None = attrs.field(default=None, kw_only=True)
 
     @property
     def _step_type(self) -> CheckpointStepType:
@@ -1668,6 +1698,16 @@ class UDFSignal(UDFStep):
 
         original_names = {c.name for c in original_cols}
         new_names = {c.name for c in cols}
+
+        if self.mask_col is not None:
+            return self._create_masked_result_query(
+                subq,
+                udf_table,
+                original_cols,
+                original_names,
+                signal_cols,
+                signal_name_cols,
+            )
 
         overlap = original_names & new_names
         if overlap:
@@ -1717,6 +1757,74 @@ class UDFSignal(UDFStep):
             return res
 
         return q, [*original_cols, *cols]
+
+    def _create_masked_result_query(
+        self,
+        subq,
+        udf_table,
+        original_cols,
+        original_names: set[str],
+        signal_cols,
+        signal_name_cols: dict[str, Any],
+    ) -> tuple[QueryGeneratorFunc, list["sqlalchemy.Column"]]:
+        assert self.mask_col is not None
+        mask_cond = subq.c[self.mask_col] == True  # noqa: E712
+        dialect = self.warehouse.db.dialect
+        col_exprs: dict[str, Any] = {}
+        result_cols: list[Any] = []
+
+        for c in original_cols:
+            if c.name == self.mask_col:
+                continue
+            if c.name in signal_name_cols:
+                expr = sqlalchemy.type_coerce(
+                    sqlalchemy.case(
+                        (mask_cond, signal_name_cols[c.name]),
+                        else_=c,
+                    ),
+                    c.type,
+                ).label(c.name)
+                col_exprs[c.name] = expr
+                result_cols.append(expr)
+            else:
+                result_cols.append(c)
+
+        for c in signal_cols:
+            if c.name in original_names:
+                continue
+            if isinstance(c.type, (Array, JSON)) and not getattr(
+                c.type, "dc_nullable", False
+            ):
+                expr = sqlalchemy.type_coerce(
+                    sqlalchemy.case(
+                        (mask_cond, c),
+                        else_=c.type.db_default_value(dialect),
+                    ),
+                    c.type,
+                ).label(c.name)
+            else:
+                expr = _as_nullable_scalar(c)
+            col_exprs[c.name] = expr
+            result_cols.append(expr)
+
+        def q_masked(*columns):
+            selected = [
+                col_exprs.get(c.name, c)
+                for c in columns
+                if c.name not in partition_col_names
+            ]
+            needs_join = any(c.name in signal_name_cols for c in columns)
+            res = sqlalchemy.select(*selected).select_from(
+                subq.outerjoin(udf_table, udf_table.c.sys__id == subq.c.sys__id)
+                if needs_join
+                else subq
+            )
+            if needs_join or self.partition_by is not None:
+                subquery = res.subquery()
+                res = sqlalchemy.select(*subquery.c).select_from(subquery)
+            return res
+
+        return q_masked, result_cols
 
 
 @frozen
@@ -3208,6 +3316,7 @@ class DatasetQuery:
         self,
         udf: "UDFAdapter",
         partition_by: PartitionByType | None = None,
+        mask_col: str | None = None,
         # Parameters from Settings
         cache: bool = False,
         parallel: int | None = None,
@@ -3240,6 +3349,7 @@ class DatasetQuery:
                 udf,
                 self.session,
                 partition_by=partition_by,
+                mask_col=mask_col,
                 parallel=parallel,
                 workers=workers,
                 min_task_size=min_task_size,

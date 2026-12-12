@@ -1117,35 +1117,28 @@ class _MultiSignalMapper(Mapper):
                 fn.params = SignalSchema(fn_param_types)
                 fn.output = SignalSchema({name: output_values[name]})
 
-    def _run_entry(
-        self, name: str, row_by_name: dict[str, Any], results: dict[str, Any]
-    ) -> Any:
-        params = self._per_func_params[name]
-        kw = {p: (results[p] if p in results else row_by_name[p]) for p in params}
-        if self.is_input_batched:
-            assert self.params is not None
-            kw = {
-                p: list(value)
-                if p in results or p not in self.params.setup_func
-                else value
-                for p, value in kw.items()
-            }
-        result = self._callers[name](**kw)
-        if self.is_input_batched:
-            return _batch_results(
-                result, self._batch_length, f"batch_map() entry {name!r}"
-            )
-        return result
-
     def process(self, *args):
         row_by_name = dict(zip(self.combined_params, args, strict=True))
         results: dict[str, Any] = {}
         for name in self._exec_order:
-            results[name] = self._run_entry(name, row_by_name, results)
+            params = self._per_func_params[name]
+            kw = {p: (results[p] if p in results else row_by_name[p]) for p in params}
+            if self.is_input_batched:
+                assert self.params is not None
+                kw = {
+                    p: list(value)
+                    if p in results or p not in self.params.setup_func
+                    else value
+                    for p, value in kw.items()
+                }
+            result = self._callers[name](**kw)
+            if self.is_input_batched:
+                result = _batch_results(
+                    result, self._batch_length, f"batch_map() entry {name!r}"
+                )
+            results[name] = result
         if self.is_input_batched:
             return list(zip(*(results[name] for name in self._signal_map), strict=True))
-        if len(self._signal_map) == 1:
-            return results[next(iter(self._signal_map))]
         # Output order follows the user's declared kwarg order, not exec order.
         return tuple(results[name] for name in self._signal_map)
 
@@ -1166,9 +1159,6 @@ class _MultiSignalMapper(Mapper):
         # The base property reads self._func, which is unset here.
         return ", ".join(self._signal_map)
 
-    def _routing(self) -> str:
-        return repr(sorted((k, tuple(v)) for k, v in self._bound_columns.items()))
-
     def hash(self, include_body: bool = True) -> str:
         # cache key must vary with the wrapped functions; the base
         # implementation would hash this class's process method, which is
@@ -1182,7 +1172,13 @@ class _MultiSignalMapper(Mapper):
         # _bound_columns carries the chain-column routing for BoundSpec entries;
         # the bound closures don't encode it in their bytecode, so we mix it in
         # here to keep different routings distinct.
-        parts.append(hashlib.sha256(self._routing().encode()).hexdigest())
+        routing = repr(
+            (
+                list(self._signal_map),
+                sorted((k, tuple(v)) for k, v in self._bound_columns.items()),
+            )
+        )
+        parts.append(hashlib.sha256(routing.encode()).hexdigest())
         parts.append(self.params.hash() if self.params else "")
         parts.append(self.output.hash())
         return hashlib.sha256(b"".join([bytes.fromhex(p) for p in parts])).hexdigest()
