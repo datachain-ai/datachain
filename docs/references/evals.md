@@ -1,18 +1,17 @@
 # Evals
 
-Deterministic [`datachain.checks`](checks.md) catch leaks, bad sensor rates,
-and schema mismatches—but verifying whether an answer followed instructions, an
-agent trace broke policy, or a video episode completed its task requires
-judgment. `datachain.evals` provides an LLM judge (`evals.judge()`) built for
-reliable evaluation at scale, plus structured result types (`Score`, `Outcome`,
-`Issue`).
+[`datachain.checks`](checks.md) catches rule-based issues like leaked keys or
+bad sensor rates. Checking whether an answer followed instructions, a trace
+broke policy, or a robot video finished its task takes judgment—that is what
+`evals.judge()` is for.
 
-Unlike wiring raw [`datachain.llm`](llm.md) calls by hand, `evals.judge()`
-keeps eval metrics honest: runtime or missing-input errors go to `Score.error`
-(never `0.0` or `passed=False`), ambiguous inputs can return
-`verdict="abstain"` (`allow_abstain=True`), long traces are truncated or split
-with `Windowed(...)` without losing `context=`, and every `Score` records
-`source`, `config_hash`, `input_hash`, `rationale`, and `usage`.
+Compared to calling an LLM directly, `evals.judge()` keeps your eval results
+trustworthy:
+
+- Errors go into `Score.error`, never `0.0` or `False`.
+- Unclear rows can return `verdict="abstain"` instead of guessing.
+- Long inputs stay within limits without losing your `context=`.
+- Every `Score` saves the model, hashes, rationale, and token usage.
 
 ```python
 import datachain as dc

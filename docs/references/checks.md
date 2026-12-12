@@ -1,22 +1,16 @@
 # Checks
 
-LLM calls are slow and expensive, and many routine checks—leaked secrets,
-benchmark canaries, sensor rates, dataset compatibility—don't need a model.
-`datachain.checks` runs fast, deterministic checks in parallel
-(`.settings(parallel=True)` or distributed `workers=N`) with zero tokens—and
-once saved, filtering and aggregating results runs at database speed across
-millions of records.
+LLM calls are slow and pricey. Many everyday checks—leaked secrets, benchmark
+canaries, sensor rates, dataset specs—don't need a model at all.
 
-Use checks to **complement** LLMs and agents: run a cheap check first to filter
-out bad, leaked, or incompatible rows before paying for an expensive LLM call,
-or pair deterministic pass/fail signals with [`datachain.evals`](evals.md) and
-[`datachain.llm`](llm.md) in the same chain.
+`datachain.checks` runs fast, rule-based checks in parallel with zero tokens,
+and filtering saved results runs at database speed across millions of rows. Run
+a cheap check first to drop bad rows before calling an LLM, or combine checks
+with [`datachain.evals`](evals.md) and [`datachain.llm`](llm.md).
 
-Pass a check to `.map(name=checks.<check>(...))` to add a `Check` column with
-`passed: bool` and `findings: list[Finding]`. Each `Finding` pinpoints one
-issue: which `rule` triggered (e.g. `"openai"`, `"rate_out_of_tolerance"`), a
-short `detail` (`"[redacted]"` for secrets), and where it occurred (`offset`
-character position and `file`, when applicable).
+Pass a check to `.map()` to get a `Check` column with `passed` (`True`/`False`)
+and `findings`—a list of `Finding` items showing which `rule` matched, a short
+`detail` (`"[redacted]"` for secrets), and where (`offset`, `file`).
 
 ```python
 import datachain as dc
@@ -30,7 +24,7 @@ checked = (
 # [Check(passed=True, findings=[], ...),
 #  Check(passed=False, findings=[Finding(rule="openai", detail="[redacted]", offset=6)], ...)]
 
-# Filter at database speed, then spend LLM tokens only on clean rows:
+# Drop leaked rows at database speed, then send clean rows to an LLM judge:
 scored = (
     checked.filter(C("leak.passed"))
     .settings(llm="openai/gpt-4o-mini")
