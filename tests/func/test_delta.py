@@ -1677,6 +1677,7 @@ def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
                 ["gs://bucket-aa/", "gs://bucket-bb/"],
                 versions=versions,
                 update=True,
+                anon=True,
                 delta=True,
                 delta_unsafe=True,
                 session=test_session,
@@ -1716,6 +1717,7 @@ def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
     dc.read_storage(
         ["gs://bucket-aa/", "gs://bucket-bb/"],
         versions=versions,
+        anon=True,
         session=test_session,
     ).select("file.path", "file.etag", "file.version").save(f"{ds_name}_no_src")
     with pytest.raises(DataChainParamsError, match="Delta keys must be present"):
@@ -1724,6 +1726,7 @@ def test_multi_bucket_gcs_delta_retains_unchanged_same_path(
                 ["gs://bucket-aa/", "gs://bucket-bb/"],
                 versions=versions,
                 update=True,
+                anon=True,
                 delta=True,
                 delta_unsafe=True,
                 session=test_session,
@@ -1779,14 +1782,30 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
             output={"file": File, "opt_file": File | None, "val": int},
             session=test_session,
         )
-        .select_except("file.location", "file.md5", "opt_file.location", "opt_file.md5")
+        .select_except(
+            "file.location",
+            "file.md5",
+            "file.is_deleted",
+            "opt_file.location",
+            "opt_file.md5",
+            "opt_file.is_deleted",
+        )
         .save("old_partial_ds")
     )
     _make_stored_legacy_file_partial(test_session, "old_partial_ds")
     old_partial = dc.read_dataset("old_partial_ds", session=test_session)
 
     new_partial = dc.read_values(
-        file=[File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2")],
+        file=[
+            File(
+                source="gs://b",
+                path="b.txt",
+                size=6,
+                etag="e2",
+                md5="m2",
+                is_deleted=True,
+            )
+        ],
         opt_file=[File(source="gs://b", path="o.txt", size=3, etag="eo", md5="mo")],
         val=[2],
         output={"file": File, "opt_file": File | None, "val": int},
@@ -1794,22 +1813,41 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
     ).select_except("file.location", "opt_file.location")
 
     for merged in (old_partial.union(new_partial), new_partial.union(old_partial)):
-        rows = merged.order_by("val").to_list("val", "file.md5", "opt_file.md5")
-        assert rows == [(1, "", None), (2, "m2", "mo")]
+        rows = merged.order_by("val").to_list(
+            "val",
+            "file.md5",
+            "file.is_deleted",
+            "opt_file.md5",
+            "opt_file.is_deleted",
+        )
+        assert rows == [(1, "", False, None, None), (2, "m2", True, "mo", False)]
 
-    # Explicit modern select_except("file.md5") must NOT silently widen in union().
+    # Explicit modern select_except("file.md5") or ("file.is_deleted") must NOT
+    # silently widen in union().
     modern_full = dc.read_values(
-        file=[File(source="gs://b", path="m.txt", size=1, etag="em", md5="mm")],
+        file=[
+            File(
+                source="gs://b",
+                path="m.txt",
+                size=0,
+                version="deleted:2",
+                etag="em",
+                md5="mm",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
         session=test_session,
     )
-    modern_no_md5 = modern_full.select_except("file.md5")
-    with pytest.raises(UnionSchemaMismatchError):
-        modern_no_md5.union(modern_full)
-    with pytest.raises(UnionSchemaMismatchError):
-        modern_full.union(modern_no_md5)
-    saved_no_md5 = modern_no_md5.save("modern_no_md5_ds")
-    with pytest.raises(UnionSchemaMismatchError):
-        dc.read_dataset(saved_no_md5.name, session=test_session).union(modern_full)
+    for dropped in ("file.md5", "file.is_deleted"):
+        modern_dropped = modern_full.select_except(dropped)
+        with pytest.raises(UnionSchemaMismatchError):
+            modern_dropped.union(modern_full)
+        with pytest.raises(UnionSchemaMismatchError):
+            modern_full.union(modern_dropped)
+        saved_dropped = modern_dropped.save(f"modern_no_{dropped.split('.')[1]}_ds")
+        with pytest.raises(UnionSchemaMismatchError):
+            dc.read_dataset(saved_dropped.name, session=test_session).union(modern_full)
 
     # Missing a non-added File column still fails union().
     missing_size = dc.read_values(
@@ -1834,7 +1872,7 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
         dc.read_dataset(
             src_name, delta=True, delta_on="file.path", session=test_session
         )
-        .select_except("file.location", "file.md5")
+        .select_except("file.location", "file.md5", "file.is_deleted")
         .save(res_name)
     )
     _make_stored_legacy_file_partial(test_session, res_name)
@@ -1863,9 +1901,11 @@ def test_union_and_delta_with_legacy_file_partial_select_except(test_session):
     )
     # Legacy src lacked file__md5: default compare skips reprocessing unchanged a.txt!
     assert processed == ["b.txt"]
-    assert updated.order_by("file.path").to_list("file.path", "file.md5") == [
-        ("a.txt", ""),
-        ("b.txt", "m2"),
+    assert updated.order_by("file.path").to_list(
+        "file.path", "file.md5", "file.is_deleted"
+    ) == [
+        ("a.txt", "", False),
+        ("b.txt", "m2", False),
     ]
 
 
@@ -1930,6 +1970,7 @@ def test_single_bucket_gcs_delta_allows_legacy_result_without_file_source(
             dc.read_storage(
                 "gs://single-bkt/",
                 update=True,
+                anon=True,
                 delta=True,
                 session=test_session,
             )
@@ -2029,8 +2070,10 @@ def _strip_file_md5_from_stored_dataset(
     table_name = catalog.warehouse.dataset_table_name(ds, ds.latest_version)
     db = catalog.warehouse.db
 
+    added_cols = set(File._ADDED_COLUMNS)
+    added_suffixes = tuple(f"__{c}" for c in added_cols)
     for col in [c.name for c in db.get_table(table_name).columns]:
-        if col.endswith("__md5"):
+        if col.endswith(added_suffixes):
             db.execute_str(f'ALTER TABLE "{table_name}" DROP COLUMN "{col}"')
 
     if table_name in db.metadata.tables:
@@ -2043,7 +2086,9 @@ def _strip_file_md5_from_stored_dataset(
         sa.select(dv_t.c.schema).where(dv_t.c.id == ver.id)
     ).fetchone()
     new_schema = {
-        k: v for k, v in json.loads(raw_schema).items() if not k.endswith("__md5")
+        k: v
+        for k, v in json.loads(raw_schema).items()
+        if not k.endswith(added_suffixes)
     }
     new_feature_schema = dict(ver.feature_schema)
     if "_custom_types" in new_feature_schema:
@@ -2052,11 +2097,13 @@ def _strip_file_md5_from_stored_dataset(
             if ct_name.startswith("File@"):
                 ct_copy = dict(ct_val)
                 ct_copy["fields"] = {
-                    k: v for k, v in ct_copy.get("fields", {}).items() if k != "md5"
+                    k: v
+                    for k, v in ct_copy.get("fields", {}).items()
+                    if k not in added_cols
                 }
                 if "hidden_fields" in ct_copy:
                     ct_copy["hidden_fields"] = [
-                        f for f in ct_copy["hidden_fields"] if f != "md5"
+                        f for f in ct_copy["hidden_fields"] if f not in added_cols
                     ]
                 if legacy_schema_v1:
                     cts[ct_name] = ct_copy["fields"]
@@ -2184,13 +2231,14 @@ def test_old_file_subclass_with_nullable_etag_reads_md5_default(test_session):
     _strip_file_md5_from_stored_dataset(test_session, "nullable_etag")
 
     chain = dc.read_dataset("nullable_etag", session=test_session)
-    assert [f.md5 for f in chain.to_values("file")] == [""]
+    assert [(f.md5, f.is_deleted) for f in chain.to_values("file")] == [("", False)]
 
 
-def test_union_with_saved_partial_file(test_session):
+@pytest.mark.parametrize("field", ["md5", "is_deleted"])
+def test_union_with_saved_partial_file(test_session, field):
     chain = dc.read_values(
         file=[File(source="s3://b", path="a")], session=test_session
-    ).select_except("file.md5")
+    ).select_except(f"file.{field}")
     assert chain.union(chain.save("partial")).count() == 2
 
 
@@ -2289,11 +2337,15 @@ def test_backward_compat_dataset_without_file_md5(
 
     old = dc.read_dataset(ds_name, session=test_session).order_by("file.path")
     assert old.to_values("file.md5") == ["", ""]
+    assert old.to_values("file.is_deleted") == [False, False]
     assert [f.md5 for f in old.to_values("file")] == ["", ""]
+    assert [f.is_deleted for f in old.to_values("file")] == [False, False]
     opts = old.to_values("opt_file")
-    assert opts[0] is not None and opts[0].md5 == ""
+    assert opts[0] is not None and opts[0].md5 == "" and opts[0].is_deleted is False
     assert opts[1] is None
+    assert old.to_values("opt_file.is_deleted") == [False, None]
     assert old.filter(C("file.md5") == "").count() == 2
+    assert old.filter(C("file.is_deleted") == False).count() == 2  # noqa: E712
     assert old.order_by("file.md5", "file.path").to_values("file.path") == [
         "a.txt",
         "hello.txt",
@@ -2419,6 +2471,7 @@ def test_backward_compat_dataset_without_file_md5(
     )
     lst_chain, _ = read_listing_dataset(lst_name, session=test_session)
     assert lst_chain.to_values("file.md5") == [""]
+    assert lst_chain.to_values("file.is_deleted") == [False]
 
     dataset = test_session.catalog.get_dataset(
         lst_name, namespace_name=ns, project_name=proj, versions=None

@@ -130,6 +130,7 @@ class _CheckedFile(AbstractBufferedFile):
 
 
 class Client(ABC):
+    _REQUIRE_VERSIONS = "_datachain_require_versions"
     MAX_THREADS = multiprocessing.cpu_count()
     FS_CLASS: ClassVar[type["AbstractFileSystem"]]
     PREFIX: ClassVar[str]
@@ -298,7 +299,9 @@ class Client(ABC):
     @property
     def fs(self) -> "AbstractFileSystem":
         if not self._fs:
-            self._fs = self.create_fs(**self.fs_kwargs)
+            kwargs = self.fs_kwargs.copy()
+            kwargs.pop(self._REQUIRE_VERSIONS, None)
+            self._fs = self.create_fs(**kwargs)
         return self._fs
 
     def url(
@@ -458,7 +461,17 @@ class Client(ABC):
         return not (key.startswith("/") or key.endswith("/"))
 
     def _is_version_aware(self) -> bool:
+        if self._fs is None and not hasattr(type(self), "FS_CLASS"):
+            return False
         return getattr(self.fs, "version_aware", False)
+
+    def _deleted_row(self, path: str, version: str, last_modified: datetime) -> tuple:
+        """A row for a deleted object: ``path`` was deleted at ``last_modified``."""
+        from datachain.lib.file import FileRow
+
+        return FileRow(
+            self.uri, path, 0, version, "", False, last_modified, is_deleted=True
+        )
 
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         if version_id:
@@ -509,6 +522,7 @@ class Client(ABC):
         progress_bar: tqdm,
         force: bool = False,
     ) -> None:
+        file._raise_if_deleted()
         if os.path.exists(dst):
             if force:
                 os.remove(dst)
@@ -541,6 +555,7 @@ class Client(ABC):
         fetches only the bytes asked for, for callers like pyarrow that read a
         few ranges.
         """
+        file._raise_if_deleted()
         if use_cache and (cache_path := self.cache.get_path(file)):
             return open(cache_path, mode="rb")
         assert not file.location
@@ -555,6 +570,7 @@ class Client(ABC):
         )
 
     def _open_checked(self, file: "File", fs_path: str, **open_kwargs: Any) -> BinaryIO:
+        file._raise_if_deleted()
         stream = self.fs.open(fs_path, **open_kwargs)
         try:
             self.check_unchanged(file, info=stream.details)
@@ -575,6 +591,7 @@ class Client(ABC):
         checks each response as ``check_unchanged`` checks the file. ``version``
         is one to read on from that the file wasn't listed at. None for a file to
         open with ``fs.open``."""
+        file._raise_if_deleted()
         file = file.model_copy()  # the caller's file can change while it is read
         if file.size <= 0 or cache_type not in _CHECKED_CACHES:
             return None
@@ -597,12 +614,14 @@ class Client(ABC):
         request whose response is checked as ``check_unchanged`` checks the file.
         None for a file to read with ``open_object``. The file must not change
         during the call, nor be in the cache."""
+        file._raise_if_deleted()
         checked = self.READS_CHECKED and not file.location and file.size > 0 and length
         if not checked:
             return None
         return sync(self.fs.loop, self._read_checked, file, length)
 
     async def _read_checked(self, file: "File", length: int) -> bytes | None:
+        file._raise_if_deleted()
         fetch = await self._checked_fetch(file, self._is_pinned(file))
         return fetch and await fetch(0, length if length > 0 else None)
 
@@ -806,6 +825,7 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._download, file, callback=callback))
 
     async def _download(self, file: "File", *, callback: "Callback" = None) -> None:
+        file._raise_if_deleted()
         async with self.cache._download_lock(file):
             if self.cache.contains(file):
                 # Already in cache, so there's nothing to do.
@@ -816,6 +836,7 @@ class Client(ABC):
         sync(get_loop(), functools.partial(self._put_in_cache, file, callback=callback))
 
     async def _put_in_cache(self, file: "File", *, callback: "Callback" = None) -> None:
+        file._raise_if_deleted()
         assert not file.location
         await self._check_unchanged(file)
         await self.cache.download(file, self, callback=callback)
@@ -903,6 +924,7 @@ class RangeListedClient(Client):
     # lists current objects only: no versions were asked for, or the storage
     # holds or lists none; None until a listing settles it
     _unversioned: bool | None = None
+    _versions_complete: bool = False
 
     def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
         return self._open_checked(
@@ -924,7 +946,16 @@ class RangeListedClient(Client):
     _fetch_default = _fetch_ranges
 
     async def _settle_versions(self, prefix: str) -> None:
-        """Sets ``_unversioned`` for a listing under ``prefix``, before its pages."""
+        """Sets ``_unversioned`` and ``_versions_complete`` for a listing under
+        ``prefix``, before its pages."""
+        if not self._is_version_aware():
+            if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
+                raise ValueError("versions='all' requires version_aware=True")
+            self._unversioned = True
+            self._versions_complete = False
+            return
+        self._unversioned = False
+        self._versions_complete = True
 
     async def _fetch_prefix(self, start_prefix: str, result_queue: ResultQueue) -> None:
         """Keys that start with ``start_prefix``, which needn't end a folder."""

@@ -1278,6 +1278,112 @@ def test_read_lance_hydrates_legacy_file_without_md5(tmp_dir, test_session, as_t
     assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
 
 
+@pytest.mark.parametrize("as_table", [False, True])
+@pytest.mark.parametrize("drop_fields", [("is_deleted",), ("md5", "is_deleted")])
+def test_read_lance_hydrates_legacy_file_without_is_deleted(
+    tmp_dir, test_session, as_table, drop_fields
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    chain = dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="a.txt",
+                size=5,
+                etag="e1",
+                md5="m1",
+                is_deleted=False,
+            ),
+            File(
+                source="gs://b",
+                path="b.txt",
+                size=6,
+                etag="e2",
+                md5="m2",
+                is_deleted=False,
+            ),
+        ],
+        opt_file=[
+            File(
+                source="gs://b",
+                path="opt.txt",
+                size=3,
+                etag="eo",
+                md5="mo",
+                is_deleted=False,
+            ),
+            None,
+        ],
+        output={"file": File, "opt_file": File | None},
+        session=test_session,
+    )
+    src = tmp_dir / "current_del.lance"
+    chain.to_lance(src, table=False)
+
+    raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
+    drop_set = set(drop_fields)
+    new_fields, new_cols = [], []
+    for f, col in zip(raw.schema, raw.columns, strict=True):
+        if pa.types.is_struct(f.type):
+            sub_fields = [sf for sf in f.type if sf.name not in drop_set]
+            sub_arrs = [col.combine_chunks().field(sf.name) for sf in sub_fields]
+            new_fields.append(pa.field(f.name, pa.struct(sub_fields)))
+            new_cols.append(pa.StructArray.from_arrays(sub_arrs, fields=sub_fields))
+        else:
+            new_fields.append(f)
+            new_cols.append(col)
+
+    meta = dict(raw.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            for field in drop_set:
+                ct["fields"].pop(field, None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    legacy_schema = pa.schema(new_fields, metadata=meta)
+    legacy_table = pa.Table.from_arrays(new_cols, schema=legacy_schema)
+
+    decoded = arrow._decode_lance_schema(legacy_schema)
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY in (decoded.metadata or {})
+
+    suffix = "_".join(drop_fields)
+    target = tmp_dir / (
+        f"legacy_{suffix}_table.lance" if as_table else f"legacy_{suffix}_file.lance"
+    )
+    if as_table:
+        lance.write_dataset(legacy_table, target)
+    else:
+        with LanceFileWriter(str(target), legacy_schema) as w:
+            for b in legacy_table.to_batches():
+                w.write_batch(b)
+            w.add_schema_metadata(
+                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
+                meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
+            )
+
+    loaded = dc.read_lance(target, session=test_session).order_by("file.path")
+    files = loaded.to_values("file")
+    assert all(isinstance(f, File) for f in files)
+    assert [(f.path, f.is_deleted) for f in files] == [
+        ("a.txt", False),
+        ("b.txt", False),
+    ]
+    opts = loaded.to_values("opt_file")
+    assert isinstance(opts[0], File) and opts[0].is_deleted is False
+    assert opts[1] is None
+
+    assert dc.read_lance(
+        target, columns=["file.is_deleted"], session=test_session
+    ).to_values("file.is_deleted") == [False, False]
+    assert dc.read_lance(
+        target, columns=["file.is_deleted"], output=["d"], session=test_session
+    ).to_values("d") == [False, False]
+    assert dc.read_lance(
+        target, columns=["opt_file.is_deleted"], output=["d"], session=test_session
+    ).to_values("d") == [False, None]
+
+
 def test_read_lance_strips_metadata_when_writer_advertised_md5_is_dropped(
     tmp_dir, test_session
 ):
@@ -1346,6 +1452,38 @@ def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
     assert obj.md5 == "prior-checksum"
 
 
+def test_read_lance_strips_metadata_when_writer_advertised_is_deleted_is_dropped(
+    tmp_dir, test_session
+):
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    path = tmp_dir / "modern_deleted_table.lance"
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_lance(path)
+    ds = lance.dataset(path)
+    ds.drop_columns(["file.is_deleted"])
+
+    decoded = arrow._decode_lance_schema(lance.dataset(path).schema)
+    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
+    loaded = dc.read_lance(path, session=test_session)
+    assert "file.is_deleted" not in loaded.signals_schema.values
+    (row_file,) = loaded.to_values("file")
+    assert not isinstance(row_file, File)
+    assert not hasattr(row_file, "is_deleted")
+
+
 def test_read_lance_multi_table_rejects_dropped_writer_md5(tmp_dir, test_session):
     t1 = tmp_dir / "a_intact.lance"
     t2 = tmp_dir / "b_altered.lance"
@@ -1360,4 +1498,33 @@ def test_read_lance_multi_table_rejects_dropped_writer_md5(tmp_dir, test_session
     lance.dataset(t2).drop_columns(["file.md5"])
 
     with pytest.raises(ValueError, match=r"missing file\.md5"):
+        dc.read_lance([t1, t2], session=test_session).to_values("file")
+
+
+def test_read_lance_multi_table_rejects_dropped_writer_is_deleted(
+    tmp_dir, test_session
+):
+    t1 = tmp_dir / "a_intact_del.lance"
+    t2 = tmp_dir / "b_altered_del.lance"
+    dc.read_values(
+        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
+        session=test_session,
+    ).to_lance(t1)
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_lance(t2)
+    lance.dataset(t2).drop_columns(["file.is_deleted"])
+
+    with pytest.raises(ValueError, match=r"missing file\.is_deleted"):
         dc.read_lance([t1, t2], session=test_session).to_values("file")

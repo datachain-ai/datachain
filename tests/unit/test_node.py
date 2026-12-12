@@ -60,17 +60,22 @@ def test_unpickle_legacy_node_without_md5():
     node = Node(1, 2, "p", "tag", "gen")
     state = node.__getstate__()
     slot_dict = state[1] if isinstance(state, tuple) else state
-    legacy_state = {k: v for k, v in slot_dict.items() if k != "md5"}
+    legacy_state = {
+        k: v for k, v in slot_dict.items() if k not in ("md5", "is_deleted")
+    }
 
     restored = Node.__new__(Node)
     restored.__setstate__(legacy_state)
     assert restored.md5 == ""
+    assert restored.is_deleted is False
     assert restored.to_file().version == "gen"
     assert restored.to_file().md5 == ""
+    assert restored.to_file().is_deleted is False
 
     restored_tuple = Node.__new__(Node)
     restored_tuple.__setstate__((None, legacy_state))
     assert restored_tuple.md5 == ""
+    assert restored_tuple.is_deleted is False
 
     roundtrip = pickle.loads(pickle.dumps(node))  # noqa: S301
     assert roundtrip == node

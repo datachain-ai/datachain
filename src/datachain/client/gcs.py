@@ -13,6 +13,7 @@ from gcsfs import GCSFileSystem
 from gcsfs.retry import HttpError, retry_request, validate_response
 
 from datachain.lib.file import File, FileRow
+from datachain.utils import TIME_ZERO
 
 from .fsspec import BucketStatus, RangeListedClient
 from .ranges import Keep, Page
@@ -274,6 +275,7 @@ class GCSClient(RangeListedClient):
         return zonal
 
     async def _read_checked(self, file: File, length: int) -> bytes | None:
+        file._raise_if_deleted()
         size = length if 0 < length < file.size else file.size
         if _gcsfs_splits(self.fs, size):
             return None  # a read for the parallel requests of gcsfs
@@ -378,6 +380,8 @@ class GCSClient(RangeListedClient):
         page_size: int | None = None,
         delimiter: str = "",
     ) -> Page:
+        versions = self._is_version_aware()
+        page_token, key = token if versions and token is not None else (token, None)
         page = await self.fs._call(
             "GET",
             "b/{}/o",
@@ -387,23 +391,72 @@ class GCSClient(RangeListedClient):
             startOffset=start_after or None,
             endOffset=None if hi is None else f"{hi}\0",  # exclusive
             maxResults=page_size or self.LIST_PAGE_SIZE,
-            pageToken=token,
+            pageToken=page_token,
             fields=self.LIST_FIELDS,
             json_out=True,
-            versions="true" if self._is_version_aware() else "false",
+            versions="true" if versions else "false",
         )
         items = page.get("items", [])
         keep = Keep(self, start_after, hi)
+        first = items[0]["name"] if items else None
         # folders past a delimiter: listed past, though they make no rows
         keys = [d["name"] for d in items] + page.get("prefixes", [])
+        last = max(keys, default=None)
+        next_token = page.get("nextPageToken") or None
+        kept = [d for d in items if keep(d["name"])]
+        if versions:
+            open_key = (last or (key[0] if key else None)) if next_token else None
+            rows, key = self._with_deleted(kept, key, open_key)
+            next_token = None if next_token is None else (next_token, key)
+        else:
+            rows = [self._file_row(d) for d in kept]
         return Page(
-            [self._file_row(d) for d in items if keep(d["name"])],
-            items[0]["name"] if items else None,
-            max(keys, default=None),
-            page.get("nextPageToken"),
+            rows,
+            first,
+            last,
+            next_token,
             keep.past_lo,
             keep.past_hi,
             keep.in_order,
+        )
+
+    @staticmethod
+    def _generation_key(version: str) -> tuple[int, int, str]:
+        return (1, int(version), version) if version.isdigit() else (0, 0, version)
+
+    def _with_deleted(
+        self, items: list[dict[str, Any]], key: tuple | None, last: str | None
+    ) -> tuple[list[Any], tuple | None]:
+        """Carry live-version presence and the latest retained archive time
+        across pages. Emit one deleted row only if no live version remains."""
+        rows = []
+        for item in items:
+            if key is not None and key[0] != item["name"]:
+                rows.extend(self._deleted_row_of(key))
+                key = None
+            row = self._file_row(item)
+            archived = (
+                self.parse_timestamp(item["timeDeleted"])
+                if item.get("timeDeleted")
+                else TIME_ZERO
+            )
+            path, current, newest = key or (
+                row.path,
+                False,
+                (TIME_ZERO, (0, 0, "")),
+            )
+            candidate = (archived, self._generation_key(row.version))
+            key = (path, current or row.is_latest, max(newest, candidate))
+            rows.append(row)
+        if key is not None and key[0] != last:
+            rows.extend(self._deleted_row_of(key))
+            key = None
+        return rows, key
+
+    def _deleted_row_of(self, key: tuple) -> list[Any]:
+        path, current, (archived, (_, _, version)) = key
+        return (
+            [] if current else [self._deleted_row(path, f"deleted:{version}", archived)]
         )
 
     @staticmethod
@@ -428,7 +481,7 @@ class GCSClient(RangeListedClient):
                         return ""
         return ""
 
-    def _file_row(self, d: dict[str, Any]) -> tuple:
+    def _file_row(self, d: dict[str, Any]) -> FileRow:
         return FileRow(
             self.uri,
             d["name"],

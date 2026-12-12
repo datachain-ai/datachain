@@ -179,6 +179,7 @@ def pyarrow_fs(
     format,
     parts: tuple[int, list[tuple[int, bytes]]] | None = None,
 ):
+    file._raise_if_deleted()
     client = file._catalog.get_client(file.source)  # type: ignore[union-attr]
     if isinstance(client.fs, LocalFileSystem):
         client.check_unchanged(file)
@@ -1436,7 +1437,8 @@ class ArrowGenerator(Generator):
 
     def _parquet_columns(self, file: File) -> list[str] | None:
         if (
-            not self.prefetch_max_size
+            file._is_deleted_object()
+            or not self.prefetch_max_size
             or not is_parquet(self.kwargs.get("format"))
             or self.datachain_read
             or file._caching_enabled
@@ -1517,6 +1519,7 @@ class ArrowGenerator(Generator):
         with self._parts_lock:
             _, reserved, parts = self._parts.pop(id(file), (None, 0, None))
         try:
+            file._raise_if_deleted()
             if file._caching_enabled and not lance_fragment:
                 file.ensure_cached()
             if parts is None and (columns := self._parquet_columns(file)):
@@ -1864,6 +1867,7 @@ def _file_dataset(
     parts: tuple[int, list[tuple[int, bytes]]] | None = None,
     metadata_only: bool = False,
 ) -> Dataset | _LanceDataset:
+    file._raise_if_deleted()
     if is_lance(kwargs.get("format")):
         return _LanceDataset(
             file, schema, datachain_read=datachain_read, metadata_only=metadata_only

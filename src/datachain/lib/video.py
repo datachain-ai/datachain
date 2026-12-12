@@ -701,6 +701,7 @@ def _video_fragment_format(video: VideoFile, format: str | None) -> str:
 
 @contextmanager
 def _local_video_input(video: VideoFile) -> Iterator[str]:
+    video._raise_if_deleted()
     if cached_path := video.get_local_path():
         yield cached_path
         return

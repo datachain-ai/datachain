@@ -10,7 +10,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 from fsspec.asyn import get_loop, sync
 from sqlalchemy import and_, bindparam, case, false, or_, true
@@ -49,8 +49,11 @@ LISTING_BATCH_SIZE = 50_000  # rows per insert: listing rows are small
 RESERVATION_TOUCH_INTERVAL = 300
 # a listing version's content_hash: this prefix, its row count and rows_digest sum
 LISTING_DIGEST = "listing-v1"
+VERSIONS_COMPLETE = ":versions-complete"
 # listing of current objects only, read_storage(versions=False)
 CURRENT_LISTING_PREFIX = f"{LISTING_PREFIX}current__"
+
+Versions = bool | Literal["all"]
 
 D = TypeVar("D", bound="DataChain")
 
@@ -70,13 +73,19 @@ def listing_dataset_expired(lst_ds) -> bool:
 
 
 def list_pages(
-    uri: str, cache, client_config=None, encode: "PageEncoder | None" = None
+    uri: str,
+    cache,
+    client_config=None,
+    encode: "PageEncoder | None" = None,
+    *,
+    client: "Client | None" = None,
 ) -> Iterator:
     """Pages of ``FileRow`` rows of every object under the ``uri`` prefix, or
     with ``encode``, ``StoredPage``s: listing children encode the pages they
     parse, and this process the rest."""
     config = client_config or {}
-    client = Client.get_client(uri, cache, **config)  # type: ignore[arg-type]
+    if client is None:
+        client = Client.get_client(uri, cache, **config)  # type: ignore[arg-type]
     client.encode_page = encode
     _, path = Client.parse_url(uri)
     # a child's pages are StoredPages already
@@ -158,9 +167,10 @@ def ls(
     return select_paths(dc, PathFilter.ls(path, recursive))
 
 
-def select_paths(dc: D, paths: "PathFilter") -> D:
-    """The latest files of a listing chain whose paths ``paths`` selects."""
-    dc = dc.filter(Column("file.is_latest") == true())
+def select_paths(dc: D, paths: "PathFilter", latest: bool = True) -> D:
+    """Select paths from a listing, optionally keeping only current files."""
+    if latest:
+        dc = dc.filter(Column("file.is_latest") == true())
     for condition in paths.sql(Column("file.path")):
         dc = dc.filter(condition)
     return dc
@@ -560,7 +570,7 @@ def get_listing(
     # - if an exact listing exists it will have the same name as `ds_name`
     #   anyway below
     if listings and not update:
-        listing = max(listings, key=lambda ls: ls.created_at)
+        listing = max(listings, key=lambda ls: ls.finished_at or ls.created_at)
 
     # `list_path` filters the listing's rows, so it has to be written the way
     # those rows store their paths - and that differs by backend. Cloud rows
@@ -601,12 +611,16 @@ def ensure_listing(
 
 def rows_digest(rows: Iterable[tuple], with_etag: bool) -> int:
     """The sum of a 128-bit hash of each ``FileRow`` row's identity: its source,
-    path, version id (or etag), size, whether it is the latest version, MD5 when
-    available, and its etag when ``with_etag``. A sum, not XOR, so that a
-    file listed twice counts twice; the order of rows does not matter."""
+    path, version id (or, without one, its delete time or etag), size, whether
+    it is the latest version, MD5 when available, and its etag when ``with_etag``.
+    A sum, not XOR, so a file listed twice counts twice; row order does not matter."""
     total = 0
-    for source, path, size, version, etag, is_latest, _, _, md5 in rows:
-        key = f"{source}\0{path}\0{version or etag}\0{size}\0{is_latest:d}"
+    for row in rows:
+        source, path, size, version, etag, is_latest, modified, _, md5, deleted = row
+        if version in ("", "null"):
+            identity = str(modified) if deleted else etag
+            version = f"null\0{identity}" if version == "null" else identity
+        key = f"{source}\0{path}\0{version}\0{size}\0{is_latest:d}"
         if md5:
             key += f"\0{md5}"
         if with_etag:
@@ -663,6 +677,7 @@ def write_listing(
     from datachain.lib.signal_schema import SignalSchema
 
     catalog = session.catalog
+    client = Client.get_client(uri, catalog.cache, **client_config)
     metastore, warehouse = catalog.metastore, catalog.warehouse
     project = metastore.get_project(
         metastore.listing_project_name, metastore.system_namespace_name, create=True
@@ -719,7 +734,7 @@ def write_listing(
             f"{table_name}__{dataset.versions[0].uuid[:8]}", columns=columns
         )
         with safe_closing(
-            list_pages(uri, catalog.cache, client_config, encode)
+            list_pages(uri, catalog.cache, client_config, encode, client=client)
         ) as pages:
             try:
                 warehouse.insert_stored_rows(
@@ -732,6 +747,8 @@ def write_listing(
                     ) from e
                 raise
         content_hash = f"{LISTING_DIGEST}:{count}:{total % (1 << 128):032x}"
+        if getattr(client, "_versions_complete", False):
+            content_hash += VERSIONS_COMPLETE
         latest = _latest_version(catalog, ds_name, project)
         if latest:
             prev_ds, prev_ver = latest
@@ -747,17 +764,20 @@ def write_listing(
                 and v.content_hash is not None
                 for v in prev_ds.all_versions
             )
+            same_rows = (prev_ver.content_hash or "").removesuffix(
+                VERSIONS_COMPLETE
+            ) == content_hash.removesuffix(VERSIONS_COMPLETE)
             if (
-                fence > ver_val
-                or (prev_ver.content_hash == content_hash and not older_publishing)
+                fence > ver_val or (same_rows and not older_publishing)
             ) and catalog.release_reservation(dataset, version, job_id):
-                if prev_ver.content_hash == content_hash and ver_val >= fence:
+                if same_rows and ver_val >= fence:
                     metastore.update_dataset_version(
                         prev_ds,
                         prev_ver.version,
                         expected_status=DatasetStatus.COMPLETE,
                         finished_at=datetime.now(UTC),
                         sources=version,
+                        content_hash=content_hash,
                     )
                 return None
         if (

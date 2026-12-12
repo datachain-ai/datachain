@@ -618,11 +618,19 @@ def test_clone_without_file_signals():
 
 
 def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
-    plain = SignalSchema({"feature": int, "md5": str})
-    assert plain.clone_without_file_signals().values == {"feature": int, "md5": str}
+    plain = SignalSchema({"feature": int, "md5": str, "is_deleted": int})
+    assert plain.clone_without_file_signals().values == {
+        "feature": int,
+        "md5": str,
+        "is_deleted": int,
+    }
 
-    nested = SignalSchema({"file": File, "md5": str})
-    assert nested.clone_without_file_signals().values == {"file": File, "md5": str}
+    nested = SignalSchema({"file": File, "md5": str, "is_deleted": bool})
+    assert nested.clone_without_file_signals().values == {
+        "file": File,
+        "md5": str,
+        "is_deleted": bool,
+    }
 
     # Base legacy file field names keep main's behavior; only added fields are guarded.
     partial_flat = SignalSchema({"path": str, "md5": str, "label": int})
@@ -635,12 +643,14 @@ def test_clone_without_file_signals_preserves_user_md5_without_flat_file():
 def test_reconstructed_file_subclass_preserves_inherited_md5_semantics(test_session):
     import datachain as dc
     from datachain.diff import CompareStatus
+    from datachain.lib.file import FileError
 
     class RemoteFile(File):
         label: str = ""
 
     class CustomIntMd5File(File):
         md5: int = 17  # type: ignore[assignment]
+        is_deleted: str = "no"  # type: ignore[assignment]
 
     serialized = SignalSchema(
         {"file": RemoteFile, "custom": CustomIntMd5File}
@@ -654,18 +664,35 @@ def test_reconstructed_file_subclass_preserves_inherited_md5_semantics(test_sess
 
         assert issubclass(reconstructed, File)
         assert reconstructed._inherits_added_field("md5") is True
+        assert reconstructed._inherits_added_field("is_deleted") is True
         assert reconstructed_custom._inherits_added_field("md5") is False
+        assert reconstructed_custom._inherits_added_field("is_deleted") is False
 
         f1 = reconstructed(source="gs://b", path="a", etag="e1", md5="m1", label="x")
         f2 = reconstructed(source="gs://b", path="a", etag="e2", md5="m1", label="x")
+        f_del = reconstructed(
+            source="gs://b",
+            path="a",
+            etag="e1",
+            md5="m1",
+            is_deleted=True,
+            label="x",
+        )
         assert f1._has_inherited_md5() is True
         assert f1.get_hash() == f2.get_hash()
+        assert f_del._is_deleted_object() is True
+        with pytest.raises(FileError, match="object was deleted"):
+            f_del._raise_if_deleted()
 
         left = dc.read_values(file=[f1], session=test_session)
         right = dc.read_values(file=[f2], session=test_session)
+        deleted_chain = dc.read_values(file=[f_del], session=test_session)
         assert left.file_diff(right, same=True, status_col="s").to_values("s") == [
             CompareStatus.SAME
         ]
+        assert deleted_chain.file_diff(left, same=True, status_col="s").to_values(
+            "s"
+        ) == [CompareStatus.MODIFIED]
     finally:
         ModelStore.register(RemoteFile)
         ModelStore.register(CustomIntMd5File)
@@ -1765,6 +1792,7 @@ def test_signal_resolving_type_error_with_unpicklable_field():
                 "file__last_modified",
                 "file__location",
                 "file__md5",
+                "file__is_deleted",
             ],
         ),
     ],
@@ -1939,7 +1967,7 @@ def test_column_types(column_type, signal_type):
         ),
         (
             {"file": File},
-            "5a71b72d9d0fdae9d1bceceb8e24f2bb75f853a7002634063928ceff2ed4f7a1",
+            "71ed577001652237844a99b5ec34ea9ccb745c82a8fcf84c5be1bfc95f971156",
         ),
         (
             {},

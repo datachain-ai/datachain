@@ -1413,6 +1413,87 @@ def test_read_parquet_legacy_file_md5_scalar_projection(tmp_dir, test_session):
     ).to_values("m") == ["", None]
 
 
+@pytest.mark.parametrize("drop_fields", [("is_deleted",), ("md5", "is_deleted")])
+def test_read_parquet_legacy_file_is_deleted_hydration_and_scalar_projection(
+    tmp_dir, test_session, drop_fields
+):
+    import json
+
+    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    from datachain.lib.data_model import DataModel
+
+    class Other(DataModel):
+        name: str = ""
+
+    path = tmp_dir / f"legacy_{'_'.join(drop_fields)}.parquet"
+    dc.read_values(
+        file=[
+            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
+            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
+        ],
+        opt_file=[
+            File(source="gs://b", path="opt.txt", size=3, etag="eo", md5="mo"),
+            None,
+        ],
+        item=[
+            File(source="gs://b", path="u.txt", size=2, etag="eu", md5="mu"),
+            Other(name="x"),
+        ],
+        output={
+            "file": File,
+            "opt_file": File | None,
+            "item": File | Other,
+        },
+        session=test_session,
+    ).to_parquet(path)
+
+    table = pq.read_table(path)
+    meta = dict(table.schema.metadata)
+    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    for ct in ss.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and "fields" in ct:
+            for field in drop_fields:
+                ct["fields"].pop(field, None)
+    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    drop_cols = [
+        f"{root}.{field}"
+        for root in ("file", "opt_file", "item.File")
+        for field in drop_fields
+    ]
+    legacy = table.drop_columns(drop_cols).replace_schema_metadata(meta)
+    pq.write_table(legacy, path)
+
+    uri = path.as_uri()
+    loaded = dc.read_parquet(uri, session=test_session).order_by("file.path")
+    files = loaded.to_values("file")
+    assert [(f.path, f.is_deleted) for f in files] == [
+        ("a.txt", False),
+        ("b.txt", False),
+    ]
+    opts = loaded.to_values("opt_file")
+    assert isinstance(opts[0], File) and opts[0].is_deleted is False
+    assert opts[1] is None
+
+    assert dc.read_parquet(
+        uri, columns=["file.is_deleted"], session=test_session
+    ).to_values("file.is_deleted") == [False, False]
+    assert dc.read_parquet(
+        uri, columns=["file.is_deleted"], output=["d"], session=test_session
+    ).to_values("d") == [False, False]
+    assert dc.read_parquet(
+        uri, columns=["file.is_deleted"], output={"d": bool}, session=test_session
+    ).to_values("d") == [False, False]
+    assert dc.read_parquet(
+        uri, columns=["opt_file.is_deleted"], session=test_session
+    ).to_values("opt_file.is_deleted") == [False, None]
+    assert dc.read_parquet(
+        uri, columns=["opt_file.is_deleted"], output=["d"], session=test_session
+    ).to_values("d") == [False, None]
+    assert dc.read_parquet(
+        uri, columns=["item.File.is_deleted"], output=["d"], session=test_session
+    ).to_values("d") == [False, None]
+
+
 def test_read_parquet_legacy_file_md5_with_double_underscore_names(
     tmp_dir, test_session
 ):
@@ -1485,6 +1566,32 @@ def test_read_parquet_rejects_dropped_writer_advertised_md5(tmp_dir, test_sessio
 
     with pytest.raises(DatasetPrepareError, match=r"missing file\.md5"):
         dc.read_parquet(path.as_uri(), session=test_session)
+
+    del_path = tmp_dir / "modern_dropped_is_deleted.parquet"
+    dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="gone.txt",
+                size=0,
+                version="deleted:2",
+                etag="",
+                is_latest=False,
+                is_deleted=True,
+            )
+        ],
+        session=test_session,
+    ).to_parquet(del_path)
+    t_del = pq.read_table(del_path)
+    pq.write_table(
+        t_del.drop_columns(["file.is_deleted"]).replace_schema_metadata(
+            t_del.schema.metadata
+        ),
+        del_path,
+    )
+
+    with pytest.raises(DatasetPrepareError, match=r"missing file\.is_deleted"):
+        dc.read_parquet(del_path.as_uri(), session=test_session)
 
 
 def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_session):

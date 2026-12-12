@@ -56,7 +56,7 @@ from datachain.lib.data_model import (
     union_layout,
     unwrap_optional,
 )
-from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileExporter
+from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.settings import Settings
@@ -2883,8 +2883,14 @@ class DataChain:
         """Calculate differences between two chains containing files.
 
         This method is specifically designed for file chains. It uses file `source`
-        and `path` to match files, and file `version` and `etag` to detect changes;
-        where both files have `md5`, it replaces `etag`.
+        and `path` to match files, and file `version`, `is_deleted` (when present on
+        both sides), and `etag` to detect changes; where both files have `md5`, it
+        replaces `etag`.
+
+        Intended for current-file snapshots with unique `(source, path)` keys. To
+        compare multi-version `versions="all"` histories, use
+        `diff(on=["file.source", "file.path", "file.version"])` or filter to unique
+        paths first.
 
         Parameters:
             other: Chain to compare against.
@@ -2916,12 +2922,28 @@ class DataChain:
             ```
         """
         on_file_signals = ["source", "path"]
-        compare_file_signals = ["version", "etag"]
+        right_on = right_on or on
+
+        def _has_file_is_deleted(chain: "DataChain", signal: str) -> bool:
+            try:
+                db_col = chain.signals_schema.to_db_col(f"{signal}.is_deleted")
+            except SignalResolvingError:
+                return False
+            return any(
+                info.field == "is_deleted"
+                and DEFAULT_DELIMITER.join(info.path) == db_col
+                for info in chain.signals_schema.added_file_columns()
+            )
+
+        # Keep "etag" last so `_by_md5` replaces it when both files carry MD5.
+        compare_file_signals = (
+            ["version", "is_deleted", "etag"]
+            if _has_file_is_deleted(self, on) and _has_file_is_deleted(other, right_on)
+            else ["version", "etag"]
+        )
 
         def get_file_signals(file: str, signals):
             return [f"{file}.{c}" for c in signals]
-
-        right_on = right_on or on
 
         on_cols = get_file_signals(on, on_file_signals)
         right_on_cols = get_file_signals(right_on, on_file_signals)
@@ -3647,11 +3669,7 @@ class DataChain:
         chain = self.persist()
         count = chain.count()
 
-        if placement == "filename":
-            path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-            named = chain._query.filter(C(path_col).isnot(None))
-            if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
-                raise ValueError("Files with the same name found")
+        _preflight_to_storage(chain, signal, output, placement)
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
@@ -3981,3 +3999,132 @@ class DataChain:
             ```
         """
         return self.to_iter()
+
+
+def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
+    try:
+        return schema.to_db_col(f"{signal}.{field}")
+    except SignalResolvingError:
+        return None
+
+
+def _preflight_to_storage(
+    chain: DataChain,
+    signal: str,
+    output: str | os.PathLike[str],
+    placement: FileExportPlacement,
+) -> None:
+    if placement == "filename":
+        filename_path_col = chain.signals_schema.to_db_col(f"{signal}.path")
+        named = chain._query.filter(C(filename_path_col).isnot(None))
+        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
+            raise ValueError("Files with the same name found")
+
+    schema = chain.signals_schema
+    source_col = _resolve_file_db_col(schema, signal, "source")
+    path_col = _resolve_file_db_col(schema, signal, "path")
+    deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
+    has_inherited_deleted = bool(
+        deleted_col
+        and any(
+            info.field == "is_deleted"
+            and DEFAULT_DELIMITER.join(info.path) == deleted_col
+            for info in schema.added_file_columns()
+        )
+    )
+    check_collision = placement in ("filepath", "fullpath")
+    if not has_inherited_deleted and not check_collision:
+        return
+
+    db = chain._query.catalog.warehouse.db
+    subq = chain._query.apply_steps().select().subquery()
+
+    if has_inherited_deleted and deleted_col and deleted_col in subq.c:
+        src_expr = (
+            subq.c[source_col]
+            if source_col and source_col in subq.c
+            else sqlalchemy.literal("")
+        )
+        pth_expr = (
+            subq.c[path_col]
+            if path_col and path_col in subq.c
+            else sqlalchemy.literal("")
+        )
+        stmt = (
+            sqlalchemy.select(src_expr, pth_expr)
+            .where(subq.c[deleted_col] == sqlalchemy.true())
+            .limit(1)
+        )
+        if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
+            raise FileError(
+                "object was deleted",
+                deleted_row[0] or "",
+                deleted_row[1] or "",
+            )
+
+    if check_collision:
+        _check_to_storage_collisions(
+            db, subq, schema, signal, output, placement, source_col, path_col
+        )
+
+
+def _check_to_storage_collisions(
+    db: Any,
+    subq: Any,
+    schema: SignalSchema,
+    signal: str,
+    output: str | os.PathLike[str],
+    placement: FileExportPlacement,
+    source_col: str | None,
+    path_col: str | None,
+) -> None:
+    version_col = _resolve_file_db_col(schema, signal, "version")
+    etag_col = _resolve_file_db_col(schema, signal, "etag")
+    cols = (source_col, path_col, version_col, etag_col)
+    if not all(cols) or not set(cols) <= set(subq.c.keys()):
+        return
+
+    from datachain.client.fsspec import Client
+    from datachain.client.local import FileClient
+
+    assert source_col and path_col and version_col and etag_col
+    is_local = Client.get_implementation(output) is FileClient
+    src = sqlalchemy.func.coalesce(subq.c[source_col], "")
+    pth = subq.c[path_col]
+    ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
+    etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
+
+    where = [pth.isnot(None), pth != ""]
+    if is_local:
+        where.append(~pth.contains("//"))
+
+    diff_obj = (
+        (sqlalchemy.func.min(src) != sqlalchemy.func.max(src))
+        | (sqlalchemy.func.min(ver) != sqlalchemy.func.max(ver))
+        | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
+    )
+    if placement == "fullpath":
+        dest_src = sqlalchemy.case((src.like("file://%"), ""), else_=src)
+        collision_stmt = (
+            sqlalchemy.select(sqlalchemy.func.min(src), pth)
+            .where(*where)
+            .group_by(dest_src, pth)
+            .having(diff_obj)
+            .limit(1)
+        )
+        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+            dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
+                placement
+            )
+            raise ValueError(
+                f"Multiple files map to the same destination path: '{dest}'"
+            )
+    else:
+        collision_stmt = (
+            sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
+        )
+        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+            dest = str(row[0]).lstrip("/")
+            raise ValueError(
+                f"Multiple files map to the same destination path: '{dest}'"
+            )

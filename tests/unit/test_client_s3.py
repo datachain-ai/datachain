@@ -583,6 +583,91 @@ def test_each_listing_settles_its_versions_before_its_first_page():
     assert s3.list_objects_v2.call_count == s3.list_object_versions.call_count == 1
 
 
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("code", ["AccessDenied", "NotImplemented"])
+def test_explicit_all_does_not_silently_fall_back(strict, code):
+    s3 = MagicMock(
+        get_bucket_versioning=AsyncMock(
+            side_effect=_error(code, "GetBucketVersioning")
+        ),
+        list_object_versions=AsyncMock(side_effect=_error(code)),
+        list_objects_v2=AsyncMock(return_value={}),
+    )
+    s3.meta.endpoint_url = "https://s3.amazonaws.com"
+    client = _listing_client(True, s3)
+    client.fs_kwargs[client._REQUIRE_VERSIONS] = strict
+    if strict:
+        with pytest.raises(ClientError, match=code):
+            sync(get_loop(), client._list_page, "", "", None)
+        assert not s3.list_objects_v2.called
+    else:
+        sync(get_loop(), client._list_page, "", "", None)
+        assert s3.list_objects_v2.called
+        assert not client._versions_complete
+
+
+@pytest.mark.parametrize(
+    "bucket,endpoint",
+    [("b", "https://x.r2.cloudflarestorage.com"), ("b--usw2-az1--x-s3", "")],
+)
+def test_explicit_all_accepts_known_stores_without_history(bucket, endpoint):
+    s3 = MagicMock(list_objects_v2=AsyncMock(return_value={}))
+    s3.meta.endpoint_url = endpoint
+    client = _listing_client(True, s3, bucket)
+    client.fs_kwargs[client._REQUIRE_VERSIONS] = True
+    sync(get_loop(), client._list_page, "", "", None)
+    assert client._versions_complete
+    assert s3.list_objects_v2.called
+    assert not s3.get_bucket_versioning.called
+
+
+def test_strict_listing_intent_survives_worker_but_not_sdk(mocker):
+    from datachain.client.listing_worker import _child_client
+
+    config = {"version_aware": True, ClientS3._REQUIRE_VERSIONS: True}
+    parent = ClientS3("bucket", config, None)
+    child, _ = _child_client(
+        pickle.loads(  # noqa: S301
+            pickle.dumps(
+                (
+                    type(parent),
+                    parent.name,
+                    parent.fs_kwargs,
+                    None,
+                    parent.LIST_PAGE_SIZE,
+                    "",
+                    None,
+                    False,
+                )
+            )
+        )
+    )
+    assert child.fs_kwargs[ClientS3._REQUIRE_VERSIONS]
+    create = mocker.patch.object(ClientS3, "create_fs", return_value=MagicMock())
+    assert child.fs is create.return_value
+    create.assert_called_once_with(version_aware=True)
+    assert config == {"version_aware": True, ClientS3._REQUIRE_VERSIONS: True}
+
+
+def test_parent_verifies_history_before_starting_listing_workers(mocker):
+    s3 = MagicMock(get_bucket_versioning=AsyncMock(return_value={"Status": "Enabled"}))
+    s3.meta.endpoint_url = "https://s3.amazonaws.com"
+    client = _listing_client(True, s3)
+    client.fs_kwargs[client._REQUIRE_VERSIONS] = True
+    seen = []
+
+    def pool(parent, prefix, size):
+        seen.append((parent._versions_complete, parent._unversioned))
+
+    mocker.patch("datachain.client.listing_worker.LIST_PROCESSES", 1)
+    mocker.patch("datachain.client.listing_worker.Pool", side_effect=pool)
+    mocker.patch(
+        "datachain.client.fsspec.RangeListing", return_value=MagicMock(run=AsyncMock())
+    )
+    sync(get_loop(), client._fetch_prefix, "", MagicMock())
+    assert seen == [(True, False)]
+
+
 WHEN = _parse_timestamp("2026-09-30T23:00:00.000Z")
 FOLDER = b"<CommonPrefixes><Prefix>p/z+1%26/</Prefix></CommonPrefixes>"
 
@@ -627,17 +712,57 @@ def test_patterns_read_a_page_as_s3_writes_it(s3_bodies):
 
     assert (count, v_count) == (1, 1)
     assert [tuple(r) for r in page.rows] == [
-        ("s3://b", "p/a b&c", 1, "", "e", True, WHEN, None, "")
+        ("s3://b", "p/a b&c", 1, "", "e", True, WHEN, None, "", False)
     ]
     assert (page.folders, page.last, page.token) == (("p/z 1&/",), "p/z 1&/", "t+1")
     assert [tuple(r) for r in versions.rows] == [
-        ("s3://b", "p/a b&c", 1, "v1", "e", True, WHEN, None, "")
+        ("s3://b", "p/a b&c", 1, "v1", "e", True, WHEN, None, "", False),
+        ("s3://b", "p/d 1&", 0, "v2", "", False, WHEN, None, "", True),
     ]
     assert (versions.folders, versions.last, versions.token) == (
         ("p/z 1&/",),
         "p/z 1&/",
         ("p/d 1&", "v2"),
     )
+
+
+@pytest.mark.parametrize(
+    "version_xml,expected_version",
+    [
+        (b"<VersionId>null</VersionId>", "null"),
+        (b"<VersionId/>", ""),
+        (b"<VersionId />", ""),
+        (b"<VersionId></VersionId>", ""),
+    ],
+    ids=["null-version", "self-closing", "self-closing-space", "empty-tag"],
+)
+def test_patterns_parse_delete_marker_null_and_empty_version_id(
+    s3_bodies, version_xml, expected_version
+):
+    body = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n<ListVersionsResult '
+        b'xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name>'
+        b"<MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>"
+        b"<DeleteMarker><Key>deleted.txt</Key>"
+        + version_xml
+        + b"<IsLatest>true</IsLatest>"
+        b"<LastModified>2026-09-30T23:00:00.000Z</LastModified></DeleteMarker>"
+        b"</ListVersionsResult>"
+    )
+    fast = _page(body, "ListObjectVersions")
+    assert fast is not None
+    expected = [
+        ("s3://b", "deleted.txt", 0, expected_version, "", False, WHEN, None, "", True)
+    ]
+    assert [tuple(r) for r in fast["FileRows"]] == expected
+
+    page, _ = s3_bodies.page(body, versions=True)
+    assert [tuple(r) for r in page.rows] == expected
+
+    fallback_body = body.replace(b"<Name>", b"<!-- fallback --><Name>")
+    assert _page(fallback_body, "ListObjectVersions") is None
+    fallback_page, _ = s3_bodies.page(fallback_body, versions=True)
+    assert [tuple(r) for r in fallback_page.rows] == expected
 
 
 @pytest.mark.parametrize("versions", [False, True])

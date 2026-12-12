@@ -744,6 +744,18 @@ def test_warehouse_empty_segment_folder_expansion_and_size(test_session):
         ("gs://b", {"version": "1"}, {"version": "2"}, False),
         ("gs://b", {"version": "1", "md5": ""}, {"version": "1"}, False),
         ("s3://b", {"md5": ""}, {"md5": "", "etag": "e2"}, False),
+        (
+            "s3://b",
+            {"version": "null", "md5": "", "is_latest": False},
+            {"version": "null", "md5": "", "etag": "e2", "is_latest": False},
+            False,
+        ),
+        (
+            "s3://b",
+            {"version": "", "md5": "", "is_latest": False},
+            {"version": "null", "md5": "", "is_latest": False},
+            False,
+        ),
     ],
 )
 def test_listing_digest_preserves_metadata_and_md5_updates(

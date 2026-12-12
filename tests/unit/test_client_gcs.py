@@ -2,9 +2,10 @@ import asyncio
 import functools
 import gzip
 import io
+import random
 import threading
 from dataclasses import replace
-from datetime import timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -25,6 +26,7 @@ from datachain.client import Client
 from datachain.client.gcs import GCSClient, split_range
 from datachain.client.writeconfig import WriteConfig
 from datachain.lib.file import File
+from tests.utils import listing_pages
 
 
 @pytest.mark.parametrize("block_size", [None, 256 * 1024])
@@ -718,16 +720,18 @@ def test_failed_bucket_type_lookup_can_be_retried(stub_client, legacy_lookup):
 def test_listing_asks_for_every_field_it_reads(version_aware):
     client = _make_client()
     client._fs.version_aware = version_aware
-    item = _Recording(
-        name="a", size="1", generation="7", etag="e", updated="2026-10-01T00:00:00Z"
-    )
-    client._fs._call = AsyncMock(return_value={"items": [item]})
+    items = [
+        _Recording(_gen("a", 1, 1, deleted=2)),
+        _Recording(_gen("a", 2, 2)),
+    ]
+    client._fs._call = AsyncMock(return_value={"items": items})
 
     sync(get_loop(), client._list_page, "", "", None)
 
     fields = client._fs._call.call_args.kwargs["fields"]
     assert fields == GCSClient.LIST_FIELDS
-    assert item.read <= set(fields.removeprefix("items(").split(")")[0].split(","))
+    sent = set(fields.removeprefix("items(").split(")")[0].split(","))
+    assert set().union(*(i.read for i in items)) <= sent
 
 
 @pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)
@@ -821,6 +825,215 @@ def test_file_get_hash_uses_md5_when_present():
     s1 = File(source="s3://b", path="a.txt", etag="e1")
     s2 = File(source="s3://b", path="a.txt", etag="e2")
     assert s1.get_hash() != s2.get_hash()
+
+
+def _gen(name, generation, created, deleted=None, updated=None):
+    item = {
+        "name": name,
+        "generation": str(generation),
+        "etag": f"e{generation}",
+        "size": "1",
+        "timeCreated": f"2026-10-01T00:00:0{created}Z",
+        "updated": f"2026-10-01T00:00:0{created if updated is None else updated}Z",
+    }
+    if deleted is not None:
+        item["timeDeleted"] = f"2026-10-01T00:00:0{deleted}Z"
+    return item
+
+
+def test_file_row_preserves_noncurrent_metadata_update_time():
+    client = _make_client()
+    client._fs.version_aware = True
+
+    live = client._file_row(_gen("a", 2, 2, updated=9))
+    noncurrent = client._file_row(_gen("a", 1, 1, deleted=2, updated=9))
+
+    assert (live.last_modified.second, noncurrent.last_modified.second) == (9, 9)
+
+
+def test_rows_for_deleted_objects_from_generations_across_pages():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        side_effect=[
+            # overwritten at 2, deleted at 3, recreated at 4, deleted at 5
+            {"items": [_gen("a", 1, 1, 2)], "nextPageToken": "t"},
+            {
+                "items": [
+                    _gen("a", 2, 2, 3, updated=9),
+                    _gen("a", 3, 4, 5),
+                    _gen("b", 9, 1),
+                ]
+            },
+        ]
+    )
+
+    pages = sync(get_loop(), listing_pages, client)
+    rows = [
+        (r.path, r.version, r.is_deleted, r.last_modified.second)
+        for page in pages
+        for r in page.rows
+    ]
+
+    assert [page.last for page in pages] == ["a", "b"]
+    assert [len(page.rows) for page in pages] == [1, 4]
+    assert rows == [
+        ("a", "1", False, 1),
+        ("a", "2", False, 9),
+        ("a", "3", False, 4),
+        ("a", "deleted:3", True, 5),
+        ("b", "9", False, 1),
+    ]
+
+
+def test_live_generation_prevents_deleted_row_across_pages():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        side_effect=[
+            # fake-gcs-server lists the current generation first
+            {"items": [_gen("a", 2, 2), _gen("a", 1, 1, 2)], "nextPageToken": "t"},
+            {"items": [_gen("b", 3, 1)]},
+        ]
+    )
+
+    pages = sync(get_loop(), listing_pages, client)
+
+    rows = [(r.path, r.version, r.is_deleted) for page in pages for r in page.rows]
+    assert sorted(rows) == [("a", "1", False), ("a", "2", False), ("b", "3", False)]
+
+
+@pytest.mark.parametrize(
+    "items,expected",
+    [
+        ([_gen("a", 1, 1, 2), _gen("a", 3, 3)], []),
+        ([_gen("a", 10, 2, 3), _gen("a", 20, 3), _gen("a", 30, 1, 2)], []),
+        ([_gen("a", 10, 4, 5), _gen("a", 30, 1, 2)], [("deleted:10", 5)]),
+        ([_gen("a", 9, 1, 5), _gen("a", 10, 2, 5)], [("deleted:10", 5)]),
+        ([_gen("a", 10, 2, 5), _gen("a", 9, 1, 5)], [("deleted:10", 5)]),
+    ],
+)
+def test_deleted_fact_does_not_assume_complete_or_chronological_generations(
+    items, expected
+):
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(return_value={"items": items})
+    pages = sync(get_loop(), listing_pages, client)
+    assert [
+        (row.version, row.last_modified.second)
+        for page in pages
+        for row in page.rows
+        if row.is_deleted
+    ] == expected
+
+
+def test_live_generation_after_empty_page_prevents_deleted_row():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        side_effect=[
+            {"items": [_gen("a", 1, 1, 2)], "nextPageToken": "one"},
+            {"items": [], "nextPageToken": "two"},
+            {"items": [_gen("a", 3, 3)]},
+        ]
+    )
+    pages = sync(get_loop(), listing_pages, client)
+    assert not any(row.is_deleted for page in pages for row in page.rows)
+
+
+def test_page_past_hi_holds_no_generation():
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = AsyncMock(
+        return_value={
+            "items": [_gen("a", 1, 1, 2)],
+            "prefixes": ["z/"],
+            "nextPageToken": "t",
+        }
+    )
+
+    page = sync(get_loop(), client._list_page, "", "", None, "b")
+
+    assert [(r.path, r.version, r.is_deleted) for r in page.rows] == [
+        ("a", "1", False),
+        ("a", "deleted:1", True),
+    ]
+
+
+def _random_generations(rng):
+    """Generations of random names: each is overwritten or deleted after a
+    while, or stays live; and the rows for deleted objects they make."""
+    t0, items, deletes, generation = (
+        datetime(2026, 10, 1, tzinfo=UTC),
+        [],
+        [],
+        0,
+    )
+    for name in sorted(
+        {"".join(rng.choices("ab0123", k=rng.randint(1, 5))) for _ in range(150)}
+    ):
+        t = 0
+        count = rng.choice([1, 1, 2, 4, 9])
+        for i in range(count):
+            generation += 1
+            item = {
+                "name": name,
+                "generation": str(generation),
+                "etag": "e",
+                "size": "1",
+            }
+            item["timeCreated"] = item["updated"] = (
+                t0 + timedelta(seconds=t)
+            ).isoformat()
+            t += 1
+            if i < count - 1 or rng.random() < 0.5:
+                deleted = rng.random() < 0.5 or i == count - 1
+                item["timeDeleted"] = (t0 + timedelta(seconds=t)).isoformat()
+                if deleted:
+                    t += 1  # the next generation comes later
+            items.append(item)
+        if items[-1].get("timeDeleted"):
+            deletes.append((name, f"deleted:{generation}"))
+    return items, deletes
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_rows_for_deleted_objects_survive_ranges_that_split_in_flight(seed, mocker):
+    mocker.patch("datachain.client.ranges.LIST_WORKERS", 8)
+    mocker.patch("datachain.client.ranges.YOUNG_PAGES", 1)
+    rng = random.Random(seed)  # noqa: S311
+    items, deletes = _random_generations(rng)
+
+    async def call(*_, **query):
+        await asyncio.sleep(rng.random() / 200)
+        start, end = query["startOffset"], query["endOffset"]
+        chosen = [
+            d
+            for d in items
+            if (start is None or d["name"] >= start)
+            and (end is None or d["name"] < end)
+        ]
+        at, size = int(query["pageToken"] or 0), query["maxResults"]
+        page = {"items": chosen[at : at + size]}
+        if at + size < len(chosen):
+            page["nextPageToken"] = str(at + size)
+        return page
+
+    client = _make_client()
+    client._fs.version_aware = True
+    client._fs._call = call
+    client.LIST_PAGE_SIZE = 4
+
+    async def listed():
+        return [r async for page in client.scandir("") for r in page]
+
+    rows = sync(get_loop(), listed)
+
+    assert sorted((r.path, r.version) for r in rows if not r.is_deleted) == sorted(
+        (d["name"], d["generation"]) for d in items
+    )
+    assert sorted((r.path, r.version) for r in rows if r.is_deleted) == sorted(deletes)
 
 
 def test_checked_file_reduce_preserves_md5():

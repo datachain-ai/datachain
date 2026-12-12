@@ -62,7 +62,7 @@ from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
 from datachain.lib.data_model import NULLABLE_SCALARS
 from datachain.lib.file import File
-from datachain.lib.listing import ensure_listing, is_listing_dataset
+from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
@@ -2700,6 +2700,7 @@ class DatasetQuery:
         self.column_types: dict[str, Any] | None = None
         self.before_steps: list[Callable] = []
         self.listing_fn: Callable | None = None
+        self.require_complete_listing = False
         self.update = update
         self.checkpoints_enabled = checkpoints_enabled
 
@@ -2853,6 +2854,15 @@ class DatasetQuery:
 
             # at this point we know what is our starting listing dataset name
             self._set_starting_step(self.listing_ds[0])
+        if self.require_complete_listing and self.starting_step is not None:
+            version = self.starting_step.dataset.get_version(
+                self.starting_step.dataset_version
+            )
+            if not (version.content_hash or "").endswith(VERSIONS_COMPLETE):
+                raise ValueError(
+                    "Saved listing has no verified version history; use update=True "
+                    "with versions='all' to refresh it"
+                )
 
     def resolve_all_listings(self) -> None:
         """Recursively resolve listings for this query and all sub-queries."""
