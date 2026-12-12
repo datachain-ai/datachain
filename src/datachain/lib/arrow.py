@@ -1862,10 +1862,7 @@ class ArrowGenerator(Generator):
                 parent_prefix = ".".join(info.path[:-1]) + "."
                 if not any(c.startswith(parent_prefix) for c in present):
                     continue
-                parent_tag: ParentTag | None = None
-                if info.tagged_parent is not None:
-                    p_parts, layout, arm = info.tagged_parent
-                    parent_tag = (f"{'.'.join(p_parts)}.{TYPE_TAG_FIELD}", layout, arm)
+                parent_tag: ParentTag | None = info.tagged_parent
                 added_defaults[col] = (File._ADDED_COLUMNS[info.field], parent_tag)
         wanted = {
             *names,
@@ -2252,7 +2249,7 @@ def _signal_paths(
     if len(signals) < len(paths):
         raise ValueError(f"Columns {list(paths)} name a column more than once")
     return {
-        path: anno | None if signal_schema.tagged_parent(path) else anno  # type: ignore[misc]
+        path: anno | None if signal_schema.parent_tag(path) else anno  # type: ignore[misc]
         for path, anno in signals.items()
     }
 
@@ -2361,9 +2358,8 @@ def _parent_tags(
         # A path the file lacks is left out of the row, so no tag decides it.
         if not any(c.startswith(f"{path}.") for c in names):
             continue
-        if (found := signal_schema.tagged_parent(path)) is not None:
-            parent, layout, arm = found
-            parents[path] = (f"{parent}.{TYPE_TAG_FIELD}", layout, arm)
+        if (found := signal_schema.parent_tag(path)) is not None:
+            parents[path] = found
     return parents
 
 

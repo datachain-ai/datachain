@@ -1,4 +1,5 @@
-from typing import TypeAlias
+from collections.abc import Iterator
+from typing import Any, TypeAlias
 
 import sqlalchemy as sa
 from sqlalchemy import Float, Integer, cast
@@ -59,3 +60,21 @@ class Column(sa.ColumnClause, metaclass=ColumnMeta):
 C = Column
 
 ColumnExpr: TypeAlias = sa.ColumnElement
+
+
+def iter_expr_nodes(expr: Any) -> Iterator[Any]:
+    """Yield each distinct node in an expression DAG once in pre-order."""
+    if expr is None:
+        return
+    seen: set[int] = set()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        node_id = id(node)
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        yield node
+        get_children = getattr(node, "get_children", None)
+        if get_children is not None:
+            stack.extend(reversed(tuple(get_children())))

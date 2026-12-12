@@ -242,7 +242,6 @@ def _get_shared_result_key(
 
 
 def _validate_result_keys(dc: "DataChain", sources: Sequence["DatasetQuery"]) -> None:
-    from datachain.lib.dc.datachain import _paired_key_columns
     from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
     from datachain.lib.utils import DataChainParamsError
 
@@ -256,8 +255,7 @@ def _validate_result_keys(dc: "DataChain", sources: Sequence["DatasetQuery"]) ->
             else SignalSchema.from_column_types(source.column_types or {})
         )
         try:
-            _paired_key_columns(
-                source_schema,
+            source_schema.pair_keys(
                 [on] if isinstance(on, str) else on,
                 dc.signals_schema,
                 [right_on] if isinstance(right_on, str) else right_on,

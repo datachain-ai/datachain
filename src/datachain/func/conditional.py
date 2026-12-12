@@ -27,7 +27,7 @@ class _IsNoneFunc(_TagAwareFunc):
     """``isnone``: a tagged union is None when its ``_type_tag`` is NULL; any other
     column is plain ``col IS NULL``."""
 
-    def is_nullable_result(
+    def _compute_is_nullable(
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
@@ -50,7 +50,7 @@ class _IsNoneFunc(_TagAwareFunc):
 class _CaseFunc(Func):
     """``case`` preserves nullable return values and unmatched rows."""
 
-    def is_nullable_result(
+    def _compute_is_nullable(
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
@@ -75,7 +75,7 @@ class _LogicalFunc(Func):
     """``and_``/``or_``/``not_`` are nullable when any operand is (three-valued
     logic). Operands may be ``ColumnExpr`` in ``args``, so check ``cols`` too."""
 
-    def is_nullable_result(
+    def _compute_is_nullable(
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
@@ -91,14 +91,14 @@ class _GreatestLeastFunc(Func):
     """Result type follows the input columns when a schema is available, so a
     string result isn't mis-declared as int (returned as bytes on ClickHouse)."""
 
-    def get_result_type(
+    def _compute_result_type(
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
         if signals_schema is not None and self._db_cols:
             inferred = self._result_type_from_db_cols(signals_schema)
             if inferred is not None:
                 return inferred
-        return super().get_result_type(signals_schema)
+        return super()._compute_result_type(signals_schema)
 
 
 def greatest(*args: str | Column | Func | float) -> Func:

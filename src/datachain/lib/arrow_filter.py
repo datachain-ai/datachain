@@ -14,11 +14,11 @@ from sqlalchemy.sql.elements import (
     Null,
     UnaryExpression,
 )
-from sqlalchemy.sql.visitors import iterate
 
 from datachain.hash_utils import hash_column_elements
 from datachain.lib.data_model import unwrap_optional
 from datachain.lib.utils import normalize_col_names
+from datachain.query.schema import iter_expr_nodes
 from datachain.query.sql_filter import COMPARISONS, conjuncts, literal, plain_column
 
 _NOT = (sa_op.inv, sa_op.is_false, sa_op.is_true)
@@ -88,36 +88,40 @@ def _compare(
 
 
 def _arrow_predicate(
-    expr: Any, fields: dict[str, tuple[str, type]]
+    expr: Any,
+    fields: dict[str, tuple[str, type]],
+    _memo: dict[int, pc.Expression | None] | None = None,
 ) -> pc.Expression | None:
     """Translate a SQL predicate over `fields` to Arrow, or None if it can't be."""
-    while isinstance(expr, Grouping):
-        expr = expr.element
-    if isinstance(expr, BooleanClauseList) and expr.operator in (and_, or_):
-        parts = [_arrow_predicate(c, fields) for c in expr.clauses]
-        return (
-            None
-            if not parts or any(p is None for p in parts)
-            else reduce(expr.operator, parts)  # type: ignore[arg-type,return-value]
-        )
-    if isinstance(expr, UnaryExpression) and expr.operator in _NOT:
-        inner = _arrow_predicate(expr.element, fields)
-        return (
-            None
-            if inner is None
-            else (inner if expr.operator is sa_op.is_true else ~inner)
-        )
-    if (field := _filter_field(expr, fields)) is not None and field[1] is bool:
+    memo = _memo if _memo is not None else {}
+    expr_id = id(expr)
+    if expr_id in memo:
+        return memo[expr_id]
+
+    res: pc.Expression | None = None
+    cur = expr
+    while isinstance(cur, Grouping):
+        cur = cur.element
+    if isinstance(cur, BooleanClauseList) and cur.operator in (and_, or_):
+        parts = [_arrow_predicate(c, fields, memo) for c in cur.clauses]
+        if parts and not any(p is None for p in parts):
+            res = reduce(cur.operator, parts)  # type: ignore[arg-type,return-value]
+    elif isinstance(cur, UnaryExpression) and cur.operator in _NOT:
+        inner = _arrow_predicate(cur.element, fields, memo)
+        if inner is not None:
+            res = inner if cur.operator is sa_op.is_true else ~inner
+    elif (field := _filter_field(cur, fields)) is not None and field[1] is bool:
         # a dictionary-encoded bool has no `invert`/`and` kernel; `==` decodes it
-        return pc.field(field[0]) == True  # noqa: E712
-    if (
-        isinstance(expr, BinaryExpression)
+        res = pc.field(field[0]) == True  # noqa: E712
+    elif (
+        isinstance(cur, BinaryExpression)
         # e.g. between(..., symmetric=True); "_" keys are SQLAlchemy internals
-        and not any(v for k, v in expr.modifiers.items() if not k.startswith("_"))
-        and (field := _filter_field(expr.left, fields)) is not None
+        and not any(v for k, v in cur.modifiers.items() if not k.startswith("_"))
+        and (field := _filter_field(cur.left, fields)) is not None
     ):
-        return _compare(pc.field(field[0]), expr.operator, expr.right, field[1])
-    return None
+        res = _compare(pc.field(field[0]), cur.operator, cur.right, field[1])
+    memo[expr_id] = res
+    return res
 
 
 def to_arrow_filter(
@@ -126,14 +130,20 @@ def to_arrow_filter(
     """Translate the pushable conjuncts of `filters` to an Arrow predicate, the
     input column names it reads, and a hash of the SQL clauses translated."""
     fields = _filter_fields(schema, output)
+    memo: dict[int, pc.Expression | None] = {}
     pushed = [
         (clause, expr)
         for clause in conjuncts(filters)
-        if (expr := _arrow_predicate(clause, fields)) is not None
+        if (expr := _arrow_predicate(clause, fields, memo)) is not None
     ]
     if not pushed:
         return None
     clauses, exprs = zip(*pushed, strict=True)
-    used = {c.name for e in clauses for c in iterate(e) if isinstance(c, ColumnClause)}
+    used = {
+        c.name
+        for e in clauses
+        for c in iter_expr_nodes(e)
+        if isinstance(c, ColumnClause)
+    }
     columns = tuple(raw for n, (raw, _) in fields.items() if n in used)
     return reduce(and_, exprs), columns, hash_column_elements(list(clauses))

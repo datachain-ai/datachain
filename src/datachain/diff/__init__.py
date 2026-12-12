@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from datachain.func import ifelse
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainColumnError, unique_name
-from datachain.query.schema import DEFAULT_DELIMITER, Column
+from datachain.query.schema import Column
 from datachain.sql.types import String
 
 if TYPE_CHECKING:
@@ -40,7 +40,7 @@ def _md5_differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
 def _check_status_col(name: str | None, schema: SignalSchema) -> None:
     if name and (
         "." in name
-        or DEFAULT_DELIMITER in name
+        or C.is_nested(name)
         or name == "sys"
         or schema.values.get(name, str) is not str
     ):
@@ -56,19 +56,20 @@ def _default_compare(
     every matched row modified."""
 
     def nodes(schema: SignalSchema, keys: list[str]) -> list[tuple[str, bool]]:
-        paths = [schema.to_db_col(k) for k in keys]
-        tree = schema.get_flat_tree(include_sys=False)
-        names = [(DEFAULT_DELIMITER.join(p), sub) for p, _, sub, _ in tree]
+        key_paths = [
+            entry.path
+            if (entry := schema.resolve_node(k)) is not None
+            else tuple(k.split("."))
+            for k in keys
+        ]
         # Skip keys with their fields and parent models; the parents' other
         # fields stay.
         return [
-            (n, sub)
-            for n, sub in names
+            (e.db_name, e.has_subtree)
+            for e in schema.schema_entries(include_sys=False)
             if not any(
-                k == n
-                or k.startswith(n + DEFAULT_DELIMITER)
-                or n.startswith(k + DEFAULT_DELIMITER)
-                for k in paths
+                e.path[: len(kp)] == kp or kp[: len(e.path)] == e.path
+                for kp in key_paths
             )
         ]
 
@@ -78,36 +79,12 @@ def _default_compare(
     return [n for n, sub in left_nodes if not sub]
 
 
-def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool]]:
-    """Each node under ``name`` by its DB path relative to ``name``: its DB name
-    and whether it is a model node."""
-    prefix = schema.to_db_col(name)
-    nodes = (
-        (DEFAULT_DELIMITER.join(path), sub)
-        for path, _, sub, _ in schema.resolve(name).get_flat_tree(include_sys=False)
-    )
-    return {db.removeprefix(prefix): (db, sub) for db, sub in nodes}
-
-
 def _pair_leaves(
     left: SignalSchema, right: SignalSchema, names: list[str], right_names: list[str]
 ) -> tuple[list[str] | None, list[str] | None]:
     """DB columns of each compared pair, matched by their path under it; None when
     the shapes differ."""
-    lpaths = [_paths(left, name) for name in names]
-    rpaths = [_paths(right, name) for name in right_names]
-    lcols: list[str] = []
-    rcols: list[str] = []
-    for lp, rp in zip(lpaths, rpaths, strict=True):
-        if {(k, sub) for k, (_, sub) in lp.items()} != {
-            (k, sub) for k, (_, sub) in rp.items()
-        }:
-            return None, None
-        for path, (col, sub) in lp.items():
-            if not sub:
-                lcols.append(col)
-                rcols.append(rp[path][0])
-    return lcols, rcols
+    return left.pair_compare_leaves(right, names, right_names)
 
 
 def _pair_keys(
@@ -219,16 +196,8 @@ def _compare(  # noqa: C901
         else set()
     )
     default_md5_cols = (
-        {
-            DEFAULT_DELIMITER.join(info.path)
-            for info in schema.added_file_columns()
-            if info.field == "md5"
-        }
-        & {
-            DEFAULT_DELIMITER.join(info.path)
-            for info in right_schema.added_file_columns()
-            if info.field == "md5"
-        }
+        schema.inherited_file_columns("md5")
+        & right_schema.inherited_file_columns("md5")
         & synthesized_md5
         if default_compare
         else set()
@@ -375,13 +344,6 @@ def compare_and_split(
     return chains
 
 
-def _is_file_md5_col(schema: SignalSchema, db_col: str) -> bool:
-    return any(
-        info.field == "md5" and DEFAULT_DELIMITER.join(info.path) == db_col
-        for info in schema.added_file_columns()
-    )
-
-
 def _by_md5(
     differs: list[sa.ColumnElement[bool]],
     left: SignalSchema,
@@ -398,7 +360,10 @@ def _by_md5(
         rm = cast("list[str]", right.resolve(md5[1]).db_signals())[0]
     except SignalResolvingError:
         return differs
-    if not (_is_file_md5_col(left, lm) and _is_file_md5_col(right, rm)):
+    if not (
+        left.has_inherited_file_field(lm, "md5")
+        and right.has_inherited_file_field(rm, "md5")
+    ):
         return differs
     left_md5, right_md5 = C(lm), right_column(rm)
     both = sa.func.coalesce(sa.and_(left_md5 != "", right_md5 != ""), sa.false())
