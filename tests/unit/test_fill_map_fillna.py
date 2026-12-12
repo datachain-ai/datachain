@@ -7,7 +7,7 @@ from pydantic import BaseModel
 import datachain as dc
 from datachain import C, DataModel, File, func, llm
 from datachain.lib.signal_schema import SignalResolvingError
-from datachain.lib.udf import BindContext, BoundSpec, Mapper
+from datachain.lib.udf import BatchMapper, BindContext, BoundSpec, Mapper
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.llm import engine as llm_engine
 from datachain.query.dataset import UDFStep
@@ -409,6 +409,7 @@ def test_fill_map_prefetch_runs_only_on_matched_rows(test_session, tmp_path):
         udf_step = next(
             s for s in reversed(filled._query.steps) if isinstance(s, UDFStep)
         )
+        assert udf_step.mask_col in (udf_step.used_columns() or set())
         if prefetch is not None:
             assert udf_step.udf.prefetch == prefetch
         assert sorted(filled.to_list("id", "y")) == [(1, 99), (2, 5), (3, 7)]
@@ -436,6 +437,7 @@ def test_fill_map_one_percent_only_processes_masked_rows(test_session):
     assert rows[42] == 420
     assert rows[0] == 0
     assert rows[99] == 99
+    assert len(res.to_list("id")) == n
 
     # Zero matching rows skips UDF completely.
     calls.clear()
@@ -570,12 +572,21 @@ def test_fill_map_validation_errors(test_session):
     def bad_param(x: str) -> int:
         return len(x)
 
+    def opt_ret(x: int) -> int | None:
+        return x
+
+    class _Batched(BatchMapper):
+        def process(self, x: list[int]) -> list[int]:
+            return x
+
     chain = dc.read_values(x=[1, 2], y=[10, None], session=test_session)
     cases = [
         ({}, DataChainParamsError, "at least one named signal"),
         ({"where": True, "y": lambda x: x}, DataChainParamsError, "ColumnExpr or Func"),
         ({"y": 123}, DataChainParamsError, "is not callable"),
+        ({"y": _Batched()}, DataChainParamsError, "only Mapper subclasses"),
         ({"y": bad_ret}, DataChainParamsError, "incompatible with callable return"),
+        ({"where": C("x") > 0, "x": opt_ret}, DataChainParamsError, "is non-optional"),
         (
             {"y": MultiOutputBoundSpec()},
             DataChainParamsError,

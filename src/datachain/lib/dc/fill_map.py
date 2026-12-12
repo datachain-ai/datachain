@@ -2,7 +2,7 @@ import inspect
 import itertools
 import math
 from types import UnionType
-from typing import TYPE_CHECKING, Annotated, Any, TypeVar, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeVar, Union, get_args, get_origin
 
 from datachain.func.conditional import (
     _coalesce_literal,
@@ -43,8 +43,6 @@ def _normalize_type(tp: Any) -> Any:
     origin = get_origin(tp)
     if origin is None:
         return tp
-    if origin is Annotated:
-        return _normalize_type(get_args(tp)[0])
     if origin in (Union, UnionType):
         arms = frozenset(_normalize_type(a) for a in get_args(tp))
         return (Union, arms) if len(arms) > 1 else next(iter(arms))
