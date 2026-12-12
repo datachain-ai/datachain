@@ -105,3 +105,24 @@ def test_s3_bucket_status_overrides_global_asynchronous_config(monkeypatch):
     monkeypatch.setattr("datachain.client.s3._head_bucket", head)
     assert ClientS3.bucket_status("b", key="k", secret="s").access == "authenticated"  # noqa: S106
     assert seen_async == [False, False]
+
+
+def test_s3_bucket_status_keeps_explicit_creds_when_conf_sets_anon_true(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "s3", {"anon": True})
+    seen = []
+
+    def head(fs, name):
+        fs.connect()
+        if fs.anon:
+            seen.append(("anon", fs.key, fs.secret))
+            return 403, None
+        creds = fs.s3._request_signer._credentials
+        seen.append(("auth", creds.access_key, creds.secret_key))
+        return 200, None
+
+    monkeypatch.setattr("datachain.client.s3._head_bucket", head)
+    status = ClientS3.bucket_status("b", key="CALL-K", secret="CALL-S")  # noqa: S106
+    assert status.access == "authenticated"
+    assert seen == [("anon", None, None), ("auth", "CALL-K", "CALL-S")]

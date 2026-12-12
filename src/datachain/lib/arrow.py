@@ -322,6 +322,40 @@ _AZURE_CONNECTION_KEYS = {
     "BlobEndpoint": "account_url",
     "SharedAccessSignature": "sas_token",
 }
+_AZURE_CONFLICTING_FIELDS = frozenset(
+    {
+        "account_name",
+        "account_key",
+        "account_url",
+        "endpoint_url",
+        "sas_token",
+        "client_id",
+        "client_secret",
+        "tenant_id",
+        "credential",
+    }
+)
+_LANCE_S3_CRED_KEYS = frozenset(
+    {"aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_token"}
+)
+
+
+def _apply_azure_connection_string(
+    src: dict[str, Any], explicit_config: dict[str, Any] | None
+) -> None:
+    if not (conn := src.get("connection_string")):
+        return
+    parts = dict(p.split("=", 1) for p in conn.split(";") if "=" in p)
+    for field in list(src):
+        if field in _AZURE_CONFLICTING_FIELDS or field.startswith("azure_storage_"):
+            src.pop(field, None)
+    if (parts.get("AccountKey") or parts.get("SharedAccessSignature")) and (
+        "anon" not in (explicit_config or {})
+    ):
+        src.pop("anon", None)
+    for key, name in _AZURE_CONNECTION_KEYS.items():
+        if (val := parts.get(key)) is not None:
+            src[name] = val
 
 
 def _resolve_lance_source_config(
@@ -345,12 +379,32 @@ def _resolve_lance_source_config(
         from datachain.client.azure import AzureClient
 
         src = AzureClient._apply_config(src)
-        if conn := src.get("connection_string"):
-            parts = dict(p.split("=", 1) for p in conn.split(";") if "=" in p)
-            for key, name in _AZURE_CONNECTION_KEYS.items():
-                if src.get(name) is None:
-                    src[name] = parts.get(key)
+        _apply_azure_connection_string(src, config)
     return src, opts
+
+
+def _merge_lance_overrides(
+    scheme: str,
+    prefix: str,
+    opts: dict[str, str],
+    storage_options: dict[str, Any],
+) -> dict[str, str]:
+    if any(
+        k.lower().endswith(_LANCE_SECRETS) and v not in (None, "")
+        for k, v in storage_options.items()
+    ):
+        # requests signed with credentials of their own, even on a public bucket
+        opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
+    if scheme == "s3" and any(
+        k.lower() in {"aws_access_key_id", "aws_secret_access_key"}
+        and v not in (None, "")
+        for k, v in storage_options.items()
+    ):
+        opts = {k: v for k, v in opts.items() if k.lower() not in _LANCE_S3_CRED_KEYS}
+    given = {k.lower() for k, v in storage_options.items() if v is not None}
+    opts = {k: v for k, v in opts.items() if k.lower() not in given}
+    opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
+    return opts
 
 
 def _lance_storage_options(
@@ -382,15 +436,7 @@ def _lance_storage_options(
     if src.get("anon") or src.get("token") == "anon":
         opts[f"{prefix.removesuffix('storage_')}skip_signature"] = "true"
     if storage_options:
-        if any(
-            k.lower().endswith(_LANCE_SECRETS) and v not in (None, "")
-            for k, v in storage_options.items()
-        ):
-            # requests signed with credentials of their own, even on a public bucket
-            opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
-        given = {k.lower() for k, v in storage_options.items() if v is not None}
-        opts = {k: v for k, v in opts.items() if k.lower() not in given}
-        opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
+        opts = _merge_lance_overrides(scheme, prefix, opts, storage_options)
     lower = {k.lower(): v for k, v in opts.items()}
     ep = (
         lower.get("aws_endpoint")

@@ -74,7 +74,16 @@ def test_bucket_status_rejects_path_component(uri):
             HttpError({"code": 404, "message": ""}),
             BucketStatus(False, "denied", "GCS bucket 'b' not found"),
         ),
-        (PermissionError, OSError("boom"), BucketStatus(True, "denied", GCS_DENIED)),
+        (
+            PermissionError,
+            HttpError({"code": 403, "message": ""}),
+            BucketStatus(True, "denied", GCS_DENIED),
+        ),
+        (
+            PermissionError,
+            PermissionError("denied"),
+            BucketStatus(True, "denied", GCS_DENIED),
+        ),
     ],
     ids=[
         "anon-ok",
@@ -85,7 +94,8 @@ def test_bucket_status_rejects_path_component(uri):
         "auth-forbidden",
         "auth-perm-denied",
         "auth-http-404",
-        "auth-oserror",
+        "auth-http-403",
+        "auth-permission-error",
     ],
 )
 @patch.object(GCSClient, "create_fs")
@@ -98,6 +108,16 @@ def test_gcs_bucket_status(mock_create_fs, anon_effect, auth_effect, expected):
     anon_fs._call.assert_awaited_once_with(
         "GET", "b/{}/o", "b", maxResults=1, json_out=True
     )
+
+
+@patch.object(GCSClient, "create_fs")
+def test_gcs_bucket_status_propagates_connection_error(mock_create_fs):
+    anon_fs, auth_fs = MagicMock(), MagicMock()
+    mock_create_fs.side_effect = [anon_fs, auth_fs]
+    anon_fs._call = AsyncMock(side_effect=PermissionError)
+    auth_fs._info = AsyncMock(side_effect=ConnectionResetError("reset"))
+    with pytest.raises(ConnectionResetError):
+        GCSClient.bucket_status("b")
 
 
 def test_gcs_bucket_status_reports_failed_credential_construction():

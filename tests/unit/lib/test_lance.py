@@ -1101,6 +1101,57 @@ def test_lance_storage_options_applies_fsspec_gcs_anon_config(monkeypatch):
     ) == {"google_service_account": "/sa.json"}
 
 
+def test_lance_azure_connection_string_overrides_conf_account_and_key(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "az",
+        {
+            "account_name": "defaultaccount",
+            "account_key": "defaultkey",
+            "sas_token": "defaultsas",
+        },
+    )
+    opts = arrow._lance_storage_options(
+        "az://container/tbl.lance",
+        {"connection_string": "AccountName=callaccount;AccountKey=callkey"},
+    )
+    assert opts == {
+        "azure_storage_account_name": "callaccount",
+        "azure_storage_account_key": "callkey",
+    }
+
+
+def test_lance_s3_explicit_storage_options_strip_inherited_session_token(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {"key": "OLD-KEY", "secret": "OLD-SECRET", "token": "OLD-TOKEN"},
+    )
+    opts = arrow._lance_storage_options(
+        "s3://bucket/tbl.lance",
+        {},
+        {"AWS_ACCESS_KEY_ID": "NEW-KEY", "AWS_SECRET_ACCESS_KEY": "NEW-SECRET"},
+    )
+    assert opts == {
+        "AWS_ACCESS_KEY_ID": "NEW-KEY",
+        "AWS_SECRET_ACCESS_KEY": "NEW-SECRET",
+    }
+
+
+def test_lance_s3_explicit_config_credentials_override_conf_anon_true(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "s3", {"anon": True})
+    opts = arrow._lance_storage_options(
+        "s3://bucket/tbl.lance", {"key": "EK", "secret": "ES"}
+    )
+    assert opts == {"aws_access_key_id": "EK", "aws_secret_access_key": "ES"}
+
+
 @pytest.mark.parametrize("storage_version", ["2.0", None])
 def test_read_lance_blob_columns_as_bytes(tmp_dir, test_session, storage_version):
     rl = partial(dc.read_lance, session=test_session)

@@ -24,7 +24,7 @@ from google.auth.exceptions import (
 
 from datachain.lib.file import File, FileRow
 
-from .fsspec import BucketStatus, RangeListedClient
+from .fsspec import BucketStatus, RangeListedClient, _parse_bool_option
 from .ranges import Keep, Page
 
 try:
@@ -71,10 +71,28 @@ class _GCSCached(_Cached):
         return super().__call__(*args, **kwargs)
 
 
+class _ADCValueError(Exception):
+    def __init__(self, original: ValueError) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
 # Partition fsspec's instance cache when credential environment changes.
 class _GCSFileSystem(GCSFileSystem, metaclass=_GCSCached):
     def __init__(self, *args, credential_token=None, **kwargs):
-        super().__init__(*args, **kwargs)
+        token = kwargs.get("token", args[2] if len(args) > 2 else None)
+        access = kwargs.get("access", args[1] if len(args) > 1 else "full_control")
+        try:
+            super().__init__(*args, **kwargs)
+        except ValueError as exc:
+            if not hasattr(self, "credentials") and access in self.scopes:
+                if token == "cache":  # noqa: S105
+                    raise DefaultCredentialsError("No GCS credentials found") from exc
+                if token == "google_default":  # noqa: S105
+                    raise _ADCValueError(exc) from exc
+            raise
+        if token == "cache" and not _has_real_credentials(self):  # noqa: S105
+            raise DefaultCredentialsError("No GCS credentials found")
 
 
 def _adc_key_lock(key: str) -> threading.Lock:
@@ -150,6 +168,17 @@ def _has_real_credentials(fs: GCSFileSystem) -> bool:
     return creds is not None and not isinstance(creds, AnonymousCredentials)
 
 
+def _has_explicit_session_auth(session_kwargs: dict[str, Any] | None) -> bool:
+    if not isinstance(session_kwargs, dict):
+        return False
+    if session_kwargs.get("auth") is not None:
+        return True
+    headers = dict(session_kwargs.get("headers") or ())
+    return any(
+        k.lower() == "authorization" and v not in (None, "") for k, v in headers.items()
+    )
+
+
 def _prepare_session_kwargs(
     session_kwargs: dict[str, Any] | None, *, anonymous: bool
 ) -> dict[str, Any]:
@@ -167,6 +196,7 @@ def _prepare_session_kwargs(
     headers["Accept-Encoding"] = "gzip"
     if anonymous:
         base.pop("auth", None)
+        base["trust_env"] = False
     return {
         **base,
         "auto_decompress": False,
@@ -220,15 +250,23 @@ class GCSClient(RangeListedClient):
     )
 
     @staticmethod
-    def _normalize_gcs_kwargs(kwargs: dict[str, Any]) -> bool | None:
-        anon = kwargs.pop("anon", None)
-        if creds := os.environ.get("DATACHAIN_GCP_CREDENTIALS"):
+    def _normalize_gcs_kwargs(
+        kwargs: dict[str, Any], *, explicit_token: bool = False
+    ) -> bool | None:
+        anon = _parse_bool_option(kwargs.pop("anon", None))
+        if isinstance(kwargs.get("token"), AnonymousCredentials):
+            if anon is False:
+                raise DefaultCredentialsError("No GCS credentials found")
+            kwargs["token"] = "anon"  # noqa: S105
+        if not explicit_token and (
+            creds := os.environ.get("DATACHAIN_GCP_CREDENTIALS")
+        ):
             kwargs["token"] = json.loads(creds)
         if kwargs.get("token") is None and os.environ.get(
             "GOOGLE_APPLICATION_CREDENTIALS"
         ):
             kwargs["token"] = "google_default"  # noqa: S105
-        if anon:
+        if anon is True:
             kwargs["token"] = "anon"  # noqa: S105
         elif anon is False and kwargs.get("token") == "anon":
             raise ValueError("anon=False conflicts with token='anon'")
@@ -240,6 +278,10 @@ class GCSClient(RangeListedClient):
     ) -> tuple[dict[str, Any], bool | None]:
         defaults = dict(apply_config(cls.FS_CLASS, {}))
         explicit = dict(kwargs)
+        if "anon" in defaults:
+            defaults["anon"] = _parse_bool_option(defaults["anon"])
+        if "anon" in explicit:
+            explicit["anon"] = _parse_bool_option(explicit["anon"])
 
         if isinstance(defaults.get("session_kwargs"), dict) and isinstance(
             explicit.get("session_kwargs"), dict
@@ -255,23 +297,23 @@ class GCSClient(RangeListedClient):
                 )
             explicit["session_kwargs"] = merged_sk
 
-        if (
-            explicit.get("token") is not None
-            and "anon" not in explicit
-            and defaults.get("anon") is True
-        ):
+        explicit_token = explicit.get("token") is not None
+        if explicit_token and "anon" not in explicit:
             defaults.pop("anon", None)
         if (
             explicit.get("anon") is False
             and "token" not in explicit
-            and defaults.get("token") == "anon"
+            and (
+                defaults.get("token") == "anon"
+                or isinstance(defaults.get("token"), AnonymousCredentials)
+            )
         ):
             defaults.pop("token", None)
         if explicit.get("anon") is True and "token" not in explicit:
             defaults.pop("token", None)
 
         merged = defaults | explicit
-        anon = cls._normalize_gcs_kwargs(merged)
+        anon = cls._normalize_gcs_kwargs(merged, explicit_token=explicit_token)
         return merged, anon
 
     @classmethod
@@ -286,51 +328,29 @@ class GCSClient(RangeListedClient):
         kwargs, anon = cls._apply_gcs_config(kwargs)
         raw_session_kwargs = kwargs.get("session_kwargs")
         credential = kwargs.get("token")
+        explicit_session_auth = _has_explicit_session_auth(raw_session_kwargs)
         kwargs["session_kwargs"] = _prepare_session_kwargs(
             raw_session_kwargs, anonymous=(credential == "anon")
         )
 
         key = _credential_key(kwargs)
         if credential is None:
-            with _adc_key_lock(key):
-                error: GoogleAuthError | ValueError | None = None
-                # ADC already discovers GCE credentials; gcsfs's cloud fallback
-                # repeats it.
-                for method in ("google_default", "cache"):
-                    if (
-                        method == "google_default"
-                        and anon is not False
-                        and _adc_failed_recently(key)
-                    ):
-                        continue
-                    try:
-                        fs = super().create_fs(
-                            **kwargs | {"token": method, "credential_token": key}
-                        )
-                    except (GoogleAuthError, ValueError) as exc:
-                        if method == "google_default" and not isinstance(
-                            exc, TransportError
-                        ):
-                            _record_adc_failure(key)
-                        error = error or exc
-                        continue
-                    if _has_real_credentials(fs):
-                        if method == "google_default":
-                            _clear_adc_failure(key)
-                        return cast("GCSFileSystem", fs)
-                    _evict_fs(fs)
-                if anon is False:
-                    raise error or DefaultCredentialsError("No GCS credentials found")
+            fs = cls._discover_fs(kwargs, key, anon=anon)
+            if fs is not None:
+                return fs
             kwargs["token"] = "anon"  # noqa: S105
             kwargs["session_kwargs"] = _prepare_session_kwargs(
-                raw_session_kwargs, anonymous=True
+                raw_session_kwargs, anonymous=not explicit_session_auth
             )
         elif isinstance(credential, str) and credential != "anon":
             kwargs["credential_token"] = key
 
         if credential == "google_default":
             with _adc_key_lock(key):
-                fs = super().create_fs(**kwargs)
+                try:
+                    fs = super().create_fs(**kwargs)
+                except _ADCValueError as exc:
+                    raise exc.original from exc.__cause__
                 if anon is False and not _has_real_credentials(fs):
                     _evict_fs(fs)
                     raise DefaultCredentialsError("No GCS credentials found")
@@ -347,6 +367,47 @@ class GCSClient(RangeListedClient):
             _evict_fs(fs)
             raise DefaultCredentialsError("No GCS credentials found")
         return cast("GCSFileSystem", fs)
+
+    @classmethod
+    def _discover_fs(
+        cls, kwargs: dict[str, Any], key: str, *, anon: bool | None
+    ) -> GCSFileSystem | None:
+        adc_errors: tuple[type[Exception], ...] = (
+            (GoogleAuthError, _ADCValueError)
+            if issubclass(cls.FS_CLASS, _GCSFileSystem)
+            else (GoogleAuthError, ValueError)
+        )
+        with _adc_key_lock(key):
+            error: Exception | None = None
+            # ADC already discovers GCE credentials; gcsfs's cloud fallback
+            # repeats it.
+            for method in ("google_default", "cache"):
+                if (
+                    method == "google_default"
+                    and anon is not False
+                    and _adc_failed_recently(key)
+                ):
+                    continue
+                try:
+                    fs = super().create_fs(
+                        **kwargs | {"token": method, "credential_token": key}
+                    )
+                except adc_errors as exc:
+                    actual = exc.original if isinstance(exc, _ADCValueError) else exc
+                    if method == "google_default" and not isinstance(
+                        actual, TransportError
+                    ):
+                        _record_adc_failure(key)
+                    error = error or actual
+                    continue
+                if _has_real_credentials(fs):
+                    if method == "google_default":
+                        _clear_adc_failure(key)
+                    return cast("GCSFileSystem", fs)
+                _evict_fs(fs)
+            if anon is False:
+                raise error or DefaultCredentialsError("No GCS credentials found")
+        return None
 
     @classmethod
     def bucket_status(cls, name: str, **kwargs) -> BucketStatus:  # noqa: PLR0911
@@ -404,19 +465,28 @@ class GCSClient(RangeListedClient):
             return BucketStatus(exists=True, access="denied", error=str(e))
         except GoogleAuthError as e:
             return BucketStatus(exists=True, access="denied", error=str(e))
-        except (PermissionError, HttpError, OSError) as e:
-            if isinstance(e, HttpError) and e.code == 404:
-                return BucketStatus(
-                    exists=False,
-                    access="denied",
-                    error=f"GCS bucket '{name}' not found",
-                )
+        except PermissionError:
             return BucketStatus(
                 exists=True,
                 access="denied",
                 error=f"Access denied to GCS bucket '{name}'"
                 " — check credentials/permissions",
             )
+        except HttpError as e:
+            if e.code == 404:
+                return BucketStatus(
+                    exists=False,
+                    access="denied",
+                    error=f"GCS bucket '{name}' not found",
+                )
+            if e.code in (401, 403):
+                return BucketStatus(
+                    exists=True,
+                    access="denied",
+                    error=f"Access denied to GCS bucket '{name}'"
+                    " — check credentials/permissions",
+                )
+            raise
 
     @staticmethod
     def _write_kwargs(cfg: "WriteConfig", *, streaming: bool) -> dict[str, Any]:
@@ -450,7 +520,10 @@ class GCSClient(RangeListedClient):
         (see https://cloud.google.com/storage/docs/access-public-data#api-link).
         """
         content_disposition = kwargs.pop("content_disposition", None)
-        if self.fs.storage_options.get("token") == "anon":
+        if self.fs.storage_options.get("token") == "anon" or isinstance(
+            getattr(getattr(self.fs, "credentials", None), "credentials", None),
+            AnonymousCredentials,
+        ):
             query = f"?generation={version_id}" if version_id else ""
             # Public URL must be URI-encoded. Preserve '/' so object keys that
             # use it as a delimiter stay readable.

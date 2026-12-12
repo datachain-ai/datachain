@@ -1202,17 +1202,27 @@ def test_gcs_anonymous_client_strips_authorization_header_and_auth(monkeypatch):
                     "X-Trace": "keep-me",
                 },
                 "auth": object(),
+                "trust_env": True,
             }
         },
     )
 
-    for kwargs in ({"anon": True}, {}):
+    for kwargs in ({"anon": True}, {"token": "anon"}):
         fs = GCSClient.create_fs(**kwargs, skip_instance_cache=True)
         headers = fs.session_kwargs["headers"]
         assert "auth" not in fs.session_kwargs
+        assert fs.session_kwargs["trust_env"] is False
         assert all(k.lower() != "authorization" for k in headers)
         assert headers["Accept-Encoding"] == "gzip"
         assert headers["X-Trace"] == "keep-me"
+
+    monkeypatch.setitem(conf, "gs", {})
+    fs_http_auth = GCSClient.create_fs(
+        session_kwargs={"headers": {"Authorization": "Bearer MY-TOKEN"}},
+        skip_instance_cache=True,
+    )
+    assert fs_http_auth.session_kwargs["headers"]["Authorization"] == "Bearer MY-TOKEN"
+    assert fs_http_auth.session_kwargs["headers"]["Accept-Encoding"] == "gzip"
 
 
 @pytest.mark.usefixtures("no_gcp_credentials")
@@ -1440,3 +1450,130 @@ def test_gcs_env_credentials_skip_auto_anon(monkeypatch, tmp_path, env_var):
     assert session_cfg.get("anon") is None
     assert list_cfg.get("anon") is None
     probe.assert_not_called()
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+@pytest.mark.parametrize("raw_false", ["false", "FALSE", "0", "no"])
+def test_gcs_ini_string_boolean_anon_false_consults_adc(monkeypatch, mocker, raw_false):
+    from fsspec.config import conf
+
+    cred = Credentials("adc-cred")
+    default = mocker.patch("google.auth.default", return_value=(cred, "proj"))
+    monkeypatch.setitem(conf, "gs", {"anon": raw_false})
+    fs = GCSClient.create_fs(skip_instance_cache=True)
+    assert fs.credentials.credentials is cred
+    default.assert_called_once()
+
+    monkeypatch.setitem(conf, "gs", {"anon": "true"})
+    fs_anon = GCSClient.create_fs(skip_instance_cache=True)
+    assert fs_anon.credentials.token == "anon"  # noqa: S105
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_explicit_token_anon_overrides_conf_anon_false_and_env(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "gs", {"anon": False})
+    fs = GCSClient.create_fs(token="anon", skip_instance_cache=True)  # noqa: S106
+    assert fs.credentials.token == "anon"  # noqa: S105
+
+    monkeypatch.setitem(conf, "gs", {})
+    monkeypatch.setenv(
+        "DATACHAIN_GCP_CREDENTIALS", '{"client_email": "sa@example.com"}'
+    )
+    fs_env = GCSClient.create_fs(token="anon", skip_instance_cache=True)  # noqa: S106
+    assert fs_env.credentials.token == "anon"  # noqa: S105
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_restore_token_cache_validates_exact_project_match(monkeypatch):
+    import pickle
+
+    from fsspec.spec import AbstractFileSystem
+
+    from datachain.client.gcs import _GCSFileSystem
+
+    monkeypatch.setattr(_GCSFileSystem, "_cache", {})
+    tokens = {("proj-a", "full_control"): Credentials("cred-a")}
+    monkeypatch.setattr("gcsfs.credentials.GoogleCredentials.tokens", tokens)
+
+    fs = GCSClient.create_fs(token="cache", project="proj-a")  # noqa: S106
+    raw_pickle = pickle.dumps(fs)
+    raw_json = fs.to_json()
+
+    # Replace cache with only another project's token: restore must fail cleanly.
+    _GCSFileSystem._cache.clear()
+    tokens.clear()
+    tokens[("proj-b", "full_control")] = Credentials("cred-b")
+
+    with pytest.raises(DefaultCredentialsError, match="No GCS credentials found"):
+        pickle.loads(raw_pickle)  # noqa: S301
+    assert _GCSFileSystem._cache == {}
+
+    with pytest.raises(DefaultCredentialsError, match="No GCS credentials found"):
+        AbstractFileSystem.from_json(raw_json)
+    assert _GCSFileSystem._cache == {}
+
+    # Also simulate gcsfs >= 2026.12 raising ValueError on cache miss during restore.
+    monkeypatch.setattr(
+        "gcsfs.credentials.GoogleCredentials._connect_cache",
+        lambda self: (_ for _ in ()).throw(ValueError("No cached tokens")),
+    )
+    with pytest.raises(DefaultCredentialsError, match="No GCS credentials found"):
+        AbstractFileSystem.from_json(raw_json)
+    assert _GCSFileSystem._cache == {}
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_unrelated_constructor_error_does_not_poison_adc_failures(
+    monkeypatch, mocker
+):
+    from datachain.client.gcs import _ADC_FAILURES, _GCSFileSystem
+
+    class _ExtendedGCS(_GCSFileSystem, ExtendedGcsFileSystem):
+        pass
+
+    monkeypatch.setattr(GCSClient, "FS_CLASS", _ExtendedGCS)
+    monkeypatch.setattr(_ExtendedGCS, "_cache", {})
+    cred = Credentials("adc-ok")
+    mocker.patch("google.auth.default", return_value=(cred, "proj"))
+
+    with pytest.raises(ValueError, match="max_workers"):
+        GCSClient.create_fs(memmove_max_workers=0, skip_instance_cache=True)
+    assert _ADC_FAILURES == {}
+
+    with pytest.raises(ValueError, match="access must be one of"):
+        GCSClient.create_fs(access="invalid_scope", skip_instance_cache=True)
+    assert _ADC_FAILURES == {}
+
+    fs = GCSClient.create_fs(skip_instance_cache=True)
+    assert fs.credentials.credentials is cred
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_anonymous_credentials_object_normalizes_for_url():
+    client = GCSClient.from_name(
+        "b",
+        MagicMock(),
+        {"token": AnonymousCredentials(), "skip_instance_cache": True},
+    )
+    assert client.url("a b.jpg") == "https://storage.googleapis.com/b/a%20b.jpg"
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_bucket_status_propagates_connection_reset_and_500(monkeypatch):
+    from gcsfs.retry import HttpError
+
+    anon_fs, auth_fs = MagicMock(), MagicMock()
+    anon_fs._call = AsyncMock(side_effect=PermissionError("denied"))
+
+    for err in (
+        ConnectionResetError("reset by peer"),
+        HttpError({"code": 500, "message": "internal"}),
+    ):
+        auth_fs._info = AsyncMock(side_effect=err)
+        monkeypatch.setattr(
+            GCSClient, "create_fs", MagicMock(side_effect=[anon_fs, auth_fs])
+        )
+        with pytest.raises(type(err)):
+            GCSClient.bucket_status("b")

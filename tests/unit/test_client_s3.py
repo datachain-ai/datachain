@@ -1671,32 +1671,44 @@ def test_connect_does_not_mutate_global_conf_retries_or_break_cache(monkeypatch)
     }
 
 
-def test_s3_named_profile_with_credentials_skips_auto_anon(monkeypatch):
+def test_s3_named_profile_with_credentials_skips_auto_anon(monkeypatch, tmp_path):
     from datachain.client.fsspec import BucketStatus
     from datachain.lib.storage_config import client_configs
 
-    monkeypatch.setattr("datachain.client.s3._CREDENTIAL_CHECKS", {})
-
-    class _FakeSession:
-        def __init__(self, profile=None):
-            self.profile = profile
-
-        def get_credentials(self):
-            return object() if self.profile == "reader" else None
-
-    monkeypatch.setattr("datachain.client.s3.Session", _FakeSession)
+    cfg_file = tmp_path / "config"
+    creds_file = tmp_path / "credentials"
+    cfg_file.write_text(
+        "[profile endpoint-only]\n"
+        "endpoint_url = http://127.0.0.1:9000\n"
+        "region = us-east-1\n\n"
+        "[profile role-prof]\n"
+        "role_arn = arn:aws:iam::123456789012:role/demo\n"
+        "source_profile = base\n\n"
+        "[profile sso-prof]\n"
+        "sso_start_url = https://example.awsapps.com/start\n"
+    )
+    creds_file.write_text(
+        "[reader]\naws_access_key_id = AKIA\naws_secret_access_key = SECRET\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(cfg_file))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds_file))
+    monkeypatch.setattr(
+        "botocore.session.Session.get_credentials",
+        MagicMock(side_effect=RuntimeError("ProxyConnectionError")),
+    )
 
     probe = MagicMock(return_value=BucketStatus(exists=True, access="anonymous"))
     monkeypatch.setattr(ClientS3, "bucket_status", probe)
 
-    reader_cfg, _ = client_configs(
-        ["s3://public/a"],
-        session=None,
-        anon=None,
-        client_config={"profile": "reader"},
-        versions=False,
-    )
-    assert reader_cfg == {"profile": "reader"}
+    for profile in ("reader", "role-prof", "sso-prof"):
+        cfg, _ = client_configs(
+            ["s3://public/a"],
+            session=None,
+            anon=None,
+            client_config={"profile": profile},
+            versions=False,
+        )
+        assert cfg == {"profile": profile}
     probe.assert_not_called()
 
     ep_cfg, _ = client_configs(
@@ -1708,3 +1720,143 @@ def test_s3_named_profile_with_credentials_skips_auto_anon(monkeypatch):
     )
     assert ep_cfg == {"profile": "endpoint-only", "anon": True}
     probe.assert_called_once()
+
+
+@pytest.mark.parametrize("raw_anon", ["true", "TRUE", "1", "yes"])
+def test_s3_ini_string_boolean_anon_scrubs_configured_secrets(monkeypatch, raw_anon):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "anon": raw_anon,
+            "aws_access_key_id": "OLD-KEY",
+            "aws_secret_access_key": "OLD-SECRET",
+            "client_kwargs": {"aws_session_token": "OLD-TOKEN"},
+        },
+    )
+    fs = ClientS3.create_fs(skip_instance_cache=True)
+    assert fs.anon is True
+    raw_pickle = pickle.dumps(fs)
+    raw_json = fs.to_json()
+    for secret in ("OLD-KEY", "OLD-SECRET", "OLD-TOKEN"):
+        assert secret not in str(fs.storage_options)
+        assert secret.encode() not in raw_pickle
+        assert secret not in raw_json
+
+
+@pytest.mark.parametrize("conf_anon", [True, "true"])
+def test_s3_conf_anon_true_displaced_by_explicit_credentials(monkeypatch, conf_anon):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(conf, "s3", {"anon": conf_anon})
+    fs = ClientS3.create_fs(
+        key="EK",
+        secret="ES",  # noqa: S106
+        skip_instance_cache=True,
+    )
+    assert fs.anon is not True
+    fs.connect()
+    creds = fs.s3._request_signer._credentials
+    assert (creds.access_key, creds.secret_key) == ("EK", "ES")
+
+
+def test_s3_explicit_profile_strips_inherited_conf_static_credentials(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "key": "CK",
+            "secret": "CS",
+            "token": "CT",
+            "client_kwargs": {"aws_session_token": "CT2", "verify": False},
+        },
+    )
+    fs = ClientS3.create_fs(profile="my-profile", skip_instance_cache=True)
+    raw_pickle = pickle.dumps(fs)
+    for secret in ("CK", "CS", "CT", "CT2"):
+        assert secret not in str(fs.storage_options)
+        assert secret.encode() not in raw_pickle
+    assert fs.storage_options.get("profile") == "my-profile"
+    assert fs.client_kwargs == {"verify": False}
+
+
+def test_s3_same_call_credential_duplicates_do_not_crash_connect():
+    fs_null = ClientS3.create_fs(
+        key="TOP-K",
+        secret="TOP-S",  # noqa: S106
+        client_kwargs={
+            "aws_access_key_id": None,
+            "aws_secret_access_key": None,
+            "verify": False,
+        },
+        anon=False,
+        skip_instance_cache=True,
+    )
+    fs_null.connect()
+    creds_null = fs_null.s3._request_signer._credentials
+    assert (creds_null.access_key, creds_null.secret_key) == ("TOP-K", "TOP-S")
+    assert fs_null.client_kwargs == {"verify": False}
+
+    fs_conflict = ClientS3.create_fs(
+        key="TOP-K",
+        secret="TOP-S",  # noqa: S106
+        client_kwargs={
+            "aws_access_key_id": "NEST-K",
+            "aws_secret_access_key": "NEST-S",
+        },
+        anon=False,
+        skip_instance_cache=True,
+    )
+    fs_conflict.connect()
+    creds_conflict = fs_conflict.s3._request_signer._credentials
+    assert (creds_conflict.access_key, creds_conflict.secret_key) == ("TOP-K", "TOP-S")
+    assert "NEST-S" not in str(fs_conflict.storage_options)
+
+
+def test_s3_retries_merge_replaces_conflicting_attempt_count_spelling(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {"config_kwargs": {"retries": {"total_max_attempts": 9, "mode": "standard"}}},
+    )
+    fs = ClientS3.create_fs(
+        anon=True,
+        config_kwargs={"retries": {"max_attempts": 0}},
+        skip_instance_cache=True,
+    )
+    assert fs.storage_options["config_kwargs"]["retries"] == {
+        "max_attempts": 0,
+        "mode": "standard",
+    }
+    fs.connect()
+    assert fs.s3._client_config.retries["total_max_attempts"] == 1
+    assert fs.s3._client_config.retries["mode"] == "standard"
+    assert fs.storage_options["config_kwargs"]["retries"] == {
+        "max_attempts": 0,
+        "mode": "standard",
+    }
+    assert conf["s3"]["config_kwargs"]["retries"] == {
+        "total_max_attempts": 9,
+        "mode": "standard",
+    }
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {"config_kwargs": {"retries": {"max_attempts": 5, "mode": "adaptive"}}},
+    )
+    fs2 = ClientS3.create_fs(
+        anon=True,
+        config_kwargs={"retries": {"total_max_attempts": 2}},
+        skip_instance_cache=True,
+    )
+    assert fs2.config_kwargs["retries"] == {
+        "total_max_attempts": 2,
+        "mode": "adaptive",
+    }
