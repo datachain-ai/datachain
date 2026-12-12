@@ -3650,11 +3650,8 @@ class DataChain:
                 Falls back to `'copy'` if symlinking fails.
             num_threads: number of threads to use for exporting files.
                 By default, it uses 5 threads.
-            anon: If True, we will treat cloud bucket as a public one. Default behavior
-                depends on the previous session configuration (e.g. happens in the
-                initial `read_storage`) and particular cloud storage client
-                implementation (e.g. S3 fallbacks to anonymous access if no credentials
-                were found).
+            anon: True writes without credentials; False requires credentials;
+                None (default) leaves the client config as is.
             client_config: Optional configuration for the destination storage client
 
         Example:

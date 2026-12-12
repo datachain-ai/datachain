@@ -22,7 +22,7 @@ The `type=` parameter selects the right File subclass (`ImageFile`, `VideoFile`,
 
 The chain runs over a saved listing of the storage, a snapshot that later runs reuse. A saved listing of the URI, or of a prefix above it, younger than 4 hours is reused; otherwise the storage is listed and saved, and `update=True` lists it again. `dc.listings()` shows the saved listings. On a versioned bucket the chain holds current objects by default; for old versions and deleted objects see [Versioned Buckets](listing-storage.md#versioned-buckets).
 
-For public buckets, pass `anon=True` explicitly; for explicit keys or an S3-compatible storage such as MinIO, pass `client_config`:
+A public bucket is detected; `anon=True` skips the detection. For explicit keys or an S3-compatible storage such as MinIO, pass `client_config`:
 
 ```python
 chain = dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)

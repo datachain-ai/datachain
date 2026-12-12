@@ -94,7 +94,8 @@ def read_storage(
         recursive: search recursively for the given path.
         update: list the storage again instead of reusing a saved listing.
             Default is False.
-        anon: If True, we will treat cloud bucket as public one.
+        anon: True reads without credentials; None (default) detects a public
+            bucket; False requires credentials.
         versions: If False, list only current objects, without versions.
             If True, list every version and return the latest ones. If "all",
             return retained versions and rows for deleted objects (see Notes),

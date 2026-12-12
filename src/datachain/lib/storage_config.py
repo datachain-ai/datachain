@@ -12,7 +12,11 @@ def _backends_have_credentials(uris, client_config: dict | None) -> bool:
             seen.add(Client.get_implementation(str(uri)))
         except NotImplementedError:
             return True
-    return any(c.has_explicit_credentials(client_config) for c in seen)
+    for client in seen:
+        config = client._apply_config(client_config or {})
+        if config.get("anon") is not None or client.has_explicit_credentials(config):
+            return True
+    return False
 
 
 def _all_buckets_anonymous(uris, client_config: dict | None) -> bool:
@@ -64,9 +68,10 @@ def client_configs(
     for single_uri in uris:
         validate_cloud_bucket_name(str(single_uri))
     config = _session_client_config(session, client_config, in_memory)
+    if anon is None:
+        anon = config.get("anon")
     if (
         anon is None
-        and config.get("anon") is None
         and not _backends_have_credentials(uris, config)
         and _all_buckets_anonymous(uris, config)
     ):

@@ -25,6 +25,7 @@ from dvc_objects.fs.system import reflink
 from fsspec import Callback
 from fsspec.asyn import get_loop, sync
 from fsspec.callbacks import DEFAULT_CALLBACK
+from fsspec.config import apply_config
 from fsspec.spec import AbstractBufferedFile
 
 from datachain.cache import Cache
@@ -56,6 +57,30 @@ _CONTENT_RANGE = re.compile(r"bytes (\d+)-(-?\d+)/(\d+|\*)", re.IGNORECASE)
 _CHECKED_CACHES = {"none", "readahead", "adaptive"}
 
 ResultQueue = asyncio.Queue[Sequence[Any] | None]
+
+
+_BOOL_STRINGS = {
+    "true": True,
+    "1": True,
+    "yes": True,
+    "on": True,
+    "false": False,
+    "0": False,
+    "no": False,
+    "off": False,
+}
+
+
+def _parse_bool_option(value: Any, *, name: str = "boolean option") -> bool | None:
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        parsed = _BOOL_STRINGS.get(value.strip().lower())
+        if parsed is not None:
+            return parsed
+    raise ValueError(f"Invalid boolean value for {name!r}: {value!r}")
 
 
 def is_cloud_uri(uri: str) -> bool:
@@ -148,11 +173,15 @@ class Client(ABC):
     encode_page: Callable[[list], Any] | None = None
 
     @classmethod
+    def _apply_config(cls, client_config: dict[str, Any]) -> dict[str, Any]:
+        return apply_config(cls.FS_CLASS, client_config)
+
+    @classmethod
     def has_explicit_credentials(cls, client_config: dict | None) -> bool:
-        """True if client_config contains any backend-specific credential key."""
+        """True if client_config supplies credentials for this backend."""
         if not client_config:
             return False
-        return any(k in client_config for k in cls.CREDENTIAL_KEYS)
+        return any(client_config.get(k) is not None for k in cls.CREDENTIAL_KEYS)
 
     def __init__(self, name: str, fs_kwargs: dict[str, Any], cache: Cache) -> None:
         self.name = name
