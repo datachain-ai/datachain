@@ -247,7 +247,7 @@ def test_mutate_preserves_json_field_names_and_values(
 
 def test_mutate_copies_mixed_case_json_subtree(tmp_dir, test_session):
     path = tmp_dir / "input.json"
-    path.write_text('[{"myItem": {"xY": 7, "z": 3}, "other": 1}]')
+    path.write_text('[{"other": 1, "myItem": {"xY": 7, "z": 3}}]')
     chain = dc.read_json(path, session=test_session)
 
     result = chain.mutate(Out=dc.C("json.myItem")).select("Out").to_pandas()
