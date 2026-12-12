@@ -1,4 +1,3 @@
-import copy
 import logging
 import re
 import warnings
@@ -109,6 +108,19 @@ def _canonical(value: Any) -> Any:
             "caching (full recompute every run).",
             stacklevel=2,
         )
+    return value
+
+
+def _snapshot(value: Any) -> Any:
+    """Recursively copy plain config containers, leaving opaque objects intact."""
+    if isinstance(value, dict):
+        return {k: _snapshot(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_snapshot(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot(v) for v in value)
+    if isinstance(value, set):
+        return {_snapshot(v) for v in value}
     return value
 
 
@@ -469,18 +481,23 @@ class LLMSpec(BoundSpec):
         # Snapshot mutable config so edits after .map(spec) cannot diverge from `_id`.
         spec = replace(
             self,
+            col=self.col if self._multi_cols is None else dict(self._multi_cols),
             into=list(self.into) if self.into is not None else None,
             fallback=(
                 list(self.fallback)
                 if isinstance(self.fallback, list)
                 else self.fallback
             ),
-            params=copy.deepcopy(self.params),
+            params=_snapshot(self.params),
         )
         # .gen() fans a list schema into rows; .map() keeps the whole value.
         to_many = getattr(ctx.target, "is_output_batched", False)
         model = spec._resolve_model(ctx.settings)
-        llm_params = ctx.settings.llm_params
+        llm_params = (
+            _snapshot(ctx.settings.llm_params)
+            if isinstance(ctx.settings.llm_params, dict)
+            else ctx.settings.llm_params
+        )
         resolved: list[dict[str, Any]] = []
 
         def params() -> dict[str, Any]:

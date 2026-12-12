@@ -96,11 +96,9 @@ A `VideoFragment` is sampled at `frames` evenly spaced timestamps across
 
 ### Multiple columns
 
-Pass a list of columns—or a `{label: column}` mapping to set custom labels—to
-`complete`, `classify`, or `score` to combine inputs (e.g. multi-camera video
-plus text) in one call. Each input is labeled (unlike a single string `col`),
-`type=` applies only to a single string `col`, missing (`None`) entries are
-skipped, and the call is skipped only if every input is `None`.
+If the model needs more than one column at once (for example, two cameras and a
+text note), pass a list of column names—or a `{label: column}` dict to give each
+input a short label:
 
 ```python
 .map(verdict=llm.classify(
@@ -109,6 +107,9 @@ skipped, and the call is skipped only if every input is `None`.
     frames=16,
 ))
 ```
+
+This works in `complete`, `classify`, and `score`. Any `None` column is skipped;
+if all of them are `None`, the model call is skipped.
 
 ## Model selection
 
