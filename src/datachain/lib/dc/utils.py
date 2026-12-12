@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from functools import wraps
 from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
-from sqlalchemy.sql.elements import BindParameter
+from sqlalchemy import BindParameter
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.error import DataChainSkipException
