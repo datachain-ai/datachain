@@ -20,8 +20,11 @@ BUILTIN_MODELS = {
     "HFImage": "datachain.lib.hf",
     "Image": "datachain.lib.file",
     "ImageFile": "datachain.lib.file",
+    "IndexedLeRobotFrames": "datachain.lib.dc.lerobot",
     "Issue": "datachain.evals.types",
     "Laion": "datachain.lib.webdataset_laion",
+    "LeRobotFrames": "datachain.lib.dc.lerobot",
+    "LeRobotSource": "datachain.lib.dc.lerobot",
     "ListingInfo": "datachain.lib.listing_info",
     "McapFile": "datachain.lib.mcap",
     "McapMessage": "datachain.lib.mcap",
@@ -107,7 +110,7 @@ class ModelStore:
         return base_name
 
     @classmethod
-    def register(cls, fr: type):
+    def register(cls, fr: type, *, overwrite: bool = True):
         """Register a class as a data model for deserialization."""
         if (model := ModelStore.to_pydantic(fr)) is None:
             return
@@ -116,6 +119,7 @@ class ModelStore:
         unique_name = model.__name__
         version = ModelStore.get_version(model)
         is_builtin = model.__module__ == BUILTIN_MODELS.get(base_name)
+        allow_overwrite = overwrite and "_modelstore_base_name" not in vars(model)
 
         # Register under both:
         # - `base_name` (logical/original name, from `_modelstore_base_name` when set)
@@ -125,9 +129,13 @@ class ModelStore:
         #   resolve by the runtime class name.
         for name in (base_name, unique_name):
             versions = cls.store.setdefault(name, {})
+            if not allow_overwrite:
+                versions.setdefault(version, model)
+                continue
+            existing = versions.get(version)
             if (
                 is_builtin
-                and (existing := versions.get(version)) is not None
+                and existing is not None
                 and existing.__module__ != model.__module__
                 and (
                     "_modelstore_base_name" not in vars(existing)
@@ -139,7 +147,7 @@ class ModelStore:
 
         for f_info in model.model_fields.values():
             if (anno := ModelStore.to_pydantic(f_info.annotation)) is not None:
-                cls.register(anno)
+                cls.register(anno, overwrite=allow_overwrite)
 
     @classmethod
     def get(

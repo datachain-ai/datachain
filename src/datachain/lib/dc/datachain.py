@@ -53,7 +53,6 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
-    union_layout,
     unwrap_optional,
 )
 from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
@@ -93,7 +92,6 @@ from datachain.query.dataset import (
     DatasetQuery,
     PartitionByType,
     RegenerateSystemColumns,
-    UnionSchemaMismatchError,
     _added_file_column_expr,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
@@ -959,9 +957,9 @@ class DataChain:
         # delta_retry reads the output's current state (error rows, missing rows)
         # and reprocesses based on it. Cache would return stale output and skip
         # the retry work, so chains with delta_retry must always execute.
+        sources = self._query.delta_sources()
         if any(
-            s.delta_spec is not None and s.delta_spec.delta_retry
-            for s in self._query.delta_sources()
+            s.delta_spec is not None and s.delta_spec.delta_retry for s in sources
         ) or (
             self._query.delta_spec is not None and self._query.delta_spec.delta_retry
         ):
@@ -1003,6 +1001,24 @@ class DataChain:
                 # Dataset version not found (e.g deleted by user) - skip
                 # checkpoint and recreate
                 return None
+
+            # The ancestry lookup can select a later save to the same name.
+            # A delta checkpoint must refer to the planned source versions.
+            if sources:
+                deps = self.session.catalog.get_dataset_dependencies(
+                    name, dataset_version.version, project.namespace.name, project.name
+                )
+                pinned = {
+                    (step.dataset.full_name, step.dataset_version)
+                    for s in sources
+                    if (step := s.starting_step) is not None
+                }
+                if not pinned.issubset(
+                    (f"{d.namespace}.{d.project}.{d.name}", d.version)
+                    for d in deps
+                    if d and not d.removed
+                ):
+                    return None
 
             logger.debug(
                 "Reusing dataset version '%s' v%s from job ancestry "
@@ -2563,80 +2579,6 @@ class DataChain:
         )
         return self._evolve(query=query, signal_schema=merged), renames
 
-    def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
-        """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
-        ``Optional[T]`` side, so the result schema doesn't claim ``T`` while the
-        rows hold ``None``. The plain side gets nullable leaves and, for an
-        ``Optional[DataModel]``, a ``present`` ``_type_tag``.
-        """
-        from datachain.lib.signal_schema import SignalSchema
-
-        lvals = self.signals_schema.values
-        rvals = other.signals_schema.values
-        names = set(lvals) - {"sys"}  # a union's own result has no sys
-        if names != set(rvals) - {"sys"}:
-            return self, other  # genuinely different signals -> let union error
-
-        lprom, rprom = dict(lvals), dict(rvals)
-        left_add: dict[str, Any] = {}
-        right_add: dict[str, Any] = {}
-        sentinel_field = TYPE_TAG_FIELD
-
-        def _present_sentinel(arm: Any) -> Any:
-            # the active arm's selector name; nullable to match the _type_tag column
-            col = literal(arm_selector(arm))
-            col.type = SQLType.as_nullable(python_to_sql(str))
-            return col
-
-        def _nullable_leaf_casts(name: str, promoted: dict[str, Any]) -> dict[str, Any]:
-            # Re-cast leaves to nullable so the UNION keeps NULLs on CH (not 0/"").
-            casts: dict[str, Any] = {}
-            sub = SignalSchema({name: promoted[name]})
-            cols = cast(
-                "list[Column]",
-                sub.db_signals(as_columns=True, include_sentinels=False),
-            )
-            for col in cols:
-                ref = Column(col.name)
-                ref.type = col.type
-                casts[col.name] = ref
-            return casts
-
-        def _promote(
-            name: str, inner: Any, prom: dict[str, Any], add: dict[str, Any]
-        ) -> None:
-            prom[name] = inner | None
-            add.update(_nullable_leaf_casts(name, prom))
-            if ModelStore.is_pydantic(inner):
-                add[f"{name}{DEFAULT_DELIMITER}{sentinel_field}"] = _present_sentinel(
-                    inner
-                )
-
-        for name in names:
-            l_inner, l_opt = unwrap_optional(lvals[name])
-            r_inner, r_opt = unwrap_optional(rvals[name])
-            if l_inner != r_inner or l_opt == r_opt:
-                continue
-            if not l_opt:
-                _promote(name, l_inner, lprom, left_add)
-            if not r_opt:
-                _promote(name, r_inner, rprom, right_add)
-
-        left, right = self, other
-        if left_add:
-            schema = SignalSchema(lprom)
-            left = self._evolve(
-                query=self._query.mutate(new_schema=schema, **left_add),
-                signal_schema=schema,
-            )
-        if right_add:
-            schema = SignalSchema(rprom)
-            right = other._evolve(
-                query=other._query.mutate(new_schema=schema, **right_add),
-                signal_schema=schema,
-            )
-        return left, right
-
     def _align_added_file_columns_for_union(
         self, other: "Self"
     ) -> tuple["Self", "Self"]:
@@ -2710,41 +2652,28 @@ class DataChain:
     def union(self, other: "Self") -> "Self":
         """Return the set union of the two datasets.
 
+        Schemas are widened automatically when compatible:
+
+        - Additive ``Optional`` columns (top-level or nested ``DataModel`` fields)
+          present on only one side are filled with ``None`` on the other side.
+        - A column typed ``T`` on one side and ``T | None`` on the other is
+          widened to ``T | None``.
+        - Missing non-optional columns or incompatible types raise
+          ``UnionSchemaMismatchError``.
+
         Parameters:
             other: chain whose rows will be added to `self`.
         """
-        left, right = self._align_added_file_columns_for_union(other)
-        left, right = left._align_optional_for_union(right)
-        self_schema = left.signals_schema
-        other_schema = right.signals_schema
-        # report a union-vs-other mismatch by signal name, not leaked arm columns
-        lv, rv = self_schema.values, other_schema.values
-        for name in set(lv) & set(rv):
-            if lv[name] != rv[name] and (
-                union_layout(lv[name]) is not None or union_layout(rv[name]) is not None
-            ):
-                raise DataChainColumnError(
-                    name,
-                    f"cannot union a '{SignalSchema._type_to_str(lv[name])}' signal "
-                    f"with a '{SignalSchema._type_to_str(rv[name])}' signal; align "
-                    "the column types before union()",
-                )
-        missing_left, missing_right = self_schema.compare_signals(other_schema)
-        # collapse a union's arm-slot leaves back to the signal name
-        missing_left = {self_schema.multiarm_union_root(c) or c for c in missing_left}
-        missing_right = {
-            other_schema.multiarm_union_root(c) or c for c in missing_right
-        }
-        if missing_left or missing_right:
-            raise UnionSchemaMismatchError.from_column_sets(
-                missing_left,
-                missing_right,
-            )
+        from .schema_widening import _UnionSchemaWidener
 
+        left, right = self._align_added_file_columns_for_union(other)
+        left, right = _UnionSchemaWidener(
+            self.session.catalog.warehouse.db.dialect
+        ).align(left, right)
         # Evolve, don't mutate `left` in place — it may be the caller's own chain.
         return left._evolve(
             query=left._query.union(right._query),
-            signal_schema=self_schema.clone_without_sys_signals(),
+            signal_schema=left.signals_schema.clone_without_sys_signals(),
         )
 
     @delta_disabled

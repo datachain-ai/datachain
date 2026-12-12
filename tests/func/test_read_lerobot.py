@@ -1,5 +1,4 @@
 import json
-import logging
 
 import numpy as np
 import pyarrow as pa
@@ -64,6 +63,9 @@ def _make_dataset(root, video_path=VIDEO_PATH):
         f"videos/{WRIST}/to_timestamp": [0.5, 0.8, 0.4],
         "stats/action/mean": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
     }
+    data = root / "data/chunk-000/file-000.parquet"
+    data.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"index": list(range(12))}), data)
     # Two shards, the second with its columns in reverse order.
     table = pa.table(episodes)
     shards = root / "meta" / "episodes" / "chunk-000"
@@ -101,6 +103,16 @@ def test_read_lerobot_episode_metadata(lerobot_dataset, test_session):
     chain = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
 
     assert set(chain.schema) == {
+        "uid",
+        "source_uri",
+        "source_name",
+        "source",
+        "task",
+        "frames",
+        "outcome",
+        "issues",
+        "shard_path",
+        "shard_source",
         "episode_index",
         "tasks",
         "length",
@@ -167,11 +179,12 @@ def test_read_lerobot_skips_episodes_with_missing_videos(
         / VIDEO_PATH.format(video_key=WRIST, chunk_index=0, file_index=1)
     ).unlink()
 
-    with caplog.at_level(logging.WARNING, logger="datachain"):
-        chain = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
+    chain = dc.read_lerobot(
+        lerobot_dataset.as_uri(), session=test_session, missing="skip"
+    )
 
     assert sorted(chain.to_values("episode_index")) == [0, 1]
-    assert "Skipped 1 of 3 episodes" in caplog.text
+    assert "Skipped 1 of 1 episodes" in caplog.text
 
 
 def test_read_lerobot_rejects_non_v3(tmp_dir, test_session):
@@ -223,7 +236,9 @@ def test_read_lerobot_keeps_schema_when_all_videos_missing(
     for video in (lerobot_dataset / "videos").rglob("*.mp4"):
         video.unlink()
 
-    chain = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
+    chain = dc.read_lerobot(
+        lerobot_dataset.as_uri(), session=test_session, missing="skip"
+    )
 
     assert chain.count() == 0
     assert chain.schema["episode_index"] == int | None
@@ -241,8 +256,11 @@ def test_read_lerobot_fails_on_metadata_changed_since_listing(
 
     with pytest.raises(FileNotFoundError, match="changed on the source"):
         dc.read_lerobot(
-            lerobot_dataset.as_uri(), session=test_session, settings={"cache": cache}
-        )
+            lerobot_dataset.as_uri(),
+            session=test_session,
+            settings={"cache": cache},
+            update=False,
+        ).to_list()
 
 
 def test_read_lerobot_reads_metadata_uncached_in_exact_ranges(
@@ -253,7 +271,7 @@ def test_read_lerobot_reads_metadata_uncached_in_exact_ranges(
     spy = mocker.spy(Client, "open_object")
     dc.read_lerobot(
         lerobot_dataset.as_uri(), session=test_session, settings={"cache": True}
-    )
+    ).to_list()
 
     assert spy.call_count == 3  # info.json and two episode shards
     for call in spy.call_args_list:
@@ -271,7 +289,7 @@ def test_read_lerobot_twice_keeps_the_same_schema(lerobot_dataset, test_session)
     assert first.signals_schema.serialize() == second.signals_schema.serialize()
 
 
-def test_read_lerobot_names_videos_by_cameras(lerobot_dataset, test_session):
+def test_read_lerobot_stable_video_model_name(lerobot_dataset, test_session):
     both = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
     info_path = lerobot_dataset / "meta" / "info.json"
     info = json.loads(info_path.read_text())
@@ -281,4 +299,8 @@ def test_read_lerobot_names_videos_by_cameras(lerobot_dataset, test_session):
     top = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session, update=True)
 
     assert list(top.schema["videos"].model_fields) == ["observation_images_top"]
-    assert top.schema["videos"].__name__ != both.schema["videos"].__name__
+    assert (
+        top.schema["videos"].__name__
+        == both.schema["videos"].__name__
+        == "LeRobotVideos"
+    )

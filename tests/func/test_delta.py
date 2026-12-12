@@ -998,6 +998,24 @@ def test_delta_update_no_diff(test_session, tmp_dir, tmp_path, no_studio_dataset
         dc.read_dataset(ds_name, version="1.0.1")
 
 
+def test_delta_pinned_version_when_source_advances(test_session):
+    dc.read_values(id=[1], session=test_session).save("source")
+    dc.read_dataset(
+        "source", version="1.0.0", delta=True, delta_on="id", session=test_session
+    ).save("output")
+    dc.read_values(id=[1, 2], session=test_session).save("source")
+    pinned = dc.read_dataset(
+        "source", version="1.0.1", delta=True, delta_on="id", session=test_session
+    )
+    dc.read_values(id=[1, 2, 3], session=test_session).save("source")
+    saved = pinned.save("output")
+    assert sorted(saved.to_values("id")) == [1, 2]
+    latest = dc.read_dataset(
+        "source", version="1.0.2", delta=True, delta_on="id", session=test_session
+    ).save("output")
+    assert sorted(latest.to_values("id")) == [1, 2, 3]
+
+
 def test_delta_update_after_file_added_outside_glob_reuses_version(
     test_session, tmp_path
 ):
