@@ -9,7 +9,7 @@ nullable-object coverage in one place.
 """
 
 import io
-from typing import Annotated, Optional, Union
+from typing import Annotated, Literal, Optional, Union
 
 import pytest
 from pydantic import BaseModel
@@ -38,6 +38,14 @@ class _Sample(BaseModel):
         (Optional[float], True),
         (Optional[int], True),
         (Optional[str], True),
+        (Literal["a", "b"] | None, True),
+        (Literal[1, 2] | None, True),
+        (Literal["a", None], True),  # noqa: PYI061
+        (str | Literal["a"] | None, True),  # noqa: PYI051
+        (Annotated[str, "doc"] | None, True),
+        (Annotated[str | None, "doc"], True),
+        (Annotated[Literal["a"], "doc"] | None, True),
+        (Literal["a", "b"], False),
         (float, False),
         (Optional[list[int]], False),
     ],
@@ -49,9 +57,11 @@ def test_is_nullable_column_scalar(anno, expected):
 def test_is_nullable_column_float_leaf_under_optional_model():
     class M(DataModel):
         x: float = 0.0
+        kind: Literal["cat", "dog"] = "cat"
 
     schema = SignalSchema({"m": Optional[M]})
     assert schema.is_nullable_column("m__x", float) is True
+    assert schema.is_nullable_column("m__kind", Literal["cat", "dog"]) is True
 
 
 @pytest.mark.parametrize(

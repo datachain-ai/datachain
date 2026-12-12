@@ -1,10 +1,19 @@
 from collections.abc import Mapping
-from typing import Dict, Literal  # noqa: UP035
+from typing import Annotated, Dict, Literal  # noqa: UP035
 
 import pytest
 
 from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.sql.types import JSON, Array, Float, String
+from datachain.sql.types import (
+    JSON,
+    Array,
+    Binary,
+    Boolean,
+    Float,
+    Int64,
+    SQLType,
+    String,
+)
 from tests.unit.lib.test_utils import MyModel
 
 
@@ -14,6 +23,13 @@ from tests.unit.lib.test_utils import MyModel
         (str, String),
         (String, String),
         (Literal["text"], String),
+        (Literal[1, 2], Int64),
+        (Literal[True], Boolean),
+        (Literal[b"x"], Binary),
+        (Literal["a", None], String),  # noqa: PYI061
+        (str | Literal["a"], String),  # noqa: PYI051
+        (str | Literal["a"] | None, String),  # noqa: PYI051
+        (Annotated[Literal["a"], "doc"] | None, String),
         (dict[str, int], JSON),
         (Mapping[str, int], JSON),
         # a zero-argument mapping alias still needs a column
@@ -25,6 +41,13 @@ from tests.unit.lib.test_utils import MyModel
         "str",
         "String",
         "Literal",
+        "Literal-int",
+        "Literal-bool",
+        "Literal-bytes",
+        "Literal-with-None",
+        "str-or-Literal",
+        "str-or-Literal-or-None",
+        "Annotated-Literal-or-None",
         "dict",
         "Mapping",
         "bare-typing-Dict",
@@ -70,3 +93,10 @@ def test_pep_604_union_syntax():
 
     str_literal_union = Literal["a", "b"]
     assert python_to_sql(str_literal_union) == String
+
+
+def test_list_of_optional_literal_is_nullable_element():
+    sql_type = python_to_sql(list[Literal["a", "b"] | None])
+    assert sql_type.to_dict() == Array(SQLType.as_nullable(String)).to_dict()
+    lit_none_list = python_to_sql(list[Literal["a", None]])  # noqa: PYI061
+    assert lit_none_list.to_dict() == Array(SQLType.as_nullable(String)).to_dict()

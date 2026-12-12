@@ -55,7 +55,11 @@ from datachain.lib.convert.flatten import (
     iter_field_columns,
     union_value_match,
 )
-from datachain.lib.convert.python_to_sql import python_to_sql
+from datachain.lib.convert.python_to_sql import (
+    is_scalar_sql_annotation,
+    python_to_sql,
+    unwrap_nullable_annotation,
+)
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.convert.unflatten import (
     ModelReader,
@@ -63,7 +67,6 @@ from datachain.lib.convert.unflatten import (
     unflatten_to_json_pos,
 )
 from datachain.lib.data_model import (
-    NULLABLE_SCALARS,
     TYPE_TAG_FIELD,
     DataModel,
     DataType,
@@ -1238,11 +1241,12 @@ class SignalSchema:
 
     def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
-        type default: its base type is in ``NULLABLE_SCALARS`` and it is either an
-        ``Optional[scalar]`` or sits under an ``Optional[DataModel]`` ancestor."""
-        inner, is_optional = unwrap_optional(anno)
-        if inner not in NULLABLE_SCALARS:
+        type default: its base type maps to a scalar in ``NULLABLE_SCALARS`` and
+        it either accepts ``None`` or sits under an ``Optional[DataModel]``
+        ancestor."""
+        if not is_scalar_sql_annotation(anno):
             return False
+        _, is_optional = unwrap_nullable_annotation(anno)
         return is_optional or self.enclosing_type_tag(db_col) is not None
 
     def _db_leaf_sql_type(self, path: list[str], anno: DataType) -> Any:
@@ -2000,11 +2004,11 @@ class SignalSchema:
 
         def _nullable(type_: DataType, nullable: bool) -> DataType:
             # widen scalars/unions/models; collections can't be Nullable on CH
-            inner, is_optional = unwrap_optional(type_)
+            inner, is_optional = unwrap_nullable_annotation(type_)
             if not nullable or is_optional:
                 return type_
             if (
-                inner in NULLABLE_SCALARS
+                is_scalar_sql_annotation(inner)
                 or ModelStore.is_pydantic(inner)
                 or union_layout(inner) is not None
             ):
