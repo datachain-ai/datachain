@@ -727,8 +727,8 @@ def test_added_file_columns_restricts_to_file_models_and_compatible_annotations(
         is_deleted: bool = False
 
     class NullableMd5File(File):
-        md5: str | None = None
-        is_deleted: bool | None = None
+        md5: str | None = None  # type: ignore[assignment]
+        is_deleted: bool | None = None  # type: ignore[assignment]
 
     class IntMd5File(File):
         md5: int = 0  # type: ignore[assignment]
