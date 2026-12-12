@@ -1007,10 +1007,11 @@ class _MultiSignalMapper(Mapper):
         *,
         bound_columns: dict[str, list[str]] | None = None,
         batched: bool = False,
+        method_name: str | None = None,
     ):
         super().__init__()
         self.is_input_batched = batched
-        self._method_name = "batch_map" if batched else "map"
+        self._method_name = method_name or ("batch_map" if batched else "map")
         self._signal_map = signal_map
         self._bound_columns = bound_columns or {}
         output_names = set(signal_map)
@@ -1074,7 +1075,7 @@ class _MultiSignalMapper(Mapper):
                     f"{self._method_name}() entry {name!r} is a "
                     f"{type(fn).__name__}; only "
                     "Mapper subclasses (or plain callables) are supported "
-                    "in multi-signal .map() - use .gen() / .agg() for "
+                    f"in multi-signal .{self._method_name}() - use .gen() / .agg() for "
                     "other UDF types"
                 )
             sig_target = fn.process
@@ -1171,7 +1172,12 @@ class _MultiSignalMapper(Mapper):
         # _bound_columns carries the chain-column routing for BoundSpec entries;
         # the bound closures don't encode it in their bytecode, so we mix it in
         # here to keep different routings distinct.
-        routing = repr(sorted((k, tuple(v)) for k, v in self._bound_columns.items()))
+        routing = repr(
+            (
+                list(self._signal_map),
+                sorted((k, tuple(v)) for k, v in self._bound_columns.items()),
+            )
+        )
         parts.append(hashlib.sha256(routing.encode()).hexdigest())
         parts.append(self.params.hash() if self.params else "")
         parts.append(self.output.hash())
