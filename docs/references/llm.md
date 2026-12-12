@@ -77,47 +77,37 @@ Rules to keep in mind:
 - A `None` (missing) input skips the model call and yields `None`, so an `llm.*`
   output column is always optional. In `.gen()` a `None` input emits no rows.
 
-A `VideoFragment` is sampled at `frames` evenly spaced times across
-`[start, end)` (default 8). Each frame is resized to `max_edge` pixels on its
-longest side (default 768) and sent as JPEG. Frames are located by presentation
-timestamp, so variable frame rates and non-zero start times work. Duplicate
-frames are skipped:
-
-```python
-.map(verdict=llm.classify("clip", into=["ok", "unsafe"], frames=16))
-```
-
-### Custom rendering hooks
-
-A model can control how it is sent by defining either hook:
-
-- `__llm_text__(self) -> str`: its text form, used wherever the value is sent as
-  text (the input column, `context=`, `embed`).
-- `__llm_content__(self, *, frames=8, max_edge=768) -> list[Content]`: any mix of
-  `Text`, `Image` and `Document` parts from `datachain.llm.content`. It wins over
-  `__llm_text__` for the input column unless `type=` is set. `video_content()`
-  renders one fragment, so a multi-camera model can label each camera:
-
-```python
-from datachain.llm.content import video_content
-
-
-class Cameras(dc.DataModel):
-    top: dc.VideoFragment
-    wrist: dc.VideoFragment
-
-    def __llm_content__(self, *, frames=8, max_edge=768):
-        return [
-            *video_content(self.top, frames=frames, max_edge=max_edge, label="top"),
-            *video_content(self.wrist, frames=frames, max_edge=max_edge, label="wrist"),
-        ]
-```
-
 `embed` takes text only (`str`, `TextFile`, or a model); embedding an image or
 document raises. Embed a text column or a caption you generated, then vector-search:
 
 ```python
 .map(vec=llm.embed("caption"))  # -> list[float]
+```
+
+### Video
+
+A `VideoFragment` is sampled at `frames` evenly spaced timestamps across
+`[start, end)` (default `8`), resized to `max_edge` px on the longest side
+(default `768`), and sent as timestamp-labeled JPEGs:
+
+```python
+.map(verdict=llm.classify("clip", into=["ok", "unsafe"], frames=16))
+```
+
+### Multiple columns
+
+Pass a list of columns—or a `{label: column}` mapping to set custom labels—to
+`complete`, `classify`, or `score` to combine inputs (e.g. multi-camera video
+plus text) in one call. Each input is labeled (unlike a single string `col`),
+`type=` applies only to a single string `col`, missing (`None`) entries are
+skipped, and the call is skipped only if every input is `None`.
+
+```python
+.map(verdict=llm.classify(
+    {"top": "videos.top", "wrist": "videos.wrist", "notes": "notes"},
+    into=["ok", "unsafe"],
+    frames=16,
+))
 ```
 
 ## Model selection
@@ -178,11 +168,8 @@ Reliability is layered:
   calls), caches them, and retries transient fetch errors; tune with
   `.settings(prefetch=N)`.
 - **Model calls**: guarded per call with `retries=` and `fallback=`.
-- **Rows**: with `on_error="null"`, a row whose input cannot be read (e.g. a
-  missing video) or whose call still fails stores `None` (no rows in `.gen()`)
-  and logs a warning, so one bad row does not fail a long job. The default
-  `"raise"` fails the job; switching between `"null"` and `"raise"` invalidates
-  the cache so `None` error rows are not reused under `"raise"`.
+- **Rows**: pass `on_error="null"` (default `"raise"`) to log a warning and store
+  `None` (emit no rows in `.gen()`) on unreadable inputs or failed calls.
 
 Materialized `llm.*` columns are cached and versioned, so re-running a chain reads
 the stored result instead of re-calling the model; the cache invalidates when any

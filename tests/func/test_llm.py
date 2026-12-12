@@ -424,3 +424,48 @@ def test_on_error_change_invalidates_checkpoint(
     with pytest.raises(RuntimeError, match="model m failed"):
         chain.map(res=llm.complete("text", on_error="raise")).save("llm_on_error_out")
     assert len(fake_llm.calls) > calls_after_null
+
+
+def test_params_rejected_with_llm_spec(fake_llm, test_session):
+    chain = dc.read_values(a=["x"], b=["y"], session=test_session).settings(llm="m")
+    with pytest.raises(DataChainParamsError, match="params= cannot be used"):
+        chain.map(res=llm.complete(["a", "b"]), params=["b", "a"])
+
+
+def test_plain_mapper_with_on_error_null_attribute_is_not_rejected(test_session):
+    class CustomMapper(dc.Mapper):
+        on_error = "null"
+
+        def process(self, text: str) -> int:
+            return len(text)
+
+    chain = dc.read_values(text=["hi", "there"], session=test_session).map(
+        n=CustomMapper()
+    )
+    assert chain.to_values("n") == [2, 5]
+
+
+def test_multi_signal_map_swapping_output_names_changes_hash(
+    fake_llm, test_session_tmpfile, monkeypatch
+):
+    from tests.utils import reset_session_job_state
+
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
+
+    dc.read_values(a=["x"], b=["y"], session=test_session_tmpfile).save(
+        "llm_multi_swap_src"
+    )
+    chain = dc.read_dataset(
+        "llm_multi_swap_src", session=test_session_tmpfile
+    ).settings(llm="m")
+
+    p = llm.classify(["a", "b"], into=["P"])
+    q = llm.classify(["a", "b"], into=["Q"])
+
+    reset_session_job_state()
+    first = chain.map(u=p, v=q).save("llm_multi_swap_out")
+    assert first.to_list("u", "v") == [("P", "Q")]
+
+    reset_session_job_state()
+    second = chain.map(v=p, u=q).save("llm_multi_swap_out")
+    assert second.to_list("u", "v") == [("Q", "P")]

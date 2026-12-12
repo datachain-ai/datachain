@@ -13,7 +13,7 @@ from datachain.lib.file import FileError, VideoFile, VideoFragment
 from datachain.lib.settings import Settings
 from datachain.lib.udf import BindContext
 from datachain.llm import engine
-from datachain.llm.content import Image, Text, build_messages, video_content
+from datachain.llm.content import Image, Text, _video_content, build_messages
 from datachain.llm.types import Usage
 from tests.llm_fakes import FakeLiteLLM
 
@@ -62,7 +62,7 @@ def _decoded_jpeg(part: dict) -> PILImage.Image:
 
 
 def test_video_content_interleaves_labels_and_resized_jpegs(clip):
-    parts = video_content(VideoFragment(video=clip, start=0.0, end=1.0), frames=4)
+    parts = _video_content(VideoFragment(video=clip, start=0.0, end=1.0), frames=4)
     assert [type(p) for p in parts] == [Text, Image] * 4
     labels = [p.text for p in parts if isinstance(p, Text)]
     times = ["0.10", "0.30", "0.60", "0.80"]
@@ -70,7 +70,7 @@ def test_video_content_interleaves_labels_and_resized_jpegs(clip):
 
 
 def test_video_content_samples_within_fragment(clip):
-    parts = video_content(
+    parts = _video_content(
         VideoFragment(video=clip, start=0.5, end=0.9), frames=2, label="top"
     )
     assert [p.text for p in parts if isinstance(p, Text)] == [
@@ -80,7 +80,7 @@ def test_video_content_samples_within_fragment(clip):
 
 
 def test_video_content_sends_repeated_frames_once(clip):
-    parts = video_content(VideoFragment(video=clip, start=0.0, end=0.05), frames=8)
+    parts = _video_content(VideoFragment(video=clip, start=0.0, end=0.05), frames=8)
     assert len(parts) == 2
 
 
@@ -99,14 +99,25 @@ def test_video_content_sends_repeated_frames_once(clip):
 def test_video_content_rejects_invalid_range(tmp_path, test_session, start, end):
     fragment = _missing_fragment(tmp_path, test_session, start=start, end=end)
     with pytest.raises(engine.LLMError, match="invalid video fragment range"):
-        video_content(fragment)
+        _video_content(fragment)
 
 
 @pytest.mark.parametrize("field", ["frames", "max_edge"])
 def test_video_content_validates_sampling(tmp_path, test_session, field):
     fragment = _missing_fragment(tmp_path, test_session)
     with pytest.raises(ValueError, match=f"{field} must be a positive int"):
-        video_content(fragment, **{field: True})
+        _video_content(fragment, **{field: True})
+
+
+def test_video_content_rejects_fragment_past_eof_but_allows_last_frame_slice(clip):
+    past_eof = VideoFragment(video=clip, start=5.0, end=6.0)
+    with pytest.raises(engine.LLMError, match="past the end"):
+        _video_content(past_eof, frames=2)
+
+    last_slice = VideoFragment(video=clip, start=0.92, end=1.0)
+    parts = _video_content(last_slice, frames=2)
+    assert len(parts) == 2
+    assert parts[0] == Text(f"[{clip.path} t=0.90s]")
 
 
 def test_build_messages_resizes_video_frames_without_upscaling(clip):
@@ -167,3 +178,79 @@ def test_chain_on_error_raise_fails_on_missing_video(fake_llm, tmp_path, test_se
     )
     with pytest.raises(FileError):
         chain.to_values("desc")
+
+
+def test_chain_multi_camera_and_notes_with_optional_nulls(fake_llm, clip, test_session):
+    top = VideoFragment(video=clip, start=0.0, end=0.5)
+    wrist = VideoFragment(video=clip, start=0.5, end=1.0)
+    chain = (
+        dc.read_values(
+            idx=[0, 1, 2],
+            top=[top, top, None],
+            wrist=[wrist, None, None],
+            notes=["grasp attempt", None, None],
+            session=test_session,
+        )
+        .settings(llm="m")
+        .map(
+            verdict=llm.classify(
+                {"top": "top", "wrist": "wrist", "notes": "notes"},
+                into=["ok", "unsafe"],
+                frames=2,
+            )
+        )
+        .order_by("idx")
+    )
+    assert chain.to_values("verdict") == ["ok", "ok", None]
+    assert len(fake_llm.calls) == 2
+
+    row0 = fake_llm.calls[0]["messages"][0]["content"]
+    row0_texts = [p["text"] for p in row0 if p["type"] == "text"]
+    assert sum(p["type"] == "image_url" for p in row0) == 4
+    assert any(t.startswith("[top t=") for t in row0_texts)
+    assert any(t.startswith("[wrist t=") for t in row0_texts)
+    assert "[notes]\ngrasp attempt" in row0_texts
+
+    row1 = fake_llm.calls[1]["messages"][0]["content"]
+    row1_texts = [p["text"] for p in row1 if p["type"] == "text"]
+    assert sum(p["type"] == "image_url" for p in row1) == 2
+    assert any(t.startswith("[top t=") for t in row1_texts)
+    assert not any("[wrist" in t or "[notes]" in t for t in row1_texts)
+
+
+def test_chain_multi_col_dotted_paths_and_multi_signal_map(
+    fake_llm, clip, test_session
+):
+    class Cameras(dc.DataModel):
+        top: VideoFragment
+        wrist: VideoFragment
+
+    cams = Cameras(
+        top=VideoFragment(video=clip, start=0.0, end=0.5),
+        wrist=VideoFragment(video=clip, start=0.5, end=1.0),
+    )
+    chain = (
+        dc.read_values(videos=[cams], notes=["check grasp"], session=test_session)
+        .settings(llm="m")
+        .map(
+            verdict=llm.classify(
+                ["videos.top", "videos.wrist"], into=["ok", "unsafe"], frames=1
+            ),
+            summary=llm.complete({"cam": "videos.top", "notes": "notes"}, frames=1),
+        )
+    )
+    assert chain.to_list("verdict", "summary") == [("ok", "hello")]
+    verdict_texts = [
+        p["text"]
+        for p in fake_llm.calls[0]["messages"][0]["content"]
+        if p["type"] == "text"
+    ]
+    assert any(t.startswith("[videos.top t=") for t in verdict_texts)
+    assert any(t.startswith("[videos.wrist t=") for t in verdict_texts)
+    summary_texts = [
+        p["text"]
+        for p in fake_llm.calls[1]["messages"][0]["content"]
+        if p["type"] == "text"
+    ]
+    assert any(t.startswith("[cam t=") for t in summary_texts)
+    assert "[notes]\ncheck grasp" in summary_texts

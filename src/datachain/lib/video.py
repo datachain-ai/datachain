@@ -646,7 +646,7 @@ def _seek_pick(
             raise _SequentialDecodeError from exc
         if not got or got[0][1].pts is None:
             raise _SequentialDecodeError
-        if got[0][0] > target + FRAME_INDEX_EPSILON and pts > first_pts:
+        if got[0][0] > target + FRAME_INDEX_EPSILON:
             raise _SequentialDecodeError
         picked.append(got[0])
     return picked

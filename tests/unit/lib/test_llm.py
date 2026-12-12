@@ -23,6 +23,7 @@ from datachain.llm.content import (
     Image,
     Text,
     build_messages,
+    build_multi_messages,
     resolve,
     to_text,
 )
@@ -856,78 +857,174 @@ def test_finish_reason_empty_on_no_choices():
     assert engine._finish_reason(types.SimpleNamespace(choices=[])) == ""
 
 
-class Trajectory(BaseModel):
-    steps: list[str]
+def test_multi_col_sequence_and_mapping_build_labeled_messages(fake_llm):
+    spec = llm.complete(["q", "a"], "grade")
+    assert spec.input_columns() == ["q", "a"]
+    bind(spec, llm="m")("2+2", "4")
+    assert fake_llm.calls[-1]["messages"] == [
+        {"role": "user", "content": "grade\n\n[q]\n2+2\n\n[a]\n4"}
+    ]
 
-    def __llm_text__(self) -> str:
-        return " -> ".join(self.steps)
-
-
-class Clip(BaseModel):
-    name: str
-
-    def __llm_text__(self) -> str:
-        return f"clip {self.name}"
-
-    def __llm_content__(self, *, frames: int = 8, max_edge: int = 768) -> list:
-        label = f"{self.name} frames={frames} edge={max_edge}"
-        return [Text(label), Image(b"J", "x/y")]
-
-
-class BadTextHook(BaseModel):
-    def __llm_text__(self):
-        return 42
-
-
-def test_llm_text_hook_used_for_input_context_and_embed(fake_llm):
-    traj = Trajectory(steps=["plan", "act"])
-    assert resolve(traj) == Text("plan -> act")
-    assert to_text(traj) == "plan -> act"
-    msgs = build_messages("p", "v", context=traj)
-    assert "Context:\nplan -> act" in msgs[0]["content"]
-    bind(llm.embed("t"), llm="m")(traj)
-    assert fake_llm.embedding_calls[-1]["input"] == ["plan -> act"]
-
-
-def test_llm_text_hook_must_return_str():
-    with pytest.raises(engine.LLMError, match=r"__llm_text__\(\) must return str"):
-        to_text(BadTextHook())
-
-
-def test_llm_content_hook_receives_frames_and_max_edge(fake_llm):
-    bind(llm.complete("c", "p", frames=3, max_edge=99), llm="m")(Clip(name="a"))
-    content = fake_llm.calls[-1]["messages"][0]["content"]
-    assert content[0] == {"type": "text", "text": "p"}
-    assert content[1] == {"type": "text", "text": "a frames=3 edge=99"}
+    png = b"\x89PNG\r\n\x1a\n"
+    img = ImageFile(path="a.png", source="s3://x")
+    with mock.patch.object(ImageFile, "read_bytes", return_value=png):
+        msgs = build_multi_messages(
+            "inspect",
+            [("frame", img), ("notes", "ok"), ("empty", ""), ("missing", None)],
+            context="meta",
+        )
+    content = msgs[0]["content"]
+    assert content[0] == {"type": "text", "text": "inspect"}
+    assert content[1] == {"type": "text", "text": "[frame]"}
     assert content[2]["type"] == "image_url"
+    assert content[3] == {"type": "text", "text": "[notes]\nok"}
+    assert content[4] == {"type": "text", "text": "[empty]\n"}
+    assert content[5] == {"type": "text", "text": "Context:\nmeta"}
+    assert len(content) == 6
+
+    with pytest.raises(engine.LLMError, match="empty message"):
+        build_multi_messages(None, [("a", ""), ("b", None)])
+    with pytest.raises(engine.LLMError, match="empty message"):
+        build_multi_messages(None, [("a", "   "), ("b", None)])
 
 
-def test_llm_content_hook_wins_over_text_hook_unless_type_is_set():
-    parts = build_messages(None, Clip(name="a"))[0]["content"]
-    assert [p["type"] for p in parts] == ["text", "image_url"]
-    as_text = build_messages(None, Clip(name="a"), type_="text")[0]["content"]
-    assert as_text == "clip a"
+def test_multi_col_mapping_with_context_and_pickling(fake_llm):
+    spec = llm.classify(
+        {"question": "q", "answer": "a"}, into=["ok", "bad"], context="rubric"
+    )
+    assert spec.input_columns() == ["q", "a", "rubric"]
+    f = bind(spec, llm="m")
+    restored = cloudpickle.loads(cloudpickle.dumps(f))
+    assert restored("2+2", "4", "exact match") == "ok"
+    content = fake_llm.calls[-1]["messages"][0]["content"]
+    assert "[question]\n2+2" in content
+    assert "[answer]\n4" in content
+    assert "Context:\nexact match" in content
+
+
+def test_multi_col_partial_none_and_all_none(fake_llm):
+    spec = llm.complete({"a": "col_a", "b": "col_b"}, "merge")
+    f = bind(spec, llm="m")
+    assert f("only a", None) == "hello"
+    assert fake_llm.calls[-1]["messages"][0]["content"] == "merge\n\n[a]\nonly a"
+
+    fake_llm.calls.clear()
+    assert f(None, None) is None
+    assert fake_llm.calls == []
+
+    spec_usage = llm.complete(["a", "b"], include_usage=True)
+    assert bind(spec_usage, llm="m")(None, None) == (None, Usage())
+
+    spec_gen = llm.complete(["a", "b"], schema=list[Chunk])
+    assert bind(spec_gen, target=GEN, llm="m")(None, None) == []
 
 
 @pytest.mark.parametrize(
-    ("bad_return", "match"),
+    ("fn", "kwargs", "match"),
     [
-        ([{"type": "text", "text": "raw dict"}], "must return Text, Image or Document"),
-        ([], "empty message"),
-        (None, "must return an iterable"),
-        (42, "must return an iterable"),
-        ("raw text", "must return an iterable"),
-        (b"raw bytes", "must return an iterable"),
-        (Text("x"), "must return an iterable"),
+        (llm.complete, {"col": []}, "col sequence must not be empty"),
+        (llm.complete, {"col": {}}, "col mapping must not be empty"),
+        (llm.complete, {"col": b"ab"}, "col must be a column name"),
+        (llm.complete, {"col": ["a", ""]}, "non-empty column names"),
+        (llm.complete, {"col": {"": "a"}}, "non-empty string labels"),
+        (llm.complete, {"col": {"x": ""}}, "non-empty string labels"),
+        (llm.complete, {"col": ["a", "a"]}, "duplicate column names"),
+        (llm.complete, {"col": {"x": "a", "y": "a"}}, "duplicate column names"),
+        (llm.complete, {"col": ["a", "b"], "type": "image"}, "single column name"),
+        (llm.complete, {"col": ["a", "b"], "context": "b"}, "different columns"),
+        (llm.complete, {"col": ["a"], "context": ""}, "non-empty column name"),
+        (llm.complete, {"col": "a", "context": ""}, "non-empty column name"),
+        (llm.embed, {"col": ["a", "b"]}, "single column name"),
     ],
 )
-def test_llm_content_hook_rejects_invalid_returns(bad_return, match):
-    class BadContent(BaseModel):
-        def __llm_content__(self, *, frames: int = 8, max_edge: int = 768):
-            return bad_return
+def test_multi_col_validation(fn, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        fn(**kwargs)
 
-    with pytest.raises(engine.LLMError, match=match):
-        build_messages(None, BadContent())
+
+def test_multi_col_identity_order_labels_and_udf_hash():
+    from datachain.lib.signal_schema import SignalSchema
+    from datachain.lib.udf import Mapper
+    from datachain.lib.udf_signature import UdfSignature
+
+    cols = ["a", "b"]
+    mapping = {"x": "a", "y": "b"}
+    s_ab = llm.complete(cols, "p")
+    s_ba = llm.complete(["b", "a"], "p")
+    s_xy = llm.complete(mapping, "p")
+    s_zy = llm.complete({"z": "a", "y": "b"}, "p")
+
+    # Mutating caller containers after spec creation does not affect the spec.
+    cols.append("c")
+    mapping["w"] = "c"
+    assert s_ab.input_columns() == ["a", "b"]
+    assert s_xy.input_columns() == ["a", "b"]
+
+    ids = {s.identity("m") for s in (s_ab, s_ba, s_xy, s_zy)}
+    assert len(ids) == 4
+
+    def udf_hash(spec):
+        f = bind(spec, llm="m")
+        sign = UdfSignature.parse(
+            "", {"out": f}, None, spec.input_columns(), None, False
+        )
+        return Mapper._create(sign, SignalSchema({"a": str, "b": str})).hash()
+
+    assert len({udf_hash(s) for s in (s_ab, s_ba, s_xy, s_zy)}) == 4
+
+
+def test_multi_col_on_error_null(fake_llm):
+    fake_llm.fail_models = {"m"}
+    f = bind(llm.score({"a": "a", "b": "b"}, on_error="null"), llm="m")
+    assert f("hello", "world") is None
+
+
+def test_multi_col_equality_arity_and_bind_snapshot(fake_llm):
+    assert (
+        llm.complete(["a", "b"])
+        == llm.complete(("a", "b"))
+        == llm.complete({"a": "a", "b": "b"})
+    )
+
+    spec = llm.complete(["a", "b"], "prompt A", temperature=0.1)
+    f = bind(spec, llm="m")
+    spec.prompt = "prompt B"
+    spec.params["temperature"] = 0.9
+
+    with pytest.raises(TypeError, match="expected 2 positional arguments"):
+        f("only_one")
+
+    assert f("x", "y") == "hello"
+    assert fake_llm.calls[-1]["messages"][0]["content"].startswith("prompt A")
+    assert fake_llm.calls[-1]["temperature"] == 0.1
+
+
+def test_on_error_null_identity_includes_retries_and_fallback():
+    base_null = llm.complete("t", "p", on_error="null").identity("m")
+    assert llm.complete("t", "p", on_error="null", retries=3).identity("m") != base_null
+    assert (
+        llm.complete("t", "p", on_error="null", fallback="backup").identity("m")
+        != base_null
+    )
+    assert llm.complete("t", "p", on_error="null", fallback=["b1", "b2"]).identity(
+        "m"
+    ) != llm.complete("t", "p", on_error="null", fallback=["b2", "b1"]).identity("m")
+
+
+def test_all_none_row_skips_llm_params_callback(fake_llm):
+    calls = 0
+
+    def get_creds():
+        nonlocal calls
+        calls += 1
+        return {"api_key": "secret"}
+
+    assert bind(llm.complete("t"), llm="m", llm_params=get_creds)(None) is None
+    assert (
+        bind(llm.complete(["a", "b"]), llm="m", llm_params=get_creds)(None, None)
+        is None
+    )
+    assert calls == 0
 
 
 def test_video_file_error_points_to_video_fragment():
