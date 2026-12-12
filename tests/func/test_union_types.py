@@ -21,8 +21,11 @@ import pytest
 import datachain as dc
 from datachain import C, func
 from datachain.lib.data_model import DataModel
-from datachain.lib.signal_schema import SignalResolvingError
-from datachain.lib.utils import DataChainColumnError, DataChainParamsError
+from datachain.lib.utils import (
+    DataChainColumnError,
+    DataChainError,
+    DataChainParamsError,
+)
 
 
 class _Foo(DataModel):
@@ -564,7 +567,11 @@ def test_merge_widens_union_on_the_padded_side(test_session):
     assert merged.signals_schema.values["value"] == int | str | None
 
 
-def test_to_storage_takes_a_type_qualified_signal(tmp_path, test_session):
+@pytest.mark.parametrize("signal", ["f", "f.TextFile"])
+def test_to_storage_takes_union_root_or_type_qualified_signal(
+    tmp_path, test_session, signal
+):
+    """Exporting a file union works via either root signal or type-qualified arm."""
     from datachain.lib.file import ImageFile, TextFile
 
     src = tmp_path / "a.txt"
@@ -575,10 +582,7 @@ def test_to_storage_takes_a_type_qualified_signal(tmp_path, test_session):
         session=test_session,
     )
     out = tmp_path / "out"
-    with pytest.raises(SignalResolvingError, match=r"ambiguous|not found"):
-        chain.to_storage(out.as_posix(), signal="f", placement="filename")
-
-    chain.to_storage(out.as_posix(), signal="f.TextFile", placement="filename")
+    chain.to_storage(out.as_posix(), signal=signal, placement="filename")
     assert (out / "a.txt").read_text() == "hi"
 
 
@@ -936,6 +940,7 @@ def test_column_optional_model_message(test_session):
 
 
 def test_window_over_readable_arm_path(test_session):
+    """Window ``partition_by`` accepts readable arm paths and rejects ``__``."""
     chain = dc.read_values(
         id=[1, 2, 3, 4, 5],
         value=[5, "x", 5, "y", 2],
@@ -943,12 +948,17 @@ def test_window_over_readable_arm_path(test_session):
         session=test_session,
     )
 
-    def row_numbers(arm_path):
-        w = func.window(partition_by=arm_path, order_by="id")
-        return chain.mutate(rn=func.row_number().over(w)).order_by("id").to_values("rn")
+    w = func.window(partition_by="value.int", order_by="id")
+    assert chain.mutate(rn=func.row_number().over(w)).order_by("id").to_values(
+        "rn"
+    ) == [1, 1, 2, 2, 1]
 
-    # readable arm path and its DB-name form resolve to the same slot
-    assert row_numbers("value.int") == row_numbers("value__int")
+    with pytest.raises(DataChainError, match="not found"):
+        chain.mutate(
+            rn=func.row_number().over(
+                func.window(partition_by="value__int", order_by="id")
+            )
+        )
 
 
 def test_union_arm_name_collision_errors(test_session):
