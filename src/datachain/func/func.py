@@ -90,17 +90,17 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
         return False
     if isinstance(col, Func):
         return col.is_nullable_result(signals_schema)
-    if not isinstance(col, str):
+    if not isinstance(col, (str, Column)):
         # ColumnExpr operand: nullable if any distinct referenced column is.
         seen: set[str] = set()
         for node in iter_expr_nodes(col):
             if (
                 isinstance(node, Column)
-                and (name := getattr(node, "signal_name", node.name))
+                and (name := node.__dict__.get("signal_name", node.name))
                 and name not in seen
             ):
                 seen.add(name)
-                if _source_is_nullable(name, signals_schema):
+                if _source_is_nullable(node, signals_schema):
                     return True
         return False
     if signals_schema.enclosing_type_tag(col) is not None:
@@ -483,19 +483,15 @@ class Func(Function):  # noqa: PLW1641
             return enriched
 
         if isinstance(col, str) and not string_as_literal:
-            if (
-                signals_schema is not None
-                and (resolved := signals_schema.resolve_arm_path(col)) is not None
-            ):
-                col = resolved
-            column_sql_type = (
-                python_to_sql(signals_schema.get_column_type(col))
-                if signals_schema
-                else sql_type
-            )
+            if signals_schema is not None:
+                entry = signals_schema.resolve_leaf(col)
+                column_sql_type = python_to_sql(entry.type_)
+                db_col = entry.db_name
+            else:
+                column_sql_type = sql_type
+                db_col = col
             if inspect.isclass(column_sql_type):
                 column_sql_type = column_sql_type()
-            db_col = signals_schema.to_db_col(col) if signals_schema else col
             column = Column(db_col, column_sql_type)
             column.table = table
             return column
@@ -507,11 +503,16 @@ class Func(Function):  # noqa: PLW1641
         return col
 
     def _window_col(self, key, signals_schema):
-        if not isinstance(key, str):
-            return key
-        if signals_schema is None:
-            return ColumnMeta.to_db_name(key)
-        return signals_schema.to_db_col(key)
+        if isinstance(key, str):
+            if signals_schema is None:
+                return ColumnMeta.to_db_name(key)
+            return signals_schema.resolve_leaf(key).db_name
+        if signals_schema is not None:
+            if isinstance(key, Func):
+                return key.get_column(signals_schema)
+            if isinstance(key, ColumnExpr):
+                return signals_schema.enrich_expr_types(key)
+        return key
 
     def _finalize_column(
         self,

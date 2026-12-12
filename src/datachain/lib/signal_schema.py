@@ -1405,7 +1405,7 @@ class SignalSchema:
                 )
 
     def resolve_node(
-        self, ref: str | Column, *, allow_db: bool = True
+        self, ref: str | Column, *, allow_db: bool = False
     ) -> SchemaEntry | None:
         """Look up the schema node for a signal path, arm shorthand, or column."""
         raw = _ref_name(ref)
@@ -1421,7 +1421,7 @@ class SignalSchema:
             return None
         if (entry := idx.node_by_db.get(raw)) is not None:
             return entry
-        if (arm_path := self.resolve_arm_path(raw)) is not None:
+        if (arm_path := self.resolve_arm_path(raw, allow_dunder=True)) is not None:
             return idx.node_by_path.get(tuple(arm_path.split(".")))
         return None
 
@@ -1457,7 +1457,11 @@ class SignalSchema:
         return (raw,)
 
     def get_column_type(
-        self, col_name: str | Column, with_subtree: bool = False
+        self,
+        col_name: str | Column,
+        with_subtree: bool = False,
+        *,
+        allow_db: bool = False,
     ) -> DataType:
         """
         Returns column type by column name.
@@ -1468,22 +1472,35 @@ class SignalSchema:
 
         If column is not found, raises `SignalResolvingError`.
         """
-        if (entry := self.resolve_node(col_name)) is not None and (
-            with_subtree or not entry.has_subtree
-        ):
-            return entry.type_
-        if (err := self.multiarm_root_error(col_name)) is not None:
-            raise err
-        raise SignalResolvingError([_ref_name(col_name)], "is not found")
+        if with_subtree:
+            if (entry := self.resolve_node(col_name, allow_db=allow_db)) is not None:
+                return entry.type_
+            raise SignalResolvingError([_ref_name(col_name)], "is not found")
+        return self.resolve_leaf(col_name, allow_db=allow_db).type_
 
-    def is_nullable_column(self, ref: str | Column, anno: DataType) -> bool:
+    def resolve_leaf(self, ref: str | Column, *, allow_db: bool = False) -> SchemaEntry:
+        """Resolve a leaf signal entry, raising ``SignalResolvingError`` if
+        missing, a multi-arm root, or a subtree."""
+        if (entry := self.resolve_node(ref, allow_db=allow_db)) is not None and (
+            not entry.has_subtree
+        ):
+            return entry
+        if (err := self.multiarm_root_error(ref, allow_db=allow_db)) is not None:
+            raise err
+        raise SignalResolvingError([_ref_name(ref)], "is not found")
+
+    def is_nullable_column(
+        self, ref: str | Column, anno: DataType, *, allow_db: bool = True
+    ) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
         type default: its base type is in ``NULLABLE_SCALARS`` and it is either an
         ``Optional[scalar]`` or sits under an ``Optional[DataModel]`` ancestor."""
         inner, is_optional = unwrap_optional(anno)
         if inner not in NULLABLE_SCALARS:
             return False
-        return is_optional or self.enclosing_type_tag(ref) is not None
+        return (
+            is_optional or self.enclosing_type_tag(ref, allow_db=allow_db) is not None
+        )
 
     @cached_property
     def _leaf_sql_types(self) -> dict[tuple[str, ...], Any]:
@@ -1591,6 +1608,11 @@ class SignalSchema:
             if not isinstance(field, str):
                 raise SignalResolvingTypeError("select()", field)
             entry = self._require_entry(field)
+            if entry.is_sentinel:
+                raise SignalResolvingError(
+                    [field],
+                    "is an internal _type_tag column and cannot be selected",
+                )
             schema[".".join(entry.path)] = entry.type_
 
         return SignalSchema(schema)
@@ -1663,12 +1685,14 @@ class SignalSchema:
                     flat[tag_col] = name
                     break
 
-    def enclosing_type_tag(self, col: str | Column) -> str | None:
+    def enclosing_type_tag(
+        self, col: str | Column, *, allow_db: bool = False
+    ) -> str | None:
         """DB name of the ``_type_tag`` discriminator for the closest tagged-union
         ancestor of leaf ``col``, or None when ``col`` is not such a leaf (or is
         itself a discriminator).
         """
-        entry = self.resolve_node(col)
+        entry = self.resolve_node(col, allow_db=allow_db)
         return None if entry is None else entry.enclosing_tag
 
     def parent_tag(self, path: str) -> "tuple[str, UnionLayout, Any] | None":
@@ -1677,10 +1701,12 @@ class SignalSchema:
         entry = self.resolve_node(path)
         return None if entry is None else entry.tagged_parent
 
-    def multiarm_union_root(self, col: str | Column) -> str | None:
+    def multiarm_union_root(
+        self, col: str | Column, *, allow_db: bool = False
+    ) -> str | None:
         """Dotted name of the outermost multi-arm union enclosing ``col``, else None. A
         union is atomic, so group_by/select must carry all its columns, not one arm."""
-        entry = self.resolve_node(col)
+        entry = self.resolve_node(col, allow_db=allow_db)
         return None if entry is None else entry.multiarm_root
 
     def _subtree_entries(
@@ -1770,7 +1796,7 @@ class SignalSchema:
         """Whether ``path_or_db`` resolves to an inherited ``File._ADDED_COLUMNS``
         field named ``field``."""
         try:
-            db_col = self.to_db_col(path_or_db)
+            db_col = self.to_db_col(path_or_db, allow_db=True)
         except SignalResolvingError:
             return False
         info = self._index.added_files.get(db_col)
@@ -2031,10 +2057,11 @@ class SignalSchema:
             yield rem[:pos], rem[pos + step :]
             idx = pos
 
-    def resolve_arm_path(self, path: str, *, allow_dunder: bool = True) -> str | None:
+    def resolve_arm_path(self, path: str, *, allow_dunder: bool = False) -> str | None:
         """Validate + normalize a readable arm path, e.g. ``block.name`` ->
-        ``block.Text.name`` (arms are stored under their type name). None when not a
-        multi-arm union arm; raises on an ambiguous field."""
+        ``block.Text.name`` (arms are stored under their type name). Dotted by
+        default; ``allow_dunder=True`` also resolves ``__``-joined Column refs.
+        None when not a multi-arm union arm; raises on an ambiguous field."""
         if path in self.values:
             return None
         if "." in path:
@@ -2044,14 +2071,15 @@ class SignalSchema:
         elif allow_dunder and DEFAULT_DELIMITER in path:
             sep = DEFAULT_DELIMITER
             step = len(DEFAULT_DELIMITER)
-            roots = [
-                (r, path[len(r) + step :])
-                for r in sorted(
-                    (r for r in self.values if path.startswith(r + DEFAULT_DELIMITER)),
-                    key=len,
-                    reverse=True,
-                )
-            ]
+            roots = sorted(
+                (
+                    (r, path[len(r) + step :])
+                    for r in self.values
+                    if path.startswith(r + DEFAULT_DELIMITER)
+                ),
+                key=lambda item: len(item[0]),
+                reverse=True,
+            )
         else:
             return None
 
@@ -2087,24 +2115,22 @@ class SignalSchema:
                 return res
         return None
 
-    def to_db_col(self, name: str | Column) -> str:
+    def to_db_col(self, name: str | Column, *, allow_db: bool = False) -> str:
         """Readable signal/arm path -> DB column name, e.g. ``block.name`` ->
         ``block__Text__name`` (arm stored under its type name)."""
-        if (entry := self.resolve_node(name)) is not None:
+        if (entry := self.resolve_node(name, allow_db=allow_db)) is not None:
             return entry.db_name
-        raw = _ref_name(name)
-        return ColumnMeta.to_db_name(self.resolve_arm_path(raw) or raw)
+        return ColumnMeta.to_db_name(_ref_name(name))
 
-    def multiarm_root_error(self, name: str | Column) -> "DataChainColumnError | None":
+    def multiarm_root_error(
+        self, name: str | Column, *, allow_db: bool = False
+    ) -> "DataChainColumnError | None":
         """Error for referencing a signal that has no single column — a multi-arm
         union or an Optional model — by its root name; None if ``name`` is fine."""
+        entry = self.resolve_node(name, allow_db=allow_db)
+        if entry is None or (layout := union_layout(entry.type_)) is None:
+            return None
         raw = _ref_name(name)
-        entry = self.resolve_node(name)
-        if entry is None:
-            return None
-        layout = union_layout(entry.type_)
-        if layout is None:
-            return None
         if layout.use_slots:
             hint = (
                 "a multi-arm Union signal has no single column; reference "
@@ -2123,10 +2149,10 @@ class SignalSchema:
         """Order-by expression for a nullable column with explicit ``NULLS LAST``
         (SQLite sorts NULLs first otherwise). None when ``db_col`` isn't nullable."""
         try:
-            anno = self.get_column_type(db_col)
+            anno = self.get_column_type(db_col, allow_db=True)
         except SignalResolvingError:
             return None
-        if not self.is_nullable_column(db_col, anno):
+        if not self.is_nullable_column(db_col, anno, allow_db=True):
             return None
         col = Column(db_col)
         return nulls_last(desc(col) if descending else asc(col))
@@ -2310,7 +2336,7 @@ class SignalSchema:
 
             if is_nested:
                 try:
-                    current_type = self.get_column_type(name)
+                    current_type = self.get_column_type(name, allow_db=True)
                 except SignalResolvingError as err:
                     msg = f"Creating new nested columns directly is not allowed: {name}"
                     raise ValueError(msg) from err
@@ -2348,9 +2374,9 @@ class SignalSchema:
                 new_values[name] = value
 
             if is_nested:
-                widened = self.multiarm_union_root(name) is not None and (
-                    unwrap_optional(new_values[name])[0] == current_type
-                )
+                widened = self.multiarm_union_root(
+                    name, allow_db=True
+                ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
                 if current_type != new_values[name] and not widened:
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
@@ -2707,39 +2733,31 @@ class SignalSchema:
         if not columns:
             return SignalSchema({})
 
-        # readable arm path -> arm-qualified; leave non-str args for the validation
-        # below to reject with a clear error
-        columns = tuple(
-            self.resolve_arm_path(c) or c if isinstance(c, str) else c for c in columns
-        )
-
         selections: dict[str, dict[str, Any] | None] = {}
 
         def _validate_and_split_path(column: str) -> list[str]:
+            if (entry := self.resolve_node(column, allow_db=False)) is not None:
+                if entry.is_sentinel:
+                    raise SignalSchemaError(
+                        f"Internal _type_tag column '{column}' cannot be selected"
+                    )
+                return list(entry.path)
             parts = column.split(".")
-            if parts[0] not in self.tree:
-                raise SignalSchemaError(f"Column {column} not found in the schema")
-
-            curr_type, curr_tree = self.tree[parts[0]]
-
-            for part in parts[1:]:
-                if curr_tree is None:
-                    raise SignalSchemaError(f"Column {column} not found in the schema")
-
-                node = curr_tree.get(part)
-                if node is None:
-                    inner, _ = unwrap_optional(curr_type)
-                    parent_model = ModelStore.to_pydantic(inner)
-                    if parent_model is not None:
-                        raise SignalSchemaError(
-                            f"Field {part} not found in custom type "
-                            f"{parent_model.__name__}"
-                        )
-                    raise SignalSchemaError(f"Column {column} not found in the schema")
-
-                curr_type, curr_tree = node
-
-            return parts
+            if parts[0] in self.tree:
+                curr_type, curr_tree = self.tree[parts[0]]
+                for part in parts[1:]:
+                    if curr_tree is None:
+                        break
+                    if (node := curr_tree.get(part)) is None:
+                        inner, _ = unwrap_optional(curr_type)
+                        if (parent_model := ModelStore.to_pydantic(inner)) is not None:
+                            raise SignalSchemaError(
+                                f"Field {part} not found in custom type "
+                                f"{parent_model.__name__}"
+                            )
+                        break
+                    curr_type, curr_tree = node
+            raise SignalSchemaError(f"Column {column} not found in the schema")
 
         def _merge_selection(parts: list[str]) -> None:
             curr: dict[str, dict[str, Any] | None] = selections

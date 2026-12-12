@@ -303,9 +303,6 @@ def isnone(col: str | ColumnExpr) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    if isinstance(col, str):
-        col = Column(col)
-
     return _IsNoneFunc(
         "isnone",
         inner=lambda c: sql_case(

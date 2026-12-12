@@ -101,7 +101,8 @@ def _presence_expr(ds: "DataChain", presence: KeyPresence) -> sa.ColumnElement:
     if presence is None:
         return sa.literal(1)
     tag, arm = presence
-    col = ds.c(tag)
+    col = Column(tag, ds.signals_schema.leaf_sql_type(C(tag)))
+    col.table = ds._query.table
     cond = sa.and_(col.is_not(None), col != "")
     if arm is not None:
         cond = sa.and_(cond, col == arm)
@@ -160,8 +161,8 @@ def _merge_for_diff(
     inner: bool,
     deleted: bool,
 ) -> tuple["DataChain", dict[str, str]]:
-    left_on: list[str | sa.ColumnElement] = list(on)
-    right_merge_on: list[str | sa.ColumnElement] = list(right_on)
+    left_on: list[str | sa.ColumnElement] = [C(c) for c in on]
+    right_merge_on: list[str | sa.ColumnElement] = [C(c) for c in right_on]
     for lp, rp in presence:
         if lp != rp:
             left_on.append(_presence_expr(left, lp))
