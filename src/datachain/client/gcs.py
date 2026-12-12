@@ -71,7 +71,7 @@ class _GCSCached(_Cached):
         return super().__call__(*args, **kwargs)
 
 
-class _ADCValueError(Exception):
+class _ADCValueError(ValueError):
     def __init__(self, original: ValueError) -> None:
         super().__init__(str(original))
         self.original = original
@@ -179,8 +179,36 @@ def _has_explicit_session_auth(session_kwargs: dict[str, Any] | None) -> bool:
     )
 
 
+def _is_gcs_forbidden(exc: BaseException) -> bool:
+    return type(exc) is OSError and str(exc).startswith("Forbidden:")
+
+
+def _gcs_probe_error_status(name: str, exc: Exception) -> BucketStatus | None:
+    if isinstance(exc, FileNotFoundError) or (
+        isinstance(exc, HttpError) and exc.code == 404
+    ):
+        return BucketStatus(
+            exists=False, access="denied", error=f"GCS bucket '{name}' not found"
+        )
+    if (
+        isinstance(exc, PermissionError)
+        or (isinstance(exc, HttpError) and exc.code in (401, 403))
+        or _is_gcs_forbidden(exc)
+    ):
+        return BucketStatus(
+            exists=True,
+            access="denied",
+            error=f"Access denied to GCS bucket '{name}'"
+            " — check credentials/permissions",
+        )
+    return None
+
+
 def _prepare_session_kwargs(
-    session_kwargs: dict[str, Any] | None, *, anonymous: bool
+    session_kwargs: dict[str, Any] | None,
+    *,
+    anonymous: bool,
+    endpoint_url: str | None = None,
 ) -> dict[str, Any]:
     # Read gzip-encoded objects without decompressing them, so the bytes match
     # File.size and range reads work. GCS decompresses unless the request accepts
@@ -196,6 +224,20 @@ def _prepare_session_kwargs(
     headers["Accept-Encoding"] = "gzip"
     if anonymous:
         base.pop("auth", None)
+        if base.get("trust_env") and base.get("proxy") is None:
+            from aiohttp.helpers import get_env_proxy_for_url
+            from yarl import URL
+
+            try:
+                proxy, proxy_auth = get_env_proxy_for_url(
+                    URL(endpoint_url or "https://storage.googleapis.com")
+                )
+            except LookupError:
+                pass
+            else:
+                base["proxy"] = str(proxy)
+                if proxy_auth is not None and base.get("proxy_auth") is None:
+                    base["proxy_auth"] = proxy_auth
         base["trust_env"] = False
     return {
         **base,
@@ -253,7 +295,11 @@ class GCSClient(RangeListedClient):
     def _normalize_gcs_kwargs(
         kwargs: dict[str, Any], *, explicit_token: bool = False
     ) -> bool | None:
-        anon = _parse_bool_option(kwargs.pop("anon", None))
+        if "asynchronous" in kwargs:
+            kwargs["asynchronous"] = _parse_bool_option(
+                kwargs["asynchronous"], name="asynchronous"
+            )
+        anon = _parse_bool_option(kwargs.pop("anon", None), name="anon")
         if isinstance(kwargs.get("token"), AnonymousCredentials):
             if anon is False:
                 raise DefaultCredentialsError("No GCS credentials found")
@@ -278,10 +324,15 @@ class GCSClient(RangeListedClient):
     ) -> tuple[dict[str, Any], bool | None]:
         defaults = dict(apply_config(cls.FS_CLASS, {}))
         explicit = dict(kwargs)
-        if "anon" in defaults:
-            defaults["anon"] = _parse_bool_option(defaults["anon"])
-        if "anon" in explicit:
-            explicit["anon"] = _parse_bool_option(explicit["anon"])
+        for bool_key in ("anon", "asynchronous"):
+            if bool_key in defaults:
+                defaults[bool_key] = _parse_bool_option(
+                    defaults[bool_key], name=bool_key
+                )
+            if bool_key in explicit:
+                explicit[bool_key] = _parse_bool_option(
+                    explicit[bool_key], name=bool_key
+                )
 
         if isinstance(defaults.get("session_kwargs"), dict) and isinstance(
             explicit.get("session_kwargs"), dict
@@ -328,9 +379,12 @@ class GCSClient(RangeListedClient):
         kwargs, anon = cls._apply_gcs_config(kwargs)
         raw_session_kwargs = kwargs.get("session_kwargs")
         credential = kwargs.get("token")
+        endpoint_url = kwargs.get("endpoint_url")
         explicit_session_auth = _has_explicit_session_auth(raw_session_kwargs)
         kwargs["session_kwargs"] = _prepare_session_kwargs(
-            raw_session_kwargs, anonymous=(credential == "anon")
+            raw_session_kwargs,
+            anonymous=(credential == "anon"),
+            endpoint_url=endpoint_url,
         )
 
         key = _credential_key(kwargs)
@@ -340,7 +394,9 @@ class GCSClient(RangeListedClient):
                 return fs
             kwargs["token"] = "anon"  # noqa: S105
             kwargs["session_kwargs"] = _prepare_session_kwargs(
-                raw_session_kwargs, anonymous=not explicit_session_auth
+                raw_session_kwargs,
+                anonymous=not explicit_session_auth,
+                endpoint_url=endpoint_url,
             )
         elif isinstance(credential, str) and credential != "anon":
             kwargs["credential_token"] = key
@@ -432,17 +488,12 @@ class GCSClient(RangeListedClient):
                 json_out=True,
             )
             return BucketStatus(exists=True, access="anonymous")
-        except FileNotFoundError:
-            return BucketStatus(
-                exists=False, access="denied", error=f"GCS bucket '{name}' not found"
-            )
-        except (PermissionError, HttpError, OSError) as e:
-            if isinstance(e, HttpError) and e.code == 404:
-                return BucketStatus(
-                    exists=False,
-                    access="denied",
-                    error=f"GCS bucket '{name}' not found",
-                )
+        except (FileNotFoundError, PermissionError, HttpError, OSError) as e:
+            status = _gcs_probe_error_status(name, e)
+            if status is None:
+                raise
+            if not status.exists:
+                return status
 
         # Step 2: Authenticated probe — create_fs resolves credentials from
         # kwargs, environment, or application-default credentials.
@@ -455,38 +506,17 @@ class GCSClient(RangeListedClient):
         try:
             sync(get_loop(), auth_fs._info, name)
             return BucketStatus(exists=True, access="authenticated")
-        except FileNotFoundError:
-            return BucketStatus(
-                exists=False, access="denied", error=f"GCS bucket '{name}' not found"
-            )
         except TransportError:
             raise
         except (google_exceptions.Forbidden, google_exceptions.PermissionDenied) as e:
             return BucketStatus(exists=True, access="denied", error=str(e))
         except GoogleAuthError as e:
             return BucketStatus(exists=True, access="denied", error=str(e))
-        except PermissionError:
-            return BucketStatus(
-                exists=True,
-                access="denied",
-                error=f"Access denied to GCS bucket '{name}'"
-                " — check credentials/permissions",
-            )
-        except HttpError as e:
-            if e.code == 404:
-                return BucketStatus(
-                    exists=False,
-                    access="denied",
-                    error=f"GCS bucket '{name}' not found",
-                )
-            if e.code in (401, 403):
-                return BucketStatus(
-                    exists=True,
-                    access="denied",
-                    error=f"Access denied to GCS bucket '{name}'"
-                    " — check credentials/permissions",
-                )
-            raise
+        except (FileNotFoundError, PermissionError, HttpError, OSError) as e:
+            status = _gcs_probe_error_status(name, e)
+            if status is None:
+                raise
+            return status
 
     @staticmethod
     def _write_kwargs(cfg: "WriteConfig", *, streaming: bool) -> dict[str, Any]:

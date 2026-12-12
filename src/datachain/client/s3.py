@@ -485,6 +485,13 @@ def _reconcile_s3_credentials(merged: dict[str, Any], explicit: dict[str, Any]) 
                 and client_key not in explicit_client
             ):
                 merged_client.pop(client_key, None)
+            elif (
+                client_key in explicit_client
+                and explicit_client[client_key] is None
+                and not any(k in explicit for k in top_keys)
+            ):
+                for top_key in top_keys:
+                    merged.pop(top_key, None)
 
 
 def _dedupe_client_kwargs_credentials(kwargs: dict[str, Any]) -> None:
@@ -500,7 +507,7 @@ def _dedupe_client_kwargs_credentials(kwargs: dict[str, Any]) -> None:
         if client_key not in client_kwargs:
             continue
         top_val = next((kwargs[k] for k in top_keys if kwargs.get(k) is not None), None)
-        if top_val is not None or client_kwargs[client_key] is None:
+        if top_val is not None:
             client_kwargs.pop(client_key)
             changed = True
     if changed:
@@ -764,12 +771,14 @@ class ClientS3(RangeListedClient):
     def _normalize_s3_kwargs(kwargs: dict) -> dict:
         for bool_key in ("anon", "use_ssl", "asynchronous"):
             if bool_key in kwargs:
-                kwargs[bool_key] = _parse_bool_option(kwargs[bool_key])
+                kwargs[bool_key] = _parse_bool_option(kwargs[bool_key], name=bool_key)
         if isinstance(kwargs.get("client_kwargs"), dict) and (
             "use_ssl" in kwargs["client_kwargs"]
         ):
             client_kwargs = dict(kwargs["client_kwargs"])
-            client_kwargs["use_ssl"] = _parse_bool_option(client_kwargs["use_ssl"])
+            client_kwargs["use_ssl"] = _parse_bool_option(
+                client_kwargs["use_ssl"], name="use_ssl"
+            )
             kwargs["client_kwargs"] = client_kwargs
         if "aws_endpoint_url" in kwargs:
             endpoint_url = kwargs.pop("aws_endpoint_url")
@@ -805,7 +814,13 @@ class ClientS3(RangeListedClient):
             _copy_nested_dicts(apply_config(cls.FS_CLASS, {}))
         )
         explicit = cls._normalize_s3_kwargs(_copy_nested_dicts(dict(kwargs)))
-        if _has_explicit_credentials(explicit) and "anon" not in explicit:
+        if "anon" not in explicit and (
+            _has_explicit_credentials(explicit)
+            or (
+                explicit.get("profile") is not None
+                and _profile_has_credentials(explicit["profile"])
+            )
+        ):
             defaults.pop("anon", None)
         merged = _copy_nested_dicts(defaults)
         for k, v in explicit.items():

@@ -71,14 +71,16 @@ _BOOL_STRINGS = {
 }
 
 
-def _parse_bool_option(value: Any) -> Any:
+def _parse_bool_option(value: Any, *, name: str = "boolean option") -> bool | None:
     if isinstance(value, bool) or value is None:
         return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
     if isinstance(value, str):
         parsed = _BOOL_STRINGS.get(value.strip().lower())
         if parsed is not None:
             return parsed
-    return value
+    raise ValueError(f"Invalid boolean value for {name!r}: {value!r}")
 
 
 def is_cloud_uri(uri: str) -> bool:

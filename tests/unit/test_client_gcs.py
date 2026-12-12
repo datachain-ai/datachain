@@ -1149,7 +1149,9 @@ def test_evict_fs_uses_instantiation_lock_and_evicts_only_matching_instance(
 
     tracking_lock = _TrackingLock()
     monkeypatch.setattr(_GCSFileSystem, "_cache", {})
-    monkeypatch.setattr(_GCSFileSystem, "_instantiation_lock", tracking_lock)
+    monkeypatch.setattr(
+        _GCSFileSystem, "_instantiation_lock", tracking_lock, raising=False
+    )
 
     fs1 = _GCSFileSystem(token="anon", skip_instance_cache=True)  # noqa: S106
     fs2 = _GCSFileSystem(token="anon", skip_instance_cache=True)  # noqa: S106
@@ -1577,3 +1579,66 @@ def test_gcs_bucket_status_propagates_connection_reset_and_500(monkeypatch):
         )
         with pytest.raises(type(err)):
             GCSClient.bucket_status("b")
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_anonymous_client_preserves_https_proxy_when_trust_env_enabled(
+    monkeypatch,
+):
+    monkeypatch.setenv("HTTPS_PROXY", "http://corp-proxy.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    fs = GCSClient.create_fs(
+        anon=True,
+        session_kwargs={"trust_env": True},
+        skip_instance_cache=True,
+    )
+    assert fs.session_kwargs["trust_env"] is False
+    assert fs.session_kwargs["proxy"] == "http://corp-proxy.invalid:3128"
+    assert fs.session_kwargs["headers"]["Accept-Encoding"] == "gzip"
+
+    monkeypatch.setenv("NO_PROXY", "storage.googleapis.com")
+    fs_bypass = GCSClient.create_fs(
+        anon=True,
+        session_kwargs={"trust_env": True},
+        skip_instance_cache=True,
+    )
+    assert fs_bypass.session_kwargs["trust_env"] is False
+    assert "proxy" not in fs_bypass.session_kwargs
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_asynchronous_bool_and_adc_value_error_subclass(monkeypatch):
+    from fsspec.config import conf
+
+    from datachain.client.gcs import _ADCValueError
+
+    assert issubclass(_ADCValueError, ValueError)
+
+    monkeypatch.setitem(conf, "gs", {"asynchronous": "false"})
+    fs = GCSClient.create_fs(anon=True, skip_instance_cache=True)
+    assert fs.asynchronous is False
+
+    monkeypatch.setitem(conf, "gs", {"anon": "invalid-bool"})
+    with pytest.raises(ValueError, match="Invalid boolean value"):
+        GCSClient.create_fs(skip_instance_cache=True)
+
+
+@pytest.mark.usefixtures("no_gcp_credentials")
+def test_gcs_bucket_status_handles_forbidden_oserror_and_step1_reset(monkeypatch):
+    anon_fs, auth_fs = MagicMock(), MagicMock()
+    anon_fs._call = AsyncMock(side_effect=OSError("Forbidden: b\nAccess denied"))
+    auth_fs._info = AsyncMock(side_effect=OSError("Forbidden: b\nAccess denied"))
+    monkeypatch.setattr(
+        GCSClient, "create_fs", MagicMock(side_effect=[anon_fs, auth_fs])
+    )
+    status = GCSClient.bucket_status("b")
+    assert status.exists is True
+    assert status.access == "denied"
+
+    anon_reset = MagicMock()
+    anon_reset._call = AsyncMock(side_effect=ConnectionResetError("reset"))
+    monkeypatch.setattr(GCSClient, "create_fs", MagicMock(return_value=anon_reset))
+    with pytest.raises(ConnectionResetError):
+        GCSClient.bucket_status("b")

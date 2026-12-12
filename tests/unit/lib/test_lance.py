@@ -1152,6 +1152,75 @@ def test_lance_s3_explicit_config_credentials_override_conf_anon_true(monkeypatc
     assert opts == {"aws_access_key_id": "EK", "aws_secret_access_key": "ES"}
 
 
+def test_lance_azure_connection_string_sdk_semantics_and_ini_bool(monkeypatch):
+    from fsspec.config import conf
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance",
+        {"connection_string": "accountname=callacct;accountkey=callkey"},
+    ) == {
+        "azure_storage_account_name": "callacct",
+        "azure_storage_account_key": "callkey",
+    }
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance",
+        {
+            "connection_string": (
+                "DefaultEndpointsProtocol=https;AccountName=govacct;"
+                "AccountKey=govkey;EndpointSuffix=core.usgovcloudapi.net"
+            )
+        },
+    ) == {
+        "azure_storage_account_name": "govacct",
+        "azure_storage_account_key": "govkey",
+        "azure_storage_endpoint": "https://govacct.blob.core.usgovcloudapi.net",
+    }
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance", {"connection_string": "UseDevelopmentStorage=true"}
+    ) == {"azure_storage_use_emulator": "true"}
+
+    assert arrow._lance_storage_options(
+        "az://c/tbl.lance",
+        {
+            "connection_string": (
+                "BlobEndpoint=https://acct.blob.core.windows.net/c?sv=2023&sig=abc"
+            )
+        },
+    ) == {
+        "azure_storage_endpoint": "https://acct.blob.core.windows.net/c",
+        "azure_storage_sas_key": "sv=2023&sig=abc",
+    }
+
+    monkeypatch.setitem(conf, "az", {"anon": "false", "account_name": "acct"})
+    assert arrow._lance_storage_options("az://c/tbl.lance", {}) == {
+        "azure_storage_account_name": "acct"
+    }
+
+
+def test_lance_s3_short_aliases_and_single_field_override(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {"key": "OLDK", "secret": "OLDS", "token": "OLDT"},
+    )
+    assert arrow._lance_storage_options(
+        "s3://b/tbl.lance",
+        {},
+        {"access_key_id": "NK", "secret_access_key": "NS"},
+    ) == {"access_key_id": "NK", "secret_access_key": "NS"}
+
+    monkeypatch.setitem(conf, "s3", {"key": "OLDK", "secret": "OLDS"})
+    assert arrow._lance_storage_options(
+        "s3://b/tbl.lance",
+        {},
+        {"aws_secret_access_key": "NS"},
+    ) == {"aws_access_key_id": "OLDK", "aws_secret_access_key": "NS"}
+
+
 @pytest.mark.parametrize("storage_version", ["2.0", None])
 def test_read_lance_blob_columns_as_bytes(tmp_dir, test_session, storage_version):
     rl = partial(dc.read_lance, session=test_session)

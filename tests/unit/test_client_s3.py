@@ -1860,3 +1860,95 @@ def test_s3_retries_merge_replaces_conflicting_attempt_count_spelling(monkeypatc
         "total_max_attempts": 2,
         "mode": "adaptive",
     }
+
+
+def test_s3_int_boolean_anon_scrubs_secrets_and_invalid_bool_raises(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "anon": 1,
+            "aws_access_key_id": "OLD-KEY",
+            "aws_secret_access_key": "OLD-SECRET",
+        },
+    )
+    fs = ClientS3.create_fs(skip_instance_cache=True)
+    assert fs.anon is True
+    raw_pickle = pickle.dumps(fs)
+    raw_json = fs.to_json()
+    for secret in ("OLD-KEY", "OLD-SECRET"):
+        assert secret not in str(fs.storage_options)
+        assert secret.encode() not in raw_pickle
+        assert secret not in raw_json
+
+    for bad in ("t", "", 2):
+        monkeypatch.setitem(conf, "s3", {"anon": bad})
+        with pytest.raises(ValueError, match="Invalid boolean value"):
+            ClientS3.create_fs(skip_instance_cache=True)
+
+
+def test_s3_credential_bearing_profile_displaces_conf_anon_true(monkeypatch, tmp_path):
+    from fsspec.config import conf
+
+    cfg_file = tmp_path / "config"
+    creds_file = tmp_path / "credentials"
+    cfg_file.write_text("[profile ep-only]\nendpoint_url = http://127.0.0.1:9000\n")
+    creds_file.write_text(
+        "[withkeys]\naws_access_key_id = AKIA\naws_secret_access_key = SECRET\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(cfg_file))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds_file))
+    monkeypatch.setitem(conf, "s3", {"anon": True})
+
+    fs_auth = ClientS3.create_fs(profile="withkeys", skip_instance_cache=True)
+    assert fs_auth.anon is not True
+    fs_auth.connect()
+    creds = fs_auth.s3._request_signer._credentials
+    assert (creds.access_key, creds.secret_key) == ("AKIA", "SECRET")
+
+    fs_ep = ClientS3.create_fs(profile="ep-only", skip_instance_cache=True)
+    assert fs_ep.anon is True
+
+
+def test_s3_clearing_inherited_nested_credentials_with_none(monkeypatch):
+    from fsspec.config import conf
+
+    monkeypatch.setitem(
+        conf,
+        "s3",
+        {
+            "client_kwargs": {
+                "aws_access_key_id": "OLD-KEY",
+                "aws_secret_access_key": "OLD-SECRET",
+                "aws_session_token": "OLD-TOKEN",
+            }
+        },
+    )
+
+    fs_no_tok = ClientS3.create_fs(
+        anon=False,
+        client_kwargs={"aws_session_token": None},
+        skip_instance_cache=True,
+    )
+    assert "OLD-TOKEN" not in str(fs_no_tok.storage_options)
+    fs_no_tok.connect()
+    creds = fs_no_tok.s3._request_signer._credentials
+    assert (creds.access_key, creds.secret_key, creds.token) == (
+        "OLD-KEY",
+        "OLD-SECRET",
+        None,
+    )
+
+    fs_cleared = ClientS3.create_fs(
+        client_kwargs={
+            "aws_access_key_id": None,
+            "aws_secret_access_key": None,
+            "aws_session_token": None,
+        },
+        skip_instance_cache=True,
+    )
+    for old in ("OLD-KEY", "OLD-SECRET", "OLD-TOKEN"):
+        assert old not in str(fs_cleared.storage_options)
+    assert not ClientS3.has_explicit_credentials(fs_cleared.storage_options)

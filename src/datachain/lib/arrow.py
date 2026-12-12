@@ -316,12 +316,6 @@ _LANCE_ALIASES = {
 }
 # gcsfs token values that name a login method rather than a key file
 _GCSFS_TOKEN_MODES = frozenset(("anon", "google_default", "cloud", "cache", "browser"))
-_AZURE_CONNECTION_KEYS = {
-    "AccountName": "account_name",
-    "AccountKey": "account_key",
-    "BlobEndpoint": "account_url",
-    "SharedAccessSignature": "sas_token",
-}
 _AZURE_CONFLICTING_FIELDS = frozenset(
     {
         "account_name",
@@ -335,9 +329,27 @@ _AZURE_CONFLICTING_FIELDS = frozenset(
         "credential",
     }
 )
-_LANCE_S3_CRED_KEYS = frozenset(
-    {"aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_token"}
-)
+_LANCE_S3_CRED_ALIASES = {
+    "access_key_id": "aws_access_key_id",
+    "aws_access_key_id": "aws_access_key_id",
+    "secret_access_key": "aws_secret_access_key",
+    "aws_secret_access_key": "aws_secret_access_key",
+    "session_token": "aws_session_token",
+    "token": "aws_session_token",
+    "aws_token": "aws_session_token",
+    "aws_session_token": "aws_session_token",
+}
+
+
+def _parse_azure_connection_string(conn: str) -> dict[str, str]:
+    parts: dict[str, str] = {}
+    for segment in conn.strip().rstrip(";").split(";"):
+        if "=" not in segment:
+            continue
+        key, val = segment.split("=", 1)
+        if key := key.strip().lower():
+            parts[key] = val.strip()
+    return parts
 
 
 def _apply_azure_connection_string(
@@ -345,17 +357,45 @@ def _apply_azure_connection_string(
 ) -> None:
     if not (conn := src.get("connection_string")):
         return
-    parts = dict(p.split("=", 1) for p in conn.split(";") if "=" in p)
+    from datachain.client.fsspec import _parse_bool_option
+
+    parts = _parse_azure_connection_string(conn)
     for field in list(src):
         if field in _AZURE_CONFLICTING_FIELDS or field.startswith("azure_storage_"):
             src.pop(field, None)
-    if (parts.get("AccountKey") or parts.get("SharedAccessSignature")) and (
-        "anon" not in (explicit_config or {})
-    ):
+
+    blob_ep = parts.get("blobendpoint")
+    ep_query = ""
+    if blob_ep:
+        ep_base, _, ep_query = blob_ep.partition("?")
+        src["account_url"] = ep_base
+
+    use_dev = (
+        _parse_bool_option(
+            parts.get("usedevelopmentstorage"), name="UseDevelopmentStorage"
+        )
+        is True
+    )
+    if use_dev:
+        src["azure_storage_use_emulator"] = "true"
+    if account := parts.get("accountname"):
+        src["account_name"] = account
+    if key := parts.get("accountkey"):
+        src["account_key"] = key
+    if sas := parts.get("sharedaccesssignature") or ep_query:
+        src["sas_token"] = sas
+    if not blob_ep and (suffix := parts.get("endpointsuffix")) and account:
+        protocol = parts.get("defaultendpointsprotocol") or "https"
+        src["account_url"] = f"{protocol}://{account}.blob.{suffix}"
+
+    has_auth = bool(
+        parts.get("accountkey")
+        or parts.get("sharedaccesssignature")
+        or ep_query
+        or use_dev
+    )
+    if has_auth and "anon" not in (explicit_config or {}):
         src.pop("anon", None)
-    for key, name in _AZURE_CONNECTION_KEYS.items():
-        if (val := parts.get(key)) is not None:
-            src[name] = val
 
 
 def _resolve_lance_source_config(
@@ -395,12 +435,23 @@ def _merge_lance_overrides(
     ):
         # requests signed with credentials of their own, even on a public bucket
         opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
-    if scheme == "s3" and any(
-        k.lower() in {"aws_access_key_id", "aws_secret_access_key"}
-        and v not in (None, "")
-        for k, v in storage_options.items()
-    ):
-        opts = {k: v for k, v in opts.items() if k.lower() not in _LANCE_S3_CRED_KEYS}
+    if scheme == "s3":
+        supplied_canon = {
+            canon
+            for k, v in storage_options.items()
+            if v not in (None, "")
+            and (canon := _LANCE_S3_CRED_ALIASES.get(k.lower())) is not None
+        }
+        if {"aws_access_key_id", "aws_secret_access_key"} <= supplied_canon:
+            opts = {
+                k: v for k, v in opts.items() if k.lower() not in _LANCE_S3_CRED_ALIASES
+            }
+        elif supplied_canon:
+            opts = {
+                k: v
+                for k, v in opts.items()
+                if _LANCE_S3_CRED_ALIASES.get(k.lower()) not in supplied_canon
+            }
     given = {k.lower() for k, v in storage_options.items() if v is not None}
     opts = {k: v for k, v in opts.items() if k.lower() not in given}
     opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
@@ -412,6 +463,8 @@ def _lance_storage_options(
     config: dict[str, Any] | None,
     storage_options: dict[str, Any] | None = None,
 ) -> dict[str, str] | None:
+    from datachain.client.fsspec import _parse_bool_option
+
     scheme = urlsplit(uri).scheme.lower()
     scheme = "gs" if scheme == "gcs" else scheme
     if scheme in ("http", "https", "hf"):
@@ -433,7 +486,10 @@ def _lance_storage_options(
     opts |= {d: str(src[k]) for k, d in aliases.items() if src.get(k) is not None}
     if sas := opts.get("azure_storage_sas_key"):
         opts["azure_storage_sas_key"] = sas.lstrip("?")
-    if src.get("anon") or src.get("token") == "anon":
+    if (
+        _parse_bool_option(src.get("anon"), name="anon") is True
+        or src.get("token") == "anon"
+    ):
         opts[f"{prefix.removesuffix('storage_')}skip_signature"] = "true"
     if storage_options:
         opts = _merge_lance_overrides(scheme, prefix, opts, storage_options)
