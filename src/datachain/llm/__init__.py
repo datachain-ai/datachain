@@ -23,8 +23,9 @@ def complete(
     """Generate text or extract a structured object from a column.
 
     Output is ``str`` when no ``schema`` is given and the Pydantic ``schema`` model
-    when it is. A ``list[Model]`` schema returns many items: use ``.gen()`` to fan
-    them out (one row each) or ``.map()`` to keep them as one ``list[Model]`` column.
+    when it is. A ``list[Model]`` schema returns many items: use ``.flat_map()``
+    (or ``.gen()`` to drop parent columns) to fan them out one row each, or
+    ``.map()`` to keep them as one ``list[Model]`` column.
 
     Args:
         col (str): Input column. Its type decides the encoding (text files and
@@ -50,12 +51,13 @@ def complete(
         params (Any): Extra arguments forwarded to the underlying model call.
 
     Returns:
-        LLMSpec: A spec used inside ``.map()`` (1:1) or ``.gen()`` (1:N).
+        LLMSpec: A spec used inside ``.map()`` (1:1) or ``.flat_map()`` /
+            ``.gen()`` (1:N).
 
     Example:
         ```py
         .map(scene=llm.complete("file", schema=Scene))
-        .gen(chunk=llm.complete("file", schema=list[Chunk], prompt="split"))
+        .flat_map(chunk=llm.complete("file", schema=list[Chunk], prompt="split"))
         ```
     """
     return LLMSpec(

@@ -73,7 +73,8 @@ def _without_secrets(value: Any) -> Any:
 
 @dataclass
 class LLMSpec(BoundSpec):
-    """A configured `datachain.llm` operation, used inside `.map()` / `.gen()`.
+    """A configured `datachain.llm` operation, used inside `.map()`, `.flat_map()`,
+    or `.gen()`.
 
     Returned by `complete`, `classify`, `score`, and `embed`; not constructed
     directly. The chain binds it to the active settings when the verb runs.
@@ -281,8 +282,8 @@ class LLMSpec(BoundSpec):
 
     def _validate_target(self, target: Any) -> None:
         """`.map()` always works (a list schema yields a list-valued column).
-        `.gen()` needs a fan-out-able op (`complete(schema=list[...])`); `.agg()`
-        and `.batch_map()` are not supported."""
+        `.flat_map()` / `.gen()` need a fan-out-able op (`complete(schema=list[...])`);
+        `.agg()` and `.batch_map()` are not supported."""
         if target is None:
             return
         out_batched = getattr(target, "is_output_batched", False)
@@ -297,8 +298,8 @@ class LLMSpec(BoundSpec):
         if self._can_fan_out():
             if in_batched:  # aggregator
                 raise LLMConfigError(
-                    f"llm.{self.kind}() cannot aggregate; use .gen() (one row per "
-                    "item) or .map() (one list-valued column)"
+                    f"llm.{self.kind}() cannot aggregate; use .flat_map() / .gen() "
+                    "(one row per item) or .map() (one list-valued column)"
                 )
         elif out_batched:
             raise LLMConfigError(

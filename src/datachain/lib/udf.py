@@ -1155,7 +1155,7 @@ class _MultiSignalMapper(Mapper):
                     f"{self._method_name}() entry {name!r} is a "
                     f"{type(fn).__name__}; only "
                     "Mapper subclasses (or plain callables) are supported "
-                    "in multi-signal .map() - use .gen() / .agg() for "
+                    "in multi-signal .map() - use .flat_map() / .gen() / .agg() for "
                     "other UDF types"
                 )
             sig_target = fn.process
@@ -1270,7 +1270,7 @@ def _key_presence_values(
 
 
 class Generator(UDFBase):
-    """Inherit from this class to pass to `DataChain.gen()` or `DataChain.flat_map()`.
+    """Inherit from this class to pass to `DataChain.flat_map()` or `DataChain.gen()`.
 
     `process()` gets one row's values and yields any number of results. Each
     becomes a new row.

@@ -5,10 +5,10 @@
 each operation runs one (expensive) model call per row and materializes the result
 as a typed, cached, lineage-tracked column.
 
-Use each operation inside the matching verb (`.map()` for 1:1, `.gen()` for 1:N);
+Use each operation inside the matching verb (`.map()` for 1:1, `.flat_map()` — or `.gen()` to drop parent columns — for 1:N);
 the output column is typed automatically, with no `output=` needed. A
-`schema=list[Model]` returns many items: fan them out with `.gen()` (one row each)
-or keep them as one `list[Model]` column with `.map()`.
+`schema=list[Model]` returns many items: fan them out with `.flat_map()` (one row each,
+keeping parent columns) or keep them as one `list[Model]` column with `.map()`.
 
 ## Quickstart
 
@@ -74,7 +74,7 @@ Rules to keep in mind:
   (chunk by section or clause, pull embedded figures) is better done by decoding
   first, then `llm.*`.
 - A `None` (missing) input skips the model call and yields `None`, so an `llm.*`
-  output column is always optional. In `.gen()` a `None` input emits no rows.
+  output column is always optional. In `.flat_map()` / `.gen()` a `None` input emits no rows (or `None` with `flat_map(..., keep_empty=True)`).
 
 `embed` takes text only (`str`, `TextFile`, or a model); embedding an image or
 document raises. Embed a text column or a caption you generated, then vector-search:
@@ -119,7 +119,7 @@ chain.agg(in_tok=dc.func.sum("tok.input_tokens"))
 Notes:
 
 - Embeddings report no output tokens, so `output_tokens` stays 0.
-- In `.gen()` (1:N) a call's usage is attributed to one emitted row and zero on
+- In `.flat_map()` / `.gen()` (1:N) a call's usage is attributed to one emitted row and zero on
   the rest, so summing it counts each call once (a naive `sum` is correct).
 - Transient provider errors are retried by LiteLLM (with backoff); structured
   output relies on the provider's response_format and is not re-asked on a bad

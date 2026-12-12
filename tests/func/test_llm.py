@@ -216,6 +216,20 @@ def test_llm_column_as_only_selected_signal(fake_llm, test_session):
     assert out == ["label"] * 3
 
 
+def test_flat_map_one_to_many(fake_llm, test_session):
+    fake_llm.structured_overrides["LLMListOutput"] = (
+        '{"items": [{"text": "one"}, {"text": "two"}]}'
+    )
+    chain = (
+        dc.read_values(doc_id=[7], text=["doc"], session=test_session)
+        .settings(llm="m")
+        .flat_map(chunk=llm.complete("text", schema=list[Chunk], prompt="split"))
+    )
+
+    assert chain.schema["chunk"] is Chunk
+    assert sorted(chain.to_list("doc_id", "chunk.text")) == [(7, "one"), (7, "two")]
+
+
 def test_gen_one_to_many(fake_llm, test_session):
     fake_llm.structured_overrides["LLMListOutput"] = (
         '{"items": [{"text": "one"}, {"text": "two"}]}'
@@ -256,7 +270,7 @@ def test_none_input_propagates_without_calling_model(fake_llm, test_session):
 def test_list_schema_in_agg_rejected(test_session):
     from datachain.llm.spec import LLMConfigError
 
-    with pytest.raises(LLMConfigError, match=r"use \.gen"):
+    with pytest.raises(LLMConfigError, match=r"use \.flat_map"):
         base(test_session).agg(
             chunk=llm.complete("text", schema=list[Chunk]), partition_by="text"
         )

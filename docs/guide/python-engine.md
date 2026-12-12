@@ -32,37 +32,13 @@ Runs a function on a batch of records per call, such as a model that encodes man
 
 ### Flat mapper: flat_map()
 
-Expands each record into multiple records while keeping all existing parent columns. Use `keep_empty=True` to keep parent rows that yield zero items, and `index=` to add a 0-based per-parent item index.
+Expands each record into multiple records while keeping all existing columns — one PDF yields many chunks, one image yields many detections. Use `keep_empty=True` to keep parent rows that yield zero items, and `index=` to add a 0-based per-parent item index.
 
 ```python
 from collections.abc import Iterator
 
 import datachain as dc
-
-
-def words(txt: str) -> Iterator[str]:
-    yield from txt.split()
-
-chain = dc.read_values(
-    doc=["a", "b", "c"],
-    txt=["x y", "", "z"],
-)
-
-chain.flat_map(tok=words)
-# doc: ["a", "a", "c"], tok: ["x", "y", "z"]
-
-chain.flat_map(tok=words, index="pos", keep_empty=True)
-# doc: ["a", "a", "b", "c"], tok: ["x", "y", None, "z"], pos: [0, 1, None, 0]
-```
-
-### Generator: gen()
-
-Expands one record into multiple records, emitting only the newly produced columns (use `flat_map()` to keep parent columns). One video produces thousands of frames, one PDF yields many chunks.
-
-```python
-import datachain as dc
 from pydantic import BaseModel
-from typing import Iterator
 
 
 class Chunk(BaseModel):
@@ -75,7 +51,23 @@ def split_pdf(file: dc.File) -> Iterator[Chunk]:
         yield Chunk(text=page.text, embeddings=embed(page.text))
 
 
-chain = dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+chain = (
+    dc.read_storage("s3://docs/*.pdf")
+    .flat_map(chunk=split_pdf, index="page_idx")
+    .save("chunks")
+)
+```
+
+### Generator: gen() (Advanced)
+
+Like `flat_map()`, expands one record into multiple records, but **replaces** the schema with only the newly produced columns (dropping parent columns). Use `gen()` when you deliberately want a fresh schema — for example, self-contained sub-file models that already carry the parent file (`VideoFrame`, `VideoFragment`, `AudioFragment`), or exploding a manifest/archive file into clean records before `merge()`.
+
+```python
+chain = (
+    dc.read_storage("s3://bucket/videos/", type="video")
+    .gen(frame=lambda file: file.get_frames(step=30))
+    .save("video_frames")
+)
 ```
 
 ### Aggregator: agg()

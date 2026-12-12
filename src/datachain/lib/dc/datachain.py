@@ -590,10 +590,10 @@ class DataChain:
                 process; in `batch_map()`, the number of batches. Defaults to 16
                 files, or 2 batches. Set to 0 for UDFs that read only part of a
                 file, such as `get_info()`.
-            prefetch_bytes: Total size of files downloaded ahead of `map()` and
-                `gen()`, per process. Defaults to 512 MiB unless `prefetch` is set,
-                while still keeping 4 files ahead, however large. Parent files,
-                such as tar shards, stay downloaded until the UDF ends.
+            prefetch_bytes: Total size of files downloaded ahead of `map()`,
+                `flat_map()`, and `gen()`, per process. Defaults to 512 MiB unless
+                `prefetch` is set, while still keeping 4 files ahead, however large.
+                Parent files, such as tar shards, stay downloaded until the UDF ends.
             parallel: Number of processes to use for processing user-defined functions
                 (UDFs) in parallel. Each process has its own UDF and setup resources.
                 If an integer is provided, it specifies the number of CPUs to use.
@@ -1653,27 +1653,22 @@ class DataChain:
         output: OutputType = None,
         **signal_map,
     ) -> "Self":
-        r"""Apply a function to each row to create new rows (with potentially new
-        signals). The function needs to return a new objects for each of the new rows.
-        It returns a chain itself with new signals.
+        """Expand each row into multiple rows, replacing existing columns with
+        only the newly produced ones.
 
-        Input-output relationship: 1:N
-
-        Emits only the newly produced columns. To expand rows while keeping all
-        existing parent columns, use `flat_map()`.
-
-        This method is similar to `map()`, uses the same list of parameters, but with
-        one key differences: It produces a sequence of rows for each input row (like
-        extracting multiple file records from a single tar file or bounding boxes from a
-        single image file).
+        Input-output relationship: 1:N (advanced). For most 1:N tasks where you
+        want to keep parent columns, use `flat_map()` instead. Use `gen()` when
+        you want a fresh schema — for example, self-contained sub-file models
+        like `VideoFrame` or `VideoFragment`, or exploding a manifest file into
+        records before `merge()`.
 
         Example:
             ```py
-            chain = chain.gen(
-                line=lambda file: [l for l in file.read().split("\n")],
-                output=str,
+            chain = (
+                dc.read_storage("s3://bucket/videos/", type="video")
+                .gen(frame=lambda file: file.get_frames(step=30))
+                .save("video_frames")
             )
-            chain.save("new_dataset")
             ```
         """
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
@@ -1749,8 +1744,8 @@ class DataChain:
         For fixed-size inference batches preserving input rows and columns,
         use batch_map() instead.
 
-        This method bears similarity to `gen()` and `map()`, employing a comparable set
-        of parameters, yet differs in two crucial aspects:
+        This method bears similarity to `flat_map()`, `gen()`, and `map()`, employing a
+        comparable set of parameters, yet differs in two crucial aspects:
 
         1. The `partition_by` parameter: This specifies the column name or a list of
            column names that determine the grouping criteria for aggregation.

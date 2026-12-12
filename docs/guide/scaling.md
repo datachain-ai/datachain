@@ -243,7 +243,7 @@ Settings are passed to `settings()` in the chain:
 | `workers` | The job's start count | Workers an operation asks for. Studio only. |
 | `min_task_size` | 1 | Minimum rows per task. Studio only. |
 | `prefetch` | 16, or 2 in `batch_map()` | Files each process downloads ahead, or batches in `batch_map()`. `0` turns it off. See [Async Prefetch](#async-prefetch). |
-| `prefetch_bytes` | 512 MiB | Total size of the files each process downloads ahead in `map()` and `gen()`. See [Async Prefetch](#async-prefetch). |
+| `prefetch_bytes` | 512 MiB | Total size of the files each process downloads ahead in `map()`, `flat_map()`, and `gen()`. See [Async Prefetch](#async-prefetch). |
 | `batch_size` | 10,000 locally, 8,192 in Studio | Rows written to the database at once. Lower it if results are large and memory runs out. For rows per `batch_map()` call, use its `batch` argument. |
 | `cache` | `False` | Keeps downloaded files for later runs. See [File Cache](#file-cache). |
 

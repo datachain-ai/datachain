@@ -112,7 +112,7 @@ import datachain as dc
 
 Run it twice - both chains are reused on the second run. Now change the filter in chain 1 (e.g. `> 20000`) and run again. Chain 1 is recomputed, but chain 2 is reused - its chain is untouched.
 
-### Generator recovery
+### Flat map and generator recovery
 
 Save this as `gen_tags.py`:
 
@@ -130,12 +130,12 @@ def extract_parts(file) -> Iterator[str]:
 
 (
     dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)
-    .gen(part=extract_parts)
+    .flat_map(part=extract_parts)
     .save("path_parts")
 )
 ```
 
-Generators (`.gen()`) that yield multiple rows per input also support partial recovery. If `extract_parts` crashes mid-execution, the next run continues from where it stopped - already-processed inputs are skipped, and incomplete inputs are re-processed.
+1:N operations (`.flat_map()` and `.gen()`) that yield multiple rows per input also support partial recovery. If `extract_parts` crashes mid-execution, the next run continues from where it stopped - already-processed inputs are skipped, and incomplete inputs are re-processed.
 
 ### What recomputes and what doesn't
 
