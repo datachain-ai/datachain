@@ -43,6 +43,7 @@ import datachain as dc
 def words(txt: str) -> Iterator[str]:
     yield from txt.split()
 
+
 chain = dc.read_values(
     doc=["a", "b", "c"],
     txt=["x y", "", "z"],
