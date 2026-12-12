@@ -53,7 +53,7 @@ def _normalize_versions(versions: object) -> Versions:
     raise ValueError(f"versions must be True, False, None or 'all', got {versions!r}")
 
 
-def read_storage(
+def read_storage(  # noqa: PLR0913
     uri: str | os.PathLike[str] | list[str] | list[os.PathLike[str]],
     *,
     type: FileType = "binary",
@@ -61,6 +61,7 @@ def read_storage(
     settings: dict | None = None,
     in_memory: bool = False,
     recursive: bool | None = True,
+    expand_braces: bool = True,
     update: bool = False,
     anon: bool | None = None,
     versions: Versions | None = True,
@@ -91,6 +92,7 @@ def read_storage(
               - `{a,b}` : alternatives
               - `{1..9}`, `{01..10}`, `{a..z}` : ranges
         type: read file as "binary", "text", or "image" data. Default is "binary".
+        expand_braces: Expand brace alternatives and ranges in storage paths.
         recursive: search recursively for the given path.
         update: list the storage again instead of reusing a saved listing.
             Default is False.
@@ -227,6 +229,7 @@ def read_storage(
         settings=settings,
         in_memory=in_memory,
         recursive=recursive,
+        expand_braces=expand_braces,
         update=update,
         versions=versions,
         delta=delta,
@@ -267,7 +270,7 @@ def _delta_keys(uris, client_config, on, compare, right_on=None):
     return on, compare, False
 
 
-def _read_storage(
+def _read_storage(  # noqa: PLR0913
     uris: Sequence,
     session: Session,
     client_config: dict,
@@ -276,6 +279,7 @@ def _read_storage(
     settings: dict | None = None,
     in_memory: bool = False,
     recursive: bool | None = True,
+    expand_braces: bool = True,
     update: bool = False,
     versions: Versions = True,
     delta: bool | None = False,
@@ -295,7 +299,9 @@ def _read_storage(
     file_values = []
     prepared_listings: set[str] = set()
 
-    for list_uri_to_use, patterns in storage_sources(uris, recursive):
+    for list_uri_to_use, patterns in storage_sources(
+        uris, recursive, expand_braces=expand_braces
+    ):
         dc, list_uri, list_path = _prepare_listing(
             list_uri_to_use,
             session,

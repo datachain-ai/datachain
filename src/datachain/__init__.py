@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
     # Also submodule names in `datachain.lib.dc`; mypy binds the module otherwise.
     from datachain.lib.dc.datasets import datasets
+    from datachain.lib.dc.lerobot import LeRobotFrames, LeRobotSource
     from datachain.lib.dc.listings import listings
     from datachain.lib.file import (
         ArrowRow,
@@ -99,6 +100,8 @@ _LAZY = {
     "Generator": "datachain.lib.udf:Generator",
     "Image": "datachain.lib.file:Image",
     "ImageFile": "datachain.lib.file:ImageFile",
+    "LeRobotFrames": "datachain.lib.dc.lerobot:LeRobotFrames",
+    "LeRobotSource": "datachain.lib.dc.lerobot:LeRobotSource",
     "Listing": "datachain.lib.dc:Listing",
     "Mapper": "datachain.lib.udf:Mapper",
     "McapFile": "datachain.lib.mcap:McapFile",
@@ -173,6 +176,8 @@ __all__ = [
     "Generator",
     "Image",
     "ImageFile",
+    "LeRobotFrames",
+    "LeRobotSource",
     "Listing",
     "Mapper",
     "McapFile",

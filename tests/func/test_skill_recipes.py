@@ -280,7 +280,8 @@ def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skippe
     (call,) = re.findall(r"`(dc\.read_parquet\(\S+meta/episodes/\S+\))`", _skill())
     episodes = eval(call, recipe)  # noqa: S307
 
-    assert dc.read_lerobot(recipe["root"], update=True).count() == 2
+    assert dc.read_lerobot(recipe["root"], update=True).count() == 3
+    assert dc.read_lerobot(recipe["root"], update=True, missing="skip").count() == 2
     assert episodes.order_by("episode_index").to_list(
         "episode_index", "stats_action_mean"
     ) == [(0, [1.0, 2.0]), (1, [3.0, 4.0]), (2, [5.0, 6.0])]

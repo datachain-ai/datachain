@@ -119,7 +119,7 @@ def _brace_range(body: str) -> list[str] | None:
 
 
 def storage_sources(
-    uris: Sequence, recursive: bool | None
+    uris: Sequence, recursive: bool | None, *, expand_braces: bool = True
 ) -> list[tuple[str, tuple[str, ...]]]:
     """The URIs to list for ``uris``, in order and with repeats, each with the
     glob patterns that select from its listing: braces expanded, a glob listed
@@ -129,7 +129,8 @@ def storage_sources(
     sources = []
     for uri in uris:
         bases: dict[str, dict[str | None, None]] = {}
-        for expanded in expand_brace_pattern(str(uri)):
+        paths = expand_brace_pattern(str(uri)) if expand_braces else [str(uri)]
+        for expanded in paths:
             base, pattern = split_uri_pattern(normalize_storage_uri(expanded))
             if pattern and pattern.endswith("/"):
                 pattern += folder

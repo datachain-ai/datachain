@@ -957,9 +957,9 @@ class DataChain:
         # delta_retry reads the output's current state (error rows, missing rows)
         # and reprocesses based on it. Cache would return stale output and skip
         # the retry work, so chains with delta_retry must always execute.
+        sources = self._query.delta_sources()
         if any(
-            s.delta_spec is not None and s.delta_spec.delta_retry
-            for s in self._query.delta_sources()
+            s.delta_spec is not None and s.delta_spec.delta_retry for s in sources
         ) or (
             self._query.delta_spec is not None and self._query.delta_spec.delta_retry
         ):
@@ -1001,6 +1001,24 @@ class DataChain:
                 # Dataset version not found (e.g deleted by user) - skip
                 # checkpoint and recreate
                 return None
+
+            # The ancestry lookup can select a later save to the same name.
+            # A delta checkpoint must refer to the planned source versions.
+            if sources:
+                deps = self.session.catalog.get_dataset_dependencies(
+                    name, dataset_version.version, project.namespace.name, project.name
+                )
+                pinned = {
+                    (step.dataset.full_name, step.dataset_version)
+                    for s in sources
+                    if (step := s.starting_step) is not None
+                }
+                if not pinned.issubset(
+                    (f"{d.namespace}.{d.project}.{d.name}", d.version)
+                    for d in deps
+                    if d and not d.removed
+                ):
+                    return None
 
             logger.debug(
                 "Reusing dataset version '%s' v%s from job ancestry "
