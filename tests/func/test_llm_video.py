@@ -30,7 +30,9 @@ def clip(tmp_path, test_session) -> VideoFile:
     path = tmp_path / "clip.mp4"
     container = av.open(str(path), "w")
     stream = container.add_stream("mpeg4", rate=10)
-    stream.width, stream.height, stream.pix_fmt = 64, 32, "yuv420p"
+    stream.codec_context.width = 64
+    stream.codec_context.height = 32
+    stream.codec_context.pix_fmt = "yuv420p"
     stream.time_base = Fraction(1, 10)
     try:
         for i in range(10):
