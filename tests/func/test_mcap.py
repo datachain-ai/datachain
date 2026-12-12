@@ -46,8 +46,9 @@ def mcap_dir(tmp_dir):
 def mcap_file(mcap_dir, test_session):
     return (
         dc.read_mcap(mcap_dir.as_uri(), session=test_session)
-        .order_by("mcap.path")
+        .order_by("mcap.mcap.path")
         .to_values("mcap")[0]
+        .mcap
     )
 
 
@@ -150,10 +151,19 @@ def test_messages_by_topic_and_time(mcap_file):
 
 def test_read_mcap_one_row_per_file(mcap_dir, test_session):
     chain = dc.read_mcap(mcap_dir.as_uri(), session=test_session)
-    assert set(chain.schema) == {"mcap", "summary"}
-    rows = chain.order_by("mcap.path").to_list("mcap", "summary")
-    assert [type(m) for m, _ in rows] == [McapFile, McapFile]
-    assert [m.path for m, _ in rows] == ["ep1.mcap", "ep2.mcap"]
+    assert set(chain.schema) == {
+        "uid",
+        "source_name",
+        "task",
+        "mcap",
+        "summary",
+        "meta",
+        "outcome",
+        "issues",
+    }
+    rows = chain.order_by("mcap.mcap.path").to_list("mcap", "summary")
+    assert [type(m) for m, _ in rows] == [McapSlice, McapSlice]
+    assert [m.mcap.path for m, _ in rows] == ["ep1.mcap", "ep2.mcap"]
     assert [(s.messages, s.duration) for _, s in rows] == [(14, 9.0), (14, 9.0)]
     assert len(list(rows[1][0].messages())) == 14
 
@@ -176,7 +186,7 @@ def test_read_mcap_slices(mcap_dir, test_session, duration, starts):
     assert [(s.start - T0, s.end - T0) for s in slices] == [
         (t * SEC, t * SEC + step) for t in starts
     ]
-    assert all(type(s) is McapSlice and s.topics == [] for s in slices)
+    assert all(type(s) is McapSlice and s.topics is None for s in slices)
     msgs = [m for s in slices for m in s.messages()]
     assert [m.log_time for m in msgs] == sorted(A_TIMES + B_TIMES)
 
@@ -331,9 +341,9 @@ def test_read_mcap_summary_does_not_populate_cache(
 
     assert summary.messages == 14
     assert download_spy.call_count == 0
-    assert mcap.get_local_path() is None
+    assert mcap.mcap.get_local_path() is None
     assert len(list(mcap.messages())) == 14
-    assert (mcap.get_local_path() is not None) == cache
+    assert (mcap.mcap.get_local_path() is not None) == cache
 
 
 def test_mcap_summary_reads_exact_magic_footer_and_summary_ranges(
@@ -419,7 +429,7 @@ def test_read_mcap_from_http_server_without_range_support(
     [(mcap, summary)] = chain.to_list("mcap", "summary")
 
     assert summary.messages == 1
-    assert mcap.summary("/a").messages == 1
+    assert mcap.mcap.summary("/a").messages == 1
 
 
 def test_summary_with_large_schema_keeps_one_copy_in_memory(tmp_dir, test_session):
@@ -524,3 +534,34 @@ def test_summary_over_http_without_range_support_needs_complete_summary_section(
 
     with pytest.raises(FileError, match="no complete summary"):
         mcap.summary()
+
+
+def test_read_mcap_native_metadata_over_http_without_range_support(
+    http_server_without_ranges, tmp_path, test_session
+):
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=1024, compression=CompressionType.NONE)
+    w.start()
+    ch = w.register_channel("/a", "raw", w.register_schema("A", "raw", b""))
+    w.add_message(ch, log_time=T0, data=b"p" * 4096, publish_time=T0)
+    w.add_metadata(
+        "eval_episode_v1",
+        {
+            "episode_seq": "0",
+            "start_log_time_ns": str(T0),
+            "end_log_time_ns": str(T0 + SEC),
+            "task": "pick",
+            "success": "true",
+        },
+    )
+    w.finish()
+    (tmp_path / "meta.mcap").write_bytes(buf.getvalue())
+
+    [(task, summary, meta, outcome, issues)] = dc.read_mcap(
+        f"{http_server_without_ranges}/meta.mcap", session=test_session
+    ).to_list("task", "summary", "meta", "outcome", "issues")
+    assert task == "pick"
+    assert summary is not None and summary.messages == 1
+    assert meta is not None and meta.episode_seq == 0
+    assert outcome.status == "success"
+    assert issues == []

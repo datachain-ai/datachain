@@ -278,7 +278,7 @@ def _build_source_replay_input(
 ) -> tuple["DataChain", list["DataChain"], str] | None:
     """Return replay rows, persisted changes and the latest source version.
 
-    Return None if the source was removed from the result's dependencies.
+    Return None if replay cannot use the source snapshot pinned by the query.
     """
     assert source_query.starting_step is not None
     source_info = _get_source_info(
@@ -288,6 +288,10 @@ def _build_source_replay_input(
         return None
     source_ds, version = source_info
     latest_version = source_ds.latest_version
+    # A newer source may have appeared after the query pinned its snapshot.
+    # Full execution uses that snapshot and records its actual dependency.
+    if latest_version != source_query.starting_step.dataset_version:
+        return None
 
     from datachain.diff import CompareStatus, _compare
     from datachain.lib.dc import C
@@ -406,7 +410,7 @@ def delta_retry_update(  # noqa: PLR0911
 
     replacements: dict[int, DatasetQuery] = {}
     prepared: dict[
-        tuple[tuple[str, str, str], str, bool],
+        tuple[tuple[str, str, str], str, str, bool],
         tuple[DataChain, list[DataChain], str],
     ] = {}
     changed_rows: list[tuple[DeltaSpec, DataChain]] = []
@@ -417,6 +421,7 @@ def delta_retry_update(  # noqa: PLR0911
         identity = _dataset_identity(source.starting_step.dataset)
         key = (
             identity,
+            source.starting_step.dataset_version,
             spec.hash(),
             source.listing_fn is not None,
         )
