@@ -12,7 +12,19 @@ pytestmark = pytest.mark.skipif(
 
 READ = """
 import json, datachain as dc
-session = dc.Session.get(client_config={"account_name": "azureopendatastorage"})
+session = dc.Session.get(
+    client_config={
+        "account_name": "azureopendatastorage",
+        "exclude_managed_identity_credential": True,
+        "exclude_workload_identity_credential": True,
+        "exclude_shared_token_cache_credential": True,
+        "exclude_visual_studio_code_credential": True,
+        "exclude_powershell_credential": True,
+        "exclude_developer_cli_credential": True,
+        "exclude_interactive_browser_credential": True,
+        "exclude_broker_credential": True,
+    }
+)
 prefixes = []
 for path in ["t10k-labels-idx1-ubyte.gz", "train-labels-idx1-ubyte.gz"]:
     f = dc.File(source="az://mnist", path=path)
@@ -35,6 +47,7 @@ def test_public_container_reads_without_credentials(tmp_path):
         "AZURE_CONFIG_DIR": str(tmp_path / "azure"),
         "AZD_CONFIG_DIR": str(tmp_path / "azd"),
         "FSSPEC_CONFIG_DIR": str(tmp_path / "fsspec"),
+        "PATH": "",
     }
     env["HOME"] = str(tmp_path)
     completed = subprocess.run(  # noqa: S603

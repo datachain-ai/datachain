@@ -5,15 +5,15 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
-from functools import cached_property
 from subprocess import TimeoutExpired
 from tempfile import SpooledTemporaryFile
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit, urlunsplit
 from xml.etree.ElementTree import Element
 
 from adlfs import AzureBlobFileSystem
@@ -52,6 +52,13 @@ _AUTH_RETRY_TTL = 60.0  # seconds: an az login or an identity may come later
 _CREDENTIAL_CHECKS: dict[tuple, tuple[float, bool]] = {}
 _IN_FLIGHT_PROBES: dict[tuple, tuple[threading.Event, list[tuple[bool, Any]]]] = {}
 _CREDENTIAL_LOCK = threading.Lock()
+_AUTO_ANON_RETRY_AT: ContextVar[float | None] = ContextVar(
+    "azure_auto_anon_retry_at", default=None
+)
+
+
+class _InitAbortedError(Exception):
+    pass
 
 
 def _reset_credential_state_after_fork() -> None:
@@ -64,10 +71,11 @@ def _reset_credential_state_after_fork() -> None:
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_credential_state_after_fork)
 
-_ADLFS_INIT_KEYS = (
-    frozenset(inspect.signature(AzureBlobFileSystem.__init__).parameters)
-    - {"self", "kwargs"}
-) | frozenset(
+_ADLFS_INIT_PARAMS = frozenset(
+    inspect.signature(AzureBlobFileSystem.__init__).parameters
+)
+_ADLFS_SUPPORTS_ACCOUNT_HOST = "account_host" in _ADLFS_INIT_PARAMS
+_ADLFS_INIT_KEYS = (_ADLFS_INIT_PARAMS - {"self", "kwargs"}) | frozenset(
     {
         "use_listings_cache",
         "listings_expiry_time",
@@ -77,7 +85,6 @@ _ADLFS_INIT_KEYS = (
 )
 _STORAGE_CREDENTIAL_ENV_VARS = (
     "AZURE_STORAGE_ACCOUNT_KEY",
-    "AZURE_STORAGE_CONNECTION_STRING",
     "AZURE_STORAGE_SAS_TOKEN",
     "AZURE_STORAGE_CLIENT_ID",
     "AZURE_STORAGE_CLIENT_SECRET",
@@ -101,6 +108,16 @@ _MANAGED_IDENTITY_ENV_VARS = (
     "MSI_ENDPOINT",
     "MSI_SECRET",
     "AZURE_POD_IDENTITY_AUTHORITY_HOST",
+)
+_CONTINUABLE_CREDENTIAL_NAMES = frozenset(
+    {
+        "AzureCliCredential",
+        "AzureDeveloperCliCredential",
+        "AzurePowerShellCredential",
+        "VisualStudioCodeCredential",
+        "SharedTokenCacheCredential",
+        "InteractiveBrowserCredential",
+    }
 )
 
 
@@ -126,27 +143,63 @@ def _identity_environment(
     )
 
 
-def _azure_env_anon() -> bool:
-    return os.getenv("AZURE_STORAGE_ANON", "false").lower() not in (
-        "false",
-        "0",
-        "f",
-        "",
-    )
+def _parse_bool_option(value: Any) -> bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "y", "t", "on"):
+            return True
+        if lowered in ("false", "0", "no", "n", "f", "off", ""):
+            return False
+    return bool(value)
+
+
+def _resolve_explicit_anon(config: dict[str, Any]) -> bool | None:
+    if config.get("anon") is not None:
+        return _parse_bool_option(config["anon"])
+    if "AZURE_STORAGE_ANON" in os.environ:
+        return _parse_bool_option(os.environ["AZURE_STORAGE_ANON"])
+    return None
 
 
 def _dac_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in kwargs.items() if k not in _ADLFS_INIT_KEYS}
 
 
+def _parse_connection_string(connection_string: str) -> tuple[str | None, bool]:
+    try:
+        from azure.storage.blob._shared.base_client import parse_connection_str
+
+        primary, _, credential = parse_connection_str(connection_string, None, "blob")
+    except ValueError:
+        return None, False
+    parts = urlsplit(primary)
+    has_creds = credential is not None or bool(parts.query)
+    clean_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")).rstrip("/")
+    return clean_url or None, has_creds
+
+
+def _connection_string_has_credentials(connection_string: str | None) -> bool:
+    if not connection_string:
+        return False
+    return _parse_connection_string(connection_string)[1]
+
+
 def _has_explicit_credentials(kwargs: dict[str, Any]) -> bool:
-    if kwargs.get("credential") is not None or any(
-        kwargs.get(key) for key in AzureClient.CREDENTIAL_KEYS - {"credential"}
+    connection_string = kwargs.get("connection_string") or os.environ.get(
+        "AZURE_STORAGE_CONNECTION_STRING"
+    )
+    if (
+        kwargs.get("credential") is not None
+        or any(
+            kwargs.get(key)
+            for key in AzureClient.CREDENTIAL_KEYS - {"credential", "connection_string"}
+        )
+        or _connection_string_has_credentials(connection_string)
+        or any(os.environ.get(var) for var in _STORAGE_CREDENTIAL_ENV_VARS)
+        or os.environ.get("AZURE_TOKEN_CREDENTIALS", "").strip()
     ):
-        return True
-    if any(os.environ.get(var) for var in _STORAGE_CREDENTIAL_ENV_VARS):
-        return True
-    if os.environ.get("AZURE_TOKEN_CREDENTIALS", "").strip():
         return True
     if not kwargs.get("exclude_environment_credential") and any(
         os.environ.get(var) for var in _ENVIRONMENT_CREDENTIAL_ENV_VARS
@@ -169,22 +222,11 @@ def _has_explicit_credentials(kwargs: dict[str, Any]) -> bool:
     )
 
 
-def _connection_string_account_url(connection_string: str) -> str | None:
-    parts = [p for p in connection_string.rstrip(";").split(";") if p]
-    if not parts or any("=" not in p for p in parts):
-        return None
-    settings = {
-        k.strip().upper(): v.strip() for k, v in (p.split("=", 1) for p in parts)
-    }
-    if settings.get("USEDEVELOPMENTSTORAGE", "").lower() == "true":
-        return "http://127.0.0.1:10000/devstoreaccount1"
-    if blob_endpoint := settings.get("BLOBENDPOINT"):
-        return blob_endpoint.rstrip("/")
-    if account_name := settings.get("ACCOUNTNAME"):
-        protocol = settings.get("DEFAULTENDPOINTSPROTOCOL") or "https"
-        suffix = settings.get("ENDPOINTSUFFIX") or "core.windows.net"
-        return f"{protocol}://{account_name}.blob.{suffix}"
-    return None
+def _check_account_host_support(config: dict[str, Any]) -> None:
+    if config.get("account_host") and not _ADLFS_SUPPORTS_ACCOUNT_HOST:
+        raise ValueError(
+            "account_host is not supported by the installed version of adlfs"
+        )
 
 
 def _resolve_account_url(config: dict[str, Any]) -> str | None:
@@ -192,15 +234,34 @@ def _resolve_account_url(config: dict[str, Any]) -> str | None:
         config.get("connection_string")
         or os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
     ):
-        return _connection_string_account_url(connection_string)
+        return _parse_connection_string(connection_string)[0]
     account_name = config.get("account_name") or os.environ.get(
         "AZURE_STORAGE_ACCOUNT_NAME"
     )
     if not account_name:
         return None
+    _check_account_host_support(config)
     if account_host := config.get("account_host"):
         return f"https://{account_host}"
     return f"https://{account_name}.blob.core.windows.net"
+
+
+def _fs_uses_authentication(fs: Any, config: dict[str, Any]) -> bool:
+    if (
+        getattr(fs, "credential", None) is not None
+        or getattr(fs, "account_key", None)
+        or getattr(fs, "sas_token", None)
+    ):
+        return True
+    conn_str = (
+        getattr(fs, "connection_string", None)
+        or config.get("connection_string")
+        or os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
+    )
+    if _connection_string_has_credentials(conn_str):
+        return True
+    service_client = getattr(fs, "service_client", None)
+    return getattr(service_client, "credential", None) is not None
 
 
 _BASE_PROTOCOLS = (
@@ -227,16 +288,23 @@ class _AzureFileSystem(AzureBlobFileSystem, metaclass=_AzureCached):
 
 def _find_cause(
     exc: BaseException,
-    exc_types: type[BaseException] | tuple[type[BaseException], ...],
+    predicate: Callable[[BaseException], bool],
 ) -> BaseException | None:
-    seen: set[int] = set()
-    stack: list[BaseException] = [exc]
+    seen: set[int] = {id(exc)}
+    stack: list[BaseException] = []
+    if exc.__cause__ is not None:
+        stack.append(exc.__cause__)
+    if exc.__context__ is not None:
+        stack.append(exc.__context__)
+    for arg in getattr(exc, "args", ()):
+        if isinstance(arg, BaseException):
+            stack.append(arg)
     while stack:
         current = stack.pop()
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if isinstance(current, exc_types):
+        if predicate(current):
             return current
         if current.__cause__ is not None:
             stack.append(current.__cause__)
@@ -251,21 +319,26 @@ def _find_cause(
 def _wrapped_transient_error(
     member: Any, exc: BaseException
 ) -> tuple[BaseException, BaseException] | None:
-    if found := _find_cause(exc, (TimeoutExpired, ServiceResponseError)):
+    if found := _find_cause(exc, lambda e: isinstance(e, TimeoutExpired)):
         return found, exc
     imds_reachable = bool(
         getattr(member, "_endpoint_available", False)
         or getattr(getattr(member, "_credential", None), "_endpoint_available", False)
     )
     if imds_reachable:
-        if found := _find_cause(exc, ServiceRequestError):
-            return found, exc
-        found_http = _find_cause(exc, HttpResponseError)
-        if found_http is not None and getattr(found_http, "status_code", None) not in (
-            400,
-            404,
+        if found := _find_cause(
+            exc, lambda e: isinstance(e, (ServiceResponseError, ServiceRequestError))
         ):
-            return found_http, exc
+            return found, exc
+        if found := _find_cause(
+            exc,
+            lambda e: (
+                isinstance(e, HttpResponseError)
+                and not isinstance(e, ClientAuthenticationError)
+                and getattr(e, "status_code", None) not in (None, 400, 404)
+            ),
+        ):
+            return found, exc
     return None
 
 
@@ -276,30 +349,24 @@ def _cannot_authenticate(credential: Any) -> bool:
         DefaultAzureCredential,
     )
 
-    context_vars: list[Any] = []
+    chain_var: Any = None
     try:
         from azure.identity._internal import within_credential_chain
 
-        context_vars.append(within_credential_chain)
+        chain_var = within_credential_chain
     except ImportError:
         pass
-    if isinstance(DefaultAzureCredential, type) and isinstance(
+
+    is_dac = isinstance(DefaultAzureCredential, type) and isinstance(
         credential, DefaultAzureCredential
-    ):
-        try:
-            from azure.identity._internal import within_dac
-
-            context_vars.append(within_dac)
-        except ImportError:
-            pass
-
+    )
     members = (
         credential.credentials
         if isinstance(credential, ChainedTokenCredential)
         else (credential,)
     )
-    tokens = [(var, var.set(True)) for var in context_vars]
-    deferred: tuple[str, BaseException, BaseException] | None = None
+    chain_token = chain_var.set(True) if chain_var is not None else None
+    deferred: tuple[str, BaseException, BaseException | None] | None = None
     try:
         for member in members:
             try:
@@ -314,6 +381,10 @@ def _cannot_authenticate(credential: Any) -> bool:
                 ):
                     deferred = (type(member).__name__, transient[0], transient[1])
             except Exception as exc:
+                if is_dac and type(member).__name__ in _CONTINUABLE_CREDENTIAL_NAMES:
+                    if deferred is None:
+                        deferred = (type(member).__name__, exc, None)
+                    continue
                 logger.warning(
                     "Azure authentication failed in %s: %s",
                     type(member).__name__,
@@ -321,8 +392,8 @@ def _cannot_authenticate(credential: Any) -> bool:
                 )
                 raise
     finally:
-        for var, token in reversed(tokens):
-            var.reset(token)
+        if chain_var is not None and chain_token is not None:
+            chain_var.reset(chain_token)
     if deferred is not None:
         member_name, err, cause = deferred
         if isinstance(err, TimeoutExpired):
@@ -331,7 +402,9 @@ def _cannot_authenticate(credential: Any) -> bool:
             )
         else:
             logger.warning("Azure authentication failed in %s: %s", member_name, err)
-        raise err from cause
+        if cause is not None:
+            raise err from cause
+        raise err
     return True
 
 
@@ -347,7 +420,28 @@ def _probe_default_credential(dac_kwargs: dict[str, Any]) -> bool:
         return _cannot_authenticate(credential)
 
 
-def _credentials_unavailable(dac_kwargs: dict[str, Any]) -> bool:
+def _finish_probe(
+    key: tuple,
+    done: threading.Event,
+    result: list[tuple[bool, Any]],
+    *,
+    entry: tuple[bool, Any] | None = None,
+    cache_value: tuple[float, bool] | None = None,
+) -> None:
+    with _CREDENTIAL_LOCK:
+        if cache_value is not None:
+            if key not in _CREDENTIAL_CHECKS and len(_CREDENTIAL_CHECKS) >= 16:
+                _CREDENTIAL_CHECKS.pop(next(iter(_CREDENTIAL_CHECKS), ()), None)
+            _CREDENTIAL_CHECKS[key] = cache_value
+        if entry is not None:
+            result.append(entry)
+        _IN_FLIGHT_PROBES.pop(key, None)
+        done.set()
+
+
+def _credentials_unavailable(
+    dac_kwargs: dict[str, Any], *, account: str | None = None
+) -> tuple[bool, float | None]:
     key = (
         _identity_environment(include_account_name=False),
         frozenset((name, repr(value)) for name, value in dac_kwargs.items()),
@@ -357,8 +451,10 @@ def _credentials_unavailable(dac_kwargs: dict[str, Any]) -> bool:
         with _CREDENTIAL_LOCK:
             if cached := _CREDENTIAL_CHECKS.get(key):
                 checked, unavailable = cached
-                if not unavailable or time.monotonic() - checked < _AUTH_RETRY_TTL:
-                    return unavailable
+                if not unavailable:
+                    return False, None
+                if time.monotonic() - checked < _AUTH_RETRY_TTL:
+                    return True, checked + _AUTH_RETRY_TTL
                 had_expired_negative = True
             in_flight = _IN_FLIGHT_PROBES.get(key)
             if in_flight is None:
@@ -387,37 +483,38 @@ def _credentials_unavailable(dac_kwargs: dict[str, Any]) -> bool:
                     "Azure credential refresh timed out; keeping anonymous mode: %s",
                     exc,
                 )
-                with _CREDENTIAL_LOCK:
-                    _CREDENTIAL_CHECKS[key] = time.monotonic(), True
-                    result.append((True, True))
-                    _IN_FLIGHT_PROBES.pop(key, None)
-                    done.set()
-                return True
-            with _CREDENTIAL_LOCK:
-                result.append((False, exc))
-                _IN_FLIGHT_PROBES.pop(key, None)
-                done.set()
+                now = time.monotonic()
+                outcome: tuple[bool, float | None] = (True, now + _AUTH_RETRY_TTL)
+                _finish_probe(
+                    key, done, result, entry=(True, outcome), cache_value=(now, True)
+                )
+                return outcome
+            _finish_probe(key, done, result, entry=(False, exc))
             raise
         except Exception as exc:
-            with _CREDENTIAL_LOCK:
-                result.append((False, exc))
-                _IN_FLIGHT_PROBES.pop(key, None)
-                done.set()
+            _finish_probe(key, done, result, entry=(False, exc))
             raise
         except BaseException:
-            with _CREDENTIAL_LOCK:
-                _IN_FLIGHT_PROBES.pop(key, None)
-                done.set()
+            _finish_probe(key, done, result)
             raise
         else:
-            with _CREDENTIAL_LOCK:
-                if key not in _CREDENTIAL_CHECKS and len(_CREDENTIAL_CHECKS) >= 16:
-                    _CREDENTIAL_CHECKS.pop(next(iter(_CREDENTIAL_CHECKS), ()), None)
-                _CREDENTIAL_CHECKS[key] = time.monotonic(), unavailable
-                result.append((True, unavailable))
-                _IN_FLIGHT_PROBES.pop(key, None)
-                done.set()
-            return unavailable
+            now = time.monotonic()
+            retry_at = now + _AUTH_RETRY_TTL if unavailable else None
+            outcome = (unavailable, retry_at)
+            if unavailable:
+                logger.warning(
+                    "No Azure credentials found for account %s; using anonymous access "
+                    "(pass anon=False to require authentication)",
+                    account or "<unknown>",
+                )
+            _finish_probe(
+                key,
+                done,
+                result,
+                entry=(True, outcome),
+                cache_value=(now, unavailable),
+            )
+            return outcome
 
 
 class _AzureWriteBuffer(SpooledTemporaryFile):
@@ -452,60 +549,103 @@ class AzureClient(RangeListedClient):
         }
     )
 
-    _fs_init_future: Future[AzureBlobFileSystem] | None = None
+    def __init__(self, name: str, fs_kwargs: dict[str, Any], cache: Any) -> None:
+        super().__init__(name, fs_kwargs, cache)
+        self._fs_init_pid: int = os.getpid()
+        self._fs_init_lock: threading.Lock = threading.Lock()
+        self._fs_init_future: Future[AzureBlobFileSystem] | None = None
+        self._fs_auto_anon_retry_at: float | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_fs_init_lock", None)
+        state.pop("_fs_init_future", None)
+        state.pop("_fs_init_pid", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._fs_init_pid = os.getpid()
+        self._fs_init_lock = threading.Lock()
+        self._fs_init_future = None
+        self.__dict__.setdefault("_fs_auto_anon_retry_at", None)
+
+    def _ensure_process_local_state(self) -> None:
+        pid = os.getpid()
+        if getattr(self, "_fs_init_pid", None) != pid:
+            self._fs_init_pid = pid
+            self._fs = None
+            self._fs_auto_anon_retry_at = None
+            self._fs_init_future = None
+            self._fs_init_lock = threading.Lock()
+
+    def _auto_anon_expired(self) -> bool:
+        return (
+            self._fs_auto_anon_retry_at is not None
+            and time.monotonic() >= self._fs_auto_anon_retry_at
+        )
+
+    def _create_fs_for_client(self) -> tuple[AzureBlobFileSystem, float | None]:
+        token = _AUTO_ANON_RETRY_AT.set(None)
+        try:
+            fs = self.create_fs(**self.fs_kwargs)
+            return fs, _AUTO_ANON_RETRY_AT.get()
+        finally:
+            _AUTO_ANON_RETRY_AT.reset(token)
+
+    @property
+    def fs(self) -> AzureBlobFileSystem:
+        self._ensure_process_local_state()
+        if self._fs is None or self._auto_anon_expired():
+            self._fs, self._fs_auto_anon_retry_at = self._create_fs_for_client()
+        return cast("AzureBlobFileSystem", self._fs)
 
     @classmethod
     def has_explicit_credentials(cls, client_config: dict | None) -> bool:
         config = apply_config(cls.FS_CLASS, dict(client_config or {}))
-        if config.get("anon") is False:
+        if _resolve_explicit_anon(config) is False:
             return True
-        if (
-            config.get("anon") is None
-            and "AZURE_STORAGE_ANON" in os.environ
-            and not _azure_env_anon()
-        ):
-            return True
-        return _has_explicit_credentials(config)
-
-    @cached_property
-    def _fs_init_lock(self) -> threading.Lock:
-        return threading.Lock()
+        return _has_explicit_credentials(config) or config.get("transport") is not None
 
     async def _get_fs(self) -> AzureBlobFileSystem:
+        self._ensure_process_local_state()
         while True:
-            if (existing := self._fs) is not None:
+            if (existing := self._fs) is not None and not self._auto_anon_expired():
                 return cast("AzureBlobFileSystem", existing)
             with self._fs_init_lock:
-                if (existing := self._fs) is not None:
+                if (existing := self._fs) is not None and not self._auto_anon_expired():
                     return cast("AzureBlobFileSystem", existing)
                 fut = self._fs_init_future
                 if fut is None:
                     fut = Future()
+                    fut.set_running_or_notify_cancel()
                     self._fs_init_future = fut
                     owner = True
                 else:
                     owner = False
             if not owner:
                 try:
-                    return await asyncio.wrap_future(fut)
-                except asyncio.CancelledError:
-                    if not fut.cancelled():
-                        raise
+                    return await asyncio.shield(asyncio.wrap_future(fut))
+                except _InitAbortedError:
+                    await asyncio.sleep(0)
                     continue
             try:
                 # Identity discovery may block on a CLI or metadata server.
-                fs = await asyncio.to_thread(self.create_fs, **self.fs_kwargs)
+                fs, retry_at = await asyncio.to_thread(self._create_fs_for_client)
             except BaseException as exc:
                 with self._fs_init_lock:
-                    self._fs_init_future = None
+                    if self._fs_init_future is fut:
+                        self._fs_init_future = None
                 if isinstance(exc, Exception):
                     fut.set_exception(exc)
                 else:
-                    fut.cancel()
+                    fut.set_exception(_InitAbortedError())
                 raise
             with self._fs_init_lock:
                 self._fs = fs
-                self._fs_init_future = None
+                self._fs_auto_anon_retry_at = retry_at
+                if self._fs_init_future is fut:
+                    self._fs_init_future = None
             fut.set_result(fs)
             return fs
 
@@ -513,30 +653,30 @@ class AzureClient(RangeListedClient):
     def create_fs(cls, **kwargs) -> AzureBlobFileSystem:
         kwargs.setdefault("version_aware", True)
         kwargs = apply_config(cls.FS_CLASS, kwargs)
-        if (
-            kwargs.get("anon") is None
-            and "AZURE_STORAGE_ANON" not in os.environ
-            and (
-                kwargs.get("account_name")
-                or os.environ.get("AZURE_STORAGE_ACCOUNT_NAME")
-                or kwargs.get("connection_string")
-                or os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
-            )
+        _check_account_host_support(kwargs)
+        explicit_anon = _resolve_explicit_anon(kwargs)
+        if explicit_anon is not None:
+            kwargs = kwargs | {"anon": explicit_anon}
+        elif (
+            kwargs.get("account_name")
+            or os.environ.get("AZURE_STORAGE_ACCOUNT_NAME")
+            or kwargs.get("connection_string")
+            or os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
         ):
             if _has_explicit_credentials(kwargs) or kwargs.get("transport") is not None:
                 kwargs = kwargs | {"anon": False}
-            elif _credentials_unavailable(_dac_kwargs(kwargs)):
+            else:
                 account = kwargs.get("account_name") or os.environ.get(
                     "AZURE_STORAGE_ACCOUNT_NAME"
                 )
-                logger.warning(
-                    "No Azure credentials found for account %s; using anonymous access "
-                    "(pass anon=False to require authentication)",
-                    account,
+                unavailable, retry_at = _credentials_unavailable(
+                    _dac_kwargs(kwargs), account=account
                 )
-                kwargs = kwargs | {"anon": True}
-            else:
-                kwargs = kwargs | {"anon": False}
+                if unavailable:
+                    _AUTO_ANON_RETRY_AT.set(retry_at)
+                    kwargs = kwargs | {"anon": True}
+                else:
+                    kwargs = kwargs | {"anon": False}
         return cast("AzureBlobFileSystem", super().create_fs(**kwargs))
 
     @classmethod
@@ -545,9 +685,14 @@ class AzureClient(RangeListedClient):
         # to avoid picking up credentials from environment variables like
         # AZURE_STORAGE_CONNECTION_STRING.
         config = apply_config(cls.FS_CLASS, kwargs)
-        account_url = _resolve_account_url(config)
-        skip_anon = config.get("anon") is not True and _has_explicit_credentials(config)
-        if account_url and not skip_anon:
+        explicit_anon = _resolve_explicit_anon(config)
+        skip_anon = explicit_anon is False or (
+            explicit_anon is not True
+            and (
+                _has_explicit_credentials(config) or config.get("transport") is not None
+            )
+        )
+        if not skip_anon and (account_url := _resolve_account_url(config)):
             try:
                 anon_client = BlobServiceClient(account_url=account_url)
                 try:
@@ -555,39 +700,46 @@ class AzureClient(RangeListedClient):
                 finally:
                     anon_client.close()
                 return BucketStatus(exists=True, access="anonymous")
-            except ClientAuthenticationError:
+            except (ClientAuthenticationError, ResourceNotFoundError):
                 pass
-            except ResourceNotFoundError:
-                return BucketStatus(
-                    exists=False,
-                    access="denied",
-                    error=f"Azure container '{name}' not found",
-                )
             except HttpResponseError as e:
-                if e.status_code not in (401, 403) and not (
+                if e.status_code not in (401, 403, 404) and not (
                     e.status_code == 409
                     and getattr(e, "error_code", None) == "PublicAccessNotPermitted"
                 ):
                     raise
 
         # Step 2: Require authentication, including in anonymous default configurations.
+        denied = BucketStatus(
+            exists=True,
+            access="denied",
+            error=f"Access denied to Azure container '{name}'"
+            " — check credentials/configuration",
+        )
+        not_found = BucketStatus(
+            exists=False,
+            access="denied",
+            error=f"Azure container '{name}' not found",
+        )
         try:
             auth_fs = cls.create_fs(**kwargs | {"anon": False})
             sync(get_loop(), auth_fs._info, name)
-            return BucketStatus(exists=True, access="authenticated")
-        except (PermissionError, ClientAuthenticationError):
             return BucketStatus(
                 exists=True,
-                access="denied",
-                error=f"Access denied to Azure container '{name}'"
-                " — check credentials/configuration",
+                access=(
+                    "authenticated"
+                    if _fs_uses_authentication(auth_fs, config)
+                    else "anonymous"
+                ),
             )
+        except (PermissionError, ClientAuthenticationError):
+            return denied
         except FileNotFoundError:
-            return BucketStatus(
-                exists=False,
-                access="denied",
-                error=f"Azure container '{name}' not found",
-            )
+            return not_found
+        except HttpResponseError as e:
+            if e.status_code in (401, 403, 404):
+                return not_found if e.status_code == 404 else denied
+            raise
         except ValueError as e:
             return BucketStatus(exists=False, access="denied", error=str(e))
 

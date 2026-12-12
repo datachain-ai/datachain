@@ -1081,87 +1081,177 @@ def test_real_dac_expired_or_slow_az_falls_through_to_healthy_azd(
     assert not fs.anon
 
 
+def _make_imds_response(
+    status: int, body: bytes = b"{}", content_type: str = "text/plain"
+):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.headers = {"Content-Type": content_type}
+    resp.body.return_value = body
+    resp.text.return_value = body.decode()
+    resp.content_type = content_type
+    resp.reason = "error"
+    return resp
+
+
+_ONLY_MI_KWARGS = {
+    "exclude_environment_credential": True,
+    "exclude_workload_identity_credential": True,
+    "exclude_shared_token_cache_credential": True,
+    "exclude_visual_studio_code_credential": True,
+    "exclude_cli_credential": True,
+    "exclude_powershell_credential": True,
+    "exclude_developer_cli_credential": True,
+    "exclude_interactive_browser_credential": True,
+    "exclude_broker_credential": True,
+    "retry_total": 0,
+}
+
+
 @pytest.mark.parametrize(
-    "imds_error",
+    "side_effect",
     [
-        ServiceResponseError("IMDS truncated response"),
-        ServiceRequestError("IMDS transient request error"),
+        [ServiceRequestError("IMDS connect timeout")],
+        [ServiceResponseError("TCP reset during probe")],
+        [
+            _make_imds_response(
+                400,
+                b'{"error":"invalid_request","error_description":"Identity not found"}',
+                "application/json",
+            )
+        ]
+        * 4,
+        [_make_imds_response(401, b"Unauthorized")] * 4,
+        [_make_imds_response(404, b"Not Found")] * 4,
+        [_make_imds_response(403, b"Forbidden")] * 4,
+        [_make_imds_response(407, b"Proxy Authentication Required")] * 4,
+        [_make_imds_response(502, b"Bad Gateway")] * 4,
     ],
-    ids=["response-error", "reachable-request-error"],
+    ids=[
+        "connect-timeout",
+        "tcp-reset-during-probe",
+        "azure-vm-no-mi-400",
+        "aws-imds-401",
+        "aws-imds-404",
+        "gcp-metadata-403",
+        "proxy-407",
+        "proxy-502",
+    ],
 )
-def test_real_imds_wrapped_transient_error_fails_fast_without_caching(
-    no_azure_env, mocker, imds_error
+def test_real_imds_unavailable_or_non_azure_host_falls_back_to_anonymous(
+    no_azure_env, mocker, caplog, side_effect
 ):
-    from azure.identity._internal import managed_identity_client
-    from azure.identity._internal.msal_managed_identity_client import (
-        MsalManagedIdentityClient,
-    )
+    from azure.core.pipeline.transport import RequestsTransport
 
-    from datachain.client import azure as azure_mod
-
-    # IMDS reachability probe succeeds (so _endpoint_available becomes True),
-    # then the actual token request raises a transient error wrapped by ImdsCredential.
-    mocker.patch.object(
-        managed_identity_client.ManagedIdentityClient,
-        "request_token",
-        return_value=MagicMock(),
-    )
-    mocker.patch.object(
-        MsalManagedIdentityClient,
-        "_request_token",
-        side_effect=imds_error,
-    )
-
-    only_mi = {
-        "exclude_environment_credential": True,
-        "exclude_workload_identity_credential": True,
-        "exclude_shared_token_cache_credential": True,
-        "exclude_visual_studio_code_credential": True,
-        "exclude_cli_credential": True,
-        "exclude_powershell_credential": True,
-        "exclude_developer_cli_credential": True,
-        "exclude_interactive_browser_credential": True,
-        "exclude_broker_credential": True,
-    }
-    with pytest.raises(type(imds_error)):
-        AzureClient.create_fs(account_name="first", **only_mi)
-    assert azure_mod._CREDENTIAL_CHECKS == {}
-
-    with pytest.raises(type(imds_error)):
-        AzureClient.create_fs(account_name="second", **only_mi)
-    assert azure_mod._CREDENTIAL_CHECKS == {}
-
-
-def test_real_imds_unreachable_falls_back_to_anonymous_with_warning(
-    no_azure_env, mocker, caplog
-):
-    from azure.identity._internal import managed_identity_client
-
-    mocker.patch.object(
-        managed_identity_client.ManagedIdentityClient,
-        "request_token",
-        side_effect=ServiceRequestError("IMDS connect timeout"),
-    )
-    only_mi = {
-        "exclude_environment_credential": True,
-        "exclude_workload_identity_credential": True,
-        "exclude_shared_token_cache_credential": True,
-        "exclude_visual_studio_code_credential": True,
-        "exclude_cli_credential": True,
-        "exclude_powershell_credential": True,
-        "exclude_developer_cli_credential": True,
-        "exclude_interactive_browser_credential": True,
-        "exclude_broker_credential": True,
-    }
+    mocker.patch.object(RequestsTransport, "send", side_effect=side_effect)
     with caplog.at_level(logging.WARNING, logger="datachain"):
-        fs = AzureClient.create_fs(account_name="pubacct", **only_mi)
+        fs = AzureClient.create_fs(account_name="pubacct", **_ONLY_MI_KWARGS)
     assert fs.anon
     assert "No Azure credentials found for account pubacct" in caplog.text
     assert "anon=False" in caplog.text
 
 
 @pytest.mark.parametrize(
-    "env_vars, cfg, conf_abfs",
+    "token_error",
+    [
+        ServiceResponseError("IMDS truncated response"),
+        ServiceRequestError("IMDS transient request error"),
+    ],
+    ids=["response-error", "reachable-request-error"],
+)
+def test_real_imds_reachable_transient_error_fails_fast_without_caching(
+    no_azure_env, mocker, token_error
+):
+    from azure.core.pipeline.transport import RequestsTransport
+
+    from datachain.client import azure as azure_mod
+
+    probe_reply = _make_imds_response(
+        400, b'{"error":"invalid_request"}', "application/json"
+    )
+    mocker.patch.object(
+        RequestsTransport,
+        "send",
+        side_effect=[probe_reply, token_error, probe_reply, token_error],
+    )
+    with pytest.raises(type(token_error)):
+        AzureClient.create_fs(account_name="first", **_ONLY_MI_KWARGS)
+    assert azure_mod._CREDENTIAL_CHECKS == {}
+
+    with pytest.raises(type(token_error)):
+        AzureClient.create_fs(account_name="second", **_ONLY_MI_KWARGS)
+    assert azure_mod._CREDENTIAL_CHECKS == {}
+
+
+def test_real_dac_exhausted_conditional_access_denial_fails_fast(no_azure_env, mocker):
+    from datachain.client import azure as azure_mod
+
+    def fake_which(name):
+        return "/usr/bin/az" if name == "az" else None
+
+    mocker.patch("shutil.which", side_effect=fake_which)
+    mocker.patch(
+        "subprocess.check_output",
+        side_effect=subprocess.CalledProcessError(
+            1,
+            ["az", "account", "get-access-token"],
+            stderr="ERROR: AADSTS53003: Access has been blocked by Conditional Access.",
+        ),
+    )
+    only_cli = {
+        "exclude_environment_credential": True,
+        "exclude_workload_identity_credential": True,
+        "exclude_managed_identity_credential": True,
+        "exclude_shared_token_cache_credential": True,
+        "exclude_visual_studio_code_credential": True,
+        "exclude_powershell_credential": True,
+        "exclude_broker_credential": True,
+    }
+    with pytest.raises(ClientAuthenticationError, match="AADSTS53003"):
+        AzureClient.create_fs(account_name="private", **only_cli)
+    assert azure_mod._CREDENTIAL_CHECKS == {}
+
+
+def test_real_dac_not_logged_in_cli_falls_back_to_anonymous(no_azure_env, mocker):
+    def fake_which(name):
+        return "/usr/bin/az" if name == "az" else None
+
+    mocker.patch("shutil.which", side_effect=fake_which)
+    mocker.patch(
+        "subprocess.check_output",
+        side_effect=subprocess.CalledProcessError(
+            1,
+            ["az", "account", "get-access-token"],
+            stderr="ERROR: Please run 'az login' to setup account.",
+        ),
+    )
+    only_cli = {
+        "exclude_environment_credential": True,
+        "exclude_workload_identity_credential": True,
+        "exclude_managed_identity_credential": True,
+        "exclude_shared_token_cache_credential": True,
+        "exclude_visual_studio_code_credential": True,
+        "exclude_powershell_credential": True,
+        "exclude_broker_credential": True,
+    }
+    assert AzureClient.create_fs(account_name="pub", **only_cli).anon
+
+
+def test_anonymous_fallback_warning_logged_once_per_probe_key(
+    no_azure_env, mocker, caplog
+):
+    mocker.patch("datachain.client.azure._cannot_authenticate", return_value=True)
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        for idx in range(50):
+            assert AzureClient.create_fs(account_name=f"pub{idx}").anon
+    warnings = [
+        r for r in caplog.records if "No Azure credentials found" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "env_vars, cfg, conf_proto, conf_val",
     [
         (
             {
@@ -1172,16 +1262,25 @@ def test_real_imds_unreachable_falls_back_to_anonymous_with_warning(
             },
             {},
             None,
+            None,
         ),
         (
             {"AZURE_STORAGE_ACCOUNT_NAME": "acct"},
             {"anon": False},
             None,
+            None,
         ),
         (
             {"AZURE_STORAGE_ACCOUNT_NAME": "acct"},
             {},
+            "abfs",
             {"anon": False},
+        ),
+        (
+            {"AZURE_STORAGE_ACCOUNT_NAME": "acct"},
+            {},
+            "az",
+            {"anon": "false"},
         ),
         (
             {
@@ -1189,6 +1288,7 @@ def test_real_imds_unreachable_falls_back_to_anonymous_with_warning(
                 "AZURE_STORAGE_ANON": "false",
             },
             {},
+            None,
             None,
         ),
         (
@@ -1198,23 +1298,25 @@ def test_real_imds_unreachable_falls_back_to_anonymous_with_warning(
             },
             {},
             None,
+            None,
         ),
     ],
     ids=[
         "env-service-principal",
         "client-config-anon-false",
         "fsspec-conf-anon-false",
+        "fsspec-ini-string-anon-false",
         "env-anon-false",
         "env-account-key",
     ],
 )
 def test_client_configs_never_overrides_explicit_azure_auth(
-    no_azure_env, monkeypatch, mocker, env_vars, cfg, conf_abfs
+    no_azure_env, monkeypatch, mocker, env_vars, cfg, conf_proto, conf_val
 ):
     for name, value in env_vars.items():
         monkeypatch.setenv(name, value)
-    if conf_abfs is not None:
-        monkeypatch.setitem(conf, "abfs", conf_abfs)
+    if conf_proto is not None:
+        monkeypatch.setitem(conf, conf_proto, conf_val)
     probe = mocker.patch(
         "datachain.client.azure.BlobServiceClient",
         side_effect=AssertionError("Anonymous bucket probe must not run"),
@@ -1223,6 +1325,60 @@ def test_client_configs_never_overrides_explicit_azure_auth(
     probe.assert_not_called()
     assert session_cfg.get("anon") is not True
     assert read_cfg.get("anon") is not True
+
+
+def test_client_configs_preserves_transport_auth_and_explicit_per_call_anon(
+    no_azure_env, mocker
+):
+    from azure.core.pipeline.transport import AioHttpTransport
+
+    transport = AioHttpTransport()
+    probe = mocker.patch(
+        "datachain.client.azure.BlobServiceClient",
+        side_effect=AssertionError("Anonymous bucket probe must not run"),
+    )
+    session_cfg, read_cfg = client_configs(
+        ["az://public"],
+        None,
+        None,
+        {"account_name": "acct", "transport": transport},
+        True,
+    )
+    probe.assert_not_called()
+    assert session_cfg.get("anon") is not True
+    assert read_cfg.get("anon") is not True
+
+    # Explicit per-call anon=True still takes precedence.
+    session_anon, read_anon = client_configs(
+        ["az://public"],
+        None,
+        True,
+        {"account_name": "acct", "transport": transport},
+        True,
+    )
+    assert session_anon["anon"] is True
+    assert read_anon["anon"] is True
+
+
+def test_ini_string_anon_false_and_env_anon_false_pass_explicit_bool(
+    no_azure_env, monkeypatch
+):
+    monkeypatch.setitem(conf, "az", {"anon": "false"})
+    fs_ini = AzureClient.create_fs(account_name="acct-ini")
+    assert fs_ini.anon is False
+    assert fs_ini.storage_options["anon"] is False
+
+    monkeypatch.delitem(conf, "az")
+    monkeypatch.setenv("AZURE_STORAGE_ANON", "false")
+    fs_env = AzureClient.create_fs(account_name="acct-env")
+    assert fs_env.anon is False
+    assert fs_env.storage_options["anon"] is False
+
+
+def test_account_host_rejected_when_adlfs_does_not_support_it(no_azure_env, mocker):
+    mocker.patch("datachain.client.azure._ADLFS_SUPPORTS_ACCOUNT_HOST", False)
+    with pytest.raises(ValueError, match="account_host"):
+        AzureClient.create_fs(account_name="acct", account_host="custom.example.test")
 
 
 @pytest.mark.parametrize(
@@ -1425,3 +1581,204 @@ def test_get_fs_concurrent_across_multiple_event_loops(no_azure_env, mocker):
 
     assert calls == 1
     assert results[0] is results[1] is results[2]
+
+
+def test_get_fs_single_loop_waiter_cancellation_does_not_livelock(no_azure_env, mocker):
+    started, release = threading.Event(), threading.Event()
+    expected = MagicMock(anon=True)
+
+    def slow_create_fs(**kwargs):
+        started.set()
+        assert release.wait(5)
+        return expected
+
+    mocker.patch.object(AzureClient, "create_fs", side_effect=slow_create_fs)
+    client = AzureClient("mycontainer", {"account_name": "cancel1"}, MagicMock())
+
+    async def run():
+        owner = asyncio.create_task(client._get_fs())
+        assert await asyncio.to_thread(started.wait, 5)
+        waiter = asyncio.create_task(client._get_fs())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, timeout=2)
+        release.set()
+        return await asyncio.wait_for(owner, timeout=2)
+
+    assert asyncio.run(run()) is expected
+    assert client._fs is expected
+
+
+def test_get_fs_multi_loop_waiter_cancellation_preserves_owner(no_azure_env, mocker):
+    started, release = threading.Event(), threading.Event()
+    expected = MagicMock(anon=True)
+
+    def slow_create_fs(**kwargs):
+        started.set()
+        assert release.wait(5)
+        return expected
+
+    mocker.patch.object(AzureClient, "create_fs", side_effect=slow_create_fs)
+    client = AzureClient("mycontainer", {"account_name": "cancel2"}, MagicMock())
+
+    def run_owner():
+        return asyncio.run(client._get_fs())
+
+    def run_cancelled_waiter():
+        async def _wait():
+            task = asyncio.create_task(client._get_fs())
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+            return "cancelled"
+
+        return asyncio.run(_wait())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner_fut = pool.submit(run_owner)
+        assert started.wait(5)
+        waiter_fut = pool.submit(run_cancelled_waiter)
+        assert waiter_fut.result(timeout=5) == "cancelled"
+        release.set()
+        assert owner_fut.result(timeout=5) is expected
+
+
+@pytest.mark.parametrize("cancel_owner_first", [False, True])
+def test_get_fs_cancel_all_pattern_does_not_hang_or_restart(
+    no_azure_env, mocker, cancel_owner_first
+):
+    started, release = threading.Event(), threading.Event()
+    calls = 0
+
+    def slow_create_fs(**kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(5)
+        return MagicMock(anon=True)
+
+    mocker.patch.object(AzureClient, "create_fs", side_effect=slow_create_fs)
+    client = AzureClient("mycontainer", {"account_name": "cancelall"}, MagicMock())
+
+    async def run():
+        owner = asyncio.create_task(client._get_fs())
+        assert await asyncio.to_thread(started.wait, 5)
+        waiters = [asyncio.create_task(client._get_fs()) for _ in range(3)]
+        await asyncio.sleep(0)
+        tasks = [owner, *waiters] if cancel_owner_first else [*waiters, owner]
+        for t in tasks:
+            t.cancel()
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), timeout=2
+        )
+        release.set()
+        return results
+
+    results = asyncio.run(run())
+    assert all(isinstance(r, asyncio.CancelledError) for r in results)
+    assert calls == 1
+
+
+def test_get_fs_owner_cancellation_allows_live_waiter_to_finish(no_azure_env, mocker):
+    started, release = threading.Event(), threading.Event()
+    calls = 0
+    expected = MagicMock(anon=True)
+
+    def create_fs(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            release.wait(5)
+            return MagicMock(anon=True)
+        return expected
+
+    mocker.patch.object(AzureClient, "create_fs", side_effect=create_fs)
+    client = AzureClient("mycontainer", {"account_name": "takeover"}, MagicMock())
+
+    async def run():
+        owner = asyncio.create_task(client._get_fs())
+        assert await asyncio.to_thread(started.wait, 5)
+        waiter = asyncio.create_task(client._get_fs())
+        await asyncio.sleep(0)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(owner, timeout=2)
+        res = await asyncio.wait_for(waiter, timeout=2)
+        release.set()
+        return res
+
+    assert asyncio.run(run()) is expected
+    assert calls == 2
+
+
+def test_azure_client_is_picklable_after_get_fs(no_azure_env, mocker):
+    mocker.patch("datachain.client.azure._cannot_authenticate", return_value=True)
+    client = AzureClient("mycontainer", {"account_name": "picklable"}, None)
+    fs = asyncio.run(client._get_fs())
+    assert fs.anon
+
+    restored = pickle.loads(pickle.dumps(client))  # noqa: S301
+    assert restored.name == "mycontainer"
+    assert restored.fs.anon
+
+
+def test_azure_client_resets_state_after_pid_change_during_init(no_azure_env, mocker):
+    from concurrent.futures import Future
+
+    mocker.patch("datachain.client.azure._cannot_authenticate", return_value=True)
+    client = AzureClient("mycontainer", {"account_name": "forkclient"}, None)
+    # Simulate an inherited pending future and locked lock from a parent process.
+    pending: Future = Future()
+    pending.set_running_or_notify_cancel()
+    client._fs_init_future = pending
+    client._fs_init_lock.acquire()
+    client._fs_init_pid = os.getpid() + 999999
+
+    fs = asyncio.run(asyncio.wait_for(client._get_fs(), timeout=2))
+    assert fs.anon
+    assert client._fs_init_pid == os.getpid()
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync-fs", "async-get-fs"])
+def test_retained_auto_anon_client_reevaluates_after_negative_ttl(
+    no_azure_env, mocker, use_async
+):
+    now = mocker.patch("datachain.client.azure.time.monotonic", return_value=0.0)
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate", side_effect=[True, False]
+    )
+    client = AzureClient("mycontainer", {"account_name": "retained"}, None)
+
+    first = asyncio.run(client._get_fs()) if use_async else client.fs
+    assert first.anon
+
+    now.return_value = 30.0
+    still_anon = asyncio.run(client._get_fs()) if use_async else client.fs
+    assert still_anon is first
+    assert probe.call_count == 1
+
+    now.return_value = 61.0
+    upgraded = asyncio.run(client._get_fs()) if use_async else client.fs
+    assert not upgraded.anon
+    assert upgraded is not first
+    assert probe.call_count == 2
+
+
+def test_retained_explicit_anon_client_never_reevaluates(no_azure_env, mocker):
+    now = mocker.patch("datachain.client.azure.time.monotonic", return_value=0.0)
+    probe = mocker.patch(
+        "datachain.client.azure._cannot_authenticate",
+        side_effect=AssertionError("Explicit anon=True must never probe"),
+    )
+    client = AzureClient(
+        "mycontainer", {"account_name": "explicit", "anon": True}, None
+    )
+    first = asyncio.run(client._get_fs())
+    assert first.anon
+    now.return_value = 120.0
+    assert asyncio.run(client._get_fs()) is first
+    assert client.fs is first
+    probe.assert_not_called()

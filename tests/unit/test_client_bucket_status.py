@@ -120,6 +120,12 @@ def _clear_azure_env(monkeypatch):
             ResourceNotFoundError,
             None,
             {"account_name": "a"},
+            BucketStatus(True, "authenticated"),
+        ),
+        (
+            ResourceNotFoundError,
+            FileNotFoundError,
+            {"account_name": "a"},
             BucketStatus(False, "denied", "Azure container 'c' not found"),
         ),
         (
@@ -143,6 +149,18 @@ def _clear_azure_env(monkeypatch):
         ),
         (
             ClientAuthenticationError,
+            _azure_http_error(401),
+            {"account_name": "a"},
+            BucketStatus(True, "denied", AZ_DENIED),
+        ),
+        (
+            ClientAuthenticationError,
+            _azure_http_error(403),
+            {"account_name": "a"},
+            BucketStatus(True, "denied", AZ_DENIED),
+        ),
+        (
+            ClientAuthenticationError,
             FileNotFoundError,
             {"account_name": "a"},
             BucketStatus(False, "denied", "Azure container 'c' not found"),
@@ -157,11 +175,14 @@ def _clear_azure_env(monkeypatch):
     ids=[
         "anon-ok",
         "anon-auth-err",
-        "anon-404",
+        "anon-404-private-auth-ok",
+        "anon-404-real-404",
         "anon-http-401",
         "no-account",
         "auth-perm",
         "auth-client-auth",
+        "auth-http-401",
+        "auth-http-403",
         "auth-404",
         "auth-value-err",
     ],
@@ -269,11 +290,19 @@ def test_azure_bucket_status_connection_string_overrides_env_account_name(
             "https://accountb.blob.core.usgovcloudapi.net",
         ),
         (
+            "DefaultEndpointsProtocol=http;AccountName=accountb;AccountKey=a2V5;",
+            "https://accountb.blob.core.windows.net",
+        ),
+        (
             "BlobEndpoint=http://localhost:10000/accountb;AccountKey=a2V5;",
             "http://localhost:10000/accountb",
         ),
+        (
+            "BlobEndpoint=https://accountb.blob.core.windows.net?sv=1&sig=secret;",
+            "https://accountb.blob.core.windows.net",
+        ),
     ],
-    ids=["custom-suffix", "blob-endpoint"],
+    ids=["custom-suffix", "http-without-suffix", "blob-endpoint", "sas-stripped"],
 )
 @patch("datachain.client.azure.BlobServiceClient")
 def test_azure_bucket_status_anon_true_resolves_connection_string_endpoint(
@@ -285,6 +314,78 @@ def test_azure_bucket_status_anon_true_resolves_connection_string_endpoint(
         "c", connection_string=conn_str, anon=True
     ) == BucketStatus(True, "anonymous")
     mock_blob_svc.assert_called_once_with(account_url=expected_url)
+
+
+@pytest.mark.parametrize(
+    "kwargs, conf_val, env_val",
+    [
+        ({"account_name": "a", "anon": False}, None, None),
+        ({"account_name": "a"}, {"anon": "false"}, None),
+        ({"account_name": "a"}, None, "false"),
+    ],
+    ids=["kwarg-anon-false", "ini-anon-false", "env-anon-false"],
+)
+@patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_explicit_anon_false_skips_step1(
+    mock_blob_svc, monkeypatch, kwargs, conf_val, env_val
+):
+    _clear_azure_env(monkeypatch)
+    if conf_val is not None:
+        monkeypatch.setitem(conf, "az", conf_val)
+    if env_val is not None:
+        monkeypatch.setenv("AZURE_STORAGE_ANON", env_val)
+    auth_fs = MagicMock()
+    auth_fs._info = AsyncMock(return_value={})
+    with patch.object(AzureClient, "create_fs", return_value=auth_fs):
+        assert AzureClient.bucket_status("c", **kwargs) == BucketStatus(
+            True, "authenticated"
+        )
+    mock_blob_svc.assert_not_called()
+
+
+@patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_endpoint_only_connection_string_classifies_anonymous(
+    mock_blob_svc, monkeypatch
+):
+    _clear_azure_env(monkeypatch)
+    conn_str = "BlobEndpoint=https://acct.blob.core.windows.net"
+
+    # Without explicit anon=False, Step 1 probes the endpoint anonymously.
+    assert AzureClient.bucket_status("c", connection_string=conn_str) == BucketStatus(
+        True, "anonymous"
+    )
+    mock_blob_svc.assert_called_once_with(
+        account_url="https://acct.blob.core.windows.net"
+    )
+
+    # Even if Step 2 runs (e.g., explicit anon=False), an unsigned service_client
+    # is classified according to actual auth used ("anonymous"), not "authenticated".
+    unsigned_fs = MagicMock(
+        credential=None,
+        account_key=None,
+        sas_token=None,
+        connection_string=conn_str,
+    )
+    unsigned_fs.service_client.credential = None
+    unsigned_fs._info = AsyncMock(return_value={})
+    with patch.object(AzureClient, "create_fs", return_value=unsigned_fs):
+        assert AzureClient.bucket_status(
+            "c", connection_string=conn_str, anon=False
+        ) == BucketStatus(True, "anonymous")
+
+
+@patch("datachain.client.azure.BlobServiceClient")
+@patch.object(AzureClient, "FS_CLASS")
+def test_azure_bucket_status_step2_http_500_reraises(
+    mock_fs_cls, mock_blob_svc, monkeypatch
+):
+    _clear_azure_env(monkeypatch)
+    auth_fs = MagicMock()
+    auth_fs._info = AsyncMock(side_effect=_azure_http_error(500))
+    mock_fs_cls.return_value = auth_fs
+    with pytest.raises(HttpResponseError):
+        AzureClient.bucket_status("c", account_name="a", anon=False)
+    mock_blob_svc.assert_not_called()
 
 
 @patch("datachain.client.azure.BlobServiceClient")
