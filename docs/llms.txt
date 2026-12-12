@@ -38,8 +38,10 @@ Never use: `from datachain import File, C, func`
 ### Transform data
 - `.filter(dc.C("col") > value)` -- filter saved rows in SQL
 - `.mutate(new_col=dc.func.path.file_ext("file.path"))` -- SQL-compiled column derivation
+- `.fillna(0, label="unknown")` -- vectorized `None` replacement with constant scalar defaults
 - `.batch_map(result=my_batch_function, batch=32)` -- lists of inputs with one output per input; subclass `dc.BatchMapper` for model setup ([guide](https://docs.datachain.ai/guide/batch-inference/))
 - `.map(result=my_function)` -- Python operation per record (needs `settings(parallel=N)` for perf)
+- `.fill_map(where=dc.C("score") < 0.5, label=classify)` -- Python counterpart to `fillna()`; runs only on `None` or `where`-matching rows
 - `.gen(chunks=split_function)` -- expand one record to many
 - `.agg(summary=aggregate_fn, partition_by="group_col")` -- group and reduce
 - `.merge(other, on="key")` -- join two chains

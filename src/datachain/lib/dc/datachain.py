@@ -18,6 +18,8 @@ from typing import (
     Literal,
     TypeVar,
     cast,
+    get_args,
+    get_origin,
     overload,
 )
 
@@ -74,7 +76,11 @@ from datachain.lib.udf import (
     UDFBase,
     _MultiSignalMapper,
 )
-from datachain.lib.udf_signature import UdfSignature
+from datachain.lib.udf_signature import (
+    UdfSignature,
+    _param_column_types,
+    _resolve_annotation,
+)
 from datachain.lib.utils import (
     DataChainColumnError,
     DataChainParamsError,
@@ -1284,23 +1290,29 @@ class DataChain:
         where: ColumnExpr | Func | None = None,
         **signal_map: Any,
     ) -> "Self":
-        """Compute or backfill signals in a single pass.
+        """Python counterpart to `fillna()` — compute signals only where needed.
 
-        Runs upstream UDFs once per row and works with ``delta``.
+        Runs functions only on matching rows and keeps existing values untouched,
+        avoiding redundant compute/LLM calls. For constant scalar defaults, use
+        the vectorized `fillna()` instead.
 
-        - ``where=None`` (default): runs each callable where the target column
-          is ``None`` (or on all rows for a new column).
-        - ``where=<expr>``: runs only where ``where`` is ``True``. Rows where
-          ``where`` is ``False`` or ``None`` stay unchanged (or get ``None`` if
-          the column is new).
-
-        Accepts callables, non-batched ``Mapper`` instances, and single-output
-        ``BoundSpec`` specs (e.g. ``datachain.llm``).
+        - `where=None`: runs where the target column is `None` (or all rows if new).
+        - `where=<expr>`: runs where `True`; else keeps value (or `None` if new).
 
         Example:
             ```py
-            dc = dc.fill_map(caption=caption_fn)
-            dc = dc.fill_map(where=C("score") < 0.5, label=relabel_fn)
+            chain = dc.read_values(
+                query=["hi",     "hello", "hey"],
+                label=["cached", None,    "old"],
+                score=[0.9,      None,    0.2],
+            )
+            chain = chain.fill_map(label=lambda query: f"new:{query}")
+            # label: ["cached", "new:hello", "old"]
+
+            chain = chain.fill_map(
+                where=C("score") < 0.5, label=lambda query: f"retry:{query}"
+            )
+            # label: ["cached", "new:hello", "retry:hey"]
             ```
         """
         from .fill_map import fill_map_chain
@@ -1363,8 +1375,6 @@ class DataChain:
         batch: int | None = None,
     ) -> "Mapper":
         """Build a single Mapper that runs all functions in `signal_map` per row."""
-        from .fill_map import _prepare_entries, _validate_entry_params
-
         method = "batch_map" if batch is not None else "map"
         if func is not None:
             raise DataChainParamsError(
@@ -1383,22 +1393,66 @@ class DataChain:
                 "to a top-level column with a single .map() first."
             )
 
-        bound_signal_map, bound_columns, annos, entry_params = _prepare_entries(
-            self, method, signal_map, batch=batch
-        )
+        for k, v in signal_map.items():
+            if isinstance(v, BoundSpec) and v.output_count != 1:
+                raise DataChainParamsError(
+                    f"{method}() entry {k!r} produces {v.output_count} outputs; "
+                    f"multi-signal .{method}() only supports one output per entry. "
+                    f"Use a single .{method}(...) with output={{...}} to name all "
+                    "columns"
+                )
+            if not isinstance(v, BoundSpec):
+                sig_target = v.process if isinstance(v, UDFBase) else v
+                anno = _resolve_annotation(
+                    inspect.signature(sig_target).return_annotation, sig_target
+                )
+                if anno is not inspect.Signature.empty and get_origin(anno) is tuple:
+                    raise DataChainParamsError(
+                        f"{method}() entry {k!r} returns a tuple of "
+                        f"{len(get_args(anno))} values; multi-signal .{method}() only "
+                        f"supports one output per entry. Use a single .{method}(...) "
+                        "with output={...} to name all columns"
+                    )
+
+        bound_columns: dict[str, list[str]] = {}
+        for k, v in signal_map.items():
+            if isinstance(v, BoundSpec):
+                bound_columns[k] = v.input_columns()
+        bound_signal_map: dict[str, Callable | UDFBase] = {
+            k: self._bind_udf_settings(v, BatchMapper if batch is not None else Mapper)
+            for k, v in signal_map.items()
+        }
         multi_mapper = _MultiSignalMapper(
             bound_signal_map, bound_columns=bound_columns, batched=batch is not None
         )
-        output_dict = {
-            name: (
+        output_dict: dict[str, Any] = {}
+        batch_params: dict[str, dict[str, Any]] = {}
+        for name, fn in bound_signal_map.items():
+            sig_target = fn.process if isinstance(fn, UDFBase) else fn
+            anno = _resolve_annotation(
+                inspect.signature(sig_target).return_annotation, sig_target
+            )
+            if batch is not None:
+                input_types, types, _, annotated = UdfSignature._func_signature(
+                    self.name or "", fn, is_batch_map=True
+                )
+                batch_params[name] = (
+                    _param_column_types(bound_columns[name], input_types, True)
+                    if name in bound_columns
+                    else input_types
+                )
+                if isinstance(types, tuple):
+                    raise DataChainParamsError(
+                        f"{method}() entry {name!r} must produce one output per row"
+                    )
+                anno = types[0] if annotated else inspect.Signature.empty
+            output_dict[name] = (
                 anno
                 if anno is not inspect.Signature.empty
                 else UdfSignature.DEFAULT_RETURN_TYPE
             )
-            for name, anno in annos.items()
-        }
         if batch is not None:
-            _validate_entry_params(self, output_dict, entry_params, is_batch=True)
+            self._validate_batch_map_params(output_dict, batch_params)
         return self._udf_to_obj(
             Mapper,
             multi_mapper,
@@ -1406,6 +1460,18 @@ class DataChain:
             output=output_dict,
             signal_map={},
         )
+
+    def _validate_batch_map_params(self, output, params):
+        input_schema = self.signals_schema | SignalSchema(output)
+        for input_types in params.values():
+            input_schema.slice(
+                {
+                    param: Any if anno is inspect.Parameter.empty else anno
+                    for param, anno in input_types.items()
+                },
+                self._setup,
+                is_batch=True,
+            )
 
     def gen(
         self,
@@ -2061,17 +2127,29 @@ class DataChain:
         return self._mutate("mutate()", **kwargs)
 
     def fillna(self, value: Any = None, /, **col_defaults: Any) -> "Self":
-        """Replace ``None`` values in scalar columns with constant defaults.
+        """Replace `None` (not `NaN`) in scalar columns with constant defaults.
 
-        Runs directly in the query engine (no Python UDF overhead) on top-level
-        ``bool``, ``int``, ``float``, and ``str`` columns. Pass per-column
-        defaults (``fillna(score=0.0)``), a positional default for all matching
-        nullable columns (``fillna(0)``), or both.
+        Vectorized over `bool`, `int`, `float`, and `str` columns. Pass
+        per-column defaults, a positional default for all nullable columns of
+        matching type, or both. For computed defaults or complex types, use
+        `fill_map()`.
 
-        Note:
-            Only ``None`` values are replaced; floating-point ``NaN`` values are
-            left unchanged. For ``DataModel`` columns or computed defaults, use
-            :meth:`fill_map`.
+        Example:
+            ```py
+            chain = dc.read_values(
+                count=[1,    None],
+                limit=[None, 2],
+                label=["ok", None],
+            )
+            chain.fillna(label="unknown")
+            # label: ["ok", "unknown"]
+
+            chain.fillna(0)
+            # count: [1, 0], limit: [0, 2], label: ["ok", None]
+
+            chain.fillna(0, limit=-1, label="n/a")
+            # count: [1, 0], limit: [-1, 2], label: ["ok", "n/a"]
+            ```
         """
         from .fill_map import fillna_chain
 

@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from graphlib import CycleError, TopologicalSorter
@@ -987,14 +987,6 @@ def _make_bound_adapter(fn: Callable, cols: list[str]) -> Callable:
     return adapter
 
 
-def _extract_attr_path(obj: Any, path: str) -> Any:
-    for part in path.split("."):
-        if obj is None:
-            return None
-        obj = getattr(obj, part)
-    return obj
-
-
 class _MultiSignalMapper(Mapper):
     """Mapper that runs N user functions per row, yielding N output signals.
 
@@ -1015,7 +1007,6 @@ class _MultiSignalMapper(Mapper):
         *,
         bound_columns: dict[str, list[str]] | None = None,
         batched: bool = False,
-        aliases: dict[str, str] | None = None,
         method_name: str | None = None,
     ):
         super().__init__()
@@ -1023,8 +1014,6 @@ class _MultiSignalMapper(Mapper):
         self._method_name = method_name or ("batch_map" if batched else "map")
         self._signal_map = signal_map
         self._bound_columns = bound_columns or {}
-        self._aliases = aliases or {}
-        self._teardown_stack: ExitStack | None = None
         output_names = set(signal_map)
         self._per_func_params: dict[str, list[str]] = {}
         # For each function: which of its params come from another
@@ -1035,21 +1024,15 @@ class _MultiSignalMapper(Mapper):
                 params = list(self._bound_columns[name])
             else:
                 params = self._resolve_sig_params(name, fn)
-            for p in params:
-                root = p.partition(".")[0]
-                if root == name and root not in self._aliases:
-                    raise DataChainParamsError(
-                        f"{self._method_name}() entry {name!r} declares a parameter "
-                        f"named {p!r} "
-                        "- an entry can't read a column with the same name as its "
-                        "own output. Rename the output or the parameter."
-                    )
+            if name in params:
+                raise DataChainParamsError(
+                    f"{self._method_name}() entry {name!r} declares a parameter "
+                    f"named {name!r} "
+                    "- an entry can't read a column with the same name as its "
+                    "own output. Rename the output or the parameter."
+                )
             self._per_func_params[name] = params
-            deps[name] = {
-                root
-                for p in params
-                if (root := p.partition(".")[0]) in output_names and root != name
-            }
+            deps[name] = {p for p in params if p in output_names}
 
         try:
             self._exec_order = list(TopologicalSorter(deps).static_order())
@@ -1064,12 +1047,11 @@ class _MultiSignalMapper(Mapper):
         self.combined_params: list[str] = []
         for name in signal_map:
             for p in self._per_func_params[name]:
-                if self._is_sibling_dep(p, name, output_names):
+                if p in output_names:
                     continue
-                col = self._resolve_col(p)
-                if col not in seen:
-                    seen.add(col)
-                    self.combined_params.append(col)
+                if p not in seen:
+                    seen.add(p)
+                    self.combined_params.append(p)
 
         # Pre-build one uniform kwargs-callable per entry so process() has a
         # single call path regardless of entry kind.
@@ -1117,18 +1099,6 @@ class _MultiSignalMapper(Mapper):
             )
         return [p.name for p in sig_params]
 
-    def _is_sibling_dep(
-        self, param: str, entry_name: str, output_names: AbstractSet[str]
-    ) -> bool:
-        root = param.partition(".")[0]
-        return root in output_names and root != entry_name
-
-    def _resolve_col(self, param: str) -> str:
-        root, _, rest = param.partition(".")
-        if (alias := self._aliases.get(root)) is None:
-            return param
-        return f"{alias}.{rest}" if rest else alias
-
     def _init(self, sign, params, func):
         super()._init(sign, params, func)
         # Give each inner UDFBase entry its own params/output so framework
@@ -1140,11 +1110,10 @@ class _MultiSignalMapper(Mapper):
             if isinstance(fn, UDFBase):
                 fn_param_types = {}
                 for p in self._per_func_params[name]:
-                    root = p.partition(".")[0]
-                    if root in output_values and root != name:
-                        fn_param_types[p] = output_values[root]
-                    elif (col := self._resolve_col(p)) in params.values:
-                        fn_param_types[p] = params.values[col]
+                    if p in params.values:
+                        fn_param_types[p] = params.values[p]
+                    elif p in output_values:
+                        fn_param_types[p] = output_values[p]
                 fn.params = SignalSchema(fn_param_types)
                 fn.output = SignalSchema({name: output_values[name]})
 
@@ -1152,26 +1121,12 @@ class _MultiSignalMapper(Mapper):
         self, name: str, row_by_name: dict[str, Any], results: dict[str, Any]
     ) -> Any:
         params = self._per_func_params[name]
-        kw: dict[str, Any] = {}
-        for p in params:
-            root, _, rest = p.partition(".")
-            if root in results and root != name:
-                val = results[root]
-                if rest:
-                    val = (
-                        [_extract_attr_path(item, rest) for item in val]
-                        if self.is_input_batched
-                        else _extract_attr_path(val, rest)
-                    )
-                kw[p] = val
-            else:
-                kw[p] = row_by_name[self._resolve_col(p)]
+        kw = {p: (results[p] if p in results else row_by_name[p]) for p in params}
         if self.is_input_batched:
             assert self.params is not None
             kw = {
                 p: list(value)
-                if self._is_sibling_dep(p, name, results.keys())
-                or self._resolve_col(p) not in self.params.setup_func
+                if p in results or p not in self.params.setup_func
                 else value
                 for p, value in kw.items()
             }
@@ -1195,22 +1150,16 @@ class _MultiSignalMapper(Mapper):
         return tuple(results[name] for name in self._signal_map)
 
     def setup(self) -> None:
-        stack = ExitStack()
-        try:
-            for fn in self._signal_map.values():
-                if isinstance(fn, UDFBase):
-                    fn.setup()
-                    stack.callback(fn.teardown)
-        except BaseException:
-            stack.close()
-            raise
-        self._teardown_stack = stack
+        for name in self._signal_map:
+            fn = self._signal_map[name]
+            if isinstance(fn, UDFBase):
+                fn.setup()
 
     def teardown(self) -> None:
-        stack = self._teardown_stack
-        if stack is not None:
-            self._teardown_stack = None
-            stack.close()
+        for name in self._signal_map:
+            fn = self._signal_map[name]
+            if isinstance(fn, UDFBase):
+                fn.teardown()
 
     @property
     def verbose_name(self) -> str:
@@ -1237,60 +1186,6 @@ class _MultiSignalMapper(Mapper):
         parts.append(self.params.hash() if self.params else "")
         parts.append(self.output.hash())
         return hashlib.sha256(b"".join([bytes.fromhex(p) for p in parts])).hexdigest()
-
-
-class _FillMapper(_MultiSignalMapper):
-    """Single-pass conditional Mapper powering ``DataChain.fill_map()``.
-
-    Prefetch is disabled (``_prefetch = 0``) so skipped rows never download or
-    fail on ``File`` inputs that are not evaluated.
-    """
-
-    _prefetch: int = 0
-    _prefetch_bytes: int | None = None
-
-    def _configure_prefetch(self, settings: "Settings") -> None:
-        pass
-
-    def __init__(
-        self,
-        signal_map: "dict[str, Callable | UDFBase]",
-        *,
-        prev: dict[str, str],
-        mask: str | None = None,
-        bound_columns: dict[str, list[str]] | None = None,
-    ):
-        self._prev = prev
-        self._mask = mask
-        super().__init__(
-            signal_map,
-            bound_columns=bound_columns,
-            aliases=prev,
-            method_name="fill_map",
-        )
-        seen = set(self.combined_params)
-        for col in ([mask] if mask else []) + list(prev.values()):
-            if col not in seen:
-                seen.add(col)
-                self.combined_params.append(col)
-
-    def _run_entry(
-        self, name: str, row_by_name: dict[str, Any], results: dict[str, Any]
-    ) -> Any:
-        old = row_by_name[self._prev[name]] if name in self._prev else None
-        run = bool(row_by_name[self._mask]) if self._mask else old is None
-        return super()._run_entry(name, row_by_name, results) if run else old
-
-    def _routing(self) -> str:
-        return repr(
-            (
-                list(self._signal_map),
-                sorted((k, tuple(v)) for k, v in self._bound_columns.items()),
-                sorted((k, tuple(v)) for k, v in self._per_func_params.items()),
-                sorted(self._prev.items()),
-                self._mask,
-            )
-        )
 
 
 def _key_presence_values(
