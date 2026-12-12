@@ -1098,6 +1098,50 @@ def test_checks_input_columns_immutability_and_validation(tmp_path):
         checks.sensors(expect={"/cam": 30.0}, meta_col="")
 
 
+def test_checks_robotics_validation_uri_and_malformed_inputs(tmp_path):
+    # Sensors config validation & overflow rate.
+    for bad_kwargs in (
+        {"expect": {}},
+        {"expect": {"": 10.0}},
+        {"expect": {"/a": -1}},
+        {"expect": {"/a": True}},
+        {"expect": {"/a": 10.0}, "tolerance": -0.1},
+        {"expect": {"/a": 10.0}, "meta_col": "summary"},
+    ):
+        with pytest.raises(ValueError):
+            checks.sensors(**bad_kwargs)  # type: ignore[arg-type]
+    ov = checks.sensors(expect={"/a": 10.0}).evaluate(
+        {"duration": 1.0, "topics": [{"topic": "/a", "messages": 10**400}]}
+    )
+    assert [f.rule for f in ov.findings] == ["rate_out_of_tolerance"]
+
+    # Compatible like= via file:// URI, direct info.json path, and non-dict JSON error.
+    ds = tmp_path / "lerobot_uri"
+    (ds / "meta").mkdir(parents=True)
+    info_file = ds / "meta" / "info.json"
+    info_file.write_text(json.dumps({"fps": 15.0}))
+    assert checks.compatible(like=ds.as_uri()).evaluate({"fps": 15.0}).passed
+    assert checks.compatible(like=info_file).evaluate({"fps": 15.0}).passed
+
+    bad_dir = tmp_path / "bad_json"
+    (bad_dir / "meta").mkdir(parents=True)
+    (bad_dir / "meta" / "info.json").write_text("[1, 2, 3]")
+    with pytest.raises(ValueError, match="expected JSON object"):
+        checks.compatible(like=bad_dir)
+
+    # Malformed features_json / missing features / non-dict feature entry.
+    feat_chk = checks.compatible(features={"a": {"dtype": "float32"}})
+    for bad_src, expected_rule in (
+        ({"features_json": "{bad"}, "invalid_features_json"),
+        ({"features_json": "[1, 2]"}, "invalid_features_json"),
+        ({}, "invalid_features_json"),
+        ({"features": {"a": "not-a-dict"}}, "invalid_feature_spec"),
+    ):
+        res = feat_chk.evaluate(bad_src)
+        assert not res.passed
+        assert [f.rule for f in res.findings] == [expected_rule]
+
+
 def test_judge_bind_params_isolation_and_input_hash_edge_cases(tmp_path):
     calls = 0
 

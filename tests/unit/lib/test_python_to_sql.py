@@ -120,3 +120,38 @@ def test_list_of_optional_literal_is_nullable_element():
         SignalSchema({"x": Literal[1, None] | None}).serialize()["x"]  # noqa: PYI061
         == "Optional[int]"
     )
+
+
+def test_literal_enum_mixed_and_scalar_annotation_edges():
+    from enum import Enum
+
+    from datachain.lib.convert.python_to_sql import (
+        is_nullable_scalar_sql_type,
+        is_scalar_sql_annotation,
+    )
+    from datachain.lib.signal_schema import SignalSchema
+
+    class _IntEnum(Enum):
+        A = 1
+        B = 2
+
+    class _MixedEnum(Enum):
+        A = 1
+        B = "two"
+
+    assert python_to_sql(Literal[_IntEnum.A, _IntEnum.B]) == Int64
+    assert python_to_sql(Literal[_MixedEnum.A, _MixedEnum.B]) == String
+    assert python_to_sql(Literal[None]) == String  # noqa: PYI061
+    assert python_to_sql(Literal[1, "a"]) == String
+
+    ser = SignalSchema(
+        {
+            "e_int": Literal[_IntEnum.A],
+            "e_mix": Literal[_MixedEnum.A, _MixedEnum.B],
+            "b": Literal[True],
+            "raw": Literal[b"x"],
+        }
+    ).serialize()
+    assert ser == {"e_int": "int", "e_mix": "Literal", "b": "bool", "raw": "bytes"}
+    assert is_nullable_scalar_sql_type("not-a-sql-type") is False
+    assert is_scalar_sql_annotation(object) is False
