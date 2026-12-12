@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
+    from datachain.lib.tree_file import TreeFile
     from datachain.lib.udf import Aggregator, BatchMapper, Generator, Mapper
     from datachain.lib.utils import AbstractUDF, DataChainError
     from datachain.query import metrics, param
@@ -108,6 +109,7 @@ _LAZY = {
     "Sys": "datachain.lib.dc:Sys",
     "TarVFile": "datachain.lib.file:TarVFile",
     "TextFile": "datachain.lib.file:TextFile",
+    "TreeFile": "datachain.lib.tree_file:TreeFile",
     "Video": "datachain.lib.file:Video",
     "VideoFile": "datachain.lib.file:VideoFile",
     "VideoFragment": "datachain.lib.file:VideoFragment",
@@ -180,6 +182,7 @@ __all__ = [
     "Sys",
     "TarVFile",
     "TextFile",
+    "TreeFile",
     "Video",
     "VideoFile",
     "VideoFragment",

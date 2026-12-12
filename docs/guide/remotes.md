@@ -25,6 +25,8 @@ Both `File.export` and `DataChain.to_storage` expose a `placement`
 parameter that controls how the target path is built for each file. Choose the
 strategy that fits your destination layout:
 
+- `relpath`: place [`TreeFile`](../references/data-types/treefile.md) entries
+    at `<output>/<TreeFile.relpath>`. Default for `TreeFile` signals.
 - `filename`: keep only the original file name (no directories). Simple, but
     colliding names overwrite each other.
 - `filepath`: preserve the relative directory structure inside the dataset.
@@ -32,7 +34,7 @@ strategy that fits your destination layout:
     the destination.
 - `fullpath`: for remote sources, prefix paths with the storage host (for
     example `s3://bucket/data/a.jpg` exports to `<output>/bucket/data/a.jpg`).
-    Local sources behave the same as `filepath`.
+    Local sources behave the same as `filepath`. Default for `File` signals.
 - `etag`: use the file ETag with the original extension to guarantee unique
     names when your storage exposes object digests.
 - `checksum`: reserved for future use. Calling it currently raises

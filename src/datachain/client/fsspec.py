@@ -883,6 +883,13 @@ class Client(ABC):
         """Fail if the file changed on the source since the catalog listed it."""
         sync(get_loop(), self._check_unchanged, file, info=info)
 
+    @classmethod
+    def is_pinned(cls, file: "File") -> bool:
+        """True if *file* is pinned to an immutable version on this backend."""
+        return bool(
+            file.version and file.version != "null" and cls.PINNED_VERSION_IS_IMMUTABLE
+        )
+
     async def _check_unchanged(
         self, file: "File", *, info: dict[str, Any] | None = None
     ) -> None:
@@ -934,9 +941,7 @@ class Client(ABC):
         )
 
     def _is_pinned(self, file: "File") -> bool:
-        return bool(
-            file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
-        )
+        return self.is_pinned(file)
 
     def _past_the_end(self, file: "File", start: int) -> FileNotFoundError:
         """The error for a file that has no byte at ``start``."""

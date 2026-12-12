@@ -18,6 +18,27 @@ if TYPE_CHECKING:
     from datachain.dataset import StorageURI
 
 
+_WIN_FORBIDDEN_CHARS = frozenset('<>:"|?*')
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
+    }
+)
+
+
 class FileClient(Client):
     FS_CLASS = LocalFileSystem
     PREFIX = "file://"
@@ -132,6 +153,8 @@ class FileClient(Client):
         """
         if not path:
             raise ValueError(f"unsafe file path {path!r}: must not be empty")
+        if "\x00" in path:
+            raise ValueError(f"unsafe file path {path!r}: must not contain NUL bytes")
 
         # On Windows, backslash is a path separator — normalize so the
         # checks below work uniformly.  On Linux/macOS, backslash is a legal
@@ -172,6 +195,25 @@ class FileClient(Client):
             raise ValueError(
                 f"unsafe file path {path!r}: must not contain empty segments"
             )
+
+        if os.name == "nt":
+            for part in raw_parts:
+                if any(ord(ch) < 32 or ch in _WIN_FORBIDDEN_CHARS for ch in part):
+                    raise ValueError(
+                        f"unsafe file path {path!r}: contains forbidden Windows "
+                        "character"
+                    )
+                if part.endswith((" ", ".")):
+                    raise ValueError(
+                        f"unsafe file path {path!r}: segment must not end with "
+                        "space or dot on Windows"
+                    )
+                stem = part.partition(".")[0].rstrip(" ").upper()
+                if stem in _WIN_RESERVED_NAMES:
+                    raise ValueError(
+                        f"unsafe file path {path!r}: contains reserved Windows "
+                        f"name {part!r}"
+                    )
 
     @classmethod
     def validate_source(cls, source: str) -> None:
