@@ -1,9 +1,70 @@
 import copy
 import uuid
 
+import pytest
+from pydantic import Field
+
 import datachain as dc
 from datachain import DataModel, func
 from datachain.lib.model_store import ModelStore
+from datachain.lib.utils import DataChainColumnError
+
+
+@pytest.mark.parametrize(
+    "format, data, prefix",
+    [
+        ("json", '[{"xY": 1, "xy": 2}]', "json"),
+        ("jsonl", '{"item": {"xy": 1, "xY": 2}}\n', "jsonl.item"),
+    ],
+)
+def test_read_json_rejects_columns_differing_only_by_case(
+    tmp_dir, test_session, format, data, prefix
+):
+    path = tmp_dir / f"input.{format}"
+    path.write_text(data)
+
+    with pytest.raises(DataChainColumnError, match="only by case") as exc:
+        dc.read_json(path, format=format, session=test_session)
+
+    assert f"{prefix}.xY" in str(exc.value)
+    assert f"{prefix}.xy" in str(exc.value)
+
+
+def test_read_json_allows_case_variants_under_different_parents(tmp_dir, test_session):
+    path = tmp_dir / "input.json"
+    path.write_text('{"left": {"xY": 1}, "right": {"xy": 2}}')
+
+    chain = dc.read_json(path, session=test_session)
+
+    assert chain.to_list("json.left.xY", "json.right.xy") == [(1, 2)]
+
+
+def test_read_json_disambiguates_keys_with_a_field_alias(tmp_dir, test_session):
+    class Record(DataModel):
+        original: int = Field(validation_alias="xY")
+        xy: int
+
+    path = tmp_dir / "input.json"
+    path.write_text('{"xY": 1, "xy": 2}')
+
+    chain = dc.read_json(path, spec=Record, session=test_session)
+
+    assert chain.to_list("json.original", "json.xy") == [(1, 2)]
+
+
+def test_read_values_rejects_columns_differing_only_by_case(test_session):
+    with pytest.raises(DataChainColumnError, match="only by case"):
+        dc.read_values(xY=[1], xy=[2], session=test_session)
+
+
+def test_read_values_preserves_distinct_non_ascii_columns(test_session):
+    chain = dc.read_values(session=test_session, Ä=[1], ä=[2])
+    assert chain.to_records() == [{"Ä": 1, "ä": 2}]
+
+
+def test_read_records_rejects_columns_differing_only_by_case(test_session):
+    with pytest.raises(DataChainColumnError, match="only by case"):
+        dc.read_records([], schema={"xY": int, "xy": int}, session=test_session)
 
 
 def test_partial_collision_on_dataset_reload(test_session):

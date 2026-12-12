@@ -5,6 +5,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Container, Sequence
 from pathlib import PurePosixPath
+from string import ascii_lowercase, ascii_uppercase
 from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin
 from typing import Literal as LiteralEx
 
@@ -38,19 +39,30 @@ class DataChainColumnError(DataChainParamsError):
         super().__init__(f"Error for column {col_name}: {msg}")
 
 
-def assert_unique_export_columns(paths: "Sequence[Sequence[str]]", delimiter: str):
-    seen: dict[str, str] = {}
+# SQLite ignores ASCII case in identifiers but keeps other characters distinct.
+_ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def assert_unique_export_columns(
+    paths: "Sequence[Sequence[str]]", delimiter: str, *, case_sensitive: bool = True
+) -> None:
+    seen: dict[str, tuple[str, str]] = {}
     for path in paths:
         parts = [p for p in path if p]
         dotted = ".".join(parts)
         flat = delimiter.join(parts)
-        if flat in seen:
-            raise DataChainColumnError(
-                dotted,
-                f"maps to the same export column as '{seen[flat]}'; "
-                "rename one of the columns",
+        key = flat if case_sensitive else flat.translate(_ASCII_LOWER)
+        if key in seen:
+            other_flat, other = seen[key]
+            conflict = (
+                f"differs from '{other}' only by case"
+                if flat != other_flat
+                else f"maps to the same export column as '{other}'"
             )
-        seen[flat] = dotted
+            raise DataChainColumnError(
+                dotted, f"{conflict}. Rename one of the columns."
+            )
+        seen[key] = flat, dotted
 
 
 def callable_name(obj: object) -> str:

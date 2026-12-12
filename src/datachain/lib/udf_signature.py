@@ -188,6 +188,7 @@ class UdfSignature:  # noqa: PLW1641
                 for c in SignalSchema(udf_output_map).db_signals()
             ],
             DEFAULT_DELIMITER,
+            case_sensitive=False,
         )
 
         return cls(

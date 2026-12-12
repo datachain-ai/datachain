@@ -244,6 +244,7 @@ def read_records(
     assert_unique_export_columns(
         [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
         DEFAULT_DELIMITER,
+        case_sensitive=False,
     )
     flat: Iterable[dict] = to_insert
     if plan := _flatten_plan(signal_schema):
