@@ -12,7 +12,7 @@ from datachain.error import DataChainSkipException
 from datachain.func import base
 from datachain.lib.data_model import DataModel, DataType
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
 from datachain.utils import getenv_bool
 
 if TYPE_CHECKING:
@@ -185,7 +185,7 @@ def _rebind_merge_keys(
             try:
                 return new_ds.c(element.name)
             except ValueError:
-                column = sqlalchemy.column(element.name, element.type)
+                column = Column(element.name, element.type)
                 column.table = new_table
                 return column
         return None

@@ -137,12 +137,23 @@ def test_merge_validate_expression_and_constant_keys(test_session):
         .to_list()
     ) == [("aa1", 1, "xx1", 1), ("bb2", 2, "yy2", 2)]
 
-    # Constant boolean key (0 in SQLite) must not trigger positional GROUP BY 0.
     one_l = dc.read_values(id=[1], session=test_session)
     one_r = dc.read_values(id=[2], session=test_session)
     assert one_l.merge(
         one_r, on=sa.false(), right_on=sa.false(), inner=True, validate="m:1"
     ).to_list() == [(1, 2)]
+
+    assert (
+        l_code.merge(
+            r_code,
+            on=sa.tuple_(l_code.c("k"), sa.func.substr(l_code.c("code"), 3, 1)),
+            right_on=sa.tuple_(r_code.c("k"), sa.func.substr(r_code.c("code"), 3, 1)),
+            inner=True,
+            validate="1:1",
+        )
+        .order_by("k")
+        .to_list()
+    ) == [("aa1", 1, "xx1", 1), ("bb2", 2, "yy2", 2)]
 
 
 def test_merge_implicit_right_on_resolves_union_and_func_per_side(test_session):
@@ -282,11 +293,12 @@ def test_merge_validate_null_keys_and_falsy_values(test_session):
         r_comp, on=["k1", "k2"], inner=True, validate="m:1"
     ).to_list() == [("a", "x", 1, "a", "x", 10)]
 
-    # Unvalidated sa.null() keeps SQLAlchemy IS NULL behavior unchanged.
     assert (
         len(l_single.merge(r_single, on="k", right_on=sa.null(), inner=True).to_list())
         == 6
     )
+    with pytest.raises(DatasetMergeError, match="literal NULL"):
+        l_single.merge(r_single, on="k", right_on=sa.null(), validate="1:1")
 
     for dup_vals in (["", ""], [0, 0]):
         with pytest.raises(DatasetMergeError, match="right"):
@@ -369,6 +381,12 @@ def test_merge_validate_aliases_hash_errors_self_join_and_empty(test_session):
     with pytest.raises(DatasetMergeError, match="id in right"):
         left.merge(
             dc.read_values(other=[1, 2], session=test_session), on="id", validate="m:1"
+        )
+    with pytest.raises(DatasetMergeError, match=r"id.*in right"):
+        left.merge(
+            dc.read_values(other=[1, 2], session=test_session),
+            on=left.c("id"),
+            validate="m:1",
         )
 
     unique = dc.read_values(id=[1, 2], val=["a", "b"], session=test_session)
