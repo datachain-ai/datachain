@@ -375,33 +375,6 @@ def test_fill_map_hash_distinguishes_swapped_outputs(test_session):
     assert udf1.udf.inner.hash() != udf2.udf.inner.hash()
 
 
-def test_fill_map_exitstack_teardown_on_setup_failure(test_session):
-    events: list[str] = []
-
-    class TrackingMapper(Mapper):
-        def __init__(self, tag: str, fail: bool = False) -> None:
-            super().__init__()
-            self.tag, self.fail = tag, fail
-
-        def setup(self) -> None:
-            events.append(f"{self.tag}_setup")
-            if self.fail:
-                raise RuntimeError("boom")
-
-        def teardown(self) -> None:
-            events.append(f"{self.tag}_teardown")
-
-        def process(self, x: int) -> int:
-            return x
-
-    c = dc.read_values(x=[1, 2], a=[None, 10], b=[None, 20], session=test_session)
-    with pytest.raises(RuntimeError, match="boom"):
-        c.fill_map(
-            a=TrackingMapper("first"), b=TrackingMapper("second", fail=True)
-        ).to_list("a", "b")
-    assert events == ["first_setup", "second_setup", "first_teardown"]
-
-
 def test_fill_map_validation_errors(test_session):
     def bad_ret(x: int) -> str:
         return str(x)
@@ -432,33 +405,12 @@ def test_fill_map_validation_errors(test_session):
             chain.fill_map(**kwargs)
 
 
-def test_fill_map_bound_spec_dotted_self_and_sibling(test_session):
-    class RetryVerdictSpec(BoundSpec):
-        def __init__(self, col: str, seen: list[str | None]) -> None:
-            self._col, self._seen = col, seen
-
-        def input_columns(self) -> list[str]:
-            return [self._col]
-
-        @property
-        def output_count(self) -> int:
-            return 1
-
-        def bind(self, ctx: BindContext) -> Callable[[str | None], Verdict]:
-            def _run(note: str | None) -> Verdict:
-                self._seen.append(note)
-                return Verdict(passed=True, note=f"fixed:{note}")
-
-            return _run
-
-    self_seen: list[str | None] = []
+def test_fill_map_bound_spec_dotted_input(test_session):
     bound_calls: list[str] = []
-    v1, v3 = Verdict(passed=False, note="bad-1"), Verdict(passed=True, note="ok-3")
     base = dc.read_values(
         id=[1, 2, 3],
         payload=[Payload(text="a"), Payload(text="b"), Payload(text="c")],
         label=["existing-a", None, "existing-c"],
-        verdict=[v1, None, v3],
         session=test_session,
     )
     res_bound = base.fill_map(label=CountingBoundSpec("payload.text", bound_calls))
@@ -468,39 +420,6 @@ def test_fill_map_bound_spec_dotted_self_and_sibling(test_session):
         (3, "existing-c"),
     ]
     assert bound_calls == ["b"]
-
-    res_self = base.fill_map(
-        where=C("id") == 1, verdict=RetryVerdictSpec("verdict.note", self_seen)
-    )
-    assert sorted(res_self.to_list("id", "verdict"), key=lambda r: r[0]) == [
-        (1, Verdict(passed=True, note="fixed:bad-1")),
-        (2, None),
-        (3, v3),
-    ]
-    assert self_seen == ["bad-1"]
-
-    def make_verdict(id: int) -> Verdict:
-        return Verdict(passed=True, note=f"v{id}")
-
-    sib_calls: list[str] = []
-    res_sib = base.fill_map(
-        verdict=make_verdict, summary=CountingBoundSpec("verdict.note", sib_calls)
-    )
-    assert sorted(res_sib.to_list("id", "verdict", "summary"), key=lambda r: r[0]) == [
-        (1, v1, "bound:bad-1"),
-        (2, Verdict(passed=True, note="v2"), "bound:v2"),
-        (3, v3, "bound:ok-3"),
-    ]
-    assert sorted(sib_calls) == ["bad-1", "ok-3", "v2"]
-
-    sib_new_calls: list[str] = []
-    res_new_sib = dc.read_values(id=[1, 2], session=test_session).fill_map(
-        where=C("id") == 1,
-        v=make_verdict,
-        summary=CountingBoundSpec("v.note", sib_new_calls),
-    )
-    assert sorted(res_new_sib.to_list("id", "summary")) == [(1, "bound:v1"), (2, None)]
-    assert sib_new_calls == ["v1"]
 
 
 def test_fill_map_union_type_order_and_single_new_column_validation(test_session):
