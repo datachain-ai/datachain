@@ -1,15 +1,18 @@
 # Evals
 
-`datachain.evals` grades datasets, agent traces, and robotics episodes with
-LLM judges and structured evaluation types (`Score`, `Outcome`, `Issue`). Pair
-it with [`datachain.checks`](checks.md) to filter deterministically before
-spending tokens.
+Deterministic [`datachain.checks`](checks.md) catch leaks, bad sensor rates,
+and schema mismatches—but verifying whether an answer followed instructions, an
+agent trace broke policy, or a video episode completed its task requires
+judgment. `datachain.evals` provides an LLM judge (`evals.judge()`) built for
+reliable evaluation at scale, plus structured result types (`Score`, `Outcome`,
+`Issue`).
 
-Unlike raw [`datachain.llm`](llm.md) calls, `evals.judge()` isolates errors in
-`Score.error` (never `0.0` or `passed=False`), supports explicit
-`verdict="abstain"` (`allow_abstain=True`), handles long inputs (`"head_tail"`,
-`"tail"`, or `Windowed(...)`), and records `source`, `config_hash`,
-`input_hash`, `rationale`, and `usage` on every row.
+Unlike wiring raw [`datachain.llm`](llm.md) calls by hand, `evals.judge()`
+keeps eval metrics honest: runtime or missing-input errors go to `Score.error`
+(never `0.0` or `passed=False`), ambiguous inputs can return
+`verdict="abstain"` (`allow_abstain=True`), long traces are truncated or split
+with `Windowed(...)` without losing `context=`, and every `Score` records
+`source`, `config_hash`, `input_hash`, `rationale`, and `usage`.
 
 ```python
 import datachain as dc
