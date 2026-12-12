@@ -24,10 +24,17 @@ print(json.dumps(prefixes))
 
 
 def test_public_container_reads_without_credentials(tmp_path):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("AZURE_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("AZURE_", "IDENTITY_", "MSI_", "IMDS_", "FSSPEC_"))
+        and k != "AZD_CONFIG_DIR"
+    }
     env |= {
         "DATACHAIN_ROOT_DIR": str(tmp_path),
         "AZURE_CONFIG_DIR": str(tmp_path / "azure"),
+        "AZD_CONFIG_DIR": str(tmp_path / "azd"),
+        "FSSPEC_CONFIG_DIR": str(tmp_path / "fsspec"),
     }
     env["HOME"] = str(tmp_path)
     completed = subprocess.run(  # noqa: S603

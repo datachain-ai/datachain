@@ -1,3 +1,4 @@
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -99,6 +100,12 @@ def test_gcs_bucket_status(mock_create_fs, anon_effect, auth_effect, expected):
     )
 
 
+def _clear_azure_env(monkeypatch):
+    for var in list(os.environ):
+        if var.startswith(("AZURE_", "IDENTITY_", "MSI_", "IMDS_")):
+            monkeypatch.delenv(var, raising=False)
+
+
 @pytest.mark.parametrize(
     "anon_effect, auth_effect, kwargs, expected",
     [
@@ -164,7 +171,7 @@ def test_gcs_bucket_status(mock_create_fs, anon_effect, auth_effect, expected):
 def test_azure_bucket_status(
     mock_fs_cls, mock_blob_svc, monkeypatch, anon_effect, auth_effect, kwargs, expected
 ):
-    monkeypatch.delenv("AZURE_STORAGE_ACCOUNT_NAME", raising=False)
+    _clear_azure_env(monkeypatch)
     container = MagicMock()
     mock_blob_svc.return_value.get_container_client.return_value = container
     if anon_effect is not None:
@@ -183,7 +190,7 @@ def test_azure_bucket_status(
 def test_azure_bucket_status_step1_uses_fsspec_config_account_name(
     mock_blob_svc, monkeypatch, protocol
 ):
-    monkeypatch.delenv("AZURE_STORAGE_ACCOUNT_NAME", raising=False)
+    _clear_azure_env(monkeypatch)
     monkeypatch.setitem(conf, protocol, {"account_name": "pubacct"})
     with patch.object(
         AzureClient,
@@ -198,6 +205,7 @@ def test_azure_bucket_status_step1_uses_fsspec_config_account_name(
 
 @patch("datachain.client.azure.BlobServiceClient")
 def test_azure_bucket_status_step1_uses_env_account_name(mock_blob_svc, monkeypatch):
+    _clear_azure_env(monkeypatch)
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "envacct")
     with patch.object(
         AzureClient,
@@ -214,7 +222,7 @@ def test_azure_bucket_status_step1_uses_env_account_name(mock_blob_svc, monkeypa
 def test_azure_bucket_status_step1_uses_fsspec_config_account_host(
     mock_blob_svc, monkeypatch
 ):
-    monkeypatch.delenv("AZURE_STORAGE_ACCOUNT_NAME", raising=False)
+    _clear_azure_env(monkeypatch)
     monkeypatch.setitem(
         conf,
         "abfs",
@@ -227,6 +235,77 @@ def test_azure_bucket_status_step1_uses_fsspec_config_account_host(
     ):
         assert AzureClient.bucket_status("c") == BucketStatus(True, "anonymous")
     mock_blob_svc.assert_called_once_with(account_url="https://custom.blob.example.com")
+
+
+@patch("datachain.client.azure.BlobServiceClient")
+@patch.object(AzureClient, "FS_CLASS")
+def test_azure_bucket_status_connection_string_overrides_env_account_name(
+    mock_fs_cls, mock_blob_svc, monkeypatch
+):
+    _clear_azure_env(monkeypatch)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "accounta")
+    conn_str = (
+        "DefaultEndpointsProtocol=https;AccountName=accountb;"
+        "AccountKey=a2V5;EndpointSuffix=core.windows.net"
+    )
+    auth_fs = MagicMock()
+    auth_fs._info = AsyncMock(return_value={})
+    mock_fs_cls.return_value = auth_fs
+
+    assert AzureClient.bucket_status("c", connection_string=conn_str) == BucketStatus(
+        True, "authenticated"
+    )
+    mock_blob_svc.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "conn_str, expected_url",
+    [
+        (
+            (
+                "DefaultEndpointsProtocol=https;AccountName=accountb;"
+                "AccountKey=a2V5;EndpointSuffix=core.usgovcloudapi.net"
+            ),
+            "https://accountb.blob.core.usgovcloudapi.net",
+        ),
+        (
+            "BlobEndpoint=http://localhost:10000/accountb;AccountKey=a2V5;",
+            "http://localhost:10000/accountb",
+        ),
+    ],
+    ids=["custom-suffix", "blob-endpoint"],
+)
+@patch("datachain.client.azure.BlobServiceClient")
+def test_azure_bucket_status_anon_true_resolves_connection_string_endpoint(
+    mock_blob_svc, monkeypatch, conn_str, expected_url
+):
+    _clear_azure_env(monkeypatch)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "accounta")
+    assert AzureClient.bucket_status(
+        "c", connection_string=conn_str, anon=True
+    ) == BucketStatus(True, "anonymous")
+    mock_blob_svc.assert_called_once_with(account_url=expected_url)
+
+
+@patch("datachain.client.azure.BlobServiceClient")
+@patch.object(AzureClient, "FS_CLASS")
+def test_azure_bucket_status_public_access_not_permitted_falls_through(
+    mock_fs_cls, mock_blob_svc, monkeypatch
+):
+    _clear_azure_env(monkeypatch)
+    err = _azure_http_error(409)
+    err.error_code = "PublicAccessNotPermitted"
+    container = MagicMock()
+    container.get_container_properties.side_effect = err
+    mock_blob_svc.return_value.get_container_client.return_value = container
+
+    auth_fs = MagicMock()
+    auth_fs._info = AsyncMock(return_value={})
+    mock_fs_cls.return_value = auth_fs
+
+    assert AzureClient.bucket_status("c", account_name="priv") == BucketStatus(
+        True, "authenticated"
+    )
 
 
 @patch("datachain.client.azure.BlobServiceClient")
