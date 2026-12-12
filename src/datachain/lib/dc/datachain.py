@@ -107,13 +107,11 @@ from datachain.utils import (
 )
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
+from .merge import MergeColType, MergeValidateType, _prepare_merge_keys
 from .utils import (
     DatasetPrepareError,
-    MergeColType,
-    MergeValidateType,
     OutputType,
     Sys,
-    _prepare_merge_keys,
     is_studio,
     resolve_columns,
 )
