@@ -62,7 +62,7 @@ if TYPE_CHECKING:
         VideoFragment,
         VideoFrame,
     )
-    from datachain.lib.mcap import McapFile, McapSlice
+    from datachain.lib.mcap import McapEpisodeMeta, McapFile, McapSlice
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
@@ -101,6 +101,7 @@ _LAZY = {
     "ImageFile": "datachain.lib.file:ImageFile",
     "Listing": "datachain.lib.dc:Listing",
     "Mapper": "datachain.lib.udf:Mapper",
+    "McapEpisodeMeta": "datachain.lib.mcap:McapEpisodeMeta",
     "McapFile": "datachain.lib.mcap:McapFile",
     "McapSlice": "datachain.lib.mcap:McapSlice",
     "ModelStore": "datachain.lib.model_store:ModelStore",
@@ -175,6 +176,7 @@ __all__ = [
     "ImageFile",
     "Listing",
     "Mapper",
+    "McapEpisodeMeta",
     "McapFile",
     "McapSlice",
     "ModelStore",

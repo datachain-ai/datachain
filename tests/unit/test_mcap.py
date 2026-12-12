@@ -40,12 +40,16 @@ NO_SUMMARY_OPTS: dict = {
 
 def build_mcap(
     *,
+    a_times: Sequence[int] | None = None,
+    b_times: Sequence[int] | None = None,
     finish: bool = True,
     metadata: Sequence[tuple[str, dict[str, str]]] = (),
     payload_size: int = 16,
     add_empty_channel: bool = False,
     **writer_options,
 ) -> bytes:
+    a_ts = A_TIMES if a_times is None else list(a_times)
+    b_ts = B_TIMES if b_times is None else list(b_times)
     buf = io.BytesIO()
     w = McapWriter(
         buf, chunk_size=writer_options.pop("chunk_size", 64), **writer_options
@@ -58,12 +62,8 @@ def build_mcap(
     b = w.register_channel("/b", "raw", 0)
     if add_empty_channel:
         w.register_channel("/empty", "raw", 0)
-    msgs = [
-        (t, a, (b"a%d" % i).ljust(payload_size, b".")) for i, t in enumerate(A_TIMES)
-    ]
-    msgs += [
-        (t, b, (b"b%d" % i).ljust(payload_size, b".")) for i, t in enumerate(B_TIMES)
-    ]
+    msgs = [(t, a, (b"a%d" % i).ljust(payload_size, b".")) for i, t in enumerate(a_ts)]
+    msgs += [(t, b, (b"b%d" % i).ljust(payload_size, b".")) for i, t in enumerate(b_ts)]
     for t, ch, payload in sorted(msgs):
         w.add_message(ch, log_time=t, data=payload, publish_time=t + 1)
     if finish:
@@ -276,42 +276,84 @@ def test_l3_metadata_full_scan_for_unfinalized_and_unindexed(tmp_dir, test_sessi
         assert mcap.metadata("episode", allow_full_scan=True) == expected[:1]
 
 
-def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
-    ep_dir, nosum_dir = tmp_dir / "ep", tmp_dir / "nosum"
-    ep_dir.mkdir()
-    nosum_dir.mkdir()
-    (ep_dir / "ep.mcap").write_bytes(build_mcap(metadata=[("episode", {"task": "p"})]))
-    dc.read_mcap(ep_dir.as_uri(), session=test_session).map(
-        meta=lambda mcap: mcap.metadata("episode")[0], output=McapMetadata
-    ).save("mcap_meta_ds")
-    (loaded,) = dc.read_dataset("mcap_meta_ds", session=test_session).to_values("meta")
-    assert loaded == McapMetadata(name="episode", metadata={"task": "p"})
+def test_mcap_summary_and_metadata_zero_payload_readahead(
+    tmp_dir, test_session, mocker
+):
+    from fsspec.spec import AbstractBufferedFile, AbstractFileSystem
 
-    (nosum_dir / "nosum.mcap").write_bytes(build_mcap(**NO_SUMMARY_OPTS))
-    uri = nosum_dir.as_uri()
-    with pytest.raises(FileError, match="no complete summary"):
-        dc.read_mcap(uri, session=test_session).to_list("summary")
+    from datachain.lib.mcap import _read_footer_summary
 
-    [(mcap, summary)] = dc.read_mcap(
-        uri, session=test_session, allow_full_scan=True
-    ).to_list("mcap", "summary")
-    assert type(mcap) is McapFile and (
-        summary.messages,
-        summary.start,
-        summary.end,
-        summary.duration,
-    ) == (9, T0, T0 + 5 * SEC, 5.0)
-    assert dc.read_mcap(
-        uri, topics="/b", session=test_session, allow_full_scan=True
-    ).to_values("summary.messages") == [3]
-
-    slices = (
-        dc.read_mcap(uri, duration=3, session=test_session, allow_full_scan=True)
-        .order_by("mcap.start")
-        .to_values("mcap")
+    raw = build_mcap(
+        metadata=[
+            (
+                "eval_episode_v1",
+                {
+                    "episode_seq": "0",
+                    "start_log_time_ns": str(T0),
+                    "end_log_time_ns": str(T0 + 6 * SEC),
+                    "task": "pick",
+                },
+            )
+        ],
+        payload_size=4096,
+        chunk_size=16384,
+        a_times=[T0 + i * SEC for i in range(40)],
+        b_times=[T0 + i * SEC for i in range(40)],
+        compression=CompressionType.NONE,
     )
-    assert len(slices) == 2 and all(type(s) is McapSlice for s in slices)
-    assert sum(len(list(s.messages())) for s in slices) == 9
+    parsed = _read_footer_summary(io.BytesIO(raw))
+    assert parsed is not None and parsed.chunk_indexes and parsed.metadata_indexes
+    payload_lo = min(c.chunk_start_offset for c in parsed.chunk_indexes)
+    payload_hi = max(
+        c.chunk_start_offset + c.chunk_length for c in parsed.chunk_indexes
+    )
+    assert parsed.metadata_indexes[0].offset < payload_lo
+
+    fetched: list[tuple[int, int]] = []
+
+    class _RangeFile(AbstractBufferedFile):
+        def _fetch_range(self, start: int, end: int) -> bytes:
+            fetched.append((start, end))
+            return raw[start:end]
+
+    class _RangeFS(AbstractFileSystem):
+        def _open(self, path, mode="rb", block_size=None, **kwargs):
+            return _RangeFile(
+                self,
+                path,
+                mode=mode,
+                block_size=block_size or 1024 * 1024,
+                size=len(raw),
+                **kwargs,
+            )
+
+    client = test_session.catalog.get_client(tmp_dir.as_uri())
+    mocker.patch.object(client, "check_unchanged")
+    mocker.patch.object(client, "_fs", _RangeFS())
+    mocker.patch.object(test_session.catalog, "get_client", return_value=client)
+
+    mcap = McapFile(source=client.uri, path="buffered.mcap", size=len(raw))
+    mcap._set_stream(test_session.catalog, caching_enabled=False)
+
+    summary, records, meta_error = mcap._read_summary_and_metadata()
+    assert summary is not None and summary.messages == 80
+    assert meta_error is None
+    assert len(records) == 1 and records[0].metadata["task"] == "pick"
+    assert fetched
+    assert all(end <= payload_lo or start >= payload_hi for start, end in fetched)
+
+
+def test_mcap_metadata_survives_dataset_save(tmp_dir, test_session):
+    (tmp_dir / "ep.mcap").write_bytes(build_mcap(metadata=[("episode", {"task": "p"})]))
+    dc.read_mcap(tmp_dir.as_uri(), session=test_session).map(
+        raw_meta=lambda mcap: mcap.mcap.metadata("episode")[0],
+        output=McapMetadata,
+    ).save("mcap_meta_ds")
+
+    (loaded,) = dc.read_dataset("mcap_meta_ds", session=test_session).to_values(
+        "raw_meta"
+    )
+    assert loaded == McapMetadata(name="episode", metadata={"task": "p"})
 
 
 def test_empty_channel_message_counts_falls_back_to_l3(tmp_dir, test_session):

@@ -1,12 +1,16 @@
 import io
 import struct
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any, ClassVar, Literal, overload
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 from pydantic import Field, PrivateAttr
 
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, File, FileError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _MAX_RECORD_SIZE = 4 * 2**30  # 4 GiB
@@ -52,6 +56,26 @@ class McapMetadata(DataModel):
 
     name: str
     metadata: dict[str, str]
+
+
+class McapEpisodeMeta(DataModel):
+    """Per-episode metadata from native MCAP Metadata or `eval_sidecar_v1`.
+
+    `topic_counts` stores per-episode message counts for `checks.sensors`.
+    `safety_events` are preserved orthogonally to `Outcome` (they do not
+    overwrite `Outcome(status="success")`).
+    """
+
+    episode_seq: int
+    start_log_time_ns: int
+    end_log_time_ns: int
+    topic_counts: dict[str, int] | None = None
+    task: str | None = None
+    policy_checkpoint: str | None = None
+    success: bool | None = None
+    reward: float | None = None
+    n_steps: int | None = None
+    safety_events: list[str] = Field(default_factory=list)
 
 
 class McapMessage(DataModel):
@@ -164,6 +188,89 @@ def _read_summary(stream):
     stream.seek(footer.summary_start, io.SEEK_SET)
     summary_bytes = stream.read(footer_pos - footer.summary_start)
     return NonSeekingReader(io.BytesIO(magic + summary_bytes + tail)).get_summary()
+
+
+def _read_footer_bounds(stream) -> tuple[int, int, bytes] | None:
+    """Validate trailing magic/footer; return `(summary_start, footer_pos, tail)`."""
+    from mcap.opcode import Opcode
+    from mcap.reader import FOOTER_SIZE, MAGIC_SIZE
+
+    if not stream.seekable():
+        return None
+    size = stream.seek(0, io.SEEK_END)
+    tail_size = FOOTER_SIZE + MAGIC_SIZE
+    if size < MAGIC_SIZE + tail_size:
+        return None
+    stream.seek(size - tail_size, io.SEEK_SET)
+    tail = stream.read(tail_size)
+    if (
+        len(tail) != tail_size
+        or tail[FOOTER_SIZE:] != _MCAP_MAGIC
+        or tail[0] != Opcode.FOOTER
+        or struct.unpack_from("<Q", tail, 1)[0] != FOOTER_SIZE - 9
+    ):
+        return None
+    summary_start, summary_offset_start, _summary_crc = struct.unpack_from(
+        "<QQI", tail, 9
+    )
+    footer_pos = size - tail_size
+    if (
+        summary_start == 0
+        or not (MAGIC_SIZE <= summary_start <= footer_pos)
+        or (
+            summary_offset_start != 0
+            and not (summary_start <= summary_offset_start <= footer_pos)
+        )
+    ):
+        return None
+    return summary_start, footer_pos, tail
+
+
+def _read_footer_summary(stream):
+    """Read MCAP Summary from footer/summary ranges without reading offset 0."""
+    from mcap.exceptions import McapError
+    from mcap.records import (
+        AttachmentIndex,
+        Channel,
+        ChunkIndex,
+        Footer,
+        MetadataIndex,
+        Schema,
+        Statistics,
+    )
+    from mcap.stream_reader import StreamReader
+    from mcap.summary import Summary
+
+    try:
+        bounds = _read_footer_bounds(stream)
+        if bounds is None:
+            return None
+        summary_start, footer_pos, tail = bounds
+        stream.seek(summary_start, io.SEEK_SET)
+        summary_raw = stream.read(footer_pos - summary_start)
+        if len(summary_raw) != footer_pos - summary_start:
+            return None
+        summary = Summary()
+        for rec in StreamReader(
+            io.BytesIO(summary_raw + tail), skip_magic=True
+        ).records:
+            if isinstance(rec, Statistics):
+                summary.statistics = rec
+            elif isinstance(rec, Schema):
+                summary.schemas[rec.id] = rec
+            elif isinstance(rec, Channel):
+                summary.channels[rec.id] = rec
+            elif isinstance(rec, ChunkIndex):
+                summary.chunk_indexes.append(rec)
+            elif isinstance(rec, AttachmentIndex):
+                summary.attachment_indexes.append(rec)
+            elif isinstance(rec, MetadataIndex):
+                summary.metadata_indexes.append(rec)
+            elif isinstance(rec, Footer):
+                break
+        return summary
+    except (McapError, struct.error, UnicodeDecodeError, StopIteration):
+        return None
 
 
 def _try_get_summary(stream):
@@ -357,9 +464,9 @@ def _read_indexed_metadata(
     from mcap.stream_reader import StreamReader
 
     indexes = summary.metadata_indexes
-    if any(i.offset < 0 or i.length < 9 for i in indexes) or (
-        len({i.offset for i in indexes}) != len(indexes)
-    ):
+    if any(
+        i.offset < 0 or i.length < 9 or i.length > _MAX_RECORD_SIZE for i in indexes
+    ) or (len({i.offset for i in indexes}) != len(indexes)):
         return None, False
 
     st = summary.statistics
@@ -371,9 +478,12 @@ def _read_indexed_metadata(
             continue
         try:
             stream.seek(idx.offset, io.SEEK_SET)
+            raw = stream.read(idx.length)
+            if len(raw) != idx.length:
+                return None, False
             rec = next(
                 StreamReader(
-                    stream,
+                    io.BytesIO(raw),
                     skip_magic=True,
                     emit_chunks=True,
                     record_size_limit=idx.length,
@@ -557,18 +667,74 @@ class McapFile(File):
         except _NoRangeSupportError:
             return self._read_summary_from_start()
 
-    def _read_summary_from_start(self):
+    @contextmanager
+    def _open_from_start(self):
         from datachain.client.fileslice import FileSlice
 
-        # Read the whole file, or the whole archive up to a member's end
+        # Read the whole file, or the whole tar archive up to a member's end
         if not self.location:
-            with self._open_read(cache=False) as f:
-                return _reader(io.BytesIO(f.read())).get_summary()
+            with self._open_read(block_size=None, cache=False) as f:
+                yield io.BytesIO(f.read())
+            return
         loc = self.location[0]
         with self._prefetch_target()._open_read(cache=False) as f:
             archive = io.BytesIO(f.read(loc["offset"] + loc["size"]))
-        member = FileSlice(archive, loc["offset"], loc["size"], self.name)
-        return _reader(member).get_summary()
+        yield FileSlice(archive, loc["offset"], loc["size"], self.name)
+
+    def _read_summary_from_start(self):
+        with self._open_from_start() as f:
+            return _reader(f).get_summary()
+
+    def _with_indexed(self, parse: "Callable[[Any], None]") -> None:
+        try:
+            with self._open_read(block_size=0, cache=False) as f:
+                parse(f)
+        except ValueError:
+            with self._open_from_start() as f:
+                parse(f)
+
+    def _read_summary_and_metadata(
+        self,
+        topics: str | Sequence[str] | None = None,
+        *,
+        allow_full_scan: bool = False,
+    ) -> tuple[McapSummary | None, list[McapMetadata], str | None]:
+        """Read footer summary and native metadata in one open (0 payload bytes)."""
+        topic_names = _topic_list(topics)
+        summary: McapSummary | None = None
+        records: list[McapMetadata] | None = None
+        meta_complete = False
+        meta_error: str | None = None
+
+        def _parse(f) -> None:
+            nonlocal summary, records, meta_complete, meta_error
+            if (s := _read_footer_summary(f)) is not None:
+                summary = _summary_from_footer(s, topic_names)
+                records, meta_complete = _read_indexed_metadata(f, s, None)
+                if records is None:
+                    meta_error = (
+                        "MCAP footer MetadataIndex is unreadable or corrupt; "
+                        "pass allow_full_scan=True to scan metadata records"
+                    )
+                elif s.statistics is not None and not meta_complete:
+                    meta_error = (
+                        "MCAP footer MetadataIndex is incomplete; "
+                        "pass allow_full_scan=True to scan metadata records"
+                    )
+
+        self._with_indexed(_parse)
+
+        if not allow_full_scan:
+            return summary, records or [], meta_error
+
+        if summary is None:
+            with self._open_read(block_size=None, cache=True) as f:
+                summary = _scan_summary(f, topic_names)
+        if records is None or not meta_complete:
+            with self._open_read(block_size=None, cache=True) as f:
+                records = _scan_metadata(f, None)
+            meta_error = None
+        return summary, records or [], meta_error
 
     def metadata(
         self,
@@ -612,6 +778,8 @@ class McapFile(File):
         """
         window = start is not None or end is not None
         names = _topic_list(topics)
+        if names is not None and not names:
+            return
         with self.open(block_size=PARTIAL_READ_BLOCK_SIZE if window else None) as f:
             use_scan = False
             seek_ok = False
@@ -681,7 +849,7 @@ class McapSlice(DataModel):
         mcap: The MCAP file.
         start: Window start, inclusive.
         end: Window end, exclusive.
-        topics: Topics `messages()` returns by default; empty means all.
+        topics: Topics `messages()` returns by default; `None` or empty means all.
         allow_full_scan: If `True`, read the whole file when the MCAP has no
             complete summary section.
     """
@@ -691,7 +859,7 @@ class McapSlice(DataModel):
     mcap: McapFile
     start: int
     end: int
-    topics: list[str] = Field(default_factory=list)
+    topics: list[str] | None = None
     allow_full_scan: bool = False
 
     def messages(

@@ -23,6 +23,7 @@ BUILTIN_MODELS = {
     "Issue": "datachain.evals.types",
     "Laion": "datachain.lib.webdataset_laion",
     "ListingInfo": "datachain.lib.listing_info",
+    "McapEpisodeMeta": "datachain.lib.mcap",
     "McapFile": "datachain.lib.mcap",
     "McapMessage": "datachain.lib.mcap",
     "McapMetadata": "datachain.lib.mcap",
