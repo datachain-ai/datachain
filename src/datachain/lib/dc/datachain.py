@@ -2529,6 +2529,16 @@ class DataChain:
                 on, right_on, f"Could not resolve {', '.join(errors)}"
             )
 
+        if normalized_validate is not None and any(
+            isinstance(k, sqlalchemy.sql.elements.Null)
+            for k in (*left_resolved, *right_resolved)
+        ):
+            raise DatasetMergeError(
+                orig_on,
+                orig_right_on,
+                "Cannot validate merge with a literal NULL join key",
+            )
+
         ops = [
             left == right
             for left, right in zip(left_resolved, right_resolved, strict=False)

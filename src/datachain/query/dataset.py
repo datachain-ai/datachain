@@ -2436,8 +2436,14 @@ class SQLJoin(Step):
         assert self.validation is not None
         q1, q2 = (source, None) if side == "left" else (None, source)
         bound_keys = [self.bind_and_validate_expression(k, q1, q2) for k in keys]
+        scalar_keys: list[ColumnElement] = []
+        for k in bound_keys:
+            if isinstance(k, sa.sql.elements.Tuple):
+                scalar_keys.extend(k.clauses)
+            else:
+                scalar_keys.append(k)
         key_subq = (
-            sa.select(*(k.label(f"_k{i}") for i, k in enumerate(bound_keys)))
+            sa.select(*(k.label(f"_k{i}") for i, k in enumerate(scalar_keys)))
             .select_from(source)
             .subquery()
         )
