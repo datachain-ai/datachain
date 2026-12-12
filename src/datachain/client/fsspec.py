@@ -461,6 +461,8 @@ class Client(ABC):
         return not (key.startswith("/") or key.endswith("/"))
 
     def _is_version_aware(self) -> bool:
+        if self._fs is None and not hasattr(type(self), "FS_CLASS"):
+            return False
         return getattr(self.fs, "version_aware", False)
 
     def _deleted_row(self, path: str, version: str, last_modified: datetime) -> tuple:
