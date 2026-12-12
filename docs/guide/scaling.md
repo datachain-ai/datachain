@@ -71,7 +71,7 @@ By default, max workers equals the start count, so the job keeps the size it sta
 
 A job adds workers when an operation asks for more than the job has. For example, a job starts with 10 workers and runs an operation with `workers=20`. With max workers set to 30, the job grows to 20 workers, if the cluster has room. With max workers left unset, the operation runs on the 10 workers the job has.
 
-Both numbers must fit within the worker limit of the compute cluster, or Studio rejects the job. The limit is the last number in the `Busy/Active/Max` column of `datachain job clusters`. If distributed jobs are not enabled for your team, every job runs on one worker.
+Both numbers must fit within the worker limit of the compute cluster, or Studio rejects the job. The limit is the last number in the `Busy/Active/Max` column of `datachain job clusters`.
 
 ### How Rows Are Split Into Tasks
 
