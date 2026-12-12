@@ -4,6 +4,7 @@ from sqlalchemy import and_ as sql_and
 from sqlalchemy import case as sql_case
 from sqlalchemy import literal as sql_literal
 from sqlalchemy import not_ as sql_not
+from sqlalchemy import null as sql_null
 from sqlalchemy import or_ as sql_or
 from sqlalchemy import true as sql_true
 from sqlalchemy.sql import func as sa_func
@@ -436,22 +437,21 @@ class _CoalesceFunc(Func):
         return False
 
 
-def _is_null_or_nan(c: Any) -> Any:
-    return sql_or(c.is_(None), c != c)  # noqa: PLR0124
-
-
 def _coalesce_literal(
     col: str | Column,
     default: Any,
     result_type: "DataType",
 ) -> Func:
-    """SQL ``COALESCE`` (or NaN-aware ``CASE`` for float) with non-nullable result."""
+    """SQL ``COALESCE`` (NaN-aware for float) with non-nullable ``result_type``."""
     lit = sql_literal(default)
     lit.type = python_to_sql(result_type)()
     if result_type is float:
         return _CoalesceFunc(
             "coalesce",
-            inner=lambda c, val: sql_case((_is_null_or_nan(c), val), else_=c),
+            inner=lambda c, val: sa_func.coalesce(
+                sql_case((c != c, sql_null()), else_=c),  # noqa: PLR0124
+                val,
+            ),
             cols=[col],
             args=[lit],
             result_type=result_type,
@@ -469,7 +469,10 @@ def _is_missing_float(col: str | Column) -> Func:
     """True when a float column is SQL NULL or IEEE 754 NaN."""
     return _CoalesceFunc(
         "is_missing_float",
-        inner=lambda c: sql_case((_is_null_or_nan(c), True), else_=False),
+        inner=lambda c: sql_case(
+            (sql_or(c.is_(None), c != c), True),  # noqa: PLR0124
+            else_=False,
+        ),
         cols=[col],
         result_type=bool,
     )

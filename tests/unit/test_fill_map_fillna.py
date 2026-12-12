@@ -330,6 +330,9 @@ def test_fill_map_collections_where_and_typing_compat(test_session):
     def make_dict(x: int) -> dict[str, int]:
         return {"v": x}
 
+    def make_union_list(x: int) -> list[int | str]:
+        return [x, "ok"]
+
     base = dc.read_values(x=[1, 2], a=[[10], None], session=test_session)
     for fn in (make_list, make_typing_list):
         res_where = base.fill_map(where=C("x") == 2, a=fn)
@@ -339,15 +342,16 @@ def test_fill_map_collections_where_and_typing_compat(test_session):
         with pytest.raises(DataChainParamsError, match="collection column"):
             base.fill_map(a=fn)
 
-    # New collection columns under where= stay non-optional with empty defaults.
+    # New collection columns (including JSON-backed union lists) get empty defaults.
     new_cols = dc.read_values(x=[1, 2], session=test_session).fill_map(
-        where=C("x") == 1, items=make_list, meta=make_dict
+        where=C("x") == 1, items=make_list, meta=make_dict, mixed=make_union_list
     )
     assert new_cols.signals_schema.values["items"] == list[int]
     assert new_cols.signals_schema.values["meta"] == dict[str, int]
-    assert sorted(new_cols.to_list("x", "items", "meta")) == [
-        (1, [1], {"v": 1}),
-        (2, [], {}),
+    assert new_cols.signals_schema.values["mixed"] == list[int | str]
+    assert sorted(new_cols.to_list("x", "items", "meta", "mixed")) == [
+        (1, [1], {"v": 1}, [1, "ok"]),
+        (2, [], {}, []),
     ]
 
 
@@ -552,19 +556,35 @@ def test_fill_map_validation_errors(test_session):
 
 def test_fill_map_bound_spec_dotted_input(test_session):
     bound_calls: list[str] = []
+    bind_count = 0
+
+    class OnceBoundSpec(CountingBoundSpec):
+        def bind(self, ctx: BindContext) -> Callable[[str], str]:
+            nonlocal bind_count
+            bind_count += 1
+            return super().bind(ctx)
+
     base = dc.read_values(
         id=[1, 2, 3],
         payload=[Payload(text="a"), Payload(text="b"), Payload(text="c")],
         label=["existing-a", None, "existing-c"],
         session=test_session,
     )
-    res_bound = base.fill_map(label=CountingBoundSpec("payload.text", bound_calls))
+    res_bound = base.fill_map(label=OnceBoundSpec("payload.text", bound_calls))
     assert sorted(res_bound.to_list("id", "label")) == [
         (1, "existing-a"),
         (2, "bound:b"),
         (3, "existing-c"),
     ]
     assert bound_calls == ["b"]
+    assert bind_count == 1
+
+    with pytest.raises(ValueError, match="cannot combine partition_by with mask_col"):
+        base._query.add_signals(
+            res_bound._query.steps[-1].udf,  # type: ignore[attr-defined]
+            partition_by="id",
+            mask_col="_dc_fill_0",
+        )
 
 
 def test_fill_map_union_type_order_and_single_new_column_validation(test_session):

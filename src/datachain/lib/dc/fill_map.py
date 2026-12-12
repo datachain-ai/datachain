@@ -11,7 +11,11 @@ from datachain.func.conditional import (
     isnone,
 )
 from datachain.func.func import Func
-from datachain.lib.data_model import unwrap_optional
+from datachain.lib.data_model import (
+    is_mapping_annotation,
+    is_sequence_annotation,
+    unwrap_optional,
+)
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.lib.udf import BoundSpec, Mapper, UDFBase, _MultiSignalMapper
 from datachain.lib.udf_signature import UdfSignature, _resolve_annotation
@@ -32,7 +36,7 @@ _FILLNA_ALLOWED: dict[type, tuple[type, ...]] = {
 
 
 def _is_collection_type(tp: Any) -> bool:
-    return tp in (list, dict) or get_origin(tp) in (list, dict)
+    return is_sequence_annotation(tp) or is_mapping_annotation(tp)
 
 
 def _normalize_type(tp: Any) -> Any:
@@ -62,8 +66,7 @@ def _fresh_mask_name(chain: "DataChain", reserved: set[str]) -> str:
     )
 
 
-def _entry_return_annotation(chain: "DataChain", v: Any) -> Any:
-    fn = chain._bind_udf_settings(v, Mapper) if isinstance(v, BoundSpec) else v
+def _fn_return_annotation(fn: Any) -> Any:
     sig_target = fn.process if isinstance(fn, UDFBase) else fn
     return _resolve_annotation(
         inspect.signature(sig_target).return_annotation, sig_target
@@ -197,26 +200,24 @@ def fill_map_chain(
     else:
         mask_expr = ifelse(where, True, False)
 
+    bound_cols = {
+        k: v.input_columns() for k, v in signal_map.items() if isinstance(v, BoundSpec)
+    }
+    bound = {k: chain._bind_udf_settings(v, Mapper) for k, v in signal_map.items()}
     output_dict = {
-        name: _fill_output_type(chain, name, _entry_return_annotation(chain, fn))
-        for name, fn in signal_map.items()
+        name: _fill_output_type(chain, name, _fn_return_annotation(fn))
+        for name, fn in bound.items()
     }
 
     mask_col = _fresh_mask_name(chain, set(signal_map))
     masked = chain._mutate("fill_map()", **{mask_col: mask_expr})
 
-    if len(signal_map) == 1:
-        fn = next(iter(signal_map.values()))
+    if len(bound) == 1:
+        name, fn = next(iter(bound.items()))
         udf_obj = masked._udf_to_obj(
-            Mapper, fn, params=None, output=output_dict, signal_map={}
+            Mapper, fn, params=bound_cols.get(name), output=output_dict, signal_map={}
         )
     else:
-        bound_cols = {
-            k: v.input_columns()
-            for k, v in signal_map.items()
-            if isinstance(v, BoundSpec)
-        }
-        bound = {k: masked._bind_udf_settings(v, Mapper) for k, v in signal_map.items()}
         multi = _MultiSignalMapper(
             bound, bound_columns=bound_cols, method_name="fill_map"
         )

@@ -60,7 +60,11 @@ from datachain.error import (
 from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
-from datachain.lib.data_model import NULLABLE_SCALARS
+from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
+    is_sequence_annotation,
+    unwrap_optional,
+)
 from datachain.lib.listing import ensure_listing, is_listing_dataset
 from datachain.lib.signal_schema import (
     KeyPresence,
@@ -1173,6 +1177,7 @@ class UDFStep(Step, ABC):
                 + self.udf.hash(include_body=False)
                 + hash_column_elements(partition_by)
                 + (PARTITION_COLUMN_ID if partition_by else "")
+                + (f"\x00mask:{self.mask_col}" if self.mask_col else "")
             ).encode()
             + UDF_OUTPUT_FORMAT
         ).hexdigest()
@@ -1795,11 +1800,17 @@ class UDFSignal(UDFStep):
             if isinstance(c.type, (Array, JSON)) and not getattr(
                 c.type, "dc_nullable", False
             ):
+                py_type = self.udf.inner.output.values.get(c.name)
+                if (
+                    isinstance(c.type, JSON)
+                    and py_type is not None
+                    and is_sequence_annotation(unwrap_optional(py_type)[0])
+                ):
+                    default_expr = sa.text("'[]'")
+                else:
+                    default_expr = c.type.db_default_value(dialect)
                 expr = sqlalchemy.type_coerce(
-                    sqlalchemy.case(
-                        (mask_cond, c),
-                        else_=c.type.db_default_value(dialect),
-                    ),
+                    sqlalchemy.case((mask_cond, c), else_=default_expr),
                     c.type,
                 ).label(c.name)
             else:
@@ -1819,7 +1830,7 @@ class UDFSignal(UDFStep):
                 if needs_join
                 else subq
             )
-            if needs_join or self.partition_by is not None:
+            if needs_join:
                 subquery = res.subquery()
                 res = sqlalchemy.select(*subquery.c).select_from(subquery)
             return res
@@ -3343,6 +3354,8 @@ class DatasetQuery:
         at least that minimum number of rows to each distributed worker, mostly useful
         if there are a very large number of small tasks to process.
         """
+        if partition_by is not None and mask_col is not None:
+            raise ValueError("add_signals() cannot combine partition_by with mask_col")
         query = self.clone()
         query.steps.append(
             UDFSignal(
