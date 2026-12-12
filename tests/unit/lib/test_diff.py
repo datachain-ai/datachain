@@ -18,6 +18,23 @@ class DiffKey(BaseModel):
     b: str
 
 
+@pytest.mark.parametrize(
+    "drop_left,drop_right", [(True, False), (False, True), (True, True)]
+)
+def test_file_diff_without_md5_signal_uses_etag(test_session, drop_left, drop_right):
+    def chain(etag, drop):
+        result = dc.read_values(
+            file=[File(source="gs://b", path="a", version="1", etag=etag, md5="same")],
+            session=test_session,
+        )
+        return result.select_except("file.md5") if drop else result
+
+    result = chain("new", drop_left).file_diff(
+        chain("old", drop_right), status_col="status"
+    )
+    assert result.to_values("status") == [CompareStatus.MODIFIED]
+
+
 def test_diff_on_optional_model_key_returns_deleted_key(test_session):
     def chain(ids):
         return dc.read_values(
@@ -596,6 +613,40 @@ def test_file_diff_nested(test_session, model_leaf_str_default, status_col):
     assert diff.order_by("nested.file.source").to_list(*collect_fields) == expected
 
 
+def test_file_diff_uses_md5_only_when_both_sides_have_md5(test_session):
+    left = dc.read_values(
+        file=[
+            File(source="gs://b", path="meta_only", version="1", etag="e2", md5="m1"),
+            File(source="gs://b", path="content", version="1", etag="e2", md5="m2"),
+            File(source="gs://b", path="old_same", version="1", etag="e1", md5="m1"),
+            File(source="gs://b", path="old_mod", version="1", etag="e2", md5="m1"),
+            File(source="s3://b", path="s3_mod", version="1", etag="e2"),
+        ],
+        session=test_session,
+    )
+    right = dc.read_values(
+        file=[
+            File(source="gs://b", path="meta_only", version="1", etag="e1", md5="m1"),
+            File(source="gs://b", path="content", version="1", etag="e1", md5="m1"),
+            File(source="gs://b", path="old_same", version="1", etag="e1", md5=""),
+            File(source="gs://b", path="old_mod", version="1", etag="e1", md5=""),
+            File(source="s3://b", path="s3_mod", version="1", etag="e1"),
+        ],
+        session=test_session,
+    )
+
+    diff = left.file_diff(
+        right, added=True, deleted=True, modified=True, same=True, status_col="diff"
+    )
+    assert dict(diff.to_list("file.path", "diff")) == {
+        "meta_only": CompareStatus.SAME,
+        "content": CompareStatus.MODIFIED,
+        "old_same": CompareStatus.SAME,
+        "old_mod": CompareStatus.MODIFIED,
+        "s3_mod": CompareStatus.MODIFIED,
+    }
+
+
 def test_multiple_diffs(test_session):
     ds1 = dc.read_values(
         id=[1, 2, 3, 4, 5],
@@ -942,3 +993,187 @@ def test_diff_model_root_ending_in_underscore(test_session):
     )
     diff = left.diff(right, on="id", same=True, status_col="s")
     assert sorted(diff.to_list("s", "id")) == [("M", 2), ("S", 1)]
+
+
+def test_file_diff_ignores_overridden_md5_subclass_field(test_session):
+    from datachain.lib.data_model import DataModel
+
+    class TaggedFile(File):
+        md5: str = "n/a"
+
+    class IntMd5File(File):
+        md5: int = 17  # type: ignore[assignment]
+
+    class FakeFile(DataModel):
+        source: str = ""
+        path: str = ""
+        version: str = ""
+        etag: str = ""
+        md5: str = "same"
+
+    for cls, md5_val in (
+        (TaggedFile, "n/a"),
+        (IntMd5File, 17),
+        (FakeFile, "same"),
+    ):
+        left = dc.read_values(
+            file=[cls(source="gs://b", path="a", version="1", etag="e2", md5=md5_val)],
+            session=test_session,
+        )
+        right = dc.read_values(
+            file=[cls(source="gs://b", path="a", version="1", etag="e1", md5=md5_val)],
+            session=test_session,
+        )
+        diff = left.file_diff(right, same=True, status_col="s")
+        assert diff.to_values("s") == [CompareStatus.MODIFIED]
+
+
+def test_diff_default_compare_scopes_empty_md5_suppression_to_legacy_tables(
+    test_session,
+):
+    from tests.func.test_delta import _strip_file_md5_from_stored_dataset
+
+    # Between two modern tables that both physically hold file__md5, '' -> 'abc' is M.
+    modern_v1 = dc.read_values(
+        file=[File(source="gs://b", path="p", size=5, etag="e1", md5="")],
+        session=test_session,
+    ).save("modern_md5_v1")
+    modern_v2 = dc.read_values(
+        file=[File(source="gs://b", path="p", size=5, etag="e1", md5="abc")],
+        session=test_session,
+    ).save("modern_md5_v2")
+    assert modern_v2.diff(
+        modern_v1, on="file.path", same=True, status_col="s"
+    ).to_values("s") == [CompareStatus.MODIFIED]
+
+    # Against a legacy table lacking file__md5, compare=None skips '' -> md5.
+    dc.read_values(
+        file=[
+            File(source="gs://b", path="same.txt", size=5, etag="e1", md5="drop"),
+            File(source="gs://b", path="etag_mod.txt", size=5, etag="e2", md5="drop"),
+        ],
+        session=test_session,
+    ).save("legacy_md5_src")
+    _strip_file_md5_from_stored_dataset(test_session, "legacy_md5_src")
+    legacy = dc.read_dataset("legacy_md5_src", session=test_session)
+
+    upgraded = dc.read_values(
+        file=[
+            File(source="gs://b", path="same.txt", size=5, etag="e1", md5="abc123"),
+            File(source="gs://b", path="etag_mod.txt", size=5, etag="e1", md5="abc123"),
+        ],
+        session=test_session,
+    )
+    default_diff = upgraded.diff(legacy, on="file.path", same=True, status_col="s")
+    assert dict(default_diff.to_list("file.path", "s")) == {
+        "same.txt": CompareStatus.SAME,
+        "etag_mod.txt": CompareStatus.MODIFIED,
+    }
+
+    explicit_diff = upgraded.diff(
+        legacy, on="file.path", compare="file.md5", same=True, status_col="s"
+    )
+    assert dict(explicit_diff.to_list("file.path", "s")) == {
+        "same.txt": CompareStatus.MODIFIED,
+        "etag_mod.txt": CompareStatus.MODIFIED,
+    }
+
+
+def test_file_diff_detects_is_deleted_change_and_preserves_md5_and_subclasses(
+    test_session,
+):
+    left = dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="same_meta.txt",
+                version="1",
+                etag="e2",
+                md5="m1",
+                is_deleted=False,
+            ),
+            File(
+                source="gs://b",
+                path="deleted_only.txt",
+                version="1",
+                etag="e1",
+                md5="m1",
+                is_deleted=True,
+            ),
+        ],
+        session=test_session,
+    )
+    right = dc.read_values(
+        file=[
+            File(
+                source="gs://b",
+                path="same_meta.txt",
+                version="1",
+                etag="e1",
+                md5="m1",
+                is_deleted=False,
+            ),
+            File(
+                source="gs://b",
+                path="deleted_only.txt",
+                version="1",
+                etag="e1",
+                md5="m1",
+                is_deleted=False,
+            ),
+        ],
+        session=test_session,
+    )
+    diff = left.file_diff(right, same=True, status_col="s")
+    assert dict(diff.to_list("file.path", "s")) == {
+        "same_meta.txt": CompareStatus.SAME,
+        "deleted_only.txt": CompareStatus.MODIFIED,
+    }
+
+    # Dropping file.is_deleted or overriding it in a subclass falls back cleanly.
+    no_del = left.select_except("file.is_deleted").file_diff(
+        right, same=True, status_col="s"
+    )
+    assert dict(no_del.to_list("file.path", "s")) == {
+        "same_meta.txt": CompareStatus.SAME,
+        "deleted_only.txt": CompareStatus.SAME,
+    }
+
+    class StrDeletedFile(File):
+        is_deleted: str = "no"  # type: ignore[assignment]
+
+    sub_left = dc.read_values(
+        file=[
+            StrDeletedFile(
+                source="s3://b", path="a", version="1", etag="e1", is_deleted="yes"
+            )
+        ],
+        session=test_session,
+    )
+    sub_right = dc.read_values(
+        file=[
+            StrDeletedFile(
+                source="s3://b", path="a", version="1", etag="e1", is_deleted="no"
+            )
+        ],
+        session=test_session,
+    )
+    assert sub_left.file_diff(sub_right, same=True, status_col="s").to_values("s") == [
+        CompareStatus.SAME
+    ]
+
+    # Multi-version histories compare cleanly with explicit version key in diff().
+    history = dc.read_values(
+        file=[
+            File(source="s3://b", path="a", version="v1", etag="e1", is_deleted=False),
+            File(source="s3://b", path="a", version="m1", etag="", is_deleted=True),
+        ],
+        session=test_session,
+    )
+    ver_diff = history.diff(
+        history,
+        on=["file.source", "file.path", "file.version"],
+        same=True,
+        status_col="s",
+    )
+    assert ver_diff.to_values("s") == [CompareStatus.SAME, CompareStatus.SAME]

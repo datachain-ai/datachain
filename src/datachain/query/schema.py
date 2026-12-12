@@ -31,6 +31,8 @@ class Column(sa.ColumnClause, metaclass=ColumnMeta):
         )
 
     def __getattr__(self, name: str):
+        if name == "negation_clause":
+            raise AttributeError(name)
         return Column(self.name + DEFAULT_DELIMITER + name)
 
     def __truediv__(self, other):
