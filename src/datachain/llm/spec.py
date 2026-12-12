@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel
 
+from datachain.lib.data_model import unwrap_optional
 from datachain.lib.udf import BindContext, BoundSpec
+from datachain.lib.utils import DataChainParamsError
 from datachain.llm import engine
 from datachain.llm.content import (
     DEFAULT_FRAMES,
@@ -23,6 +25,7 @@ from datachain.llm.types import Usage
 
 if TYPE_CHECKING:
     from datachain.lib.settings import Settings
+    from datachain.lib.signal_schema import SignalSchema
 
 logger = logging.getLogger("datachain")
 
@@ -546,3 +549,17 @@ class LLMSpec(BoundSpec):
     @property
     def output_count(self) -> int:
         return 2 if self.include_usage else 1
+
+    def validate_output(
+        self, output_schema: "SignalSchema", *, is_generator: bool
+    ) -> None:
+        if is_generator or self.on_error != "null" or not output_schema.values:
+            return
+        first_name, first_type = next(iter(output_schema.values.items()))
+        if not unwrap_optional(first_type)[1]:
+            type_name = getattr(first_type, "__name__", repr(first_type))
+            raise DataChainParamsError(
+                f"on_error='null' requires a nullable output type for "
+                f"{first_name!r} (e.g. {type_name} | None) or list "
+                f"output=['{first_name}', ...]"
+            )

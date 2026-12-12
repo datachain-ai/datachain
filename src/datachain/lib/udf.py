@@ -89,6 +89,11 @@ class BoundSpec(ABC):
     def output_count(self) -> int:
         """How many chain columns the bound callable produces per row."""
 
+    def validate_output(  # noqa: B027 - optional hook
+        self, output_schema: SignalSchema, *, is_generator: bool
+    ) -> None:
+        """Optional spec-level validation of resolved output column types."""
+
 
 def reject_var_params(
     udf_func: "Callable | UDFBase", label: str, *, columns_explicit: bool = False
