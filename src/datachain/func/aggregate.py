@@ -1,13 +1,14 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args, get_origin
 
 from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import func as sa_func
 
+from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import aggregate
 
-from .func import ColT, Func, _TagAwareFunc
+from .func import ColT, Func, _source_is_nullable, _TagAwareFunc
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
@@ -21,6 +22,9 @@ AggColT = str | Column | ColumnExpr | Func
 
 class _CountFunc(_TagAwareFunc):
     """``count`` of a tagged union counts present rows (``_type_tag`` not NULL)."""
+
+    def _can_evaluate_null(self, signals_schema: "SignalSchema | None") -> bool:
+        return False
 
     def _compute_is_nullable(
         self,
@@ -249,6 +253,28 @@ def any_value(col: AggColT) -> Func:
     return Func("any_value", inner=aggregate.any_value, cols=[col])
 
 
+class _CollectFunc(Func):
+    """``collect`` returns a non-null list; nullable inputs widen the element type."""
+
+    def _can_evaluate_null(self, signals_schema: "SignalSchema | None") -> bool:
+        return False
+
+    def _compute_result_type(
+        self, signals_schema: "SignalSchema | None" = None
+    ) -> "DataType":
+        res = super()._compute_result_type(signals_schema)
+        if signals_schema is not None and self.cols and get_origin(res) is list:
+            elem = get_args(res)[0]
+            inner, is_opt = unwrap_optional(elem)
+            if (
+                not is_opt
+                and inner in NULLABLE_SCALARS
+                and _source_is_nullable(self.cols[0], signals_schema)
+            ):
+                return list[inner | None]  # type: ignore[valid-type]
+        return res
+
+
 def collect(col: AggColT) -> Func:
     """
     Returns the COLLECT aggregate SQL function for the given column or expression.
@@ -280,7 +306,7 @@ def collect(col: AggColT) -> Func:
         - The result column will have an array type derived from the input
           expression type.
     """
-    return Func("collect", inner=aggregate.collect, cols=[col], is_array=True)
+    return _CollectFunc("collect", inner=aggregate.collect, cols=[col], is_array=True)
 
 
 def concat(col: AggColT, separator="") -> Func:

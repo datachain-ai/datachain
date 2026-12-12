@@ -81,9 +81,14 @@ def plain_column(expr: Any) -> bool:
     )
 
 
-def conjuncts(exprs: Iterable[Any]) -> Iterator[Any]:
+def conjuncts(exprs: Iterable[Any], _seen: set[int] | None = None) -> Iterator[Any]:
+    seen = _seen if _seen is not None else set()
     for expr in exprs:
+        expr_id = id(expr)
+        if expr_id in seen:
+            continue
+        seen.add(expr_id)
         if isinstance(expr, BooleanClauseList) and expr.operator is and_:
-            yield from conjuncts(expr.clauses)
+            yield from conjuncts(expr.clauses, seen)
         else:
             yield expr

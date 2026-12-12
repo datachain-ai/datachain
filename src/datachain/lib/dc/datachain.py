@@ -46,6 +46,7 @@ from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
     DataModel,
     DataType,
     DataValue,
@@ -1867,6 +1868,7 @@ class DataChain:
                 partition_by_columns.append(column)
 
         signal_columns: list[Column] = []
+        derived_types: dict[str, DataType] = {}
         schema_partition_by: list[str] = []
         # Start counter past any existing gr_N columns and kwargs to avoid collisions
         partition_counter = 0
@@ -1906,13 +1908,27 @@ class DataChain:
                 column = col.get_column(self.signals_schema, label=label)
                 add_partition_col(column)
                 signal_columns.append(column)
+                if isinstance(col, Func):
+                    res_type = col.get_result_type(self.signals_schema)
+                    derived_types[column.name] = self.signals_schema.optionalize(
+                        res_type, col.is_nullable_result(self.signals_schema, res_type)
+                    )
             elif isinstance(col, ColumnExpr):
                 col_label = f"gr_{partition_counter}"
                 partition_counter += 1
                 enriched = self.signals_schema.enrich_expr_types(col)
+                inferred = sql_to_python(enriched)
                 labeled = cast("Column", enriched.label(col_label))
+                if unwrap_optional(inferred)[
+                    0
+                ] in NULLABLE_SCALARS and self.signals_schema.expr_is_nullable(
+                    enriched
+                ):
+                    labeled.type = SQLType.as_nullable(python_to_sql(inferred))
+                    inferred = self.signals_schema.optionalize(inferred, True)
                 add_partition_col(labeled)
                 signal_columns.append(labeled)
+                derived_types[col_label] = inferred
             else:
                 raise DataChainColumnError(
                     col,
@@ -1943,9 +1959,13 @@ class DataChain:
                 )
             column = func.get_column(self.signals_schema, label=col_name)
             signal_columns.append(column)
+            res_type = func.get_result_type(self.signals_schema)
+            derived_types[col_name] = self.signals_schema.optionalize(
+                res_type, func.is_nullable_result(self.signals_schema, res_type)
+            )
 
         signal_schema = self.signals_schema.group_by(
-            schema_partition_by, signal_columns
+            schema_partition_by, signal_columns, column_types=derived_types
         )
         for tag_col in signal_schema.sentinel_columns(seen_partition_cols):
             signal_columns.append(
@@ -2473,6 +2493,25 @@ class DataChain:
         )
         return self._evolve(query=query, signal_schema=merged), renames
 
+    @staticmethod
+    def _widen_optional_type(t1: Any, t2: Any) -> Any | None:
+        if t1 == t2:
+            return t1
+        i1, o1 = unwrap_optional(t1)
+        i2, o2 = unwrap_optional(t2)
+        if i1 == i2:
+            inner = i1
+        elif get_origin(i1) is list and get_origin(i2) is list:
+            a1, a2 = get_args(i1), get_args(i2)
+            if len(a1) != 1 or len(a2) != 1:
+                return None
+            if (elem := DataChain._widen_optional_type(a1[0], a2[0])) is None:
+                return None
+            inner = list[elem]  # type: ignore[valid-type]
+        else:
+            return None
+        return (inner | None) if (o1 or o2) else inner
+
     def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
         """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
         ``Optional[T]`` side, so the result schema doesn't claim ``T`` while the
@@ -2498,10 +2537,15 @@ class DataChain:
             return col
 
         def _promote(
-            name: str, inner: Any, prom: dict[str, Any], add: dict[str, Any]
+            name: str,
+            target: Any,
+            orig_inner: Any,
+            orig_opt: bool,
+            prom: dict[str, Any],
+            add: dict[str, Any],
         ) -> None:
-            prom[name] = inner | None
-            sub = SignalSchema({name: prom[name]})
+            prom[name] = target
+            sub = SignalSchema({name: target})
             # Re-cast leaves to nullable so the UNION keeps NULLs on CH (not 0/"").
             for col in cast(
                 "list[Column]",
@@ -2510,18 +2554,22 @@ class DataChain:
                 ref = Column(col.name)
                 ref.type = col.type
                 add[col.name] = ref
-            if (tag_col := sub.type_tag_column(name)) is not None:
-                add[tag_col] = _present_sentinel(inner)
+            if (
+                not orig_opt
+                and union_layout(orig_inner) is None
+                and (tag_col := sub.type_tag_column(name)) is not None
+            ):
+                add[tag_col] = _present_sentinel(orig_inner)
 
         for name in names:
+            if (widened := self._widen_optional_type(lvals[name], rvals[name])) is None:
+                continue
             l_inner, l_opt = unwrap_optional(lvals[name])
             r_inner, r_opt = unwrap_optional(rvals[name])
-            if l_inner != r_inner or l_opt == r_opt:
-                continue
-            if not l_opt:
-                _promote(name, l_inner, lprom, left_add)
-            if not r_opt:
-                _promote(name, r_inner, rprom, right_add)
+            if widened != lvals[name]:
+                _promote(name, widened, l_inner, l_opt, lprom, left_add)
+            if widened != rvals[name]:
+                _promote(name, widened, r_inner, r_opt, rprom, right_add)
 
         left, right = self, other
         if left_add:

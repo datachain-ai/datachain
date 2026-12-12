@@ -12,7 +12,7 @@ from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import conditional
 
-from .func import Func, _source_is_nullable, _TagAwareFunc
+from .func import Func, _source_is_nullable, _TagAwareFunc, infer_col_type
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
@@ -26,6 +26,9 @@ CaseT = int | float | complex | bool | str | Func | ColumnExpr
 class _IsNoneFunc(_TagAwareFunc):
     """``isnone``: a tagged union is None when its ``_type_tag`` is NULL; any other
     column is plain ``col IS NULL``."""
+
+    def _can_evaluate_null(self, signals_schema: "SignalSchema | None") -> bool:
+        return False
 
     def _compute_is_nullable(
         self,
@@ -50,6 +53,21 @@ class _IsNoneFunc(_TagAwareFunc):
 class _CaseFunc(Func):
     """``case`` preserves nullable return values and unmatched rows."""
 
+    def _can_evaluate_null(self, signals_schema: "SignalSchema | None") -> bool:
+        if self.kwargs.get("else_") is None:
+            return True
+        if signals_schema is None:
+            return False
+        values = [
+            self.kwargs["else_"],
+            *(b[1] for b in self.cols if isinstance(b, tuple)),
+        ]
+        return any(
+            isinstance(value, (ColumnExpr, Func))
+            and _source_is_nullable(value, signals_schema)
+            for value in values
+        )
+
     def _compute_is_nullable(
         self,
         signals_schema: "SignalSchema | None",
@@ -60,31 +78,58 @@ class _CaseFunc(Func):
         if signals_schema is None:
             return False
         inner, _ = unwrap_optional(col_type or self.get_result_type(signals_schema))
-        values = [
-            self.kwargs["else_"],
-            *(b[1] for b in self.cols if isinstance(b, tuple)),
-        ]
-        return inner in NULLABLE_SCALARS and any(
-            isinstance(value, (ColumnExpr, Func))
-            and _source_is_nullable(value, signals_schema)
-            for value in values
-        )
+        return inner in NULLABLE_SCALARS and self._can_evaluate_null(signals_schema)
+
+    def _compute_result_type(
+        self, signals_schema: "SignalSchema | None" = None
+    ) -> "DataType":
+        if signals_schema is not None:
+            values = [b[1] for b in self.cols if isinstance(b, tuple)]
+            if (else_ := self.kwargs.get("else_")) is not None:
+                values.append(else_)
+            inferred_types = [
+                infer_col_type(signals_schema, v)
+                for v in values
+                if isinstance(v, (Func, ColumnExpr))
+            ]
+            if inferred_types:
+                base, any_opt = (
+                    unwrap_optional(self.result_type)
+                    if self.result_type
+                    else unwrap_optional(inferred_types[0])
+                )
+                to_check = inferred_types if self.result_type else inferred_types[1:]
+                for t in to_check:
+                    inner, opt = unwrap_optional(t)
+                    if inner != base:
+                        raise DataChainParamsError(
+                            f"Statement values must be of the same type, "
+                            f"got {base} and {inner}"
+                        )
+                    any_opt = any_opt or opt
+                return (base | None) if any_opt else base  # type: ignore[return-value]
+        if self.result_type:
+            return self.result_type
+        return super()._compute_result_type(signals_schema)
 
 
 class _LogicalFunc(Func):
     """``and_``/``or_``/``not_`` are nullable when any operand is (three-valued
     logic). Operands may be ``ColumnExpr`` in ``args``, so check ``cols`` too."""
 
-    def _compute_is_nullable(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
+    def _can_evaluate_null(self, signals_schema: "SignalSchema | None") -> bool:
         if signals_schema is None:
             return False
         return any(
             _source_is_nullable(op, signals_schema) for op in (*self.cols, *self.args)
         )
+
+    def _compute_is_nullable(
+        self,
+        signals_schema: "SignalSchema | None",
+        col_type: "DataType | None" = None,
+    ) -> bool:
+        return self._can_evaluate_null(signals_schema)
 
 
 class _GreatestLeastFunc(Func):
@@ -94,10 +139,21 @@ class _GreatestLeastFunc(Func):
     def _compute_result_type(
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
-        if signals_schema is not None and self._db_cols:
+        if signals_schema is not None and self.cols:
             inferred = self._result_type_from_db_cols(signals_schema)
             if inferred is not None:
                 return inferred
+        if not self.cols and self.args:
+            return (
+                float
+                if any(isinstance(a, float) for a in self.args)
+                else type(self.args[0])
+            )
+        if signals_schema is None:
+            for col in self.cols:
+                if isinstance(col, Func) and col.result_type is not None:
+                    return col.result_type
+            return int
         return super()._compute_result_type(signals_schema)
 
 
@@ -128,7 +184,7 @@ def greatest(*args: str | Column | Func | float) -> Func:
     cols, func_args = [], []
 
     for arg in args:
-        if isinstance(arg, (str, Column, Func)):
+        if isinstance(arg, (str, ColumnExpr, Func)):
             cols.append(arg)
         else:
             func_args.append(arg)
@@ -138,7 +194,7 @@ def greatest(*args: str | Column | Func | float) -> Func:
         inner=conditional.greatest,
         cols=cols,
         args=func_args,
-        result_type=int,
+        result_type=None,
     )
 
 
@@ -169,7 +225,7 @@ def least(*args: str | Column | Func | float) -> Func:
     cols, func_args = [], []
 
     for arg in args:
-        if isinstance(arg, (str, Column, Func)):
+        if isinstance(arg, (str, ColumnExpr, Func)):
             cols.append(arg)
         else:
             func_args.append(arg)
@@ -179,7 +235,7 @@ def least(*args: str | Column | Func | float) -> Func:
         inner=conditional.least,
         cols=cols,
         args=func_args,
-        result_type=int,
+        result_type=None,
     )
 
 
@@ -220,8 +276,8 @@ def case(
         if isinstance(val, Func):
             # nested functions
             return val.result_type
-        if isinstance(val, Column):
-            # at this point we cannot know what is the type of a column
+        if isinstance(val, ColumnExpr):
+            # at this point we cannot know what is the type of a column expression
             return None
         if isinstance(val, Enum):
             return type(val.value)
@@ -313,6 +369,16 @@ def isnone(col: str | ColumnExpr) -> Func:
     )
 
 
+def _split_logical_args(args: tuple) -> tuple[list, list]:
+    cols, func_args = [], []
+    for arg in args:
+        if isinstance(arg, (str, ColumnExpr, Func)):
+            cols.append(arg)
+        else:
+            func_args.append(arg)
+    return cols, func_args
+
+
 def or_(*args: ColumnExpr | Func) -> Func:
     """
     Returns the function that produces conjunction of expressions joined by OR
@@ -337,14 +403,7 @@ def or_(*args: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
-
+    cols, func_args = _split_logical_args(args)
     return _LogicalFunc("or", inner=sql_or, cols=cols, args=func_args, result_type=bool)
 
 
@@ -372,14 +431,7 @@ def and_(*args: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
-
+    cols, func_args = _split_logical_args(args)
     return _LogicalFunc(
         "and", inner=sql_and, cols=cols, args=func_args, result_type=bool
     )
@@ -408,13 +460,7 @@ def not_(arg: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    if isinstance(arg, (str, Column, Func)):
-        cols.append(arg)
-    else:
-        func_args.append(arg)
-
+    cols, func_args = _split_logical_args((arg,))
     return _LogicalFunc(
         "not", inner=sql_not, cols=cols, args=func_args, result_type=bool
     )

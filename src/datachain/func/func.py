@@ -22,7 +22,6 @@ from datachain.query.schema import (
     Column,
     ColumnExpr,
     ColumnMeta,
-    iter_expr_nodes,
 )
 from datachain.sql.functions import numeric
 from datachain.sql.functions.conversion import datetime_to_string
@@ -46,8 +45,11 @@ ColT = Union[str, tuple, Column, ColumnExpr, "Func"]
 class _FuncEvalCache:
     schema_id: int | None
     table_id: int | None
+    col_nullable: Callable[[str | Column], bool] | None = None
     types: dict[int, Any] = field(default_factory=dict)
     nullables: dict[int, bool] = field(default_factory=dict)
+    can_null: dict[int, bool] = field(default_factory=dict)
+    ast_memo: dict[int, bool] = field(default_factory=dict)
     columns: dict[tuple[int, str | None], Any] = field(default_factory=dict)
 
 
@@ -62,18 +64,24 @@ def _eval_cache(
     table: "TableClause | None" = None,
     *,
     require_table: bool = False,
+    col_nullable: Callable[[str | Column], bool] | None = None,
+    force_default: bool = False,
 ) -> Iterator[_FuncEvalCache]:
     schema_id = id(signals_schema) if signals_schema is not None else None
     table_id = id(table) if table is not None else None
     cur = _EVAL_CACHE.get()
     if (
-        cur is not None
+        not force_default
+        and cur is not None
         and cur.schema_id == schema_id
         and (not require_table or cur.table_id == table_id)
+        and (col_nullable is None or cur.col_nullable is col_nullable)
     ):
         yield cur
         return
-    new_cache = _FuncEvalCache(schema_id, table_id)
+    new_cache = _FuncEvalCache(
+        schema_id, table_id, col_nullable=None if force_default else col_nullable
+    )
     token = _EVAL_CACHE.set(new_cache)
     try:
         yield new_cache
@@ -89,24 +97,26 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
     if signals_schema is None:
         return False
     if isinstance(col, Func):
-        return col.is_nullable_result(signals_schema)
+        return col.can_evaluate_null(signals_schema)
+    if isinstance(col, tuple):
+        return _source_is_nullable(col[1], signals_schema)
+    cache = _EVAL_CACHE.get()
+    col_nullable = cache.col_nullable if cache is not None else None
+    ast_memo = cache.ast_memo if cache is not None else None
     if not isinstance(col, (str, Column)):
-        # ColumnExpr operand: nullable if any distinct referenced column is.
-        seen: set[str] = set()
-        for node in iter_expr_nodes(col):
-            if (
-                isinstance(node, Column)
-                and (name := node.__dict__.get("signal_name", node.name))
-                and name not in seen
-            ):
-                seen.add(name)
-                if _source_is_nullable(node, signals_schema):
-                    return True
-        return False
-    if signals_schema.enclosing_type_tag(col) is not None:
-        return True
-    _, is_optional = unwrap_optional(signals_schema.get_column_type(col))
-    return is_optional
+        return signals_schema.expr_is_nullable(
+            col,
+            use_schema=True,
+            memo=ast_memo,
+            is_col_nullable=col_nullable,
+        )
+    if col_nullable is not None:
+        return col_nullable(col)
+    return bool(
+        (isinstance(col, Column) and getattr(col.type, "dc_nullable", False))
+        or signals_schema.enclosing_type_tag(col) is not None
+        or unwrap_optional(signals_schema.get_column_type(col))[1]
+    )
 
 
 class Func(Function):  # noqa: PLW1641
@@ -198,25 +208,28 @@ class Func(Function):  # noqa: PLW1641
         if not self.cols:
             return None
 
-        col_type = infer_col_type(signals_schema, self.cols[0])
-        for col in self.cols[1:]:
-            if infer_col_type(signals_schema, col) != col_type:
+        self._validate_sql_func_columns(signals_schema)
+        col_types = [infer_col_type(signals_schema, col) for col in self.cols]
+        base_type, any_opt = unwrap_optional(col_types[0])
+        for ct in col_types[1:]:
+            inner, is_opt = unwrap_optional(ct)
+            if inner != base_type:
                 raise DataChainColumnError(
                     str(self),
                     "Columns must have the same type to infer result type",
                 )
+            any_opt = any_opt or is_opt
 
         if self.from_array:
             # an Optional[list] column is still an array source
-            inner_type, _ = unwrap_optional(col_type)
-            if get_origin(inner_type) is not list:
+            if get_origin(base_type) is not list:
                 raise DataChainColumnError(
                     str(self),
                     "Array column must be of type list",
                 )
             if self.is_array:
-                return inner_type
-            col_args = get_args(inner_type)
+                return base_type
+            col_args = get_args(base_type)
             if len(col_args) != 1:
                 raise DataChainColumnError(
                     str(self),
@@ -224,7 +237,9 @@ class Func(Function):  # noqa: PLW1641
                 )
             return col_args[0]
 
-        return list[col_type] if self.is_array else col_type  # type: ignore[valid-type]
+        if self.is_array:
+            return list[col_types[0]]  # type: ignore[valid-type]
+        return (base_type | None) if any_opt else base_type  # type: ignore[return-value]
 
     def _binop(
         self,
@@ -372,6 +387,36 @@ class Func(Function):  # noqa: PLW1641
                 )
             return cache.nullables[key]
 
+    def can_evaluate_null(
+        self,
+        signals_schema: "SignalSchema | None",
+        *,
+        col_nullable: Callable[[str | Column], bool] | None = None,
+    ) -> bool:
+        """Whether this func may evaluate to SQL NULL (even if its return type is a
+        non-nullable container like ``list[str]``)."""
+        with _eval_cache(signals_schema, col_nullable=col_nullable) as cache:
+            key = id(self)
+            if key not in cache.can_null:
+                if cache.col_nullable is not None and (
+                    (self.from_array and not self.is_array)
+                    or (self.is_window and self.cols)
+                ):
+                    with _eval_cache(signals_schema, force_default=True):
+                        cache.can_null[key] = self.can_evaluate_null(signals_schema)
+                else:
+                    cache.can_null[key] = self._can_evaluate_null(signals_schema)
+            return cache.can_null[key]
+
+    def _can_evaluate_null(self, signals_schema: "SignalSchema | None") -> bool:
+        if signals_schema is None:
+            return False
+        self._validate_sql_func_columns(signals_schema)
+        _, is_opt = unwrap_optional(self.get_result_type(signals_schema))
+        if is_opt:
+            return True
+        return any(_source_is_nullable(c, signals_schema) for c in self.cols)
+
     def _compute_is_nullable(
         self,
         signals_schema: "SignalSchema | None",
@@ -382,9 +427,7 @@ class Func(Function):  # noqa: PLW1641
         if col_type is None:
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
-        return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self.cols
-        )
+        return inner in NULLABLE_SCALARS and self.can_evaluate_null(signals_schema)
 
     def get_result_type(
         self, signals_schema: "SignalSchema | None" = None
@@ -408,7 +451,7 @@ class Func(Function):  # noqa: PLW1641
         ):
             return result_type
 
-        if self._db_cols:
+        if self.cols:
             raise DataChainColumnError(
                 str(self),
                 "A dataset context is required to infer result type",

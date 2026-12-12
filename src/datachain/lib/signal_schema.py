@@ -32,18 +32,7 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import and_, asc, cast, desc, nulls_last, or_
-from sqlalchemy.sql import operators as sa_operators
-from sqlalchemy.sql.elements import (
-    AsBoolean,
-    BinaryExpression,
-    BooleanClauseList,
-    Cast,
-    Grouping,
-    Label,
-    UnaryExpression,
-)
-from sqlalchemy.sql.visitors import replacement_traverse
+from sqlalchemy import asc, desc, nulls_last
 
 from datachain import json
 from datachain.func import literal
@@ -91,8 +80,9 @@ from datachain.query.schema import (
     Column,
     ColumnExpr,
     ColumnMeta,
-    iter_expr_nodes,
+    rebuild_expr,
 )
+from datachain.query.schema import expr_is_nullable as _ast_expr_is_nullable
 from datachain.sql.types import SQLType, String
 
 if TYPE_CHECKING:
@@ -539,12 +529,6 @@ def _is_file_owner(owner: Any, field: str | None = None) -> bool:
         and issubclass(orig, File)
         and (field is None or orig._inherits_added_field(field))
     )
-
-
-def _rebuild_unary(node: UnaryExpression, element: Any) -> Any:
-    if isinstance(node, AsBoolean):
-        return AsBoolean(element, node.operator, node.negate)
-    return element.operate(node.operator)
 
 
 def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelReader:
@@ -2166,7 +2150,7 @@ class SignalSchema:
         """
         sql_types = self._leaf_sql_types
 
-        def replace_col(node, **_kw):
+        def replace_col(node: Any, **_kw: Any) -> Column | None:
             # readable arm path (C("block.name")) -> arm-qualified column
             if not isinstance(node, Column):
                 return None
@@ -2179,82 +2163,52 @@ class SignalSchema:
                 raise err
             return None
 
-        # Reconstruct explicitly so SQLAlchemy recomputes node types from rewritten
-        # children (a plain clone would keep stale cached types). Memoize by node id
-        # so shared-subexpression DAGs stay O(|DAG|).
-        memo: dict[int, Any] = {}
-        return self._rebuild_expr(expr, replace_col, memo)
-
-    @classmethod
-    def _rebuild_expr(
-        cls, node: Any, replace_col: Callable, memo: dict[int, Any]
-    ) -> Any:
-        node_id = id(node)
-        if node_id in memo:
-            return memo[node_id]
-        if isinstance(node, Column):
-            replaced = replace_col(node)
-            res = node if replaced is None else replaced
-        elif isinstance(node, Label):
-            res = cls._rebuild_expr(node.element, replace_col, memo).label(node.name)
-        elif isinstance(node, Grouping):
-            res = Grouping(cls._rebuild_expr(node.element, replace_col, memo))
-        elif isinstance(node, BinaryExpression):
-            if node.operator in (
-                sa_operators.between_op,
-                sa_operators.not_between_op,
-            ) and hasattr(node.right, "clauses"):
-                res = cls._rebuild_expr(node.left, replace_col, memo).operate(
-                    node.operator,
-                    *[
-                        cls._rebuild_expr(c, replace_col, memo)
-                        for c in node.right.clauses
-                    ],
-                    symmetric=bool(node.modifiers.get("symmetric")),
-                )
-            else:
-                res = cls._rebuild_expr(node.left, replace_col, memo).operate(
-                    node.operator, cls._rebuild_expr(node.right, replace_col, memo)
-                )
-        elif isinstance(node, BooleanClauseList):
-            joiner = or_ if node.operator is sa_operators.or_ else and_
-            res = joiner(
-                *[cls._rebuild_expr(c, replace_col, memo) for c in node.clauses]
-            )
-        elif isinstance(node, UnaryExpression) and node.operator is not None:
-            res = _rebuild_unary(
-                node, cls._rebuild_expr(node.element, replace_col, memo)
-            )
-        elif isinstance(node, Cast):
-            res = cast(
-                cls._rebuild_expr(node.clause, replace_col, memo), node.typeclause.type
-            )
-        elif any(isinstance(n, Column) for n in iter_expr_nodes(node)):
-            res = replacement_traverse(node, {}, replace_col)
-        else:
-            res = node
-        memo[node_id] = res
-        return res
+        return rebuild_expr(expr, replace_col)
 
     @staticmethod
-    def _optionalize(py_type: DataType, nullable: bool) -> DataType:
+    def optionalize(py_type: DataType, nullable: bool) -> DataType:
         """Wrap a derived/result column type as ``Optional[T]`` when it may hold
         NULL, so the persisted schema stays nullable and None round-trips."""
         return (py_type | None) if nullable else py_type  # type: ignore[return-value]
 
-    def expr_is_nullable(self, expr: "ColumnExpr") -> bool:
-        return any(
-            isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
-            for node in iter_expr_nodes(expr)
-        )
+    def expr_is_nullable(
+        self,
+        expr: "ColumnExpr",
+        *,
+        use_schema: bool = False,
+        memo: dict[int, bool] | None = None,
+        is_col_nullable: Callable[[Column], bool] | None = None,
+    ) -> bool:
+        """Whether ``expr`` can evaluate to SQL NULL, walking the DAG in O(|DAG|)."""
+        if is_col_nullable is not None:
+            return _ast_expr_is_nullable(expr, is_col_nullable, memo=memo)
+        if not use_schema:
+            return _ast_expr_is_nullable(expr, memo=memo)
+
+        def _default_col_nullable(node: Column) -> bool:
+            if getattr(node.type, "dc_nullable", False):
+                return True
+            entry = self.resolve_node(node)
+            return (
+                entry is not None
+                and not entry.has_subtree
+                and self.is_nullable_column(node, entry.type_)
+            )
+
+        return _ast_expr_is_nullable(expr, _default_col_nullable, memo=memo)
 
     def group_by(
-        self, partition_by: Sequence[str], new_column: Sequence[Column]
+        self,
+        partition_by: Sequence[str],
+        new_column: Sequence[Column],
+        column_types: Mapping[str, DataType] | None = None,
     ) -> "SignalSchema":
         schema = self.to_partial(*partition_by)
 
         vals = {
-            c.name: self._optionalize(
+            c.name: column_types[c.name]
+            if column_types and c.name in column_types
+            else self.optionalize(
                 sql_to_python(c), getattr(c.type, "dc_nullable", False)
             )
             for c in new_column
@@ -2355,7 +2309,7 @@ class SignalSchema:
             elif isinstance(value, Func):
                 # adding new signal with function
                 result_type = value.get_result_type(self)
-                new_values[name] = self._optionalize(
+                new_values[name] = self.optionalize(
                     result_type, value.is_nullable_result(self, result_type)
                 )
             elif isinstance(value, primitives):
@@ -2366,7 +2320,7 @@ class SignalSchema:
             elif isinstance(value, ColumnExpr):
                 # adding new signal
                 enriched = self.enrich_expr_types(value)
-                new_values[name] = self._optionalize(
+                new_values[name] = self.optionalize(
                     sql_to_python(enriched),
                     self.expr_is_nullable(enriched),
                 )
