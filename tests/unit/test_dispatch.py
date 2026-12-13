@@ -2,6 +2,7 @@ import os
 import queue as queue_mod
 import sys
 from queue import Empty, Full
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,7 +26,7 @@ from datachain.query.dispatch import (
     udf_entrypoint,
 )
 
-UDF_INFO = {
+UDF_INFO: dict[str, Any] = {
     "udf_data": b"",
     "catalog_init": {},
     "metastore_clone_params": None,
