@@ -1,6 +1,6 @@
 import asyncio
 import os
-import uuid
+import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from tempfile import mkdtemp
@@ -37,7 +37,7 @@ def get_temp_cache(
         os.makedirs(tmp_dir, exist_ok=True)
         cache_dir = mkdtemp(prefix=prefix, dir=tmp_dir)
     else:
-        cache_dir = os.path.join(tmp_dir, f"{prefix or 'tmp'}{uuid.uuid4().hex}")
+        cache_dir = os.path.join(tmp_dir, f"{prefix or 'tmp'}{secrets.token_hex(6)}")
     return Cache(cache_dir, tmp_dir=tmp_dir, fallback=fallback, _lazy=not create)
 
 

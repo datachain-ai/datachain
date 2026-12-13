@@ -935,7 +935,7 @@ def test_put_in_cache_unpinned_stale_etag_raises(
     client.upload(b"v1", rel_path)
 
     file = File(source=ctc.src_uri, path=rel_path, etag="stale-etag", size=2)
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         client.put_in_cache(file)
 
     assert not ctc.catalog.cache.contains(file)
@@ -967,7 +967,7 @@ def test_put_in_cache_s3_null_version_checks_etag(
         etag=uploaded_v1.etag,
         size=2,
     )
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         client.put_in_cache(file)
 
     assert not ctc.catalog.cache.contains(file)
@@ -1111,7 +1111,7 @@ def test_open_object_rejects_changed_unversioned_object(client):
     file = client.get_file_info("changed")
     file.version = ""
     client.fs.pipe_file(file.get_fs_path(), b"WOOF")
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         with client.open_object(file, use_cache=False, block_size=2) as stream:
             stream.read()
 

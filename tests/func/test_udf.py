@@ -530,11 +530,14 @@ def _make_files(tmp_dir):
 
 
 def test_map_reads_from_persistent_cache_when_cache_disabled(
-    tmp_dir, test_session, mocker
+    tmp_dir, test_session, mocker, monkeypatch
 ):
     """Issue #1725 (Bug A): when cache=False but the persistent cache already
     holds the files (e.g. a previous run with cache=True), the prefetcher
     must NOT re-download — it should hit the persistent cache."""
+    from datachain.client.local import FileClient
+
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     uri = _make_files(tmp_dir)
 
     # Step 1: warm the persistent cache by running with cache=True.

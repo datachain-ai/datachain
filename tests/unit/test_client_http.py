@@ -277,7 +277,7 @@ def test_http_reads_reject_overwritten_source(
             file.read_bytes()
     cause = exc.value.__cause__ if operation == "metadata" else exc.value
     assert isinstance(cause, FileNotFoundError)
-    assert "changed on the source" in str(cause)
+    assert "changed in storage" in str(cause)
     assert not catalog.cache.contains(file)
 
 

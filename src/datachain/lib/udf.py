@@ -25,7 +25,7 @@ from datachain.cache import temporary_cache
 from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
 from datachain.lib.data_model import union_arms
-from datachain.lib.file import File, FileError, VFileError
+from datachain.lib.file import File, VFileError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
@@ -694,7 +694,8 @@ def _row_prefetch_targets(
         if not member:  # a snapshot to evict, as the UDF may change its file
             target = obj.model_copy()
         if max_size is None or 0 < target.size <= max_size:
-            targets.append((target, not member, True))
+            budgeted = not (skip_local and not _needs_prefetch(target))
+            targets.append((target, not member, budgeted))
             # the row's own file, so the UDF reads it as cached
             to_fetch.append(target if member and not custom_prefetch else obj)
         elif custom_prefetch:
@@ -803,8 +804,9 @@ async def _prefetch_input(
             )
             if prefetched:
                 after_prefetch()
-        except (FileError, VFileError, OSError) as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("Skipping prefetch for %r: %s", obj.name, type(e).__name__)
+            logger.debug("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
 
 
 def _prefetch_inputs(
@@ -896,8 +898,13 @@ def _get_cache(
         return nullcontext(cache.as_readonly(tmp_dir=effective_tmp))
     if tmp_dir is not None and tmp_dir != cache.tmp_dir:
         from datachain.cache import Cache as CacheCls
+        from datachain.cache import ReadonlyCache
 
-        return nullcontext(CacheCls(cache.cache_dir, tmp_dir=tmp_dir))
+        if isinstance(cache, ReadonlyCache):
+            return nullcontext(cache.as_readonly(tmp_dir=tmp_dir))
+        return nullcontext(
+            CacheCls(cache.cache_dir, tmp_dir=tmp_dir, fallback=cache._fallback)
+        )
     return nullcontext(cache)
 
 

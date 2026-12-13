@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from fsspec.utils import stringify_path
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 import datachain.sql  # noqa: F401
 from datachain import json
@@ -136,15 +136,11 @@ class FileError(DataChainError):
 
 
 class FileChangedError(FileError, FileNotFoundError):
-    """Raised when a listed file changed on storage since it was listed."""
+    """Raised when a file in storage changed since the dataset recorded it."""
 
     def __init__(self, source: str, path: str, change: str):
         self.change = change
-        msg = (
-            f"{source}/{path} changed on the source since it was listed "
-            f"({change}). Re-run the original dc.read_storage(...) call "
-            "with update=True to refresh the listing."
-        )
+        msg = f"{source}/{path} changed in storage since it was recorded ({change})."
         self.message = msg
         self.source = source
         self.path = path
@@ -208,10 +204,15 @@ class TarVFile(VFile):
 
         loc = location[0]
 
-        if (parent := loc.get("parent", None)) is None:
+        if not isinstance(parent := loc.get("parent"), dict):
             raise VFileError("'parent' is not specified", file.source, file.path)
 
-        tar_file = File(**parent)
+        try:
+            tar_file = File(**parent)
+        except (TypeError, ValidationError) as exc:
+            raise VFileError(
+                "invalid 'parent' metadata", file.source, file.path
+            ) from exc
         tar_file._set_stream(
             file._catalog,
             caching_enabled=file._caching_enabled,

@@ -536,7 +536,6 @@ def test_parallel_worker_crash_cleans_up_temp_prefetch_dir(
 ):
     for i in range(4):
         (tmp_path / f"f{i}").write_bytes(b"payload" * 100)
-    marker = tmp_path / "prefetched.marker"
     cache = test_session_tmpfile.catalog.cache
     assert cache.tmp_dir is not None
     before_tmp = set(os.listdir(cache.tmp_dir))
@@ -544,7 +543,7 @@ def test_parallel_worker_crash_cleans_up_temp_prefetch_dir(
     def crash_after_prefetch(file: File) -> str:
         local_path = file.get_local_path()
         assert local_path and os.path.exists(local_path)
-        marker.write_text(local_path)
+        (tmp_path / f"prefetched.{os.getpid()}.marker").write_text(local_path)
         # Abruptly terminate the worker so its `finally` cleanup cannot run.
         os._exit(1)
 
@@ -558,7 +557,10 @@ def test_parallel_worker_crash_cleans_up_temp_prefetch_dir(
                 .to_values("out")
             )
 
-    assert marker.exists()
-    prefetched_path = marker.read_text()
-    assert not os.path.exists(prefetched_path)
+    markers = list(tmp_path.glob("prefetched.*.marker"))
+    assert markers
+    for marker in markers:
+        prefetched_path = marker.read_text()
+        assert prefetched_path
+        assert not os.path.exists(prefetched_path)
     assert set(os.listdir(cache.tmp_dir)) == before_tmp

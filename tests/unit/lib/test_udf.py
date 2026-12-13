@@ -1068,19 +1068,33 @@ def test_local_video_input_checks_unchanged_before_yielding_path(
 def test_prefetch_defers_malformed_vfile_to_udf(test_session, tmp_path):
     from datachain.lib.file import VFileError
 
-    bad = File(
-        source=tmp_path.as_uri(),
-        path="bad.tar/member.txt",
-        size=10,
-        location=[{"vtype": "tar"}],  # missing 'parent'
-    )
+    malformed = [
+        File(
+            source=tmp_path.as_uri(),
+            path="bad1.tar/member.txt",
+            size=10,
+            location=[{"vtype": "tar"}],  # missing 'parent'
+        ),
+        File(
+            source=tmp_path.as_uri(),
+            path="bad2.tar/member.txt",
+            size=10,
+            location=[{"vtype": "tar", "parent": {}}],  # invalid File dict
+        ),
+        File(
+            source=tmp_path.as_uri(),
+            path="bad3.tar/member.txt",
+            size=10,
+            location=[{"vtype": "tar", "parent": "not-a-dict"}],
+        ),
+    ]
     res = (
-        dc.read_values(file=[bad], session=test_session)
+        dc.read_values(file=malformed, session=test_session)
         .settings(prefetch=2)
         .map(name=lambda file: file.name, output=str)
         .to_values("name")
     )
-    assert res == ["member.txt"]
+    assert res == ["member.txt"] * 3
 
     def safe_read(file: File) -> str:
         try:
@@ -1089,9 +1103,35 @@ def test_prefetch_defers_malformed_vfile_to_udf(test_session, tmp_path):
             return "vfile_error"
 
     res2 = (
-        dc.read_values(file=[bad], session=test_session)
+        dc.read_values(file=malformed, session=test_session)
         .settings(prefetch=2)
         .map(status=safe_read, output=str)
         .to_values("status")
     )
-    assert res2 == ["vfile_error"]
+    assert res2 == ["vfile_error"] * 3
+
+
+def test_prefetch_defers_non_oserror_remote_failure(
+    test_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
+    files = _write(tmp_path, 10, 10)
+    orig_download = FileClient._put_in_cache
+
+    class _RemoteHttpError(Exception):
+        pass
+
+    async def fail_f0(self, file, *args, **kwargs):
+        if file.path == "f0":
+            raise _RemoteHttpError("403 Forbidden")
+        return await orig_download(self, file, *args, **kwargs)
+
+    monkeypatch.setattr(FileClient, "_put_in_cache", fail_f0)
+
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(prefetch=2)
+        .map(p=lambda file: file.path, output=str)
+        .to_values("p")
+    )
+    assert sorted(res) == ["f0", "f1"]

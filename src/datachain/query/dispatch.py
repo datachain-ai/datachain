@@ -320,14 +320,27 @@ class UDFDispatcher:
             yield run_tmp_dir
         finally:
             if os.path.exists(run_tmp_dir):
-                try:
-                    remove(run_tmp_dir)
-                except OSError as e:
-                    logger.warning(
-                        "Failed to remove temporary prefetch directory %r: %s",
-                        run_tmp_dir,
-                        e,
-                    )
+                attempts = 5 if os.name == "nt" else 1
+                for attempt in range(attempts):
+                    try:
+                        remove(run_tmp_dir)
+                        break
+                    except PermissionError as e:
+                        if attempt + 1 < attempts:
+                            sleep(0.05)
+                            continue
+                        logger.warning(
+                            "Failed to remove temporary prefetch directory %r: %s",
+                            run_tmp_dir,
+                            e,
+                        )
+                    except OSError as e:
+                        logger.warning(
+                            "Failed to remove temporary prefetch directory %r: %s",
+                            run_tmp_dir,
+                            e,
+                        )
+                        break
 
     def run_udf_parallel(  # noqa: C901, PLR0912
         self,

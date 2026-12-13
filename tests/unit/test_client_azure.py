@@ -305,7 +305,7 @@ def test_put_in_cache_pinned_version_still_checks_etag():
         source="az://mycontainer", path="blob.txt", version=_VER, etag="stale-etag"
     )
 
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         client.put_in_cache(file)
     bc.download_blob.assert_not_called()
 

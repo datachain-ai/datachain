@@ -59,7 +59,7 @@ def test_put_in_cache_stale_etag_raises_when_client_ignores_versions(tmp_path, c
     Path(tmp_path, "file.bin").write_bytes(b"hello")
 
     file = File(source=client.uri, path="file.bin", version="v1", etag="stale-etag")
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         client.put_in_cache(file)
 
 
@@ -107,10 +107,7 @@ def test_put_in_cache_stale_local_etag_reports_raw_value_and_mtime(tmp_path, cat
 
     message = str(err)
     assert rel_path in message
-    assert "update=True" in message
-    assert "original dc.read_storage" in message
-    # source is the storage root, not necessarily the URI that created the listing
-    assert f"read_storage('{client.uri}'" not in message
+    assert "changed in storage since it was recorded" in message
     # raw etag matches what dc.show() prints; local files also include mtime
     assert stale_etag in message
     assert "mtime " in message

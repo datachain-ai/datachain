@@ -1012,7 +1012,7 @@ def changed_local_image(test_session, tmp_path):
 
 
 def test_read_bytes_prefix_after_local_overwrite_raises(changed_local_image):
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         changed_local_image.read_bytes(3)
     assert changed_local_image.get_local_path() is None
 
@@ -1021,5 +1021,5 @@ def test_image_info_after_local_overwrite_raises(changed_local_image):
     with pytest.raises(FileError) as error:
         changed_local_image.as_image_file().get_info()
     assert isinstance(error.value.__cause__, FileNotFoundError)
-    assert "changed on the source" in str(error.value.__cause__)
+    assert "changed in storage" in str(error.value.__cause__)
     assert changed_local_image.get_local_path() is None
