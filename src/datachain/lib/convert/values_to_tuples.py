@@ -10,6 +10,7 @@ from datachain.lib.data_model import (
     is_chain_type,
     validate_chain_type,
 )
+from datachain.lib.signal_schema import validate_signal_name
 from datachain.lib.utils import DataChainParamsError
 
 
@@ -171,6 +172,7 @@ def values_to_tuples(
     types_map: dict[str, type] = {}
     length = -1
     for k, v in fr_map.items():
+        validate_signal_name(k)
         if not isinstance(v, Sequence) or isinstance(v, str):  # type: ignore[unreachable]
             raise ValuesToTupleError(f"signal '{k}' is not a sequence")
         len_ = len(v)

@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING, cast
 import sqlalchemy as sa
 
 from datachain.func import ifelse
-from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.signal_schema import (
+    KeyPresence,
+    SignalResolvingError,
+    SignalSchema,
+)
 from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.query.schema import Column
 from datachain.sql.types import String
@@ -89,12 +93,19 @@ def _pair_leaves(
 
 def _pair_keys(
     left: SignalSchema, right: SignalSchema, on: list[str], right_on: list[str] | None
-) -> tuple[list[str], list[str]]:
-    lcols, rcols = _pair_leaves(left, right, on, right_on or on)
-    if lcols is None or rcols is None:  # differently shaped keys pair positionally
-        lcols = cast("list[str]", left.resolve(*on).db_signals())
-        rcols = cast("list[str]", right.resolve(*(right_on or on)).db_signals())
-    return lcols, rcols
+) -> tuple[list[str], list[str], list[tuple[KeyPresence, KeyPresence]]]:
+    return left.pair_diff_keys(right, on, right_on or on)
+
+
+def _presence_expr(ds: "DataChain", presence: KeyPresence) -> sa.ColumnElement:
+    if presence is None:
+        return sa.literal(1)
+    tag, arm = presence
+    col = ds.c(tag)
+    cond = sa.and_(col.is_not(None), col != "")
+    if arm is not None:
+        cond = sa.and_(cond, col == arm)
+    return sa.case((cond, 1), else_=0)
 
 
 def _status(
@@ -107,6 +118,55 @@ def _status(
     if same and modified:
         matched = sa.case((modified_cond, CompareStatus.MODIFIED), else_=matched)
     return sa.case(*branches, else_=matched) if branches else matched
+
+
+def _deleted_key_projection(
+    schema: SignalSchema,
+    diff_schema: SignalSchema,
+    left_presence: str,
+    on: list[str],
+    right_on: list[str],
+    presence: list[tuple[KeyPresence, KeyPresence]],
+    right_column: Callable[[str], Column],
+) -> dict[str, sa.ColumnElement]:
+    pairs: list[tuple[str, Column | str]] = [
+        (lc, right_column(rc)) for lc, rc in zip(on, right_on, strict=False)
+    ]
+    for lp, rp in presence:
+        if lp is not None:
+            ltag, larm = lp
+            pairs.append(
+                (
+                    ltag,
+                    right_column(rp[0])
+                    if rp is not None
+                    else (larm or schema.default_tag_value(ltag)),
+                )
+            )
+    return {
+        lc: ifelse(C(left_presence).is_(None), rv, C(lc))
+        .get_column(diff_schema)
+        .label(lc)
+        for lc, rv in pairs
+    }
+
+
+def _merge_for_diff(
+    left: "DataChain",
+    right: "DataChain",
+    on: list[str],
+    right_on: list[str],
+    presence: list[tuple[KeyPresence, KeyPresence]],
+    inner: bool,
+    deleted: bool,
+) -> tuple["DataChain", dict[str, str]]:
+    left_on: list[str | sa.ColumnElement] = list(on)
+    right_merge_on: list[str | sa.ColumnElement] = list(right_on)
+    for lp, rp in presence:
+        if lp != rp:
+            left_on.append(_presence_expr(left, lp))
+            right_merge_on.append(_presence_expr(right, rp))
+    return left._merge_with_renames(right, left_on, right_merge_on, inner, deleted)
 
 
 def _compare(  # noqa: C901
@@ -170,7 +230,7 @@ def _compare(  # noqa: C901
             right_on or on,  # type: ignore[arg-type]
         )
 
-    on, right_on = _pair_keys(schema, right_schema, on, right_on)  # type: ignore[arg-type]
+    on, right_on, presence = _pair_keys(schema, right_schema, on, right_on)  # type: ignore[arg-type]
 
     names = {name.partition(".")[0] for name in (*schema.values, *right_schema.values)}
     inner = not added and not deleted
@@ -184,7 +244,9 @@ def _compare(  # noqa: C901
         right_presence = unique_name(RIGHT_DIFF_COL_NAME, names)
         right = right.mutate(**{right_presence: 1})
         branches.append((C(right_presence).is_(None), CompareStatus.ADDED))
-    dc_diff, renames = left._merge_with_renames(right, on, right_on, inner, deleted)
+    dc_diff, renames = _merge_for_diff(
+        left, right, on, right_on, presence, inner, deleted
+    )
 
     def right_column(name: str) -> Column:
         return C(renames[name])
@@ -232,15 +294,19 @@ def _compare(  # noqa: C901
     if deleted and not added:
         query = query.filter(C(right_presence).is_not(None))
 
-    projection: dict[str, sa.ColumnElement] = {}
-    if deleted:
-        # Restore deleted keys with their model field types.
-        projection = {
-            lc: ifelse(C(left_presence).is_(None), right_column(rc), C(lc))
-            .get_column(dc_diff.signals_schema)
-            .label(lc)
-            for lc, rc in zip(on, right_on, strict=False)  # type: ignore[arg-type]
-        }
+    projection: dict[str, sa.ColumnElement] = (
+        _deleted_key_projection(
+            schema,
+            dc_diff.signals_schema,
+            left_presence,
+            on,  # type: ignore[arg-type]
+            right_on,  # type: ignore[arg-type]
+            presence,
+            right_column,
+        )
+        if deleted
+        else {}
+    )
     if status_col:
         status = _status(branches, modified_cond, same, modified)
         projection[status_col] = sa.type_coerce(status, String()).label(status_col)

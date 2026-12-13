@@ -63,6 +63,7 @@ from datachain.lib.signal_schema import (
     SignalResolvingError,
     SignalResolvingTypeError,
     SignalSchema,
+    validate_signal_name,
 )
 from datachain.lib.udf import (
     Aggregator,
@@ -82,7 +83,6 @@ from datachain.lib.udf_signature import (
 from datachain.lib.utils import (
     DataChainColumnError,
     DataChainParamsError,
-    assert_unique_export_columns,
 )
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -350,21 +350,20 @@ class DataChain:
         """
         return DataChainSchema(self._effective_signals_schema)
 
-    def column(self, name: str) -> Column:
+    def column(self, name: str | Column) -> Column:
         """Returns Column instance with a type if name is found in current schema,
         otherwise raises an exception.
         """
         if (entry := self.signals_schema.resolve_node(name)) is not None:
             if (err := self.signals_schema.multiarm_root_error(name)) is not None:
                 raise err
-            col_name = ".".join(entry.path) if "." in name else name
-            return Column(col_name, python_to_sql(entry.type_))
+            return Column(".".join(entry.path), python_to_sql(entry.type_))
 
         raise ValueError(f"Column with name {name} not found in the schema")
 
     def c(self, column: str | Column) -> Column:
         """Returns Column instance attached to the current chain."""
-        c = self.column(column) if isinstance(column, str) else self.column(column.name)
+        c = self.column(column)
         c.table = self._query.table
         return c
 
@@ -1385,6 +1384,8 @@ class DataChain:
             ```
         """
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
+        if "sys" in udf_obj.output.values:
+            raise DataChainColumnError("sys", "reserved system signal name")
         udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
             udf_obj.output
         )
@@ -1564,6 +1565,8 @@ class DataChain:
             processed_partition_by = []
 
         udf_obj = self._udf_to_obj(Aggregator, func, params, output, signal_map)
+        if "sys" in udf_obj.output.values:
+            raise DataChainColumnError("sys", "reserved system signal name")
         return self._evolve(
             query=self._query.generate(
                 udf_obj.to_udf_wrapper(self._settings.batch_size),
@@ -1837,12 +1840,14 @@ class DataChain:
         partition_by = [
             root
             if isinstance(col, Column)
-            and (root := self.signals_schema.multiarm_union_root(col.name)) is not None
+            and (root := self.signals_schema.multiarm_union_root(col)) is not None
             else col
             for col in partition_by
         ]
 
         for col in partition_by:
+            if isinstance(col, Column):
+                col = self.signals_schema.resolve_column_name(col)
             if isinstance(col, str):
                 # a union is atomic: partition by the whole union, not one arm
                 union_root = self.signals_schema.multiarm_union_root(col)
@@ -1895,6 +1900,7 @@ class DataChain:
             )
 
         for col_name, func in kwargs.items():
+            validate_signal_name(col_name)
             if not isinstance(func, Func):
                 raise DataChainColumnError(
                     col_name,
@@ -2033,13 +2039,14 @@ class DataChain:
             schema = self.signals_schema
             for name, value in kwargs.items():
                 if isinstance(value, Column):
-                    # renaming existing column
+                    # renaming existing column or copying nested field
+                    src_db = schema.to_db_col(value)
                     signals = cast(
                         "list[Column]",
-                        schema.db_signals(name=value.name, as_columns=True),
+                        schema.db_signals(name=value, as_columns=True),
                     )
                     for signal in signals:
-                        mutated_name = signal.name.replace(value.name, name, 1)
+                        mutated_name = name + signal.name.removeprefix(src_db)
                         mutated[mutated_name] = signal
                 elif isinstance(value, Func):
                     # adding new signal
@@ -2164,8 +2171,7 @@ class DataChain:
     def to_records(self) -> list[dict[str, Any]]:
         """Convert every row to a dictionary."""
         eff = self._effective_signals_schema
-        headers, _ = eff.get_headers_with_length()
-        assert_unique_export_columns(headers, DEFAULT_DELIMITER)
+        eff.validate_physical_columns()
         column_names = cast("list[str]", eff.db_signals(include_sentinels=False))
         return [dict(zip(column_names, row, strict=False)) for row in self.results()]
 
@@ -2324,6 +2330,7 @@ class DataChain:
     ) -> "tuple[Self, dict[str, str]]":
         if on is None:
             raise DatasetMergeError(["None"], None, "'on' must be specified")
+        validate_signal_name(rname)
 
         on = _validate_merge_on(on, self)
         if not on:

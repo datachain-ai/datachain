@@ -96,17 +96,16 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
         for node in iter_expr_nodes(col):
             if (
                 isinstance(node, Column)
-                and (name := getattr(node, "name", None))
+                and (name := getattr(node, "signal_name", node.name))
                 and name not in seen
             ):
                 seen.add(name)
                 if _source_is_nullable(name, signals_schema):
                     return True
         return False
-    db_col = signals_schema.to_db_col(col)
-    if signals_schema.enclosing_type_tag(db_col) is not None:
+    if signals_schema.enclosing_type_tag(col) is not None:
         return True
-    _, is_optional = unwrap_optional(signals_schema.get_column_type(db_col))
+    _, is_optional = unwrap_optional(signals_schema.get_column_type(col))
     return is_optional
 
 
@@ -196,11 +195,11 @@ class Func(Function):  # noqa: PLW1641
     def _result_type_from_db_cols(
         self, signals_schema: "SignalSchema"
     ) -> "DataType | None":
-        if not self._db_cols:
+        if not self.cols:
             return None
 
-        col_type = infer_col_type(signals_schema, self._db_cols[0])
-        for col in self._db_cols[1:]:
+        col_type = infer_col_type(signals_schema, self.cols[0])
+        for col in self.cols[1:]:
             if infer_col_type(signals_schema, col) != col_type:
                 raise DataChainColumnError(
                     str(self),
@@ -384,7 +383,7 @@ class Func(Function):  # noqa: PLW1641
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
         return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self._db_cols
+            _source_is_nullable(c, signals_schema) for c in self.cols
         )
 
     def get_result_type(
@@ -432,8 +431,8 @@ class Func(Function):  # noqa: PLW1641
         if not signals_schema:
             return
 
-        for arg in self._db_cols:
-            if not isinstance(arg, str):
+        for arg in self.cols:
+            if not isinstance(arg, (str, Column)):
                 continue
             t_with_sub = signals_schema.get_column_type(arg, with_subtree=True)
             if ModelStore.is_pydantic(t_with_sub):
@@ -472,12 +471,23 @@ class Func(Function):  # noqa: PLW1641
         if isinstance(col, Func):
             return col.get_column(signals_schema, table=table)
 
+        if isinstance(col, Column):
+            enriched = (
+                signals_schema.enrich_expr_types(col)
+                if signals_schema is not None
+                else col
+            )
+            if isinstance(enriched, Column):
+                enriched = enriched._clone()
+                enriched.table = table
+            return enriched
+
         if isinstance(col, str) and not string_as_literal:
             if (
                 signals_schema is not None
                 and (resolved := signals_schema.resolve_arm_path(col)) is not None
             ):
-                col = ColumnMeta.to_db_name(resolved)
+                col = resolved
             column_sql_type = (
                 python_to_sql(signals_schema.get_column_type(col))
                 if signals_schema
@@ -485,7 +495,8 @@ class Func(Function):  # noqa: PLW1641
             )
             if inspect.isclass(column_sql_type):
                 column_sql_type = column_sql_type()
-            column = Column(col, column_sql_type)
+            db_col = signals_schema.to_db_col(col) if signals_schema else col
+            column = Column(db_col, column_sql_type)
             column.table = table
             return column
 
@@ -561,8 +572,7 @@ class Func(Function):  # noqa: PLW1641
             sql_type = SQLType.as_nullable(sql_type)
 
         cols = [
-            self._resolve_col(col, sql_type, signals_schema, table)
-            for col in self._db_cols
+            self._resolve_col(col, sql_type, signals_schema, table) for col in self.cols
         ]
 
         kwargs = {
@@ -595,8 +605,8 @@ class _TagAwareFunc(Func):
         label: str | None = None,
         table: "TableClause | None" = None,
     ) -> Column:
-        col = self._db_cols[0] if self._db_cols else None
-        if signals_schema is not None and isinstance(col, str):
+        col = self.cols[0] if self.cols else None
+        if signals_schema is not None and isinstance(col, (str, Column)):
             tag_path = signals_schema.type_tag_column(col)
             if tag_path is not None:
                 return self._tag_column(tag_path, label, table)
@@ -636,7 +646,7 @@ class CastFunc(Func):
         self._validate_sql_func_columns(signals_schema)
 
         sql_type = self.args[0]
-        source_col = self._db_cols[0]
+        source_col = self.cols[0]
         value = self._resolve_col(
             source_col,
             sql_type,
@@ -676,10 +686,8 @@ def infer_col_type(
             str(col),
             "A dataset context is required to infer column type",
         )
-    elif isinstance(col, str):
+    elif isinstance(col, (str, Column)):
         result_type = signals_schema.get_column_type(col)
-    elif isinstance(col, Column):
-        result_type = signals_schema.get_column_type(col.name)
     elif isinstance(col, ColumnElement):
         result_type = sql_to_python(signals_schema.enrich_expr_types(col))
     else:

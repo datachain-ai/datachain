@@ -66,7 +66,6 @@ from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
-    merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.progress import (
@@ -75,7 +74,7 @@ from datachain.progress import (
     tqdm,
 )
 from datachain.project import Project
-from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr, iter_expr_nodes
+from datachain.query.schema import C, ColumnExpr, iter_expr_nodes
 from datachain.query.session import Session
 from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
@@ -1739,18 +1738,6 @@ class UDFSignal(UDFStep):
                 + ", ".join(sorted(overlap))
             )
 
-        def _root(name: str) -> str:
-            return name.split(DEFAULT_DELIMITER, 1)[0]
-
-        existing_roots = {_root(name) for name in original_names}
-        new_roots = {_root(name) for name in new_names}
-        root_conflicts = existing_roots & new_roots
-        if root_conflicts:
-            raise ValueError(
-                "Signals already exist in the previous steps: "
-                + ", ".join(sorted(root_conflicts))
-            )
-
         def q(*columns):
             cols1 = []
             cols2 = []
@@ -2329,18 +2316,17 @@ class SQLJoin(Step):
     def _map_right_columns(
         self, left_columns: list[ColumnElement], right_columns: list[ColumnElement]
     ) -> list[ColumnElement]:
-        if self.right_renames is None:
-            paths = [c.name.partition(DEFAULT_DELIMITER) for c in right_columns]
-            roots = merge_root_mapping(
-                (c.name.partition(DEFAULT_DELIMITER)[0] for c in left_columns),
-                (root for root, _, _ in paths),
+        from datachain.query.schema import remap_right_column_names
+
+        renames = (
+            remap_right_column_names(
+                [c.name for c in left_columns],
+                [c.name for c in right_columns],
                 self.rname,
             )
-            renames = {
-                root + sep + tail: roots[root] + sep + tail for root, sep, tail in paths
-            }
-        else:
-            renames = dict(self.right_renames)
+            if self.right_renames is None
+            else dict(self.right_renames)
+        )
 
         mapped = []
         for col in right_columns:
