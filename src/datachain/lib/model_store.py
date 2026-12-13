@@ -19,6 +19,8 @@ BUILTIN_MODELS = {
     "Image": "datachain.lib.file",
     "ImageFile": "datachain.lib.file",
     "Laion": "datachain.lib.webdataset_laion",
+    "LeRobotFrames": "datachain.lib.lerobot",
+    "LeRobotSource": "datachain.lib.lerobot",
     "ListingInfo": "datachain.lib.listing_info",
     "McapFile": "datachain.lib.mcap",
     "McapMessage": "datachain.lib.mcap",

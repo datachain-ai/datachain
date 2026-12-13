@@ -64,6 +64,17 @@ def _make_dataset(root, video_path=VIDEO_PATH):
         f"videos/{WRIST}/to_timestamp": [0.5, 0.8, 0.4],
         "stats/action/mean": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
     }
+    data = root / "data/chunk-000/file-000.parquet"
+    data.parent.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "index": list(range(12)),
+                "episode_index": [0] * 5 + [1] * 3 + [2] * 4,
+            }
+        ),
+        data,
+    )
     # Two shards, the second with its columns in reverse order.
     table = pa.table(episodes)
     shards = root / "meta" / "episodes" / "chunk-000"
@@ -101,6 +112,11 @@ def test_read_lerobot_episode_metadata(lerobot_dataset, test_session):
     chain = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
 
     assert set(chain.schema) == {
+        "uid",
+        "source",
+        "task",
+        "frames",
+        "issues",
         "episode_index",
         "tasks",
         "length",
@@ -168,7 +184,9 @@ def test_read_lerobot_skips_episodes_with_missing_videos(
     ).unlink()
 
     with caplog.at_level(logging.WARNING, logger="datachain"):
-        chain = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
+        chain = dc.read_lerobot(
+            lerobot_dataset.as_uri(), session=test_session, missing="skip"
+        )
 
     assert sorted(chain.to_values("episode_index")) == [0, 1]
     assert "Skipped 1 of 3 episodes" in caplog.text
@@ -223,7 +241,9 @@ def test_read_lerobot_keeps_schema_when_all_videos_missing(
     for video in (lerobot_dataset / "videos").rglob("*.mp4"):
         video.unlink()
 
-    chain = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
+    chain = dc.read_lerobot(
+        lerobot_dataset.as_uri(), session=test_session, missing="skip"
+    )
 
     assert chain.count() == 0
     assert chain.schema["episode_index"] == int | None
