@@ -50,17 +50,39 @@ class _SamplePayload(dc.DataModel):
     [
         ("anthropic", "sk-ant-" + "x" * 20),
         ("openai", "sk-" + "x" * 20),
+        ("openai", "sk-proj-" + "aB1cD2eF3gH4iJ5kL6mN7oP8"),
+        ("xai", "xai-" + "aB1c" * 20),
+        ("groq", "gsk_" + "aB1c" * 13),
+        ("perplexity", "pplx-" + "aB1c" * 12),
+        ("replicate", "r8_" + "aB1c" * 10),
+        ("pinecone", "pcsk_" + "aB1c_dE2f-" * 6),
         ("aws", "AKIA" + "A" * 16),
+        ("aws", "ABSK" + "AbCdEf0123+/" * 10 + "=="),
         ("aws_sts", "IQoJb3JpZ2luX2Vj" + "A" * 60),
         ("azure", "AccountKey=" + "A" * 44),
         ("azure", "?sv=2026-02-06&sr=b&sig=" + "AbCdEf0123456789%2F%3D" * 2),
         ("presigned_url", "X-Amz-Signature=" + "a1b2c3d4" * 8),
         ("presigned_url", "X-Goog-Signature=" + "deadbeef" * 8),
+        ("supabase", "sbp_" + "0123456789abcdef" * 2 + "01234567"),
+        ("supabase", "sb_secret_" + "aB1cD2eF" * 4),
+        ("vercel", "vcp_" + "aB1c" * 8),
+        ("vercel", "vck_" + "aB1c" * 8),
+        ("cloudflare", "cfut_" + "aB1c_-" * 7),
+        ("cloudflare", "cfat_" + "aB1c" * 10),
+        ("digitalocean", "dop_v1_" + "0123456789abcdef" * 4),
+        ("docker", "dckr_pat_" + "aB1c_-" * 5),
         ("github", "github_pat_" + "x" * 25),
         ("github", "ghp_" + "x" * 25),
         ("gitlab", "glpat-" + "aB1cD2eF3gH4iJ5kL6mN"),
+        ("gitlab", "glpat-" + "aB1cD2eF3gH4iJ5kL6mN" + ".01.170a2b3c4d"),
+        ("gitlab", "glrt-" + "aB1cD2eF3gH4iJ5kL6mN"),
+        ("gitlab", "gloas-" + "aB1cD2eF3gH4iJ5kL6mN"),
         ("huggingface", "hf_" + "s" * 34),
         ("slack", "xoxb-1234567890-abcdefgh"),
+        ("slack", "xapp-1-A0123456789-1234567890123-" + "a1b2c3d4" * 4),
+        ("slack", "xoxe.xoxb-1-abcdefgh1234"),
+        ("slack", "xoxc-1234567890-abcdefgh"),
+        ("slack", "xoxd-AbCdEf0123456789%2F%2B%3D"),
         ("slack", "hooks.slack.com/services/T01234567/B01234567/abcdefghijklmnop1234"),
         ("google", "AIza" + "s" * 35),
         ("google", "GOCSPX-" + "aB1cD2eF3gH4iJ5kL6mN7oP8"),
@@ -68,6 +90,13 @@ class _SamplePayload(dc.DataModel):
         ("stripe", "sk_live_" + "s" * 24),
         ("stripe", "rk_live_" + "s" * 24),
         ("stripe", "whsec_" + "s" * 24),
+        ("sendgrid", "SG." + "aB1c" * 5 + "de." + "xY9z" * 10 + "123"),
+        ("databricks", "dapi" + "0123456789abcdef" * 2),
+        ("databricks", "dapi" + "0123456789abcdef" * 2 + "-2"),
+        ("linear", "lin_api_" + "aB1c" * 10),
+        ("notion", "ntn_" + "aB1c" * 12),
+        ("sentry", "sntryu_" + "0123456789abcdef" * 4),
+        ("sentry", "sntrys_eyJpYXQiOjE3MDAwMDAwMDB9_" + "xY9z" * 10 + "123"),
         ("wandb", "wandb_v1_" + "aB1cD2eF3g" * 4),
         ("modal", "ak-8IoAbCdEfGhIjKlMnOpQrS"),
         ("langsmith", "lsv2_pt_" + "a" * 32 + "_" + "b" * 10),
@@ -85,6 +114,7 @@ class _SamplePayload(dc.DataModel):
         ("pgp", _SAMPLE_PGP),
         ("http_auth", "Authorization: Bearer " + "x" * 25),
         ("http_auth", "Authorization: Basic dXNlcjpwYXNzd29yZA=="),
+        ("http_auth", "Authorization: Bot MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.abcdef1234"),
         ("http_auth", "Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA=="),
         ("http_auth", "HTTP_AUTHORIZATION: Bearer " + "x" * 25),
         (
@@ -136,6 +166,24 @@ def test_secret_rules(rule, token) -> None:
         "api_key = OPENAI_API_KEY",
         "token = my_token_variable_name",
         "pip install sk-learn-contrib",
+        "sk-learn-hyperparameter-grid",
+        "sk-cluster-node-controller",
+        "sb_publishable_" + "aB1c" * 10,
+        "xai-" + "aB1c" * 8,
+        "gsk_" + "aB1c" * 5,
+        "dop_v1_" + "0123456789abcdef" * 2,
+        "dop_v1_" + "0123456789abcdef" * 4 + "0",
+        "dop_v1_" + "0123456789abcdef" * 4 + "XYZ",
+        "sbp_" + "0123456789abcdef" * 2 + "012345678",
+        "SG." + "aB1c" * 5 + "de." + "xY9z" * 4,
+        "lin_api_" + "aB1c" * 10 + "Z",
+        "dapi" + "0123456789abcdef" * 2 + "a",
+        "dapi" + "0123456789abcdef" * 2 + "-22",
+        "dapi" + "0123456789abcdef" * 2 + "zzz",
+        "sntryu_" + "0123456789abcdef" * 4 + "0",
+        "ABSK" + "AbCdEf0123+/" * 4,
+        "GTK_MODULES=xapp-gtk3-module",
+        "# Authorization: Bot permissions",
         '"tokenizer": "meta-llama/Llama-3-8B"',
         '"max_tokens": "unlimited-mode"',
         'token_type_ids: "000000000000"',
@@ -172,6 +220,35 @@ def test_secret_rules(rule, token) -> None:
 )
 def test_secret_false_positives_rejected(text: str) -> None:
     assert checks.secrets("x").evaluate(text).passed is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "secret_api_key=AbCd1234EfGh5678",
+        "private-key=AbCd1234EfGh5678 access_key=XyZ9876543210AbC",
+        'PASSWORD="MyRealPass123456" PASSWD="OtherPass123456" TOKEN="TokVal1234567890"',
+        (
+            r'{"a": "\"api_key\": \"AbCd1234EfGh5678\"", '
+            r'"b": "\nprivate_key=\"XyZ9876543210AbC\""}'
+        ),
+        (
+            "APIKEY=AbCd1234EfGh5678 privatekey=XyZ9876543210AbC "
+            "ACCESSKEY=MnOp1234QrSt5678"
+        ),
+        "key=AbCd1234EfGh5678 api\nkey=AbCd1234EfGh5678 secret token passw",
+        "secret_token_passw_api_key=AbCd1234EfGh5678 secret=short",
+        "prefix \u0130 secret=AbCd1234EfGh5678 and API_KEY=XyZ9876543210AbC",
+    ],
+)
+def test_iter_generic_matches_parity(text: str) -> None:
+    pat = security._RULES["generic"]
+    expected = [(m.start(), m.end()) for m in pat.finditer(text)]
+    actual = [
+        (m.start(), m.end())
+        for m in security._iter_generic_matches(text, text.lower(), pat)
+    ]
+    assert actual == expected
 
 
 def test_model_file_and_missing_input(tmp_path: Path) -> None:
@@ -722,3 +799,57 @@ def test_file_close_error_returns_check_error(
         [],
         "read_error: OSError",
     )
+
+
+def test_gitlab_boundaries_allow_and_anchored_matcher_parity() -> None:
+    from datachain.checks import security as sec
+
+    # GitLab sentence punctuation, allowlisting, and linear-time behavior.
+    tok = "glpat-" + "aB1cD2eF3gH4iJ5kL6mN"
+    routable = f"{tok}.01.170a2b3c4d"
+    assert checks.secrets("t").evaluate(f"My token is {tok}.").rules == ["gitlab"]
+    assert checks.secrets("t", allow=[tok]).evaluate(f"Use {tok}...").passed is True
+    assert checks.secrets("t", allow=[tok]).evaluate(f"see {tok}.txt").passed is True
+    assert (
+        checks.secrets("t", allow=[routable]).evaluate(f"Found {routable}.").passed
+        is True
+    )
+    assert checks.secrets("t").evaluate("glpat-" * 4000 + ".").passed is True
+
+    # URL-encoded xoxd allowlisted in wrapped contexts; scheme name never allowlisted.
+    xoxd = "xoxd-AbCdEf0123456789%2F%2B%3D"
+    assert checks.secrets("t", allow=[xoxd]).evaluate(f'api_key="{xoxd}"').passed
+    assert (
+        checks.secrets("t", allow=[xoxd]).evaluate(f"Authorization: Bot {xoxd}").passed
+    )
+    assert (
+        checks.secrets("t", allow=["Bearer"])
+        .evaluate("Authorization: Bearer " + "x" * 24)
+        .passed
+        is False
+    )
+
+    # _iter_anchored_matches parity across all prefix-anchored rules + azure.
+    sample = "\n".join(
+        [
+            "AKIAKIA1234567890ABCDEF",
+            "xoxoxb-1234567890-abcdefgh",
+            "ghghp_" + "a" * 24,
+            "AccountKey=" + "A" * 44 + " ?sv=2025-01-01&sig=" + "B" * 24,
+            "Authorization: Bearer " + "z" * 20,
+            "AeyJaaa.bbb.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.sig",
+            "\u0130 Authorization: Bot MTIzNDU2Nzg5.GhIj.abcdef1234",
+        ]
+    )
+    lower = sample.lower()
+    for rule in (*sec._PREFIX_ANCHORED_RULES, "azure"):
+        pat = sec._RULES[rule]
+        ci, needles = sec._RULE_PREFILTERS[rule]
+        anchors = sec._AZURE_ANCHORS if rule == "azure" else needles
+        hay = lower if ci else sample
+        expected = [(m.start(), m.end()) for m in pat.finditer(sample)]
+        actual = [
+            (m.start(), m.end())
+            for m in sec._iter_anchored_matches(sample, hay, anchors, pat)
+        ]
+        assert actual == expected, f"parity mismatch for {rule}"

@@ -882,6 +882,19 @@ scored = (
 errors = scored.filter(dc.C("grade.status") == "error")
 ```
 
+For storage files, pass `"file"` directly to `dc.checks.secrets("file")` / `dc.checks.canary("file")` (streams files and redacts matches; set `.settings(prefetch=0)` to isolate read errors instead of failing during download), `.save(...)` the result, then filter `dc.C("leak.passed") == False` and `dc.C("leak.error").isnot(None)`:
+
+```python
+scanned = (
+    dc.read_storage("s3://bucket/logs/")
+    .settings(prefetch=0)
+    .map(leak=dc.checks.secrets("file"))
+    .save("scanned_logs")
+)
+flagged = scanned.filter(dc.C("leak.passed") == False)
+read_errors = scanned.filter(dc.C("leak.error").isnot(None))
+```
+
 **Metadata analytics (no Python needed):**
 
 ```python
