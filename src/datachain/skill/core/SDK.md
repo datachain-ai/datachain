@@ -862,9 +862,8 @@ def analyze(file: dc.File, client) -> Analysis:
 Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, returning `Check(passed, rules, details, error)`), filter out flagged rows, then run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`), and use `dc.llm.*` for general generation or structured extraction.
 
 ```python
-checked = (
-    dc.read_values(question=["2+2?"], answer=["4"])
-    .map(leak=dc.checks.secrets("answer"))
+checked = dc.read_values(question=["2+2?"], answer=["4"]).map(
+    leak=dc.checks.secrets("answer")
 )
 scored = (
     checked.filter(dc.C("leak.passed"))
