@@ -1,12 +1,12 @@
 # Checks
 
-LLM calls are slow and pricey. Many everyday checks—leaked secrets or benchmark
-canaries—don't need a model at all.
+`datachain.checks` catches everyday data issues—like leaked secrets and
+benchmark canaries—fast, in parallel, and without an LLM.
 
-`datachain.checks` runs fast, rule-based checks in parallel with zero tokens,
-and filtering saved results runs at database speed across millions of rows. Run
-a cheap check first to drop bad rows before calling an LLM, or combine checks
-with [`datachain.evals`](evals.md) and [`datachain.llm`](llm.md).
+Checking every row with a model is slow and expensive. Run zero-token checks
+first, filter millions of saved rows at database speed, and save LLM calls
+for rows that actually need judgment in [`datachain.evals`](evals.md) or
+[`datachain.llm`](llm.md).
 
 Pass a check to `.map()` to get a `Check` column (`passed`, `rules`, `details`,
 `error`).
