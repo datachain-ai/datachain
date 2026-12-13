@@ -22,6 +22,7 @@ from datachain.lib.udf import BindContext
 from datachain.lib.utils import DataChainParamsError
 from datachain.llm import engine
 from datachain.llm.spec import LLMConfigError
+from datachain.llm.types import Usage
 from tests.llm_fakes import FakeLiteLLM
 from tests.utils import reset_session_job_state
 
@@ -211,6 +212,8 @@ def test_judge_llm_resolution_and_validation(fake_llm, test_session):
         evals.judge("text", "Is it good?", type="audio")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="on_error"):
         evals.judge("text", "ok?", llm="openai/gpt-4o-mini", on_error="null")
+    with pytest.raises(ValueError, match=r"llm\.usage"):
+        evals.judge("text", "ok?", include_usage=True)
     with pytest.raises(LLMConfigError, match="no model configured"):
         _run_judge(test_session, ["a"], spec=spec)
     with pytest.raises(LLMConfigError, match="no model configured"):
@@ -288,6 +291,7 @@ def test_judge_identity_determinism_and_secret_stripping():
 
 
 def test_judge_pass_fail_score_none_and_error_isolation(fake_llm, test_session):
+    fake_llm.response_model = "google/gemini-2.5-flash"
     fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
         {"passed": True, "rationale": "looks safe"}
     )
@@ -299,19 +303,23 @@ def test_judge_pass_fail_score_none_and_error_isolation(fake_llm, test_session):
         context="task",
     )
     assert spec.output_count == 1
-    ok, missing = (
+    rows = list(
         dc.read_values(
             text=["arm placed cube cleanly", None],
             task=["pick_cube", "pick_cube"],
             output={"text": str | None, "task": str},
             session=test_session,
         )
-        .map(grade=spec)
-        .to_values("grade")
+        .map(grade=spec, usage=dc.llm.usage())
+        .to_iter("grade", "usage")
     )
     assert len(fake_llm.calls) == 1
+    (ok, ok_usage), (missing, missing_usage) = rows
     assert ok == Score(value=1.0, status="ok", reason="looks safe")
+    assert ok_usage.input_tokens > 0 and ok_usage.output_tokens > 0
+    assert ok_usage.model == "google/gemini-2.5-flash"
     assert missing == Score(value=None, status="error", reason="missing_input")
+    assert missing_usage == Usage()
 
     # Non-UTF-8 bytes serialization error is isolated in Score(status="error").
     b_score = _run_judge(
@@ -350,11 +358,26 @@ def test_judge_pass_fail_score_none_and_error_isolation(fake_llm, test_session):
     )
 
     fake_llm.fatal_status = None
+    fake_llm.response_model = "openai/primary"
     fake_llm.invalid_json_attempts = 1
-    parse_err = _run_judge(test_session, ["hello"], prompt="ok?", llm="openai/primary")[
-        0
-    ]
+    (parse_err, parse_usage) = next(
+        iter(
+            dc.read_values(text=["hello"], session=test_session)
+            .map(
+                grade=evals.judge(
+                    "text",
+                    "ok?",
+                    llm="openai/primary",
+                    fallback="openai/fallback-model",
+                ),
+                usage=dc.llm.usage("grade"),
+            )
+            .to_iter("grade", "usage")
+        )
+    )
     assert parse_err.status == "error" and parse_err.value is None
+    assert parse_usage.input_tokens > 0
+    assert parse_usage.model == "openai/primary"
 
 
 def test_judge_truncation_and_unified_budget(fake_llm, test_session):
@@ -1184,3 +1207,25 @@ def test_judge_verdict_json_schema_and_system_prompt_separation(
     ):
         with pytest.raises(ValueError):
             evals.judge(**bad_args)  # type: ignore[arg-type]
+
+
+def test_judge_rejects_include_usage_via_settings_llm_params(fake_llm, test_session):
+    chain = dc.read_values(text=["hello"], session=test_session)
+    with pytest.raises(ValueError, match=r"llm\.usage\(\)"):
+        chain.settings(llm="fake/m", llm_params={"include_usage": True}).map(
+            grade=evals.judge("text", "ok?")
+        )
+
+    with pytest.raises(ValueError, match=r"llm\.usage\(\)"):
+        chain.settings(llm="fake/m", llm_params=lambda: {"include_usage": True}).map(
+            grade=evals.judge("text", "ok?")
+        ).to_values("grade")
+    assert fake_llm.calls == []
+
+    # Shared engine settings like num_retries remain allowed on .settings(llm_params=).
+    ok = (
+        chain.settings(llm="fake/m", llm_params={"num_retries": 2})
+        .map(grade=evals.judge("text", "ok?"))
+        .to_values("grade")[0]
+    )
+    assert ok.status == "ok"

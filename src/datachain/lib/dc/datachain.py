@@ -1630,14 +1630,23 @@ class DataChain:
                         "with output={...} to name all columns"
                     )
 
+        target_cls = BatchMapper if batch is not None else Mapper
+        shared: dict[str, Any] = {}
         bound_columns: dict[str, list[str]] = {}
+        bound_signal_map: dict[str, Callable | UDFBase] = {}
         for k, v in signal_map.items():
             if isinstance(v, BoundSpec):
-                bound_columns[k] = v.input_columns()
-        bound_signal_map: dict[str, Callable | UDFBase] = {
-            k: self._bind_udf_settings(v, BatchMapper if batch is not None else Mapper)
-            for k, v in signal_map.items()
-        }
+                ctx = BindContext(
+                    settings=self._settings,
+                    target=target_cls,
+                    output_name=k,
+                    siblings=signal_map,
+                    shared=shared,
+                )
+                bound_signal_map[k] = v.bind(ctx)
+                bound_columns[k] = v.bind_columns(ctx)
+            else:
+                bound_signal_map[k] = self._bind_udf_settings(v, target_cls)
         multi_mapper = _MultiSignalMapper(
             bound_signal_map, bound_columns=bound_columns, batched=batch is not None
         )

@@ -68,6 +68,9 @@ class BindContext:
 
     settings: "Settings"
     target: Any = None  # the verb's UDF class (Mapper/Generator/Aggregator)
+    output_name: str | None = None
+    siblings: Mapping[str, Any] | None = None
+    shared: dict[str, Any] | None = None
 
 
 class BoundSpec(ABC):
@@ -83,6 +86,9 @@ class BoundSpec(ABC):
     def input_columns(self) -> list[str]:
         """Return the chain columns this spec reads, in the order the bound
         callable expects them. Must be stable across ``bind()``."""
+
+    def bind_columns(self, ctx: BindContext) -> list[str]:
+        return self.input_columns()
 
     @property
     @abstractmethod

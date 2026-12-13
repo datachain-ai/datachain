@@ -9,7 +9,9 @@ checks against ground-truth labels.
 
 Pass `evals.judge()` to `.map()` to get a `Score` column (`value`, `status`,
 `reason`), and `evals.pair_by()` to turn grouped scored candidates into
-high/low preference pairs.
+high/low preference pairs. Add `usage=llm.usage()` in the same `.map()` to
+record per-row token counts, model, and cost (see
+[`datachain.llm`](llm.md#token-usage)).
 
 ```python
 import datachain as dc
