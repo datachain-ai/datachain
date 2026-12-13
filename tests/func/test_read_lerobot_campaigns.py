@@ -564,3 +564,113 @@ def test_read_lerobot_parent_dir_dedup_and_validation_errors(tmp_dir, test_sessi
     ):
         with pytest.raises(ValueError, match="Glob and brace patterns"):
             dc.read_lerobot(pattern, session=test_session)
+
+
+def test_lerobot_frames_corrupt_and_truncated_data_files(tmp_dir, test_session):
+    no_ids_pq = tmp_dir / "no_ids.parquet"
+    pq.write_table(pa.table({"action": [1.0, 2.0]}), no_ids_pq)
+    no_ids_file = dc.read_storage(no_ids_pq, session=test_session).to_values("file")[0]
+    with pytest.raises(ValueError, match="No frame identifiers to verify"):
+        dc.LeRobotFrames(
+            file=no_ids_file, start=0, end=2, dataset_from_index=0, episode_index=0
+        ).to_arrow()
+
+    # Inferred bounds past EOF still recover via identifier filter fallback.
+    shifted_pq = tmp_dir / "shifted.parquet"
+    pq.write_table(
+        pa.table({"index": [10, 11], "episode_index": [2, 2], "val": [1, 2]}),
+        shifted_pq,
+    )
+    shifted_file = dc.read_storage(shifted_pq, session=test_session).to_values("file")[
+        0
+    ]
+    tbl = dc.LeRobotFrames(
+        file=shifted_file, start=5, end=7, dataset_from_index=10, episode_index=2
+    ).to_arrow(columns=["val"])
+    assert tbl["val"].to_pylist() == [1, 2]
+
+    # Out-of-order indices within the range fail identifier verification.
+    unordered_pq = tmp_dir / "unordered.parquet"
+    pq.write_table(
+        pa.table({"index": [1, 0], "episode_index": [0, 0]}),
+        unordered_pq,
+    )
+    unordered_file = dc.read_storage(unordered_pq, session=test_session).to_values(
+        "file"
+    )[0]
+    with pytest.raises(ValueError, match="Frame identifiers do not match"):
+        dc.LeRobotFrames(
+            file=unordered_file, start=0, end=2, dataset_from_index=0, episode_index=0
+        ).to_arrow()
+
+    # Truncated data file with fewer matching frames than expected fails cleanly.
+    short_pq = tmp_dir / "short.parquet"
+    pq.write_table(
+        pa.table({"index": [0, 1], "episode_index": [0, 0]}),
+        short_pq,
+    )
+    short_file = dc.read_storage(short_pq, session=test_session).to_values("file")[0]
+    with pytest.raises(ValueError, match=r"Expected 3 frames.*read 2"):
+        dc.LeRobotFrames(
+            file=short_file, start=0, end=3, dataset_from_index=0, episode_index=0
+        ).to_arrow()
+
+
+def test_read_lerobot_container_metadata_and_incomplete_info(tmp_dir, test_session):
+    camp = _make_campaign(
+        tmp_dir / "containers",
+        cameras=[TOP],
+        lengths=[2],
+        extra_cols={
+            "vec": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2)),
+            "big_list": pa.array([[10, 20]], type=pa.large_list(pa.int64())),
+            "date_map": pa.array(
+                [[("a", dt.date(2026, 1, 2))]],
+                type=pa.map_(pa.string(), pa.date32()),
+            ),
+            "tags": pa.array(
+                [[{"k": "v1"}, {"k": "v2"}]],
+                type=pa.list_(pa.struct([pa.field("k", pa.string())])),
+            ),
+        },
+    )
+    row = dc.read_lerobot(camp, session=test_session).to_list(
+        "vec", "big_list", "date_map", "tags"
+    )[0]
+    assert row[0] == [1.0, 2.0]
+    assert row[1] == [10, 20]
+    assert row[2]["a"] == "2026-01-02T00:00:00Z"
+    assert [t.k for t in row[3]] == ["v1", "v2"]
+
+    # Missing data_path / video_path in meta/info.json reported as issues under keep.
+    no_paths = _make_campaign(tmp_dir / "no_paths", cameras=[TOP], lengths=[2])
+    info_path = no_paths / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    del info["data_path"]
+    del info["video_path"]
+    info_path.write_text(json.dumps(info))
+    (issues,) = dc.read_lerobot(
+        no_paths, session=test_session, missing="keep"
+    ).to_values("issues")
+    assert any("missing data_path" in i for i in issues)
+    assert any("missing video_path" in i for i in issues)
+
+    # Null data/chunk_index reported as missing shard coordinates.
+    null_dc = _make_campaign(tmp_dir / "null_dc", cameras=[TOP], lengths=[2])
+    shard = null_dc / "meta/episodes/chunk-000/file-000.parquet"
+    tbl = pq.read_table(shard)
+    tbl = tbl.set_column(
+        tbl.schema.get_field_index("data/chunk_index"),
+        "data/chunk_index",
+        pa.array([None], type=pa.int64()),
+    )
+    pq.write_table(tbl, shard)
+    (dc_issues,) = dc.read_lerobot(
+        null_dc, session=test_session, missing="keep"
+    ).to_values("issues")
+    assert any("missing shard coordinates" in i for i in dc_issues)
+
+    # Campaign with no meta/episodes/*.parquet files raises ValueError.
+    shard.unlink()
+    with pytest.raises(ValueError, match=r"No meta/episodes/ parquet files"):
+        dc.read_lerobot(null_dc, session=test_session, update=True)
