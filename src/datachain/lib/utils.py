@@ -291,9 +291,6 @@ def type_to_str(  # noqa: C901, PLR0911, PLR0912
             register_pydantic=register_pydantic,
         )
     if origin in (Literal, LiteralEx) or type_ in (Literal, LiteralEx):
-        args = get_args(type_)
-        if args and all(isinstance(a, str) for a in args):
-            return "str"
         return "Literal"
     if Any in (origin, type_):
         return "Any"

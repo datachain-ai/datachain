@@ -63,6 +63,7 @@ from datachain.lib.convert.unflatten import (
     unflatten_to_json_pos,
 )
 from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
     TYPE_TAG_FIELD,
     DataModel,
     DataType,
@@ -462,6 +463,9 @@ class SignalSchema:
     def _serialize_type(fr: Any, custom_types: dict[str, Any]) -> str:
         """Serialize a given type to a string, including automatic ModelStore
         registration, and save this type and subtypes to custom_types as well."""
+        inner, is_opt = unwrap_optional(fr)
+        if is_nullable_scalar(inner) and inner not in NULLABLE_SCALARS:
+            return "Optional[str]" if is_opt else "str"
         subtypes: list[Any] = []
         type_name = SignalSchema._type_to_str(fr, subtypes)
         # Iterate over all subtypes (includes the input type).
