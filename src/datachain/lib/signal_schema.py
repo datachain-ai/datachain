@@ -1786,6 +1786,68 @@ class SignalSchema:
         info = self._index.added_files.get(db_col)
         return info is not None and info.field == field
 
+    @staticmethod
+    def _is_file_type(typ: DataType) -> bool:
+        inner, _ = unwrap_optional(typ)
+        model = ModelStore.to_pydantic(inner)
+        return model is not None and issubclass(model, File)
+
+    @classmethod
+    def _suggest_file_paths(cls, prefix: str, typ: DataType) -> list[str]:
+        if cls._is_file_type(typ):
+            return [prefix]
+        if (layout := union_layout(typ)) is not None and layout.use_slots:
+            if any(cls._is_file_type(arm) for arm in layout.arms):
+                return [prefix]
+            out: list[str] = []
+            for arm in layout.arms:
+                out.extend(
+                    cls._suggest_file_paths(f"{prefix}.{arm_selector(arm)}", arm)
+                )
+            return out
+        inner, _ = unwrap_optional(typ)
+        if (model := ModelStore.to_pydantic(inner)) is not None:
+            out = []
+            for fname, finfo in model.model_fields.items():
+                if finfo.annotation is not None:
+                    out.extend(
+                        cls._suggest_file_paths(f"{prefix}.{fname}", finfo.annotation)
+                    )
+            return out
+        return []
+
+    def file_export_targets(
+        self, signal: str
+    ) -> list[tuple[str, tuple[tuple[str, str | None], ...]]]:
+        """Return ``[(arm_signal_path, presences), ...]`` for every ``File`` arm of
+        ``signal``. Raises ``SignalResolvingError`` if missing, or
+        ``DataChainParamsError`` (suggesting nested file subpaths) otherwise."""
+        entry = self.resolve_node(signal)
+        if entry is None:
+            raise SignalResolvingError([signal], "is not found")
+        signal_path = ".".join(entry.path)
+        if self._is_file_type(entry.type_):
+            return [(signal_path, entry.presences)]
+        if (layout := union_layout(entry.type_)) is not None and layout.use_slots:
+            assert entry.own_tag is not None
+            targets = [
+                (
+                    f"{signal_path}.{arm_selector(arm)}",
+                    (*entry.presences, (entry.own_tag, arm_selector(arm))),
+                )
+                for arm in layout.arms
+                if self._is_file_type(arm)
+            ]
+            if targets:
+                return targets
+        suggestions = self._suggest_file_paths(signal_path, entry.type_)
+        if suggestions:
+            hint = ", ".join(f"'{s}'" for s in sorted(set(suggestions)))
+            raise DataChainParamsError(
+                f"Signal '{signal}' is not a file; did you mean {hint}?"
+            )
+        raise DataChainParamsError(f"Signal '{signal}' is not a file")
+
     def inherited_file_columns(self, field: str) -> set[str]:
         """DB column names of all inherited ``File`` fields named ``field``."""
         return {

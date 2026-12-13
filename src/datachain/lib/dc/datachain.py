@@ -3523,7 +3523,7 @@ class DataChain:
     def to_storage(
         self,
         output: str | os.PathLike[str],
-        signal: str = "file",
+        signal: str | Column = "file",
         placement: FileExportPlacement = "fullpath",
         link_type: Literal["copy", "symlink"] = "copy",
         num_threads: int | None = EXPORT_FILES_MAX_THREADS,
@@ -3567,10 +3567,12 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
+        signal_name = self._signal_names((signal,), "to_storage()")[0]
+
         chain = self.persist()
         count = chain.count()
 
-        _preflight_to_storage(chain, signal, output, placement)
+        _preflight_to_storage(chain, signal_name, output, placement)
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
@@ -3591,7 +3593,7 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(chain.to_iter(signal)) as rows_iter:
+        with closing(chain.to_iter(signal_name)) as rows_iter:
             file_exporter.run(
                 (rows[0] for rows in rows_iter),
                 progress_bar,
@@ -3902,11 +3904,37 @@ class DataChain:
         return self.to_iter()
 
 
-def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
-    try:
-        return schema.to_db_col(f"{signal}.{field}")
-    except SignalResolvingError:
+def _arm_field_expr(
+    subq: Any,
+    schema: SignalSchema,
+    targets: Sequence[tuple[str, tuple[tuple[str, str | None], ...]]],
+    field: str,
+    *,
+    only_inherited: bool = False,
+) -> Any:
+    branches = []
+    for arm_path, presences in targets:
+        entry = schema.resolve_node(f"{arm_path}.{field}")
+        if entry is None or entry.db_name not in subq.c:
+            continue
+        if only_inherited and not schema.has_inherited_file_field(entry.db_name, field):
+            continue
+        cond = (
+            sqlalchemy.and_(
+                *[
+                    subq.c[tag].isnot(None) if v is None else subq.c[tag] == v
+                    for tag, v in presences
+                ]
+            )
+            if presences
+            else sqlalchemy.true()
+        )
+        branches.append((cond, subq.c[entry.db_name]))
+    if not branches:
         return None
+    if len(targets) == 1 and not targets[0][1]:
+        return branches[0][1]
+    return sqlalchemy.case(*branches)
 
 
 def _preflight_to_storage(
@@ -3915,40 +3943,50 @@ def _preflight_to_storage(
     output: str | os.PathLike[str],
     placement: FileExportPlacement,
 ) -> None:
-    if placement == "filename":
-        filename_path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-        named = chain._query.filter(C(filename_path_col).isnot(None))
-        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
-            raise ValueError("Files with the same name found")
-
     schema = chain.signals_schema
-    source_col = _resolve_file_db_col(schema, signal, "source")
-    path_col = _resolve_file_db_col(schema, signal, "path")
-    deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
-    has_inherited_deleted = bool(
-        deleted_col and schema.has_inherited_file_field(deleted_col, "is_deleted")
+    targets = schema.file_export_targets(signal)
+
+    has_inherited_deleted = any(
+        schema.has_inherited_file_field(f"{arm_path}.is_deleted", "is_deleted")
+        for arm_path, _ in targets
     )
+    check_filename = placement == "filename"
     check_collision = placement in ("filepath", "fullpath")
-    if not has_inherited_deleted and not check_collision:
+    if not (has_inherited_deleted or check_filename or check_collision):
         return
 
     db = chain._query.catalog.warehouse.db
     subq = chain._query.apply_steps().select().subquery()
 
-    if has_inherited_deleted and deleted_col and deleted_col in subq.c:
-        src_expr = (
-            subq.c[source_col]
-            if source_col and source_col in subq.c
-            else sqlalchemy.literal("")
+    if (
+        check_filename
+        and (pth := _arm_field_expr(subq, schema, targets, "path")) is not None
+    ):
+        stmt = sqlalchemy.select(
+            sqlalchemy.func.count(pth),
+            sqlalchemy.func.count(sqlalchemy.distinct(pathfunc.name(pth))),
+        ).where(pth.isnot(None))
+        total_named, unique_names = next(iter(db.execute(stmt)))
+        if total_named != unique_names:
+            raise ValueError("Files with the same name found")
+
+    if (
+        has_inherited_deleted
+        and (
+            del_expr := _arm_field_expr(
+                subq, schema, targets, "is_deleted", only_inherited=True
+            )
         )
-        pth_expr = (
-            subq.c[path_col]
-            if path_col and path_col in subq.c
-            else sqlalchemy.literal("")
-        )
+        is not None
+    ):
+        src_expr = _arm_field_expr(subq, schema, targets, "source")
+        pth_expr = _arm_field_expr(subq, schema, targets, "path")
         stmt = (
-            sqlalchemy.select(src_expr, pth_expr)
-            .where(subq.c[deleted_col] == sqlalchemy.true())
+            sqlalchemy.select(
+                sqlalchemy.literal("") if src_expr is None else src_expr,
+                sqlalchemy.literal("") if pth_expr is None else pth_expr,
+            )
+            .where(del_expr == sqlalchemy.true())
             .limit(1)
         )
         if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
@@ -3959,36 +3997,32 @@ def _preflight_to_storage(
             )
 
     if check_collision:
-        _check_to_storage_collisions(
-            db, subq, schema, signal, output, placement, source_col, path_col
-        )
+        _check_to_storage_collisions(db, subq, schema, targets, output, placement)
 
 
 def _check_to_storage_collisions(
     db: Any,
     subq: Any,
     schema: SignalSchema,
-    signal: str,
+    targets: Sequence[tuple[str, tuple[tuple[str, str | None], ...]]],
     output: str | os.PathLike[str],
     placement: FileExportPlacement,
-    source_col: str | None,
-    path_col: str | None,
 ) -> None:
-    version_col = _resolve_file_db_col(schema, signal, "version")
-    etag_col = _resolve_file_db_col(schema, signal, "etag")
-    cols = (source_col, path_col, version_col, etag_col)
-    if not all(cols) or not set(cols) <= set(subq.c.keys()):
+    src_expr = _arm_field_expr(subq, schema, targets, "source")
+    pth_expr = _arm_field_expr(subq, schema, targets, "path")
+    ver_expr = _arm_field_expr(subq, schema, targets, "version")
+    etg_expr = _arm_field_expr(subq, schema, targets, "etag")
+    if any(e is None for e in (src_expr, pth_expr, ver_expr, etg_expr)):
         return
 
     from datachain.client.fsspec import Client
     from datachain.client.local import FileClient
 
-    assert source_col and path_col and version_col and etag_col
     is_local = Client.get_implementation(output) is FileClient
-    src = sqlalchemy.func.coalesce(subq.c[source_col], "")
-    pth = subq.c[path_col]
-    ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
-    etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
+    src = sqlalchemy.func.coalesce(src_expr, "")
+    pth = pth_expr
+    ver = sqlalchemy.func.coalesce(ver_expr, "")
+    etg = sqlalchemy.func.coalesce(etg_expr, "")
 
     where = [pth.isnot(None), pth != ""]
     if is_local:
