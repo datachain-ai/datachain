@@ -60,6 +60,8 @@ from datachain.error import (
 from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
+from datachain.lib.convert.python_to_sql import python_to_sql
+from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import NULLABLE_SCALARS
 from datachain.lib.file import File
 from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
@@ -210,6 +212,40 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
     )
 
 
+def _materialize_column(c: ColumnElement) -> Column:
+    col_type: Any = c.type
+    if not isinstance(col_type, SQLType):
+        try:
+            col_type = python_to_sql(sql_to_python(c))
+        except TypeError:
+            pass
+    return Column(c.name, col_type)
+
+
+def _materialize_to_temp(
+    warehouse: "AbstractWarehouse",
+    query: Any,
+    temp_tables: list[str],
+    *,
+    selected: Sequence[ColumnElement] | None = None,
+    preserve_sys_ids: bool = False,
+) -> sa.Table:
+    cols_src = list(query.selected_columns) if selected is None else selected
+    columns = [_materialize_column(c) for c in cols_src]
+    table = warehouse.create_dataset_rows_table(
+        warehouse.temp_table_name(), columns=columns
+    )
+    temp_tables.append(table.name)
+    warehouse.insert_into(
+        table, cast("Select", query), preserve_sys_ids=preserve_sys_ids
+    )
+    return table
+
+
+def _has_compound_steps(dq: "DatasetQuery") -> bool:
+    return any(isinstance(s, (SQLJoin, SQLUnion, Subtract)) for s in dq.steps)
+
+
 class QueryState:
     """Tracks which terminal SQL clauses have been applied to the in-flight
     query during ``DatasetQuery.apply_steps``.
@@ -223,38 +259,74 @@ class QueryState:
 
     def __init__(self, warehouse: "AbstractWarehouse") -> None:
         self.warehouse = warehouse
+        self.cte_depth = 0
         self.reset()
+
+    @staticmethod
+    def max_ctes(cols: Sequence[Any]) -> int:
+        return max(2, min(10, 1500 // max(len(cols), 1)))
 
     def reset(self) -> None:
         self.grouped = False
         self.limited = False
         self.offset_applied = False
         self.distinct = False
+        self.mutated = False
 
     @property
     def has_finalizing_clause(self) -> bool:
         """True if a prior clause finalized the current row set."""
         return self.grouped or self.limited or self.offset_applied or self.distinct
 
-    def emit_boundary(self, query_generator: "QueryGenerator") -> "QueryGenerator":
-        """Materialize the in-flight query as a subquery and reset flags.
+    def materialize(
+        self, query_generator: "QueryGenerator", temp_tables: list[str]
+    ) -> "QueryGenerator":
+        """Materialize the in-flight query into a temp table to bound SQL/CTE depth."""
+        query: GenerativeSelect = self.warehouse.normalize_limit_offset(
+            query_generator.select()
+        )
+        selected = list(query.selected_columns)
+        has_sys_id = any(c.name == "sys__id" for c in selected)
+        table = _materialize_to_temp(
+            self.warehouse,
+            query,
+            temp_tables,
+            selected=selected,
+            preserve_sys_ids=has_sys_id,
+        )
+        table_cols = [table.c[c.name] for c in selected]
+        new_query = sqlalchemy.select(*table_cols)
 
-        After this call, the returned generator represents a fresh state:
-        any prior ``LIMIT``/``OFFSET``/``GROUP BY``/``DISTINCT`` is folded
-        into the inner subquery, so the caller can apply its clause to the
-        outer level without affecting underlying rows.
-        """
+        def q(*cols):
+            return new_query.with_only_columns(*cols)
+
+        self.reset()
+        self.cte_depth = 0
+        return QueryGenerator(func=q, columns=tuple(new_query.selected_columns))
+
+    def emit_boundary(
+        self,
+        query_generator: "QueryGenerator",
+        temp_tables: list[str] | None = None,
+    ) -> "QueryGenerator":
+        """Materialize the in-flight query as a CTE (or temp table when CTE depth
+        reaches ``max_ctes``) and reset flags."""
+        if temp_tables is not None and self.cte_depth >= self.max_ctes(
+            query_generator.columns
+        ):
+            return self.materialize(query_generator, temp_tables)
         query: GenerativeSelect = query_generator.select()
         # Some warehouses need dialect-specific LIMIT/OFFSET normalization
         # before the query is wrapped.
         query = self.warehouse.normalize_limit_offset(query)
-        sub = query.subquery()
+        sub = query.cte()
         new_query = sqlalchemy.select(*sub.c).select_from(sub)
 
         def q(*columns):
             return new_query.with_only_columns(*columns)
 
         self.reset()
+        self.cte_depth += 1
         return QueryGenerator(func=q, columns=tuple(new_query.selected_columns))
 
 
@@ -444,6 +516,7 @@ def _key_present(columns: Any, presence: KeyPresence) -> ColumnElement:
 class Subtract(Step):
     """Rows of the query whose keys ``on`` are not in ``dq``."""
 
+    resets_query_state_after_apply: ClassVar[bool] = False
     dq: "DatasetQuery"
     catalog: "Catalog"
     on: Sequence[str | tuple[str, str]]
@@ -466,14 +539,23 @@ class Subtract(Step):
     def apply(
         self, query_generator, temp_tables: list[str], state: "QueryState", **kwargs
     ) -> "StepResult":
+        if state.cte_depth >= state.max_ctes(query_generator.columns):
+            query_generator = state.materialize(query_generator, temp_tables)
         source_query = query_generator.select()
         right_before = len(self.dq.temp_table_names)
-        target_full = self.dq.apply_steps().select()
-        temp_tables.extend(self.dq.temp_table_names[right_before:])
+        try:
+            target_full = self.dq.apply_steps().select()
+        finally:
+            temp_tables.extend(self.dq.temp_table_names[right_before:])
         # Exclude sys columns from target - only key columns are used for matching
         target_query = target_full.with_only_columns(
             *(c for c in target_full.selected_columns if not c.name.startswith("sys__"))
         )
+        if _has_compound_steps(self.dq):
+            target_table = _materialize_to_temp(
+                self.catalog.warehouse, target_query, temp_tables
+            )
+            target_query = target_table.select()
 
         diff_q = cast("SelectBase", self.query(source_query, target_query)).subquery()
 
@@ -481,6 +563,9 @@ class Subtract(Step):
             return sqlalchemy.select(*columns).select_from(diff_q)
 
         columns = [diff_q.c[c.name] for c in source_query.selected_columns]
+        next_depth = state.cte_depth + 1
+        state.reset()
+        state.cte_depth = next_depth
         return step_result(q, columns, dependencies=self.dq.dependencies)
 
     def _normalize_on(self) -> list[tuple[str, str]]:
@@ -1828,8 +1913,13 @@ class SQLClause(Step, ABC):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
+        wraps_query = isinstance(
+            self, (SQLMutate, SQLSelect, SQLSelectExcept, SQLGroupBy)
+        )
         if self.requires_boundary(state):
-            query_generator = state.emit_boundary(query_generator)
+            query_generator = state.emit_boundary(query_generator, temp_tables)
+        elif wraps_query and state.cte_depth >= state.max_ctes(query_generator.columns):
+            query_generator = state.materialize(query_generator, temp_tables)
 
         query = query_generator.select()
         new_query = self.apply_sql_clause(query)
@@ -1913,6 +2003,10 @@ class SQLSelect(SQLClause):
 
         return sqlalchemy.select(*args).select_from(subquery)
 
+    def update_query_state(self, state: "QueryState") -> None:
+        state.reset()
+        state.cte_depth += 1
+
 
 @frozen
 class SQLSelectExcept(SQLClause):
@@ -1925,6 +2019,10 @@ class SQLSelectExcept(SQLClause):
         subquery = query.subquery()
         args = [c for c in subquery.c if c.name not in set(self.parse_cols(self.args))]
         return sqlalchemy.select(*args).select_from(subquery)
+
+    def update_query_state(self, state: "QueryState") -> None:
+        state.reset()
+        state.cte_depth += 1
 
 
 @frozen
@@ -1939,7 +2037,7 @@ class SQLMutate(SQLClause):
         return _expr_columns(self.args)
 
     def apply_sql_clause(self, query: Select) -> Select:
-        original_subquery = query.subquery()
+        original_cte = query.cte()
         to_mutate = {c.name for c in self.args}
 
         # Drop the original versions to avoid name collisions, exclude renamed
@@ -1947,20 +2045,17 @@ class SQLMutate(SQLClause):
         new_schema_columns = set(self.new_schema.db_signals())
         base_cols = [
             c
-            for c in original_subquery.c
+            for c in original_cte.c
             if c.name not in to_mutate
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
 
-        # Create intermediate subquery to properly handle window functions
-        intermediate_query = sqlalchemy.select(*base_cols, *self.args).select_from(
-            original_subquery
-        )
-        intermediate_subquery = intermediate_query.subquery()
+        return sqlalchemy.select(*base_cols, *self.args).select_from(original_cte)
 
-        return sqlalchemy.select(*intermediate_subquery.c).select_from(
-            intermediate_subquery
-        )
+    def update_query_state(self, state: "QueryState") -> None:
+        state.reset()
+        state.mutated = True
+        state.cte_depth += 1
 
 
 @frozen
@@ -1982,9 +2077,9 @@ class SQLFilter(SQLClause):
         return query.filter(*_bind_shared_names(expressions, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT would filter
-        # the underlying rows, not the materialized state output.
-        return state.has_finalizing_clause
+        # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT / MUTATE
+        # would filter the underlying rows, not the materialized state output.
+        return state.has_finalizing_clause or state.mutated
 
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
@@ -2007,8 +2102,8 @@ class SQLOrderBy(SQLClause):
         return query.order_by(*_bind_shared_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        # Re-ordering after LIMIT/OFFSET would change which rows are kept.
-        return state.limited or state.offset_applied
+        # Re-ordering after LIMIT/OFFSET/MUTATE would reference old values or slice.
+        return state.limited or state.offset_applied or state.mutated
 
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
@@ -2093,10 +2188,16 @@ class SQLDistinct(SQLClause):
         return query.distinct(*args)
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        # DISTINCT after GROUP BY / LIMIT / OFFSET should de-duplicate the
+        # DISTINCT after GROUP BY / LIMIT / OFFSET / MUTATE should de-duplicate the
         # materialized rows, not the underlying ones. Re-distinct also needs
         # a boundary.
-        return state.grouped or state.limited or state.offset_applied or state.distinct
+        return (
+            state.grouped
+            or state.limited
+            or state.offset_applied
+            or state.distinct
+            or state.mutated
+        )
 
     def update_query_state(self, state: "QueryState") -> None:
         state.distinct = True
@@ -2104,6 +2205,7 @@ class SQLDistinct(SQLClause):
 
 @frozen
 class SQLUnion(Step):
+    resets_query_state_after_apply: ClassVar[bool] = False
     query1: "DatasetQuery"
     query2: "DatasetQuery"
 
@@ -2138,12 +2240,19 @@ class SQLUnion(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        left_before = len(self.query1.temp_table_names)
-        q1 = self.query1.apply_steps().select().subquery()
-        temp_tables.extend(self.query1.temp_table_names[left_before:])
-        right_before = len(self.query2.temp_table_names)
-        q2 = self.query2.apply_steps().select().subquery()
-        temp_tables.extend(self.query2.temp_table_names[right_before:])
+        def _side(dq: "DatasetQuery") -> sa.Subquery:
+            before = len(dq.temp_table_names)
+            try:
+                query = dq.apply_steps().select()
+            finally:
+                temp_tables.extend(dq.temp_table_names[before:])
+            if not _has_compound_steps(dq):
+                return query.subquery()
+            table = _materialize_to_temp(state.warehouse, query, temp_tables)
+            return table.select().subquery()
+
+        q1 = _side(self.query1)
+        q2 = _side(self.query2)
 
         columns1 = _drop_system_columns(q1.columns)
         columns2 = _drop_system_columns(q2.columns)
@@ -2159,6 +2268,8 @@ class SQLUnion(Step):
             select_cols = [union_cte.c[name] for name in selected_names]
             return sqlalchemy.select(*select_cols)
 
+        state.reset()
+        state.cte_depth = 1
         return step_result(
             q,
             columns1,
@@ -2246,7 +2357,10 @@ class SQLJoin(Step):
         tags: tuple[tuple[str, str], ...] = (),
     ) -> sa.Subquery:
         temp_tables_before = len(dq.temp_table_names)
-        query = dq.apply_steps().select()
+        try:
+            query = dq.apply_steps().select()
+        finally:
+            temp_tables.extend(dq.temp_table_names[temp_tables_before:])
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2255,21 +2369,11 @@ class SQLJoin(Step):
                     for col, tag in tags
                 )
             )
-        temp_tables.extend(dq.temp_table_names[temp_tables_before:])
 
-        if not any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps):
+        if not _has_compound_steps(dq):
             return query.subquery(dq.table.name)
 
-        warehouse = self.catalog.warehouse
-        columns = [
-            c if isinstance(c, Column) else Column(c.name, c.type)
-            for c in query.subquery().columns
-        ]
-        table = warehouse.create_dataset_rows_table(
-            warehouse.temp_table_name(), columns=columns
-        )
-        temp_tables.append(table.name)
-        warehouse.insert_into(table, query)
+        table = _materialize_to_temp(self.catalog.warehouse, query, temp_tables)
         return table.select().subquery(dq.table.name)
 
     def bind_and_validate_expression(self, exp: ColumnElement, q1, q2) -> ColumnElement:
@@ -2463,6 +2567,7 @@ class SQLGroupBy(SQLClause):
         # prior finalized output is already folded into that inner selectable.
         state.reset()
         state.grouped = True
+        state.cte_depth += 1
 
 
 class UnionSchemaMismatchError(ValueError):
@@ -2893,6 +2998,7 @@ class DatasetQuery:
             # in-flight selectable, or manage flags themselves, opt out.
             if step.resets_query_state_after_apply:
                 state.reset()
+                state.cte_depth = 0
 
         return result.query_generator
 
@@ -3079,9 +3185,31 @@ class DatasetQuery:
         Example:
             >>> ds.mutate(size10x=C.size * 10).order_by(C.size10x).results()
         """
-        query_args = [v.label(k) for k, v in dict(args, **kwargs).items()]
+        query_args = tuple(v.label(k) for k, v in dict(args, **kwargs).items())
         query = self.clone()
-        query.steps.append(SQLMutate((*query_args,), new_schema))
+        steps = query.steps
+        if steps and isinstance(steps[-1], SQLMutate):
+            prev = steps[-1]
+            written1 = {a.name for a in prev.args}
+            written2 = {a.name for a in query_args}
+            read1 = _expr_columns(prev.args)
+            read2 = _expr_columns(query_args)
+            if (
+                read1 is not None
+                and read2 is not None
+                and not (written1 & read2)
+                and not (written2 & read1)
+                and not (written1 & written2)
+                and written1 <= set(new_schema.db_signals())
+                and not any(
+                    isinstance(node, sqlalchemy.sql.elements.Over)
+                    for a in (*prev.args, *query_args)
+                    for node in iter_expr_nodes(a)
+                )
+            ):
+                steps[-1] = SQLMutate((*prev.args, *query_args), new_schema)
+                return query
+        steps.append(SQLMutate(query_args, new_schema))
         return query
 
     @detach

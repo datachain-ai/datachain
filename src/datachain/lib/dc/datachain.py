@@ -25,7 +25,7 @@ from typing import (
 
 import sqlalchemy
 from pydantic import BaseModel
-from sqlalchemy.sql.elements import ColumnClause
+from sqlalchemy.sql.elements import ColumnClause, ColumnElement
 from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain import json, semver
@@ -95,9 +95,15 @@ from datachain.query.dataset import (
     UnionSchemaMismatchError,
     _added_file_column_expr,
 )
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import (
+    DEFAULT_DELIMITER,
+    Column,
+    ColumnExpr,
+    ColumnMeta,
+    _DagCast,
+)
 from datachain.sql.functions import path as pathfunc
-from datachain.sql.types import SQLType
+from datachain.sql.types import Int64, SQLType
 from datachain.utils import (
     batched,
     checkpoints_enabled,
@@ -2032,22 +2038,6 @@ class DataChain:
             raise self._named_expression_error("mutate()", args[0])
         return self._mutate("mutate()", **kwargs)
 
-    def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
-        resolved_kwargs = dict(kwargs)
-        for col_name, expr in kwargs.items():
-            if (
-                isinstance(expr, Column)
-                and (
-                    resolved := self.signals_schema.resolve_arm_path(
-                        getattr(expr, "signal_name", expr.name), allow_dunder=True
-                    )
-                )
-                is not None
-            ):
-                resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
-        return resolved_kwargs
-
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
         protected: dict[str, set[str]] = {}
         for on, result_on in self._delta_key_specs():
@@ -2072,71 +2062,79 @@ class DataChain:
                 if not unchanged:
                     raise delta_key_changed_error(name, method)
 
-    def _mutate(self, method: str, **kwargs) -> "Self":
-        from sqlalchemy.sql.sqltypes import NullType
+    @staticmethod
+    def _guard_nested_mutate(schema: "SignalSchema", entry: Any, expr: Any) -> Any:
+        if not entry.presences:
+            return expr
+        conds = [
+            Column(tag).isnot(None) if arm is None else Column(tag) == arm
+            for tag, arm in entry.presences
+        ]
+        orig_type = schema.leaf_sql_type(entry)
+        orig_col = Column(entry.db_name, orig_type)
+        # Cast Int64 expressions (e.g. ClickHouse UInt64 length/window funcs) to
+        # match orig_col's signed/nullable type so SQL CASE branches agree.
+        if (
+            isinstance(orig_type, Int64)
+            and isinstance(expr, ColumnElement)
+            and not (isinstance(expr, Column) and isinstance(expr.type, Int64))
+        ):
+            expr = _DagCast(expr, orig_type)
+        guarded = sqlalchemy.case((sqlalchemy.and_(*conds), expr), else_=orig_col)
+        # Re-coerce so ClickHouse keeps Nullable(...) across case() branches.
+        if getattr(orig_type, "dc_nullable", False):
+            return sqlalchemy.type_coerce(guarded, orig_type)
+        return guarded
 
+    @staticmethod
+    def _coerce_mutate_expr(schema: "SignalSchema", value: Any) -> Any:
+        sql_type: Any = value.type
+        if not isinstance(sql_type, SQLType):
+            try:
+                sql_type = python_to_sql(sql_to_python(value))
+            except TypeError:
+                sql_type = None
+        # python_to_sql has no mapping for some expression types (e.g. enums, dates);
+        # such expressions keep their raw type uncoerced
+        if _is_coercible_sql_type(sql_type):
+            if schema.expr_is_nullable(value):
+                sql_type = SQLType.as_nullable(sql_type)
+            return sqlalchemy.type_coerce(value, sql_type)
+        return value
+
+    def _mutate(self, method: str, **kwargs) -> "Self":
         self._check_delta_key_mutation(method, kwargs)
 
         primitives = (bool, str, int, float)
+        schema = self.signals_schema
 
         try:
-            kwargs = self._resolve_arm_columns(kwargs)
-
-            for col_name, expr in kwargs.items():
-                if not isinstance(expr, (*primitives, Column, Func)):
-                    if not isinstance(expr, ColumnExpr):
-                        raise DataChainColumnError(
-                            col_name,
-                            f"{method} value has type {type(expr)} but expected "
-                            "bool, str, int, float, Column, Func, or ColumnExpr",
-                        )
-                    expr = self.signals_schema.enrich_expr_types(expr)
-                    if isinstance(expr.type, NullType):
-                        raise DataChainColumnError(
-                            col_name,
-                            f"{method} cannot infer type for expression {expr}",
-                        )
-                    kwargs[col_name] = expr
-
-            mutated = {}
-            schema = self.signals_schema
-            for name, value in kwargs.items():
+            new_schema, specs = schema.mutate_with_targets(
+                kwargs, method=method, check_types=True
+            )
+            mutated: dict[str, Any] = {}
+            for _name, target_entry, target_db, value in specs:
                 if isinstance(value, Column):
-                    # renaming existing column or copying nested field
-                    src_db = schema.to_db_col(value)
+                    src_db = value.name
                     signals = cast(
                         "list[Column]",
                         schema.db_signals(name=value, as_columns=True),
                     )
                     for signal in signals:
-                        mutated_name = name + signal.name.removeprefix(src_db)
-                        mutated[mutated_name] = signal
+                        mutated[target_db + signal.name.removeprefix(src_db)] = signal
                 elif isinstance(value, Func):
-                    # adding new signal
-                    mutated[name] = value.get_column(schema)
+                    mutated[target_db] = value.get_column(schema)
                 elif isinstance(value, primitives):
                     val = literal(value)
                     val.type = python_to_sql(type(value))()
-                    mutated[name] = val  # type: ignore[assignment]
+                    mutated[target_db] = val
                 else:
-                    sql_type: Any = value.type
-                    if not isinstance(sql_type, SQLType):
-                        try:
-                            sql_type = python_to_sql(sql_to_python(value))
-                        except TypeError:
-                            sql_type = None
+                    mutated[target_db] = self._coerce_mutate_expr(schema, value)
 
-                    # python_to_sql has no mapping for some expression types
-                    # (e.g. enums resolve to a plain python type, dates raise);
-                    # such expressions keep their raw type uncoerced
-                    if _is_coercible_sql_type(sql_type):
-                        # nullable physical type so ClickHouse keeps the NULL
-                        if schema.expr_is_nullable(value):
-                            sql_type = SQLType.as_nullable(sql_type)
-                        value = sqlalchemy.type_coerce(value, sql_type)
-                    mutated[name] = value  # type: ignore[assignment]
-
-            new_schema = schema.mutate(kwargs)
+                if target_entry is not None:
+                    mutated[target_db] = self._guard_nested_mutate(
+                        schema, target_entry, mutated[target_db]
+                    )
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 

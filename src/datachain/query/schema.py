@@ -371,9 +371,10 @@ def expr_is_nullable(
             return cached
         res = False
         if isinstance(node, Column):
-            res = bool(
-                getattr(node.type, "dc_nullable", False)
-                or (is_col_nullable is not None and is_col_nullable(node))
+            res = (
+                is_col_nullable(node)
+                if is_col_nullable is not None
+                else bool(getattr(node.type, "dc_nullable", False))
             )
         elif isinstance(node, (elements.Label, Grouping)):
             res = _walk(node.element)

@@ -60,9 +60,15 @@ def _read_query(
     assert query.name is not None
     signals_schema = SignalSchema({"sys": Sys})
     if query.feature_schema:
-        signals_schema |= SignalSchema.deserialize(query.feature_schema)
+        signals_schema = SignalSchema(
+            signals_schema.values
+            | SignalSchema.deserialize(query.feature_schema).values
+        )
     else:
-        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
+        signals_schema = SignalSchema(
+            signals_schema.values
+            | SignalSchema.from_column_types(query.column_types or {}).values
+        )
 
     if delta:
         signals_schema = signals_schema.clone_without_sys_signals()

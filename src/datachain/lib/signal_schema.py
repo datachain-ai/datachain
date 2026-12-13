@@ -2197,6 +2197,27 @@ class SignalSchema:
 
         return _ast_expr_is_nullable(expr, _default_col_nullable, memo=memo)
 
+    def is_nullable_for_target(
+        self, expr: Any, target_pres: tuple[tuple[str, str | None], ...]
+    ) -> bool:
+        """Whether ``expr`` may evaluate to NULL on rows where ``target_pres`` holds."""
+
+        def _col_nullable(col: str | Column) -> bool:
+            entry = self.resolve_node(col)
+            if entry is not None and not entry.has_subtree:
+                _, is_opt = unwrap_optional(entry.type_)
+                return is_opt or (
+                    len(entry.presences) > len(target_pres)
+                    or target_pres[: len(entry.presences)] != entry.presences
+                )
+            return isinstance(col, Column) and getattr(col.type, "dc_nullable", False)
+
+        if isinstance(expr, Func):
+            return expr.can_evaluate_null(self, col_nullable=_col_nullable)
+        return isinstance(expr, ColumnExpr) and self.expr_is_nullable(
+            expr, use_schema=True, is_col_nullable=_col_nullable
+        )
+
     def group_by(
         self,
         partition_by: Sequence[str],
@@ -2279,69 +2300,169 @@ class SignalSchema:
             schema.pop(signal, None)
         return SignalSchema(schema)
 
-    def mutate(self, args_map: dict) -> "SignalSchema":
+    def _resolve_mutate_target(
+        self, name: str
+    ) -> tuple[SchemaEntry | None, str, tuple[str, ...]]:
+        if name in self.values or not C.is_nested(name):
+            return None, name, (name,)
+        entry = self.resolve_node(C(name))
+        if entry is None:
+            if (err := self.multiarm_root_error(C(name))) is not None:
+                raise err
+            raise ValueError(
+                f"Creating new nested columns directly is not allowed: {name}"
+            )
+        if entry.is_sentinel:
+            raise DataChainColumnError(
+                name, f"cannot mutate internal _type_tag column '{name}'"
+            )
+        if entry.has_subtree:
+            raise ValueError(
+                f"Mutating nested model or union column directly is not allowed: {name}"
+            )
+        return entry, entry.db_name, entry.path
+
+    def _resolve_mutate_column(
+        self,
+        name: str,
+        value: Column,
+        new_values: dict[str, DataType],
+        written_tops: set[str],
+        renamed: set[str],
+        touched: list[tuple[str, ...]],
+        method: str,
+    ) -> Column:
+        src_entry = self.resolve_node(value)
+        if src_entry is None:
+            if (err := self.multiarm_root_error(value)) is not None:
+                raise err
+            raise SignalResolvingError([_ref_name(value)], "is not found")
+        if src_entry.is_sentinel:
+            raise SignalResolvingError(
+                [_ref_name(value)],
+                "is an internal _type_tag column and cannot be selected",
+            )
+        if len(src_entry.path) == 1:
+            src_name = src_entry.path[0]
+            if src_name in renamed:
+                raise DataChainColumnError(
+                    src_name,
+                    f"cannot rename '{src_name}' multiple times in the same {method}",
+                )
+            renamed.add(src_name)
+            touched.append((src_name,))
+            if src_name not in written_tops:
+                del new_values[src_name]
+            new_values[name] = self.values[src_name]
+        else:
+            if src_entry.has_subtree and src_entry.enclosing_tag is not None:
+                raise DataChainColumnError(
+                    _ref_name(value),
+                    f"cannot copy '{'.'.join(src_entry.path)}' out of an "
+                    "optional or union parent",
+                )
+            new_values[name] = self.optionalize(
+                src_entry.type_, src_entry.enclosing_tag is not None
+            )
+        col = Column(src_entry.db_name)
+        col.signal_name = ".".join(src_entry.path)
+        return col
+
+    def mutate_with_targets(
+        self,
+        args_map: Mapping[str, Any],
+        *,
+        method: str = "mutate()",
+        check_types: bool = False,
+    ) -> "tuple[SignalSchema, list[tuple[str, SchemaEntry | None, str, Any]]]":
+        from sqlalchemy.sql.sqltypes import NullType
+
         new_values = self.values.copy()
         primitives = (bool, str, int, float)
+        written_tops = {
+            name for name in args_map if name in self.values or not C.is_nested(name)
+        }
+        renamed: set[str] = set()
+        seen_targets: dict[str, str] = {}
+        touched: list[tuple[str, ...]] = []
+        specs: list[tuple[str, SchemaEntry | None, str, Any]] = []
 
         for name, value in args_map.items():
             validate_signal_name(name)
-            current_type = None
-            is_nested = name not in self.values and C.is_nested(name)
+            target_entry, target_db, target_path = self._resolve_mutate_target(name)
+            if (prev_name := seen_targets.get(target_db)) is not None:
+                raise DataChainColumnError(
+                    name,
+                    f"cannot target '{target_db}' multiple times "
+                    f"(via '{prev_name}' and '{name}') in {method}",
+                )
+            seen_targets[target_db] = name
+            touched.append(target_path)
 
-            if is_nested:
-                try:
-                    current_type = self.get_column_type(name, allow_db=True)
-                except SignalResolvingError as err:
-                    msg = f"Creating new nested columns directly is not allowed: {name}"
-                    raise ValueError(msg) from err
-
-            if (
-                isinstance(value, Column)
-                and (src_name := getattr(value, "signal_name", value.name))
-                in self.values
-            ):
-                # renaming existing top-level signal
-                del new_values[src_name]
-                new_values[name] = self.values[src_name]
-            elif isinstance(value, Column):
-                # adding new signal from existing signal field
-                new_values[name] = self.get_column_type(value, with_subtree=True)
+            resolved = value
+            if isinstance(value, Column):
+                resolved = self._resolve_mutate_column(
+                    name, value, new_values, written_tops, renamed, touched, method
+                )
             elif isinstance(value, Func):
-                # adding new signal with function
                 result_type = value.get_result_type(self)
                 new_values[name] = self.optionalize(
                     result_type, value.is_nullable_result(self, result_type)
                 )
             elif isinstance(value, primitives):
-                # For primitives, store the type, not the value
                 val = literal(value)
                 val.type = python_to_sql(type(value))()
                 new_values[name] = sql_to_python(val)
             elif isinstance(value, ColumnExpr):
-                # adding new signal
                 enriched = self.enrich_expr_types(value)
+                if check_types and isinstance(enriched.type, NullType):
+                    raise DataChainColumnError(
+                        name, f"{method} cannot infer type for expression {value}"
+                    )
+                resolved = enriched
                 new_values[name] = self.optionalize(
                     sql_to_python(enriched),
                     self.expr_is_nullable(enriched),
                 )
+            elif check_types:
+                raise DataChainColumnError(
+                    name,
+                    f"{method} value has type {type(value)} but expected "
+                    "bool, str, int, float, Column, Func, or ColumnExpr",
+                )
             else:
                 new_values[name] = value
 
-            if is_nested:
-                widened = self.multiarm_union_root(
-                    name, allow_db=True
-                ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
-                if current_type != new_values[name] and not widened:
-                    msg = (
+            if target_entry is not None:
+                current_type = target_entry.type_
+                target_inner, target_is_opt = unwrap_optional(current_type)
+                val_inner, _ = unwrap_optional(new_values[name])
+                val_nullable = self.is_nullable_for_target(
+                    resolved, target_entry.presences
+                )
+                if val_inner != target_inner or (val_nullable and not target_is_opt):
+                    raise ValueError(
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"
                     )
-                    raise ValueError(msg)
                 del new_values[name]
+            specs.append((name, target_entry, target_db, resolved))
+
+        for p1 in touched:
+            for p2 in touched:
+                if len(p1) < len(p2) and p2[: len(p1)] == p1:
+                    raise DataChainColumnError(
+                        p1[0],
+                        f"cannot modify both '{'.'.join(p1)}' and "
+                        f"'{'.'.join(p2)}' in the same {method}",
+                    )
 
         res = SignalSchema(new_values)
         res.validate_physical_columns()
-        return res
+        return res, specs
+
+    def mutate(self, args_map: dict) -> "SignalSchema":
+        return self.mutate_with_targets(args_map)[0]
 
     def clone_without_sys_signals(self) -> "SignalSchema":
         if "sys" not in self.values:
