@@ -2,15 +2,15 @@ import inspect
 from datetime import datetime
 from enum import Enum
 from types import UnionType
-from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from typing import Annotated, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 from typing_extensions import Literal as LiteralEx
 
 import datachain.sql  # noqa: F401
 from datachain.lib.data_model import (
-    NULLABLE_SCALARS,
     is_mapping_annotation,
+    is_nullable_scalar,
     is_sequence_annotation,
     unwrap_optional,
 )
@@ -42,93 +42,6 @@ PYTHON_TO_SQL = {
 }
 
 
-_LITERAL_VALUE_TYPES: dict[type, type[SQLType]] = {
-    bool: Boolean,
-    int: Int64,
-    str: String,
-    bytes: Binary,
-}
-
-
-def _strip_annotated(anno: Any) -> Any:
-    while get_origin(anno) is Annotated:
-        anno = get_args(anno)[0]
-    return anno
-
-
-def _literal_to_sql(args: tuple[Any, ...]) -> type[SQLType]:
-    non_none = [arg for arg in args if arg is not None]
-    if not non_none:
-        return String
-    types = {type(arg) for arg in non_none}
-    if len(types) != 1:
-        return String
-    lit_type = next(iter(types))
-    if lit_type in _LITERAL_VALUE_TYPES:
-        return _LITERAL_VALUE_TYPES[lit_type]
-    if issubclass(lit_type, Enum):
-        val_types = {type(arg.value) for arg in non_none}
-        if len(val_types) == 1:
-            return _LITERAL_VALUE_TYPES.get(next(iter(val_types)), String)
-        return String
-    return String
-
-
-def _scalar_or_literal_sql(arg: Any) -> type[SQLType] | None:
-    arg = _strip_annotated(arg)
-    if arg in _LITERAL_VALUE_TYPES:
-        return _LITERAL_VALUE_TYPES[arg]
-    if get_origin(arg) in (Literal, LiteralEx):
-        return _literal_to_sql(get_args(arg))
-    return None
-
-
-def _contains_literal_none(anno: Any) -> bool:
-    anno = _strip_annotated(anno)
-    orig = get_origin(anno)
-    if orig in (Literal, LiteralEx):
-        return None in get_args(anno)
-    if orig in (Union, UnionType):
-        return any(_contains_literal_none(a) for a in get_args(anno))
-    return False
-
-
-def unwrap_nullable_annotation(anno: Any) -> tuple[Any, bool]:
-    """Unwrap ``Optional[...]`` / ``Annotated[Optional[...], ...]`` and detect
-    ``None`` inside ``Literal[..., None]`` without altering ``Literal`` args."""
-    inner, is_optional = unwrap_optional(_strip_annotated(anno))
-    inner = _strip_annotated(inner)
-    if not is_optional:
-        is_optional = _contains_literal_none(inner)
-    return inner, is_optional
-
-
-def is_nullable_scalar_sql_type(sql_type: Any) -> bool:
-    """Whether ``sql_type`` is a scalar ``SQLType`` whose Python base is in
-    ``NULLABLE_SCALARS``."""
-    py_type: Any
-    if isinstance(sql_type, SQLType):
-        py_type = sql_type.python_type
-    elif inspect.isclass(sql_type) and issubclass(sql_type, SQLType):
-        py_type = getattr(sql_type, "_python", None)
-    else:
-        return False
-    return py_type in NULLABLE_SCALARS
-
-
-def is_scalar_sql_annotation(anno: Any) -> bool:
-    """Whether ``anno`` (unwrapping Optional/Annotated) maps to a nullable scalar
-    ``SQLType`` (``int``, ``float``, ``str``, ``bool``, ``bytes``, ``datetime``)."""
-    inner, _ = unwrap_nullable_annotation(anno)
-    if inner in NULLABLE_SCALARS:
-        return True
-    try:
-        sql_type = python_to_sql(inner)
-    except TypeError:
-        return False
-    return is_nullable_scalar_sql_type(sql_type)
-
-
 def python_to_sql(typ):  # noqa: PLR0911
     if inspect.isclass(typ):
         if issubclass(typ, SQLType):
@@ -143,7 +56,7 @@ def python_to_sql(typ):  # noqa: PLR0911
     orig = get_origin(typ)
 
     if orig in (Literal, LiteralEx):
-        return _literal_to_sql(get_args(typ))
+        return String
 
     args = get_args(typ)
     if is_sequence_annotation(typ):
@@ -157,13 +70,12 @@ def python_to_sql(typ):  # noqa: PLR0911
         return JSON
 
     if orig in (Union, UnionType):
-        non_none_arg, is_opt = unwrap_optional(typ)
-        if is_opt:
+        if len(args) == 2 and (type(None) in args):
+            non_none_arg = args[0] if args[0] is not type(None) else args[1]
             return python_to_sql(non_none_arg)
 
-        arm_sql = [_scalar_or_literal_sql(arg) for arg in args]
-        if arm_sql and arm_sql[0] is not None and len(set(arm_sql)) == 1:
-            return arm_sql[0]
+        if all(arg is str or get_origin(arg) in (Literal, LiteralEx) for arg in args):
+            return String
 
         if _is_json_inside_union(orig, args):
             return JSON
@@ -178,20 +90,18 @@ def _list_to_array(typ, args):
     if ModelStore.is_pydantic(args0):
         return Array(JSON())
 
-    # a multi-arm Union element without a uniform scalar SQL type -> store as JSON
-    # (Optional[scalar] or homogeneous Literal unions stay an Array)
-    if get_origin(args0) in (Union, UnionType):
-        non_none = [a for a in get_args(args0) if a is not type(None)]
-        if len(non_none) > 1:
-            arm_sql = [_scalar_or_literal_sql(a) for a in non_none]
-            if not (arm_sql[0] is not None and len(set(arm_sql)) == 1):
-                return JSON()
+    # a multi-arm Union element has no uniform Array element type -> store as JSON
+    # (Optional[scalar], one non-None arm, stays a nullable Array)
+    if get_origin(args0) in (Union, UnionType) and (
+        len([a for a in get_args(args0) if a is not type(None)]) > 1
+    ):
+        return JSON()
 
     list_type = list_of_args_to_type(args)
     # Optional[scalar] elements map to a nullable Array element so None survives
     # (ClickHouse: Array(Nullable(T))).
-    _, is_optional = unwrap_nullable_annotation(args0)
-    if is_optional and is_nullable_scalar_sql_type(list_type):
+    inner, is_optional = unwrap_optional(args0)
+    if is_optional and is_nullable_scalar(inner):
         list_type = SQLType.as_nullable(list_type)
     return Array(list_type)
 

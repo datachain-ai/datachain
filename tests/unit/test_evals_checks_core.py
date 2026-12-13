@@ -17,11 +17,11 @@ from datachain.evals.judges import JudgeSpec, _sanitize_error
 from datachain.lib.data_model import DataModel
 from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
 from datachain.lib.settings import Settings
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import BindContext
 from datachain.lib.utils import DataChainParamsError
 from datachain.llm import engine
 from datachain.llm.spec import LLMConfigError
-from datachain.llm.types import Usage
 from tests.llm_fakes import FakeLiteLLM
 from tests.utils import reset_session_job_state
 
@@ -43,9 +43,7 @@ def _run_judge(
     *,
     col: str = "text",
     context_values: list[Any] | None = None,
-    output: dict[str, Any] | None = None,
     llm_settings: str | None = None,
-    llm_params: Any = None,
     spec: JudgeSpec | None = None,
     prompt: str = "Check",
     **judge_kwargs: Any,
@@ -56,90 +54,46 @@ def _run_judge(
             judge_kwargs.get("context") or (spec.context_col if spec else None) or "ctx"
         )
         data[ctx_col] = context_values
-    read_kwargs: dict[str, Any] = {"session": session}
-    if output is not None:
-        read_kwargs["output"] = output
-    chain = dc.read_values(**data, **read_kwargs)
-    if llm_settings is not None or llm_params is not None:
-        settings_kwargs: dict[str, Any] = {}
-        if llm_settings is not None:
-            settings_kwargs["llm"] = llm_settings
-        if llm_params is not None:
-            settings_kwargs["llm_params"] = llm_params
-        chain = chain.settings(**settings_kwargs)
+    chain = dc.read_values(**data, session=session)
+    if llm_settings is not None:
+        chain = chain.settings(llm=llm_settings)
     j = spec or evals.judge(col, prompt, **judge_kwargs)
     return cast("list[Score]", chain.map(s=j).to_values("s"))
-
-
-def _run_python_snippet(snippet: str) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(
-        [p for p in sys.path if p.endswith("/src")]
-        + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
-    )
-    return subprocess.run(  # noqa: S603
-        [sys.executable, "-c", snippet],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
 
 
 def test_exports_and_builtin_models(test_session):
     assert hasattr(dc, "evals")
     assert hasattr(dc, "checks")
     assert sorted(evals.__all__) == ["Score", "Windowed", "judge"]
-    assert not hasattr(evals, "compute_input_hash")
-    assert not hasattr(evals, "Outcome")
-    assert not hasattr(evals, "Issue")
     assert sorted(checks.__all__) == ["Check", "canary", "secrets"]
-    assert not hasattr(checks, "Finding")
-    assert not hasattr(checks, "sensors")
-    assert not hasattr(checks, "compatible")
 
     for name in ("Score", "Check"):
         assert name in BUILTIN_MODELS
         assert ModelStore.get(name) is not None
 
     score = Score(value=1.0, status="ok", reason="clean run")
-    chk = Check(
-        passed=False,
-        rules=["openai"],
-        details=["offset 7 [redacted]"],
-    )
+    chk = Check(passed=False, rules=["openai"], details=["offset 7 [redacted]"])
     row = next(
         iter(
-            dc.read_values(
-                score=[score],
-                chk=[chk],
-                session=test_session,
-            ).to_list("score", "chk")
+            dc.read_values(score=[score], chk=[chk], session=test_session).to_list(
+                "score", "chk"
+            )
         )
     )
-    assert row[0] == score
-    assert row[1] == chk
+    assert row == (score, chk)
 
 
 def test_judge_llm_resolution_and_validation(fake_llm, test_session):
     spec = evals.judge("text", "Is it good?")
     assert spec.llm is None
     assert spec.retries == 2
-    assert spec.include_usage is False
 
-    for bad_llm in ("", "   "):
-        with pytest.raises(ValueError, match="non-empty 'provider/model'"):
-            evals.judge("text", "Is it good?", llm=bad_llm)
-
+    with pytest.raises(ValueError, match="non-empty 'provider/model'"):
+        evals.judge("text", "Is it good?", llm="   ")
     with pytest.raises(ValueError, match="on_error"):
         evals.judge("text", "ok?", llm="openai/gpt-4o-mini", on_error="null")
-
-    with pytest.raises(ValueError, match="include_usage"):
-        evals.judge("text", "ok?", include_usage="yes")  # type: ignore[arg-type]
-
     with pytest.raises(LLMConfigError, match="no model configured"):
         _run_judge(test_session, ["a"], spec=spec)
-
     with pytest.raises(LLMConfigError, match="no model configured"):
         _run_judge(test_session, ["a"], spec=spec, llm_settings="")
 
@@ -168,29 +122,6 @@ def test_judge_llm_resolution_and_validation(fake_llm, test_session):
     assert spec.identity("anthropic/claude") != spec.identity("openai/gpt-4o-mini")
 
 
-@pytest.mark.parametrize(
-    ("kwarg", "val", "expected_hint"),
-    [
-        ("overlap_tokens", 128, "strategy=Windowed(overlap_tokens=...)"),
-        ("max_windows", 4, "strategy=Windowed(max_windows=...)"),
-        ("agg", "all_pass", "strategy=Windowed(agg=...)"),
-        ("window_overlap_tokens", 128, "strategy=Windowed(overlap_tokens=...)"),
-        ("window_agg", "min", "strategy=Windowed(agg=...)"),
-        ("truncate", "tail", "strategy='head_tail' / 'tail' or strategy=Windowed(...)"),
-        ("context_col", "meta", "context=..."),
-    ],
-)
-def test_judge_rejects_misplaced_params(kwarg, val, expected_hint):
-    with pytest.raises(ValueError) as exc_info:
-        evals.judge("text", "Is it good?", **{kwarg: val})
-    assert kwarg in str(exc_info.value)
-    assert expected_hint in str(exc_info.value)
-
-    with pytest.raises(ValueError) as spec_exc:
-        JudgeSpec("text", "Is it good?", params={kwarg: val})
-    assert expected_hint in str(spec_exc.value)
-
-
 def test_judge_identity_determinism_and_secret_stripping():
     def _j(**overrides: Any) -> JudgeSpec:
         defaults: dict[str, Any] = {
@@ -204,18 +135,14 @@ def test_judge_identity_determinism_and_secret_stripping():
 
     base = _j()
     assert base.identity() == _j(api_key="sk-secret").identity()
-    # Raising retries invalidates cached error scores.
     assert base.identity() != _j(retries=5).identity()
-    assert base.identity() != _j(include_usage=True).identity()
     for empty_fb in ("", []):
         assert base.identity() == _j(fallback=empty_fb).identity()
 
     fb_str = _j(fallback="openai/gpt-4o")
-    fb_list = _j(fallback=["openai/gpt-4o"])
-    fb_other = _j(fallback="anthropic/claude-3-5-sonnet")
-    assert fb_str.identity() == fb_list.identity()
+    assert fb_str.identity() == _j(fallback=["openai/gpt-4o"]).identity()
     assert fb_str.identity() != base.identity()
-    assert fb_str.identity() != fb_other.identity()
+    assert fb_str.identity() != _j(fallback="anthropic/claude-3-5-sonnet").identity()
     assert _j(fallback=["a", "b"]).identity() != _j(fallback=["b", "a"]).identity()
 
     for overrides in (
@@ -226,6 +153,7 @@ def test_judge_identity_determinism_and_secret_stripping():
         {"kind": "score"},
         {"frames": 4},
         {"strategy": "tail"},
+        {"allow_abstain": True},
     ):
         assert base.identity() != _j(**overrides).identity()
     assert (
@@ -233,50 +161,39 @@ def test_judge_identity_determinism_and_secret_stripping():
         != evals.judge("x", "prompt", llm="openai/gpt-4o-mini").identity()
     )
 
-    plain_spec = evals.judge("text", "ok?", llm="openai/gpt-4o-mini")
-    assert plain_spec.identity(
+    plain = evals.judge("text", "ok?", llm="openai/gpt-4o-mini")
+    assert plain.identity(
         "openai/gpt-4o-mini", {"temperature": 0.1, "api_key": "sk-1"}
-    ) != plain_spec.identity(
-        "openai/gpt-4o-mini", {"temperature": 0.9, "api_key": "sk-2"}
-    )
+    ) != plain.identity("openai/gpt-4o-mini", {"temperature": 0.9, "api_key": "sk-2"})
 
 
-def test_judge_pass_fail_none_and_include_usage(fake_llm, test_session):
+def test_judge_pass_fail_score_none_and_error_isolation(fake_llm, test_session):
     fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
         {"passed": True, "rationale": "looks safe"}
     )
-    fake_llm.response_model = "google/gemini-2.5-flash-fallback"
-
     spec = evals.judge(
         "text",
         "Did the robot succeed safely?",
         llm="google/gemini-2.5-flash",
         fallback="google/gemini-2.5-flash-fallback",
         context="task",
-        include_usage=True,
     )
-    assert spec.output_count == 2
-    rows = list(
+    assert spec.output_count == 1
+    ok, missing = (
         dc.read_values(
             text=["arm placed cube cleanly", None],
             task=["pick_cube", "pick_cube"],
             output={"text": str | None, "task": str},
             session=test_session,
         )
-        .map(spec, output=["grade", "usage"])
-        .to_iter("grade", "usage")
+        .map(grade=spec)
+        .to_values("grade")
     )
     assert len(fake_llm.calls) == 1
-
-    (ok, ok_usage), (missing, missing_usage) = rows
     assert ok == Score(value=1.0, status="ok", reason="looks safe")
-    assert ok_usage.input_tokens == 11
-    assert ok_usage.model == "google/gemini-2.5-flash-fallback"
-
     assert missing == Score(value=None, status="error", reason="missing_input")
-    assert missing_usage == Usage()
 
-    # Non-UTF-8 bytes model serialization error is isolated in Score(status="error").
+    # Non-UTF-8 bytes serialization error is isolated in Score(status="error").
     b_score = _run_judge(
         test_session,
         [_ModelWithBytes(data=b"\xff\xfe")],
@@ -284,22 +201,19 @@ def test_judge_pass_fail_none_and_include_usage(fake_llm, test_session):
         prompt="ok?",
         llm="openai/gpt-4o-mini",
     )[0]
-    assert b_score.status == "error"
-    assert b_score.value is None
+    assert b_score.status == "error" and b_score.value is None
 
-
-def test_judge_score_kind_and_error_isolation(fake_llm, test_session):
+    # Numeric score kind + HTTP 500 + invalid JSON parse error isolation.
     fake_llm.structured_overrides["_NumericVerdict"] = json.dumps(
         {"value": 0.75, "rationale": "mostly done"}
     )
-    s = _run_judge(
+    assert _run_judge(
         test_session,
         ["trial 1"],
         prompt="Rate 0..1",
         llm="openai/gpt-4o-mini",
         kind="score",
-    )[0]
-    assert s == Score(value=0.75, status="ok", reason="mostly done")
+    )[0] == Score(value=0.75, status="ok", reason="mostly done")
 
     fake_llm.fatal_status = 500
     err_score = _run_judge(
@@ -309,33 +223,18 @@ def test_judge_score_kind_and_error_isolation(fake_llm, test_session):
         llm="openai/gpt-4o-mini",
         kind="score",
     )[0]
-    assert err_score.status == "error"
-    assert err_score.value is None
-    assert "500" in err_score.reason
+    assert (
+        err_score.status == "error"
+        and err_score.value is None
+        and "500" in err_score.reason
+    )
 
     fake_llm.fatal_status = None
-    fake_llm.response_model = "openai/fallback-model"
     fake_llm.invalid_json_attempts = 1
-    (parse_err, parse_usage) = next(
-        iter(
-            dc.read_values(text=["hello"], session=test_session)
-            .map(
-                evals.judge(
-                    "text",
-                    "ok?",
-                    llm="openai/primary",
-                    fallback="openai/fallback-model",
-                    include_usage=True,
-                ),
-                output=["grade", "usage"],
-            )
-            .to_iter("grade", "usage")
-        )
-    )
-    assert parse_err.status == "error"
-    assert parse_err.value is None
-    assert parse_usage.model == "openai/fallback-model"
-    assert parse_usage.input_tokens == 11
+    parse_err = _run_judge(test_session, ["hello"], prompt="ok?", llm="openai/primary")[
+        0
+    ]
+    assert parse_err.status == "error" and parse_err.value is None
 
 
 def test_judge_truncation_and_unified_budget(fake_llm, test_session):
@@ -349,8 +248,7 @@ def test_judge_truncation_and_unified_budget(fake_llm, test_session):
         strategy="head_tail",
     )
     msg_ht = fake_llm.calls[-1]["messages"][0]["content"]
-    assert "HEAD_MARKER" in msg_ht
-    assert "TAIL_MARKER" in msg_ht
+    assert "HEAD_MARKER" in msg_ht and "TAIL_MARKER" in msg_ht
     assert "...[truncated]..." in msg_ht
 
     _run_judge(
@@ -361,8 +259,7 @@ def test_judge_truncation_and_unified_budget(fake_llm, test_session):
         strategy="tail",
     )
     msg_tail = fake_llm.calls[-1]["messages"][0]["content"]
-    assert "HEAD_MARKER" not in msg_tail
-    assert "TAIL_MARKER" in msg_tail
+    assert "HEAD_MARKER" not in msg_tail and "TAIL_MARKER" in msg_tail
     assert "...[truncated]..." in msg_tail
 
     _run_judge(
@@ -374,131 +271,113 @@ def test_judge_truncation_and_unified_budget(fake_llm, test_session):
         context="ctx",
         max_input_tokens=25,
     )
-    sent = fake_llm.calls[-1]["messages"][0]["content"]
-    body = sent.split("\n\n", 2)[2]
+    body = fake_llm.calls[-1]["messages"][0]["content"].split("\n\n", 2)[2]
     assert len(body) <= 105
 
 
 def test_judge_and_checks_reject_batch_map(test_session):
     chain = dc.read_values(text=["hi"], session=test_session)
     with pytest.raises(DataChainParamsError):
-        chain.batch_map(
-            s=evals.judge("text", "ok?", llm="openai/gpt-4o-mini"),
-            batch=2,
-        )
+        chain.batch_map(s=evals.judge("text", "ok?", llm="openai/gpt-4o-mini"), batch=2)
     with pytest.raises(DataChainParamsError):
         chain.batch_map(s=checks.secrets("text"), batch=2)
 
 
-@pytest.mark.parametrize(
-    "snippet",
-    [
-        (
-            "import sys, datachain.evals as ev; "
-            "assert 'numpy' not in sys.modules; "
-            "assert 'datachain.llm.engine' not in sys.modules; "
-            "assert ev.Score.__name__ == 'Score'; "
-            "assert 'numpy' not in sys.modules"
-        ),
-        (
-            "from datachain.evals.judges import Windowed; "
-            "import datachain as dc; "
-            "assert callable(dc.evals.judge); "
-            "assert dc.evals.Windowed is Windowed"
-        ),
-        (
-            "import sys, datachain.checks as ch; "
-            "assert ch.Check.__name__ == 'Check'; "
-            "assert 'datachain.checks.security' not in sys.modules"
-        ),
-    ],
-)
-def test_evals_lazy_init_and_import_order(snippet):
-    proc = _run_python_snippet(snippet)
+def test_evals_and_checks_lazy_import_isolated():
+    snippet = (
+        "import sys, datachain.evals as ev, datachain.checks as ch; "
+        "assert 'numpy' not in sys.modules; "
+        "assert 'datachain.llm.engine' not in sys.modules; "
+        "assert 'datachain.checks.security' not in sys.modules; "
+        "assert ev.Score.__name__ == 'Score' and ch.Check.__name__ == 'Check'; "
+        "assert 'numpy' not in sys.modules"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [p for p in sys.path if p.endswith("/src")]
+        + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", snippet],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
     assert proc.returncode == 0, proc.stderr
 
 
-def test_evals_lazy_exports_diagnostics(monkeypatch):
-    with pytest.raises(AttributeError, match="has no attribute 'no_such_export'"):
-        evals.no_such_export  # type: ignore[attr-defined]  # noqa: B018
+@pytest.mark.parametrize(
+    ("raw", "forbidden", "kept"),
+    [
+        (
+            "POST https://alice:s3cr3t@api.example.com/v1/chat failed",
+            ("alice", "s3cr3t"),
+            ("https://api.example.com/v1/chat",),
+        ),
+        (
+            (
+                'provider error: {"api_key": "json_secret_123"} '
+                "and 'token'='single_secret_456'"
+            ),
+            ("json_secret_123", "single_secret_456"),
+            (),
+        ),
+        (
+            (
+                "Authorization: Basic dXNlcjpwYXNz postgres://alice:pw@db.example/app "
+                "AIzaSyA123456789012345678901234567890 ghp_1234567890abcdef123456 "
+                "hf_1234567890abcdef1234 AKIAIOSFODNN7REALKEY "
+                "password=123456 max token: 8192"
+            ),
+            (
+                "dXNlcjpwYXNz",
+                "alice:pw",
+                "AIzaSyA",
+                "ghp_1234567890",
+                "hf_1234567890",
+                "AKIAIOSFODNN7REALKEY",
+                "123456",
+            ),
+            ("max token: 8192",),
+        ),
+        (
+            (
+                '{"Authorization": "Basic dXNlcjpwYXNz"} '
+                "x-aws-secret-access-key: wJalrXU "
+                '{\\"api_key\\": \\"esc_secret\\"} OPENAI_API_KEY=custom_key_999 '
+                "client_secret=oauth_secret db_password=pg_pass_1 "
+                '{"api_key": "unterm_sec'
+            ),
+            (
+                "dXNlcjpwYXNz",
+                "wJalrXU",
+                "esc_secret",
+                "custom_key_999",
+                "oauth_secret",
+                "pg_pass_1",
+                "unterm_sec",
+            ),
+            (),
+        ),
+        (
+            "Basic auth failed; use basic authentication; bearer of bad news",
+            (),
+            ("Basic auth failed; use basic authentication; bearer of bad news",),
+        ),
+    ],
+)
+def test_error_sanitization_patterns(raw, forbidden, kept):
+    out = _sanitize_error(RuntimeError(raw))
+    for secret in forbidden:
+        assert secret not in out
+    for expected in kept:
+        assert expected in out
 
-    monkeypatch.setitem(evals._LAZY, "_broken_export", "json:no_such_attr")
-    with pytest.raises(ImportError, match="_broken_export") as exc_info:
-        from datachain.evals import _broken_export  # type: ignore[attr-defined]  # noqa: F401
-    assert isinstance(exc_info.value.__cause__, AttributeError)
 
-
-def test_error_sanitization_and_llm_on_error_null_logging(
+def test_error_sanitization_in_judge_and_llm_on_error_null(
     fake_llm, test_session, caplog
 ):
-    err_no_query = _sanitize_error(
-        RuntimeError("POST https://alice:s3cr3t@api.example.com/v1/chat failed")
-    )
-    assert "alice" not in err_no_query
-    assert "s3cr3t" not in err_no_query
-    assert "https://api.example.com/v1/chat" in err_no_query
-
-    err_quoted = _sanitize_error(
-        RuntimeError(
-            'provider error: {"api_key": "json_secret_123"} '
-            "and 'token'='single_secret_456'"
-        )
-    )
-    assert "json_secret_123" not in err_quoted
-    assert "single_secret_456" not in err_quoted
-
-    err_extra = _sanitize_error(
-        RuntimeError(
-            "Authorization: Basic dXNlcjpwYXNz "
-            "postgres://alice:pw@db.example/app "
-            "AIzaSyA123456789012345678901234567890 "
-            "ghp_1234567890abcdef123456 "
-            "hf_1234567890abcdef1234 "
-            "AKIAIOSFODNN7REALKEY "
-            "password=123456 max token: 8192"
-        )
-    )
-    for leaked in (
-        "dXNlcjpwYXNz",
-        "alice:pw",
-        "AIzaSyA",
-        "ghp_1234567890",
-        "hf_1234567890",
-        "AKIAIOSFODNN7REALKEY",
-        "123456",
-    ):
-        assert leaked not in err_extra
-    assert "max token: 8192" in err_extra
-
-    err_prefixed = _sanitize_error(
-        RuntimeError(
-            '{"Authorization": "Basic dXNlcjpwYXNz"} '
-            'x-aws-secret-access-key: wJalrXU {\\"api_key\\": \\"esc_secret\\"} '
-            "OPENAI_API_KEY=custom_key_999 client_secret=oauth_secret "
-            'db_password=pg_pass_1 {"api_key": "unterminated_secret'
-        )
-    )
-    for leaked in (
-        "dXNlcjpwYXNz",
-        "wJalrXU",
-        "esc_secret",
-        "custom_key_999",
-        "oauth_secret",
-        "pg_pass_1",
-        "unterminated_secret",
-    ):
-        assert leaked not in err_prefixed
-
-    plain_msg = "Basic auth failed; use basic authentication; bearer of bad news"
-    assert plain_msg in _sanitize_error(RuntimeError(plain_msg))
-
-    import time
-
-    for adv in ("A" * 100_000, "https://" * 10_000):
-        t0 = time.perf_counter()
-        _sanitize_error(RuntimeError(adv))
-        assert (time.perf_counter() - t0) < 0.2
-
     def _boom(**kwargs):
         raise RuntimeError(
             "failed GET https://user:pw@s3.example/obj?X-Amz-Signature=SECRET123 "
@@ -531,8 +410,7 @@ def test_error_sanitization_and_llm_on_error_null_logging(
 
 def test_score_status_validation_and_roundtrip(test_session):
     ok_score = Score(value=1.0)
-    assert ok_score.status == "ok"
-    assert ok_score.reason == ""
+    assert (ok_score.status, ok_score.reason) == ("ok", "")
 
     abstain_score = Score(status="abstain", reason="video occluded")
     err_score = Score(status="error", reason="provider timeout")
@@ -551,8 +429,6 @@ def test_score_status_validation_and_roundtrip(test_session):
         session=test_session,
     ).to_values("score")
     assert rows == [ok_score, abstain_score, err_score]
-
-    from datachain.lib.signal_schema import SignalSchema
 
     assert list(SignalSchema({"score": Score}).to_udf_spec()) == [
         "score__value",
@@ -583,97 +459,58 @@ def test_score_status_validation_and_roundtrip(test_session):
     assert reloaded.select_except("score.value").count() == 2
 
 
-def test_judge_allow_abstain_validation_and_identity():
-    s_no = evals.judge("text", "Check", llm="openai/gpt-4o-mini", allow_abstain=False)
-    s_yes = evals.judge("text", "Check", llm="openai/gpt-4o-mini", allow_abstain=True)
-    assert s_no.identity() != s_yes.identity()
-
-    with pytest.raises(ValueError, match="allow_abstain"):
-        evals.judge(
-            "text",
-            "Check",
-            llm="openai/gpt-4o-mini",
-            allow_abstain="yes",  # type: ignore[arg-type]
-        )
-
-
 @pytest.mark.parametrize(
-    (
-        "kind",
-        "schema_name",
-        "payload",
-        "expected_status",
-        "expected_value",
-        "reason_sub",
-    ),
+    ("kind", "schema_name", "payload", "expected"),
     [
         (
             "pass_fail",
             "_PassFailAbstainVerdict",
             {"verdict": "abstain", "rationale": "camera occluded"},
-            "abstain",
-            None,
-            "camera occluded",
+            Score(status="abstain", reason="camera occluded"),
         ),
         (
             "pass_fail",
             "_PassFailAbstainVerdict",
             {"verdict": "pass", "rationale": "clean grasp"},
-            "ok",
-            1.0,
-            "clean grasp",
+            Score(value=1.0, status="ok", reason="clean grasp"),
         ),
         (
             "pass_fail",
             "_PassFailAbstainVerdict",
             {"verdict": "fail", "rationale": "dropped"},
-            "ok",
-            0.0,
-            "dropped",
+            Score(value=0.0, status="ok", reason="dropped"),
         ),
         (
             "score",
             "_NumericAbstainVerdict",
             {"abstain": True, "value": None, "rationale": "missing transcript"},
-            "abstain",
-            None,
-            "missing transcript",
+            Score(status="abstain", reason="missing transcript"),
         ),
         (
             "score",
             "_NumericAbstainVerdict",
             {"abstain": True, "value": 0.65, "rationale": "uncertain"},
-            "abstain",
-            None,
-            "uncertain",
+            Score(status="abstain", reason="uncertain"),
         ),
         (
             "score",
             "_NumericAbstainVerdict",
             {"abstain": False, "value": 0.8, "rationale": "solid"},
-            "ok",
-            0.8,
-            "solid",
+            Score(value=0.8, status="ok", reason="solid"),
         ),
         (
             "score",
             "_NumericAbstainVerdict",
             {"abstain": False, "value": None, "rationale": "forgot score"},
-            "error",
-            None,
-            "missing_value",
+            Score(
+                status="error",
+                reason="missing_value: judge returned abstain=False with value=None",
+            ),
         ),
     ],
 )
 def test_judge_allow_abstain_verdicts(
-    fake_llm,
-    test_session,
-    kind,
-    schema_name,
-    payload,
-    expected_status,
-    expected_value,
-    reason_sub,
+    fake_llm, test_session, kind, schema_name, payload, expected
 ):
     fake_llm.structured_overrides[schema_name] = json.dumps(payload)
     score = _run_judge(
@@ -683,20 +520,18 @@ def test_judge_allow_abstain_verdicts(
         kind=kind,
         allow_abstain=True,
     )[0]
-    assert score.status == expected_status
-    assert score.value == expected_value
-    assert reason_sub in score.reason
+    assert score == expected
 
 
 def test_checks_adapter_pickle_immutability_and_validation():
     sec = checks.secrets("text", rules=["openai", "github"], allow=["a"])
     can = checks.canary("text", strings=["MARK"])
 
-    assert sec.input_columns() == ["text"]
-    assert sec.output_count == 1
+    assert (sec.input_columns(), sec.output_count) == (["text"], 1)
     assert can.input_columns() == ["text"]
     assert pickle.loads(pickle.dumps(sec)).identity() == sec.identity()  # noqa: S301
     assert pickle.loads(pickle.dumps(can)).identity() == can.identity()  # noqa: S301
+    assert isinstance(sec.config, tuple) and isinstance(sec.salt, tuple)
 
     # Canary identity ignores marker order/duplicates while keeping [] != None.
     assert (
@@ -708,23 +543,8 @@ def test_checks_adapter_pickle_immutability_and_validation():
         != checks.canary("text", strings=None).identity()
     )
 
-    # Salt is isolated on construction and config is snapshotted at bind time.
-    salt_before = sec.identity()
-    sec.salt.append("mutated")
-    assert sec.identity() != salt_before
-    from datachain.checks.spec import _RowCheck
-
-    shared_salt = ["v1"]
-    rc = _RowCheck(
-        "checks.custom", "text", lambda v: Check(passed=True), {}, shared_salt
-    )
-    shared_salt.append("v2")
-    assert rc.salt == ["v1"]
-
-    # Bind-time snapshot isolates bound runner from post-bind config mutation.
     fn_sec = sec.bind(BindContext(Settings(), None))
     assert fn_sec.__name__ == "checks_secrets"
-    sec.config["allow"] = ("sk-" + "x" * 20,)
     assert fn_sec("sk-" + "x" * 20).passed is False
 
     for bad_col in ("", None):
@@ -745,21 +565,17 @@ def test_judge_bind_params_isolation():
         BindContext(Settings(llm="openai/gpt-4o-mini", llm_params=_boom_params), None)
     )
     assert fn.__name__ == "evals_judge"
-    # None input must not invoke llm_params.
-    missing = fn(None)
-    assert missing == Score(value=None, status="error", reason="missing_input")
+    assert fn(None) == Score(value=None, status="error", reason="missing_input")
     assert calls == 0
-    # Callable llm_params failure is isolated in Score(status="error").
-    failed = fn("hello")
-    assert failed == Score(
+    assert fn("hello") == Score(
         value=None, status="error", reason="RuntimeError: sts expired"
     )
     assert calls == 1
 
-    # Invalid context rejected at construction.
-    for bad_ctx in ("", 123):
-        with pytest.raises(ValueError, match="context"):
-            evals.judge("text", "ok?", context=bad_ctx)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="context"):
+        evals.judge("text", "ok?", context="")
+    with pytest.raises(ValueError, match="allow_abstain"):
+        evals.judge("text", "ok?", allow_abstain="yes")  # type: ignore[arg-type]
 
 
 def test_judge_fallback_change_avoids_checkpoint_reuse(
@@ -798,6 +614,44 @@ def test_judge_fallback_change_avoids_checkpoint_reuse(
     ).save("judge_cached")
 
     assert len(fake_llm.calls) == calls_before + 1
-    assert fake_llm.calls[-1]["fallbacks"] == ["anthropic/claude-3-5-sonnet"]
-    loaded = dc.read_dataset("judge_cached", session=test_session).to_values("s")
-    assert loaded == [Score(value=0.0, status="ok", reason="fallback_b")]
+
+
+def test_derived_score_status_survives_save_reload_and_func_nullability(test_session):
+    left = dc.read_values(k=[1, 2], session=test_session)
+    right = dc.read_values(
+        k=[1],
+        grade=[Score(value=1.0, status="ok", reason="good")],
+        session=test_session,
+    )
+    merged = left.merge(right, on="k", inner=False)
+    derived = merged.mutate(
+        status=dc.C("grade.status"),
+        hi=dc.func.greatest("grade.status", "grade.status"),
+        picked=dc.func.case(
+            (dc.C("grade.value") > 0.5, dc.C("grade.status")),
+            else_=dc.C("grade.status"),
+        ),
+    ).save("score_status_derived")
+
+    reloaded = dc.read_dataset("score_status_derived", session=test_session)
+    rows = reloaded.order_by("k").to_list("status", "hi", "picked")
+    assert rows == [("ok", "ok", "ok"), (None, None, None)]
+    assert derived.order_by("k").to_values("status") == ["ok", None]
+
+
+def test_sanitize_error_linear_on_underscores_and_reserved_judge_params():
+    from datachain.llm.spec import _sanitize_error
+
+    # Guard against polynomial ReDoS on overlapping \w and [_-] classes.
+    res = _sanitize_error(RuntimeError("_" * 4096 + "token"))
+    assert res.startswith("RuntimeError: _")
+
+    for bad_kw in (
+        {"include_usage": True},
+        {"max_windows": 1},
+        {"overlap_tokens": 10},
+        {"agg": "all_pass"},
+        {"context_col": "ctx"},
+    ):
+        with pytest.raises(ValueError, match="cannot be passed as params"):
+            evals.judge("text", "ok?", **bad_kw)

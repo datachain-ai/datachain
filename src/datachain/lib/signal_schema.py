@@ -55,11 +55,7 @@ from datachain.lib.convert.flatten import (
     iter_field_columns,
     union_value_match,
 )
-from datachain.lib.convert.python_to_sql import (
-    is_scalar_sql_annotation,
-    python_to_sql,
-    unwrap_nullable_annotation,
-)
+from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.convert.unflatten import (
     ModelReader,
@@ -74,6 +70,7 @@ from datachain.lib.data_model import (
     arm_selector,
     compute_model_fingerprint,
     is_mapping_annotation,
+    is_nullable_scalar,
     is_sequence_annotation,
     is_tuple_annotation,
     key_needs_json_decode,
@@ -1241,12 +1238,12 @@ class SignalSchema:
 
     def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
-        type default: its base type maps to a scalar in ``NULLABLE_SCALARS`` and
-        it either accepts ``None`` or sits under an ``Optional[DataModel]``
-        ancestor."""
-        if not is_scalar_sql_annotation(anno):
+        type default: its base type is in ``NULLABLE_SCALARS`` (or a string
+        ``Literal``) and it is either an ``Optional[scalar]`` or sits under an
+        ``Optional[DataModel]`` ancestor."""
+        inner, is_optional = unwrap_optional(anno)
+        if not is_nullable_scalar(inner):
             return False
-        _, is_optional = unwrap_nullable_annotation(anno)
         return is_optional or self.enclosing_type_tag(db_col) is not None
 
     def _db_leaf_sql_type(self, path: list[str], anno: DataType) -> Any:
@@ -1940,7 +1937,16 @@ class SignalSchema:
                 new_values[name] = self.values[value.name]
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
-                new_values[name] = self.get_column_type(value.name, with_subtree=True)
+                col_type = self.get_column_type(value.name, with_subtree=True)
+                inner, is_opt = unwrap_optional(col_type)
+                db_col = self.to_db_col(value.name)
+                if (
+                    not is_opt
+                    and is_nullable_scalar(inner)
+                    and self.enclosing_type_tag(db_col) is not None
+                ):
+                    col_type = col_type | None  # type: ignore[assignment]
+                new_values[name] = col_type
             elif isinstance(value, Func):
                 # adding new signal with function
                 result_type = value.get_result_type(self)
@@ -2004,11 +2010,11 @@ class SignalSchema:
 
         def _nullable(type_: DataType, nullable: bool) -> DataType:
             # widen scalars/unions/models; collections can't be Nullable on CH
-            inner, is_optional = unwrap_nullable_annotation(type_)
+            inner, is_optional = unwrap_optional(type_)
             if not nullable or is_optional:
                 return type_
             if (
-                is_scalar_sql_annotation(inner)
+                is_nullable_scalar(inner)
                 or ModelStore.is_pydantic(inner)
                 or union_layout(inner) is not None
             ):

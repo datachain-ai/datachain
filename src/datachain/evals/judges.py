@@ -3,7 +3,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from typing import Any, Literal, cast, get_args
 
 from pydantic import BaseModel, Field
 
@@ -15,23 +15,21 @@ from datachain.llm.content import (
     DEFAULT_FRAMES,
     DEFAULT_MAX_EDGE,
     Text,
-    _single_user_message,
+    _format_messages,
     resolve_parts,
     to_text,
 )
 from datachain.llm.spec import (
-    LLMConfigError,
-    _canonical,
+    _bind_single_runner,
     _lazy_params,
+    _merged_public_params,
+    _resolve_model,
     _sanitize_error,
     _snapshot,
+    _snapshot_fallback,
+    _snapshot_llm_params,
     _validate_call_args,
-    _without_secrets,
 )
-from datachain.llm.types import Usage, _sum_costs, _sum_tokens
-
-if TYPE_CHECKING:
-    from datachain.lib.settings import Settings
 
 logger = logging.getLogger("datachain")
 
@@ -85,44 +83,68 @@ class Windowed:
 JudgeStrategy = Literal["head_tail", "tail", "windowed"] | Windowed
 
 _CHARS_PER_TOKEN = 4
-_MAX_MEDIA_LABEL_CHARS = 256
+_CTX_PREFIX_LEN = len("Context:\n")
 _TRUNCATE_MARKER = "\n...[truncated]...\n"
-_MISPLACED_JUDGE_PARAMS: dict[str, str] = {
-    "overlap_tokens": "strategy=Windowed(overlap_tokens=...)",
-    "max_windows": "strategy=Windowed(max_windows=...)",
-    "agg": "strategy=Windowed(agg=...)",
-    "window_overlap_tokens": "strategy=Windowed(overlap_tokens=...)",
-    "window_agg": "strategy=Windowed(agg=...)",
-    "truncate": "strategy='head_tail' / 'tail' or strategy=Windowed(...)",
-    "context_col": "context=...",
+_JUDGE_RESERVED_PARAMS = engine.RESERVED_PARAMS | {
+    "on_error",
+    "include_usage",
+    "max_windows",
+    "overlap_tokens",
+    "agg",
+    "context_col",
 }
-_JUDGE_RESERVED_PARAMS = (
-    engine.RESERVED_PARAMS | {"on_error"} | frozenset(_MISPLACED_JUDGE_PARAMS)
-)
 
 
-class _PassFailVerdict(BaseModel):
+class _Verdict(BaseModel):
+    rationale: str = ""
+
+    def to_score(self) -> Score:
+        raise NotImplementedError
+
+
+class _PassFailVerdict(_Verdict):
     passed: bool
-    rationale: str = ""
+
+    def to_score(self) -> Score:
+        return Score(value=float(self.passed), status="ok", reason=self.rationale)
 
 
-class _PassFailAbstainVerdict(BaseModel):
+class _PassFailAbstainVerdict(_Verdict):
     verdict: Literal["pass", "fail", "abstain"]
-    rationale: str = ""
+
+    def to_score(self) -> Score:
+        if self.verdict == "abstain":
+            return Score(status="abstain", reason=self.rationale)
+        return Score(
+            value=1.0 if self.verdict == "pass" else 0.0,
+            status="ok",
+            reason=self.rationale,
+        )
 
 
-class _NumericVerdict(BaseModel):
+class _NumericVerdict(_Verdict):
     value: float = Field(allow_inf_nan=False)
-    rationale: str = ""
+
+    def to_score(self) -> Score:
+        return Score(value=self.value, status="ok", reason=self.rationale)
 
 
-class _NumericAbstainVerdict(BaseModel):
+class _NumericAbstainVerdict(_Verdict):
     abstain: bool = False
     value: float | None = Field(default=None, allow_inf_nan=False)
-    rationale: str = ""
+
+    def to_score(self) -> Score:
+        if self.abstain:
+            return Score(status="abstain", reason=self.rationale)
+        if self.value is None:
+            return Score(
+                status="error",
+                reason="missing_value: judge returned abstain=False with value=None",
+            )
+        return Score(value=self.value, status="ok", reason=self.rationale)
 
 
-_VERDICT_SCHEMAS: dict[tuple[JudgeKind, bool], type[BaseModel]] = {
+_VERDICT_SCHEMAS: dict[tuple[JudgeKind, bool], type[_Verdict]] = {
     ("pass_fail", False): _PassFailVerdict,
     ("pass_fail", True): _PassFailAbstainVerdict,
     ("score", False): _NumericVerdict,
@@ -130,9 +152,7 @@ _VERDICT_SCHEMAS: dict[tuple[JudgeKind, bool], type[BaseModel]] = {
 }
 
 
-def _truncate_chars(
-    text: str, max_chars: int, mode: Literal["tail", "head_tail"] = "head_tail"
-) -> str:
+def _truncate_chars(text: str, max_chars: int, mode: TruncateMode = "head_tail") -> str:
     if max_chars <= 0:
         return ""
     if len(text) <= max_chars:
@@ -146,78 +166,44 @@ def _truncate_chars(
     return text[:head] + _TRUNCATE_MARKER + text[-(keep - head) :]
 
 
-def _is_media_label(parts: list[Any], idx: int, max_chars: int) -> bool:
-    part = parts[idx]
-    return (
-        isinstance(part, Text)
-        and idx + 1 < len(parts)
-        and not isinstance(parts[idx + 1], Text)
-        and bool(part.text.strip())
-        and len(part.text) <= max_chars
-    )
-
-
 def _apply_text_budget(
     input_parts: list[Any],
-    ctx_parts: list[Any],
+    ctx_text: str | None,
     max_input_tokens: int,
     strategy: TruncateMode,
-) -> list[Any]:
+) -> tuple[list[Any] | None, str | None]:
     budget = max_input_tokens * _CHARS_PER_TOKEN
-    all_parts = [*input_parts, *ctx_parts]
-    total_all = sum(len(p.text) for p in all_parts if isinstance(p, Text))
-    if total_all <= budget:
-        return all_parts
+    ctx_len = (_CTX_PREFIX_LEN + len(ctx_text)) if ctx_text else 0
+    is_single_text = len(input_parts) == 1 and isinstance(input_parts[0], Text)
 
-    pinned_idx = {
-        i
-        for i in range(len(input_parts))
-        if _is_media_label(input_parts, i, _MAX_MEDIA_LABEL_CHARS)
-    }
-    text_pos = [
-        i
-        for i, p in enumerate(input_parts)
-        if isinstance(p, Text) and i not in pinned_idx
-    ]
-    pinned_chars = sum(len(input_parts[i].text) for i in pinned_idx)
-    avail = max(0, budget - pinned_chars)
+    if not is_single_text:
+        media_text_chars = sum(len(p.text) for p in input_parts if isinstance(p, Text))
+        if media_text_chars >= budget:
+            return None, None
+        avail = budget - media_text_chars
+        if ctx_text and ctx_len > avail:
+            body_cap = avail - _CTX_PREFIX_LEN
+            if body_cap <= 0:
+                return None, None
+            ctx_text = _truncate_chars(ctx_text, body_cap, strategy)
+        return input_parts, ctx_text
 
-    # Preserve short context intact (capped at half of avail when input needs space).
-    kept_ctx = list(ctx_parts)
-    ctx_chars = sum(len(p.text) for p in kept_ctx if isinstance(p, Text))
-    input_total = sum(len(input_parts[i].text) for i in text_pos)
-    if kept_ctx and ctx_chars > 0:
-        max_ctx = max(0, avail - input_total)
-        ctx_cap = max(max_ctx, avail // 2) if text_pos else avail
-        if ctx_chars > ctx_cap:
-            ctx_text = kept_ctx[0].text
-            prefix = "Context:\n" if ctx_text.startswith("Context:\n") else ""
-            body_cap = max(0, ctx_cap - len(prefix))
-            truncated_ctx = (
-                prefix + _truncate_chars(ctx_text[len(prefix) :], body_cap, strategy)
-                if body_cap > 0
-                else _truncate_chars(ctx_text, ctx_cap, strategy)
+    text = input_parts[0].text
+    if len(text) + ctx_len <= budget:
+        return input_parts, ctx_text
+
+    # Preserve short context intact (capped at half of budget when input needs space).
+    if ctx_text:
+        ctx_cap = max(0, budget - len(text), budget // 2)
+        if ctx_len > ctx_cap:
+            body_cap = ctx_cap - _CTX_PREFIX_LEN
+            ctx_text = (
+                _truncate_chars(ctx_text, body_cap, strategy) if body_cap > 0 else None
             )
-            kept_ctx = [Text(truncated_ctx)] if truncated_ctx else []
-            ctx_chars = len(truncated_ctx)
+            ctx_len = (_CTX_PREFIX_LEN + len(ctx_text)) if ctx_text else 0
 
-    out = list(input_parts)
-    rem_budget = max(0, avail - ctx_chars)
-    rem_total = input_total
-    for idx, pos in enumerate(text_pos):
-        text = input_parts[pos].text
-        alloc = (
-            rem_budget
-            if idx == len(text_pos) - 1
-            else max(0, int(rem_budget * (len(text) / max(1, rem_total))))
-        )
-        out[pos] = Text(_truncate_chars(text, alloc, strategy))
-        rem_budget = max(0, rem_budget - len(out[pos].text))
-        rem_total = max(1, rem_total - len(text))
-
-    combined = [*out, *kept_ctx]
-    non_empty = [p for p in combined if not (isinstance(p, Text) and not p.text)]
-    return non_empty or combined
+    truncated = _truncate_chars(text, max(0, budget - ctx_len), strategy)
+    return ([Text(truncated)] if truncated else []), ctx_text
 
 
 def _verdict_field_desc(kind: JudgeKind, *, allow_abstain: bool) -> str:
@@ -232,78 +218,34 @@ def _verdict_field_desc(kind: JudgeKind, *, allow_abstain: bool) -> str:
 
 
 def _judge_messages(
-    prompt: str, kind: JudgeKind, parts: list[Any], *, allow_abstain: bool
+    prompt: str,
+    kind: JudgeKind,
+    parts: list[Any],
+    ctx_text: str | None,
+    *,
+    allow_abstain: bool,
 ) -> list[dict[str, Any]]:
     field_desc = _verdict_field_desc(kind, allow_abstain=allow_abstain)
     instruction = (
         f"{prompt}\n\nReturn a JSON object with {field_desc} and brief `rationale`."
     )
-    return _single_user_message(
-        [Text(instruction).as_part(), *(p.as_part() for p in parts)]
-    )
+    return _format_messages(instruction, parts, ctx_text)
 
 
-def _partition_windowed_parts(
-    input_parts: list[Any], budget_chars: int
-) -> tuple[str, list[Any], int]:
-    """Split input parts into narrative text and ordered pinned media/label pairs."""
-    narrative: list[str] = []
-    pinned: list[Any] = []
-    pinned_chars = 0
-    max_label = min(_MAX_MEDIA_LABEL_CHARS, budget_chars - 1)
-    i = 0
-    while i < len(input_parts):
-        part = input_parts[i]
-        if isinstance(part, Text):
-            if _is_media_label(input_parts, i, max_label):
-                pinned.extend((part, input_parts[i + 1]))
-                pinned_chars += len(part.text)
-                i += 2
-                continue
-            narrative.append(part.text)
-        else:
-            pinned.append(part)
-        i += 1
-    return "\n\n".join(narrative), pinned, pinned_chars
-
-
-def _sum_usage(usages: list[Usage | None]) -> Usage | None:
-    present = [u for u in usages if u is not None]
-    if not present:
-        return None
-    models = {u.model for u in present if u.model}
-    return Usage(
-        input_tokens=_sum_tokens(u.input_tokens for u in present) or 0,
-        output_tokens=_sum_tokens(u.output_tokens for u in present) or 0,
-        model=next(iter(models)) if len(models) == 1 else "",
-        cache_read_tokens=_sum_tokens(u.cache_read_tokens for u in present),
-        reasoning_tokens=_sum_tokens(u.reasoning_tokens for u in present),
-        cost_usd=_sum_costs(u.cost_usd if u is not None else None for u in usages),
-    )
-
-
-def _error_result(exc: Exception) -> tuple[Score, Usage | None]:
+def _error_result(exc: Exception) -> Score:
+    if isinstance(exc, ImportError):
+        raise exc
     safe_err = _sanitize_error(exc)
     logger.warning(
         "evals.judge failed for a row, recording status='error': %s", safe_err
     )
-    raw_usage = getattr(exc, "usage", None)
-    usage = raw_usage if isinstance(raw_usage, Usage) else None
-    return Score(status="error", reason=safe_err), usage
+    return Score(status="error", reason=safe_err)
 
 
-def _window_result(
-    idx: int,
-    win: Score,
-    n_windows: int,
-    results: list[tuple[Score, Usage | None]],
-) -> tuple[Score, Usage | None]:
+def _window_result(idx: int, win: Score, n_windows: int) -> Score:
     tag = f"[window {idx}/{n_windows}]"
     reason = f"{tag} {win.reason}" if win.reason else tag
-    return (
-        win.model_copy(update={"reason": reason}),
-        _sum_usage([u for _, u in results]),
-    )
+    return win.model_copy(update={"reason": reason})
 
 
 def _normalize_strategy(
@@ -353,16 +295,11 @@ class JudgeSpec(BoundSpec):
     llm: str | None = None
     retries: int = 2
     fallback: str | list[str] | None = None
-    include_usage: bool = False
     params: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.col, str) or not self.col:
             raise ValueError("col must be a non-empty column name")
-        if self.context_col is not None and (
-            not isinstance(self.context_col, str) or not self.context_col
-        ):
-            raise ValueError("context must be a non-empty column name")
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ValueError("prompt must be a non-empty string")
         if self.llm is not None and (
@@ -375,10 +312,6 @@ class JudgeSpec(BoundSpec):
             raise ValueError(  # noqa: TRY004
                 f"allow_abstain must be a bool, got {self.allow_abstain!r}"
             )
-        if not isinstance(self.include_usage, bool):
-            raise ValueError(  # noqa: TRY004
-                f"include_usage must be a bool, got {self.include_usage!r}"
-            )
         if (
             not isinstance(self.max_input_tokens, int)
             or isinstance(self.max_input_tokens, bool)
@@ -390,13 +323,6 @@ class JudgeSpec(BoundSpec):
         self.strategy = _normalize_strategy(
             self.strategy, self.kind, self.max_input_tokens
         )
-        misplaced = sorted(_MISPLACED_JUDGE_PARAMS.keys() & self.params.keys())
-        if misplaced:
-            hints = "; ".join(
-                f"{name} -> pass via {_MISPLACED_JUDGE_PARAMS[name]}"
-                for name in misplaced
-            )
-            raise ValueError(f"unsupported evals.judge() keyword argument(s): {hints}")
         _validate_call_args(
             col=self.col,
             context_col=self.context_col,
@@ -409,39 +335,24 @@ class JudgeSpec(BoundSpec):
             owner="datachain.evals.judge",
         )
 
-    def _resolve_model(self, settings: "Settings") -> str:
-        model = self.llm or settings.llm
-        if not model or (isinstance(model, str) and not model.strip()):
-            raise LLMConfigError(
-                "no model configured for evals.judge(); set one with "
-                '.settings(llm="openai/gpt-4o-mini") or a per-call llm=...'
-            )
-        return model
+    def identity(self, model: str | None = None, llm_params: Any = None) -> str:
+        """Deterministic config hash over static judge settings.
 
-    def _identity_payload(
-        self, model: str | None = None, llm_params: Any = None
-    ) -> dict[str, Any]:
-        if model is not None and not isinstance(model, str):
-            raise TypeError(f"model must be a str or None, got {type(model).__name__}")
-        resolved_model = self.llm if model is None else model
-        merged = (
-            {**llm_params, **self.params}
-            if isinstance(llm_params, dict)
-            else self.params
-        )
+        Callable `llm_params` are excluded from the hash (they are evaluated at
+        worker startup for credentials/tokens).
+        """
         payload: dict[str, Any] = {
-            "llm": resolved_model,
+            "llm": self.llm if model is None else model,
             "col": self.col,
             "context_col": self.context_col,
             "prompt": self.prompt,
             "kind": self.kind,
             "allow_abstain": self.allow_abstain,
-            "include_usage": self.include_usage,
             "retries": self.retries,
             "frames": self.frames,
             "max_edge": self.max_edge,
             "max_input_tokens": self.max_input_tokens,
-            "params": repr(_canonical(_without_secrets(merged))),
+            "params": repr(_merged_public_params(self.params, llm_params)),
         }
         if isinstance(self.strategy, Windowed):
             payload["strategy"] = {
@@ -454,54 +365,25 @@ class JudgeSpec(BoundSpec):
             payload["strategy"] = self.strategy
         if (fallbacks := engine._fallbacks(self.fallback)) is not None:
             payload["fallback"] = fallbacks
-        return payload
-
-    def identity(self, model: str | None = None, llm_params: Any = None) -> str:
-        """Deterministic config hash over static judge settings.
-
-        Callable `llm_params` are excluded from the hash (they are evaluated at
-        worker startup for credentials/tokens).
-        """
-        payload = self._identity_payload(model, llm_params)
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
-    def _verdict_to_result(
-        self, verdict: BaseModel, usage: Usage | None
-    ) -> tuple[Score, Usage | None]:
-        reason: str = verdict.rationale or ""  # type: ignore[attr-defined]
-        if self.kind == "pass_fail":
-            if self.allow_abstain:
-                v: str = verdict.verdict  # type: ignore[attr-defined]
-                if v == "abstain":
-                    return Score(status="abstain", reason=reason), usage
-                return Score(
-                    value=1.0 if v == "pass" else 0.0, status="ok", reason=reason
-                ), usage
-            passed: bool = verdict.passed  # type: ignore[attr-defined]
-            return Score(value=float(passed), status="ok", reason=reason), usage
-        if self.allow_abstain and verdict.abstain:  # type: ignore[attr-defined]
-            return Score(status="abstain", reason=reason), usage
-        if verdict.value is None:  # type: ignore[attr-defined]
-            return (
-                Score(
-                    status="error",
-                    reason=(
-                        "missing_value: judge returned abstain=False with value=None"
-                    ),
-                ),
-                usage,
-            )
-        return Score(value=verdict.value, status="ok", reason=reason), usage  # type: ignore[attr-defined]
-
     def _call_window(
-        self, model: str, params: dict[str, Any], parts: list[Any]
-    ) -> tuple[Score, Usage | None]:
+        self,
+        model: str,
+        params: dict[str, Any],
+        parts: list[Any],
+        ctx_text: str | None,
+    ) -> Score:
         try:
             messages = _judge_messages(
-                self.prompt, self.kind, parts, allow_abstain=self.allow_abstain
+                self.prompt,
+                self.kind,
+                parts,
+                ctx_text,
+                allow_abstain=self.allow_abstain,
             )
-            verdict, usage = engine.complete_structured(
+            verdict, _ = engine.complete_structured(
                 model,
                 messages,
                 _VERDICT_SCHEMAS[(self.kind, self.allow_abstain)],
@@ -509,110 +391,89 @@ class JudgeSpec(BoundSpec):
                 self.fallback,
                 params,
             )
-            return self._verdict_to_result(verdict, usage)
-        except ImportError:
-            raise
+            return verdict.to_score()
         except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score
             return _error_result(exc)
 
     def _aggregate_windows(
-        self,
-        strategy: Windowed,
-        results: list[tuple[Score, Usage | None]],
-        n_windows: int,
-    ) -> tuple[Score, Usage | None]:
+        self, strategy: Windowed, results: list[Score], n_windows: int
+    ) -> Score:
         first = next(
-            ((i, s) for i, (s, _) in enumerate(results, 1) if s.status == "error"),
+            ((i, s) for i, s in enumerate(results, 1) if s.status == "error"),
             None,
         ) or next(
-            ((i, s) for i, (s, _) in enumerate(results, 1) if s.status == "abstain"),
+            ((i, s) for i, s in enumerate(results, 1) if s.status == "abstain"),
             None,
         )
         if first is not None:
-            return _window_result(*first, n_windows, results)
+            return _window_result(*first, n_windows)
         if self.kind == "pass_fail":
             reason = " | ".join(
                 f"[window {i}/{n_windows}] {s.reason}"
                 if s.reason
                 else f"[window {i}/{n_windows}]"
-                for i, (s, _) in enumerate(results, 1)
+                for i, s in enumerate(results, 1)
             )
-            return (
-                results[0][0].model_copy(update={"reason": reason}),
-                _sum_usage([u for _, u in results]),
-            )
-        best_i, (best_s, _) = (min if strategy.agg == "min" else max)(
-            enumerate(results, 1), key=lambda item: cast("float", item[1][0].value)
+            return results[0].model_copy(update={"reason": reason})
+        best_i, best_s = (min if strategy.agg == "min" else max)(
+            enumerate(results, 1), key=lambda item: cast("float", item[1].value)
         )
-        return _window_result(best_i, best_s, n_windows, results)
+        return _window_result(best_i, best_s, n_windows)
 
-    def _refuse(self, msg: str) -> tuple[Score, Usage | None]:
+    def _refuse(self, msg: str) -> Score:
         status: Literal["abstain", "error"] = (
             "abstain" if self.allow_abstain else "error"
         )
-        return Score(status=status, reason=msg), None
+        return Score(status=status, reason=msg)
 
     def _run_windowed(
         self,
         strategy: Windowed,
         model: str,
         params: dict[str, Any],
-        input_parts: list[Any],
-        ctx_parts: list[Any],
-    ) -> tuple[Score, Usage | None]:
+        text_str: str,
+        ctx_text: str | None,
+    ) -> Score:
         budget = self.max_input_tokens * _CHARS_PER_TOKEN
-        text_str, pinned_parts, pinned_chars = _partition_windowed_parts(
-            input_parts, budget
-        )
-        avail = budget - pinned_chars
-        if avail <= 0:
-            return self._refuse("pinned context exceeds max_input_tokens budget")
         # Account for "Context:\n..." plus the "\n\n" separator added in messages.
-        ctx_chars = len(ctx_parts[0].text) + 2 if ctx_parts else 0
-        min_window = max(1, avail // 2)
+        ctx_chars = (_CTX_PREFIX_LEN + len(ctx_text) + 2) if ctx_text else 0
+        min_window = max(1, budget // 2)
         if (
-            ctx_parts
-            and (avail - ctx_chars) < min_window
-            and len(text_str) > avail - ctx_chars
+            ctx_text
+            and (budget - ctx_chars) < min_window
+            and len(text_str) > budget - ctx_chars
         ):
-            # Reserve at least half of avail for the window so oversized context
+            # Reserve at least half of budget for the window so oversized context
             # falls back to head_tail truncation instead of hard-failing every row.
-            ctx_budget = (avail // 2) - 2
-            prefix = "Context:\n" if ctx_parts[0].text.startswith("Context:\n") else ""
-            body_budget = ctx_budget - len(prefix)
+            body_budget = (budget // 2) - 2 - _CTX_PREFIX_LEN
             if body_budget <= 0:
                 return self._refuse("context exceeds max_input_tokens budget")
-            body = ctx_parts[0].text[len(prefix) :]
-            ctx_parts = [Text(prefix + _truncate_chars(body, body_budget, "head_tail"))]
-            ctx_chars = len(ctx_parts[0].text) + 2
-        remaining = avail - ctx_chars
+            ctx_text = _truncate_chars(ctx_text, body_budget, "head_tail")
+            ctx_chars = _CTX_PREFIX_LEN + len(ctx_text) + 2
+        remaining = budget - ctx_chars
         if len(text_str) <= remaining:
-            return self._call_window(model, params, [*input_parts, *ctx_parts])
+            return self._call_window(model, params, [Text(text_str)], ctx_text)
 
         overlap = min(strategy.overlap_tokens * _CHARS_PER_TOKEN, remaining // 2)
         stride = remaining - overlap
         n_windows = 1 + (len(text_str) - remaining + stride - 1) // stride
         if n_windows > strategy.max_windows:
-            msg = (
+            return self._refuse(
                 f"input requires {n_windows} windows > max_windows="
                 f"{strategy.max_windows}"
             )
-            return self._refuse(msg)
 
-        results: list[tuple[Score, Usage | None]] = []
+        results: list[Score] = []
         for idx in range(1, n_windows + 1):
             start = (idx - 1) * stride
             chunk = text_str[start : start + remaining]
-            win, usage = self._call_window(
+            win = self._call_window(
                 model,
                 params,
-                [
-                    Text(f"[Window {idx}/{n_windows}]\n{chunk}"),
-                    *pinned_parts,
-                    *ctx_parts,
-                ],
+                [Text(f"[Window {idx}/{n_windows}]\n{chunk}")],
+                ctx_text,
             )
-            results.append((win, usage))
+            results.append(win)
             if (
                 (strategy.agg == "any_fail" and win.status == "ok" and win.value == 0.0)
                 or (
@@ -621,30 +482,34 @@ class JudgeSpec(BoundSpec):
                 )
                 or (strategy.agg in ("min", "max") and win.status == "error")
             ):
-                return _window_result(idx, win, n_windows, results)
+                return _window_result(idx, win, n_windows)
         return self._aggregate_windows(strategy, results, n_windows)
 
     def _run_strategy(
         self, model: str, params: dict[str, Any], value: Any, context: Any
-    ) -> tuple[Score, Usage | None]:
+    ) -> Score:
         input_parts: list[Any] = list(
             resolve_parts(value, frames=self.frames, max_edge=self.max_edge)
         )
-        ctx_parts = (
-            [Text(f"Context:\n{ctx_text}")]
-            if context is not None and (ctx_text := to_text(context))
-            else []
-        )
-        if isinstance(self.strategy, Windowed):
+        ctx_text = to_text(context) if context is not None else None
+        ctx_text = ctx_text or None
+        if isinstance(self.strategy, Windowed) and (
+            len(input_parts) == 1 and isinstance(input_parts[0], Text)
+        ):
             return self._run_windowed(
-                self.strategy, model, params, input_parts, ctx_parts
+                self.strategy, model, params, input_parts[0].text, ctx_text
             )
-        if self.strategy == "windowed":
-            raise AssertionError("strategy='windowed' should be normalized")
-        parts = _apply_text_budget(
-            input_parts, ctx_parts, self.max_input_tokens, self.strategy
+        mode: TruncateMode = (
+            "head_tail"
+            if isinstance(self.strategy, Windowed)
+            else cast("TruncateMode", self.strategy)
         )
-        return self._call_window(model, params, parts)
+        parts, budgeted_ctx = _apply_text_budget(
+            input_parts, ctx_text, self.max_input_tokens, mode
+        )
+        if parts is None:
+            return self._refuse("media labels exceed max_input_tokens budget")
+        return self._call_window(model, params, parts, budgeted_ctx)
 
     def _run(
         self,
@@ -652,25 +517,14 @@ class JudgeSpec(BoundSpec):
         params: dict[str, Any] | Callable[[], dict[str, Any]],
         value: Any,
         context: Any = None,
-    ) -> Any:
+    ) -> Score:
         try:
             if value is None:
-                score, usage = Score(status="error", reason="missing_input"), None
-            else:
-                resolved_params = params() if callable(params) else params
-                score, usage = self._run_strategy(
-                    model, resolved_params, value, context
-                )
-        except ImportError:
-            raise
+                return Score(status="error", reason="missing_input")
+            resolved_params = params() if callable(params) else params
+            return self._run_strategy(model, resolved_params, value, context)
         except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score
-            score, usage = _error_result(exc)
-        if self.include_usage:
-            return (score, usage if usage is not None else Usage())
-        return score
-
-    def return_annotation(self) -> Any:
-        return tuple[Score, Usage] if self.include_usage else Score
+            return _error_result(exc)
 
     def bind(self, ctx: BindContext) -> Callable:
         if ctx.target is not None and (
@@ -680,47 +534,29 @@ class JudgeSpec(BoundSpec):
             raise DataChainParamsError(
                 "evals.judge() processes one row at a time; use .map()"
             )
-        model = self._resolve_model(ctx.settings)
-        llm_params = (
-            _snapshot(ctx.settings.llm_params)
-            if isinstance(ctx.settings.llm_params, dict)
-            else ctx.settings.llm_params
-        )
+        model = _resolve_model(self.llm, ctx.settings, op="evals.judge()")
+        llm_params = _snapshot_llm_params(ctx.settings.llm_params)
         config_hash = self.identity(model, llm_params)
         spec = replace(
             self,
-            fallback=(
-                list(self.fallback)
-                if isinstance(self.fallback, list)
-                else self.fallback
-            ),
+            fallback=_snapshot_fallback(self.fallback),
             params=_snapshot(self.params),
         )
         params = _lazy_params(llm_params, spec.params)
-
-        if spec.context_col:
-
-            def run_with_context(value, context, _id=config_hash):
-                return spec._run(model, params, value, context)
-
-            fn: Callable = run_with_context
-        else:
-
-            def run(value, _id=config_hash):
-                return spec._run(model, params, value, None)
-
-            fn = run
-
-        fn.__annotations__["return"] = spec.return_annotation()
-        fn.__name__ = fn.__qualname__ = "evals_judge"
-        return fn
+        return _bind_single_runner(
+            spec.context_col is not None,
+            config_hash,
+            lambda value, context: spec._run(model, params, value, context),
+            return_type=Score,
+            name="evals_judge",
+        )
 
     def input_columns(self) -> list[str]:
         return [self.col, self.context_col] if self.context_col else [self.col]
 
     @property
     def output_count(self) -> int:
-        return 2 if self.include_usage else 1
+        return 1
 
 
 def judge(
@@ -737,7 +573,6 @@ def judge(
     llm: str | None = None,
     retries: int = 2,
     fallback: str | list[str] | None = None,
-    include_usage: bool = False,
     **params: Any,
 ) -> JudgeSpec:
     """Score each row with an LLM judge inside `.map()`.
@@ -767,13 +602,11 @@ def judge(
             `.settings(llm=...)`.
         retries: Transient provider error retry budget.
         fallback: Model string(s) tried if the primary model fails.
-        include_usage: If `True`, return `(Score, Usage)` as two columns
-            (`chain.map(evals.judge(..., include_usage=True), output=["g", "u"])`).
         **params: Extra arguments forwarded to the underlying model call.
 
     Returns:
         A `Score` column with `value`, `status` (`"ok"`, `"abstain"`, `"error"`),
-        and `reason` (or `(Score, Usage)` when `include_usage=True`).
+        and `reason`.
 
     Example:
         ```py
@@ -801,6 +634,5 @@ def judge(
         llm=llm,
         retries=retries,
         fallback=fallback,
-        include_usage=include_usage,
         params=params,
     )

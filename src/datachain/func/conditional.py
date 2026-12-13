@@ -6,10 +6,8 @@ from sqlalchemy import not_ as sql_not
 from sqlalchemy import or_ as sql_or
 from sqlalchemy import true as sql_true
 
-from datachain.lib.convert.python_to_sql import (
-    is_scalar_sql_annotation,
-    python_to_sql,
-)
+from datachain.lib.convert.python_to_sql import python_to_sql
+from datachain.lib.data_model import is_nullable_scalar, unwrap_optional
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import conditional
@@ -61,13 +59,12 @@ class _CaseFunc(Func):
             return True
         if signals_schema is None:
             return False
+        inner, _ = unwrap_optional(col_type or self.get_result_type(signals_schema))
         values = [
             self.kwargs["else_"],
             *(b[1] for b in self.cols if isinstance(b, tuple)),
         ]
-        return is_scalar_sql_annotation(
-            col_type or self.get_result_type(signals_schema)
-        ) and any(
+        return is_nullable_scalar(inner) and any(
             isinstance(value, (ColumnExpr, Func))
             and _source_is_nullable(value, signals_schema)
             for value in values

@@ -40,8 +40,8 @@ Never use: `from datachain import File, C, func`
 - `.mutate(new_col=dc.func.path.file_ext("file.path"))` -- SQL-compiled column derivation
 - `.batch_map(result=my_batch_function, batch=32)` -- lists of inputs with one output per input; subclass `dc.BatchMapper` for model setup ([guide](https://docs.datachain.ai/guide/batch-inference/))
 - `.map(result=my_function)` -- Python operation per record (needs `settings(parallel=N)` for perf)
-- `.map(leak=dc.checks.secrets("col"))`, `dc.checks.canary()` -- deterministic zero-token checks returning `Check(passed, rules, details, error)` (run before LLM calls)
-- `.settings(llm="openai/gpt-4o-mini").map(grade=dc.evals.judge("col", prompt))` -- LLM judge returning `Score(value, status, reason)` (for token/cost tracking use `.map(dc.evals.judge("col", prompt, include_usage=True), output=["grade", "usage"])`)
+- `.map(leak=dc.checks.secrets("col"))`, `dc.checks.canary("col")` -- deterministic zero-token checks returning `Check(passed, rules, details, error)` (run before LLM calls)
+- `.settings(llm="openai/gpt-4o-mini").map(grade=dc.evals.judge("col", prompt))` -- LLM judge returning `Score(value, status, reason)`
 - `.gen(chunks=split_function)` -- expand one record to many
 - `.agg(summary=aggregate_fn, partition_by="group_col")` -- group and reduce
 - `.merge(other, on="key")` -- join two chains

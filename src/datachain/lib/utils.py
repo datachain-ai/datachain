@@ -217,11 +217,7 @@ def type_to_str(  # noqa: C901, PLR0911, PLR0912
                 warn_with=warn_with,
                 register_pydantic=register_pydantic,
             )
-            return (
-                type_str
-                if type_str.startswith("Optional[")
-                else f"Optional[{type_str}]"
-            )
+            return f"Optional[{type_str}]"
         arm_names = [
             type_to_str(
                 arg,
@@ -295,24 +291,10 @@ def type_to_str(  # noqa: C901, PLR0911, PLR0912
             register_pydantic=register_pydantic,
         )
     if origin in (Literal, LiteralEx) or type_ in (Literal, LiteralEx):
-        from enum import Enum
-
         args = get_args(type_)
-        has_none = None in args
-        non_none = [arg for arg in args if arg is not None]
-        lit_types = {type(arg) for arg in non_none}
-        base = "Literal"
-        if len(lit_types) == 1:
-            lit_type = next(iter(lit_types))
-            if lit_type in (bool, int, bytes):
-                base = lit_type.__name__
-            elif issubclass(lit_type, Enum):
-                enum_val_types = {type(arg.value) for arg in non_none}
-                if len(enum_val_types) == 1:
-                    enum_val_type = next(iter(enum_val_types))
-                    if enum_val_type in (bool, int, bytes):
-                        base = enum_val_type.__name__
-        return f"Optional[{base}]" if has_none else base
+        if args and all(isinstance(a, str) for a in args):
+            return "str"
+        return "Literal"
     if Any in (origin, type_):
         return "Any"
     if Final in (origin, type_):

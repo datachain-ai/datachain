@@ -19,6 +19,7 @@ checked = (
     dc.read_values(text=["Normal reply", "Oops: sk-live1234567890abcdefghij"])
     .settings(parallel=True)
     .map(leak=checks.secrets("text"))
+    .save("checked")
 )
 # [Check(passed=True, rules=[], details=[], error=None),
 #  Check(passed=False, rules=["openai"], details=["offset 6 [redacted]"], error=None)]

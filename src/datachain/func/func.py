@@ -9,13 +9,9 @@ from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql import func as sa_func
 from sqlalchemy.sql.elements import ColumnElement
 
-from datachain.lib.convert.python_to_sql import (
-    is_scalar_sql_annotation,
-    python_to_sql,
-    unwrap_nullable_annotation,
-)
+from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import unwrap_optional
+from datachain.lib.data_model import is_nullable_scalar, unwrap_optional
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
@@ -71,7 +67,7 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
     db_col = signals_schema.to_db_col(col)
     if signals_schema.enclosing_type_tag(db_col) is not None:
         return True
-    _, is_optional = unwrap_nullable_annotation(signals_schema.get_column_type(db_col))
+    _, is_optional = unwrap_optional(signals_schema.get_column_type(db_col))
     return is_optional
 
 
@@ -448,9 +444,9 @@ class Func(Function):  # noqa: PLW1641
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
     ) -> bool:
-        """Whether this func's result column may hold NULL: a scalar result type
-        over a nullable source (or a window frame that can be empty for
-        boundary rows), unless overridden by ``_nullable``."""
+        """Whether this func's result column may hold NULL: a result type in
+        NULLABLE_SCALARS over a nullable source (or a window frame that can be
+        empty for boundary rows), unless overridden by ``_nullable``."""
         if self._nullable is False or (
             self._nullable is None and signals_schema is None
         ):
@@ -462,7 +458,8 @@ class Func(Function):  # noqa: PLW1641
                 col_type = self.get_result_type(signals_schema)
             else:
                 return False
-        if not is_scalar_sql_annotation(col_type):
+        inner, _ = unwrap_optional(col_type)
+        if not is_nullable_scalar(inner):
             return False
         if self._nullable is True:
             return True
