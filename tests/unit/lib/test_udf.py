@@ -1135,3 +1135,110 @@ def test_prefetch_defers_non_oserror_remote_failure(
         .to_values("p")
     )
     assert sorted(res) == ["f0", "f1"]
+
+
+def test_custom_file_prefetch_override_still_runs_for_local_files_when_cache_disabled(
+    test_session, tmp_path
+):
+    prefetched: list[str] = []
+
+    class CustomPrefetchFile(File):
+        async def _prefetch(self, download_cb=None) -> bool:
+            prefetched.append(self.path)
+            return True
+
+    files = []
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_bytes(b"hello")
+        files.append(CustomPrefetchFile(source=tmp_path.as_uri(), path=name, size=5))
+
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(cache=False, prefetch=2)
+        .map(p=lambda file: file.path, output=str)
+        .to_values("p")
+    )
+    assert sorted(res) == ["a.txt", "b.txt"]
+    assert sorted(prefetched) == ["a.txt", "b.txt"]
+
+
+def test_metadata_only_udf_ignores_unknown_protocol_during_prefetch(test_session):
+    files = [
+        File(source="unknown-proto://bucket", path="dir/a.txt", size=10),
+        File(source="unknown-proto://bucket", path="dir/b.txt", size=20),
+    ]
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(cache=False, prefetch=2)
+        .map(name=lambda file: file.name, output=str)
+        .to_values("name")
+    )
+    assert sorted(res) == ["a.txt", "b.txt"]
+
+
+def test_local_tar_members_skip_temp_prefetch_when_cache_disabled(
+    test_session, tmp_path, small_tar_member_data
+):
+    data, raw = small_tar_member_data
+    members = _shards(tmp_path, raw, ["a.tar", "b.tar"]) * 2
+    cache = test_session.catalog.cache
+    assert cache.tmp_dir is not None
+    before_tmp = set(os.listdir(cache.tmp_dir))
+
+    # Warm persistent cache for a.tar only; b.tar stays uncached on local disk.
+    a_shard = File(source=tmp_path.as_uri(), path="a.tar", size=len(raw))
+    cache.store_data(a_shard, raw)
+    b_shard = File(source=tmp_path.as_uri(), path="b.tar", size=len(raw))
+
+    def read_member(file: File) -> bytes:
+        assert set(os.listdir(cache.tmp_dir)) == before_tmp
+        return file.read()
+
+    res = (
+        dc.read_values(file=members, session=test_session)
+        .settings(cache=False, prefetch=2)
+        .map(content=read_member, output=bytes)
+        .to_values("content")
+    )
+    assert res == [data] * len(members)
+    assert set(os.listdir(cache.tmp_dir)) == before_tmp
+    assert cache.contains(a_shard)
+    assert not cache.contains(b_shard)
+
+
+def test_get_cache_scopes_tmp_dir_for_writable_and_readonly_caches(tmp_path):
+    from datachain.cache import Cache, ReadonlyCache
+    from datachain.lib.udf import _get_cache
+
+    cache_dir = str(tmp_path / "cache")
+    default_tmp = str(tmp_path / "default-tmp")
+    run_tmp = str(tmp_path / "run-tmp")
+    fallback = Cache(str(tmp_path / "fallback"), default_tmp).as_readonly()
+    base = Cache(cache_dir, default_tmp, fallback=fallback)
+
+    # Writable cache with use_cache=True scopes staging tmp_dir while keeping cache_dir.
+    with _get_cache(base, prefetch=2, use_cache=True, tmp_dir=run_tmp) as scoped:
+        assert not isinstance(scoped, ReadonlyCache)
+        assert scoped.cache_dir == cache_dir
+        assert scoped.tmp_dir == run_tmp
+        assert scoped._fallback is fallback
+
+    # ReadonlyCache with use_cache=True stays read-only when tmp_dir is overridden.
+    ro = base.as_readonly()
+    with _get_cache(ro, prefetch=2, use_cache=True, tmp_dir=run_tmp) as scoped_ro:
+        assert isinstance(scoped_ro, ReadonlyCache)
+        assert scoped_ro.cache_dir == cache_dir
+        assert scoped_ro.tmp_dir == run_tmp
+
+    # use_cache=False without prefetch returns a ReadonlyCache using the run tmp_dir.
+    with _get_cache(base, prefetch=0, use_cache=False, tmp_dir=run_tmp) as ro_no_pf:
+        assert isinstance(ro_no_pf, ReadonlyCache)
+        assert ro_no_pf.cache_dir == cache_dir
+        assert ro_no_pf.tmp_dir == run_tmp
+
+    # use_cache=False with prefetch creates a lazy temp cache rooted inside run_tmp.
+    with _get_cache(base, prefetch=2, use_cache=False, tmp_dir=run_tmp) as temp_pf:
+        assert os.path.dirname(temp_pf.cache_dir) == run_tmp
+        assert not os.path.exists(temp_pf.cache_dir)
+        assert temp_pf._fallback is not None
+        assert temp_pf._fallback.cache_dir == cache_dir

@@ -13,9 +13,13 @@ import pytest
 
 import datachain as dc
 from datachain.lib.file import File
+from datachain.lib.udf import UdfRunError
 from datachain.query.batch import Batch, NoBatching, Partition
 from datachain.query.dispatch import (
+    FAILED_STATUS,
     FINISHED_STATUS,
+    NOTIFY_STATUS,
+    OK_STATUS,
     STOP_SIGNAL,
     UDF_TASKS_PER_PROCESS,
     DownloadCallback,
@@ -564,3 +568,372 @@ def test_parallel_worker_crash_cleans_up_temp_prefetch_dir(
         assert prefetched_path
         assert not os.path.exists(prefetched_path)
     assert set(os.listdir(cache.tmp_dir)) == before_tmp
+
+
+class _InProcessQueue(queue_mod.Queue):
+    def close(self) -> None:
+        pass
+
+    def join_thread(self) -> None:
+        pass
+
+
+class _ThreadProcess:
+    def __init__(self, *, name: str, target, args=()) -> None:
+        self.name = name
+        self._target = target
+        self._args = args
+        self.exitcode: int | None = None
+        self._thread = threading.Thread(name=name, target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        try:
+            self._target(*self._args)
+            self.exitcode = 0
+        except SystemExit as exc:
+            self.exitcode = exc.code if isinstance(exc.code, int) else 1
+        except BaseException:  # noqa: BLE001
+            self.exitcode = 1
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout=timeout)
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+
+class _ThreadContext:
+    def Queue(self) -> _InProcessQueue:  # noqa: N802
+        return _InProcessQueue()
+
+    def Process(self, *, name: str, target, args=()) -> _ThreadProcess:  # noqa: N802
+        return _ThreadProcess(name=name, target=target, args=args)
+
+
+def _make_dispatcher(
+    tmp_dir: str,
+    *,
+    buffer_size: int = 10,
+    rows_total: int = 10,
+    cache: bool = False,
+) -> UDFDispatcher:
+    udf_info = {
+        "udf_data": b"",
+        "catalog_init": {"tmp_dir": tmp_dir},
+        "metastore_clone_params": (MagicMock, (), {}),
+        "warehouse_clone_params": (MagicMock, (), {}),
+        "query": MagicMock(),
+        "table": MagicMock(),
+        "udf_fields": [],
+        "cache": cache,
+        "is_generator": False,
+        "batching": NoBatching(),
+        "processes": 2,
+        "rows_total": rows_total,
+        "batch_size": None,
+    }
+    dispatcher = UDFDispatcher(udf_info, buffer_size=buffer_size)  # type: ignore[arg-type]
+    dispatcher.ctx = _ThreadContext()  # type: ignore[assignment]
+    return dispatcher
+
+
+def test_run_tmp_dir_creates_and_cleans_up_on_success_and_error(tmp_path):
+    base_tmp = tmp_path / "base-tmp"
+    dispatcher = _make_dispatcher(str(base_tmp))
+
+    with dispatcher._run_tmp_dir() as run_tmp:
+        assert run_tmp is not None
+        assert os.path.isdir(run_tmp)
+        assert os.path.dirname(run_tmp) == str(base_tmp)
+        assert os.path.basename(run_tmp).startswith("run-")
+        (tmp_path / "base-tmp" / os.path.basename(run_tmp) / "leftover").write_bytes(
+            b"abc"
+        )
+    assert not os.path.exists(run_tmp)
+
+    # Cleanup also runs when an exception escapes the context.
+    with pytest.raises(RuntimeError, match="boom"):
+        with dispatcher._run_tmp_dir() as err_tmp:
+            assert err_tmp is not None
+            assert os.path.isdir(err_tmp)
+            raise RuntimeError("boom")
+    assert not os.path.exists(err_tmp)
+
+    # Exiting cleanly when the directory was already removed does not error.
+    with dispatcher._run_tmp_dir() as pre_removed:
+        assert pre_removed is not None
+        os.rmdir(pre_removed)
+    assert not os.path.exists(pre_removed)
+
+
+def test_run_tmp_dir_retries_permission_error_on_windows_and_logs_on_failure(
+    tmp_path, monkeypatch, caplog
+):
+    from dvc_objects.fs.utils import remove as real_remove
+
+    base_tmp = tmp_path / "base-tmp"
+    dispatcher = _make_dispatcher(str(base_tmp))
+    monkeypatch.setattr("datachain.query.dispatch.sleep", lambda _: None)
+
+    # Transient Windows PermissionError retries until cleanup succeeds.
+    class _NtOsProxy:
+        name = "nt"
+
+        def __getattr__(self, attr: str):
+            return getattr(os, attr)
+
+    monkeypatch.setattr("datachain.query.dispatch.os", _NtOsProxy())
+    attempts = 0
+
+    def flaky_remove(path: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("file still locked")
+        real_remove(path)
+
+    monkeypatch.setattr("datachain.query.dispatch.remove", flaky_remove)
+    with dispatcher._run_tmp_dir() as run_tmp:
+        assert run_tmp is not None
+    assert attempts == 3
+    assert not os.path.exists(run_tmp)
+
+    # Persistent Windows PermissionError gives up after 5 attempts and logs a warning.
+    perm_attempts = 0
+
+    def always_perm_error(path: str) -> None:
+        nonlocal perm_attempts
+        perm_attempts += 1
+        raise PermissionError("still locked")
+
+    monkeypatch.setattr("datachain.query.dispatch.remove", always_perm_error)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="datachain"):
+        with dispatcher._run_tmp_dir() as stuck_tmp:
+            assert stuck_tmp is not None
+    assert perm_attempts == 5
+    assert "Failed to remove temporary prefetch directory" in caplog.text
+    real_remove(stuck_tmp)
+
+    # Non-PermissionError OSError logs a warning immediately without retrying.
+    os_attempts = 0
+
+    def always_os_error(path: str) -> None:
+        nonlocal os_attempts
+        os_attempts += 1
+        raise OSError("device busy")
+
+    monkeypatch.setattr("datachain.query.dispatch.remove", always_os_error)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="datachain"):
+        with dispatcher._run_tmp_dir() as busy_tmp:
+            assert busy_tmp is not None
+    assert os_attempts == 1
+    assert "Failed to remove temporary prefetch directory" in caplog.text
+    real_remove(busy_tmp)
+
+
+def test_run_udf_parallel_passes_run_tmp_dir_aggregates_progress_and_cleans_up(
+    tmp_path, monkeypatch
+):
+    base_tmp = tmp_path / "base-tmp"
+    # 5 tasks (+ 2 STOP signals) with buffer_size=3 exercises initial fill,
+    # OK-driven refill, and StopIteration when input_data is exhausted.
+    dispatcher = _make_dispatcher(str(base_tmp), buffer_size=3, rows_total=2)
+
+    seen_tmp_dirs: list[str | None] = []
+    processed_tasks: list[list[int]] = []
+    events: list[str] = []
+    lock = threading.Lock()
+
+    def fake_run_worker(worker_index: int, tmp_dir: str | None = None) -> None:
+        with lock:
+            seen_tmp_dirs.append(tmp_dir)
+        assert tmp_dir is not None and os.path.isdir(tmp_dir)
+        marker = os.path.join(tmp_dir, f"worker-{worker_index}.tmp")
+        with open(marker, "wb") as f:
+            f.write(b"prefetched")
+        assert dispatcher.task_queue is not None
+        assert dispatcher.done_queue is not None
+        while (task := get_from_queue(dispatcher.task_queue)) != STOP_SIGNAL:
+            with lock:
+                processed_tasks.append(list(task))
+            dispatcher.done_queue.put({"status": NOTIFY_STATUS, "bytes_downloaded": 50})
+            dispatcher.done_queue.put(
+                {
+                    "status": OK_STATUS,
+                    "downloaded": 1,
+                    "processed": len(task),
+                    "generated": len(task) * 2,
+                }
+            )
+        dispatcher.done_queue.put({"status": FINISHED_STATUS})
+
+    orig_shutdown = dispatcher._shutdown_workers
+
+    def tracked_shutdown(pool):
+        # run_tmp_dir must still exist while workers are being shut down.
+        assert seen_tmp_dirs and seen_tmp_dirs[0] is not None
+        assert os.path.isdir(seen_tmp_dirs[0])
+        events.append("shutdown")
+        orig_shutdown(pool)
+
+    monkeypatch.setattr(dispatcher, "_run_worker", fake_run_worker)
+    monkeypatch.setattr(dispatcher, "_shutdown_workers", tracked_shutdown)
+
+    download_cb = MagicMock()
+    processed_cb = MagicMock()
+    generated_cb = MagicMock()
+
+    dispatcher.run_udf_parallel(
+        n_workers=2,
+        input_rows=[[1], [2], [3], [4], [5]],
+        download_cb=download_cb,
+        processed_cb=processed_cb,
+        generated_cb=generated_cb,
+    )
+
+    assert len(seen_tmp_dirs) == 2
+    assert seen_tmp_dirs[0] == seen_tmp_dirs[1]
+    assert seen_tmp_dirs[0] is not None
+    assert not os.path.exists(seen_tmp_dirs[0])
+    assert events == ["shutdown"]
+    assert sorted(item for task in processed_tasks for item in task) == [1, 2, 3, 4, 5]
+    assert sum(c.args[0] for c in download_cb.relative_update.call_args_list) == 250
+    assert sum(c.args[0] for c in download_cb.increment_file_count.call_args_list) == 5
+    assert sum(c.args[0] for c in processed_cb.relative_update.call_args_list) == 5
+    assert sum(c.args[0] for c in generated_cb.relative_update.call_args_list) == 10
+
+
+def test_run_udf_parallel_worker_crash_shuts_down_before_cleaning_run_tmp_dir(
+    tmp_path, monkeypatch
+):
+    base_tmp = tmp_path / "base-tmp"
+    dispatcher = _make_dispatcher(str(base_tmp), buffer_size=4, rows_total=2)
+
+    captured_tmp: list[str] = []
+    shutdown_saw_dir: list[bool] = []
+    stop_peer = threading.Event()
+
+    def crashing_worker(worker_index: int, tmp_dir: str | None = None) -> None:
+        assert tmp_dir is not None
+        if worker_index == 0:
+            captured_tmp.append(tmp_dir)
+            with open(os.path.join(tmp_dir, "orphan.bin"), "wb") as f:
+                f.write(b"stale")
+            raise SystemExit(137)
+        stop_peer.wait(timeout=5)
+
+    orig_shutdown = dispatcher._shutdown_workers
+
+    def tracked_shutdown(pool):
+        shutdown_saw_dir.append(bool(captured_tmp) and os.path.isdir(captured_tmp[0]))
+        stop_peer.set()
+        orig_shutdown(pool)
+
+    monkeypatch.setattr(dispatcher, "_run_worker", crashing_worker)
+    monkeypatch.setattr(dispatcher, "_shutdown_workers", tracked_shutdown)
+
+    with pytest.raises(
+        RuntimeError, match=r"Worker Worker-UDF-0 exited unexpectedly with code 137"
+    ):
+        dispatcher.run_udf_parallel(n_workers=2, input_rows=[[1]])
+
+    assert shutdown_saw_dir == [True]
+    assert captured_tmp and not os.path.exists(captured_tmp[0])
+
+
+@pytest.mark.parametrize(
+    "payload,expected_exc,match",
+    [
+        (
+            {
+                "status": FAILED_STATUS,
+                "exception": ValueError("bad row"),
+                "stacktrace": "Traceback...",
+            },
+            UdfRunError,
+            "bad row",
+        ),
+        (
+            {"status": FAILED_STATUS, "exception": KeyboardInterrupt()},
+            KeyboardInterrupt,
+            None,
+        ),
+        (
+            {"status": FAILED_STATUS},
+            RuntimeError,
+            "Internal error: Parallel UDF execution failed",
+        ),
+    ],
+    ids=["exception", "keyboard-interrupt", "missing-exception"],
+)
+def test_run_udf_parallel_propagates_worker_failures_and_cleans_run_tmp_dir(
+    tmp_path, monkeypatch, payload, expected_exc, match
+):
+    base_tmp = tmp_path / "base-tmp"
+    dispatcher = _make_dispatcher(str(base_tmp), buffer_size=4, rows_total=2)
+    captured_tmp: list[str] = []
+
+    def failing_worker(worker_index: int, tmp_dir: str | None = None) -> None:
+        assert tmp_dir is not None
+        if worker_index == 0:
+            captured_tmp.append(tmp_dir)
+            with open(os.path.join(tmp_dir, "partial.bin"), "wb") as f:
+                f.write(b"partial")
+            assert dispatcher.done_queue is not None
+            dispatcher.done_queue.put(payload)
+
+    monkeypatch.setattr(dispatcher, "_run_worker", failing_worker)
+
+    with pytest.raises(expected_exc, match=match):
+        dispatcher.run_udf_parallel(n_workers=2, input_rows=[[1]])
+
+    assert captured_tmp and not os.path.exists(captured_tmp[0])
+
+
+def test_run_worker_forwards_tmp_dir_into_worker_cache(tmp_path, monkeypatch):
+    from datachain.cache import Cache
+
+    run_tmp = str(tmp_path / "run-isolated")
+    catalog = MagicMock()
+    catalog.cache = Cache(str(tmp_path / "cache"), str(tmp_path / "default-tmp"))
+    dispatcher = _make_dispatcher(str(tmp_path / "base-tmp"), cache=False)
+    dispatcher._catalog = catalog
+    dispatcher.task_queue = _InProcessQueue()  # type: ignore[assignment]
+    dispatcher.done_queue = _InProcessQueue()  # type: ignore[assignment]
+    dispatcher.task_queue.put(STOP_SIGNAL)
+
+    observed_cache_dirs: list[str] = []
+
+    class _StubUDF:
+        prefetch = 2
+
+        def run(self, udf_fields, udf_inputs, worker_catalog, cache, **kwargs):
+            # Exhaust inputs so STOP_SIGNAL is consumed cleanly.
+            list(udf_inputs)
+            observed_cache_dirs.append(worker_catalog.cache.cache_dir)
+            return iter(())
+
+    monkeypatch.setattr("datachain.query.dispatch.loads", lambda _: _StubUDF())
+    monkeypatch.setattr("datachain.query.dispatch.ModelStore.rebuild_all", lambda: None)
+    monkeypatch.setattr(
+        "datachain.query.dispatch.process_udf_outputs",
+        lambda *args, **kwargs: None,
+    )
+
+    dispatcher._run_worker(worker_index=0, tmp_dir=run_tmp)
+
+    assert len(observed_cache_dirs) == 1
+    assert os.path.dirname(observed_cache_dirs[0]) == run_tmp
+    assert not os.path.exists(observed_cache_dirs[0])
+    assert dispatcher.done_queue.get_nowait()["status"] == FINISHED_STATUS
