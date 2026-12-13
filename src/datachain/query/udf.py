@@ -24,6 +24,8 @@ class UdfInfo(TypedDict):
     rows_total: int
     batch_size: int | None
     parts: "Table | None"
+    read_granule_size: int
+    min_task_size: int
 
 
 class AbstractUDFDistributor(ABC):

@@ -219,6 +219,20 @@ def test_udf_parallel_multi_signal_map(test_session_tmpfile):
     assert rows == [(n, len(n), n.upper()) for n in sorted(names)]
 
 
+@pytest.mark.xdist_group(name="tmpfile")
+def test_udf_parallel_min_task_size_keeps_rows_in_one_process(test_session_tmpfile):
+    def pid(n: int) -> int:
+        return os.getpid()
+
+    chain = (
+        dc.read_values(n=list(range(200)), session=test_session_tmpfile)
+        .settings(parallel=2, min_task_size=200)
+        .map(pid=pid)
+    )
+
+    assert len(set(chain.to_values("pid"))) == 1
+
+
 @pytest.mark.parametrize(
     "cloud_type,version_aware",
     [("s3", True)],

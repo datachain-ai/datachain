@@ -8,18 +8,41 @@ import pytest
 
 import datachain as dc
 from datachain.lib.file import File
+from datachain.query.batch import Batch, NoBatching, Partition
 from datachain.query.dispatch import (
     FINISHED_STATUS,
     STOP_SIGNAL,
+    UDF_TASKS_PER_PROCESS,
     DownloadCallback,
     ProcessedCallback,
+    UDFDispatcher,
     UDFWorker,
     WorkerStats,
     get_from_queue,
     get_n_workers_from_arg,
     put_into_queue,
+    round_robin_batched,
     udf_entrypoint,
 )
+
+UDF_INFO = {
+    "udf_data": b"",
+    "catalog_init": {},
+    "metastore_clone_params": None,
+    "warehouse_clone_params": None,
+    "query": None,
+    "table": None,
+    "udf_fields": [],
+    "cache": False,
+    "is_generator": False,
+    "batching": NoBatching(),
+    "processes": 2,
+    "rows_total": 0,
+    "batch_size": None,
+    "parts": None,
+    "read_granule_size": 1,
+    "min_task_size": 1,
+}
 
 
 class MockQueue:
@@ -55,6 +78,169 @@ def test_put_into_queue():
 
     assert put_into_queue(mock_queue, STOP_SIGNAL) is None
     assert mock_queue.put_signal == STOP_SIGNAL
+
+
+@pytest.mark.parametrize(
+    "items,batch_size,batch_count,run_size,expected",
+    [
+        pytest.param(
+            range(12),
+            3,
+            4,
+            1,
+            [(0, 4, 8), (1, 5, 9), (2, 6, 10), (3, 7, 11)],
+            id="one-window",
+        ),
+        pytest.param(
+            range(16),
+            2,
+            3,
+            1,
+            [(0, 3), (1, 4), (2, 5), (6, 9), (7, 10), (8, 11), (12, 15), (13,), (14,)],
+            id="each-window-separately",
+        ),
+        pytest.param(
+            range(14),
+            3,
+            4,
+            1,
+            [(0, 4, 8), (1, 5, 9), (2, 6, 10), (3, 7, 11), (12,), (13,)],
+            id="short-last-window",
+        ),
+        pytest.param(
+            [[1, 2], [3], [4, 5]],
+            2,
+            2,
+            1,
+            [([1, 2], [4, 5]), ([3],)],
+            id="items-stay-whole",
+        ),
+        pytest.param(
+            range(12),
+            4,
+            3,
+            2,
+            [(0, 1, 6, 7), (2, 3, 8, 9), (4, 5, 10, 11)],
+            id="runs",
+        ),
+        pytest.param(
+            range(6), 2, 3, 2, [(0, 1), (2, 3), (4, 5)], id="run-fills-a-batch"
+        ),
+    ],
+)
+def test_round_robin_batched(items, batch_size, batch_count, run_size, expected):
+    assert (
+        list(round_robin_batched(items, batch_size, batch_count, run_size)) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "batching,rows_total,read_granule_size,min_task_size,expected",
+    [
+        pytest.param(NoBatching(), 10, 1, 1, (1, 1), id="fewer-rows-than-tasks"),
+        pytest.param(NoBatching(), 1_000_000, 1, 1, (1953, 1), id="rows"),
+        pytest.param(
+            NoBatching(), 20_000, 8192, 1, (625, 625), id="granule-over-min-tasks"
+        ),
+        pytest.param(NoBatching(), 400_000, 8192, 1, (8192, 8192), id="one-granule"),
+        pytest.param(NoBatching(), 8_000_000, 8192, 1, (8192, 8192), id="capped"),
+        pytest.param(Batch(1000), 400_000, 8192, 1, (8, 8), id="batches"),
+        pytest.param(Partition(), 1_000_000, 8192, 1, (1953, 1), id="partitions"),
+        pytest.param(
+            NoBatching(), 1_000_000, 1, 100, (1900, 100), id="min-task-size-runs"
+        ),
+        pytest.param(
+            NoBatching(),
+            1_000_000,
+            1,
+            10_000,
+            (10_000, 10_000),
+            id="min-task-size-contiguous",
+        ),
+        pytest.param(
+            NoBatching(),
+            1_000_000,
+            1,
+            50_000,
+            (50_000, 50_000),
+            id="min-task-size-over-cap",
+        ),
+        pytest.param(
+            NoBatching(), 400_000, 8192, 10_000, (10_000, 10_000), id="min-over-granule"
+        ),
+        pytest.param(
+            Batch(1000), 400_000, 1, 10_000, (10, 10), id="min-task-size-batches"
+        ),
+        pytest.param(
+            Batch(1000), 400_000, 1, 1500, (2, 2), id="min-task-size-rounds-up"
+        ),
+        pytest.param(
+            Partition(), 1_000_000, 1, 10_000, (1953, 1), id="partition-ignores-min"
+        ),
+    ],
+)
+def test_task_and_run_size(
+    batching, rows_total, read_granule_size, min_task_size, expected
+):
+    dispatcher = UDFDispatcher(
+        UDF_INFO
+        | {
+            "batching": batching,
+            "rows_total": rows_total,
+            "read_granule_size": read_granule_size,
+            "min_task_size": min_task_size,
+        }
+    )
+
+    assert dispatcher.task_and_run_size(8) == expected
+
+
+def test_udf_info_without_read_granule_size_deals_contiguous_tasks():
+    info = {k: v for k, v in UDF_INFO.items() if k != "read_granule_size"}
+    dispatcher = UDFDispatcher(info | {"rows_total": 1_000_000})
+
+    assert dispatcher.task_and_run_size(8) == (10_000, 10_000)
+
+
+def test_udf_info_without_min_task_size_has_no_floor():
+    info = {k: v for k, v in UDF_INFO.items() if k != "min_task_size"}
+    dispatcher = UDFDispatcher(info | {"rows_total": 1_000_000})
+
+    assert dispatcher.task_and_run_size(8) == (1953, 1)
+
+
+@pytest.mark.parametrize(
+    "read_granule_size,rows_per_task,first_tasks",
+    [
+        pytest.param(1, 2, [(0, 2), (1, 3), (4, 6), (5, 7)], id="rows"),
+        pytest.param(4, 4, [(0, 1, 2, 3), (4, 5, 6, 7)], id="granules"),
+    ],
+)
+def test_parallel_dispatch_deals_rows_in_warehouse_granules(
+    monkeypatch, read_granule_size, rows_per_task, first_tasks
+):
+    rows_total = 4 * UDF_TASKS_PER_PROCESS
+    tasks = []
+    monkeypatch.setattr(
+        "datachain.query.dispatch.put_into_queue",
+        lambda _queue, task: tasks.append(task),
+    )
+    done_queue = MagicMock()
+    done_queue.get_nowait.side_effect = [{"status": FINISHED_STATUS}] * 2 + [Empty]
+    dispatcher = UDFDispatcher(
+        UDF_INFO | {"rows_total": rows_total, "read_granule_size": read_granule_size}
+    )
+    dispatcher.ctx = MagicMock()
+    task_queue = MagicMock()
+    task_queue.get_nowait.side_effect = Empty
+    dispatcher.ctx.Queue.side_effect = [task_queue, done_queue]
+
+    dispatcher.run_udf_parallel(2, [list(range(rows_total))])
+
+    assert tasks[: len(first_tasks)] == first_tasks
+    assert tasks[-2:] == [STOP_SIGNAL] * 2
+    assert len(tasks) == rows_total // rows_per_task + 2
+    assert sorted(i for task in tasks[:-2] for i in task) == list(range(rows_total))
 
 
 def test_worker_aggregates_progress_until_flushed():

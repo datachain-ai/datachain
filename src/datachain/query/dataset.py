@@ -871,6 +871,8 @@ class UDFStep(Step, ABC):
                         rows_total=rows_to_process,
                         batch_size=self.batch_size,
                         parts=parts,
+                        read_granule_size=catalog.warehouse.READ_GRANULE_SIZE,
+                        min_task_size=self.min_task_size or 1,
                     )
 
                     # Run the UDFDispatcher in another process to avoid needing

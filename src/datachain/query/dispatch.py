@@ -2,12 +2,12 @@ import contextlib
 import os
 import threading
 import traceback
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from itertools import chain
 from queue import Empty
 from sys import stdin
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 import multiprocess
 from cloudpickle import load, loads
@@ -21,7 +21,7 @@ from datachain.catalog.catalog import clone_catalog_with_cache
 from datachain.catalog.loader import DISTRIBUTED_IMPORT_PATH, get_udf_distributor_class
 from datachain.lib.model_store import ModelStore
 from datachain.lib.udf import UdfRunError, _get_cache
-from datachain.query.batch import DEFAULT_BATCH_SIZE, Batch
+from datachain.query.batch import DEFAULT_BATCH_SIZE, Batch, Partition
 from datachain.query.dataset import (
     get_download_callback,
     get_generated_callback,
@@ -45,6 +45,10 @@ FINISHED_STATUS = "FINISHED"
 FAILED_STATUS = "FAILED"
 NOTIFY_STATUS = "NOTIFY"
 STATS_INTERVAL_SEC = 3.0
+UDF_TASKS_PER_PROCESS = 64
+UDF_MIN_TASKS_PER_PROCESS = 4
+
+_T = TypeVar("_T")
 
 
 def get_n_workers_from_arg(n_workers: int | None = None) -> int:
@@ -129,6 +133,8 @@ class UDFDispatcher:
         self.rows_total = udf_info["rows_total"]
         self.batch_size = udf_info["batch_size"]
         self.parts = udf_info.get("parts")
+        self.read_granule_size = udf_info.get("read_granule_size", DEFAULT_BATCH_SIZE)
+        self.min_task_size = udf_info.get("min_task_size", 1)
         self.buffer_size = buffer_size
         self.task_queue = None
         self.done_queue = None
@@ -261,10 +267,31 @@ class UDFDispatcher:
         it (None); a table without one is written once, by these workers."""
         return None if self.parts is not None else worker_index
 
-    def input_batch_size(self, n_workers: int) -> int:
-        rows_per_task = min(self.rows_total // n_workers, DEFAULT_BATCH_SIZE)
-        batch_size = self.batching.count if isinstance(self.batching, Batch) else 1
-        return max(1, rows_per_task // batch_size)
+    @property
+    def rows_per_item(self) -> int:
+        return self.batching.count if isinstance(self.batching, Batch) else 1
+
+    def input_batch_size(self, n_tasks: int) -> int:
+        rows_per_task = min(self.rows_total // n_tasks, DEFAULT_BATCH_SIZE)
+        return max(1, rows_per_task // self.rows_per_item)
+
+    def task_and_run_size(self, n_workers: int) -> tuple[int, int]:
+        if isinstance(self.batching, Partition):
+            granule_items = min_items = 1
+        else:
+            granule_items = max(1, self.read_granule_size // self.rows_per_item)
+            min_items = max(1, -(-self.min_task_size // self.rows_per_item))
+
+        task_size = max(
+            self.input_batch_size(n_workers * UDF_TASKS_PER_PROCESS),
+            min(
+                granule_items,
+                self.input_batch_size(n_workers * UDF_MIN_TASKS_PER_PROCESS),
+            ),
+            min_items,
+        )
+        run_size = min(max(granule_items, min_items), task_size)
+        return task_size - task_size % run_size, run_size
 
     def run_udf_parallel(  # noqa: C901, PLR0912
         self,
@@ -288,9 +315,12 @@ class UDFDispatcher:
             # Will be set to True when the input is exhausted
             input_finished = False
 
-            input_rows = batched(
+            task_size, run_size = self.task_and_run_size(n_workers)
+            input_rows = round_robin_batched(
                 input_rows if self.is_batching else flatten(input_rows),
-                self.input_batch_size(n_workers),
+                task_size,
+                n_workers,
+                run_size,
             )
 
             # Stop all workers after the input rows have finished processing
@@ -388,6 +418,21 @@ class UDFDispatcher:
             queue.close()
         with contextlib.suppress(RuntimeError, AssertionError, ValueError):
             queue.join_thread()
+
+
+def round_robin_batched(
+    iterable: Iterable[_T], batch_size: int, batch_count: int, run_size: int
+) -> Iterator[tuple[_T, ...]]:
+    """
+    Batch data into tuples of about batch_size, dealing each window of
+    batch_size * batch_count items round-robin across up to batch_count batches
+    in runs of run_size consecutive items.
+    """
+    for window in batched(iterable, batch_size * batch_count):
+        runs = list(batched(window, run_size))
+        n_batches = min(batch_count, len(runs))
+        for i in range(n_batches):
+            yield tuple(chain.from_iterable(runs[i::n_batches]))
 
 
 class WorkerStats:
