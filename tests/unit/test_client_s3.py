@@ -1101,7 +1101,7 @@ def test_checked_read_runs_on_the_loop_of_its_filesystem(tmp_path, monkeypatch):
     assert ran_on == [loop]
 
 
-_UNEXPECTED, _INCOMPLETE, _CHANGED = "unexpected response", "incomplete", "changed on"
+_UNEXPECTED, _INCOMPLETE, _CHANGED = "unexpected response", "incomplete", "changed in"
 _SIZED = {"sized": True}
 _OTHER_UNSIZED = {"sized": False, "version": "v2"}
 
