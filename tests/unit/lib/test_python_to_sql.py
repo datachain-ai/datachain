@@ -144,7 +144,7 @@ def test_literal_enum_mixed_and_scalar_annotation_edges():
     assert python_to_sql(Literal[None]) == String  # noqa: PYI061
     assert python_to_sql(Literal[1, "a"]) == String
 
-    ser = SignalSchema(
+    serialized = SignalSchema(
         {
             "e_int": Literal[_IntEnum.A],
             "e_mix": Literal[_MixedEnum.A, _MixedEnum.B],
@@ -152,6 +152,11 @@ def test_literal_enum_mixed_and_scalar_annotation_edges():
             "raw": Literal[b"x"],
         }
     ).serialize()
-    assert ser == {"e_int": "int", "e_mix": "Literal", "b": "bool", "raw": "bytes"}
+    assert serialized == {
+        "e_int": "int",
+        "e_mix": "Literal",
+        "b": "bool",
+        "raw": "bytes",
+    }
     assert is_nullable_scalar_sql_type("not-a-sql-type") is False
     assert is_scalar_sql_annotation(object) is False
