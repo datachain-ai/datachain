@@ -853,3 +853,168 @@ def test_gitlab_boundaries_allow_and_anchored_matcher_parity() -> None:
             for m in sec._iter_anchored_matches(sample, hay, anchors, pat)
         ]
         assert actual == expected, f"parity mismatch for {rule}"
+
+
+def test_secrets_custom_patterns_execution_precedence_and_allow(
+    tmp_path: Path,
+) -> None:
+    # Built-in + custom in one pass, always redacted.
+    corp_tok = "CORP_1234567890ABCDEF"
+    oai_tok = "sk-" + "a" * 20
+    spec = checks.secrets(
+        "text",
+        patterns={"corp_key": r"CORP_[A-Z0-9]{16,32}"},
+    )
+    res = spec.evaluate(f"a {corp_tok} b {oai_tok}")
+    assert (res.passed, res.rules, res.details) == (
+        False,
+        ["corp_key", "openai"],
+        ["offset 2 [redacted]", f"offset {len(corp_tok) + 5} [redacted]"],
+    )
+    assert corp_tok not in res.model_dump_json()
+
+    # Custom-only scanning via rules=None and rules=().
+    for empty_rules in (None, ()):
+        custom_only = checks.secrets(
+            "text",
+            rules=empty_rules,
+            patterns={"corp_key": re.compile(r"CORP_[A-Z0-9]{16,32}")},
+        )
+        assert custom_only.evaluate(oai_tok).passed is True
+        hit = custom_only.evaluate(_file(tmp_path, "c.txt", f"x {corp_tok}"))
+        assert (hit.passed, hit.rules, hit.details) == (
+            False,
+            ["corp_key"],
+            ["offset 2 [redacted]"],
+        )
+
+    # Custom rule wins ties at the exact same offset over built-in openai and
+    # suppresses broad generic rules.
+    tie_spec = checks.secrets(
+        "text",
+        patterns={"zz_custom_sk": r"sk-[a-z0-9]{20,64}"},
+    )
+    tie_res = tie_spec.evaluate(f'api_key="{oai_tok}"')
+    assert (tie_res.passed, tie_res.rules, tie_res.details) == (
+        False,
+        ["zz_custom_sk"],
+        ["offset 9 [redacted]"],
+    )
+
+    # Capture-group and full-match allowlist on custom patterns.
+    wrapped = checks.secrets(
+        "text",
+        rules=None,
+        patterns={"hdr": r"X-Corp-Key:\s{0,4}([A-Z0-9]{10,32})"},
+        allow=["ALLOWED12345"],
+    )
+    assert wrapped.evaluate("X-Corp-Key: ALLOWED12345").passed is True
+    assert wrapped.evaluate("X-Corp-Key: LEAKED999999").rules == ["hdr"]
+
+    # User-supplied patterns do not impose an implicit left boundary, so
+    # explicit lookbehinds like (?<=token)[A-Z0-9]{20} work consistently.
+    sym = checks.secrets(
+        "text",
+        rules=None,
+        patterns={
+            "at_tok": r"@[a-z0-9]{8,16}",
+            "lb_tok": r"(?<=token)[A-Z0-9]{20}",
+        },
+    )
+    assert sym.evaluate("user@secret12345").rules == ["at_tok"]
+    assert sym.evaluate("prefixtokenABCDEFGHIJ1234567890").rules == ["lb_tok"]
+    assert sym.evaluate("prefixtokenABCDEFGHIJ1234567890").details == [
+        "offset 11 [redacted]"
+    ]
+
+
+def test_secrets_custom_patterns_checkpoint_and_validation() -> None:
+    # Existing secrets() checkpoint hashes without patterns must remain identical.
+    assert (
+        checks.secrets("x").identity()
+        == "6a11b37f2e30ad559d15f1b9a7ece9e1531e88dafc8883848f91d74c7994e5d7"
+    )
+    assert (
+        checks.secrets("x").identity() == checks.secrets("x", patterns=None).identity()
+    )
+    assert checks.secrets("x").identity() == checks.secrets("x", patterns={}).identity()
+    assert (
+        checks.secrets("x", rules=["openai"], allow=["a"]).identity()
+        == "fd52c02aec016c196f517bb59c4327ce696109c06ab4b04b1d5ede49c80ab698"
+    )
+
+    with_pat = checks.secrets("x", patterns={"corp": r"CORP_[0-9]{8,16}"})
+    with_compiled = checks.secrets(
+        "x", patterns={"corp": re.compile(r"CORP_[0-9]{8,16}")}
+    )
+    assert with_pat.identity() == with_compiled.identity()
+    assert with_pat.identity() != checks.secrets("x").identity()
+
+    # Empty rules + empty patterns rejected.
+    with pytest.raises(ValueError, match="At least one secret rule"):
+        checks.secrets("x", rules=None)
+    with pytest.raises(ValueError, match="At least one secret rule"):
+        checks.secrets("x", rules=(), patterns={})
+
+    # Type errors.
+    with pytest.raises(TypeError, match="mapping"):
+        checks.secrets("x", patterns=["CORP_[0-9]{8}"])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="Rule name"):
+        checks.secrets("x", patterns={123: r"CORP_[0-9]{8}"})  # type: ignore[dict-item]
+    bytes_pat = re.compile(b"CORP_[0-9]{8}")
+    with pytest.raises(TypeError, match="bytes"):
+        checks.secrets("x", patterns={"corp": bytes_pat})  # type: ignore[dict-item]
+    with pytest.raises(TypeError, match=r"str or re\.Pattern"):
+        checks.secrets("x", patterns={"corp": 42})  # type: ignore[dict-item]
+
+    # Invalid rule names & built-in collisions (even when built-ins excluded).
+    for bad_name in ("", "BadName", "1abc", "a-b", "a" * 65, "foo\n"):
+        with pytest.raises(ValueError, match="Invalid rule name"):
+            checks.secrets("x", rules=None, patterns={bad_name: r"abc[0-9]{4}"})
+    with pytest.raises(ValueError, match="conflicts with a built-in rule"):
+        checks.secrets("x", rules=None, patterns={"openai": r"sk-[0-9]{10,20}"})
+
+    # Syntax, empty/zero-width match, width cap, ReDoS nested repeats & BRANCH,
+    # lookbehind/lookahead caps, and \A inside lookarounds.
+    with pytest.raises(ValueError, match="Invalid regex for rule 'broken'"):
+        checks.secrets("x", rules=None, patterns={"broken": r"[unclosed"})
+    for zw in (r"a{0,5}", r"(?=a)", r"\b", r"(?<=foo)"):
+        with pytest.raises(ValueError, match="empty string"):
+            checks.secrets("x", rules=None, patterns={"empty_ok": zw})
+    with pytest.raises(ValueError, match="4096"):
+        checks.secrets("x", rules=None, patterns={"unbounded": r"sk-[a-z]+"})
+    with pytest.raises(ValueError, match="4096"):
+        checks.secrets("x", rules=None, patterns={"too_wide": r"sk-[a-z]{1,5000}"})
+    for redos_pat in (r"(?:[a-z]{1,4}-){2,5}", r"(?:a?){24}b", r"(?:a{1,4}){25}b"):
+        with pytest.raises(ValueError, match="nested variable-length"):
+            checks.secrets("x", rules=None, patterns={"redos": redos_pat})
+    with pytest.raises(ValueError, match="alternation inside a repeated"):
+        checks.secrets("x", rules=None, patterns={"branch_redos": r"(?:a|aa){1,2000}b"})
+    with pytest.raises(ValueError, match="lookbehind"):
+        checks.secrets("x", rules=None, patterns={"lb": r"(?<=a{300})foo"})
+    with pytest.raises(ValueError, match="lookbehind"):
+        checks.secrets(
+            "x", rules=None, patterns={"nested_lb": r"(?<=a{150}(?<=b{150}))x"}
+        )
+    with pytest.raises(ValueError, match="lookahead"):
+        checks.secrets("x", rules=None, patterns={"la": r"KEY(?=a{5000})"})
+    with pytest.raises(ValueError, match="lookahead"):
+        checks.secrets("x", rules=None, patterns={"combo_la": r"a{3000}(?=b{2000})"})
+    with pytest.raises(ValueError, match=r"\\A"):
+        checks.secrets("x", rules=None, patterns={"anchor_lb": r"(?<=\A)foo"})
+    with pytest.raises(ValueError, match=r"\\A"):
+        checks.secrets("x", rules=None, patterns={"anchor_la": r"(?=\A)foo"})
+
+    # Legal patterns: optional suffix (0, 1), fixed inner repeat, bounded lookbehind.
+    legal = checks.secrets(
+        "x",
+        rules=None,
+        patterns={
+            "opt_suffix": r"corp-[a-z]{4,16}(?:-[0-9]{2,4})?",
+            "fixed_inner": r"(?:[a-z]{4}-){2,5}",
+            "short_lb": r"(?<=key=)abc[0-9]{4,8}",
+        },
+    )
+    assert legal.evaluate("corp-abcdef-123").rules == ["opt_suffix"]
+    assert legal.evaluate("abcd-efgh-").rules == ["fixed_inner"]
+    assert legal.evaluate("key=abc1234").rules == ["short_lb"]

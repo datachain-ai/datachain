@@ -65,7 +65,15 @@ def test_exports_and_builtin_models(test_session):
     assert hasattr(dc, "evals")
     assert hasattr(dc, "checks")
     assert sorted(evals.__all__) == ["Score", "Windowed", "judge"]
-    assert sorted(checks.__all__) == ["Check", "canary", "secrets"]
+    assert sorted(checks.__all__) == [
+        "Check",
+        "canary",
+        "media",
+        "patterns",
+        "pii",
+        "schema",
+        "secrets",
+    ]
 
     for name in ("Score", "Check"):
         assert name in BUILTIN_MODELS

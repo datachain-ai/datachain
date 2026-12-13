@@ -859,7 +859,7 @@ def analyze(file: dc.File, client) -> Analysis:
 
 **Deterministic checks and LLM judging (`dc.checks.*` vs `dc.evals.judge()` vs `dc.llm.*`):**
 
-Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, returning `Check(passed, rules, details, error)`), filter out flagged rows, then run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`), and use `dc.llm.*` for general generation or structured extraction.
+Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(passed, rules, details, error)`), filter out flagged rows, then run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` also accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning).
 
 ```python
 checked = dc.read_values(question=["2+2?"], answer=["4"]).map(
@@ -882,7 +882,7 @@ scored = (
 errors = scored.filter(dc.C("grade.status") == "error")
 ```
 
-For storage files, pass `"file"` directly to `dc.checks.secrets("file")` / `dc.checks.canary("file")` (streams files and redacts matches; set `.settings(prefetch=0)` to isolate read errors instead of failing during download), `.save(...)` the result, then filter `dc.C("leak.passed") == False` and `dc.C("leak.error").isnot(None)`:
+For storage files, pass `"file"` directly to `dc.checks.secrets("file")`, `dc.checks.pii("file")`, `dc.checks.canary("file")`, `dc.checks.patterns("file", ...)`, `dc.checks.schema("file", Model)`, or `dc.checks.media("file", mode="decode")` (`secrets`/`canary`/`patterns`/`pii` stream files, while `schema` reads the full file; secret/PII matches are redacted, and with `.settings(prefetch=0)` storage read errors are isolated in `error="read_error: ..."` with `passed=None`, or `passed=False` when partial findings were already matched before the error), `.save(...)` the result, then filter `dc.C("leak.passed") == False` and `dc.C("leak.error").isnot(None)`:
 
 ```python
 scanned = (
