@@ -191,7 +191,7 @@ def test_checks_patterns_import_order_per_rule_dedup_and_chunk_alignment(
         if env.get("PYTHONPATH")
         else src_dir
     )
-    proc = subprocess.run(  # noqa: S603
+    proc = subprocess.run(
         [
             sys.executable,
             "-c",
