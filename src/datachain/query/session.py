@@ -526,6 +526,10 @@ class Session:
             sys.excepthook = cls.ORIGINAL_EXCEPT_HOOK
         cls._EXCEPT_HOOK_INSTALLED = False
 
+        from datachain.query.dataset import clear_job_udf_states
+
+        clear_job_udf_states()
+
     @staticmethod
     def _global_cleanup():
         Session._close_all_contexts()
