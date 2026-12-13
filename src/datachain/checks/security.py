@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from datachain.checks.spec import _RowCheck
 from datachain.checks.types import Check
-from datachain.lib.file import File
+from datachain.lib.file import File, FileError, VFileError
 
 _SCAN_CHUNK_CHARS = 256 * 1024
 _SCAN_OVERLAP_CHARS = 4096
@@ -541,23 +541,30 @@ def _scan_secrets(
             default=0,
         ),
     )
-    chunks = _iter_chunks(value, overlap_chars=overlap)
-    matches = [
-        (base_offset + start, base_offset + m.end(), rule)
+    matches: list[tuple[int, int, str]] = []
+    read_error: str | None = None
+    try:
+        chunks = _iter_chunks(value, overlap_chars=overlap)
         for base_offset, rule, start, text, m in _iter_secret_matches(
             chunks, [(rule, _RULES[rule]) for rule in rules]
-        )
-        if not _is_false_positive(rule, m, start, text)
-        and not _is_allowed(rule, m, start, text, allowed)
-    ]
+        ):
+            if not _is_false_positive(rule, m, start, text) and not _is_allowed(
+                rule, m, start, text, allowed
+            ):
+                matches.append((base_offset + start, base_offset + m.end(), rule))
+    except (FileError, VFileError, OSError) as exc:
+        read_error = f"read_error: {type(exc).__name__}"
     spans = _dedup_spans(matches)
-    if not spans:
-        return Check(passed=True)
-    return Check(
-        passed=False,
-        rules=[r for _, _, r in spans],
-        details=[f"offset {s} [redacted]" for s, _, _ in spans],
-    )
+    if spans:
+        return Check(
+            passed=False,
+            rules=[r for _, _, r in spans],
+            details=[f"offset {s} [redacted]" for s, _, _ in spans],
+            error=read_error,
+        )
+    if read_error is not None:
+        return Check(passed=None, error=read_error)
+    return Check(passed=True)
 
 
 def secrets(
@@ -693,16 +700,25 @@ def _scan_canary(
             default=0,
         ),
     )
-    chunks = _iter_canary_chunks(value, overlap_chars=overlap)
-    matches = [(s, e, "canary") for s, e in _iter_canary_matches(chunks, patterns)]
+    matches: list[tuple[int, int, str]] = []
+    read_error: str | None = None
+    try:
+        chunks = _iter_canary_chunks(value, overlap_chars=overlap)
+        for s, e in _iter_canary_matches(chunks, patterns):
+            matches.append((s, e, "canary"))
+    except (FileError, VFileError, OSError) as exc:
+        read_error = f"read_error: {type(exc).__name__}"
     spans = _dedup_spans(matches)
-    if not spans:
-        return Check(passed=True)
-    return Check(
-        passed=False,
-        rules=[r for _, _, r in spans],
-        details=[f"offset {s}" for s, _, _ in spans],
-    )
+    if spans:
+        return Check(
+            passed=False,
+            rules=[r for _, _, r in spans],
+            details=[f"offset {s}" for s, _, _ in spans],
+            error=read_error,
+        )
+    if read_error is not None:
+        return Check(passed=None, error=read_error)
+    return Check(passed=True)
 
 
 def canary(

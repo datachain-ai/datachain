@@ -736,3 +736,73 @@ def test_canary_empty_strings_without_defaults_rejected() -> None:
         .passed
         is False
     )
+
+
+def test_file_read_errors_return_check_error_instead_of_crashing(
+    test_session, tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    from datachain.lib.file import VFileError
+
+    (tmp_path / "clean.txt").write_text("safe text")
+    (tmp_path / "changed.txt").write_text("initial")
+    (tmp_path / "deleted.txt").write_text("vanishing")
+
+    chain = dc.read_storage(tmp_path.as_uri(), session=test_session).persist()
+    # Mutate one file (with explicit mtime bump) and delete another after listing.
+    changed_path = tmp_path / "changed.txt"
+    changed_path.write_text("modified after listing with extra bytes")
+    st = changed_path.stat()
+    os.utime(changed_path, (st.st_atime, st.st_mtime + 2))
+    (tmp_path / "deleted.txt").unlink()
+
+    checked = chain.settings(prefetch=0).map(
+        leak=checks.secrets("file"),
+        can=checks.canary("file", strings=["MARKER"]),
+    )
+    by_name = {
+        file.name: (leak, can)
+        for file, leak, can in checked.to_iter("file", "leak", "can")
+    }
+    assert by_name["clean.txt"][0].passed is True
+    assert by_name["clean.txt"][1].passed is True
+    for name in ("changed.txt", "deleted.txt"):
+        for res in by_name[name]:
+            assert res.passed is None
+            assert res.rules == []
+            assert res.details == []
+            assert res.error is not None and res.error.startswith("read_error: ")
+
+    # Raw exception details (e.g. URL credentials/signatures) must never leak,
+    # and virtual-file errors (VFileError) are isolated the same way.
+    marker = "https://user:demo-cred@example.com?sig=DEAD"
+    sample = dc.File.at(tmp_path / "clean.txt")
+    for exc in (OSError(marker), VFileError(marker, "s", "p")):
+
+        def _raise(*_args, _exc=exc, **_kwargs):
+            raise _exc
+
+        monkeypatch.setattr(dc.File, "open", _raise)
+        for spec in (checks.secrets("f"), checks.canary("f", strings=["MARKER"])):
+            res = spec.evaluate(sample)
+            assert res.passed is None
+            assert res.error == f"read_error: {type(exc).__name__}"
+            assert marker not in res.model_dump_json()
+
+    # Mid-stream error after a confirmed leak preserves passed=False alongside error.
+    def _midstream_fail(_file, **_kwargs):
+        text = "sk-" + "a" * 20 + " MARKER"
+        yield 0, text, 0, len(text)
+        raise OSError("truncated mid-stream")
+
+    monkeypatch.setattr("datachain.checks.security._iter_file_chunks", _midstream_fail)
+    sec_res = checks.secrets("f").evaluate(sample)
+    assert sec_res.passed is False
+    assert sec_res.rules == ["openai"]
+    assert sec_res.error == "read_error: OSError"
+
+    can_res = checks.canary("f", strings=["MARKER"]).evaluate(sample)
+    assert can_res.passed is False
+    assert can_res.rules == ["canary"]
+    assert can_res.error == "read_error: OSError"

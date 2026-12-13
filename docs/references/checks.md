@@ -8,10 +8,8 @@ and filtering saved results runs at database speed across millions of rows. Run
 a cheap check first to drop bad rows before calling an LLM, or combine checks
 with [`datachain.evals`](evals.md) and [`datachain.llm`](llm.md).
 
-Pass a check to `.map()` to get a `Check` column with `passed` (`True`,
-`False`, or `None` if it could not run), `rules` (names of matched rules,
-directly filterable), `details` (one short note per match, redacted for
-secrets), and `error`.
+Pass a check to `.map()` to get a `Check` column (`passed`, `rules`, `details`,
+`error`).
 
 ```python
 import datachain as dc

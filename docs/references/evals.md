@@ -5,14 +5,8 @@ benchmark canaries. Checking whether an answer followed instructions, a trace
 broke policy, or a video finished its task takes judgment—that is what
 `evals.judge()` is for.
 
-Compared to calling an LLM directly, `evals.judge()` keeps your eval results
-trustworthy:
-
-- Each row gets a compact `Score` (`value`, `status`, `reason`).
-- Errors set `status="error"` (`value=None`), never `0.0`.
-- Unclear rows can return `status="abstain"` instead of guessing.
-- Long inputs stay within limits without losing your `context=`.
-- Pass `include_usage=True` to record token counts and cost alongside `Score`.
+Pass `evals.judge()` to `.map()` to get a `Score` column (`value`, `status`,
+`reason`).
 
 ```python
 import datachain as dc
