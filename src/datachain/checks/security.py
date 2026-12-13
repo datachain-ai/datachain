@@ -374,6 +374,14 @@ def _iter_canary_matches(
                 yield base_offset + m.start(), base_offset + m.end()
 
 
+class _FileReadError(Exception):
+    """Internal wrapper for backend I/O errors raised while opening/reading a File."""
+
+    def __init__(self, exc_type: str) -> None:
+        self.exc_type = exc_type
+        super().__init__(exc_type)
+
+
 def _iter_file_chunks(
     file: File,
     chunk_chars: int | None = None,
@@ -385,26 +393,29 @@ def _iter_file_chunks(
         _SCAN_CHUNK_CHARS if chunk_chars is None else chunk_chars,
         overlap + lookbehind + 1,
     )
-    with file.open("r", encoding="utf-8", errors="replace", newline="") as stream:
-        next_chunk = stream.read(chunk_size)
-        if not next_chunk:
-            return
-        base_offset = 0
-        skip_before = 0
-        buf = ""
-        while next_chunk:
-            buf += next_chunk
-            peek = stream.read(chunk_size)
-            is_eof = not peek
-            emit_end = len(buf) if is_eof else max(skip_before, len(buf) - overlap)
-            yield base_offset, buf, skip_before, emit_end
-            if is_eof:
-                break
-            keep_from = max(0, emit_end - lookbehind)
-            base_offset += keep_from
-            skip_before = emit_end - keep_from
-            buf = buf[keep_from:]
-            next_chunk = peek
+    try:
+        with file.open("r", encoding="utf-8", errors="replace", newline="") as stream:
+            next_chunk = stream.read(chunk_size)
+            if not next_chunk:
+                return
+            base_offset = 0
+            skip_before = 0
+            buf = ""
+            while next_chunk:
+                buf += next_chunk
+                peek = stream.read(chunk_size)
+                is_eof = not peek
+                emit_end = len(buf) if is_eof else max(skip_before, len(buf) - overlap)
+                yield base_offset, buf, skip_before, emit_end
+                if is_eof:
+                    break
+                keep_from = max(0, emit_end - lookbehind)
+                base_offset += keep_from
+                skip_before = emit_end - keep_from
+                buf = buf[keep_from:]
+                next_chunk = peek
+    except Exception as exc:
+        raise _FileReadError(type(exc).__name__) from exc
 
 
 def _iter_chunks(
@@ -552,8 +563,11 @@ def _scan_secrets(
                 rule, m, start, text, allowed
             ):
                 matches.append((base_offset + start, base_offset + m.end(), rule))
-    except (FileError, VFileError, OSError) as exc:
-        read_error = f"read_error: {type(exc).__name__}"
+    except (_FileReadError, FileError, VFileError, OSError) as exc:
+        err_type = (
+            exc.exc_type if isinstance(exc, _FileReadError) else type(exc).__name__
+        )
+        read_error = f"read_error: {err_type}"
     spans = _dedup_spans(matches)
     if spans:
         return Check(
@@ -706,8 +720,11 @@ def _scan_canary(
         chunks = _iter_canary_chunks(value, overlap_chars=overlap)
         for s, e in _iter_canary_matches(chunks, patterns):
             matches.append((s, e, "canary"))
-    except (FileError, VFileError, OSError) as exc:
-        read_error = f"read_error: {type(exc).__name__}"
+    except (_FileReadError, FileError, VFileError, OSError) as exc:
+        err_type = (
+            exc.exc_type if isinstance(exc, _FileReadError) else type(exc).__name__
+        )
+        read_error = f"read_error: {err_type}"
     spans = _dedup_spans(matches)
     if spans:
         return Check(

@@ -10,7 +10,7 @@ import datachain as dc
 from datachain import C, checks, func
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from datachain.checks import Check
 
@@ -139,7 +139,6 @@ def test_canary_metadata() -> None:
 def test_chain_checks_and_native_rule_filter(test_session) -> None:
     chain = dc.read_values(
         text=["clean", "sk-" + "x" * 20 + " TARGET", None],
-        output={"text": str | None},
         session=test_session,
     )
     checked = chain.map(
@@ -761,10 +760,11 @@ def test_file_read_errors_return_check_error_instead_of_crashing(
         leak=checks.secrets("file"),
         can=checks.canary("file", strings=["MARKER"]),
     )
-    by_name = {
-        file.name: (leak, can)
-        for file, leak, can in checked.to_iter("file", "leak", "can")
-    }
+    rows = cast(
+        "Iterator[tuple[dc.File, Check, Check]]",
+        checked.to_iter("file", "leak", "can"),
+    )
+    by_name = {file.name: (leak, can) for file, leak, can in rows}
     assert by_name["clean.txt"][0].passed is True
     assert by_name["clean.txt"][1].passed is True
     for name in ("changed.txt", "deleted.txt"):
@@ -776,9 +776,17 @@ def test_file_read_errors_return_check_error_instead_of_crashing(
 
     # Raw exception details (e.g. URL credentials/signatures) must never leak,
     # and virtual-file errors (VFileError) are isolated the same way.
+    class _RemoteBackendError(Exception):
+        pass
+
     marker = "https://user:demo-cred@example.com?sig=DEAD"
     sample = dc.File.at(tmp_path / "clean.txt")
-    for exc in (OSError(marker), VFileError(marker, "s", "p")):
+    for exc in (
+        OSError(marker),
+        VFileError(marker, "s", "p"),
+        _RemoteBackendError(marker),
+        RuntimeError("unexpected end of data"),
+    ):
 
         def _raise(*_args, _exc=exc, **_kwargs):
             raise _exc

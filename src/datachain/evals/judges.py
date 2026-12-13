@@ -757,8 +757,8 @@ def judge(
         strategy: How to handle inputs longer than `max_input_tokens`:
             `"head_tail"` (default) keeps the start and end in one call,
             `"tail"` keeps only the end in one call, and `"windowed"` (or
-            `Windowed(...)` for custom settings) scans the whole text in
-            overlapping chunks.
+            `Windowed(...)` for custom settings) scans text in overlapping
+            chunks.
         max_input_tokens: Approximate character-based text budget (~4 chars/token)
             for the input (+ context) per call/window.
         frames: Frames sampled from a `VideoFragment` input.
