@@ -1,9 +1,11 @@
 import io
+import os
 import pickle
 import tarfile
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -14,8 +16,9 @@ from pydantic import BaseModel
 
 import datachain as dc
 from datachain import Generator, Mapper
+from datachain.client.local import FileClient
 from datachain.lib.data_model import DataModel
-from datachain.lib.file import ArrowRow, File
+from datachain.lib.file import ArrowRow, File, FileChangedError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.tar import build_tar_member
@@ -552,14 +555,37 @@ def _shards(tmp_path, raw, names, member="member.bin"):
     return members
 
 
-def test_default_prefetch_raises_a_failed_download(test_session, tmp_path):
+def test_default_prefetch_defers_download_errors_to_udf(
+    test_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     files = _write(tmp_path, *[10] * 10)
     (tmp_path / "f3").unlink()
-    chain = dc.read_values(file=files, session=test_session).map(
+
+    # Metadata-only UDFs are not aborted by a background prefetch download error.
+    meta_chain = dc.read_values(file=files, session=test_session).map(
         p=lambda file: file.path, output=str
     )
+    assert sorted(meta_chain.to_values("p")) == sorted(f.path for f in files)
+
+    # Reading UDFs still surface the error when they open the missing file.
+    read_chain = dc.read_values(file=files, session=test_session).map(
+        n=lambda file: len(file.read()), output=int
+    )
     with pytest.raises((FileNotFoundError, UdfRunError)):
-        chain.to_values("p")
+        read_chain.to_values("n")
+
+    # Reading UDFs can catch the error per row without aborting sibling rows.
+    def safe_len(file: File) -> int:
+        try:
+            return len(file.read())
+        except FileNotFoundError:
+            return -1
+
+    safe_chain = dc.read_values(file=files, session=test_session).map(
+        n=safe_len, output=int
+    )
+    assert sorted(safe_chain.to_values("n")) == [-1] + [10] * 9
 
 
 @pytest.mark.parametrize(
@@ -614,8 +640,9 @@ def _cached(file) -> str:
     ],
 )
 def test_union_file_parameters_prefetch_only_the_file_arm(
-    test_session, tmp_path, file_type, other, expected
+    test_session, tmp_path, monkeypatch, file_type, other, expected
 ):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     a, b = _write(tmp_path, 10, 20)
     chain = dc.read_values(
         file=[a, other, b], output={"file": file_type}, session=test_session
@@ -639,7 +666,8 @@ def test_nested_data_model_file_parameters_do_not_enable_auto_prefetch(test_sess
     assert mapped.to_values("y") == ["a"]
 
 
-def test_explicit_prefetch_fetches_a_setup_file(test_session, tmp_path):
+def test_explicit_prefetch_fetches_a_setup_file(test_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     (ref,) = _write(tmp_path, 10)
 
     def ref_cached(ref: File) -> str:
@@ -655,7 +683,8 @@ def test_explicit_prefetch_fetches_a_setup_file(test_session, tmp_path):
     assert res == ["cached", "cached"]
 
 
-def test_a_prefetched_file_reads_its_cached_copy(test_session, tmp_path):
+def test_a_prefetched_file_reads_its_cached_copy(test_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     path = tmp_path / "t.parquet"
     pq.write_table(pa.table({"a": [1, 2]}), path)
     file = File(source=tmp_path.as_uri(), path="t.parquet", size=path.stat().st_size)
@@ -731,8 +760,9 @@ def test_prefetch_read_ahead_stops_at_the_budget(
     ],
 )
 def test_parent_file_downloads_once_per_run(
-    test_session, tmp_path, small_tar_member_data, method, settings
+    test_session, tmp_path, small_tar_member_data, monkeypatch, method, settings
 ):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     data, raw = small_tar_member_data
     # each shard comes back after the read-ahead has left it
     members = _shards(tmp_path, raw, ["a.tar", "b.tar", "c.tar", "d.tar"]) * 3
@@ -842,3 +872,226 @@ def test_deleted_rows_do_not_consume_prefetch_budget_or_throttle(
         .to_values("n")
     )
     assert max(res) == 3
+
+
+@pytest.mark.parametrize("needs_prefetch", [False, True])
+def test_live_file_changed_during_run_can_be_handled_by_udf(
+    test_session, tmp_path, monkeypatch, needs_prefetch
+):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", needs_prefetch)
+    (tmp_path / "stable.txt").write_text("hello")
+    (tmp_path / "live.txt").write_text("v1")
+    (tmp_path / "vanished.txt").write_text("bye")
+
+    chain = dc.read_storage(tmp_path.as_uri(), session=test_session).persist()
+
+    # Append to one file and delete another after listing.
+    live_path = tmp_path / "live.txt"
+    live_path.write_text("v1-appended-bytes")
+    st = live_path.stat()
+    os.utime(live_path, (st.st_atime, st.st_mtime + 2))
+    (tmp_path / "vanished.txt").unlink()
+
+    # 1. Metadata-only UDF succeeds without tripping on changed/missing files.
+    names = sorted(chain.map(name=lambda file: file.name, output=str).to_values("name"))
+    assert names == ["live.txt", "stable.txt", "vanished.txt"]
+
+    # 2. Reading UDF can catch FileChangedError vs FileNotFoundError explicitly.
+    def inspect_file(file: File) -> str:
+        try:
+            return f"ok:{file.read_text()}"
+        except FileChangedError:
+            return f"changed:{file.resolve().read_text()}"
+        except FileNotFoundError:
+            return "missing"
+
+    results = dict(
+        chain.map(status=inspect_file, output=str).to_iter("file.path", "status")
+    )
+    assert results == {
+        "stable.txt": "ok:hello",
+        "live.txt": "changed:v1-appended-bytes",
+        "vanished.txt": "missing",
+    }
+
+    # 3. Strict reading UDF still fails loudly when opening changed/missing files.
+    with pytest.raises((FileChangedError, FileNotFoundError, UdfRunError)):
+        chain.map(text=lambda file: file.read_text(), output=str).to_values("text")
+
+
+def test_local_files_do_not_prefetch_to_temp_cache_when_cache_disabled(
+    test_session, tmp_path
+):
+    (tmp_path / "a.txt").write_text("alpha")
+    (tmp_path / "b.txt").write_text("beta")
+    cache = test_session.catalog.cache
+    assert cache.tmp_dir is not None
+    before_tmp = set(os.listdir(cache.tmp_dir))
+
+    chain = dc.read_storage(tmp_path.as_uri(), session=test_session).persist()
+
+    def read_and_check(file: File) -> str:
+        assert file.get_local_path() is None
+        assert not file._catalog.cache.contains(file)
+        assert set(os.listdir(cache.tmp_dir)) == before_tmp
+        return file.read_text()
+
+    texts = (
+        chain.settings(cache=False, prefetch=2)
+        .map(text=read_and_check, output=str)
+        .to_values("text")
+    )
+    assert sorted(texts) == ["alpha", "beta"]
+    assert set(os.listdir(cache.tmp_dir)) == before_tmp
+
+    # Explicit cache=True still populates the persistent cache.
+    cached_paths = (
+        chain.settings(cache=True, prefetch=2)
+        .map(path=lambda file: file.get_local_path() or "", output=str)
+        .to_values("path")
+    )
+    assert all(p.startswith(cache.cache_dir) for p in cached_paths)
+
+
+def test_local_tar_parent_cached_when_cache_enabled(
+    test_session, tmp_path, small_tar_member_data
+):
+    data, raw = small_tar_member_data
+    members = _shards(tmp_path, raw, ["a.tar", "b.tar"]) * 2
+
+    def read_and_unlink(file: File) -> bytes:
+        content = file.read()
+        (tmp_path / file.path.split("/")[0]).unlink(missing_ok=True)
+        return content
+
+    res = (
+        dc.read_values(file=members, session=test_session)
+        .settings(cache=True, prefetch=2)
+        .map(data=read_and_unlink, output=bytes)
+        .to_values("data")
+    )
+    assert res == [data] * len(members)
+    for name in ("a.tar", "b.tar"):
+        shard = File(source=tmp_path.as_uri(), path=name, size=len(raw))
+        assert test_session.catalog.cache.contains(shard)
+
+
+def test_local_ensure_cached_is_evicted_when_cache_disabled(test_session, tmp_path):
+    files = _write(tmp_path, 10, 10, 10, 10)
+    seen: list[File] = []
+
+    def cache_manually(file: File) -> str:
+        for prev in seen:
+            assert not prev._catalog.cache.contains(prev)
+        seen.append(file)
+        file.ensure_cached()
+        assert file._catalog.cache.contains(file)
+        return file.path
+
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(cache=False, prefetch=1)
+        .map(p=cache_manually, output=str)
+        .to_values("p")
+    )
+    assert sorted(res) == sorted(f.path for f in files)
+
+
+def test_local_generator_skips_prefetch_without_custom_override(
+    test_session, tmp_path, mocker
+):
+    files = _write(tmp_path, 200, 200, 200)
+    spy = mocker.spy(File, "_prefetch")
+
+    def emit(file: File) -> Iterator[str]:
+        assert file.get_local_path() is None
+        yield file.path
+
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(cache=False, prefetch=2, prefetch_bytes=100)
+        .gen(p=emit, output=str)
+        .to_values("p")
+    )
+    assert sorted(res) == sorted(f.path for f in files)
+    assert spy.call_count == 0
+
+
+def test_prefetch_defers_permission_error_to_udf(test_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
+    files = _write(tmp_path, 10, 10)
+    orig_download = FileClient._put_in_cache
+
+    async def deny_f0(self, file, *args, **kwargs):
+        if file.path == "f0":
+            raise PermissionError("access denied")
+        return await orig_download(self, file, *args, **kwargs)
+
+    monkeypatch.setattr(FileClient, "_put_in_cache", deny_f0)
+
+    res = (
+        dc.read_values(file=files, session=test_session)
+        .settings(prefetch=2)
+        .map(p=lambda file: file.path, output=str)
+        .to_values("p")
+    )
+    assert sorted(res) == ["f0", "f1"]
+
+
+def test_local_video_input_checks_unchanged_before_yielding_path(
+    test_session, tmp_path
+):
+    from datachain.lib.video import VideoFile, _local_video_input
+
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"v1")
+    st = path.stat()
+    video = VideoFile(
+        source=tmp_path.as_uri(),
+        path="clip.mp4",
+        size=st.st_size,
+        etag=st.st_mtime.hex(),
+    )
+    video._set_stream(test_session.catalog, caching_enabled=False)
+
+    # Unchanged local file yields its filesystem path.
+    with _local_video_input(video) as local_path:
+        assert Path(local_path) == path
+
+    # Modified local file raises FileChangedError instead of passing stale data.
+    path.write_bytes(b"v2-modified")
+    os.utime(path, (st.st_atime, st.st_mtime + 2))
+    with pytest.raises(FileChangedError), _local_video_input(video):
+        pass
+
+
+def test_prefetch_defers_malformed_vfile_to_udf(test_session, tmp_path):
+    from datachain.lib.file import VFileError
+
+    bad = File(
+        source=tmp_path.as_uri(),
+        path="bad.tar/member.txt",
+        size=10,
+        location=[{"vtype": "tar"}],  # missing 'parent'
+    )
+    res = (
+        dc.read_values(file=[bad], session=test_session)
+        .settings(prefetch=2)
+        .map(name=lambda file: file.name, output=str)
+        .to_values("name")
+    )
+    assert res == ["member.txt"]
+
+    def safe_read(file: File) -> str:
+        try:
+            return file.read_text()
+        except VFileError:
+            return "vfile_error"
+
+    res2 = (
+        dc.read_values(file=[bad], session=test_session)
+        .settings(prefetch=2)
+        .map(status=safe_read, output=str)
+        .to_values("status")
+    )
+    assert res2 == ["vfile_error"]

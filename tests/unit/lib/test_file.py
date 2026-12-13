@@ -1400,7 +1400,7 @@ def test_file_subclass_overriding_is_deleted_is_not_treated_as_deleted(
 
     (tmp_path / "a.txt").write_bytes(b"hello")
     mine = Mine(source=tmp_path.as_uri(), path="a.txt", size=5, is_deleted="no")
-    mine._set_stream(test_session.catalog)
+    mine._set_stream(test_session.catalog, caching_enabled=True)
 
     assert mine._is_deleted_object() is False
     assert mine.read_bytes() == b"hello"

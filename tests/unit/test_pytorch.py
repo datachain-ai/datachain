@@ -7,6 +7,7 @@ import pytest
 
 import datachain as dc
 from datachain.cache import Cache
+from datachain.client.local import FileClient
 from datachain.lib.file import File
 from datachain.lib.pytorch import PytorchDataset
 from datachain.lib.settings import Settings
@@ -30,6 +31,7 @@ def test_cache(catalog, cache, prefetch):
     head, tail = os.path.split(ds._cache.cache_dir)
     assert head == catalog.cache.tmp_dir
     assert tail.startswith("prefetch-")
+    assert not os.path.exists(ds._cache.cache_dir)
 
 
 @pytest.mark.parametrize("cache", [True, False])
@@ -47,7 +49,10 @@ def test_close(mocker, catalog, cache):
         spy.assert_called_once()
 
 
-def test_prefetched_files_are_removed_after_yield(tmp_dir, mocker, catalog, cache):
+def test_prefetched_files_are_removed_after_yield(
+    tmp_dir, mocker, monkeypatch, catalog, cache
+):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     files = []
     for name in "abc":
         (tmp_dir / name).write_text(name, encoding="utf-8")
@@ -77,8 +82,9 @@ def test_prefetched_files_are_removed_after_yield(tmp_dir, mocker, catalog, cach
 
 
 def test_pytorch_dataset_keeps_prefetched_parent_files(
-    tmp_path, test_session_tmpfile, small_tar_member_data
+    tmp_path, test_session_tmpfile, small_tar_member_data, monkeypatch
 ):
+    monkeypatch.setattr(FileClient, "NEEDS_PREFETCH", True)
     data, raw = small_tar_member_data
     with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
         info = tar.getmember("member.bin")

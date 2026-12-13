@@ -25,7 +25,7 @@ from datachain.cache import temporary_cache
 from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
 from datachain.lib.data_model import union_arms
-from datachain.lib.file import File, FileError
+from datachain.lib.file import File, FileError, VFileError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
@@ -652,28 +652,49 @@ def _row_files(row: Iterable, batch_columns: set[int] | None) -> Iterator[File]:
             yield from (item for item in obj if isinstance(item, File))
 
 
+def _needs_prefetch(target: File) -> bool:
+    from datachain.client.fsspec import Client
+
+    if type(target)._prefetch is not File._prefetch:
+        return True
+    try:
+        return Client.get_implementation(target.source).NEEDS_PREFETCH
+    except (NotImplementedError, ValueError):
+        return True
+
+
 def _row_prefetch_targets(
     row: Iterable,
     batch_columns: set[int] | None,
     max_size: int | None = None,
     custom_prefetch: bool = False,
-) -> tuple[list[File], list[tuple[File, bool]]]:
-    """Files to fetch for ``row``, and the cache targets to budget, each with
-    whether to evict it after the row. A parent file stays: a later row may read
+    skip_local: bool = False,
+) -> tuple[list[File], list[tuple[File, bool, bool]]]:
+    """Files to fetch for ``row``, and the cache targets to track as
+    ``(target, evict, budgeted)``. A parent file stays: a later row may read
     another of its virtual files, and evicting it would download it again."""
     to_fetch: list[File] = []
-    targets: list[tuple[File, bool]] = []
+    targets: list[tuple[File, bool, bool]] = []
     for obj in _row_files(row, batch_columns):
         if not obj.path or obj._is_deleted_object():
             continue
-        target = obj._prefetch_target()
+        try:
+            target = obj._prefetch_target()
+        except VFileError:
+            continue
         if not target.path or target._is_deleted_object():
             continue
         member = target is not obj
+        if skip_local and not custom_prefetch and not _needs_prefetch(target):
+            # Still track non-member local files for eviction (with zero byte budget)
+            # so explicit `file.ensure_cached()` inside a UDF does not accumulate.
+            if not member:
+                targets.append((obj.model_copy(), True, False))
+            continue
         if not member:  # a snapshot to evict, as the UDF may change its file
             target = obj.model_copy()
         if max_size is None or 0 < target.size <= max_size:
-            targets.append((target, not member))
+            targets.append((target, not member, True))
             # the row's own file, so the UDF reads it as cached
             to_fetch.append(target if member and not custom_prefetch else obj)
         elif custom_prefetch:
@@ -713,11 +734,13 @@ class _PrefetchBudget:
             return 0
         return self.max_bytes or 0
 
-    def targets_for(self, targets: Iterable[tuple[File, bool]]) -> dict[str, _Target]:
+    def targets_for(
+        self, targets: Iterable[tuple[File, bool, bool]]
+    ) -> dict[str, _Target]:
         by_oid: dict[str, _Target] = {}
-        for target, evict in targets:
+        for target, evict, budgeted in targets:
             oid = target.get_hash()
-            size = self._target_size(target)
+            size = self._target_size(target) if budgeted else 0
             prev = by_oid.get(oid)
             if prev is None or size > prev[1]:
                 by_oid[oid] = (target, size, evict)
@@ -780,8 +803,8 @@ async def _prefetch_input(
             )
             if prefetched:
                 after_prefetch()
-        except FileError as e:
-            logger.warning("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
+        except (FileError, VFileError, OSError) as e:
+            logger.warning("Skipping prefetch for %r: %s", obj.name, type(e).__name__)
 
 
 def _prefetch_inputs(
@@ -797,6 +820,7 @@ def _prefetch_inputs(
     prefetch_file: "Callable[[File, Callback | None], abc.Awaitable[bool]] | None" = (
         None
     ),
+    skip_local: bool = False,
 ) -> "abc.Generator[T, None, None]":
     if not prefetch:
         yield from prepared_inputs
@@ -831,7 +855,11 @@ def _prefetch_inputs(
         with safe_closing(prepared_inputs):
             for row in prepared_inputs:
                 files, raw_targets = _row_prefetch_targets(
-                    row, batch_columns, max_size, custom_prefetch
+                    row,
+                    batch_columns,
+                    max_size,
+                    custom_prefetch,
+                    skip_local=skip_local,
                 )
                 targets = budget.targets_for(raw_targets)
                 budget.take(targets)
@@ -847,19 +875,29 @@ def _prefetch_inputs(
 
 
 def _get_cache(
-    cache: "Cache", prefetch: int = 0, use_cache: bool = False
+    cache: "Cache",
+    prefetch: int = 0,
+    use_cache: bool = False,
+    tmp_dir: str | None = None,
 ) -> "AbstractContextManager[Cache]":
-    tmp_dir = cache.tmp_dir
-    assert tmp_dir
+    effective_tmp = tmp_dir or cache.tmp_dir
+    assert effective_tmp
     if not use_cache:
         # cache=False = "don't write to persistent"; reads still hit it.
         if prefetch:
-            # Temp cache for new writes (evicted at end), persistent as
+            # Lazy temp cache for new writes (evicted at end), persistent as
             # read-only fallback for reads.
             return temporary_cache(
-                tmp_dir, prefix="prefetch-", fallback=cache.as_readonly()
+                effective_tmp,
+                prefix="prefetch-",
+                fallback=cache.as_readonly(),
+                create=False,
             )
-        return nullcontext(cache.as_readonly())
+        return nullcontext(cache.as_readonly(tmp_dir=effective_tmp))
+    if tmp_dir is not None and tmp_dir != cache.tmp_dir:
+        from datachain.cache import Cache as CacheCls
+
+        return nullcontext(CacheCls(cache.cache_dir, tmp_dir=tmp_dir))
     return nullcontext(cache)
 
 
@@ -938,6 +976,7 @@ class Mapper(UDFBase):
             batch_columns=batch_columns,
             max_bytes=self._prefetch_bytes,
             min_rows=self._prefetch_min_rows,
+            skip_local=not cache,
         )
 
         def _results(progress) -> Iterator[tuple]:
@@ -1304,6 +1343,11 @@ class Generator(UDFBase):
             with safe_closing(result) as result_objs:
                 yield from _stored_rows(result_objs, key)
 
+        prefetch_file = (
+            self._prefetch_file
+            if type(self)._prefetch_file is not Generator._prefetch_file
+            else None
+        )
         prepared_inputs = _prepare_rows(udf_inputs)
         prepared_inputs = _prefetch_inputs(
             prepared_inputs,
@@ -1313,7 +1357,8 @@ class Generator(UDFBase):
             max_size=self.prefetch_max_size,
             max_bytes=self._prefetch_bytes,
             min_rows=self._prefetch_min_rows,
-            prefetch_file=self._prefetch_file,
+            prefetch_file=prefetch_file,
+            skip_local=not cache,
         )
 
         with (

@@ -191,8 +191,31 @@ def test_batch_map_nested_outputs_and_params(test_session):
 @pytest.mark.parametrize("prefetch", [0, 2])
 @pytest.mark.parametrize("parallel", [False, 2])
 def test_batch_map_files(test_session_tmpfile, tmp_path, prefetch, parallel):
+    import contextlib
+    import functools
+    import http.server
+    import threading
+
     for i in range(5):
         (tmp_path / f"{i}.txt").write_text(str(i))
+
+    class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+    @contextlib.contextmanager
+    def _serve():
+        handler = functools.partial(_QuietHandler, directory=str(tmp_path))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host, port = server.server_address
+            yield f"http://{host}:{port}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     previous = []
 
@@ -208,13 +231,14 @@ def test_batch_map_files(test_session_tmpfile, tmp_path, prefetch, parallel):
                 result.append(stream.read().decode())
         return result
 
-    files = [dc.File(source=tmp_path.as_uri(), path=f"{i}.txt") for i in range(5)]
-    result = (
-        dc.read_values(file=files, session=test_session_tmpfile)
-        .settings(prefetch=prefetch, parallel=parallel)
-        .batch_map(text=read, batch=3)
-        .to_values("text")
-    )
+    with _serve() as base_url:
+        files = [dc.File(source=base_url, path=f"{i}.txt", size=1) for i in range(5)]
+        result = (
+            dc.read_values(file=files, session=test_session_tmpfile)
+            .settings(prefetch=prefetch, parallel=parallel)
+            .batch_map(text=read, batch=3)
+            .to_values("text")
+        )
     assert sorted(result) == [str(i) for i in range(5)]
 
 

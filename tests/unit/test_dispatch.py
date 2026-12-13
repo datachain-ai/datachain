@@ -1,6 +1,10 @@
+import contextlib
+import functools
+import http.server
 import os
 import queue as queue_mod
 import sys
+import threading
 from queue import Empty, Full
 from typing import Any
 from unittest.mock import MagicMock
@@ -441,6 +445,25 @@ def test_udf_entrypoint_restores_only_injected_safe_path(monkeypatch, mocker, in
     assert "_DATACHAIN_UDF_SAFE_PATH" not in os.environ
 
 
+@contextlib.contextmanager
+def _serve_dir(directory):
+    class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+    handler = functools.partial(_QuietHandler, directory=str(directory))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 @pytest.mark.xdist_group(name="tmpfile")
 @pytest.mark.parametrize(
     "parallel",
@@ -460,11 +483,41 @@ def test_prefetch_downloads_to_a_temporary_cache(
 ):
     # One usable CPU sends parallel=True to UDFDispatcher.run_udf_single().
     monkeypatch.setenv("PYTHON_CPU_COUNT", "1")
-    files = []
     for name in ("a", "b"):  # one row would run in process
+        (tmp_path / name).write_bytes(b"data")
+    cache = test_session_tmpfile.catalog.cache
+    assert cache.tmp_dir is not None
+    before_tmp = set(os.listdir(cache.tmp_dir))
+
+    with _serve_dir(tmp_path) as base_url:
+        files = [File(source=base_url, path=name, size=4) for name in ("a", "b")]
+        paths = (
+            dc.read_values(file=files, session=test_session_tmpfile)
+            .settings(prefetch=1, cache=False, parallel=parallel)
+            .map(path=lambda file: file.get_local_path() or "", output=str)
+            .to_values("path")
+        )
+
+    for path, file in zip(paths, files, strict=True):
+        assert path
+        assert not path.startswith(cache.cache_dir)
+        assert not os.path.exists(path)
+        assert not cache.contains(file)
+    assert set(os.listdir(cache.tmp_dir)) == before_tmp
+
+
+@pytest.mark.xdist_group(name="tmpfile")
+@pytest.mark.parametrize("parallel", [None, 2], ids=["in-process", "parallel"])
+def test_local_files_skip_temporary_prefetch_cache_in_dispatch(
+    test_session_tmpfile, tmp_path, parallel
+):
+    files = []
+    for name in ("a", "b", "c", "d"):
         (tmp_path / name).write_bytes(b"data")
         files.append(File(source=tmp_path.as_uri(), path=name, size=4))
     cache = test_session_tmpfile.catalog.cache
+    assert cache.tmp_dir is not None
+    before_tmp = set(os.listdir(cache.tmp_dir))
 
     paths = (
         dc.read_values(file=files, session=test_session_tmpfile)
@@ -473,8 +526,39 @@ def test_prefetch_downloads_to_a_temporary_cache(
         .to_values("path")
     )
 
-    for path, file in zip(paths, files, strict=True):
-        assert path
-        assert not path.startswith(cache.cache_dir)
-        assert not os.path.exists(path)
-        assert not cache.contains(file)
+    assert paths == [""] * len(files)
+    assert set(os.listdir(cache.tmp_dir)) == before_tmp
+
+
+@pytest.mark.xdist_group(name="tmpfile")
+def test_parallel_worker_crash_cleans_up_temp_prefetch_dir(
+    test_session_tmpfile, tmp_path
+):
+    for i in range(4):
+        (tmp_path / f"f{i}").write_bytes(b"payload" * 100)
+    marker = tmp_path / "prefetched.marker"
+    cache = test_session_tmpfile.catalog.cache
+    assert cache.tmp_dir is not None
+    before_tmp = set(os.listdir(cache.tmp_dir))
+
+    def crash_after_prefetch(file: File) -> str:
+        local_path = file.get_local_path()
+        assert local_path and os.path.exists(local_path)
+        marker.write_text(local_path)
+        # Abruptly terminate the worker so its `finally` cleanup cannot run.
+        os._exit(1)
+
+    with _serve_dir(tmp_path) as base_url:
+        files = [File(source=base_url, path=f"f{i}", size=700) for i in range(4)]
+        with pytest.raises(RuntimeError, match="UDF Execution Failed! Exit code: 1"):
+            (
+                dc.read_values(file=files, session=test_session_tmpfile)
+                .settings(prefetch=1, cache=False, parallel=2)
+                .map(out=crash_after_prefetch, output=str)
+                .to_values("out")
+            )
+
+    assert marker.exists()
+    prefetched_path = marker.read_text()
+    assert not os.path.exists(prefetched_path)
+    assert set(os.listdir(cache.tmp_dir)) == before_tmp

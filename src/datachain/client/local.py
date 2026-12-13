@@ -22,6 +22,7 @@ class FileClient(Client):
     FS_CLASS = LocalFileSystem
     PREFIX = "file://"
     protocol = "file"
+    NEEDS_PREFETCH = False
 
     @staticmethod
     def format_etag(etag: str) -> str:

@@ -708,6 +708,8 @@ def _local_video_input(video: VideoFile) -> Iterator[str]:
 
     if not video.location:
         if not video.source or video.source.startswith("file://"):
+            if video._catalog is not None:
+                video._catalog.get_client(video.source).check_unchanged(video)
             yield video.get_fs_path()
             return
 

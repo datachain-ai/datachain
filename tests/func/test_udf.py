@@ -457,6 +457,9 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
     ctc = cloud_test_catalog
     ctc.catalog.cache.clear()
 
+    is_local = ctc.src_uri.startswith("file://")
+    expect_prefetched = prefetch > 0 and (use_cache or not is_local)
+
     def is_prefetched(file: File) -> bool:
         return file._catalog.cache.contains(file) and bool(file.get_local_path())
 
@@ -468,6 +471,8 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         head, tail = os.path.split(catalog.cache.cache_dir)
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
+        if is_local:
+            assert not os.path.exists(catalog.cache.cache_dir)
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)
@@ -477,7 +482,7 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
                 assert f._catalog.cache.contains(f) == use_cache
             seen.append(file)
 
-            assert is_prefetched(file) == (prefetch > 0)
+            assert is_prefetched(file) == expect_prefetched
             verify_cache_used(file)
             return func(file, *args, **kwargs)
 
@@ -599,6 +604,9 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
     ctc = cloud_test_catalog
     ctc.catalog.cache.clear()
 
+    is_local = ctc.src_uri.startswith("file://")
+    expect_prefetched = prefetch > 0 and (use_cache or not is_local)
+
     def is_prefetched(file: File) -> bool:
         return file._catalog.cache.contains(file) and bool(file.get_local_path())
 
@@ -610,6 +618,8 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         head, tail = os.path.split(catalog.cache.cache_dir)
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
+        if is_local:
+            assert not os.path.exists(catalog.cache.cache_dir)
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)
@@ -619,7 +629,7 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
                 assert f._catalog.cache.contains(f) == use_cache
             seen.append(file)
 
-            assert is_prefetched(file) == (prefetch > 0)
+            assert is_prefetched(file) == expect_prefetched
             verify_cache_used(file)
             return func(file, *args, **kwargs)
 
