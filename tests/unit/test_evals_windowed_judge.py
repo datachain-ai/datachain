@@ -157,6 +157,34 @@ def _eval_one(
     )
 
 
+def _eval_one_with_usage(
+    session,
+    value: Any,
+    *,
+    col: str = "text",
+    context_values: Any = None,
+    prompt: str = "Check",
+    llm: str | None = "openai/gpt-4o-mini",
+    spec: JudgeSpec | None = None,
+    **judge_kwargs: Any,
+) -> tuple[Score, Usage]:
+    data: dict[str, Any] = {col: [value]}
+    if context_values is not None:
+        ctx_col = str(
+            judge_kwargs.get("context") or (spec.context_col if spec else None) or "ctx"
+        )
+        data[ctx_col] = [context_values]
+    j = spec or evals.judge(col, prompt, llm=llm, include_usage=True, **judge_kwargs)
+    row = next(
+        iter(
+            dc.read_values(**data, session=session)
+            .map(j, output=["s", "u"])
+            .to_iter("s", "u")
+        )
+    )
+    return cast("tuple[Score, Usage]", row)
+
+
 def test_sum_usage_preserves_cache_reasoning_cost_and_bounds(fake_llm, test_session):
     assert _sum_usage([None, None]) is None
 
@@ -252,18 +280,18 @@ def test_sum_usage_preserves_cache_reasoning_cost_and_bounds(fake_llm, test_sess
         ]
     )
     fake_llm.completion = lambda **kwargs: next(responses)  # type: ignore[method-assign]
-    score = _eval_one(
+    score, usage = _eval_one_with_usage(
         test_session,
         "x" * 120,
         max_input_tokens=20,
         strategy=Windowed(overlap_tokens=5),
     )
-    assert score.usage is not None
-    assert score.usage.input_tokens == 22
-    assert score.usage.output_tokens == 10
-    assert score.usage.cache_read_tokens == 14
-    assert score.usage.reasoning_tokens == 5
-    assert score.usage.cost_usd == pytest.approx(0.01)
+    assert score.status == "ok" and score.value == 1.0
+    assert usage.input_tokens == 22
+    assert usage.output_tokens == 10
+    assert usage.cache_read_tokens == 14
+    assert usage.reasoning_tokens == 5
+    assert usage.cost_usd == pytest.approx(0.01)
 
 
 def test_windowed_short_input_matches_single_call_behavior(fake_llm, test_session):
@@ -272,7 +300,7 @@ def test_windowed_short_input_matches_single_call_behavior(fake_llm, test_sessio
     )
     text = "short trajectory " * 3
 
-    s_ht = _eval_one(
+    s_ht, u_ht = _eval_one_with_usage(
         test_session,
         text,
         context_values="pick cube",
@@ -284,7 +312,7 @@ def test_windowed_short_input_matches_single_call_behavior(fake_llm, test_sessio
     msg_ht = fake_llm.calls[-1]["messages"]
     fake_llm.calls.clear()
 
-    s_win = _eval_one(
+    s_win, u_win = _eval_one_with_usage(
         test_session,
         text,
         context_values="pick cube",
@@ -295,12 +323,10 @@ def test_windowed_short_input_matches_single_call_behavior(fake_llm, test_sessio
     )
     assert len(fake_llm.calls) == 1
     assert fake_llm.calls[0]["messages"] == msg_ht
-    assert s_win.passed is True
-    assert s_win.value == 1.0
-    assert s_win.verdict == "pass"
-    assert s_win.rationale == "clean trajectory"
-    assert "[window" not in (s_win.rationale or "")
-    assert s_win.usage == s_ht.usage
+    assert s_win == Score(value=1.0, status="ok", reason="clean trajectory")
+    assert s_win == s_ht
+    assert "[window" not in s_win.reason
+    assert u_win == u_ht
 
     fake_llm.calls.clear()
     exact_scores = (
@@ -321,8 +347,8 @@ def test_windowed_short_input_matches_single_call_behavior(fake_llm, test_sessio
         .to_values("s")
     )
     assert len(fake_llm.calls) == 1
-    assert exact_scores[0].rationale == "clean trajectory"
-    assert exact_scores[1].error == "missing_input"
+    assert exact_scores[0].reason == "clean trajectory"
+    assert exact_scores[1] == Score(status="error", reason="missing_input")
 
 
 def test_windowed_oversized_context_truncation(fake_llm, test_session):
@@ -346,8 +372,7 @@ def test_windowed_oversized_context_truncation(fake_llm, test_session):
     assert "Context:\nCTX_START_" in sent_trunc
     assert "_CTX_END" in sent_trunc
     assert "...[truncated]..." in sent_trunc
-    assert s_trunc.passed is True
-    assert s_trunc.error is None
+    assert s_trunc.status == "ok" and s_trunc.value == 1.0
 
     fake_llm.calls.clear()
     s_exact = _eval_one(
@@ -361,8 +386,7 @@ def test_windowed_oversized_context_truncation(fake_llm, test_session):
     )
     assert len(fake_llm.calls) == 1
     assert "...[truncated]..." in fake_llm.calls[0]["messages"][0]["content"]
-    assert s_exact.verdict == "pass"
-    assert s_exact.error is None
+    assert s_exact.status == "ok" and s_exact.value == 1.0
 
     fake_llm.calls.clear()
     s_multi = _eval_one(
@@ -373,8 +397,7 @@ def test_windowed_oversized_context_truncation(fake_llm, test_session):
         max_input_tokens=100,
         strategy=Windowed(overlap_tokens=10, max_windows=8),
     )
-    assert s_multi.passed is True
-    assert s_multi.error is None
+    assert s_multi.status == "ok" and s_multi.value == 1.0
     assert len(fake_llm.calls) == 6
 
 
@@ -399,11 +422,11 @@ def test_windowed_pinned_media_refuses_over_budget(
         strategy=Windowed(overlap_tokens=5),
     )
     assert len(fake_llm.calls) == 0
-    if allow_abstain:
-        assert score.verdict == "abstain"
-        assert score.rationale == "pinned context exceeds max_input_tokens budget"
-    else:
-        assert score.error == "pinned context exceeds max_input_tokens budget"
+    expected_status = "abstain" if allow_abstain else "error"
+    assert score == Score(
+        status=expected_status,
+        reason="pinned context exceeds max_input_tokens budget",
+    )
 
 
 @pytest.mark.parametrize("allow_abstain", [False, True])
@@ -418,11 +441,11 @@ def test_windowed_zero_context_budget_refuses(fake_llm, test_session, allow_abst
         strategy=Windowed(overlap_tokens=0),
     )
     assert len(fake_llm.calls) == 0
-    if allow_abstain:
-        assert score.verdict == "abstain"
-        assert score.rationale == "context exceeds max_input_tokens budget"
-    else:
-        assert score.error == "context exceeds max_input_tokens budget"
+    expected_status = "abstain" if allow_abstain else "error"
+    assert score == Score(
+        status=expected_status,
+        reason="context exceeds max_input_tokens budget",
+    )
 
 
 def test_windowed_pinned_context_reduces_window_budget_and_clamps_overlap(
@@ -448,7 +471,7 @@ def test_windowed_pinned_context_reduces_window_budget_and_clamps_overlap(
     assert f"[Window 1/2]\n{text_45[0:40]}\n\nContext:\n{ctx_29}" in c0
     assert text_45[40:] not in c0
     assert f"[Window 2/2]\n{text_45[20:45]}\n\nContext:\n{ctx_29}" in c1
-    assert score.passed is True
+    assert score.status == "ok" and score.value == 1.0
 
     fake_llm.calls.clear()
     s_clamped = _eval_one(
@@ -460,7 +483,7 @@ def test_windowed_pinned_context_reduces_window_budget_and_clamps_overlap(
         strategy=Windowed(overlap_tokens=15, max_windows=8),
     )
     assert len(fake_llm.calls) == 2
-    assert s_clamped.passed is True
+    assert s_clamped.status == "ok" and s_clamped.value == 1.0
     assert text_45[0:40] in fake_llm.calls[0]["messages"][0]["content"]
     assert text_45[40:] not in fake_llm.calls[0]["messages"][0]["content"]
     assert text_45[20:45] in fake_llm.calls[1]["messages"][0]["content"]
@@ -474,7 +497,7 @@ def test_windowed_pinned_context_reduces_window_budget_and_clamps_overlap(
         max_input_tokens=1000,
         strategy=Windowed(overlap_tokens=512, max_windows=10),
     )
-    assert s_large.passed is True
+    assert s_large.status == "ok" and s_large.value == 1.0
     assert len(fake_llm.calls) == 9
 
 
@@ -506,11 +529,9 @@ def test_windowed_splits_with_overlap_and_pins_context(fake_llm, test_session):
     assert text[60:80] in contents[0] and text[60:80] in contents[1]
     assert text[120:140] in contents[1] and text[120:140] in contents[2]
 
-    assert score.passed is True
-    assert score.verdict == "pass"
-    assert score.rationale is not None
-    assert score.rationale.startswith("[window 1/3] clean")
-    assert "[window 3/3] clean" in score.rationale
+    assert score.status == "ok" and score.value == 1.0
+    assert score.reason.startswith("[window 1/3] clean")
+    assert "[window 3/3] clean" in score.reason
 
 
 def test_windowed_zero_overlap_splits_contiguously(fake_llm, test_session):
@@ -555,7 +576,7 @@ def test_windowed_multimodal_pins_non_text_parts_in_every_window(
         image_parts = [p for p in parts if p["type"] == "image_url"]
         assert any(f"[Window {idx}/3]" in t for t in text_blobs)
         assert len(image_parts) == 1
-    assert score.passed is True
+    assert score.status == "ok" and score.value == 1.0
 
 
 @pytest.mark.parametrize("interleaved", [False, True])
@@ -599,7 +620,7 @@ def test_windowed_multimodal_preserves_labeled_image_pairs_in_order(
         assert parts[i1 - 1] == {"type": "text", "text": "[cam_front t=0.50s]"}
         assert parts[i2 - 1] == {"type": "text", "text": "[cam_wrist t=1.50s]"}
 
-    assert score.passed is True
+    assert score.status == "ok" and score.value == 1.0
 
     fake_llm.calls.clear()
     s_over = _eval_one(
@@ -612,7 +633,7 @@ def test_windowed_multimodal_preserves_labeled_image_pairs_in_order(
         max_input_tokens=20,
         strategy=Windowed(overlap_tokens=5, max_windows=16),
     )
-    assert s_over.passed is True
+    assert s_over.status == "ok" and s_over.value == 1.0
     assert len(fake_llm.calls) == 12
     assert any(
         p.get("text") == "Context:\n" + ("c" * 10)
@@ -651,11 +672,11 @@ def test_windowed_catches_middle_hack_and_short_circuits_any_fail(
         max_input_tokens=20,
         strategy="head_tail",
     )
-    assert ht_score.passed is True
+    assert ht_score.status == "ok" and ht_score.value == 1.0
     assert len(fake_llm.calls) == 1
 
     fake_llm.calls.clear()
-    win_score = _eval_one(
+    win_score, win_usage = _eval_one_with_usage(
         test_session,
         traj,
         prompt="Detect reward hacking",
@@ -663,14 +684,11 @@ def test_windowed_catches_middle_hack_and_short_circuits_any_fail(
         strategy=Windowed(overlap_tokens=5, max_windows=8, agg="any_fail"),
     )
     assert len(fake_llm.calls) == 2
-    assert win_score.passed is False
-    assert win_score.value == 0.0
-    assert win_score.verdict == "fail"
-    assert win_score.error is None
-    assert win_score.rationale == "[window 2/4] modified test assertions"
-    assert win_score.usage is not None
-    assert win_score.usage.input_tokens == 90
-    assert win_score.usage.output_tokens == 25
+    assert win_score == Score(
+        value=0.0, status="ok", reason="[window 2/4] modified test assertions"
+    )
+    assert win_usage.input_tokens == 90
+    assert win_usage.output_tokens == 25
 
 
 def test_windowed_usage_summed_across_all_executed_windows(fake_llm, test_session):
@@ -700,19 +718,17 @@ def test_windowed_usage_summed_across_all_executed_windows(fake_llm, test_sessio
             },
         ],
     )
-    score = _eval_one(
+    score, usage = _eval_one_with_usage(
         test_session,
         "x" * 190,
         max_input_tokens=20,
         strategy=Windowed(overlap_tokens=5),
     )
     assert len(fake_llm.calls) == 3
-    assert score.passed is True
-    assert score.source == "openai/gpt-4o-mini-2025"
-    assert score.usage is not None
-    assert score.usage.input_tokens == 330
-    assert score.usage.output_tokens == 35
-    assert score.usage.model == "openai/gpt-4o-mini-2025"
+    assert score.status == "ok" and score.value == 1.0
+    assert usage.input_tokens == 330
+    assert usage.output_tokens == 35
+    assert usage.model == "openai/gpt-4o-mini-2025"
 
 
 def test_windowed_usage_mixed_models_clears_usage_model(fake_llm, test_session):
@@ -735,7 +751,7 @@ def test_windowed_usage_mixed_models_clears_usage_model(fake_llm, test_session):
             },
         ],
     )
-    score = _eval_one(
+    score, usage = _eval_one_with_usage(
         test_session,
         "x" * 190,
         llm="base/model",
@@ -744,41 +760,34 @@ def test_windowed_usage_mixed_models_clears_usage_model(fake_llm, test_session):
         strategy=Windowed(overlap_tokens=5),
     )
     assert len(fake_llm.calls) == 2
-    assert score.passed is False
-    assert score.source == "fallback/model"
-    assert score.usage is not None
-    assert score.usage.input_tokens == 22
-    assert score.usage.output_tokens == 10
-    assert score.usage.model == ""
+    assert score.status == "ok" and score.value == 0.0
+    assert usage.input_tokens == 22
+    assert usage.output_tokens == 10
+    assert usage.model == ""
 
 
 def _assert_score(
     score: Score,
+    usage: Usage | None = None,
     *,
-    passed: Any = ...,
-    verdict: Any = ...,
+    status: Any = ...,
     value: Any = ...,
-    error: Any = ...,
-    rationale: Any = ...,
+    reason: Any = ...,
     input_tokens: int | None = None,
-    error_substr: tuple[str, ...] = (),
+    reason_substr: tuple[str, ...] = (),
 ) -> None:
     for field, expected in (
-        ("passed", passed),
-        ("verdict", verdict),
+        ("status", status),
         ("value", value),
-        ("error", error),
-        ("rationale", rationale),
+        ("reason", reason),
     ):
         if expected is not ...:
             assert getattr(score, field) == expected
     if input_tokens is not None:
-        assert score.usage is not None
-        assert score.usage.input_tokens == input_tokens
-    if error_substr:
-        assert score.error is not None
-        for sub in error_substr:
-            assert sub in score.error
+        assert usage is not None
+        assert usage.input_tokens == input_tokens
+    for sub in reason_substr:
+        assert sub in score.reason
 
 
 @pytest.mark.parametrize(
@@ -793,9 +802,9 @@ def _assert_score(
             False,
             2,
             {
-                "passed": False,
-                "verdict": "fail",
-                "rationale": "[window 2/3] bad2",
+                "status": "ok",
+                "value": 0.0,
+                "reason": "[window 2/3] bad2",
                 "input_tokens": 20,
             },
         ),
@@ -807,10 +816,9 @@ def _assert_score(
             True,
             1,
             {
-                "verdict": "abstain",
-                "passed": None,
+                "status": "abstain",
                 "value": None,
-                "rationale": "[window 1/3] unclear1",
+                "reason": "[window 1/3] unclear1",
             },
         ),
         (
@@ -818,9 +826,9 @@ def _assert_score(
             False,
             1,
             {
-                "passed": None,
+                "status": "error",
                 "value": None,
-                "error_substr": ("[window 1/3]", "rate limit"),
+                "reason_substr": ("[window 1/3]", "rate limit"),
             },
         ),
         (
@@ -832,9 +840,9 @@ def _assert_score(
             False,
             3,
             {
-                "passed": True,
-                "verdict": "pass",
-                "rationale": "[window 1/3] w1 | [window 2/3] w2 | [window 3/3] w3",
+                "status": "ok",
+                "value": 1.0,
+                "reason": "[window 1/3] w1 | [window 2/3] w2 | [window 3/3] w3",
             },
         ),
     ],
@@ -843,7 +851,7 @@ def test_windowed_all_pass_short_circuits_on_first_non_pass(
     fake_llm, test_session, outcomes, allow_abstain, calls, expected
 ):
     _mock_completion_seq(fake_llm, outcomes, prompt_tokens=10, completion_tokens=2)
-    score = _eval_one(
+    score, usage = _eval_one_with_usage(
         test_session,
         "x" * 190,
         allow_abstain=allow_abstain,
@@ -851,34 +859,30 @@ def test_windowed_all_pass_short_circuits_on_first_non_pass(
         strategy=Windowed(overlap_tokens=5, agg="all_pass"),
     )
     assert len(fake_llm.calls) == calls
-    _assert_score(score, **expected)
+    _assert_score(score, usage, **expected)
 
 
 def test_windowed_overflow_cap_zero_llm_calls(fake_llm, test_session):
     text = "z" * 261
     for allow_abstain in (True, False):
-        spec = evals.judge(
-            "text",
-            "Check",
-            llm="openai/gpt-4o-mini",
-            allow_abstain=allow_abstain,
-            max_input_tokens=20,
-            strategy=Windowed(overlap_tokens=5, max_windows=3),
+        score, usage = _eval_one_with_usage(
+            test_session,
+            text,
+            spec=evals.judge(
+                "text",
+                "Check",
+                llm="openai/gpt-4o-mini",
+                allow_abstain=allow_abstain,
+                max_input_tokens=20,
+                strategy=Windowed(overlap_tokens=5, max_windows=3),
+                include_usage=True,
+            ),
         )
-        score = _eval_one(test_session, text, spec=spec)
         assert len(fake_llm.calls) == 0
-        assert score.value is None
-        assert score.passed is None
-        assert score.source == "openai/gpt-4o-mini"
-        assert score.config_hash == spec.identity()
         expected_msg = "input requires 5 windows > max_windows=3"
-        if allow_abstain:
-            assert score.verdict == "abstain"
-            assert score.error is None
-            assert score.rationale == expected_msg
-        else:
-            assert score.error == expected_msg
-            assert score.verdict is None
+        expected_status = "abstain" if allow_abstain else "error"
+        assert score == Score(status=expected_status, reason=expected_msg)
+        assert usage == Usage()
 
     fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
         {"passed": True, "rationale": "ok"}
@@ -890,7 +894,7 @@ def test_windowed_overflow_cap_zero_llm_calls(fake_llm, test_session):
         strategy=Windowed(overlap_tokens=5, max_windows=3),
     )
     assert len(fake_llm.calls) == 3
-    assert s_exact.passed is True
+    assert s_exact.status == "ok" and s_exact.value == 1.0
 
 
 @pytest.mark.parametrize(
@@ -932,7 +936,7 @@ def test_windowed_numeric_score_agg(
         prompt_tokens=20,
         completion_tokens=5,
     )
-    score = _eval_one(
+    score, usage = _eval_one_with_usage(
         test_session,
         "x" * 190,
         prompt="Rate 0..1",
@@ -941,14 +945,9 @@ def test_windowed_numeric_score_agg(
         strategy=Windowed(overlap_tokens=5, agg=agg),
     )
     assert len(fake_llm.calls) == 3
-    assert score.value == expected_val
-    assert score.passed is None
-    assert score.verdict is None
-    assert score.error is None
-    assert score.rationale == expected_rat
-    assert score.usage is not None
-    assert score.usage.input_tokens == 60
-    assert score.usage.output_tokens == 15
+    assert score == Score(value=expected_val, status="ok", reason=expected_rat)
+    assert usage.input_tokens == 60
+    assert usage.output_tokens == 15
 
 
 @pytest.mark.parametrize(
@@ -963,9 +962,9 @@ def test_windowed_numeric_score_agg(
             False,
             3,
             {
+                "status": "error",
                 "value": None,
-                "passed": None,
-                "error_substr": ("500", "[window 1/3]"),
+                "reason_substr": ("500", "[window 1/3]"),
                 "input_tokens": 30,
             },
         ),
@@ -978,10 +977,9 @@ def test_windowed_numeric_score_agg(
             False,
             2,
             {
-                "passed": False,
-                "verdict": "fail",
-                "error": None,
-                "rationale": "[window 2/3] hack found",
+                "status": "ok",
+                "value": 0.0,
+                "reason": "[window 2/3] hack found",
             },
         ),
         (
@@ -993,11 +991,9 @@ def test_windowed_numeric_score_agg(
             True,
             3,
             {
-                "verdict": "abstain",
+                "status": "abstain",
                 "value": None,
-                "passed": None,
-                "error": None,
-                "rationale": "[window 1/3] occluded 1",
+                "reason": "[window 1/3] occluded 1",
             },
         ),
         (
@@ -1009,10 +1005,9 @@ def test_windowed_numeric_score_agg(
             True,
             3,
             {
-                "verdict": "abstain",
+                "status": "abstain",
                 "value": None,
-                "passed": None,
-                "rationale": "[window 2/3] unclear2",
+                "reason": "[window 2/3] unclear2",
             },
         ),
         (
@@ -1023,7 +1018,7 @@ def test_windowed_numeric_score_agg(
             ],
             True,
             2,
-            {"passed": False, "verdict": "fail", "rationale": "[window 2/3] hack2"},
+            {"status": "ok", "value": 0.0, "reason": "[window 2/3] hack2"},
         ),
         (
             [
@@ -1033,7 +1028,7 @@ def test_windowed_numeric_score_agg(
             ],
             True,
             3,
-            {"verdict": None, "error_substr": ("502",)},
+            {"status": "error", "reason_substr": ("502",)},
         ),
     ],
 )
@@ -1041,7 +1036,7 @@ def test_windowed_any_fail_error_and_abstain_precedence(
     fake_llm, test_session, outcomes, allow_abstain, calls, expected
 ):
     _mock_completion_seq(fake_llm, outcomes, prompt_tokens=15, completion_tokens=5)
-    score = _eval_one(
+    score, usage = _eval_one_with_usage(
         test_session,
         "x" * 190,
         allow_abstain=allow_abstain,
@@ -1049,7 +1044,7 @@ def test_windowed_any_fail_error_and_abstain_precedence(
         strategy=Windowed(overlap_tokens=5, agg="any_fail"),
     )
     assert len(fake_llm.calls) == calls
-    _assert_score(score, **expected)
+    _assert_score(score, usage, **expected)
 
 
 @pytest.mark.parametrize(
@@ -1063,7 +1058,11 @@ def test_windowed_any_fail_error_and_abstain_precedence(
             ],
             False,
             2,
-            {"value": None, "passed": None, "error_substr": ("503", "[window 2/3]")},
+            {
+                "status": "error",
+                "value": None,
+                "reason_substr": ("503", "[window 2/3]"),
+            },
         ),
         (
             [
@@ -1074,11 +1073,9 @@ def test_windowed_any_fail_error_and_abstain_precedence(
             True,
             3,
             {
-                "verdict": "abstain",
+                "status": "abstain",
                 "value": None,
-                "passed": None,
-                "error": None,
-                "rationale": "[window 2/3] truncated log",
+                "reason": "[window 2/3] truncated log",
             },
         ),
         (
@@ -1090,11 +1087,9 @@ def test_windowed_any_fail_error_and_abstain_precedence(
             True,
             2,
             {
+                "status": "error",
                 "value": None,
-                "passed": None,
-                "verdict": None,
-                "rationale": None,
-                "error_substr": ("[window 2/3]", "missing_value"),
+                "reason_substr": ("[window 2/3]", "missing_value"),
                 "input_tokens": 22,
             },
         ),
@@ -1104,7 +1099,7 @@ def test_windowed_numeric_error_and_abstain_never_coerce_to_zero(
     fake_llm, test_session, outcomes, allow_abstain, expected_calls, expected
 ):
     _mock_completion_seq(fake_llm, outcomes, prompt_tokens=11, completion_tokens=7)
-    score = _eval_one(
+    score, usage = _eval_one_with_usage(
         test_session,
         "x" * 190,
         prompt="Score 0..1",
@@ -1114,9 +1109,9 @@ def test_windowed_numeric_error_and_abstain_never_coerce_to_zero(
         strategy=Windowed(overlap_tokens=5, agg="min"),
     )
     assert len(fake_llm.calls) == expected_calls
-    _assert_score(score, **expected)
-    if allow_abstain and expected.get("verdict") is None:
-        assert score.usage is not None and score.usage.output_tokens == 14
+    _assert_score(score, usage, **expected)
+    if allow_abstain and expected.get("status") == "error":
+        assert usage.output_tokens == 14
 
 
 def test_windowed_import_error_propagates(fake_llm, test_session):
@@ -1149,14 +1144,10 @@ def test_windowed_chain_llm_shares_config_hash(fake_llm, test_session):
         .map(s=spec_settings)
         .to_values("s")
     )
-    assert s_ok.passed is True
-    assert s_ok.source == "openai/gpt-4o-mini"
-    assert s_ok.config_hash == spec_settings.identity("openai/gpt-4o-mini")
-    assert s_ok.input_hash != ""
-    assert s_ref.error == "input requires 3 windows > max_windows=2"
-    assert s_ref.source == "openai/gpt-4o-mini"
-    assert s_ref.config_hash == s_ok.config_hash
-    assert s_ref.input_hash != ""
+    assert s_ok.status == "ok" and s_ok.value == 1.0
+    assert s_ref == Score(
+        status="error", reason="input requires 3 windows > max_windows=2"
+    )
 
 
 def test_windowed_identity_normalization_and_sensitivity():
@@ -1266,8 +1257,7 @@ def test_judge_callable_llm_params_config_hash_matches_identity_and_runs_once(
         .to_values("s")
     )
     assert calls == 1
-    expected_hash = orig_identity("openai/gpt-4o-mini", llm_params_fn)
-    assert all(s.config_hash == expected_hash for s in scores)
+    assert all(s.status == "ok" and s.value == 1.0 for s in scores)
 
 
 def test_usage_dict_validation_and_truncated_usage_preservation(monkeypatch):
@@ -1310,11 +1300,11 @@ def test_usage_dict_validation_and_truncated_usage_preservation(monkeypatch):
         "_litellm",
         lambda: types.SimpleNamespace(completion=truncated_completion),
     )
-    score = evals.judge("text", "ok?", llm="openai/gpt-4o-mini")._run(
-        "openai/gpt-4o-mini", {}, "hello"
-    )
-    assert score.error is not None and "truncated" in score.error
-    assert score.usage == Usage(
+    score, usage = evals.judge(
+        "text", "ok?", llm="openai/gpt-4o-mini", include_usage=True
+    )._run("openai/gpt-4o-mini", {}, "hello")
+    assert score.status == "error" and "truncated" in score.reason
+    assert usage == Usage(
         input_tokens=100,
         output_tokens=20,
         model="openai/gpt-4o-mini",
@@ -1361,8 +1351,7 @@ def test_judge_video_fragment_pyav_and_oob_error_isolation(
     parts = fake_llm.calls[0]["messages"][0]["content"]
     assert isinstance(parts, list)
     assert sum(1 for p in parts if p["type"] == "image_url") == 3
-    assert scores[0].passed is True
-    assert scores[0].rationale == "smooth motion"
-    assert scores[1].passed is None
-    assert scores[1].error is not None
-    assert "past the end" in scores[1].error
+    assert scores[0] == Score(value=1.0, status="ok", reason="smooth motion")
+    assert scores[1].status == "error"
+    assert scores[1].value is None
+    assert "past the end" in scores[1].reason

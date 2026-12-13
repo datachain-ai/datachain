@@ -859,7 +859,7 @@ def analyze(file: dc.File, client) -> Analysis:
 
 **Deterministic checks and LLM judging (`dc.checks.*` vs `dc.evals.judge()` vs `dc.llm.*`):**
 
-Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `sensors`, `compatible`), `dc.evals.judge()` for rubric verdicts (`Score` keeps `error` and `verdict="abstain"` separate from `0.0` / `passed=False`), and `dc.llm.*` for general generation or structured extraction.
+Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, returning `Check(passed, rules, details, error)`), `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`; for usage tracking pass `.map(dc.evals.judge(..., include_usage=True), output=["grade", "usage"])`), and `dc.llm.*` for general generation or structured extraction.
 
 ```python
 scored = (
@@ -877,7 +877,7 @@ scored = (
     .save("eval_scores")
 )
 # Inspect errors/abstentions separately from failed verdicts:
-errors = scored.filter(dc.C("grade.error").isnot(None))
+errors = scored.filter(dc.C("grade.status") == "error")
 ```
 
 **Metadata analytics (no Python needed):**

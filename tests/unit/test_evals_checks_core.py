@@ -1,21 +1,20 @@
 import json
 import logging
 import os
+import pickle
 import subprocess
 import sys
 from typing import Any, cast
 
 import pytest
-from pydantic import ConfigDict
+from pydantic import ValidationError
 
 import datachain as dc
 from datachain import checks, evals
-from datachain.checks import Check, Finding
-from datachain.evals import Issue, Outcome, Score
-from datachain.evals.judges import JudgeSpec, _compute_input_hash, _sanitize_error
+from datachain.checks import Check
+from datachain.evals import Score
+from datachain.evals.judges import JudgeSpec, _sanitize_error
 from datachain.lib.data_model import DataModel
-from datachain.lib.file import File, VideoFile, VideoFragment, VideoFrame
-from datachain.lib.mcap import McapSummary, McapTopic
 from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
 from datachain.lib.settings import Settings
 from datachain.lib.udf import BindContext
@@ -32,26 +31,6 @@ def fake_llm(monkeypatch):
     fake = FakeLiteLLM()
     monkeypatch.setattr(engine, "_litellm", lambda: fake)
     return fake
-
-
-class _MockEpisodeMeta(DataModel):
-    episode_seq: int
-    start_log_time_ns: int
-    end_log_time_ns: int
-    topic_counts: dict[str, int] | None = None
-
-
-class _MockLeRobotSource(DataModel):
-    uri: str
-    name: str
-    robot_type: str | None = None
-    fps: float = 30.0
-    features_json: str = "{}"
-
-
-class _ModelWithFileAndLabel(DataModel):
-    file: File
-    label: str
 
 
 class _ModelWithBytes(DataModel):
@@ -110,72 +89,43 @@ def _run_python_snippet(snippet: str) -> subprocess.CompletedProcess[str]:
 def test_exports_and_builtin_models(test_session):
     assert hasattr(dc, "evals")
     assert hasattr(dc, "checks")
-    assert sorted(evals.__all__) == [
-        "Issue",
-        "Outcome",
-        "Score",
-        "Windowed",
-        "judge",
-    ]
+    assert sorted(evals.__all__) == ["Score", "Windowed", "judge"]
     assert not hasattr(evals, "compute_input_hash")
-    assert sorted(checks.__all__) == [
-        "Check",
-        "Finding",
-        "canary",
-        "compatible",
-        "secrets",
-        "sensors",
-    ]
-    assert not hasattr(checks, "SensorsCheckSpec")
-    assert not hasattr(checks, "CompatibleCheckSpec")
+    assert not hasattr(evals, "Outcome")
+    assert not hasattr(evals, "Issue")
+    assert sorted(checks.__all__) == ["Check", "canary", "secrets"]
+    assert not hasattr(checks, "Finding")
+    assert not hasattr(checks, "sensors")
+    assert not hasattr(checks, "compatible")
 
-    for name in ("Score", "Outcome", "Issue", "Finding", "Check"):
+    for name in ("Score", "Check"):
         assert name in BUILTIN_MODELS
         assert ModelStore.get(name) is not None
 
-    score = Score(
-        value=1.0,
-        passed=True,
-        source="google/gemini-2.5-flash",
-        config_hash="cfg",
-        input_hash="inp",
-        rationale="clean run",
-        usage=Usage(input_tokens=10, output_tokens=5, model="google/gemini-2.5-flash"),
-    )
-    outcome = Outcome(status="failure", cause="safety.collision", detail="hit table")
-    issue = Issue(kind="no_summary", detail="missing footer")
+    score = Score(value=1.0, status="ok", reason="clean run")
     chk = Check(
         passed=False,
-        findings=[Finding(rule="missing_topic", detail="/cam/rgb missing", offset=0)],
-        source="checks.sensors",
+        rules=["openai"],
+        details=["offset 7 [redacted]"],
     )
-
     row = next(
         iter(
             dc.read_values(
                 score=[score],
-                outcome=[outcome],
-                issues=[[issue]],
                 chk=[chk],
                 session=test_session,
-            ).to_list("score", "outcome", "issues", "chk")
+            ).to_list("score", "chk")
         )
     )
-    assert row[0].passed is True
-    assert row[0].usage is not None
-    assert row[0].usage.input_tokens == 10
-    assert row[1].status == "failure"
-    assert row[1].cause == "safety.collision"
-    assert len(row[2]) == 1
-    assert row[2][0].kind == "no_summary"
-    assert row[3].passed is False
-    assert row[3].findings[0].rule == "missing_topic"
+    assert row[0] == score
+    assert row[1] == chk
 
 
 def test_judge_llm_resolution_and_validation(fake_llm, test_session):
     spec = evals.judge("text", "Is it good?")
     assert spec.llm is None
     assert spec.retries == 2
+    assert spec.include_usage is False
 
     for bad_llm in ("", "   "):
         with pytest.raises(ValueError, match="non-empty 'provider/model'"):
@@ -183,6 +133,9 @@ def test_judge_llm_resolution_and_validation(fake_llm, test_session):
 
     with pytest.raises(ValueError, match="on_error"):
         evals.judge("text", "ok?", llm="openai/gpt-4o-mini", on_error="null")
+
+    with pytest.raises(ValueError, match="include_usage"):
+        evals.judge("text", "ok?", include_usage="yes")  # type: ignore[arg-type]
 
     with pytest.raises(LLMConfigError, match="no model configured"):
         _run_judge(test_session, ["a"], spec=spec)
@@ -193,15 +146,13 @@ def test_judge_llm_resolution_and_validation(fake_llm, test_session):
     fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
         {"passed": True, "rationale": "ok"}
     )
-    fake_llm.response_model = ""
     s_settings = _run_judge(
         test_session, ["hi"], spec=spec, llm_settings="openai/gpt-4o-mini"
     )[0]
     assert fake_llm.calls[-1]["model"] == "openai/gpt-4o-mini"
-    assert s_settings.source == "openai/gpt-4o-mini"
-    assert s_settings.config_hash == spec.identity("openai/gpt-4o-mini")
+    assert s_settings == Score(value=1.0, status="ok", reason="ok")
     assert (
-        s_settings.config_hash
+        spec.identity("openai/gpt-4o-mini")
         == evals.judge("text", "Is it good?", llm="openai/gpt-4o-mini").identity()
     )
 
@@ -213,9 +164,8 @@ def test_judge_llm_resolution_and_validation(fake_llm, test_session):
         llm="anthropic/claude",
     )[0]
     assert fake_llm.calls[-1]["model"] == "anthropic/claude"
-    assert s_override.source == "anthropic/claude"
-    assert s_override.config_hash == spec.identity("anthropic/claude")
-    assert s_override.config_hash != s_settings.config_hash
+    assert s_override == Score(value=1.0, status="ok", reason="ok")
+    assert spec.identity("anthropic/claude") != spec.identity("openai/gpt-4o-mini")
 
 
 @pytest.mark.parametrize(
@@ -241,7 +191,7 @@ def test_judge_rejects_misplaced_params(kwarg, val, expected_hint):
     assert expected_hint in str(spec_exc.value)
 
 
-def test_judge_identity_determinism_and_secret_stripping(fake_llm, test_session):
+def test_judge_identity_determinism_and_secret_stripping():
     def _j(**overrides: Any) -> JudgeSpec:
         defaults: dict[str, Any] = {
             "col": "x",
@@ -256,6 +206,7 @@ def test_judge_identity_determinism_and_secret_stripping(fake_llm, test_session)
     assert base.identity() == _j(api_key="sk-secret").identity()
     # Raising retries invalidates cached error scores.
     assert base.identity() != _j(retries=5).identity()
+    assert base.identity() != _j(include_usage=True).identity()
     for empty_fb in ("", []):
         assert base.identity() == _j(fallback=empty_fb).identity()
 
@@ -282,37 +233,15 @@ def test_judge_identity_determinism_and_secret_stripping(fake_llm, test_session)
         != evals.judge("x", "prompt", llm="openai/gpt-4o-mini").identity()
     )
 
-    fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
-        {"passed": True, "rationale": "ok"}
-    )
-    kw = {"col": "x", "prompt": "prompt", "llm": "openai/gpt-4o-mini"}
-    s_base = _run_judge(test_session, ["hi"], **kw)[0]
-    s_retry = _run_judge(test_session, ["hi"], retries=7, **kw)[0]
-    s_fb_a = _run_judge(test_session, ["hi"], fallback="openai/gpt-4o", **kw)[0]
-    s_fb_b = _run_judge(
-        test_session, ["hi"], fallback="anthropic/claude-3-5-sonnet", **kw
-    )[0]
-    assert s_base.config_hash != s_retry.config_hash
-    assert s_fb_a.config_hash != s_base.config_hash
-    assert s_fb_a.config_hash != s_fb_b.config_hash
-
     plain_spec = evals.judge("text", "ok?", llm="openai/gpt-4o-mini")
-    p1 = _run_judge(
-        test_session,
-        ["a"],
-        spec=plain_spec,
-        llm_params={"temperature": 0.1, "api_key": "sk-1"},
-    )[0]
-    p2 = _run_judge(
-        test_session,
-        ["a"],
-        spec=plain_spec,
-        llm_params={"temperature": 0.9, "api_key": "sk-2"},
-    )[0]
-    assert p1.config_hash != p2.config_hash
+    assert plain_spec.identity(
+        "openai/gpt-4o-mini", {"temperature": 0.1, "api_key": "sk-1"}
+    ) != plain_spec.identity(
+        "openai/gpt-4o-mini", {"temperature": 0.9, "api_key": "sk-2"}
+    )
 
 
-def test_judge_pass_fail_none_and_bytes_handling(fake_llm, test_session):
+def test_judge_pass_fail_none_and_include_usage(fake_llm, test_session):
     fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
         {"passed": True, "rationale": "looks safe"}
     )
@@ -324,32 +253,30 @@ def test_judge_pass_fail_none_and_bytes_handling(fake_llm, test_session):
         llm="google/gemini-2.5-flash",
         fallback="google/gemini-2.5-flash-fallback",
         context="task",
+        include_usage=True,
     )
-    ok, missing = _run_judge(
-        test_session,
-        ["arm placed cube cleanly", None],
-        context_values=["pick_cube", "pick_cube"],
-        output={"text": str | None, "task": str},
-        spec=spec,
+    assert spec.output_count == 2
+    rows = list(
+        dc.read_values(
+            text=["arm placed cube cleanly", None],
+            task=["pick_cube", "pick_cube"],
+            output={"text": str | None, "task": str},
+            session=test_session,
+        )
+        .map(spec, output=["grade", "usage"])
+        .to_iter("grade", "usage")
     )
     assert len(fake_llm.calls) == 1
 
-    assert ok.passed is True
-    assert ok.value == 1.0
-    assert ok.source == "google/gemini-2.5-flash-fallback"
-    assert ok.config_hash == spec.identity()
-    assert ok.input_hash == _compute_input_hash("arm placed cube cleanly", "pick_cube")
-    assert ok.rationale == "looks safe"
-    assert ok.error is None
-    assert ok.usage is not None
-    assert ok.usage.input_tokens == 11
+    (ok, ok_usage), (missing, missing_usage) = rows
+    assert ok == Score(value=1.0, status="ok", reason="looks safe")
+    assert ok_usage.input_tokens == 11
+    assert ok_usage.model == "google/gemini-2.5-flash-fallback"
 
-    assert missing.error == "missing_input"
-    assert missing.value is None
-    assert missing.passed is None
-    assert missing.config_hash == spec.identity()
-    assert missing.input_hash == _compute_input_hash(None, "pick_cube")
+    assert missing == Score(value=None, status="error", reason="missing_input")
+    assert missing_usage == Usage()
 
+    # Non-UTF-8 bytes model serialization error is isolated in Score(status="error").
     b_score = _run_judge(
         test_session,
         [_ModelWithBytes(data=b"\xff\xfe")],
@@ -357,7 +284,8 @@ def test_judge_pass_fail_none_and_bytes_handling(fake_llm, test_session):
         prompt="ok?",
         llm="openai/gpt-4o-mini",
     )[0]
-    assert b_score.input_hash != ""
+    assert b_score.status == "error"
+    assert b_score.value is None
 
 
 def test_judge_score_kind_and_error_isolation(fake_llm, test_session):
@@ -371,9 +299,7 @@ def test_judge_score_kind_and_error_isolation(fake_llm, test_session):
         llm="openai/gpt-4o-mini",
         kind="score",
     )[0]
-    assert s.value == 0.75
-    assert s.passed is None
-    assert s.error is None
+    assert s == Score(value=0.75, status="ok", reason="mostly done")
 
     fake_llm.fatal_status = 500
     err_score = _run_judge(
@@ -383,25 +309,33 @@ def test_judge_score_kind_and_error_isolation(fake_llm, test_session):
         llm="openai/gpt-4o-mini",
         kind="score",
     )[0]
-    assert err_score.error is not None
-    assert "500" in err_score.error
+    assert err_score.status == "error"
     assert err_score.value is None
-    assert err_score.passed is None
+    assert "500" in err_score.reason
 
     fake_llm.fatal_status = None
     fake_llm.response_model = "openai/fallback-model"
     fake_llm.invalid_json_attempts = 1
-    parse_err = _run_judge(
-        test_session,
-        ["hello"],
-        prompt="ok?",
-        llm="openai/primary",
-        fallback="openai/fallback-model",
-    )[0]
-    assert parse_err.error is not None
-    assert parse_err.source == "openai/fallback-model"
-    assert parse_err.usage is not None
-    assert parse_err.usage.input_tokens == 11
+    (parse_err, parse_usage) = next(
+        iter(
+            dc.read_values(text=["hello"], session=test_session)
+            .map(
+                evals.judge(
+                    "text",
+                    "ok?",
+                    llm="openai/primary",
+                    fallback="openai/fallback-model",
+                    include_usage=True,
+                ),
+                output=["grade", "usage"],
+            )
+            .to_iter("grade", "usage")
+        )
+    )
+    assert parse_err.status == "error"
+    assert parse_err.value is None
+    assert parse_usage.model == "openai/fallback-model"
+    assert parse_usage.input_tokens == 11
 
 
 def test_judge_truncation_and_unified_budget(fake_llm, test_session):
@@ -445,49 +379,15 @@ def test_judge_truncation_and_unified_budget(fake_llm, test_session):
     assert len(body) <= 105
 
 
-def test_compute_input_hash():
-    f1 = File(source="s3://b", path="a.mp4", etag="e1", version="v1", size=10)
-    f2 = File(source="s3://b", path="a.mp4", etag="e2", version="v1", size=10)
-    assert _compute_input_hash(f1) != _compute_input_hash(f2)
-
-    vf1 = VideoFragment(
-        video=VideoFile(source="s3://b", path="a.mp4", etag="e1"), start=0.0, end=2.0
-    )
-    vf2 = VideoFragment(
-        video=VideoFile(source="s3://b", path="a.mp4", etag="e1"), start=0.0, end=3.0
-    )
-    assert _compute_input_hash(vf1, "task_a") != _compute_input_hash(vf2, "task_a")
-    assert _compute_input_hash(vf1, "task_a") != _compute_input_hash(vf1, "task_b")
-
-    f_loc1 = File(source="s3://b", path="a.bin", etag="e1", location=[{"offset": 0}])
-    f_loc2 = File(source="s3://b", path="a.bin", etag="e1", location=[{"offset": 10}])
-    assert _compute_input_hash(f_loc1) != _compute_input_hash(f_loc2)
-    assert _compute_input_hash(
-        _ModelWithFileAndLabel(file=f_loc1, label="A")
-    ) != _compute_input_hash(_ModelWithFileAndLabel(file=f_loc1, label="B"))
-
-    vf_s0 = VideoFrame(
-        video=VideoFile(source="s3://b", path="v.mp4"),
-        frame=0,
-        timestamp=0.0,
-        video_stream_index=0,
-    )
-    vf_s1 = VideoFrame(
-        video=VideoFile(source="s3://b", path="v.mp4"),
-        frame=0,
-        timestamp=0.0,
-        video_stream_index=1,
-    )
-    assert _compute_input_hash(vf_s0) != _compute_input_hash(vf_s1)
-
-
-def test_judge_rejects_batch_map(test_session):
+def test_judge_and_checks_reject_batch_map(test_session):
     chain = dc.read_values(text=["hi"], session=test_session)
     with pytest.raises(DataChainParamsError):
         chain.batch_map(
             s=evals.judge("text", "ok?", llm="openai/gpt-4o-mini"),
             batch=2,
         )
+    with pytest.raises(DataChainParamsError):
+        chain.batch_map(s=checks.secrets("text"), batch=2)
 
 
 @pytest.mark.parametrize(
@@ -497,7 +397,7 @@ def test_judge_rejects_batch_map(test_session):
             "import sys, datachain.evals as ev; "
             "assert 'numpy' not in sys.modules; "
             "assert 'datachain.llm.engine' not in sys.modules; "
-            "assert ev.Outcome.__name__ == 'Outcome'; "
+            "assert ev.Score.__name__ == 'Score'; "
             "assert 'numpy' not in sys.modules"
         ),
         (
@@ -607,9 +507,9 @@ def test_error_sanitization_and_llm_on_error_null_logging(
 
     fake_llm.completion = _boom  # type: ignore[method-assign]
     san = _run_judge(test_session, ["x"], prompt="ok?", llm="openai/gpt-4o-mini")[0]
-    assert san.error is not None
+    assert san.status == "error"
     for secret in ("SECRET123", "tok_secret_xyz", "user:pw", "RAW_KEY_789"):
-        assert secret not in san.error
+        assert secret not in san.reason
 
     with caplog.at_level(logging.WARNING, logger="datachain"):
         vals = list(
@@ -629,44 +529,58 @@ def test_error_sanitization_and_llm_on_error_null_logging(
         assert secret not in caplog.text
 
 
-def test_score_verdict_and_lossless_fields_roundtrip(test_session):
-    default_score = Score(value=1.0, passed=True)
-    assert default_score.verdict is None
+def test_score_status_validation_and_roundtrip(test_session):
+    ok_score = Score(value=1.0)
+    assert ok_score.status == "ok"
+    assert ok_score.reason == ""
 
-    abstain_score = Score(
-        value=None,
-        passed=None,
-        verdict="abstain",
-        rationale="video occluded",
-    )
-    pass_score = Score(value=1.0, passed=True, verdict="pass")
+    abstain_score = Score(status="abstain", reason="video occluded")
+    err_score = Score(status="error", reason="provider timeout")
+
+    for bad_kwargs in (
+        {"status": "ok"},
+        {"value": 1.0, "status": "abstain"},
+        {"value": 0.0, "status": "error"},
+        {"value": float("nan"), "status": "ok"},
+    ):
+        with pytest.raises(ValidationError):
+            Score(**bad_kwargs)  # type: ignore[arg-type]
+
     rows = dc.read_values(
-        score=[default_score, abstain_score, pass_score],
+        score=[ok_score, abstain_score, err_score],
         session=test_session,
     ).to_values("score")
-    assert rows[0].verdict is None
-    assert rows[0].passed is True
-    assert rows[1].verdict == "abstain"
-    assert rows[1].value is None
-    assert rows[1].passed is None
-    assert rows[1].error is None
-    assert rows[1].rationale == "video occluded"
-    assert rows[2].verdict == "pass"
+    assert rows == [ok_score, abstain_score, err_score]
 
     from datachain.lib.signal_schema import SignalSchema
 
-    verdict_sql = SignalSchema({"score": Score}).to_udf_spec()["score__verdict"]
-    assert getattr(verdict_sql, "dc_nullable", False) is True
-    assert test_session.catalog.warehouse.column_default(verdict_sql) is None
-    outcome_status_sql = SignalSchema({"outcome": Outcome | None}).to_udf_spec()[
-        "outcome__status"
+    assert list(SignalSchema({"score": Score}).to_udf_spec()) == [
+        "score__value",
+        "score__status",
+        "score__reason",
     ]
-    assert getattr(outcome_status_sql, "dc_nullable", False) is True
+    status_sql = SignalSchema({"score": Score | None}).to_udf_spec()["score__status"]
+    assert getattr(status_sql, "dc_nullable", False) is True
     assert dc.read_values(
-        outcome=[Outcome(status="success"), None],
-        output={"outcome": Outcome | None},
+        score=[ok_score, None],
+        output={"score": Score | None},
         session=test_session,
-    ).to_values("outcome") == [Outcome(status="success"), None]
+    ).to_values("score") == [ok_score, None]
+
+    # Save / read_dataset / left-merge / partial select hydration with @model_validator.
+    left = dc.read_values(k=[1, 2], session=test_session)
+    right = dc.read_values(k=[1], score=[ok_score], session=test_session)
+    left.merge(right, on="k", inner=False).save("score_left_merge")
+    reloaded = dc.read_dataset("score_left_merge", session=test_session)
+    assert sorted(reloaded.to_list("k", "score"), key=lambda r: r[0]) == [
+        (1, ok_score),
+        (2, None),
+    ]
+    assert set(reloaded.select("score.status").to_values("score.status")) == {
+        "ok",
+        None,
+    }
+    assert reloaded.select_except("score.value").count() == 2
 
 
 def test_judge_allow_abstain_validation_and_identity():
@@ -688,11 +602,9 @@ def test_judge_allow_abstain_validation_and_identity():
         "kind",
         "schema_name",
         "payload",
-        "verdict",
-        "value",
-        "passed",
-        "rationale",
-        "err_substr",
+        "expected_status",
+        "expected_value",
+        "reason_sub",
     ),
     [
         (
@@ -701,19 +613,23 @@ def test_judge_allow_abstain_validation_and_identity():
             {"verdict": "abstain", "rationale": "camera occluded"},
             "abstain",
             None,
-            None,
             "camera occluded",
-            None,
         ),
         (
             "pass_fail",
             "_PassFailAbstainVerdict",
             {"verdict": "pass", "rationale": "clean grasp"},
-            "pass",
+            "ok",
             1.0,
-            True,
             "clean grasp",
-            None,
+        ),
+        (
+            "pass_fail",
+            "_PassFailAbstainVerdict",
+            {"verdict": "fail", "rationale": "dropped"},
+            "ok",
+            0.0,
+            "dropped",
         ),
         (
             "score",
@@ -721,9 +637,7 @@ def test_judge_allow_abstain_validation_and_identity():
             {"abstain": True, "value": None, "rationale": "missing transcript"},
             "abstain",
             None,
-            None,
             "missing transcript",
-            None,
         ),
         (
             "score",
@@ -731,27 +645,21 @@ def test_judge_allow_abstain_validation_and_identity():
             {"abstain": True, "value": 0.65, "rationale": "uncertain"},
             "abstain",
             None,
-            None,
             "uncertain",
-            None,
         ),
         (
             "score",
             "_NumericAbstainVerdict",
             {"abstain": False, "value": 0.8, "rationale": "solid"},
-            None,
+            "ok",
             0.8,
-            None,
             "solid",
-            None,
         ),
         (
             "score",
             "_NumericAbstainVerdict",
             {"abstain": False, "value": None, "rationale": "forgot score"},
-            None,
-            None,
-            None,
+            "error",
             None,
             "missing_value",
         ),
@@ -763,11 +671,9 @@ def test_judge_allow_abstain_verdicts(
     kind,
     schema_name,
     payload,
-    verdict,
-    value,
-    passed,
-    rationale,
-    err_substr,
+    expected_status,
+    expected_value,
+    reason_sub,
 ):
     fake_llm.structured_overrides[schema_name] = json.dumps(payload)
     score = _run_judge(
@@ -777,371 +683,57 @@ def test_judge_allow_abstain_verdicts(
         kind=kind,
         allow_abstain=True,
     )[0]
-    assert score.verdict == verdict
-    assert score.value == value
-    assert score.passed == passed
-    assert score.rationale == rationale
-    assert score.usage is not None
-    if err_substr is not None:
-        assert score.error is not None and err_substr in score.error
-    else:
-        assert score.error is None
+    assert score.status == expected_status
+    assert score.value == expected_value
+    assert reason_sub in score.reason
 
 
-def _mcap_topic(topic: str, messages: int, schema: str = "Image") -> McapTopic:
-    return McapTopic(
-        topic=topic,
-        messages=messages,
-        message_encoding="cdr",
-        schema_name=schema,
-        schema_encoding="ros2msg",
-    )
-
-
-def test_checks_sensors_summary_and_meta_col(test_session):
-    good_summary = McapSummary(
-        topics=[
-            _mcap_topic("/cam/rgb", 300),
-            _mcap_topic("/joint_states", 1000, "JointState"),
-        ],
-        messages=1300,
-        start=0,
-        end=10_000_000_000,
-        duration=10.0,
-    )
-    bad_summary = McapSummary(
-        topics=[_mcap_topic("/cam/rgb", 100)],
-        messages=100,
-        start=0,
-        end=10_000_000_000,
-        duration=10.0,
-    )
-
-    res = (
-        dc.read_values(
-            summary=[good_summary, bad_summary, None],
-            output={"summary": McapSummary | None},
-            session=test_session,
-        )
-        .map(
-            s=checks.sensors(
-                "summary",
-                expect={"/cam/rgb": 30.0, "/joint_states": 100.0},
-                tolerance=0.1,
-            )
-        )
-        .to_values("s")
-    )
-    assert res[0].passed is True
-    assert res[0].findings == []
-    assert res[1].passed is False
-    assert {f.rule for f in res[1].findings} == {
-        "rate_out_of_tolerance",
-        "missing_topic",
-    }
-    assert res[2].passed is False
-    assert [f.rule for f in res[2].findings] == ["no_summary"]
-
-    good_meta = _MockEpisodeMeta(
-        episode_seq=0,
-        start_log_time_ns=0,
-        end_log_time_ns=5_000_000_000,
-        topic_counts={"/cam/rgb": 150, "/joint_states": 500},
-    )
-    incomplete_meta = _MockEpisodeMeta(
-        episode_seq=1,
-        start_log_time_ns=5_000_000_000,
-        end_log_time_ns=10_000_000_000,
-        topic_counts=None,
-    )
-    # meta_col works on chains that do NOT have a summary column at all.
-    mres = (
-        dc.read_values(
-            meta=[good_meta, incomplete_meta, None],
-            output={"meta": _MockEpisodeMeta | None},
-            session=test_session,
-        )
-        .map(
-            s=checks.sensors(
-                expect={"/cam/rgb": 30.0, "/joint_states": 100.0},
-                tolerance=0.1,
-                meta_col="meta",
-            )
-        )
-        .to_values("s")
-    )
-    assert mres[0].passed is True
-    assert mres[1].passed is False
-    assert [f.rule for f in mres[1].findings] == ["insufficient_episode_metadata"]
-    assert mres[2].passed is False
-    assert [f.rule for f in mres[2].findings] == ["insufficient_episode_metadata"]
-
-    # Exact float tolerance boundary (77/10 = 7.7 Hz = 7.0 + 10%) must pass.
-    boundary = checks.sensors(expect={"/a": 7.0}, tolerance=0.1).evaluate(
-        {"duration": 10.0, "topics": [{"topic": "/a", "messages": 77}]}
-    )
-    assert boundary.passed is True
-
-
-def _bad_summary(duration: Any, messages: Any = 30) -> dict[str, Any]:
-    return {"duration": duration, "topics": [{"topic": "/cam", "messages": messages}]}
-
-
-def _bad_meta(count: Any, end_ns: int = 1_000_000_000) -> dict[str, Any]:
-    return {
-        "topic_counts": {"/cam": count},
-        "start_log_time_ns": 0,
-        "end_log_time_ns": end_ns,
-    }
-
-
-@pytest.mark.parametrize(
-    ("meta_col", "val", "expected_rule"),
-    [
-        (None, _bad_summary(float("nan"), 300), "invalid_duration"),
-        (
-            None,
-            McapSummary(topics=[], messages=0, start=0, end=0, duration=0.0),
-            "invalid_duration",
-        ),
-        (None, _bad_summary(10**400), "invalid_duration"),
-        (None, _bad_summary(1.0, -1), "invalid_summary"),
-        (None, _bad_summary(1.0, float("inf")), "invalid_summary"),
-        (None, _bad_summary(1.0, 9.9), "invalid_summary"),
-        ("meta", _bad_meta("not_an_int"), "insufficient_episode_metadata"),
-        ("meta", _bad_meta(9.9), "insufficient_episode_metadata"),
-        ("meta", _bad_meta(30, 10**400), "insufficient_episode_metadata"),
-    ],
-)
-def test_checks_sensors_invalid_inputs(meta_col, val, expected_rule):
-    res = checks.sensors("summary", expect={"/cam": 30.0}, meta_col=meta_col).evaluate(
-        val
-    )
-    assert res.passed is False
-    assert [f.rule for f in res.findings] == [expected_rule]
-
-
-def test_checks_compatible_explicit_and_like_info_json(tmp_path, test_session):
-    ref_features = {
-        "action": {
-            "dtype": "float32",
-            "shape": [6],
-            "names": ["j0", "j1", "j2", "j3", "j4", "j5"],
-        },
-        "observation.images.top": {"dtype": "video", "shape": [480, 640, 3]},
-    }
-    spec_dir = tmp_path / "ref_spec"
-    (spec_dir / "meta").mkdir(parents=True)
-    (spec_dir / "meta" / "info.json").write_text(
-        json.dumps(
-            {
-                "codebase_version": "v3.0",
-                "robot_type": "so101",
-                "fps": 30,
-                "features": ref_features,
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    good_src = _MockLeRobotSource(
-        uri="s3://b/c1",
-        name="c1",
-        robot_type="so101",
-        fps=30.0,
-        features_json=json.dumps(ref_features),
-    )
-    bad_src = _MockLeRobotSource(
-        uri="s3://b/c2",
-        name="c2",
-        robot_type="aloha",
-        fps=15.0,
-        features_json=json.dumps(
-            {
-                "action": {
-                    "dtype": "float64",
-                    "shape": [7],
-                    "names": ["a", "b"],
-                }
-            }
-        ),
-    )
-
-    res = (
-        dc.read_values(
-            source=[good_src, bad_src, None],
-            output={"source": _MockLeRobotSource | None},
-            session=test_session,
-        )
-        .map(compat=checks.compatible(like=str(spec_dir)))
-        .to_values("compat")
-    )
-    assert res[0].passed is True
-    assert res[0].findings == []
-    assert res[1].passed is False
-    assert {f.rule for f in res[1].findings} == {
-        "robot_type_mismatch",
-        "fps_mismatch",
-        "feature_dtype_mismatch",
-        "feature_shape_mismatch",
-        "feature_names_mismatch",
-        "missing_feature",
-    }
-    assert res[2].passed is False
-    assert [f.rule for f in res[2].findings] == ["missing_source"]
-
-
-def test_checks_compatible_validation_and_edge_cases(tmp_path):
-    empty_dir = tmp_path / "empty_spec"
-    (empty_dir / "meta").mkdir(parents=True)
-    (empty_dir / "meta" / "info.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="at least one non-empty expectation"):
-        checks.compatible(like=str(empty_dir))
-
-    with pytest.raises(ValueError, match="feature spec dicts"):
-        checks.compatible(features={"action": None})  # type: ignore[dict-item]
-
-    for spec_kwargs, src, expected_rule in (
-        ({"fps": 30.0}, {"fps": "unknown"}, "fps_mismatch"),
-        ({"fps": 30.0}, {"fps": 10**400}, "fps_mismatch"),
-        (
-            {"features": {"action": {"dtype": "float32", "shape": 6}}},
-            {"features": {"action": {"dtype": "float32", "shape": 6}}},
-            None,
-        ),
-        (
-            {"features": {"action": {"dtype": "float32", "shape": 6}}},
-            {"features": {"action": {"dtype": "float32", "shape": [6]}}},
-            "feature_shape_mismatch",
-        ),
-        (
-            {"features": {"action": {"dtype": "float32", "shape": None}}},
-            {"features": {"action": {"dtype": "float32", "shape": None}}},
-            None,
-        ),
-        (
-            {"features": {"action": {"dtype": "float32", "shape": None}}},
-            {"features": {"action": {"dtype": "float32", "shape": [6]}}},
-            "feature_shape_mismatch",
-        ),
-    ):
-        chk = checks.compatible(**spec_kwargs).evaluate(src)
-        if expected_rule is None:
-            assert chk.passed is True
-        else:
-            assert chk.passed is False
-            assert [f.rule for f in chk.findings] == [expected_rule]
-
-
-def test_checks_input_columns_immutability_and_validation(tmp_path):
+def test_checks_adapter_pickle_immutability_and_validation():
     sec = checks.secrets("text", rules=["openai", "github"], allow=["a"])
-    can_default = checks.canary("text")
-    sen = checks.sensors(
-        "summary", expect={"/cam": 30.0}, tolerance=0.2, meta_col="meta"
-    )
-    feats = {"a": {"dtype": "float32", "shape": [1, 0], "names": ("x", "y")}}
-    comp = checks.compatible(robot_type="so101", fps=30.0, features=feats)
+    can = checks.canary("text", strings=["MARK"])
 
     assert sec.input_columns() == ["text"]
-    assert can_default.input_columns() == ["text"]
-    assert sen.input_columns() == ["meta"]
-    assert comp.input_columns() == ["source"]
+    assert sec.output_count == 1
+    assert can.input_columns() == ["text"]
+    assert pickle.loads(pickle.dumps(sec)).identity() == sec.identity()  # noqa: S301
+    assert pickle.loads(pickle.dumps(can)).identity() == can.identity()  # noqa: S301
 
-    # Mutating caller features or spec after bind() must not affect bound check.
-    feats["a"]["shape"].append(99)
-    bound_sen = checks.sensors(expect={"/cam": 30.0})
-    fn_sen = bound_sen.bind(BindContext(Settings(), None))
-    bound_sen.expect["/cam"] = 999.0  # type: ignore[attr-defined]
-    assert fn_sen(
-        {"duration": 1.0, "topics": [{"topic": "/cam", "messages": 30}]}
-    ).passed
+    # Canary identity ignores marker order/duplicates while keeping [] != None.
+    assert (
+        checks.canary("text", strings=["b", "a", "a"]).identity()
+        == checks.canary("text", strings=["a", "b"]).identity()
+    )
+    assert (
+        checks.canary("text", strings=[]).identity()
+        != checks.canary("text", strings=None).identity()
+    )
 
-    # bool must not match int inside list shapes or dict names; tuple names match list.
-    assert not comp.evaluate(
-        {
-            "robot_type": "so101",
-            "fps": 30.0,
-            "features": {
-                "a": {"dtype": "float32", "shape": [True, False], "names": ["x", "y"]}
-            },
-        }
-    ).passed
-    dict_comp = checks.compatible(features={"a": {"names": {"k": [1]}}})
-    assert not dict_comp.evaluate({"features": {"a": {"names": {"k": [True]}}}}).passed
-    assert comp.evaluate(
-        {
-            "robot_type": "so101",
-            "fps": 30.0,
-            "features": {
-                "a": {"dtype": "float32", "shape": [1, 0], "names": ["x", "y"]}
-            },
-        }
-    ).passed
+    # Salt is isolated on construction and config is snapshotted at bind time.
+    salt_before = sec.identity()
+    sec.salt.append("mutated")
+    assert sec.identity() != salt_before
+    from datachain.checks.spec import _RowCheck
 
-    # Path objects work for like=.
-    info_dir = tmp_path / "ds_path"
-    (info_dir / "meta").mkdir(parents=True)
-    (info_dir / "meta" / "info.json").write_text(json.dumps({"fps": 20.0}))
-    assert checks.compatible(like=info_dir).evaluate({"fps": 20.0}).passed
+    shared_salt = ["v1"]
+    rc = _RowCheck(
+        "checks.custom", "text", lambda v: Check(passed=True), {}, shared_salt
+    )
+    shared_salt.append("v2")
+    assert rc.salt == ["v1"]
+
+    # Bind-time snapshot isolates bound runner from post-bind config mutation.
+    fn_sec = sec.bind(BindContext(Settings(), None))
+    assert fn_sec.__name__ == "checks_secrets"
+    sec.config["allow"] = ("sk-" + "x" * 20,)
+    assert fn_sec("sk-" + "x" * 20).passed is False
 
     for bad_col in ("", None):
-        for fn in (
-            checks.secrets,
-            checks.canary,
-            lambda c: checks.sensors(c, expect={"/cam": 30.0}),
-            lambda c: checks.compatible(c, fps=30.0),
-        ):
+        for factory in (checks.secrets, checks.canary):
             with pytest.raises(ValueError, match="col must be a non-empty column name"):
-                fn(bad_col)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="meta_col"):
-        checks.sensors(expect={"/cam": 30.0}, meta_col="")
+                factory(bad_col)  # type: ignore[arg-type]
 
 
-def test_checks_robotics_validation_uri_and_malformed_inputs(tmp_path):
-    # Sensors config validation & overflow rate.
-    for bad_kwargs in (
-        {"expect": {}},
-        {"expect": {"": 10.0}},
-        {"expect": {"/a": -1}},
-        {"expect": {"/a": True}},
-        {"expect": {"/a": 10.0}, "tolerance": -0.1},
-        {"expect": {"/a": 10.0}, "meta_col": "summary"},
-    ):
-        with pytest.raises(ValueError):
-            checks.sensors(**bad_kwargs)  # type: ignore[arg-type]
-    ov = checks.sensors(expect={"/a": 10.0}).evaluate(
-        {"duration": 1.0, "topics": [{"topic": "/a", "messages": 10**400}]}
-    )
-    assert [f.rule for f in ov.findings] == ["rate_out_of_tolerance"]
-
-    # Compatible like= via file:// URI, direct info.json path, and non-dict JSON error.
-    ds = tmp_path / "lerobot_uri"
-    (ds / "meta").mkdir(parents=True)
-    info_file = ds / "meta" / "info.json"
-    info_file.write_text(json.dumps({"fps": 15.0}))
-    assert checks.compatible(like=ds.as_uri()).evaluate({"fps": 15.0}).passed
-    assert checks.compatible(like=info_file).evaluate({"fps": 15.0}).passed
-
-    bad_dir = tmp_path / "bad_json"
-    (bad_dir / "meta").mkdir(parents=True)
-    (bad_dir / "meta" / "info.json").write_text("[1, 2, 3]")
-    with pytest.raises(ValueError, match="expected JSON object"):
-        checks.compatible(like=bad_dir)
-
-    # Malformed features_json / missing features / non-dict feature entry.
-    feat_chk = checks.compatible(features={"a": {"dtype": "float32"}})
-    for bad_src, expected_rule in (
-        ({"features_json": "{bad"}, "invalid_features_json"),
-        ({"features_json": "[1, 2]"}, "invalid_features_json"),
-        ({}, "invalid_features_json"),
-        ({"features": {"a": "not-a-dict"}}, "invalid_feature_spec"),
-    ):
-        res = feat_chk.evaluate(bad_src)
-        assert not res.passed
-        assert [f.rule for f in res.findings] == [expected_rule]
-
-
-def test_judge_bind_params_isolation_and_input_hash_edge_cases(tmp_path):
+def test_judge_bind_params_isolation():
     calls = 0
 
     def _boom_params():
@@ -1155,48 +747,19 @@ def test_judge_bind_params_isolation_and_input_hash_edge_cases(tmp_path):
     assert fn.__name__ == "evals_judge"
     # None input must not invoke llm_params.
     missing = fn(None)
-    assert missing.error == "missing_input"
+    assert missing == Score(value=None, status="error", reason="missing_input")
     assert calls == 0
-    # Callable llm_params failure is isolated in Score.error.
+    # Callable llm_params failure is isolated in Score(status="error").
     failed = fn("hello")
-    assert failed.error == "RuntimeError: sts expired"
+    assert failed == Score(
+        value=None, status="error", reason="RuntimeError: sts expired"
+    )
     assert calls == 1
 
     # Invalid context rejected at construction.
     for bad_ctx in ("", 123):
         with pytest.raises(ValueError, match="context"):
             evals.judge("text", "ok?", context=bad_ctx)  # type: ignore[arg-type]
-
-    # Extra fields, dict key types/order, sets, cycles, and local file edits.
-    class _Extra(DataModel):
-        model_config = ConfigDict(extra="allow")
-        x: int
-
-    assert _compute_input_hash(_Extra(x=1, a="1")) != _compute_input_hash(
-        _Extra(x=1, a="2")
-    )
-    assert _compute_input_hash({1: "a"}) != _compute_input_hash({"1": "a"})
-    assert _compute_input_hash({1: "a", "1": "b"}) == _compute_input_hash(
-        {"1": "b", 1: "a"}
-    )
-    assert _compute_input_hash({1, 2, 3}) == _compute_input_hash({3, 1, 2})
-    cyc: dict[str, Any] = {}
-    cyc["self"] = cyc
-    assert isinstance(_compute_input_hash(cyc), str)
-
-    p = tmp_path / "local.txt"
-    p.write_text("aaa")
-    h1 = _compute_input_hash(File.at(p))
-    p.write_text("bbb")
-    h2 = _compute_input_hash(File.at(p))
-    assert h1 != h2
-    # Empty File(path="") inside context/model must not raise FileError.
-    assert isinstance(
-        _compute_input_hash(
-            "hello", _ModelWithFileAndLabel(file=File(path=""), label="x")
-        ),
-        str,
-    )
 
 
 def test_judge_fallback_change_avoids_checkpoint_reuse(
@@ -1237,6 +800,4 @@ def test_judge_fallback_change_avoids_checkpoint_reuse(
     assert len(fake_llm.calls) == calls_before + 1
     assert fake_llm.calls[-1]["fallbacks"] == ["anthropic/claude-3-5-sonnet"]
     loaded = dc.read_dataset("judge_cached", session=test_session).to_values("s")
-    assert len(loaded) == 1
-    assert loaded[0].passed is False
-    assert loaded[0].rationale == "fallback_b"
+    assert loaded == [Score(value=0.0, status="ok", reason="fallback_b")]

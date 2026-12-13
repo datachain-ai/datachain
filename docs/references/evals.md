@@ -1,17 +1,18 @@
 # Evals
 
 [`datachain.checks`](checks.md) catches rule-based issues like leaked keys or
-bad sensor rates. Checking whether an answer followed instructions, a trace
-broke policy, or a robot video finished its task takes judgment—that is what
+benchmark canaries. Checking whether an answer followed instructions, a trace
+broke policy, or a video finished its task takes judgment—that is what
 `evals.judge()` is for.
 
 Compared to calling an LLM directly, `evals.judge()` keeps your eval results
 trustworthy:
 
-- Errors go into `Score.error`, never `0.0` or `False`.
-- Unclear rows can return `verdict="abstain"` instead of guessing.
+- Each row gets a compact `Score` (`value`, `status`, `reason`).
+- Errors set `status="error"` (`value=None`), never `0.0`.
+- Unclear rows can return `status="abstain"` instead of guessing.
 - Long inputs stay within limits without losing your `context=`.
-- Every `Score` saves the model, hashes, rationale, and token usage.
+- Pass `include_usage=True` to record token counts and cost alongside `Score`.
 
 ```python
 import datachain as dc
@@ -32,15 +33,11 @@ scored = (
         )
     )
 )
-# [Score(value=1.0, passed=True, verdict="pass", ...),
-#  Score(value=None, passed=None, verdict="abstain", rationale="...", error=None, ...)]
+# [Score(value=1.0, status="ok", reason="..."),
+#  Score(value=None, status="abstain", reason="...")]
 ```
 
 ::: datachain.evals.Score
-
-::: datachain.evals.Outcome
-
-::: datachain.evals.Issue
 
 ::: datachain.evals.Windowed
 

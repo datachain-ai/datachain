@@ -1,19 +1,21 @@
-from typing import Literal
+from typing import Literal, Self
+
+from pydantic import Field, model_validator
 
 from datachain.lib.data_model import DataModel
-from datachain.lib.file import File
-from datachain.llm.types import Usage
 
-OutcomeStatus = Literal["success", "failure", "error", "incomplete"]
-ScoreVerdict = Literal["pass", "fail", "abstain"]
+ScoreStatus = Literal["ok", "abstain", "error"]
 
 
 class Score(DataModel):
     """Score from a verifier or LLM judge.
 
-    Failures go into `error` (never `0.0` or `passed=False`). Abstentions set
-    `verdict="abstain"` with `value=None` and `passed=None`, distinct from
-    errors and failures.
+    - `status="ok"`: evaluation succeeded (`value` is finite; `1.0`/`0.0` for
+      pass/fail judges).
+    - `status="abstain"`: judge declined due to insufficient evidence
+      (`value=None`, explanation in `reason`).
+    - `status="error"`: evaluation failed (`value=None`, error in `reason`);
+      errors never become `0.0`.
 
     Example:
         ```py
@@ -22,42 +24,19 @@ class Score(DataModel):
 
         trials = dc.read_values(task_id=["t1", "t2"])
         verdicts = dc.read_values(task_id=["t1", "t2"], ok=[True, False]).map(
-            grade=lambda ok: Score(value=float(ok), passed=ok),
+            grade=lambda ok: Score(value=float(ok)),
             output=Score,
         )
         scored = trials.merge(verdicts, on="task_id")
         ```
     """
 
-    value: float | None = None
-    passed: bool | None = None
-    verdict: ScoreVerdict | None = None
-    source: str = ""
-    config_hash: str = ""
-    input_hash: str = ""
-    rationale: str | None = None
-    error: str | None = None
-    usage: Usage | None = None
+    value: float | None = Field(default=None, allow_inf_nan=False)
+    status: ScoreStatus = "ok"
+    reason: str = ""
 
-
-class Outcome(DataModel):
-    """Factual trial outcome, separate from judge scores.
-
-    Statuses:
-    - `"success"`: trial succeeded.
-    - `"failure"`: policy/agent fault, including safety violations.
-    - `"error"`: hardware or infrastructure fault.
-    - `"incomplete"`: unfinished trial.
-    """
-
-    status: OutcomeStatus
-    cause: str | None = None
-    detail: str | None = None
-
-
-class Issue(DataModel):
-    """Non-fatal data or indexing issue attached to a row."""
-
-    kind: str
-    detail: str = ""
-    file: File | None = None
+    @model_validator(mode="after")
+    def _validate_status_value(self) -> Self:
+        if (self.status == "ok") != (self.value is not None):
+            raise ValueError("Score.value must be set if and only if status == 'ok'")
+        return self

@@ -1,15 +1,13 @@
 import hashlib
 import json
 import logging
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from pydantic import BaseModel, Field
 
-from datachain.evals.types import Score, ScoreVerdict
-from datachain.lib.file import File, FileError
+from datachain.evals.types import Score
 from datachain.lib.udf import BindContext, BoundSpec
 from datachain.lib.utils import DataChainParamsError
 from datachain.llm import engine
@@ -53,18 +51,18 @@ class Windowed:
         overlap_tokens: Token overlap between adjacent windows (`>= 0`,
             `< max_input_tokens`).
         max_windows: Max windows per row (`>= 1`). Excess inputs return
-            `verdict="abstain"` when `allow_abstain=True`, else `Score.error`,
+            `status="abstain"` when `allow_abstain=True`, else `status="error"`,
             with no LLM calls.
         agg: Window aggregation mode (defaults: `"any_fail"` for `pass_fail`,
             `"min"` for `score`):
-            - `"any_fail"`: stops early only on `"fail"`; keeps scanning past
-              errors or `"abstain"` so a later `"fail"` wins (else returns
+            - `"any_fail"`: stops early only on fail (`0.0`); keeps scanning
+              past errors or `"abstain"` so a later fail wins (else returns
               first error, then `"abstain"`).
-            - `"all_pass"`: stops early on the first non-`"pass"` window
-              (`"fail"`, `"abstain"`, or error).
+            - `"all_pass"`: stops early on the first non-pass window
+              (`0.0`, `"abstain"`, or `"error"`).
             - `"min"` / `"max"`: takes the min/max score across windows,
-              stopping early on the first error (scanning past `"abstain"` so
-              a later error still takes precedence).
+              stopping early on the first `"error"` (scanning past `"abstain"`
+              so a later error still takes precedence).
     """
 
     overlap_tokens: int = 512
@@ -88,7 +86,6 @@ JudgeStrategy = Literal["head_tail", "tail", "windowed"] | Windowed
 
 _CHARS_PER_TOKEN = 4
 _MAX_MEDIA_LABEL_CHARS = 256
-_LOCAL_HASH_MAX_BYTES = 10 * 1024 * 1024
 _TRUNCATE_MARKER = "\n...[truncated]...\n"
 _MISPLACED_JUDGE_PARAMS: dict[str, str] = {
     "overlap_tokens": "strategy=Windowed(overlap_tokens=...)",
@@ -110,7 +107,7 @@ class _PassFailVerdict(BaseModel):
 
 
 class _PassFailAbstainVerdict(BaseModel):
-    verdict: ScoreVerdict
+    verdict: Literal["pass", "fail", "abstain"]
     rationale: str = ""
 
 
@@ -147,91 +144,6 @@ def _truncate_chars(
         return _TRUNCATE_MARKER.lstrip("\n") + text[-keep:]
     head = keep // 2
     return text[:head] + _TRUNCATE_MARKER + text[-(keep - head) :]
-
-
-def _file_fingerprint(value: File) -> dict[str, Any]:
-    fp: dict[str, Any] = {
-        "kind": "file",
-        "hash": value.get_hash(),
-        "size": value.size,
-    }
-    if (
-        value.path
-        and not value.etag
-        and (not value.source or value.source.startswith("file://"))
-    ):
-        try:
-            fs_path = value.get_fs_path()
-            st = os.stat(fs_path)
-            fp["size"] = st.st_size
-            if st.st_size <= _LOCAL_HASH_MAX_BYTES:
-                with open(fs_path, "rb") as f:
-                    fp["sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
-            else:
-                fp["mtime_ns"] = st.st_mtime_ns
-        except (OSError, FileError):
-            pass
-    return fp
-
-
-def _value_fingerprint(value: Any, _seen: frozenset[int] = frozenset()) -> Any:  # noqa: PLR0911
-    if value is None:
-        return {"kind": "none"}
-    if isinstance(value, File):
-        return _file_fingerprint(value)
-    if isinstance(value, bytes):
-        return {"kind": "bytes", "sha256": hashlib.sha256(value).hexdigest()}
-    if isinstance(value, (BaseModel, dict, list, tuple, set, frozenset)):
-        obj_id = id(value)
-        if obj_id in _seen:
-            return {"kind": "cycle"}
-        seen = _seen | {obj_id}
-        if isinstance(value, BaseModel):
-            fields = {
-                name: _value_fingerprint(getattr(value, name), seen)
-                for name in type(value).model_fields
-            }
-            if value.model_extra:
-                fields["__extra__"] = {
-                    k: _value_fingerprint(v, seen)
-                    for k, v in sorted(value.model_extra.items())
-                }
-            return {"kind": "model", "type": type(value).__qualname__, "fields": fields}
-        if isinstance(value, dict):
-            items = [
-                (
-                    type(k).__qualname__,
-                    json.dumps(
-                        _value_fingerprint(k, seen),
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
-                    _value_fingerprint(v, seen),
-                )
-                for k, v in value.items()
-            ]
-            items.sort(key=lambda item: (item[0], item[1]))
-            return {"kind": "dict", "items": items}
-        if isinstance(value, (set, frozenset)):
-            encoded = sorted(
-                json.dumps(
-                    _value_fingerprint(v, seen), sort_keys=True, separators=(",", ":")
-                )
-                for v in value
-            )
-            return {"kind": "set", "items": encoded}
-        return {"kind": "seq", "items": [_value_fingerprint(v, seen) for v in value]}
-    return {"kind": "value", "type": type(value).__qualname__, "text": str(value)}
-
-
-def _compute_input_hash(value: Any, context: Any = None) -> str:
-    """Compute a deterministic SHA-256 digest of a judge row's input and context."""
-    payload = {
-        "input": _value_fingerprint(value),
-        "context": _value_fingerprint(context),
-    }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
 
 
 def _is_media_label(parts: list[Any], idx: int, max_chars: int) -> bool:
@@ -370,27 +282,28 @@ def _sum_usage(usages: list[Usage | None]) -> Usage | None:
     )
 
 
-def _error_score(exc: Exception, common: dict[str, Any]) -> Score:
+def _error_result(exc: Exception) -> tuple[Score, Usage | None]:
     safe_err = _sanitize_error(exc)
-    logger.warning("evals.judge failed for a row, recording Score.error: %s", safe_err)
+    logger.warning(
+        "evals.judge failed for a row, recording status='error': %s", safe_err
+    )
     raw_usage = getattr(exc, "usage", None)
     usage = raw_usage if isinstance(raw_usage, Usage) else None
-    source = usage.model if usage is not None and usage.model else common["source"]
-    return Score(error=safe_err, usage=usage, **{**common, "source": source})
+    return Score(status="error", reason=safe_err), usage
 
 
 def _window_result(
-    idx: int, win: Score, n_windows: int, scores: list[Score], common: dict[str, Any]
-) -> Score:
+    idx: int,
+    win: Score,
+    n_windows: int,
+    results: list[tuple[Score, Usage | None]],
+) -> tuple[Score, Usage | None]:
     tag = f"[window {idx}/{n_windows}]"
-    usage = _sum_usage([s.usage for s in scores])
-    source = win.source or (usage.model if usage else "") or common["source"]
-    patch: dict[str, Any] = (
-        {"error": f"{tag} {win.error}"}
-        if win.error is not None
-        else {"rationale": f"{tag} {win.rationale}" if win.rationale else tag}
+    reason = f"{tag} {win.reason}" if win.reason else tag
+    return (
+        win.model_copy(update={"reason": reason}),
+        _sum_usage([u for _, u in results]),
     )
-    return win.model_copy(update={"source": source, "usage": usage, **patch})
 
 
 def _normalize_strategy(
@@ -440,6 +353,7 @@ class JudgeSpec(BoundSpec):
     llm: str | None = None
     retries: int = 2
     fallback: str | list[str] | None = None
+    include_usage: bool = False
     params: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -460,6 +374,10 @@ class JudgeSpec(BoundSpec):
         if not isinstance(self.allow_abstain, bool):
             raise ValueError(  # noqa: TRY004
                 f"allow_abstain must be a bool, got {self.allow_abstain!r}"
+            )
+        if not isinstance(self.include_usage, bool):
+            raise ValueError(  # noqa: TRY004
+                f"include_usage must be a bool, got {self.include_usage!r}"
             )
         if (
             not isinstance(self.max_input_tokens, int)
@@ -496,7 +414,7 @@ class JudgeSpec(BoundSpec):
         if not model or (isinstance(model, str) and not model.strip()):
             raise LLMConfigError(
                 "no model configured for evals.judge(); set one with "
-                '.settings(llm="provider/model") or a per-call llm="provider/model".'
+                '.settings(llm="openai/gpt-4o-mini") or a per-call llm=...'
             )
         return model
 
@@ -518,6 +436,7 @@ class JudgeSpec(BoundSpec):
             "prompt": self.prompt,
             "kind": self.kind,
             "allow_abstain": self.allow_abstain,
+            "include_usage": self.include_usage,
             "retries": self.retries,
             "frames": self.frames,
             "max_edge": self.max_edge,
@@ -547,49 +466,37 @@ class JudgeSpec(BoundSpec):
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
-    def _verdict_to_score(
-        self,
-        verdict: BaseModel,
-        usage: Usage | None,
-        common: dict[str, Any],
-    ) -> Score:
-        fields: dict[str, Any] = {
-            **common,
-            "source": (usage.model if usage else "") or common["source"],
-            "usage": usage,
-            "rationale": verdict.rationale or None,  # type: ignore[attr-defined]
-        }
+    def _verdict_to_result(
+        self, verdict: BaseModel, usage: Usage | None
+    ) -> tuple[Score, Usage | None]:
+        reason: str = verdict.rationale or ""  # type: ignore[attr-defined]
         if self.kind == "pass_fail":
-            v: ScoreVerdict = (
-                verdict.verdict  # type: ignore[attr-defined]
-                if self.allow_abstain
-                else ("pass" if verdict.passed else "fail")  # type: ignore[attr-defined]
+            if self.allow_abstain:
+                v: str = verdict.verdict  # type: ignore[attr-defined]
+                if v == "abstain":
+                    return Score(status="abstain", reason=reason), usage
+                return Score(
+                    value=1.0 if v == "pass" else 0.0, status="ok", reason=reason
+                ), usage
+            passed: bool = verdict.passed  # type: ignore[attr-defined]
+            return Score(value=float(passed), status="ok", reason=reason), usage
+        if self.allow_abstain and verdict.abstain:  # type: ignore[attr-defined]
+            return Score(status="abstain", reason=reason), usage
+        if verdict.value is None:  # type: ignore[attr-defined]
+            return (
+                Score(
+                    status="error",
+                    reason=(
+                        "missing_value: judge returned abstain=False with value=None"
+                    ),
+                ),
+                usage,
             )
-            passed = None if v == "abstain" else (v == "pass")
-            fields.update(
-                value=None if passed is None else float(passed),
-                passed=passed,
-                verdict=v,
-            )
-        elif self.allow_abstain and verdict.abstain:  # type: ignore[attr-defined]
-            fields["verdict"] = "abstain"
-        elif verdict.value is None:  # type: ignore[attr-defined]
-            fields["rationale"] = None
-            fields["error"] = (
-                "missing_value: judge returned abstain=False with value=None"
-            )
-            return Score(**fields)
-        else:
-            fields["value"] = verdict.value  # type: ignore[attr-defined]
-        return Score(**fields)
+        return Score(value=verdict.value, status="ok", reason=reason), usage  # type: ignore[attr-defined]
 
     def _call_window(
-        self,
-        model: str,
-        params: dict[str, Any],
-        parts: list[Any],
-        common: dict[str, Any],
-    ) -> Score:
+        self, model: str, params: dict[str, Any], parts: list[Any]
+    ) -> tuple[Score, Usage | None]:
         try:
             messages = _judge_messages(
                 self.prompt, self.kind, parts, allow_abstain=self.allow_abstain
@@ -602,51 +509,48 @@ class JudgeSpec(BoundSpec):
                 self.fallback,
                 params,
             )
-            return self._verdict_to_score(verdict, usage, common)
+            return self._verdict_to_result(verdict, usage)
         except ImportError:
             raise
-        except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score.error
-            return _error_score(exc, common)
+        except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score
+            return _error_result(exc)
 
     def _aggregate_windows(
         self,
         strategy: Windowed,
-        scores: list[Score],
+        results: list[tuple[Score, Usage | None]],
         n_windows: int,
-        common: dict[str, Any],
-    ) -> Score:
+    ) -> tuple[Score, Usage | None]:
         first = next(
-            ((i, s) for i, s in enumerate(scores, 1) if s.error is not None), None
+            ((i, s) for i, (s, _) in enumerate(results, 1) if s.status == "error"),
+            None,
         ) or next(
-            ((i, s) for i, s in enumerate(scores, 1) if s.verdict == "abstain"), None
+            ((i, s) for i, (s, _) in enumerate(results, 1) if s.status == "abstain"),
+            None,
         )
         if first is not None:
-            return _window_result(*first, n_windows, scores, common)
+            return _window_result(*first, n_windows, results)
         if self.kind == "pass_fail":
-            rationale = " | ".join(
-                f"[window {i}/{n_windows}] {s.rationale}"
-                if s.rationale
+            reason = " | ".join(
+                f"[window {i}/{n_windows}] {s.reason}"
+                if s.reason
                 else f"[window {i}/{n_windows}]"
-                for i, s in enumerate(scores, 1)
+                for i, (s, _) in enumerate(results, 1)
             )
-            sources = {s.source for s in scores if s.source}
-            source = next(iter(sources)) if len(sources) == 1 else common["source"]
-            return scores[0].model_copy(
-                update={
-                    "source": source,
-                    "rationale": rationale,
-                    "usage": _sum_usage([s.usage for s in scores]),
-                }
+            return (
+                results[0][0].model_copy(update={"reason": reason}),
+                _sum_usage([u for _, u in results]),
             )
-        best_i, best_s = (min if strategy.agg == "min" else max)(
-            enumerate(scores, 1), key=lambda item: cast("float", item[1].value)
+        best_i, (best_s, _) = (min if strategy.agg == "min" else max)(
+            enumerate(results, 1), key=lambda item: cast("float", item[1][0].value)
         )
-        return _window_result(best_i, best_s, n_windows, scores, common)
+        return _window_result(best_i, best_s, n_windows, results)
 
-    def _refuse(self, msg: str, common: dict[str, Any]) -> Score:
-        if self.allow_abstain:
-            return Score(verdict="abstain", rationale=msg, **common)
-        return Score(error=msg, **common)
+    def _refuse(self, msg: str) -> tuple[Score, Usage | None]:
+        status: Literal["abstain", "error"] = (
+            "abstain" if self.allow_abstain else "error"
+        )
+        return Score(status=status, reason=msg), None
 
     def _run_windowed(
         self,
@@ -655,17 +559,14 @@ class JudgeSpec(BoundSpec):
         params: dict[str, Any],
         input_parts: list[Any],
         ctx_parts: list[Any],
-        common: dict[str, Any],
-    ) -> Score:
+    ) -> tuple[Score, Usage | None]:
         budget = self.max_input_tokens * _CHARS_PER_TOKEN
         text_str, pinned_parts, pinned_chars = _partition_windowed_parts(
             input_parts, budget
         )
         avail = budget - pinned_chars
         if avail <= 0:
-            return self._refuse(
-                "pinned context exceeds max_input_tokens budget", common
-            )
+            return self._refuse("pinned context exceeds max_input_tokens budget")
         # Account for "Context:\n..." plus the "\n\n" separator added in messages.
         ctx_chars = len(ctx_parts[0].text) + 2 if ctx_parts else 0
         min_window = max(1, avail // 2)
@@ -680,13 +581,13 @@ class JudgeSpec(BoundSpec):
             prefix = "Context:\n" if ctx_parts[0].text.startswith("Context:\n") else ""
             body_budget = ctx_budget - len(prefix)
             if body_budget <= 0:
-                return self._refuse("context exceeds max_input_tokens budget", common)
+                return self._refuse("context exceeds max_input_tokens budget")
             body = ctx_parts[0].text[len(prefix) :]
             ctx_parts = [Text(prefix + _truncate_chars(body, body_budget, "head_tail"))]
             ctx_chars = len(ctx_parts[0].text) + 2
         remaining = avail - ctx_chars
         if len(text_str) <= remaining:
-            return self._call_window(model, params, [*input_parts, *ctx_parts], common)
+            return self._call_window(model, params, [*input_parts, *ctx_parts])
 
         overlap = min(strategy.overlap_tokens * _CHARS_PER_TOKEN, remaining // 2)
         stride = remaining - overlap
@@ -696,13 +597,13 @@ class JudgeSpec(BoundSpec):
                 f"input requires {n_windows} windows > max_windows="
                 f"{strategy.max_windows}"
             )
-            return self._refuse(msg, common)
+            return self._refuse(msg)
 
-        scores: list[Score] = []
+        results: list[tuple[Score, Usage | None]] = []
         for idx in range(1, n_windows + 1):
             start = (idx - 1) * stride
             chunk = text_str[start : start + remaining]
-            win = self._call_window(
+            win, usage = self._call_window(
                 model,
                 params,
                 [
@@ -710,32 +611,22 @@ class JudgeSpec(BoundSpec):
                     *pinned_parts,
                     *ctx_parts,
                 ],
-                common,
             )
-            scores.append(win)
+            results.append((win, usage))
             if (
-                (
-                    strategy.agg == "any_fail"
-                    and win.error is None
-                    and win.passed is False
-                )
+                (strategy.agg == "any_fail" and win.status == "ok" and win.value == 0.0)
                 or (
                     strategy.agg == "all_pass"
-                    and (win.error is not None or win.passed is not True)
+                    and (win.status != "ok" or win.value != 1.0)
                 )
-                or (strategy.agg in ("min", "max") and win.error is not None)
+                or (strategy.agg in ("min", "max") and win.status == "error")
             ):
-                return _window_result(idx, win, n_windows, scores, common)
-        return self._aggregate_windows(strategy, scores, n_windows, common)
+                return _window_result(idx, win, n_windows, results)
+        return self._aggregate_windows(strategy, results, n_windows)
 
     def _run_strategy(
-        self,
-        model: str,
-        params: dict[str, Any],
-        value: Any,
-        context: Any,
-        common: dict[str, Any],
-    ) -> Score:
+        self, model: str, params: dict[str, Any], value: Any, context: Any
+    ) -> tuple[Score, Usage | None]:
         input_parts: list[Any] = list(
             resolve_parts(value, frames=self.frames, max_edge=self.max_edge)
         )
@@ -746,14 +637,14 @@ class JudgeSpec(BoundSpec):
         )
         if isinstance(self.strategy, Windowed):
             return self._run_windowed(
-                self.strategy, model, params, input_parts, ctx_parts, common
+                self.strategy, model, params, input_parts, ctx_parts
             )
         if self.strategy == "windowed":
             raise AssertionError("strategy='windowed' should be normalized")
         parts = _apply_text_budget(
             input_parts, ctx_parts, self.max_input_tokens, self.strategy
         )
-        return self._call_window(model, params, parts, common)
+        return self._call_window(model, params, parts)
 
     def _run(
         self,
@@ -761,28 +652,25 @@ class JudgeSpec(BoundSpec):
         params: dict[str, Any] | Callable[[], dict[str, Any]],
         value: Any,
         context: Any = None,
-        *,
-        config_hash: str | None = None,
-    ) -> Score:
-        common: dict[str, Any] = {
-            "source": model,
-            "config_hash": (
-                self.identity(model, None if callable(params) else params)
-                if config_hash is None
-                else config_hash
-            ),
-            "input_hash": "",
-        }
+    ) -> Any:
         try:
-            common["input_hash"] = _compute_input_hash(value, context)
             if value is None:
-                return Score(error="missing_input", **common)
-            resolved_params = params() if callable(params) else params
-            return self._run_strategy(model, resolved_params, value, context, common)
+                score, usage = Score(status="error", reason="missing_input"), None
+            else:
+                resolved_params = params() if callable(params) else params
+                score, usage = self._run_strategy(
+                    model, resolved_params, value, context
+                )
         except ImportError:
             raise
-        except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score.error
-            return _error_score(exc, common)
+        except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score
+            score, usage = _error_result(exc)
+        if self.include_usage:
+            return (score, usage if usage is not None else Usage())
+        return score
+
+    def return_annotation(self) -> Any:
+        return tuple[Score, Usage] if self.include_usage else Score
 
     def bind(self, ctx: BindContext) -> Callable:
         if ctx.target is not None and (
@@ -812,17 +700,18 @@ class JudgeSpec(BoundSpec):
 
         if spec.context_col:
 
-            def run_with_context(value, context, _id=config_hash) -> Score:
-                return spec._run(model, params, value, context, config_hash=config_hash)
+            def run_with_context(value, context, _id=config_hash):
+                return spec._run(model, params, value, context)
 
             fn: Callable = run_with_context
         else:
 
-            def run(value, _id=config_hash) -> Score:
-                return spec._run(model, params, value, None, config_hash=config_hash)
+            def run(value, _id=config_hash):
+                return spec._run(model, params, value, None)
 
             fn = run
 
+        fn.__annotations__["return"] = spec.return_annotation()
         fn.__name__ = fn.__qualname__ = "evals_judge"
         return fn
 
@@ -831,7 +720,7 @@ class JudgeSpec(BoundSpec):
 
     @property
     def output_count(self) -> int:
-        return 1
+        return 2 if self.include_usage else 1
 
 
 def judge(
@@ -848,22 +737,23 @@ def judge(
     llm: str | None = None,
     retries: int = 2,
     fallback: str | list[str] | None = None,
+    include_usage: bool = False,
     **params: Any,
 ) -> JudgeSpec:
     """Score each row with an LLM judge inside `.map()`.
 
     Uses per-call `llm=` or inherits `.settings(llm="openai/gpt-4o-mini")` at
-    bind time (raising `LLMConfigError` if neither is set). Errors go into
-    `Score.error` and never become `0.0` or `passed=False`.
+    bind time (raising `LLMConfigError` if neither is set). Errors set
+    `status="error"` (`value=None`) and never become `0.0`.
 
     Args:
         col: Input column to judge (text, image, video, or model).
         prompt: Grading instructions.
-        kind: `"pass_fail"` (sets `passed` and `0.0`/`1.0`) or `"score"` (numeric).
+        kind: `"pass_fail"` (`value` is `1.0`/`0.0`) or `"score"` (numeric).
         context: Optional extra column sent as context.
-        allow_abstain: If `True`, allow the judge to return `"abstain"` when
-            evidence is insufficient (`Score(value=None, passed=None,
-            verdict="abstain")`), distinct from `Score.error`.
+        allow_abstain: If `True`, allow the judge to return `status="abstain"`
+            (`value=None`) when evidence is insufficient, distinct from
+            `status="error"`.
         strategy: Long-input handling strategy: `"head_tail"` (default), `"tail"`,
             `"windowed"` (uses `Windowed()` defaults), or a `Windowed(...)`
             configuration object.
@@ -875,12 +765,13 @@ def judge(
             `.settings(llm=...)`.
         retries: Transient provider error retry budget.
         fallback: Model string(s) tried if the primary model fails.
+        include_usage: If `True`, return `(Score, Usage)` as two columns
+            (`chain.map(evals.judge(..., include_usage=True), output=["g", "u"])`).
         **params: Extra arguments forwarded to the underlying model call.
 
     Returns:
-        A column of `Score` values on the chain, each containing `value`,
-        `passed`, `verdict`, `rationale`, `error`, `usage`, `source`,
-        `config_hash`, and `input_hash`.
+        A `Score` column with `value`, `status` (`"ok"`, `"abstain"`, `"error"`),
+        and `reason` (or `(Score, Usage)` when `include_usage=True`).
 
     Example:
         ```py
@@ -892,7 +783,7 @@ def judge(
             grade=evals.judge("answer", "Is the answer correct?", context="question"),
         )
         print(scored.to_values("grade"))
-        # [Score(value=1.0, passed=True, verdict="pass", rationale="...", ...)]
+        # [Score(value=1.0, status="ok", reason="...")]
         ```
     """
     return JudgeSpec(
@@ -908,5 +799,6 @@ def judge(
         llm=llm,
         retries=retries,
         fallback=fallback,
+        include_usage=include_usage,
         params=params,
     )
