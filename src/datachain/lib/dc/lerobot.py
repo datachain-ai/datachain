@@ -689,23 +689,23 @@ def read_lerobot(
     missing: Literal["keep", "skip", "raise"] = "keep",
     **kwargs: Any,
 ) -> "DataChain":
-    """Generate a chain with one row per episode across one or more LeRobot v3 datasets.
+    """Generate a chain with one row per episode of a LeRobot v3 dataset.
 
-    Each row holds a globally unique `uid`, campaign metadata (`source`:
-    `LeRobotSource`), resolved `task` (first entry of `tasks`, else `task`, else
-    `task_index` looked up in `meta/tasks.parquet`), lazy frame range (`frames`:
-    `LeRobotFrames`), per-camera `VideoFragment` signals under `videos`, any
-    missing-asset diagnostics in `issues`, and episode metadata from `meta/episodes/`
-    (excluding `stats/*` and `videos/*`).
+    Each row holds a unique `uid`, campaign metadata (`source`: `LeRobotSource`),
+    resolved `task` (first entry of `tasks`, else `task`, else `task_index` from
+    `meta/tasks.parquet`), lazy per-frame data (`frames`: `LeRobotFrames`),
+    per-camera `VideoFragment` signals under `videos`, any missing-asset diagnostics
+    in `issues`, and episode metadata from `meta/episodes/` (excluding `stats/*` and
+    `videos/*`).
 
-    Only dataset metadata files (`meta/info.json`, `meta/tasks.parquet`, and
+    Only `meta/` files (`meta/info.json`, `meta/tasks.parquet`, and
     `meta/episodes/*.parquet`) are read upfront; video and per-frame data parquet
-    files are referenced lazily and opened only when accessed.
+    files are opened lazily when accessed.
 
     Parameters:
-        path: One campaign root or a sequence of campaign roots, e.g.
-            `"s3://bucket/campaign_a/"` or `["s3://bucket/a/", "s3://bucket/b/"]`.
-            Glob and brace patterns are not supported.
+        path: Dataset path(s), e.g. `"s3://bucket/campaign_a/"` or
+            `["s3://bucket/a/", "s3://bucket/b/"]`. Glob and brace patterns are
+            not supported.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
         missing: How to handle episodes with missing data or video files:

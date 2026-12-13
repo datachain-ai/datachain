@@ -244,7 +244,7 @@ Files need a complete summary section. Windows seek only when the file has chunk
 
 ### LeRobot datasets
 
-`dc.read_lerobot()` reads one or more LeRobot v3 dataset roots as one row per episode. It lists each root but reads only `meta/`; video and data parquet files are not downloaded until accessed.
+`dc.read_lerobot()` reads LeRobot v3 datasets as one row per episode. It lists each root and reads only `meta/`; videos and frame data are loaded lazily.
 
 ```python
 import json

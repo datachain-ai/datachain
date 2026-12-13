@@ -281,9 +281,9 @@ Files need a complete summary section. Windows seek only in files with chunk ind
 
 ## LeRobot Datasets
 
-`dc.read_lerobot()` reads one or more [LeRobot](https://github.com/huggingface/lerobot) v3 dataset roots as a row per episode: a globally unique `uid`, campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), resolved `task`, a lazy frame slice (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), per-camera `VideoFragment` signals under `videos`, any missing-file diagnostics in `issues`, and episode metadata (`episode_index`, `length`, `tasks`, ...). Only `meta/` files are read upfront; video and per-frame data parquet files are not downloaded until accessed. Column names and camera keys are normalized like `read_parquet` columns, e.g. `observation.image` becomes `videos.observation_image`.
+`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v3 datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only `meta/` files are read upfront; videos and frame data are loaded lazily on access. Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
 
-**Filter episodes and combine multiple campaigns without touching videos or frame data.**
+**Filter episodes and combine campaigns without touching videos or frame data:**
 
 ```python
 import datachain as dc
@@ -292,51 +292,47 @@ episodes = dc.read_lerobot(
     ["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"],
     anon=True,
 )
-
-# episodes longer than 20 s, and episodes with no missing files
 long_ones = episodes.filter(dc.C("length") > 20 * dc.C("source.fps")).count()
 healthy = episodes.filter(dc.func.array.length("issues") == 0)
 ```
 
-**Read only the frames you need per episode with `frames.to_pandas()` or `frames.to_arrow()`.** On uncached reads, `LeRobotFrames` reads only the intersecting row groups from the episode's shared data parquet file and verifies frame identifiers (falling back to a filtered read if an earlier metadata shard is missing):
+**Read only the frames you need per episode with `frames.to_pandas()` or `frames.to_arrow()`** (reading only intersecting row groups when uncached):
 
 ```python
 def max_reward(frames: dc.LeRobotFrames | None) -> float | None:
     if frames is None:
         return None
-    df = frames.to_pandas(columns=["next.reward"])
-    return float(df["next.reward"].max())
+    return float(frames.to_pandas(columns=["next.reward"])["next.reward"].max())
 
 
-scored = episodes.settings(parallel=8).map(reward=max_reward, params=["frames"])
-good = scored.filter((dc.C("reward") > 0.9) & (dc.C("length") < 150))
+good = (
+    episodes.settings(parallel=8)
+    .map(reward=max_reward, params=["frames"])
+    .filter((dc.C("reward") > 0.9) & (dc.C("length") < 150))
+)
 ```
 
-**Questions about the video run your Python code on the frames of each episode.** Decoding a fragment seeks to that episode's span of the shared mp4 instead of reading the whole file. Episodes are processed in parallel, and the results become columns you can filter again:
+**Process episode video in parallel.** Each `VideoFragment` seeks to its episode's span in the shared mp4 (with `settings(cache=True)`, each mp4 downloads once and is reused across episodes):
 
 ```python
 def motion(cam: dc.VideoFragment | None, source: dc.LeRobotSource) -> float:
     if cam is None:
         return 0.0
     fps = round(source.fps)
-    start, end = round(cam.start * fps), round(cam.end * fps)
-    sampled = cam.video.get_frames(start, end, fps)  # a frame per second
+    sampled = cam.video.get_frames(round(cam.start * fps), round(cam.end * fps), fps)
     frames = [f.get_np().astype("float32") for f in sampled]
     diffs = [abs(a - b).mean() for a, b in zip(frames, frames[1:])]
     return float(sum(diffs) / len(diffs)) if diffs else 0.0
-```
 
-```python
-scored = good.settings(parallel=8).map(
-    motion=motion,
-    params=["videos.observation_image", "source"],
+
+stuck = (
+    good.settings(parallel=8)
+    .map(motion=motion, params=["videos.observation_image", "source"])
+    .filter(dc.C("motion") < 1.0)
 )
-stuck = scored.filter(dc.C("motion") < 1.0)  # the scene barely changes
 ```
 
-Many episodes share one mp4. A function that takes a fragment seeks to that episode's span instead of reading the whole file; with `settings(cache=True)` each mp4 downloads once and is reused by the other episodes.
-
-By default (`missing="keep"`), episodes with a missing data or video file stay in the chain with `None` in the missing field and a description in `issues`. Pass `missing="skip"` to drop them with a warning, or `missing="raise"` to fail immediately. The `stats/` columns are left out: `dc.read_parquet("<root>/meta/episodes/")` has every episode with its stats.
+By default (`missing="keep"`), episodes with missing data or video files stay in the chain with `None` in the missing field and details in `issues`; pass `missing="skip"` to drop them with a warning, or `missing="raise"` to fail. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
 
 ## SQL Databases
 
