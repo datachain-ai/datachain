@@ -95,13 +95,7 @@ from datachain.query.dataset import (
     UnionSchemaMismatchError,
     _added_file_column_expr,
 )
-from datachain.query.schema import (
-    DEFAULT_DELIMITER,
-    Column,
-    ColumnExpr,
-    ColumnMeta,
-    _DagCast,
-)
+from datachain.query.schema import Column, ColumnExpr, _DagCast
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import Int64, SQLType
 from datachain.utils import (
@@ -2039,23 +2033,35 @@ class DataChain:
         return self._mutate("mutate()", **kwargs)
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        protected: dict[str, set[str]] = {}
+        schema = self.signals_schema
+
+        protected: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
-                path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
+                rpath = schema.canonical_path(result_key)
+                protected.setdefault(rpath, {rpath}).add(schema.canonical_path(key))
+
         for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
-                if key == target or key.startswith(target + DEFAULT_DELIMITER):
-                    suffix = key[len(target) :]
-                    unchanged = (
-                        isinstance(value, Column) and value.name + suffix in sources
+            target = schema.canonical_path(
+                C(name) if (name not in schema.values and C.is_nested(name)) else name
+            )
+            val_path = (
+                schema.canonical_path(value) if isinstance(value, Column) else None
+            )
+            for key_path, sources in protected.items():
+                if len(target) <= len(key_path) and key_path[: len(target)] == target:
+                    suffix = key_path[len(target) :]
+                    unchanged = val_path is not None and (
+                        (*val_path, *suffix) in sources
+                        or schema.canonical_path(".".join((*val_path, *suffix)))
+                        in sources
                     )
-                elif target.startswith(key + DEFAULT_DELIMITER):
-                    suffix = target[len(key) :]
-                    unchanged = isinstance(value, Column) and any(
-                        value.name == source + suffix for source in sources
+                elif (
+                    len(target) > len(key_path) and target[: len(key_path)] == key_path
+                ):
+                    suffix = target[len(key_path) :]
+                    unchanged = val_path is not None and any(
+                        val_path == (*src, *suffix) for src in sources
                     )
                 else:
                     continue
