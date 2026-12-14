@@ -348,3 +348,84 @@ def test_gen_ledger_table_dropped_on_completion_and_cleanup(test_session, nums_d
     metastore.db.execute(metastore._checkpoints.update().values(created_at=old_time))
     catalog.cleanup_checkpoints()
     assert warehouse.db.list_tables(pattern="udf_%_parts") == []
+
+
+def test_ephemeral_partitioned_agg_cleans_up_udf_tables(test_session, mocker):
+    warehouse = test_session.catalog.warehouse
+
+    def total(x):
+        yield sum(x)
+
+    src = dc.read_records(
+        [{"x": 1}, {"x": 2}, {"x": 1}],
+        schema={"x": int},
+        session=test_session,
+    ).save("ephemeral_agg_src")
+
+    before = set(warehouse.db.list_tables(pattern="udf_%"))
+    spy = mocker.spy(warehouse, "create_pre_udf_table")
+
+    for i in range(1, 4):
+        result = src.settings(ephemeral=True).agg(y=total, output=int, partition_by="x")
+        assert sorted(result.to_values("y")) == [2, 2]
+        assert set(warehouse.db.list_tables(pattern="udf_%")) == before
+        assert spy.call_count == i
+
+
+def test_ephemeral_non_partitioned_udfs_clean_up_udf_tables(test_session):
+    warehouse = test_session.catalog.warehouse
+
+    src = dc.read_records(
+        [{"x": 1}, {"x": 2}],
+        schema={"x": int},
+        session=test_session,
+    ).save("ephemeral_plain_src")
+
+    before = set(warehouse.db.list_tables(pattern="udf_%"))
+
+    mapped = src.settings(ephemeral=True).map(y=lambda x: x * 10, output=int)
+    assert sorted(mapped.to_values("y")) == [10, 20]
+    assert set(warehouse.db.list_tables(pattern="udf_%")) == before
+
+    def dup(x):
+        yield x
+        yield x + 1
+
+    generated = src.settings(ephemeral=True).gen(y=dup, output=int)
+    assert sorted(generated.to_values("y")) == [1, 2, 2, 3]
+    assert set(warehouse.db.list_tables(pattern="udf_%")) == before
+
+    aggregated = src.settings(ephemeral=True).agg(y=lambda x: [sum(x)], output=int)
+    assert aggregated.to_values("y") == [3]
+    assert set(warehouse.db.list_tables(pattern="udf_%")) == before
+
+
+def test_ephemeral_partitioned_agg_error_cleans_up_udf_tables(test_session):
+    warehouse = test_session.catalog.warehouse
+
+    def failing_total(x):
+        raise RuntimeError("boom in ephemeral agg")
+        yield sum(x)
+
+    src = dc.read_records(
+        [{"x": 1}, {"x": 2}],
+        schema={"x": int},
+        session=test_session,
+    ).save("ephemeral_err_src")
+
+    before = set(warehouse.db.list_tables(pattern="udf_%"))
+
+    with pytest.raises(RuntimeError, match="boom in ephemeral agg"):
+        src.settings(ephemeral=True).agg(
+            y=failing_total, output=int, partition_by="x"
+        ).to_values("y")
+
+    assert set(warehouse.db.list_tables(pattern="udf_%")) == before
+
+    def failing_map(x):
+        raise RuntimeError("boom in ephemeral map")
+
+    with pytest.raises(RuntimeError, match="boom in ephemeral map"):
+        src.settings(ephemeral=True).map(y=failing_map, output=int).to_values("y")
+
+    assert set(warehouse.db.list_tables(pattern="udf_%")) == before

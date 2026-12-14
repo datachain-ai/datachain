@@ -1164,14 +1164,16 @@ class UDFStep(Step, ABC):
         job: "Job | None" = None,
         ch_partial: "Checkpoint | None" = None,
         _continue: bool = False,
-    ) -> tuple[Select, bool]:
+    ) -> tuple[Select, bool, "Table"]:
         """Create input and partition tables for partition_by.
 
-        Returns (updated_query, continue_flag). The continue flag may be set
-        to False if the parent partition table is missing and we fall back
-        to creating a fresh one.
+        Returns (updated_query, continue_flag, input_table). The continue flag
+        may be set to False if the parent partition table is missing and we
+        fall back to creating a fresh one.
         """
         input_table = self.get_or_create_input_table(query, hash_input, job)
+        if job is None:
+            temp_tables.append(input_table.name)
         query = self.get_input_query(input_table.name, query)
 
         if _continue:
@@ -1216,7 +1218,7 @@ class UDFStep(Step, ABC):
             ),
             part.c[PARTITION_COLUMN_ID],
         )
-        return result_query, _continue
+        return result_query, _continue, input_table
 
     def apply(
         self,
@@ -1251,8 +1253,9 @@ class UDFStep(Step, ABC):
         ).hexdigest()
 
         if not checkpoints_enabled:
+            prepared_input_table: Table | None = None
             if self.partition_by is not None:
-                query, _ = self._prepare_partition_query(
+                query, _, prepared_input_table = self._prepare_partition_query(
                     query,
                     hash_input,
                     temp_tables,
@@ -1264,10 +1267,9 @@ class UDFStep(Step, ABC):
                 query,
                 None,
                 checkpoints_enabled=False,
+                input_table=prepared_input_table,
+                temp_tables=temp_tables,
             )
-            # No checkpoints — tables won't be reused, register for cleanup
-            temp_tables.append(output_table.name)
-            temp_tables.append(input_table.name)
         else:
             job = self.session.get_or_create_job()
 
@@ -1281,8 +1283,9 @@ class UDFStep(Step, ABC):
                 not _skip and ch_partial and not self.is_single_partition_aggregator
             )
 
+            prepared_input_table = None
             if self.partition_by is not None and not _skip:
-                query, _continue = self._prepare_partition_query(
+                query, _continue, prepared_input_table = self._prepare_partition_query(
                     query,
                     hash_input,
                     temp_tables,
@@ -1312,11 +1315,21 @@ class UDFStep(Step, ABC):
             elif _continue:
                 assert ch_partial
                 output_table, input_table = self._continue_udf(
-                    ch_partial, hash_output, hash_input, query, job
+                    ch_partial,
+                    hash_output,
+                    hash_input,
+                    query,
+                    job,
+                    input_table=prepared_input_table,
                 )
             else:
                 output_table, input_table = self._run_from_scratch(
-                    partial_hash, hash_output, hash_input, query, job
+                    partial_hash,
+                    hash_output,
+                    hash_input,
+                    query,
+                    job,
+                    input_table=prepared_input_table,
                 )
 
         # Create result query from output table
@@ -1419,6 +1432,9 @@ class UDFStep(Step, ABC):
         query,
         job: "Job | None",
         checkpoints_enabled: bool = True,
+        *,
+        input_table: "Table | None" = None,
+        temp_tables: list[str] | None = None,
     ) -> tuple["Table", "Table"]:
         """Execute UDF from scratch. Returns (output_table, input_table)."""
         run_id = job.id if job else str(uuid4())  # unique ID for table naming
@@ -1443,7 +1459,10 @@ class UDFStep(Step, ABC):
                 partial_hash[:8],
             )
 
-        input_table = self.get_or_create_input_table(query, hash_input, job)
+        if input_table is None:
+            input_table = self.get_or_create_input_table(query, hash_input, job)
+            if not checkpoints_enabled and temp_tables is not None:
+                temp_tables.append(input_table.name)
 
         partial_table_name = Checkpoint.partial_output_table_name(run_id, partial_hash)
         parts_name = parts_table_name(partial_table_name)
@@ -1460,13 +1479,22 @@ class UDFStep(Step, ABC):
         else:
             input_query = self.get_input_query(input_table.name, query)
 
-        self.populate_udf_output_table(partial_output_table, input_query, parts=parts)
+        try:
+            self.populate_udf_output_table(
+                partial_output_table, input_query, parts=parts
+            )
+            output_table = self._promote_partial(
+                partial_output_table,
+                parts,
+                Checkpoint.output_table_name(run_id, hash_output),
+            )
+        except BaseException:
+            if not checkpoints_enabled:
+                self.warehouse.db.drop_table(partial_output_table, if_exists=True)
+            raise
 
-        output_table = self._promote_partial(
-            partial_output_table,
-            parts,
-            Checkpoint.output_table_name(run_id, hash_output),
-        )
+        if not checkpoints_enabled and temp_tables is not None:
+            temp_tables.append(output_table.name)
 
         if checkpoints_enabled and job:
             rows_input = self.warehouse.table_rows_count(input_table)
@@ -1486,7 +1514,14 @@ class UDFStep(Step, ABC):
         return output_table, input_table
 
     def _continue_udf(
-        self, checkpoint: Checkpoint, hash_output: str, hash_input: str, query, job: Job
+        self,
+        checkpoint: Checkpoint,
+        hash_output: str,
+        hash_input: str,
+        query,
+        job: Job,
+        *,
+        input_table: "Table | None" = None,
     ) -> tuple["Table", "Table"]:
         """
         Continue UDF from partial checkpoint. The checkpoint may be from the
@@ -1521,7 +1556,8 @@ class UDFStep(Step, ABC):
                 job.id, checkpoint.hash, partial=True
             )
 
-        input_table = self.get_or_create_input_table(query, hash_input, job)
+        if input_table is None:
+            input_table = self.get_or_create_input_table(query, hash_input, job)
 
         # Locate the source partial table using the checkpoint's job_id
         source_name = Checkpoint.partial_output_table_name(
@@ -1582,7 +1618,12 @@ class UDFStep(Step, ABC):
                 checkpoint,
             )
             return self._run_from_scratch(
-                checkpoint.hash, hash_output, hash_input, query, job
+                checkpoint.hash,
+                hash_output,
+                hash_input,
+                query,
+                job,
+                input_table=input_table,
             )
 
         if parts is not None:
