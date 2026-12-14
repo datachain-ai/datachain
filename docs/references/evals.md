@@ -40,7 +40,8 @@ Use `evals.compare()` to compare arms with bootstrap confidence intervals and
 significance tests (reporting `n_error`, `n_unscored`, `n_unpaired`, and
 `n_matched`), `evals.diff()` to inspect key-by-key regressions (`pairing`,
 `change`, `delta`), and `evals.validate()` to measure precision, recall, F1,
-and Cohen's kappa against ground-truth labels.
+and Cohen's kappa against ground-truth labels (reporting `n_abstain`,
+`n_error`, `n_missing_pred`, and `n_missing_gold`).
 
 ```python
 import datachain as dc

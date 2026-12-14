@@ -872,7 +872,7 @@ def analyze(file: dc.File, client) -> Analysis:
 
 **Deterministic checks and LLM judging (`dc.checks.*` vs `dc.evals.judge()` vs `dc.llm.*`):**
 
-Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(status, rules, details, error)` where `status` is `"pass"` / `"fail"` / `"error"`, `rules` holds unique fired rule IDs, and `details` is capped at 100 entries with no raw matched values), filter out non-passing rows, then run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"|"text"`, `retries=1`, `Windowed(agg="min"|"max")`, marks truncated inputs with `"[truncated]"` in `reason`, and fails fast on HTTP 400-404), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning), and `canary()` supports additive `include_defaults=True`, `strings=(...)`, and `from_metadata=False`.
+Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(status, rules, details, error)` where `status` is `"pass"` / `"fail"` / `"error"`, `rules` holds unique fired rule IDs, and `details` is capped at 100 entries with no raw matched values); in single-arm workflows you can filter out flagged rows before judging, while in multi-arm comparisons keep all rows (and compare checks as their own metric) to avoid survivorship bias. Run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"|"text"`, `retries=1`, `Windowed(agg="min"|"max")`, marks truncated inputs with `"[truncated]"` in `reason`, and fails fast on HTTP 400-404), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning), and `canary()` supports additive `include_defaults=True`, `strings=(...)`, and `from_metadata=False`.
 
 ```python
 checked = dc.read_values(
@@ -882,9 +882,12 @@ checked = dc.read_values(
     answer=["4", "5"],
     human_label=[True, False],
 ).map(leak=dc.checks.secrets("answer"))
+# Single-arm workflow: drop flagged rows before downstream steps:
+clean = checked.filter(dc.C("leak.status") == "pass")
+
+# Multi-arm eval: grade all rows without filtering by check outcome before compare():
 scored = (
-    checked.filter(dc.C("leak.status") == "pass")
-    .settings(llm="openai/gpt-4o-mini")
+    checked.settings(llm="openai/gpt-4o-mini")
     .map(
         grade=dc.evals.judge(
             "answer",
@@ -898,7 +901,8 @@ scored = (
 # Inspect errors/abstentions separately from failed verdicts:
 errors = scored.filter(dc.C("grade.status") == "error")
 
-# Compare arms (group, mean, delta, p_adj, n_error, ...), diff regressions (pairing, change, delta), or validate against labels:
+# Compare arms on both checks and judge verdicts (group, mean, delta, p_adj, n_error, ...):
+leak_summary = dc.evals.compare(scored, by="arm", metric="leak", baseline="v1", on="task")
 summary = dc.evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
 regs = (
     dc.evals.diff(

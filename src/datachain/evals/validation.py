@@ -63,6 +63,19 @@ def validate(
 ) -> DataChain:
     """Validate a judge, check, or classifier column against ground-truth labels.
 
+    For labeled rows (valid binary `gold`), every row is counted in exactly one
+    of `tp`, `fp`, `tn`, `fn`, `n_abstain`, `n_error`, or `n_missing_pred`
+    (where `n_missing_pred` counts labeled rows whose `pred` is missing or
+    non-finite without an explicit `"error"` or `"abstain"` status, such as
+    unmatched left-join rows). Rows without a valid binary `gold` label are
+    counted in `n_missing_gold`.
+
+    Both `pred` and `gold` must use the same polarity. For detectors like
+    `checks.secrets()` where `passed=False` means a leak, align a `has_secret`
+    label via `.mutate(is_clean=~C("has_secret"))` (then use `positive=False`
+    for leak-detection precision/recall), or pass `positive=False` directly
+    when both `pred` and `gold` encode the target as `False`/`0`.
+
     Args:
         chain: Input chain.
         pred: Predicted column (`Score`, `Check`, `bool`, `int`, or `float`
@@ -75,13 +88,14 @@ def validate(
         positive: Which binary class is treated as positive for both `pred`
             and `gold` (`True`, default, treats `True`/`1.0`/pass as positive;
             `False` treats `False`/`0.0`/fail as positive, e.g. measuring
-            precision and recall on failure detection).
+            precision and recall on failure or leak detection).
 
     Returns:
         DataChain: One row overall (or per `group`) with confusion counts
-        (`n`, `tp`, `fp`, `tn`, `fn`, `n_abstain`, `n_error`, `n_missing_gold`)
-        and metrics (`precision`, `recall`, `f1`, `accuracy`,
-        `balanced_accuracy`, `abstain_rate`, `cohen_kappa`).
+        (`n`, `tp`, `fp`, `tn`, `fn`, `n_abstain`, `n_error`,
+        `n_missing_pred`, `n_missing_gold`) and metrics (`precision`,
+        `recall`, `f1`, `accuracy`, `balanced_accuracy`, `abstain_rate`,
+        `cohen_kappa`).
 
     Example:
         ```py
@@ -134,6 +148,10 @@ def validate(
     has_g, has_p = gv.is_not(None), pv.is_not(None)
     is_err = sa.and_(sa.not_(has_p), pst == "error")
     is_abs = sa.and_(sa.not_(has_p), pst == "abstain")
+    is_missing_p = sa.and_(
+        sa.not_(has_p),
+        sa.or_(pst.is_(None), sa.and_(pst != "error", pst != "abstain")),
+    )
     bad_g = sa.and_(has_g, gv != 0.0, gv != 1.0)
     bad_p = sa.and_(has_p, pv != 0.0, pv != 1.0)
 
@@ -153,6 +171,7 @@ def validate(
             ("fn", sum_bool(sa.and_(has_g, has_p, gv == pos, pv == neg)), int),
             ("n_abstain", sum_bool(sa.and_(has_g, is_abs)), int),
             ("n_error", sum_bool(sa.and_(has_g, is_err)), int),
+            ("n_missing_pred", sum_bool(sa.and_(has_g, is_missing_p)), int),
             ("n_missing_gold", sum_bool(sa.not_(has_g)), int),
             (
                 "n_bad_g",
@@ -175,7 +194,7 @@ def validate(
     for row in counts.to_iter(*col_names):
         offset = 1 if by_col is not None else 0
         counts_vals: tuple[Any, ...] = row[offset:]
-        tp, fp, tn, fn, n_abs, n_err, n_mg, n_bg, n_bp = (
+        tp, fp, tn, fn, n_abs, n_err, n_mp, n_mg, n_bg, n_bp = (
             int(v or 0) for v in counts_vals
         )
         if n_bg > 0:
@@ -195,6 +214,7 @@ def validate(
             fn=fn,
             n_abstain=n_abs,
             n_error=n_err,
+            n_missing_pred=n_mp,
             n_missing_gold=n_mg,
             **_compute_metrics(tp, fp, tn, fn, n_abs, n_err),
         )
@@ -212,6 +232,7 @@ def validate(
         "fn": int,
         "n_abstain": int,
         "n_error": int,
+        "n_missing_pred": int,
         "n_missing_gold": int,
         "precision": float | None,
         "recall": float | None,

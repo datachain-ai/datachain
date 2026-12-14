@@ -104,8 +104,35 @@ def test_compare_unpaired_score_errors_and_abstains(test_session):
         errors="as_failure",
         resamples=0,
     )
-    assert rows_fail["v1"] == (3, pytest.approx(1.0 / 3.0), 0, 1)
+    assert rows_fail["v1"] == (3, pytest.approx(1.0 / 3.0), 1, 1)
     assert rows_fail["v2"] == (4, pytest.approx(0.75), 0, 0)
+
+    # A 100%-broken-judge arm still reports n_error=N under errors="as_failure"
+    broken = dc.read_values(
+        arm=["good", "good", "good", "broken", "broken", "broken"],
+        grade=[
+            Score(value=1.0, status="ok"),
+            Score(value=1.0, status="ok"),
+            Score(value=0.0, status="ok"),
+            Score(status="error", reason="api_down"),
+            Score(status="error", reason="api_down"),
+            Score(status="error", reason="api_down"),
+        ],
+        session=test_session,
+    )
+    rows_broken = _cmp(
+        broken,
+        "n",
+        "mean",
+        "n_error",
+        "n_unscored",
+        by="arm",
+        metric="grade",
+        errors="as_failure",
+        resamples=0,
+    )
+    assert rows_broken["good"] == (3, pytest.approx(2.0 / 3.0), 0, 0)
+    assert rows_broken["broken"] == (3, pytest.approx(0.0), 3, 0)
 
 
 def test_compare_paired_half_scored_shared_keys(test_session):
@@ -162,7 +189,8 @@ def test_compare_paired_half_scored_shared_keys(test_session):
         resamples=0,
     )
     # With errors="as_failure", t2 scores 0.0 and pairs with baseline (n_matched=2)
-    assert rows_fail["v2"] == (3, 0, 1, 2, 2, pytest.approx(-1.0))
+    # while still reporting n_error=1 so judge failures remain visible.
+    assert rows_fail["v2"] == (3, 1, 1, 2, 2, pytest.approx(-1.0))
 
 
 def test_compare_paired_binary_mcnemar_and_corrections(test_session):
@@ -800,7 +828,23 @@ def test_validate_overall_grouped_and_partial_check_error(test_session):
     )
     rec = evals.validate(chain, pred="pred", gold="gold").to_records()[0]
     assert (rec["n"], rec["tp"], rec["fp"], rec["tn"], rec["fn"]) == (4, 1, 1, 1, 1)
-    assert (rec["n_abstain"], rec["n_error"], rec["n_missing_gold"]) == (1, 1, 1)
+    assert (
+        rec["n_abstain"],
+        rec["n_error"],
+        rec["n_missing_pred"],
+        rec["n_missing_gold"],
+    ) == (1, 1, 0, 1)
+    assert (
+        rec["tp"]
+        + rec["fp"]
+        + rec["tn"]
+        + rec["fn"]
+        + rec["n_abstain"]
+        + rec["n_error"]
+        + rec["n_missing_pred"]
+        + rec["n_missing_gold"]
+        == 7
+    )
     assert rec["precision"] == pytest.approx(0.5)
     assert rec["recall"] == pytest.approx(0.5)
     assert rec["f1"] == pytest.approx(0.5)
@@ -810,12 +854,21 @@ def test_validate_overall_grouped_and_partial_check_error(test_session):
     assert rec["cohen_kappa"] == pytest.approx(0.0)
 
     grouped = evals.validate(chain, pred="pred", gold="gold", by="split").to_list(
-        "group", "n", "tp", "fp", "tn", "fn", "n_abstain", "n_error", "n_missing_gold"
+        "group",
+        "n",
+        "tp",
+        "fp",
+        "tn",
+        "fn",
+        "n_abstain",
+        "n_error",
+        "n_missing_pred",
+        "n_missing_gold",
     )
     assert grouped == [
-        ("test", 1, 0, 0, 0, 1, 0, 1, 0),
-        ("val", 3, 1, 1, 1, 0, 1, 0, 0),
-        (None, 0, 0, 0, 0, 0, 0, 0, 1),
+        ("test", 1, 0, 0, 0, 1, 0, 1, 0, 0),
+        ("val", 3, 1, 1, 1, 0, 1, 0, 0, 0),
+        (None, 0, 0, 0, 0, 0, 0, 0, 0, 1),
     ]
 
     # Confirmed Check failure + partial read error counts as tp under positive=False
@@ -894,20 +947,65 @@ def test_validate_positive_false_uniform_polarity_and_null_preds(test_session):
         "tp", "fp", "tn", "fn"
     ) == [(1, 0, 1, 0)]
 
-    # Plain nullable/non-finite pred has status=None and does NOT count as n_abstain
+    # Plain nullable/non-finite pred has status=None and counts in n_missing_pred
     c_null_bool = dc.read_values(
         pred=[True, False, None], gold=[True, False, True], session=test_session
     )
     assert evals.validate(c_null_bool, pred="pred", gold="gold").to_list(
-        "n", "tp", "tn", "n_abstain", "n_error", "abstain_rate"
-    ) == [(2, 1, 1, 0, 0, 0.0)]
+        "n",
+        "tp",
+        "tn",
+        "n_abstain",
+        "n_error",
+        "n_missing_pred",
+        "n_missing_gold",
+        "abstain_rate",
+    ) == [(2, 1, 1, 0, 0, 1, 0, 0.0)]
 
     c_null_float = dc.read_values(
         pred=[0.9, float("nan"), None], gold=[True, False, True], session=test_session
     )
     assert evals.validate(
         c_null_float, pred="pred", gold="gold", threshold=0.5
-    ).to_list("n", "tp", "n_abstain", "n_error", "abstain_rate") == [(1, 1, 0, 0, 0.0)]
+    ).to_list(
+        "n",
+        "tp",
+        "n_abstain",
+        "n_error",
+        "n_missing_pred",
+        "n_missing_gold",
+        "abstain_rate",
+    ) == [(1, 1, 0, 0, 2, 0, 0.0)]
+
+    # 3 labeled rows where 2 have Optional[Score] = None (e.g. after a left-join)
+    labeled = dc.read_values(
+        row_id=[1, 2, 3],
+        gold=[True, False, True],
+        session=test_session,
+    )
+    partial_scores = dc.read_values(
+        row_id=[1],
+        pred=[Score(value=1.0, status="ok")],
+        session=test_session,
+    )
+    joined_opt = labeled.merge(partial_scores, on="row_id")
+    opt_rec = evals.validate(joined_opt, pred="pred", gold="gold").to_records()[0]
+    assert opt_rec["n"] == 1
+    assert opt_rec["accuracy"] == pytest.approx(1.0)
+    assert opt_rec["n_missing_pred"] == 2
+    assert opt_rec["n_error"] == 0
+    assert opt_rec["n_abstain"] == 0
+    assert opt_rec["n_missing_gold"] == 0
+    assert (
+        opt_rec["tp"]
+        + opt_rec["fp"]
+        + opt_rec["tn"]
+        + opt_rec["fn"]
+        + opt_rec["n_abstain"]
+        + opt_rec["n_error"]
+        + opt_rec["n_missing_pred"]
+        == 3
+    )
 
 
 def test_validate_column_name_alias_isolation(test_session):

@@ -161,11 +161,11 @@ def _collect_arms(
                     "deduplicate or aggregate upstream (e.g. with .group_by())"
                 )
             bucket["by_key"][key] = val
+        if st == "error":
+            bucket["n_error"] += 1
         if val is not None:
             bucket["vals"].append(float(val))
-        elif st == "error":
-            bucket["n_error"] += 1
-        else:
+        elif st != "error":
             bucket["n_unscored"] += 1
     return buckets
 
@@ -257,9 +257,16 @@ def compare(
     When `on=` is given, requires at most one row per `(arm, on)` key
     (deduplicate or aggregate upstream if there are multiple attempts per key),
     and excludes rows with null/empty/NaN keys from `n`/`mean` (counting them
-    in `n_unpaired`, along with unmatched and half-scored shared keys).
-    Confidence intervals are unadjusted marginal intervals; `p_adj` applies
-    multiple-testing correction across non-baseline arms.
+    in `n_unpaired`, along with unmatched and half-scored shared keys). Each
+    arm's `mean`, `ci_low`, and `ci_high` are computed over all scored rows in
+    that arm, while `delta`, `delta_ci_*`, and `p_value` are computed over
+    matched keys (`n_matched`) scored in both arms.
+
+    `n_error` always counts rows with `status == "error"` regardless of the
+    `errors=` policy; under `errors="as_failure"`, error rows are scored as
+    `0.0` and counted in both `n` and `n_error`. Confidence intervals are
+    unadjusted marginal intervals; `p_adj` applies multiple-testing correction
+    across non-baseline arms.
 
     Args:
         chain: Input chain.
@@ -268,7 +275,8 @@ def compare(
         baseline: Reference arm for `delta`, `delta_ci_*`, `p_value`, and `p_adj`.
         on: Scalar pairing key column(s). Omit for unpaired comparison; pass
             key(s) for paired comparison on matching items.
-        errors: `"exclude"` (default) or `"as_failure"` (score errors as `0.0`).
+        errors: `"exclude"` (default) or `"as_failure"` (score errors as `0.0`;
+            error rows are still counted in `n_error` as well as `n`).
         threshold: Cutoff (`value >= threshold` -> `1.0`) for continuous metrics.
         ci: Confidence interval level in `(0, 1)` (default `0.95`).
         correction: Multiple-testing adjustment: `"holm"`, `"bonferroni"`, or
