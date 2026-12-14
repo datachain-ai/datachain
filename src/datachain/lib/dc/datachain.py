@@ -825,8 +825,6 @@ class DataChain:
                 file=sys.stderr,
             )
 
-        # Schema preparation
-        schema = self.signals_schema.clone_without_sys_signals().serialize()
         params_hash = delta_params_hash(self._query.delta_sources())
 
         # Handle retry and delta functionality
@@ -838,7 +836,6 @@ class DataChain:
                 name=name,
                 version=version,
                 project=project,
-                schema=schema,
                 description=description,
                 attrs=attrs,
                 update_version=update_version,
@@ -852,6 +849,7 @@ class DataChain:
 
         if not result:
             # calculate chain if we already don't have result from checkpoint or delta
+            schema = self.signals_schema.clone_without_sys_signals().serialize()
             result = self._evolve(
                 query=self._query.save(
                     name=name,
@@ -1095,7 +1093,6 @@ class DataChain:
         name: str,
         version: str | None,
         project: Project,
-        schema: dict,
         description: str | None,
         attrs: list[str] | None,
         update_version: str | None,

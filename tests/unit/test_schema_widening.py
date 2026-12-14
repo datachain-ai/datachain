@@ -668,17 +668,31 @@ def test_deserialize_preserves_user_class_across_legacy_type_formats(
     opt_holder = _m(
         "LegacyOptPetHolder",
         pet=(LegacyDog | None, None),
+        tags=(list[int] | None, None),
         choice=(int | str | None, None),
     )
+    pet_saved = SignalSchema({"h": opt_holder}).serialize()
+    pet_saved["_custom_types"][ModelStore.get_name(opt_holder)]["fields"]["pet"] = (
+        ModelStore.get_name(LegacyDog)
+    )
+    assert SignalSchema.deserialize(pet_saved).values["h"] is not opt_holder
+
     for field_name, legacy_val in (
-        ("pet", ModelStore.get_name(LegacyDog)),
+        ("tags", "List[int]"),
         ("choice", "Union[int, str]"),
     ):
         opt_saved = SignalSchema({"h": opt_holder}).serialize()
         opt_saved["_custom_types"][ModelStore.get_name(opt_holder)]["fields"][
             field_name
         ] = legacy_val
-        assert SignalSchema.deserialize(opt_saved).values["h"] is not opt_holder
+        assert SignalSchema.deserialize(opt_saved).values["h"] is opt_holder
+
+    req_choice = _m("LegacyReqChoice", choice=(int | str | None, ...))
+    req_saved = SignalSchema({"h": req_choice}).serialize()
+    req_saved["_custom_types"][ModelStore.get_name(req_choice)]["fields"]["choice"] = (
+        "Union[int, str]"
+    )
+    assert SignalSchema.deserialize(req_saved).values["h"] is not req_choice
 
     conflict_a = _m("LegacyConflict", note=(str, ...))
     conflict_b = _m("LegacyConflict", note=(str | None, None))
@@ -1309,3 +1323,234 @@ def test_delta_save_nullable_arrays_modelstore_and_legacy_empty_tag(
     assert (
         et_rows[0][1].x == "ok" and et_rows[1][1] is None and et_rows[2][1].note == "n"
     )
+
+
+def test_nested_array_nullability_and_uint64_preservation(
+    test_session, fresh_model_store
+):
+    import sqlalchemy as sa
+
+    from datachain.sql.types import Int64, SQLType, UInt64
+
+    # 1. 2D nested Array nullability preserved in both orders & persisted DDL.
+    c_2d_int = dc.read_values(
+        xs=[[[1, 2]]], output={"xs": list[list[int]]}, session=test_session
+    )
+    c_2d_opt = dc.read_values(
+        xs=[[[None, 3]]], output={"xs": list[list[int | None]]}, session=test_session
+    )
+    for idx, merged in enumerate((c_2d_int.union(c_2d_opt), c_2d_opt.union(c_2d_int))):
+        ds_name = _uid(f"nested_arr_{idx}")
+        merged.save(ds_name)
+        ds_rec = test_session.catalog.get_dataset(ds_name, versions=None)
+        ver = ds_rec.get_version(ds_rec.latest_version)
+        arr_t = ver.schema["xs"]
+        assert arr_t.item_type.item_type.dc_nullable is True
+        assert sorted(
+            dc.read_dataset(ds_name, session=test_session).to_values("xs"),
+            key=str,
+        ) == sorted([[[1, 2]], [[None, 3]]], key=str)
+
+    # 2. UInt64 physical SQL type preserved regardless of which side is missing it.
+    u_ds = _uid("uint64_src")
+    wh = test_session.catalog.warehouse
+    cols = [sa.Column("id", Int64), sa.Column("u", SQLType.as_nullable(UInt64))]
+    tbl_name = wh.temp_table_name()
+    tbl = wh.create_dataset_rows_table(tbl_name, columns=cols)
+    wh.db.execute(tbl.insert().values(id=1, u=42))
+    ds_u = test_session.catalog.create_dataset(
+        u_ds,
+        test_session.catalog.metastore.default_project,
+        feature_schema=SignalSchema({"id": int, "u": int | None}).serialize(),
+        columns=cols,
+    )
+    ver_u = ds_u.versions[0].version
+    wh.rename_table(tbl, wh.dataset_table_name(ds_u, ver_u))
+    from datachain.dataset import DatasetStatus
+
+    test_session.catalog.metastore.update_dataset_status(
+        ds_u, DatasetStatus.COMPLETE, version=ver_u
+    )
+
+    c_with_u = dc.read_dataset(u_ds, session=test_session)
+    c_no_u = dc.read_values(id=[2], output={"id": int}, session=test_session)
+    for idx, merged_u in enumerate((c_no_u.union(c_with_u), c_with_u.union(c_no_u))):
+        out_name = _uid(f"uint64_out_{idx}")
+        merged_u.save(out_name)
+        out_rec = test_session.catalog.get_dataset(out_name, versions=None)
+        u_col_type = out_rec.get_version(out_rec.latest_version).schema["u"]
+        assert isinstance(u_col_type, UInt64)
+        assert u_col_type.dc_nullable is True
+        assert merged_u.order_by("id").to_list("id", "u") == [(1, 42), (2, None)]
+
+
+def test_type_tag_sql_no_cyclic_alias_and_same_name_empty_tag(
+    test_session, fresh_model_store
+):
+    import sqlalchemy as sa
+
+    # Same-name optional model evolution normalizes legacy "" _type_tag to NULL
+    # so filter(isnone("m")) works, and qualifies the input column in SQLMutate
+    # to avoid ClickHouse CYCLIC_ALIASES.
+    m_v1 = _m("SameNameTag", x=(str, ...))
+    ds_name = _uid("same_name_tag")
+    dc.read_values(
+        id=[1, 2],
+        m=[m_v1(x="ok"), m_v1(x="")],
+        output={"id": int, "m": m_v1 | None},
+        session=test_session,
+    ).save(ds_name)
+    wh = test_session.catalog.warehouse
+    ds_rec = test_session.catalog.get_dataset(ds_name, versions=None)
+    tbl = wh.get_table(wh.dataset_table_name(ds_rec, ds_rec.latest_version))
+    wh.db.execute(sa.update(tbl).where(tbl.c.id == 2).values(m___type_tag=""))
+
+    m_v2 = _m("SameNameTag", x=(str, ...), note=(str | None, None))
+    c_old = dc.read_dataset(ds_name, session=test_session)
+    c_new = dc.read_values(
+        id=[3],
+        m=[m_v2(x="hi", note="n")],
+        output={"id": int, "m": m_v2 | None},
+        session=test_session,
+    )
+    merged = c_old.union(c_new)
+
+    # Verify compiled SQL qualifies m___type_tag inside CASE WHEN (no cyclic alias).
+    compiled = str(merged._query.apply_steps().select())
+    assert "CASE WHEN (" in compiled
+    assert ".m___type_tag IS NOT NULL" in compiled
+    assert "CASE WHEN (m___type_tag IS NOT NULL" not in compiled
+
+    assert merged.filter(dc.func.isnone("m")).to_values("id") == [2]
+    rows = merged.order_by("id").to_list("id", "m")
+    assert rows[0][1].x == "ok" and rows[1][1] is None and rows[2][1].note == "n"
+
+
+def test_file_imagefile_symmetry_partial_override_and_no_store_mutation(
+    test_session, fresh_model_store
+):
+    # 1. File U ImageFile and ImageFile U File both resolve to File.
+    c_file = _row(test_session, 1, "f", File(path="a.txt"), File)
+    c_img = _row(test_session, 2, "f", ImageFile(path="b.png"), ImageFile)
+    for merged in (c_file.union(c_img), c_img.union(c_file)):
+        assert merged.schema["f"] is File
+        rows = merged.order_by("id").to_list("id", "f")
+        assert [type(r[1]) for r in rows] == [File, File]
+
+    # 2. FilePartial overriding an added File field is rejected vs File / FilePartial.
+    class OverrideDelFile(File):
+        is_deleted: bool = False  # type: ignore[assignment]
+
+    c_ov_partial = _row(
+        test_session,
+        1,
+        "f",
+        OverrideDelFile(path="a.txt", is_deleted=True),
+        OverrideDelFile,
+    ).select_except("f.md5")
+    c_file_partial = _row(test_session, 2, "f", File(path="b.txt"), File).select_except(
+        "f.md5"
+    )
+    c_file_full = _row(test_session, 3, "f", File(path="c.txt"), File)
+    for other in (c_file_partial, c_file_full):
+        with pytest.raises(UnionSchemaMismatchError):
+            c_ov_partial.union(other)
+        with pytest.raises(UnionSchemaMismatchError):
+            other.union(c_ov_partial)
+
+    # 3. Failed union() validation must not mutate an empty ModelStore.
+    c_part = _row(test_session, 1, "f", File(path="a.txt"), File).select_except("f.md5")
+    c_bad = dc.read_values(
+        id=[2],
+        f=[File(path="b.txt")],
+        req=[1],
+        output={"id": int, "f": File, "req": int},
+        session=test_session,
+    )
+    ModelStore.store.clear()
+    with pytest.raises(UnionSchemaMismatchError):
+        c_part.union(c_bad)
+    assert ModelStore.store == {}
+
+
+def test_annotated_and_sequence_mapping_widening(test_session, fresh_model_store):
+    from typing import Annotated
+
+    # Annotated metadata is transparent in _same_type and union().
+    assert _same_type(Annotated[int, "doc"], int)
+    assert _same_type(list[Annotated[int, "doc"]], list[int])
+    m_ann = _m("AnnList", xs=(list[Annotated[int, "doc"]], ...))
+    m_plain = _m("AnnList", xs=(list[int], ...))
+    merged_ann = _row(test_session, 1, "m", m_ann(xs=[1, 2]), m_ann).union(
+        _row(test_session, 2, "m", m_plain(xs=[3, 4]), m_plain)
+    )
+    assert merged_ann.order_by("id").to_list("id", "m.xs") == [
+        (1, [1, 2]),
+        (2, [3, 4]),
+    ]
+
+    # Sequence / Mapping are rejected for widening (cannot serialize element types).
+    m_seq_a = _m("SeqA", xs=(Sequence[int], ...))
+    m_seq_b = _m("SeqB", xs=(Sequence[int | None], ...))
+    with pytest.raises(UnionSchemaMismatchError):
+        _row(test_session, 1, "m", m_seq_a(xs=[1]), m_seq_a).union(
+            _row(test_session, 2, "m", m_seq_b(xs=[None]), m_seq_b)
+        )
+    m_map_a = _m("MapA", kv=(Mapping[str, int], ...))
+    m_map_b = _m("MapB", kv=(Mapping[str, int | None], ...))
+    with pytest.raises(UnionSchemaMismatchError):
+        _row(test_session, 1, "m", m_map_a(kv={"a": 1}), m_map_a).union(
+            _row(test_session, 2, "m", m_map_b(kv={"a": None}), m_map_b)
+        )
+
+
+def test_builtin_with_extra_or_modified_field_not_silently_dropped(fresh_model_store):
+    # Top-level builtin with an extra rogue field or modified field type
+    # must reconstruct a synthetic model instead of returning File.
+    saved = SignalSchema({"file": File}).serialize()
+    rogue = copy.deepcopy(saved)
+    rogue["_custom_types"]["File@v1"]["fields"]["rogue"] = "str"
+    restored_rogue = SignalSchema.deserialize(rogue).values["file"]
+    assert restored_rogue is not File
+    assert "rogue" in restored_rogue.model_fields
+
+    modified = copy.deepcopy(saved)
+    modified["_custom_types"]["File@v1"]["fields"]["size"] = "str"
+    restored_mod = SignalSchema.deserialize(modified).values["file"]
+    assert restored_mod is not File
+    assert restored_mod.model_fields["size"].annotation is str
+
+    # Nested builtin inside a user model must also not drop extra rogue fields.
+    wrap = _m("FileWrapRogue", f=(File, ...))
+    wrap_saved = SignalSchema({"w": wrap}).serialize()
+    wrap_saved["_custom_types"]["File@v1"]["fields"]["rogue"] = "str"
+    restored_wrap = SignalSchema.deserialize(wrap_saved).values["w"]
+    assert restored_wrap is not wrap
+    assert "rogue" in restored_wrap.model_fields["f"].annotation.model_fields
+
+
+def test_delta_safe_union_preserves_nested_list_mismatch_with_dropped_optional(
+    test_session, fresh_model_store
+):
+    from datachain.delta import _safe_union
+
+    item_v1 = _m("DeltaListItem", a=(int, ...))
+    item_v2 = _m("DeltaListItem", a=(int, ...), req=(str, ...))
+    left = dc.read_values(
+        id=[1],
+        note=["hi"],
+        items=[[item_v1(a=1)]],
+        output={"id": int, "note": str | None, "items": list[item_v1]},
+        session=test_session,
+    )
+    right = dc.read_values(
+        id=[2],
+        items=[[item_v2(a=2, req="x")]],
+        output={"id": int, "items": list[item_v2]},
+        session=test_session,
+    )
+    with pytest.raises(SchemaDriftError) as excinfo:
+        _safe_union(left, right, context="merging the delta output")
+    msg = str(excinfo.value)
+    assert "note" in msg
+    assert "items.req" in msg

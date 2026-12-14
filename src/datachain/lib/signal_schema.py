@@ -84,9 +84,9 @@ from datachain.lib.file import File
 from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
 from datachain.lib.signal_schema_compat import (
     get_or_create_synthetic_model,
-    is_real_builtin_model,
     matches_stored,
     resolve_base_model,
+    resolve_file_origin,
 )
 from datachain.lib.utils import (
     DataChainColumnError,
@@ -343,22 +343,8 @@ class AddedFileColumn(NamedTuple):
 def _is_file_owner(owner: Any, field: str | None = None) -> bool:
     """Whether ``owner`` is ``File``, a ``File`` subclass, or a partial of one
     that did not override ``field``."""
-    if not isinstance(owner, type):
-        return False
-    if issubclass(owner, File):
-        return field is None or owner._inherits_added_field(field)
-    if getattr(owner, "_partial_fingerprint", None) is None:
-        return False
-    base_name = getattr(owner, "_modelstore_base_name", owner.__name__)
-    orig_name, sep, _ = base_name.partition("Partial_")
-    if not sep or not orig_name:
-        return False
-    orig = ModelStore.get(orig_name)
-    return (
-        orig is not None
-        and issubclass(orig, File)
-        and (field is None or orig._inherits_added_field(field))
-    )
+    orig = resolve_file_origin(owner)
+    return orig is not None and (field is None or orig._inherits_added_field(field))
 
 
 def _rebuild_unary(node: UnaryExpression, element: Any) -> Any:
@@ -722,13 +708,7 @@ class SignalSchema:
                         <= existing.model_fields.keys()
                     )
                 )
-                and (
-                    (
-                        not ct.excluded_added_fields
-                        and is_real_builtin_model(existing, model_name)
-                    )
-                    or matches_stored(existing, ct, custom_types)
-                )
+                and matches_stored(existing, ct, custom_types)
             ):
                 return existing
 

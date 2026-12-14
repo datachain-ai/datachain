@@ -1,6 +1,5 @@
 import types
 from collections import Counter
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -21,21 +20,25 @@ from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import (
     TYPE_TAG_FIELD,
     arm_selector,
-    is_mapping_annotation,
-    is_sequence_annotation,
     union_layout,
     unwrap_optional,
 )
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema, SignalSchemaError
+from datachain.lib.signal_schema_compat import (
+    _inherited_added_file_fields,
+    resolve_file_origin,
+)
 from datachain.lib.utils import DataChainColumnError
 from datachain.query.dataset import (
+    SQLMutate,
+    SQLUnion,
     UnionSchemaMismatchError,
     _added_file_column_expr,
     _key_present,
 )
-from datachain.query.schema import DEFAULT_DELIMITER, Column
+from datachain.query.schema import DEFAULT_DELIMITER, C, Column
 from datachain.sql.types import Array, SQLType
 
 if TYPE_CHECKING:
@@ -53,14 +56,34 @@ class _Side:
     add: dict[str, Any] = field(default_factory=dict)
 
 
-def _inherited_added(model: "type[BaseModel]") -> set[str]:
-    if not issubclass(model, File):
-        return set()
-    return {
-        f
-        for f in File._ADDED_COLUMNS
-        if f in model.model_fields and model._inherits_added_field(f)
-    }
+def _to_sql_type(t: Any) -> SQLType | None:
+    if isinstance(t, SQLType):
+        return t
+    if isinstance(t, type) and issubclass(t, SQLType):
+        return t()
+    return None
+
+
+def _query_sql_types(query: Any) -> dict[str, SQLType]:
+    """Collect known physical SQL column types along a query without executing it."""
+    cols: dict[str, SQLType] = {}
+    if (step := query.starting_step) is not None:
+        version = step.dataset.get_version(step.dataset_version)
+        for k, v in (version.schema or {}).items():
+            if (st := _to_sql_type(v)) is not None:
+                cols[k] = st
+    for step in query.steps:
+        if isinstance(step, SQLUnion):
+            cols = _query_sql_types(step.query1)
+        elif isinstance(step, SQLMutate):
+            for arg in step.args:
+                if (st := _to_sql_type(arg.type)) is not None:
+                    cols[arg.name] = st
+                elif isinstance(arg.element, C) and arg.element.name in cols:
+                    cols[arg.name] = cols[arg.element.name]
+                else:
+                    cols.pop(arg.name, None)
+    return cols
 
 
 def _same_origin_type(
@@ -93,12 +116,12 @@ def _same_origin_type(
 
 def _same_type(t1: Any, t2: Any, _seen: set[tuple[int, int]] | None = None) -> bool:
     """Compare two annotations structurally across containers, unions, and models."""
-    if t1 == t2:
-        return True
     while get_origin(t1) is Annotated:
         t1 = get_args(t1)[0]
     while get_origin(t2) is Annotated:
         t2 = get_args(t2)[0]
+    if t1 == t2:
+        return True
     o1, o2 = get_origin(t1), get_origin(t2)
     if o1 is not None or o2 is not None:
         return _same_origin_type(t1, t2, o1, o2, _seen)
@@ -118,7 +141,7 @@ def _same_type(t1: Any, t2: Any, _seen: set[tuple[int, int]] | None = None) -> b
             == set(getattr(m2, "_hidden_fields", ()))
             and set(getattr(m1, "_excluded_file_fields", ()))
             == set(getattr(m2, "_excluded_file_fields", ()))
-            and _inherited_added(m1) == _inherited_added(m2)
+            and _inherited_added_file_fields(m1) == _inherited_added_file_fields(m2)
             and all(
                 _same_type(
                     m1.model_fields[k].annotation,
@@ -148,6 +171,7 @@ class _UnionSchemaWidener:
         self.dialect = dialect
         self._schemas: tuple[SignalSchema, SignalSchema] | None = None
         self._db_cols: tuple[set[str], set[str]] = (set(), set())
+        self._sql_types: tuple[dict[str, SQLType], dict[str, SQLType]] = ({}, {})
 
     # ── Phase 1: Pure target-schema selection ────────────────────────────────
 
@@ -199,20 +223,13 @@ class _UnionSchemaWidener:
                 in_collection=in_collection,
             )
         origin = get_origin(src_inner)
-        if (
-            origin is not None
-            and origin is get_origin(dst_inner)
-            and origin in (list, dict, Sequence, Mapping)
-        ):
+        if origin is get_origin(dst_inner) and origin in (list, dict):
             src_args, dst_args = get_args(src_inner), get_args(dst_inner)
             pair: tuple[Any, Any] | None = None
-            if (
-                is_sequence_annotation(src_inner)
-                and len(src_args) == len(dst_args) == 1
-            ):
+            if origin is list and len(src_args) == len(dst_args) == 1:
                 pair = (src_args[0], dst_args[0])
             elif (
-                is_mapping_annotation(src_inner)
+                origin is dict
                 and len(src_args) == len(dst_args) == 2
                 and _same_type(src_args[0], dst_args[0])
             ):
@@ -247,13 +264,15 @@ class _UnionSchemaWidener:
             )
         ):
             return False
+        src_file = resolve_file_origin(src_model)
+        dst_file = resolve_file_origin(dst_model)
         if (
-            issubclass(src_model, File)
-            and issubclass(dst_model, File)
+            src_file is not None
+            and dst_file is not None
             and any(
                 f in src_fields
-                and src_model._inherits_added_field(f)
-                != dst_model._inherits_added_field(f)
+                and src_file._inherits_added_field(f)
+                != dst_file._inherits_added_field(f)
                 for f in File._ADDED_COLUMNS
             )
         ):
@@ -309,41 +328,55 @@ class _UnionSchemaWidener:
 
             col_path = (*path, name)
             if ModelStore.is_pydantic(l_inner) and ModelStore.is_pydantic(r_inner):
-                if self._can_widen_model_to(
+                r_to_l = self._can_widen_model_to(
                     r_inner,
                     l_inner,
                     src_side=1,
                     path=col_path,
                     in_collection=in_collection,
-                ):
-                    return (l_inner | None) if (l_opt or r_opt) else l_inner
-                if self._can_widen_model_to(
+                )
+                l_to_r = self._can_widen_model_to(
                     l_inner,
                     r_inner,
                     src_side=0,
                     path=col_path,
                     in_collection=in_collection,
-                ):
-                    return (r_inner | None) if (l_opt or r_opt) else r_inner
+                )
+                chosen: Any = None
+                if r_to_l and l_to_r:
+                    if issubclass(l_inner, r_inner):
+                        chosen = r_inner
+                    elif issubclass(r_inner, l_inner):
+                        chosen = l_inner
+                    else:
+                        chosen = min(
+                            (l_inner, r_inner),
+                            key=lambda m: (
+                                bool(vars(m).get("_is_synthetic", False)),
+                                ModelStore.get_name(m),
+                            ),
+                        )
+                elif r_to_l:
+                    chosen = l_inner
+                elif l_to_r:
+                    chosen = r_inner
+                if chosen is not None:
+                    return (chosen | None) if (l_opt or r_opt) else chosen
                 self._raise_model_mismatch(
                     col_path, l_inner, r_inner, in_collection=in_collection
                 )
 
             origin = get_origin(l_inner)
-            if (
-                origin is not None
-                and origin is get_origin(r_inner)
-                and origin in (list, dict, Sequence, Mapping)
-            ):
+            if origin is get_origin(r_inner) and origin in (list, dict):
                 l_args, r_args = get_args(l_inner), get_args(r_inner)
-                if is_sequence_annotation(l_inner) and len(l_args) == len(r_args) == 1:
+                if origin is list and len(l_args) == len(r_args) == 1:
                     w_elem = self._pick_target_type(
                         path, name, l_args[0], r_args[0], in_collection=True
                     )
                     merged: Any = origin[w_elem]
                     return (merged | None) if (l_opt or r_opt) else merged
                 if (
-                    is_mapping_annotation(l_inner)
+                    origin is dict
                     and len(l_args) == len(r_args) == 2
                     and _same_type(l_args[0], r_args[0])
                 ):
@@ -440,6 +473,18 @@ class _UnionSchemaWidener:
         db_prefix = f"{DEFAULT_DELIMITER.join(path)}{DEFAULT_DELIMITER}" if path else ""
         return [(f"{db_prefix}{c.name}", c) for c in cols]
 
+    def _resolved_col_type(self, side_idx: int, db_name: str, default_type: Any) -> Any:
+        if isinstance(default_type, Array):
+            return default_type
+        phys = self._sql_types[side_idx].get(db_name) or self._sql_types[
+            1 - side_idx
+        ].get(db_name)
+        if phys is None or isinstance(phys, Array):
+            return default_type
+        if getattr(default_type, "dc_nullable", False):
+            return SQLType.as_nullable(phys)
+        return phys
+
     def _project_missing(
         self, side: _Side, side_idx: int, path: tuple[str, ...], name: str, typ: Any
     ) -> None:
@@ -450,7 +495,8 @@ class _UnionSchemaWidener:
             side.add[db_name] = _added_file_column_expr(name, presence)
             return
         for db_name, col in self._leaf_cols(path, name, typ, include_sentinels=True):
-            side.add[db_name] = self._typed_null_expr(col)
+            col_type = self._resolved_col_type(side_idx, db_name, col.type)
+            side.add[db_name] = self._typed_null_expr(Column(db_name, col_type))
 
     def _project_type(
         self,
@@ -500,26 +546,26 @@ class _UnionSchemaWidener:
                 if (
                     isinstance(dst_col.type, Array)
                     and isinstance(src_col.type, Array)
-                    and getattr(src_col.type.item_type, "dc_nullable", False)
-                    != getattr(dst_col.type.item_type, "dc_nullable", False)
+                    and src_col.type.to_dict() != dst_col.type.to_dict()
                 ):
-                    ref = Column(db_name)
-                    ref.type = dst_col.type
-                    side.add[db_name] = ref
+                    side.add[db_name] = sqlalchemy.type_coerce(
+                        Column(db_name), dst_col.type
+                    )
 
         if dst_opt and not src_opt:
             for db_name, col in self._leaf_cols(
                 path, name, dst_type, include_sentinels=False
             ):
+                col_type = self._resolved_col_type(side_idx, db_name, col.type)
                 if db_name in side.add:
-                    if isinstance(col.type, SQLType) and col.type.dc_nullable:
+                    if isinstance(col_type, SQLType) and col_type.dc_nullable:
                         side.add[db_name] = sqlalchemy.type_coerce(
-                            side.add[db_name], col.type
+                            side.add[db_name], col_type
                         )
                 else:
-                    ref = Column(db_name)
-                    ref.type = col.type
-                    side.add[db_name] = ref
+                    side.add[db_name] = sqlalchemy.type_coerce(
+                        Column(db_name), col_type
+                    )
             if ModelStore.is_pydantic(dst_inner):
                 tag_lit = literal(arm_selector(dst_inner))
                 tag: Any = (
@@ -533,12 +579,7 @@ class _UnionSchemaWidener:
                 tag.type = SQLType.as_nullable(python_to_sql(str))
                 tag_name = DEFAULT_DELIMITER.join((*path, name, TYPE_TAG_FIELD))
                 side.add[tag_name] = tag
-        elif (
-            dst_opt
-            and src_opt
-            and ModelStore.is_pydantic(dst_inner)
-            and arm_selector(src_inner) != arm_selector(dst_inner)
-        ):
+        elif dst_opt and src_opt and ModelStore.is_pydantic(dst_inner):
             tag_name = DEFAULT_DELIMITER.join((*path, name, TYPE_TAG_FIELD))
             tag_expr: Any = sqlalchemy.case(
                 (
@@ -616,17 +657,21 @@ class _UnionSchemaWidener:
             set(cast("list[str]", l_schema.db_signals())),
             set(cast("list[str]", r_schema.db_signals())),
         )
+        self._sql_types = (
+            _query_sql_types(left._query),
+            _query_sql_types(right._query),
+        )
         l_map = {k: v for k, v in lvals.items() if k != "sys"}
         r_map = {k: v for k, v in rvals.items() if k != "sys"}
 
-        missing_r = {
+        only_left = {
             k for k, v in l_map.items() if k not in r_map and not unwrap_optional(v)[1]
         }
-        missing_l = {
+        only_right = {
             k for k, v in r_map.items() if k not in l_map and not unwrap_optional(v)[1]
         }
-        if missing_r or missing_l:
-            raise UnionSchemaMismatchError.from_column_sets(missing_r, missing_l)
+        if only_left or only_right:
+            raise UnionSchemaMismatchError.from_column_sets(only_left, only_right)
 
         widened: dict[str, Any] = {}
         for name in dict.fromkeys([*l_map, *r_map]):

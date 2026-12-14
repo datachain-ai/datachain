@@ -133,9 +133,7 @@ def _safe_union(
             right.signals_schema,
         )
         if has_drift:
-            if "Incompatible " in str(exc) or isinstance(exc, DataChainColumnError):
-                raise SchemaDriftError(f"{message[:-1]}; {exc}.") from exc
-            raise SchemaDriftError(message) from exc
+            raise SchemaDriftError(f"{message[:-1]}; {exc}.") from exc
         raise SchemaDriftError(
             f"Delta update failed: schema drift detected while {context}: {exc}."
         ) from exc

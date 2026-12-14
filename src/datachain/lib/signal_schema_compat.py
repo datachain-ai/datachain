@@ -1,8 +1,10 @@
 """Compatibility helpers for matching stored `CustomType` schemas against live
 `ModelStore` classes and caching reconstructed synthetic models."""
 
+import sys
 import weakref
 from collections.abc import Mapping
+from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ValidationError
@@ -36,13 +38,39 @@ def is_real_builtin_model(model: type[BaseModel], model_name: str) -> bool:
     )
 
 
+def resolve_file_origin(model: Any) -> type[File] | None:
+    """Resolve ``File``, a ``File`` subclass, or a partial of one to its originating
+    ``File`` class without mutating ``ModelStore``."""
+    if not isinstance(model, type):
+        return None
+    if issubclass(model, File):
+        return model
+    if getattr(model, "_partial_fingerprint", None) is None:
+        return None
+    base_name = getattr(model, "_modelstore_base_name", model.__name__)
+    orig_name, sep, _ = base_name.partition("Partial_")
+    if not sep or not orig_name:
+        return None
+    orig = ModelStore.get(orig_name, autoload=False)
+    if orig is None and (builtin_module := BUILTIN_MODELS.get(orig_name)):
+        mod = sys.modules.get(builtin_module)
+        if mod is None:
+            try:
+                mod = import_module(builtin_module)
+            except ImportError:
+                return None
+        orig = getattr(mod, orig_name, None)
+    return orig if isinstance(orig, type) and issubclass(orig, File) else None
+
+
 def _inherited_added_file_fields(model: type[BaseModel] | None) -> set[str]:
-    if model is None or not issubclass(model, File):
+    origin = resolve_file_origin(model)
+    if model is None or origin is None:
         return set()
     return {
         f
         for f in File._ADDED_COLUMNS
-        if f in model.model_fields and model._inherits_added_field(f)
+        if f in model.model_fields and origin._inherits_added_field(f)
     }
 
 
@@ -79,7 +107,8 @@ def _field_str_matches(
     custom_types: Mapping[str, Any],
     live_field_info: Any = None,
 ) -> bool:
-    if stored == live or _canonical_union_str(stored) == _canonical_union_str(live):
+    canon_live = _canonical_union_str(live)
+    if stored == live or _canonical_union_str(stored) == canon_live:
         return True
     # Legacy pre-promotion schemas stored `x: T = None` as `T` instead of `Optional[T]`.
     has_none_default = live_field_info is None or (
@@ -87,9 +116,8 @@ def _field_str_matches(
     )
     return (
         has_none_default
-        and live == f"Optional[{stored}]"
         and stored not in custom_types
-        and not stored.startswith("Union[")
+        and _canonical_union_str(f"Optional[{stored}]") == canon_live
     )
 
 
@@ -115,18 +143,31 @@ def _entry_matches_stored(
     live_fields = live_data["fields"]
     excluded = set(target_ct.excluded_added_fields or ())
     missing_added = live_fields.keys() - target_ct.fields.keys()
+    base_name, _ = ModelStore.parse_name_version(target_ct.name)
+    is_builtin = (
+        live_model is not None
+        and not excluded
+        and bool(target_ct.bases)
+        and is_real_builtin_model(live_model, base_name)
+    )
     if not (
         target_ct.fields.keys() <= live_fields.keys()
-        and missing_added <= _inherited_added_file_fields(live_model) - excluded
+        and (
+            is_builtin
+            or missing_added <= _inherited_added_file_fields(live_model) - excluded
+        )
     ):
         return False
-    hidden_ok = target_ct.schema_version < 2 or [
-        f for f in sorted(target_ct.hidden_fields or ()) if f not in missing_added
-    ] == [
-        f
-        for f in sorted(live_data.get("hidden_fields") or ())
-        if f not in missing_added
-    ]
+    hidden_ok = (
+        is_builtin
+        or target_ct.schema_version < 2
+        or [f for f in sorted(target_ct.hidden_fields or ()) if f not in missing_added]
+        == [
+            f
+            for f in sorted(live_data.get("hidden_fields") or ())
+            if f not in missing_added
+        ]
+    )
     live_model_fields = live_model.model_fields if live_model is not None else {}
     return (
         hidden_ok
@@ -165,14 +206,6 @@ def matches_stored(
         else:
             continue
         live_model = live_models.get(name)
-        base_name, _ = ModelStore.parse_name_version(name)
-        if (
-            name != ct.name
-            and live_model is not None
-            and not target_ct.excluded_added_fields
-            and is_real_builtin_model(live_model, base_name)
-        ):
-            continue
         if not _entry_matches_stored(target_ct, live_data, live_model, custom_types):
             return False
     return True
