@@ -1503,3 +1503,130 @@ def test_media_stream_io_error_branches(tmp_path: Path, monkeypatch) -> None:
         "read_error: OSError",
     )
     monkeypatch.undo()
+
+
+def test_pii_boundary_and_format_false_positives() -> None:
+    # Real-world boundary/format lookalikes that must not trigger PII false positives.
+    clean_samples = [
+        r'escaped \"\\@acme.com" and foo..bar@acme.com and .alice@acme.com',
+        "glued card ID4532-0151-1283-0366 and 9-4532-0151-1283-0366",
+        "bad iban separator DE89-3704-0044-0532-0130-00",
+        "glued ssn A123-45-6789 and 123-45-6789X",
+        "version/oid host8.8.8.8 and 8.8.8.8X and 8.8.8.8.1",
+        "short/non-digit phone tail +1 234 567 abc",
+    ]
+    pii_check = checks.pii("text")
+    for sample in clean_samples:
+        assert pii_check.evaluate(sample) == checks.Check(passed=True), sample
+
+
+def test_media_non_seekable_streaming_zero_wav_and_io_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Stream:
+        def __init__(
+            self,
+            data: bytes,
+            *,
+            seekable: bool = False,
+            fail_on: str | None = None,
+            fail_read_after: int | None = None,
+        ) -> None:
+            self._buf = io.BytesIO(data)
+            self._seekable = seekable
+            self._fail_on = fail_on
+            self._fail_read_after = fail_read_after
+            self._reads = 0
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            return None
+
+        def seekable(self) -> bool:
+            if self._fail_on == "seekable":
+                raise OSError("seekable broken")
+            return self._seekable
+
+        def read(self, n: int = -1) -> bytes:
+            self._reads += 1
+            if self._fail_on == "read" or (
+                self._fail_read_after is not None
+                and self._reads > self._fail_read_after
+            ):
+                raise OSError("mid-read failed")
+            return self._buf.read(n)
+
+        def readline(self, n: int = -1) -> bytes:
+            if self._fail_on == "readline":
+                raise OSError("readline failed")
+            return self._buf.readline(n)
+
+        def seek(self, off: int, whence: int = 0) -> int:
+            if self._fail_on == "seek":
+                raise OSError("seek failed")
+            return self._buf.seek(off, whence)
+
+        def tell(self) -> int:
+            if self._fail_on == "tell":
+                raise OSError("tell failed")
+            return self._buf.tell()
+
+    # Large PNG (> 512 header sniff bytes) over non-seekable stream:
+    # passes min_size=1 (peek branch) and min_size=600, fails min_size > len(data).
+    big_buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(80, 140, 220)).save(
+        big_buf, format="PNG", compress_level=0
+    )
+    big_png = big_buf.getvalue()
+    assert len(big_png) > 520
+    big_f = _file(tmp_path, "stream.png", big_png)
+    with monkeypatch.context() as mp:
+        mp.setattr(dc.File, "open", lambda *_a, **_kw: _Stream(big_png, seekable=False))
+        assert checks.media(min_size=1).evaluate(big_f) == checks.Check(passed=True)
+        assert checks.media(min_size=600).evaluate(big_f) == checks.Check(passed=True)
+        too_small = checks.media(min_size=len(big_png) + 100).evaluate(big_f)
+        assert too_small.passed is False and too_small.rules == ["empty_file"]
+
+    # Zero-frame WAV header -> corrupt_audio (never passes silently).
+    zero_wav_buf = io.BytesIO()
+    with wave.open(zero_wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"")
+    zero_wav = _file(tmp_path, "empty_frames.wav", zero_wav_buf.getvalue())
+    wav_res = checks.media().evaluate(zero_wav)
+    assert wav_res.passed is False and wav_res.rules == ["corrupt_audio"]
+
+    # Storage I/O errors during mid-stream decode, tell(), and seekable() isolate.
+    big_jsonl = (b'{"key": "value"}\n') * 60
+    jsonl_f = _file(tmp_path, "log.jsonl", big_jsonl)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dc.File,
+            "open",
+            lambda *_a, **_kw: _Stream(big_jsonl, seekable=False, fail_read_after=2),
+        )
+        mid_err = checks.media(mode="decode").evaluate(jsonl_f)
+        assert mid_err.passed is None and mid_err.error == "read_error: OSError"
+
+    wav_bytes = _wav_bytes()
+    wav_f = _file(tmp_path, "ok_err.wav", wav_bytes)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dc.File,
+            "open",
+            lambda *_a, **_kw: _Stream(wav_bytes, seekable=True, fail_on="tell"),
+        )
+        tell_err = checks.media().evaluate(wav_f)
+        assert tell_err.passed is None and tell_err.error == "read_error: OSError"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dc.File,
+            "open",
+            lambda *_a, **_kw: _Stream(big_png, seekable=False, fail_on="seekable"),
+        )
+        assert checks.media().evaluate(big_f) == checks.Check(passed=True)

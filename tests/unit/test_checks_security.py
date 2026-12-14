@@ -1079,7 +1079,8 @@ def test_secrets_custom_patterns_checkpoint_and_validation() -> None:
     with pytest.raises(ValueError, match=r"\\A"):
         checks.secrets("x", rules=None, patterns={"anchor_la": r"(?=\A)foo"})
 
-    # Legal patterns: optional suffix (0, 1), fixed inner repeat, bounded lookbehind.
+    # Legal patterns: optional suffix (0, 1), fixed inner repeat, bounded lookbehind,
+    # top-level alternation, and conditional groupref.
     legal = checks.secrets(
         "x",
         rules=None,
@@ -1087,8 +1088,22 @@ def test_secrets_custom_patterns_checkpoint_and_validation() -> None:
             "opt_suffix": r"corp-[a-z]{4,16}(?:-[0-9]{2,4})?",
             "fixed_inner": r"(?:[a-z]{4}-){2,5}",
             "short_lb": r"(?<=key=)abc[0-9]{4,8}",
+            "env_branch": r"(?:PROD|STG)_[A-Z0-9]{8,16}",
+            "cond_ref": r"(P)?(?(1)ROD_[0-9]{6}|STG_[0-9]{6})",
         },
     )
     assert legal.evaluate("corp-abcdef-123").rules == ["opt_suffix"]
     assert legal.evaluate("abcd-efgh-").rules == ["fixed_inner"]
     assert legal.evaluate("key=abc1234").rules == ["short_lb"]
+    assert legal.evaluate("PROD_ABCD1234").rules == ["env_branch"]
+    assert legal.evaluate("STG_123456").rules == ["cond_ref"]
+
+    # Unsafe sub-branches inside alternation or conditional groupref are rejected.
+    with pytest.raises(ValueError, match="nested variable-length"):
+        checks.secrets(
+            "x", rules=None, patterns={"bad_br": r"(?:ok|(?:[a-z]{1,4}-){2,5})"}
+        )
+    with pytest.raises(ValueError, match="lookbehind"):
+        checks.secrets(
+            "x", rules=None, patterns={"bad_cond": r"(P)?(?(1)ok|(?<=a{300})foo)"}
+        )
