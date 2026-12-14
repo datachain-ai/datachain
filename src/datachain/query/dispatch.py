@@ -275,22 +275,27 @@ class UDFDispatcher:
         rows_per_task = min(self.rows_total // n_tasks, DEFAULT_BATCH_SIZE)
         return max(1, rows_per_task // self.rows_per_item)
 
-    def task_and_run_size(self, n_workers: int) -> tuple[int, int]:
-        if isinstance(self.batching, Partition):
-            granule_items = min_items = 1
-        else:
-            granule_items = max(1, self.read_granule_size // self.rows_per_item)
-            min_items = max(1, -(-self.min_task_size // self.rows_per_item))
+    @property
+    def granule_items(self) -> int:
+        return max(1, self.read_granule_size // self.rows_per_item)
 
-        task_size = max(
+    @property
+    def min_items(self) -> int:
+        return max(1, -(-self.min_task_size // self.rows_per_item))
+
+    def task_size(self, n_workers: int) -> int:
+        return max(
             self.input_batch_size(n_workers * UDF_TASKS_PER_PROCESS),
             min(
-                granule_items,
+                self.granule_items,
                 self.input_batch_size(n_workers * UDF_MIN_TASKS_PER_PROCESS),
             ),
-            min_items,
+            self.min_items,
         )
-        run_size = min(max(granule_items, min_items), task_size)
+
+    def task_and_run_size(self, n_workers: int) -> tuple[int, int]:
+        task_size = self.task_size(n_workers)
+        run_size = min(max(self.granule_items, self.min_items), task_size)
         return task_size - task_size % run_size, run_size
 
     def run_udf_parallel(  # noqa: C901, PLR0912
@@ -315,13 +320,16 @@ class UDFDispatcher:
             # Will be set to True when the input is exhausted
             input_finished = False
 
-            task_size, run_size = self.task_and_run_size(n_workers)
-            input_rows = round_robin_batched(
-                input_rows if self.is_batching else flatten(input_rows),
-                task_size,
-                n_workers,
-                run_size,
-            )
+            if isinstance(self.batching, Partition):
+                input_rows = batched_by_rows(input_rows, self.task_size(n_workers))
+            else:
+                task_size, run_size = self.task_and_run_size(n_workers)
+                input_rows = round_robin_batched(
+                    input_rows if self.is_batching else flatten(input_rows),
+                    task_size,
+                    n_workers,
+                    run_size,
+                )
 
             # Stop all workers after the input rows have finished processing
             input_data = chain(input_rows, [STOP_SIGNAL] * n_workers)
@@ -437,6 +445,22 @@ def round_robin_batched(
         n_batches = min(batch_count, len(runs))
         for i in range(n_batches):
             yield tuple(chain.from_iterable(runs[i::n_batches]))
+
+
+def batched_by_rows(
+    partitions: Iterable[Sequence[_T]], min_rows: int
+) -> Iterator[tuple[Sequence[_T], ...]]:
+    batch: list[Sequence[_T]] = []
+    rows = 0
+    for partition in partitions:
+        batch.append(partition)
+        rows += len(partition)
+        if rows >= min_rows:
+            yield tuple(batch)
+            batch, rows = [], 0
+
+    if batch:
+        yield tuple(batch)
 
 
 class WorkerStats:

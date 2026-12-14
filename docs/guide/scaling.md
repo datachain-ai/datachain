@@ -25,7 +25,7 @@ import datachain as dc
 
 Each process loads its own copy of your function and of any model it uses. Watch the memory: eight processes that each hold a 2 GB model need 16 GB.
 
-The processes take rows in small tasks, so a process that finishes early takes rows that the others have not started. Slow rows that sit next to each other, such as large files in one directory, are spread across the processes. `settings(min_task_size=N)` gives each process at least N consecutive rows at a time, so with fewer than N rows per process some processes stay idle.
+In a local run, the processes take rows in small tasks, so a process that finishes early takes rows that the others have not started. Slow rows that sit next to each other, such as large files in one directory, are spread across the processes. With `partition_by`, each task holds whole partitions. `settings(min_task_size=N)` gives each process at least N consecutive rows at a time, so with fewer than N rows per process some processes stay idle.
 
 A `settings()` call applies to every operation that follows it in the chain. A later `settings()` call changes only the values it sets, and `reset_settings()` restores the defaults.
 
