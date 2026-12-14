@@ -1,8 +1,9 @@
 import inspect
 import itertools
 import math
+from collections.abc import Callable, Mapping
 from types import UnionType
-from typing import TYPE_CHECKING, Any, TypeVar, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeVar, Union, cast, get_args, get_origin
 
 from datachain.func.conditional import (
     _coalesce_literal,
@@ -17,7 +18,13 @@ from datachain.lib.data_model import (
     unwrap_optional,
 )
 from datachain.lib.signal_schema import SignalResolvingError
-from datachain.lib.udf import BoundSpec, Mapper, UDFBase, _MultiSignalMapper
+from datachain.lib.udf import (
+    BindContext,
+    BoundSpec,
+    Mapper,
+    UDFBase,
+    _MultiSignalMapper,
+)
 from datachain.lib.udf_signature import UdfSignature, _resolve_annotation
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
@@ -134,6 +141,114 @@ def _fill_output_type(chain: "DataChain", name: str, anno: Any) -> Any:
     return existing_type
 
 
+def _bind_context(
+    settings: Any,
+    target: Any,
+    *,
+    output_name: str | None = None,
+    siblings: Mapping[str, Any] | None = None,
+    shared: dict[str, Any] | None = None,
+) -> BindContext:
+    supported = inspect.signature(BindContext).parameters
+    extra = {
+        k: v
+        for k, v in (
+            ("output_name", output_name),
+            ("siblings", siblings),
+            ("shared", shared),
+        )
+        if k in supported
+    }
+    return BindContext(settings=settings, target=target, **extra)
+
+
+def _is_companion_spec(
+    name: str,
+    spec: Any,
+    bound_cols: list[str],
+    all_targets: set[str],
+) -> bool:
+    if not isinstance(spec, BoundSpec):
+        return False
+    if getattr(spec, "consumes_usage", False):
+        return True
+    return (
+        bool(bound_cols)
+        and set(bound_cols).issubset(all_targets - {name})
+        and not spec.input_columns()
+    )
+
+
+def _bind_signal_map(
+    chain: "DataChain", signal_map: dict[str, Any]
+) -> tuple[dict[str, Callable[..., Any] | UDFBase], dict[str, list[str]]]:
+    is_multi = len(signal_map) > 1
+    shared: dict[str, Any] | None = {} if is_multi else None
+    siblings = signal_map if is_multi else None
+    bound: dict[str, Callable[..., Any] | UDFBase] = {}
+    bound_cols: dict[str, list[str]] = {}
+    for k, v in signal_map.items():
+        if isinstance(v, BoundSpec):
+            ctx = _bind_context(
+                chain._settings,
+                Mapper,
+                output_name=k if is_multi else None,
+                siblings=siblings,
+                shared=shared,
+            )
+            bound[k] = v.bind(ctx)
+            bind_cols_fn = getattr(v, "bind_columns", None)
+            bound_cols[k] = (
+                bind_cols_fn(ctx) if callable(bind_cols_fn) else v.input_columns()
+            )
+        else:
+            bound[k] = chain._bind_udf_settings(v, Mapper)
+    return bound, bound_cols
+
+
+def _infer_fill_mask(
+    signal_map: dict[str, Any],
+    bound_cols: dict[str, list[str]],
+    existing: Mapping[str, Any],
+) -> Func:
+    all_targets = set(signal_map)
+    companions = (
+        {
+            k
+            for k, v in signal_map.items()
+            if _is_companion_spec(k, v, bound_cols.get(k, []), all_targets)
+        }
+        if len(signal_map) > 1
+        else set()
+    )
+    primary = [n for n in signal_map if n not in companions]
+    primary_existing = [n for n in primary if n in existing]
+    primary_new = [n for n in primary if n not in existing]
+    if not primary_existing or primary_new:
+        raise DataChainParamsError(
+            "fill_map() without 'where' cannot mix existing and new signals; "
+            "pass where=... or split into separate calls"
+        )
+    if len(primary_existing) > 1:
+        raise DataChainParamsError(
+            "fill_map() without 'where' only supports one existing signal at a "
+            "time; chain .fill_map(a=...).fill_map(b=...) or pass where=..."
+        )
+    target = primary_existing[0]
+    inner, is_opt = unwrap_optional(existing[target])
+    if _is_collection_type(inner):
+        raise DataChainParamsError(
+            f"fill_map() without 'where' is not supported for collection column "
+            f"{target!r}; pass where=..."
+        )
+    if not is_opt and inner is not float:
+        raise DataChainParamsError(
+            f"fill_map() without 'where' requires an optional (or float) column, "
+            f"got {existing[target]} for {target!r}; pass where=..."
+        )
+    return _is_missing_float(target) if inner is float else isnone(target)
+
+
 def fill_map_chain(
     chain: "T",
     /,
@@ -164,44 +279,15 @@ def fill_map_chain(
     _validate_entries(signal_map)
 
     existing = chain.signals_schema.values
-    existing_targets = [n for n in signal_map if n in existing]
-    new_targets = [n for n in signal_map if n not in existing]
+    if where is None and not any(n in existing for n in signal_map):
+        return chain._map(None, None, None, signal_map)
 
-    if where is None:
-        if not existing_targets:
-            return chain._map(None, None, None, signal_map)
-        if new_targets:
-            raise DataChainParamsError(
-                "fill_map() without 'where' cannot mix existing and new signals; "
-                "pass where=... or split into separate calls"
-            )
-        if len(existing_targets) > 1:
-            raise DataChainParamsError(
-                "fill_map() without 'where' only supports one existing signal at a "
-                "time; chain .fill_map(a=...).fill_map(b=...) or pass where=..."
-            )
-        target = existing_targets[0]
-        inner, is_opt = unwrap_optional(existing[target])
-        if _is_collection_type(inner):
-            raise DataChainParamsError(
-                f"fill_map() without 'where' is not supported for collection column "
-                f"{target!r}; pass where=..."
-            )
-        if not is_opt and inner is not float:
-            raise DataChainParamsError(
-                f"fill_map() without 'where' requires an optional (or float) column, "
-                f"got {existing[target]} for {target!r}; pass where=..."
-            )
-        mask_expr: Func = (
-            _is_missing_float(target) if inner is float else isnone(target)
-        )
-    else:
-        mask_expr = ifelse(where, True, False)
-
-    bound_cols = {
-        k: v.input_columns() for k, v in signal_map.items() if isinstance(v, BoundSpec)
-    }
-    bound = {k: chain._bind_udf_settings(v, Mapper) for k, v in signal_map.items()}
+    bound, bound_cols = _bind_signal_map(chain, signal_map)
+    mask_expr: Func = (
+        _infer_fill_mask(signal_map, bound_cols, existing)
+        if where is None
+        else ifelse(where, True, False)
+    )
     output_dict = {
         name: _fill_output_type(chain, name, _fn_return_annotation(fn))
         for name, fn in bound.items()
@@ -213,7 +299,11 @@ def fill_map_chain(
     if len(bound) == 1:
         name, fn = next(iter(bound.items()))
         udf_obj = masked._udf_to_obj(
-            Mapper, fn, params=bound_cols.get(name), output=output_dict, signal_map={}
+            Mapper,
+            cast("Callable[..., Any] | Mapper", fn),
+            params=bound_cols.get(name),
+            output=output_dict,
+            signal_map={},
         )
     else:
         multi = _MultiSignalMapper(

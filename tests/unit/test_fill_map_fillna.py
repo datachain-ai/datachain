@@ -765,3 +765,216 @@ def test_fillna_validation_errors(test_session):
     for args, kwargs, exc, match in cases:
         with pytest.raises(exc, match=match):
             chain.fillna(*args, **kwargs)
+
+
+def _make_sibling_specs(
+    calls: list[str], seen_contexts: list[tuple[str, Any]]
+) -> tuple[BoundSpec, BoundSpec]:
+    class _ProducerSpec(BoundSpec):
+        is_producer = True
+
+        def __init__(self, col: str) -> None:
+            self._col = col
+
+        def input_columns(self) -> list[str]:
+            return [self._col]
+
+        def bind_columns(self, ctx: Any) -> list[str]:
+            seen_contexts.append(("producer.bind_columns", ctx))
+            return [self._col]
+
+        @property
+        def output_count(self) -> int:
+            return 1
+
+        def bind(self, ctx: Any) -> Callable[[str], str]:
+            seen_contexts.append(("producer.bind", ctx))
+            assert ctx.shared is not None
+            buf = ctx.shared.setdefault("buf", {})
+            out_name = ctx.output_name
+
+            def _run(val: str) -> str:
+                calls.append(val)
+                res = f"ans:{val}"
+                buf[out_name] = f"rec:{val}"
+                return res
+
+            return _run
+
+    class _CompanionSpec(BoundSpec):
+        consumes_usage = True
+
+        def input_columns(self) -> list[str]:
+            raise AssertionError("bind_columns(ctx) should be preferred")
+
+        def bind_columns(self, ctx: Any) -> list[str]:
+            seen_contexts.append(("companion.bind_columns", ctx))
+            return [
+                k
+                for k, v in (ctx.siblings or {}).items()
+                if getattr(v, "is_producer", False)
+            ]
+
+        @property
+        def output_count(self) -> int:
+            return 1
+
+        def bind(self, ctx: Any) -> Callable[[str], str]:
+            seen_contexts.append(("companion.bind", ctx))
+            assert ctx.shared is not None
+            buf = ctx.shared.setdefault("buf", {})
+            producers = self.bind_columns(ctx)
+
+            def _read(val: str) -> str:
+                return f"meta:{buf[producers[0]]}:{val}"
+
+            return _read
+
+    return _ProducerSpec("text"), _CompanionSpec()
+
+
+def _patch_sibling_bind_context(monkeypatch):
+    from collections.abc import Mapping
+    from dataclasses import dataclass
+
+    from datachain.lib.dc import fill_map as fill_map_mod
+    from datachain.lib.settings import Settings
+
+    @dataclass
+    class _SiblingBindContext:
+        settings: Settings
+        target: Any = None
+        output_name: str | None = None
+        siblings: Mapping[str, Any] | None = None
+        shared: dict[str, Any] | None = None
+
+    monkeypatch.setattr(fill_map_mod, "BindContext", _SiblingBindContext)
+
+
+def test_fill_map_sibling_bound_spec_and_shared_bind_context(test_session, monkeypatch):
+    _patch_sibling_bind_context(monkeypatch)
+    seen_contexts: list[tuple[str, Any]] = []
+    calls: list[str] = []
+    producer, companion = _make_sibling_specs(calls, seen_contexts)
+
+    # 1) where=None with one existing column + a new companion spec.
+    base = dc.read_values(
+        id=[1, 2, 3],
+        text=["a", "b", "c"],
+        answer=["cached-a", None, "cached-c"],
+        session=test_session,
+    )
+    res_new = base.fill_map(answer=producer, meta=companion)
+    assert sorted(res_new.to_list("id", "answer", "meta")) == [
+        (1, "cached-a", None),
+        (2, "ans:b", "meta:rec:b:ans:b"),
+        (3, "cached-c", None),
+    ]
+    assert calls == ["b"]
+    bind_ctxs = [ctx for tag, ctx in seen_contexts if tag.endswith(".bind")]
+    assert len(bind_ctxs) == 2
+    assert {c.output_name for c in bind_ctxs} == {"answer", "meta"}
+    assert bind_ctxs[0].shared is bind_ctxs[1].shared
+    assert set(bind_ctxs[0].siblings or {}) == {"answer", "meta"}
+
+    # 2) where=None with companion declared first and already existing.
+    for meta_vals, meta_type in (
+        (["keep-a", None, "keep-c"], str | None),
+        (["keep-a", "stale-b", "keep-c"], str),
+    ):
+        calls.clear()
+        existing_both = dc.read_values(
+            id=[1, 2, 3],
+            text=["a", "b", "c"],
+            answer=["cached-a", None, "cached-c"],
+            meta=meta_vals,
+            output={"id": int, "text": str, "answer": str | None, "meta": meta_type},
+            session=test_session,
+        )
+        res_existing = existing_both.fill_map(meta=companion, answer=producer)
+        assert sorted(res_existing.to_list("id", "answer", "meta")) == [
+            (1, "cached-a", "keep-a"),
+            (2, "ans:b", "meta:rec:b:ans:b"),
+            (3, "cached-c", "keep-c"),
+        ]
+        assert calls == ["b"]
+
+    # 3) Explicit where= with producer + companion on new columns.
+    calls.clear()
+    fresh = dc.read_values(id=[1, 2], text=["x", "y"], session=test_session)
+    res_where = fresh.fill_map(where=C("id") == 2, answer=producer, meta=companion)
+    assert sorted(res_where.to_list("id", "answer", "meta")) == [
+        (1, None, None),
+        (2, "ans:y", "meta:rec:y:ans:y"),
+    ]
+    assert calls == ["y"]
+
+    # 4) Non-companion BoundSpec (non-empty input_columns) rejects under where=None.
+    with pytest.raises(DataChainParamsError, match="cannot mix existing and new"):
+        base.fill_map(answer=producer, extra=CountingBoundSpec("text", []))
+
+
+def test_fill_map_generic_sibling_spec_and_fallback_bind_context(
+    test_session, monkeypatch
+):
+    # Generic sibling-only BoundSpec (no consumes_usage, empty input_columns)
+    # works alongside an existing column when where=None.
+    class _GenericSiblingSpec(BoundSpec):
+        def input_columns(self) -> list[str]:
+            return []
+
+        def bind_columns(self, ctx: Any) -> list[str]:
+            return [
+                k
+                for k, v in (ctx.siblings or {}).items()
+                if getattr(v, "is_producer", False)
+            ]
+
+        @property
+        def output_count(self) -> int:
+            return 1
+
+        def bind(self, ctx: Any) -> Callable[[str], str]:
+            return lambda val: f"sib:{val}"
+
+    calls: list[str] = []
+    with monkeypatch.context() as mp:
+        _patch_sibling_bind_context(mp)
+        producer, _ = _make_sibling_specs(calls, [])
+        res_generic = dc.read_values(
+            id=[1, 2, 3],
+            text=["a", "b", "c"],
+            answer=["cached-a", None, "cached-c"],
+            session=test_session,
+        ).fill_map(answer=producer, sib=_GenericSiblingSpec())
+        assert sorted(res_generic.to_list("id", "answer", "sib")) == [
+            (1, "cached-a", None),
+            (2, "ans:b", "sib:ans:b"),
+            (3, "cached-c", None),
+        ]
+        assert calls == ["b"]
+
+
+def test_fill_map_bind_columns_without_sibling_bind_context(test_session):
+    used_bind_columns: list[bool] = []
+
+    class _BindColsSpec(BoundSpec):
+        def input_columns(self) -> list[str]:
+            raise AssertionError("bind_columns(ctx) should be called")
+
+        def bind_columns(self, ctx: BindContext) -> list[str]:
+            used_bind_columns.append(isinstance(ctx, BindContext))
+            return ["text"]
+
+        @property
+        def output_count(self) -> int:
+            return 1
+
+        def bind(self, ctx: BindContext) -> Callable[[str], str]:
+            return lambda val: f"bc:{val}"
+
+    res = dc.read_values(
+        id=[1, 2], text=["a", "b"], out=["cached", None], session=test_session
+    ).fill_map(out=_BindColsSpec())
+    assert sorted(res.to_list("id", "out")) == [(1, "cached"), (2, "bc:b")]
+    assert used_bind_columns == [True]
