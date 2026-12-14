@@ -752,3 +752,59 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
     (left / "meta/stats.json").write_text("[]")
     with pytest.raises(TypeError, match=r"Invalid meta/stats\.json"):
         dc.read_lerobot(left, session=test_session, update=True).to_lerobot()
+
+
+def test_episode_and_camera_metadata_validation(tmp_path, test_session):
+    from types import SimpleNamespace
+
+    from datachain.lib.lerobot_dataset import _resolve_video_fields
+
+    # Camera schema validation on missing videos, column alias, or field mapping.
+    root = _campaign(tmp_path / "cam", cameras=[TOP])
+    _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0), 4)
+    row_videos, row_source = next(
+        dc.read_lerobot(root, session=test_session).to_iter("videos", "source")
+    )
+    with pytest.raises(ValueError, match="Missing videos column"):
+        _resolve_video_fields(None, row_source, [TOP])
+    with pytest.raises(ValueError, match="Missing camera columns"):
+        _resolve_video_fields(row_videos, row_source, [TOP, "observation.images.wrist"])
+    with pytest.raises(ValueError, match="Missing camera field mapping"):
+        _resolve_video_fields(
+            SimpleNamespace(), row_source, ["observation.images.wrist"]
+        )
+
+    # Non-positive fps is rejected before building the dataset.
+    bad_fps = _campaign(tmp_path / "bad_fps")
+    info_path = bad_fps / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["fps"] = 0
+    info_path.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="positive finite fps"):
+        dc.read_lerobot(bad_fps, session=test_session).to_lerobot()
+
+    # Null episode_index falls back to frames.episode_index, and fails if both are null.
+    ds_fallback = (
+        dc.read_lerobot(root, session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .select_except("episode_index")
+        .map(episode_index=lambda: None, output=int | None)
+        .to_lerobot()
+    )
+    assert ds_fallback[0]["episode_index"].item() == 0
+
+    uid, task, frames, videos, source = next(
+        dc.read_lerobot(root, session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .to_iter("uid", "task", "frames", "videos", "source")
+    )
+    with pytest.raises(ValueError, match="Invalid episode_index"):
+        dc.read_values(
+            uid=[uid],
+            episode_index=[None],
+            task=[task],
+            frames=[frames.model_copy(update={"episode_index": None})],
+            videos=[videos],
+            source=[source],
+            session=test_session,
+        ).to_lerobot()
