@@ -791,7 +791,7 @@ class LLMSpec(BoundSpec):
 
 @dataclass(frozen=True)
 class UsageSpec(BoundSpec):
-    """Companion column spec returned by `dc.llm.usage()` for `.map()`."""
+    """Companion spec returned by `dc.llm.usage()` for `.map()` / `.fill_map()`."""
 
     consumes_usage: ClassVar[bool] = True
 
@@ -810,12 +810,14 @@ class UsageSpec(BoundSpec):
             getattr(ctx.target, "is_output_batched", False)
             or getattr(ctx.target, "is_input_batched", False)
         ):
-            raise DataChainParamsError("llm.usage() is only supported inside .map()")
+            raise DataChainParamsError(
+                "llm.usage() is only supported inside .map() or .fill_map()"
+            )
         siblings = ctx.siblings
         if not siblings:
             raise DataChainParamsError(
                 "llm.usage() must be used alongside at least one LLM or "
-                "evals.judge() entry in the same .map(), e.g. "
+                "evals.judge() entry in the same .map() or .fill_map(), e.g. "
                 "chain.map(summary=llm.complete(...), usage=llm.usage())"
             )
         if self.signal is not None:
@@ -827,7 +829,8 @@ class UsageSpec(BoundSpec):
                 available = sorted(k for k in siblings if k != ctx.output_name)
                 raise DataChainParamsError(
                     f"llm.usage({self.signal!r}) references unknown signal "
-                    f"{self.signal!r}; available in this .map(): {available}"
+                    f"{self.signal!r}; available in this .map() / .fill_map(): "
+                    f"{available}"
                 )
             if not getattr(siblings[self.signal], "produces_usage", False):
                 raise DataChainParamsError(
@@ -841,7 +844,7 @@ class UsageSpec(BoundSpec):
         if not producers:
             raise DataChainParamsError(
                 "llm.usage() requires at least one LLM or evals.judge() entry "
-                "in the same .map()"
+                "in the same .map() or .fill_map()"
             )
         return producers
 
@@ -859,7 +862,9 @@ class UsageSpec(BoundSpec):
         sources = self._resolve_sources(ctx)
         collector = get_usage_collector(ctx)
         if collector is None:
-            raise DataChainParamsError("llm.usage() is only supported inside .map()")
+            raise DataChainParamsError(
+                "llm.usage() is only supported inside .map() or .fill_map()"
+            )
 
         def _read_usage(*_ignored: Any) -> Usage:
             return collector.read(sources)

@@ -248,7 +248,7 @@ def embed(
 
 
 def usage(signal: str | None = None) -> UsageSpec:
-    """Record token counts, model, and cost for LLM calls in the same `.map()`.
+    """Record token counts, model, and cost for LLM calls in `.map()` / `.fill_map()`.
 
     Pass `usage=llm.usage()` alongside one or more `dc.llm.*` or
     `dc.evals.judge()` entries to sum their usage per row into a typed
@@ -256,9 +256,9 @@ def usage(signal: str | None = None) -> UsageSpec:
     `grade_usage=llm.usage("grade")`) to capture that call's usage on its own.
 
     Args:
-        signal (str | None): Optional sibling column name in the same `.map()`.
-            When omitted, sums usage across all LLM and judge entries in that
-            `.map()`.
+        signal (str | None): Optional sibling column name in the same `.map()` or
+            `.fill_map()`. When omitted, sums usage across all LLM and judge
+            entries in that call.
 
     Returns:
         UsageSpec: A spec whose output column type is `Usage`.

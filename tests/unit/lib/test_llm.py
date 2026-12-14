@@ -1,3 +1,4 @@
+import math
 import types
 from collections.abc import Iterator
 from unittest import mock
@@ -1796,3 +1797,267 @@ def test_engine_usage_edge_cases_and_gen_rest_cost(fake_llm, monkeypatch):
     s1 = llm.complete("c", prompt="p", input_cost_per_token=0.01)
     s2 = llm.complete("c", prompt="p", input_cost_per_token=0.02)
     assert s1.identity("m") != s2.identity("m")
+
+
+def test_usage_compat_v1_and_v0_model_store_resolution():
+    from datachain.lib.data_model import DataModel
+    from datachain.lib.model_store import ModelStore
+    from datachain.lib.signal_schema import SignalSchema
+    from datachain.llm.types import _UsageV0, _UsageV1
+
+    assert issubclass(Usage, DataModel)
+    assert ModelStore.get_name(Usage) == "Usage@v2"
+    assert ModelStore.get_name(_UsageV1) == "Usage@v1"
+    assert ModelStore.get_name(_UsageV0) == "Usage"
+    assert Usage._compat_versions == (_UsageV1, _UsageV0)
+    assert "_UsageV1" not in ModelStore.store
+    assert "_UsageV0" not in ModelStore.store
+
+    v1_schema = SignalSchema({"tok": _UsageV1}).serialize()
+    assert v1_schema["tok"] == "Usage@v1"
+    assert list(v1_schema["_custom_types"]["Usage@v1"]["fields"]) == [
+        "input_tokens",
+        "output_tokens",
+        "model",
+    ]
+    v0_schema = SignalSchema({"tok": _UsageV0}).serialize()
+    assert v0_schema["tok"] == "Usage"
+    assert list(v0_schema["_custom_types"]["Usage"]["fields"]) == [
+        "input_tokens",
+        "output_tokens",
+    ]
+
+    saved = dict(ModelStore.store.get("Usage", {}))
+    ModelStore.store.pop("Usage", None)
+    ModelStore.store.pop("_UsageV1", None)
+    ModelStore.store.pop("_UsageV0", None)
+    try:
+        assert ModelStore.get("Usage", 1) is _UsageV1
+        assert ModelStore.get("Usage", 0) is _UsageV0
+        assert ModelStore.get("Usage", 2) is Usage
+        assert ModelStore.get("Usage", 999) is None
+        assert "_UsageV1" not in ModelStore.store
+        assert "_UsageV0" not in ModelStore.store
+
+        # Clearing ModelStore.store and registering Usage restores compat versions too.
+        ModelStore.store.pop("Usage", None)
+        ModelStore.register(Usage)
+        assert ModelStore.get("Usage", 1, autoload=False) is _UsageV1
+        assert ModelStore.get("Usage", 0, autoload=False) is _UsageV0
+        assert ModelStore.get("Usage", 1, module="user_models") is not _UsageV1
+    finally:
+        ModelStore.store["Usage"] = saved
+        ModelStore.register(Usage)
+
+
+def test_usage_compat_v0_and_v1_datasets_deserialize_into_usage_v2(test_session):
+    import datachain as dc
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0, _UsageV1
+
+    dc.read_values(
+        id=[1, 2],
+        tok=[
+            _UsageV1(input_tokens=11, output_tokens=7, model="m-v1"),
+            _UsageV1(input_tokens=4, output_tokens=2, model=""),
+        ],
+        opt_tok=[_UsageV1(input_tokens=3, output_tokens=1, model="opt-m"), None],
+        toks=[[_UsageV1(input_tokens=6, output_tokens=5, model="list-m")], []],
+        output={
+            "id": int,
+            "tok": _UsageV1,
+            "opt_tok": _UsageV1 | None,
+            "toks": list[_UsageV1],
+        },
+        session=test_session,
+    ).save("legacy_usage_v1")
+    dc.read_values(
+        tok=[_UsageV0(input_tokens=5, output_tokens=3)],
+        output={"tok": _UsageV0},
+        session=test_session,
+    ).save("legacy_usage_v0")
+
+    # Also test a dataset whose stored feature_schema has legacy BaseModel bases.
+    catalog = test_session.catalog
+    ds_v1 = catalog.get_dataset("legacy_usage_v1", versions=None)
+    legacy_feature_schema = dict(ds_v1.get_version(ds_v1.latest_version).feature_schema)
+    legacy_custom = dict(legacy_feature_schema["_custom_types"])
+    legacy_custom["Usage@v1"] = {
+        "schema_version": 2,
+        "name": "Usage@v1",
+        "fields": {"input_tokens": "int", "output_tokens": "int", "model": "str"},
+        "bases": [
+            ["Usage", "datachain.llm.types", None],
+            ["BaseModel", "pydantic.main", None],
+            ["object", "builtins", None],
+        ],
+        "hidden_fields": [],
+    }
+    legacy_feature_schema["_custom_types"] = legacy_custom
+    catalog.metastore.update_dataset_version(
+        ds_v1, ds_v1.latest_version, feature_schema=legacy_feature_schema
+    )
+
+    saved = dict(ModelStore.store.get("Usage", {}))
+    ModelStore.store.pop("Usage", None)
+    try:
+        reloaded_v1 = dc.read_dataset("legacy_usage_v1", session=test_session)
+        rows = sorted(
+            reloaded_v1.to_list("id", "tok", "opt_tok", "toks"), key=lambda r: r[0]
+        )
+        (_, u1, opt1, list1), (_, u2, opt2, list2) = rows
+        for u in (u1, u2, opt1, *list1):
+            assert isinstance(u, dc.llm.Usage)
+            assert type(u) is dc.llm.Usage
+            assert u.cache_read_tokens is None
+            assert u.reasoning_tokens is None
+            assert u.cost_usd is None
+        assert u1 == Usage(input_tokens=11, output_tokens=7, model="m-v1")
+        assert u2 == Usage(input_tokens=4, output_tokens=2, model="")
+        assert opt1 == Usage(input_tokens=3, output_tokens=1, model="opt-m")
+        assert opt2 is None
+        assert list1 == [Usage(input_tokens=6, output_tokens=5, model="list-m")]
+        assert list2 == []
+
+        def get_in(tok: Usage) -> int:
+            return tok.input_tokens
+
+        assert sorted(reloaded_v1.map(t=get_in).to_values("t")) == [4, 11]
+        assert reloaded_v1.sum("tok.input_tokens") == 15
+
+        ModelStore.store.pop("Usage", None)
+        reloaded_v0 = dc.read_dataset("legacy_usage_v0", session=test_session)
+        (u0,) = reloaded_v0.to_values("tok")
+        assert isinstance(u0, dc.llm.Usage)
+        assert type(u0) is dc.llm.Usage
+        assert u0 == Usage(input_tokens=5, output_tokens=3, model="")
+        assert u0.cache_read_tokens is None
+        assert u0.reasoning_tokens is None
+        assert u0.cost_usd is None
+    finally:
+        ModelStore.store["Usage"] = saved
+        ModelStore.register(Usage)
+
+
+def test_usage_spec_fill_map_bind_context_and_edge_cases():
+    from datachain import evals
+    from datachain.lib.settings import Settings
+    from datachain.lib.udf import BindContext, Mapper
+    from datachain.lib.utils import DataChainParamsError
+    from datachain.llm.types import get_usage_collector, sum_usage
+
+    # Simulate fill_map_chain() BindContext: Mapper, output_name, siblings, shared.
+    def _helper(text: str) -> int:
+        return len(text)
+
+    signal_map = {
+        "answer": llm.complete("text", "Answer"),
+        "grade": evals.judge("answer", "Is it good?"),
+        "helper": _helper,
+        "cost": llm.usage(),
+        "grade_cost": llm.usage("grade"),
+    }
+    shared: dict = {}
+    ctx_answer = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="answer",
+        siblings=signal_map,
+        shared=shared,
+    )
+    ctx_grade = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="grade",
+        siblings=signal_map,
+        shared=shared,
+    )
+    ctx_cost = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="cost",
+        siblings=signal_map,
+        shared=shared,
+    )
+    ctx_grade_cost = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="grade_cost",
+        siblings=signal_map,
+        shared=shared,
+    )
+
+    assert signal_map["cost"].consumes_usage is True
+    assert signal_map["cost"].input_columns() == []
+    assert signal_map["cost"].bind_columns(ctx_cost) == ["answer", "grade"]
+    assert signal_map["grade_cost"].bind_columns(ctx_grade_cost) == ["grade"]
+
+    read_all = signal_map["cost"].bind(ctx_cost)
+    read_grade = signal_map["grade_cost"].bind(ctx_grade_cost)
+    assert read_all.__annotations__["return"] is Usage
+    c_answer = get_usage_collector(ctx_answer)
+    c_grade = get_usage_collector(ctx_grade)
+    assert c_answer is not None and c_answer is c_grade
+
+    c_answer.reset("answer")
+    c_answer.record(
+        "answer", Usage(input_tokens=10, output_tokens=4, model="m", cost_usd=0.01)
+    )
+    c_grade.reset("grade")
+    c_grade.record(
+        "grade", Usage(input_tokens=6, output_tokens=2, model="m", cost_usd=0.02)
+    )
+    assert read_grade() == Usage(
+        input_tokens=6, output_tokens=2, model="m", cost_usd=0.02
+    )
+    assert read_all().model_copy(update={"cost_usd": None}) == Usage(
+        input_tokens=16, output_tokens=6, model="m"
+    )
+    assert read_all().cost_usd == pytest.approx(0.03)
+
+    # Error messages mention both .map() and .fill_map() (keeping .map() matches).
+    with pytest.raises(DataChainParamsError, match=r"\.map\(\) or \.fill_map\(\)"):
+        llm.usage().bind_columns(
+            BindContext(
+                settings=Settings(llm="m"),
+                target=Mapper,
+                output_name=None,
+                siblings=None,
+                shared=None,
+            )
+        )
+    with pytest.raises(DataChainParamsError, match=r"\.map\(\) or \.fill_map\(\)"):
+        llm.usage().bind_columns(
+            BindContext(
+                settings=Settings(llm="m"),
+                target=Mapper,
+                output_name="cost",
+                siblings={"helper": _helper, "cost": llm.usage()},
+                shared={},
+            )
+        )
+    with pytest.raises(DataChainParamsError, match=r"\.map\(\) / \.fill_map\(\)"):
+        llm.usage("missing").bind_columns(ctx_cost)
+
+    # sum_usage edge cases: zero optional counts kept, -0.0 normalized, NaN dropped.
+    zero_meta = sum_usage(
+        [
+            Usage(
+                input_tokens=0,
+                output_tokens=0,
+                model="m",
+                cache_read_tokens=0,
+                reasoning_tokens=0,
+                cost_usd=-0.0,
+            ),
+            Usage(input_tokens=5, output_tokens=2, model="m", cost_usd=0.0),
+        ]
+    )
+    assert zero_meta.cache_read_tokens == 0
+    assert zero_meta.reasoning_tokens == 0
+    assert zero_meta.cost_usd == 0.0 and not math.copysign(1.0, zero_meta.cost_usd) < 0
+
+    sanitized = sum_usage(
+        [Usage(input_tokens=-1, output_tokens=-2, model="m", cost_usd=float("nan"))]
+    )
+    assert sanitized == Usage(input_tokens=0, output_tokens=0, model="m", cost_usd=None)
