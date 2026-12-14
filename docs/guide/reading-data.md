@@ -279,7 +279,7 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-If a recording crashed before writing its summary (or was written without one), `read_mcap()` keeps it in the chain with `summary=None` instead of failing; pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan the file from the start instead (slower, since the whole file is read).
+By default (`missing="raise"`), `read_mcap()` raises `FileError` on recordings without a complete summary (e.g. crashed before finalizing or written without statistics). Pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan those files from the start (slower, since the whole file is read), `missing="skip"` to drop them with a warning, or `missing="keep"` (when `duration` is not set) to keep them in the chain with `summary=None`.
 
 Windows seek only in files with chunk indexes (the MCAP writers' default); for files without them, process each file in one pass with `mcap.messages(topics)` (or `mcap.messages(topics, allow_full_scan=True)` on unfinalized logs) on the rows of `dc.read_mcap(path)`.
 

@@ -325,6 +325,7 @@ class DeltaSpec:
     delta_retry: bool | str | None = None
     delta_unsafe: bool = False
     compare_md5: bool = False
+    params_hash: str | None = None
 
     @staticmethod
     def _normalize_hash_value(
@@ -342,7 +343,11 @@ class DeltaSpec:
             self.delta_retry,
             self.delta_unsafe,
         )
-        signature = (normalized, "md5") if self.compare_md5 else normalized
+        signature: tuple[Any, ...] = (
+            (normalized, "md5") if self.compare_md5 else normalized
+        )
+        if self.params_hash is not None:
+            signature = (signature, self.params_hash)
         return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
 
 

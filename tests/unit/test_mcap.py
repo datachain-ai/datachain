@@ -285,7 +285,11 @@ def test_metadata_full_scan_for_unfinalized_and_unindexed(tmp_dir, test_session)
         assert mcap.metadata("episode", allow_full_scan=True) == expected[:1]
 
 
-def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
+def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session, caplog):
+    import logging
+
+    from datachain.lib.mcap import McapSummary
+
     ep_dir, nosum_dir = tmp_dir / "ep", tmp_dir / "nosum"
     ep_dir.mkdir()
     nosum_dir.mkdir()
@@ -298,8 +302,37 @@ def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
 
     (nosum_dir / "nosum.mcap").write_bytes(build_mcap(**NO_SUMMARY_OPTS))
     uri = nosum_dir.as_uri()
-    assert dc.read_mcap(uri, session=test_session).to_values("summary") == [None]
-    assert dc.read_mcap(uri, duration=3, session=test_session).count() == 0
+    assert dc.read_mcap(uri, session=test_session).schema["summary"] is McapSummary
+    assert (
+        dc.read_mcap(uri, missing="skip", session=test_session).schema["summary"]
+        is McapSummary
+    )
+    assert (
+        dc.read_mcap(uri, missing="keep", session=test_session).schema["summary"]
+        == McapSummary | None
+    )
+
+    with pytest.raises(FileError, match="no complete summary"):
+        dc.read_mcap(uri, session=test_session).to_list("summary")
+    with pytest.raises(FileError, match="no complete summary"):
+        dc.read_mcap(uri, duration=3, session=test_session).to_list("mcap")
+
+    assert dc.read_mcap(uri, missing="keep", session=test_session).to_values(
+        "summary"
+    ) == [None]
+    with pytest.raises(ValueError, match="missing='keep' is not supported"):
+        dc.read_mcap(uri, duration=3, missing="keep", session=test_session)
+    for bad_missing in ("ignore", "", None, True):
+        with pytest.raises(ValueError, match="missing must be"):
+            dc.read_mcap(uri, missing=bad_missing, session=test_session)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        assert dc.read_mcap(uri, missing="skip", session=test_session).count() == 0
+        assert (
+            dc.read_mcap(uri, duration=3, missing="skip", session=test_session).count()
+            == 0
+        )
+    assert caplog.text.count("nosum.mcap") == 2
 
     [(mcap, summary)] = dc.read_mcap(
         uri, session=test_session, allow_full_scan=True
@@ -1153,3 +1186,18 @@ def test_map_delta_result_on_keys():
     assert _map_delta_result_on(
         ("file.source", "file.path", "file.version"), "mcap.mcap."
     ) == ("mcap.mcap.source", "mcap.mcap.path", "mcap.mcap.version")
+
+
+def test_delta_spec_params_hash():
+    import hashlib
+
+    from datachain.query.dataset import DeltaSpec
+
+    base = DeltaSpec(on="file.path", compare=("file.size", "file.etag"))
+    legacy = ("file.path", None, ("file.size", "file.etag"), None, False)
+    assert base.hash() == hashlib.sha256(repr(legacy).encode("utf-8")).hexdigest()
+
+    h1 = DeltaSpec(on="file.path", params_hash="opts_1").hash()
+    h2 = DeltaSpec(on="file.path", params_hash="opts_2").hash()
+    assert h1 != DeltaSpec(on="file.path").hash()
+    assert h1 != h2

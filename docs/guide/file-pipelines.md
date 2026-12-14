@@ -209,9 +209,10 @@ selected.to_parquet("recording_manifest.parquet")
 print(selected.count())  # 1
 ```
 
-Use a cloud URI instead of `recordings/*.mcap` for your own logs. Files without a complete
-summary (e.g. unfinalized or missing statistics) stay in the chain with `summary=None` (pass
-`allow_full_scan=True` to scan them).
+Use a cloud URI instead of `recordings/*.mcap` for your own logs. By default (`missing="raise"`),
+files without a complete summary (e.g. unfinalized or missing statistics) raise `FileError`; pass
+`allow_full_scan=True` to scan them, `missing="skip"` to drop them with a warning, or
+`missing="keep"` (without `duration`) to keep them with `summary=None`.
 Topic presence does not establish sensor validity or synchronization.
 For message processing, `dc.read_mcap(path, topics="/joint_states", duration=10)` produces
 `McapSlice` windows. Apply your Python reader with `.map()` to compute features from their messages.

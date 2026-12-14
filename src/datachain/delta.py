@@ -1,9 +1,15 @@
+import hashlib
 from collections.abc import Sequence
 from copy import copy
 from functools import wraps
 from typing import TYPE_CHECKING, TypeVar
 
-from datachain.dataset import DatasetDependency, DatasetRecord
+from datachain.checkpoint_event import CheckpointEventType
+from datachain.dataset import (
+    DatasetDependency,
+    DatasetRecord,
+    create_dataset_full_name,
+)
 from datachain.error import (
     DatasetNotFoundError,
     DatasetVersionNotFoundError,
@@ -329,6 +335,43 @@ def _build_source_replay_input(
     )
 
 
+def delta_params_hash(delta_sources: Sequence["DatasetQuery"]) -> str | None:
+    """Return a combined reader-options hash across delta sources, if any."""
+    hashes = [
+        source.delta_spec.params_hash or ""
+        for source in delta_sources
+        if source.delta_spec is not None
+    ]
+    if not any(hashes):
+        return None
+    if len(hashes) == 1:
+        return hashes[0]
+    return hashlib.sha256("|".join(hashes).encode("utf-8")).hexdigest()
+
+
+def saved_delta_params_hash(
+    metastore,
+    job_id: str | None,
+    namespace_name: str,
+    project_name: str,
+    name: str,
+    version: str,
+) -> str | None:
+    """Return the recorded `delta_params_hash` for a saved dataset version, if any."""
+    if not job_id:
+        return None
+    full_name = create_dataset_full_name(namespace_name, project_name, name, version)
+    for event in reversed(list(metastore.get_checkpoint_events(job_id=job_id))):
+        if (
+            event.event_type == CheckpointEventType.DATASET_SAVE_COMPLETED
+            and event.dataset_name == full_name
+        ):
+            details = event.details or {}
+            val = details.get("delta_params_hash")
+            return val if isinstance(val, str) else None
+    return None
+
+
 def _all_sources_in_dependencies(
     delta_sources: Sequence["DatasetQuery"],
     dependencies: list[DatasetDependency | None],
@@ -399,6 +442,21 @@ def delta_retry_update(  # noqa: PLR0911
     if not _all_sources_in_dependencies(delta_sources, dependencies):
         _validate_result_keys(dc, delta_sources)
         return None, None, True
+    if (current_params_hash := delta_params_hash(delta_sources)) is not None:
+        latest_ver = dataset.get_version(latest_version)
+        if (
+            saved_delta_params_hash(
+                catalog.metastore,
+                latest_ver.job_id,
+                namespace_name,
+                project_name,
+                name,
+                latest_version,
+            )
+            != current_params_hash
+        ):
+            _validate_result_keys(dc, delta_sources)
+            return None, None, True
     _validate_result_keys(latest_dataset, delta_sources)
     _validate_result_keys(dc, delta_sources)
     updated_versions: dict[tuple[str, str, str], str] = {}
