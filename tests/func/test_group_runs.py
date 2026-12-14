@@ -7,6 +7,7 @@ import sqlalchemy as sa
 import datachain as dc
 from datachain import C, func
 from datachain.data_storage.warehouse import AbstractWarehouse
+from datachain.func.func import Func
 from datachain.lib.data_model import DataModel
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
@@ -382,6 +383,20 @@ def test_group_runs_aggregates(test_session):
         tags=func.collect("tag"),
         tag_str=func.concat("tag", separator=","),
         expr_sum=func.sum(C("t") + func.string.length("tag")),
+        pass_at_k=Func(
+            "pass_at_k",
+            lambda n, s, k: n + s + k,
+            cols=[func.count(), func.sum("t")],
+            args=[5],
+            result_type=int,
+        ),
+        pass_hat_k=Func(
+            "pass_hat_k",
+            lambda n, s, k: n * k + s,
+            cols=[func.count(), func.sum("t")],
+            args=[2],
+            result_type=int,
+        ),
     )
     assert runs.schema["peak_torque"] is float
     assert runs.schema["valid_opts"] is int
@@ -389,9 +404,11 @@ def test_group_runs_aggregates(test_session):
     assert runs.schema["tags"] == list[str]
     assert runs.schema["tag_str"] is str
     assert runs.schema["expr_sum"] is int
+    assert runs.schema["pass_at_k"] is int
+    assert runs.schema["pass_hat_k"] is int
     assert runs.order_by("run_idx").to_list() == [
-        ("r1", 0, 1, 2, 1, 2, 3.5, 15.0, 10.0, 3, 1, 5, ["a", "b"], "a,b", 5),
-        ("r1", 1, 4, 4, 0, 1, 2.0, 30.0, 30.0, 4, 0, None, ["d"], "d", 5),
+        ("r1", 0, 1, 2, 1, 2, 3.5, 15.0, 10.0, 3, 1, 5, ["a", "b"], "a,b", 5, 10, 7),
+        ("r1", 1, 4, 4, 0, 1, 2.0, 30.0, 30.0, 4, 0, None, ["d"], "d", 5, 10, 6),
     ]
 
 
@@ -541,6 +558,36 @@ _GR_ERRS: list[tuple[tuple[Any, ...], dict[str, Any], type[Exception], str | Non
     (("ok",), {"time": "t", "index": "sys__id"}, _C, "reserved for system"),
     (("ok",), {"time": "t", "peak": "t"}, _C, "expected Func object"),
     (("ok",), {"time": "t", "n": func.string.length("s")}, _P, "aggregate function"),
+    (
+        ("ok",),
+        {
+            "time": "t",
+            "p": Func(
+                "pass_at_k",
+                lambda n, c, k: n + c + k,
+                cols=["t", "start"],
+                args=[1],
+                result_type=float,
+            ),
+        },
+        _P,
+        "aggregate function",
+    ),
+    (
+        ("ok",),
+        {
+            "time": "t",
+            "p": Func(
+                "pass_hat_k",
+                lambda n, c, k: n + c + k,
+                cols=["t", "start"],
+                args=[1],
+                result_type=float,
+            ),
+        },
+        _P,
+        "aggregate function",
+    ),
     (("ok",), {"time": "t", "r": func.first("t")}, _P, "window functions"),
     (("ok",), {"time": "t", "r": func.sum(func.max("t"))}, _P, "nest aggregate"),
     (("ok",), {"time": "t", "d": func.min("doc")}, _P, "complex object"),

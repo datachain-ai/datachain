@@ -61,8 +61,6 @@ _GROUP_RUNS_AGG_NAMES = frozenset(
         "stddev_pop",
         "arg_max",
         "arg_min",
-        "pass_at_k",
-        "pass_hat_k",
     }
 )
 _GROUP_RUNS_WINDOW_NAMES = frozenset(
