@@ -839,6 +839,7 @@ class DataChain:
                 version=version,
                 project=project,
                 schema=schema,
+                checkpoint_hash=_hash,
                 description=description,
                 attrs=attrs,
                 update_version=update_version,
@@ -863,19 +864,7 @@ class DataChain:
                 )
             )
 
-            # Log checkpoint event for new dataset save
-            assert result.version is not None
-            full_dataset_name = create_dataset_full_name(
-                namespace_name, project_name, name, result.version
-            )
-            catalog.metastore.log_checkpoint_event(
-                job_id=self.job.id,
-                event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
-                step_type=CheckpointStepType.DATASET_SAVE,
-                run_group_id=self.job.run_group_id,
-                dataset_name=full_dataset_name,
-                checkpoint_hash=_hash,
-            )
+            self._log_completed_save(project, name, result.version, _hash)
 
         if self._checkpoints_enabled:
             catalog.metastore.get_or_create_checkpoint(self.job.id, _hash)
@@ -884,6 +873,21 @@ class DataChain:
                 [retry_attempt.id], status=CheckpointStatus.DELETED
             )
         return result
+
+    def _log_completed_save(
+        self, project: Project, name: str, version: str | None, checkpoint_hash: str
+    ) -> None:
+        assert version is not None
+        self.session.catalog.metastore.log_checkpoint_event(
+            job_id=self.job.id,
+            event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
+            step_type=CheckpointStepType.DATASET_SAVE,
+            run_group_id=self.job.run_group_id,
+            dataset_name=create_dataset_full_name(
+                project.namespace.name, project.name, name, version
+            ),
+            checkpoint_hash=checkpoint_hash,
+        )
 
     def _validate_version(self, version: str | None) -> None:
         """Validate dataset version if provided."""
@@ -986,6 +990,7 @@ class DataChain:
                     project.namespace.name,
                     project.name,
                     self.job.id,
+                    chain_hash,
                 )
             except JobAncestryDepthExceededError:
                 raise JobAncestryDepthExceededError(
@@ -1078,6 +1083,7 @@ class DataChain:
         version: str | None,
         project: Project,
         schema: dict,
+        checkpoint_hash: str,
         description: str | None,
         attrs: list[str] | None,
         update_version: str | None,
@@ -1107,7 +1113,7 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
-            return self._evolve(
+            result = self._evolve(
                 query=result_ds._query.save(
                     name=name,
                     version=version,
@@ -1120,6 +1126,9 @@ class DataChain:
                     **kwargs,
                 )
             )
+
+            self._log_completed_save(project, name, result.version, checkpoint_hash)
+            return result
 
         # Case 2: no changes → reuse last version
         if not has_changes:
