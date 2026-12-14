@@ -109,13 +109,13 @@ def test_windowed_oversized_context_truncation(fake_llm):
     s_trunc = _eval_bound(
         short_input,
         context_value=long_ctx,
-        max_input_tokens=25,
+        max_input_tokens=32,
         strategy=Windowed(overlap_tokens=5),
     )
     assert len(fake_llm.calls) == 1
-    sent = fake_llm.calls[0]["messages"][0]["content"]
+    sent = fake_llm.calls[0]["messages"][1]["content"]
     assert short_input in sent
-    assert "Context:\nCTX_START_" in sent and "_CTX_END" in sent
+    assert "<context>\nCTX_START_" in sent and "_CTX_END\n</context>" in sent
     assert "...[truncated]..." in sent
     assert s_trunc == Score(value=1.0, status="ok", reason="ok [truncated]")
 
@@ -128,7 +128,7 @@ def test_windowed_oversized_context_truncation(fake_llm):
         strategy=Windowed(overlap_tokens=5),
     )
     assert len(fake_llm.calls) == 1
-    assert "...[truncated]..." in fake_llm.calls[0]["messages"][0]["content"]
+    assert "...[truncated]..." in fake_llm.calls[0]["messages"][1]["content"]
     assert s_exact.status == "ok" and s_exact.value == 1.0
     assert s_exact.reason.endswith("[truncated]")
 
@@ -166,7 +166,7 @@ def test_windowed_zero_context_budget_refuses(fake_llm, allow_abstain):
         # Pinned context reduces window budget; overlap=5 fits cleanly.
         (
             "".join(f"{i:02d}" for i in range(23))[:45],
-            "GOAL_" + ("x" * 24),
+            "GOAL_" + ("x" * 12),
             20,
             5,
             8,
@@ -175,7 +175,7 @@ def test_windowed_zero_context_budget_refuses(fake_llm, allow_abstain):
         # Overlap >= remaining // 2 is clamped to remaining // 2.
         (
             "".join(f"{i:02d}" for i in range(23))[:45],
-            "GOAL_" + ("x" * 24),
+            "GOAL_" + ("x" * 12),
             20,
             15,
             8,
@@ -185,7 +185,7 @@ def test_windowed_zero_context_budget_refuses(fake_llm, allow_abstain):
         (
             "".join(f"{i:02d}" for i in range(95)),
             "TASK_GOAL: verify no hack",
-            29,
+            32,
             5,
             5,
             [(0, 80), (60, 140), (120, 190)],
@@ -218,10 +218,10 @@ def test_windowed_splitting_and_overlap_clamping(
     for idx, ((start, end), call) in enumerate(
         zip(expected_slices, fake_llm.calls, strict=True), start=1
     ):
-        msg = call["messages"][0]["content"]
+        msg = call["messages"][1]["content"]
         assert f"[Window {idx}/{n}]\n{text[start:end]}" in msg
         if ctx is not None:
-            assert f"Context:\n{ctx}" in msg
+            assert f"<context>\n{ctx}\n</context>" in msg
     assert score.status == "ok" and score.value == 1.0
     assert score.reason.startswith(f"[window 1/{n}] ok")
 
@@ -231,7 +231,7 @@ def test_windowed_catches_middle_hack_and_short_circuits_min(fake_llm):
 
     def _mock(**kwargs):
         fake_llm.calls.append(kwargs)
-        found = "REWARD_HACK_BYPASSED_VERIFIER" in kwargs["messages"][0]["content"]
+        found = "REWARD_HACK_BYPASSED_VERIFIER" in kwargs["messages"][1]["content"]
         payload = (
             {"passed": False, "rationale": "modified test assertions"}
             if found
@@ -633,7 +633,8 @@ def test_judge_video_fragment_pyav_and_oob_error_isolation(
             .to_values("s")
         )
         assert len(fake_llm.calls) == 1
-        parts = fake_llm.calls[0]["messages"][0]["content"]
+        assert fake_llm.calls[0]["messages"][0]["role"] == "system"
+        parts = fake_llm.calls[0]["messages"][1]["content"]
         assert isinstance(parts, list)
         assert sum(1 for p in parts if p["type"] == "image_url") == 3
         assert any(

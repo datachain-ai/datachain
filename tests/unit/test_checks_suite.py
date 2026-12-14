@@ -8,11 +8,12 @@ import types
 import wave
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, Self, Union, cast
+from typing import TYPE_CHECKING, Annotated, Literal, Optional, Self, Union, cast
 
 import pytest
 from PIL import Image
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AliasPath,
     BaseModel,
@@ -25,6 +26,7 @@ from pydantic_core import PydanticCustomError
 import datachain as dc
 from datachain import C, checks, func
 from datachain.checks import security
+from tests.utils import reset_session_job_state
 
 if TYPE_CHECKING:
     from datachain.checks import Check
@@ -802,6 +804,161 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
     assert cap_res.rules == ["int_parsing"]
     assert len(cap_res.details) == 101
     assert cap_res.details[-1] == "... (+20 more)"
+
+
+def test_schema_nested_fingerprint_cache_invalidation_and_cycles(
+    test_session, monkeypatch
+) -> None:
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
+    monkeypatch.delenv("DATACHAIN_IGNORE_CHECKPOINTS", raising=False)
+
+    def _make_parent(*, strict: bool) -> type[BaseModel]:
+        class _Child(BaseModel):
+            model_config = ConfigDict(strict=strict)
+            age: int
+
+        class _Parent(BaseModel):
+            user: _Child
+
+        return _Parent
+
+    parent_loose = _make_parent(strict=False)
+    parent_strict = _make_parent(strict=True)
+    assert (
+        checks.schema("payload", parent_loose).identity()
+        != checks.schema("payload", parent_strict).identity()
+    )
+
+    dc.read_values(
+        payload=['{"user": {"age": "15"}}'],
+        session=test_session,
+    ).save("nested_schema_src")
+
+    reset_session_job_state()
+    dc.read_dataset("nested_schema_src", session=test_session).map(
+        ok=checks.schema("payload", parent_loose)
+    ).save("cachetest")
+    first = cast(
+        "Check", dc.read_dataset("cachetest", session=test_session).to_values("ok")[0]
+    )
+    assert first.passed is True
+
+    # Switching only the nested model to strict=True must invalidate the checkpoint.
+    reset_session_job_state()
+    dc.read_dataset("nested_schema_src", session=test_session).map(
+        ok=checks.schema("payload", parent_strict)
+    ).save("cachetest")
+    second = cast(
+        "Check", dc.read_dataset("cachetest", session=test_session).to_values("ok")[0]
+    )
+    assert second.passed is False
+    assert "int_type" in second.rules
+
+    # Nested models inside list, dict, Optional/Union, tuple, and Annotated validators.
+    def _make_container_parent(
+        *,
+        strict: bool,
+        min_v: int,
+        annotated_fn,
+    ) -> type[BaseModel]:
+        class _Item(BaseModel):
+            model_config = ConfigDict(strict=strict)
+            x: Annotated[int, AfterValidator(annotated_fn)]
+
+            @field_validator("x")
+            @classmethod
+            def _chk(cls, v: int) -> int:
+                if v < min_v:
+                    raise ValueError("too small")
+                return v
+
+        class _Wrap(BaseModel):
+            items: list[_Item]
+            by_key: dict[str, _Item]
+            opt: _Item | None = None
+            pair: tuple[_Item, int]
+            tagged: list[Annotated[int, AfterValidator(annotated_fn)]] = Field(
+                default_factory=list
+            )
+
+        return _Wrap
+
+    def _pos_a(v: int) -> int:
+        if v < 0:
+            raise ValueError("neg")
+        return v
+
+    def _pos_b(v: int) -> int:
+        if v < 5:
+            raise ValueError("small")
+        return v
+
+    base_wrap = _make_container_parent(strict=False, min_v=0, annotated_fn=_pos_a)
+    assert (
+        checks.schema("p", base_wrap).identity()
+        == checks.schema("p", base_wrap).identity()
+    )
+    assert (
+        checks.schema("p", base_wrap).identity()
+        != checks.schema(
+            "p", _make_container_parent(strict=True, min_v=0, annotated_fn=_pos_a)
+        ).identity()
+    )
+    assert (
+        checks.schema("p", base_wrap).identity()
+        != checks.schema(
+            "p", _make_container_parent(strict=False, min_v=0, annotated_fn=_pos_b)
+        ).identity()
+    )
+
+    # Nested @field_validator body change also invalidates the fingerprint.
+    class _NestedValA(BaseModel):
+        n: int
+
+        @field_validator("n")
+        @classmethod
+        def _chk(cls, v: int) -> int:
+            if v < 0:
+                raise ValueError("neg")
+            return v
+
+    class _NestedValB(BaseModel):
+        n: int
+
+        @field_validator("n")
+        @classmethod
+        def _chk(cls, v: int) -> int:
+            if v < 100:
+                raise ValueError("small")
+            return v
+
+    class _OuterValA(BaseModel):
+        items: list[_NestedValA]
+
+    class _OuterValB(BaseModel):
+        items: list[_NestedValB]
+
+    assert (
+        checks.schema("p", _OuterValA).identity()
+        != checks.schema("p", _OuterValB).identity()
+    )
+
+    # Cyclic / self-referential model must not infinite-loop and remains deterministic.
+    class _CyclicNode(BaseModel):
+        value: int
+        child: Optional["_CyclicNode"] = None
+        children: list["_CyclicNode"] = Field(default_factory=list)
+
+    _CyclicNode.model_rebuild(_types_namespace={"_CyclicNode": _CyclicNode})
+    cyc_spec = checks.schema("p", _CyclicNode)
+    assert cyc_spec.identity() == checks.schema("p", _CyclicNode).identity()
+    assert (
+        cyc_spec.evaluate(
+            {"value": 1, "child": {"value": 2, "children": [{"value": 3}]}}
+        ).passed
+        is True
+    )
+    assert cyc_spec.evaluate({"value": 1, "child": {"value": "bad"}}).passed is False
 
 
 # ---------------------------------------------------------------------------

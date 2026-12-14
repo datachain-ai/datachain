@@ -426,21 +426,68 @@ class SignalSchema:
         return bases
 
     @staticmethod
-    def _serialize_custom_model(
-        version_name: str, fr: type[BaseModel], custom_types: dict[str, Any]
-    ) -> str:
-        """This serializes any custom type information to the provided custom_types
-        dict, and returns the name of the type serialized."""
-        if version_name in custom_types:
-            # This type is already stored in custom_types.
-            return version_name
-        fields = {}
-
+    def _serialize_model_fields(
+        fr: type[BaseModel],
+        custom_types: dict[str, Any],
+        seen_models: dict[str, type[BaseModel]] | None = None,
+    ) -> dict[str, str]:
+        fields: dict[str, str] = {}
         for field_name, info in fr.model_fields.items():
             field_type = info.annotation
             # All fields should be typed.
             assert field_type
-            fields[field_name] = SignalSchema._serialize_type(field_type, custom_types)
+            fields[field_name] = SignalSchema._serialize_type(
+                field_type, custom_types, seen_models
+            )
+        return fields
+
+    @staticmethod
+    def _serialize_custom_model(
+        version_name: str,
+        fr: type[BaseModel],
+        custom_types: dict[str, Any],
+        seen_models: dict[str, type[BaseModel]] | None = None,
+    ) -> str:
+        """This serializes any custom type information to the provided custom_types
+        dict, and returns the name of the type serialized."""
+        if seen_models is not None and seen_models.get(version_name) is fr:
+            return version_name
+
+        if version_name in custom_types:
+            existing = custom_types[version_name]
+            existing_fields = (
+                existing["fields"]
+                if isinstance(existing, dict) and "fields" in existing
+                else existing
+            )
+            candidate_custom_types = dict(custom_types)
+            candidate_seen = dict(seen_models) if seen_models is not None else {}
+            candidate_seen[version_name] = fr
+            fields = SignalSchema._serialize_model_fields(
+                fr, candidate_custom_types, candidate_seen
+            )
+            if fields == existing_fields:
+                custom_types.update(candidate_custom_types)
+                if seen_models is not None:
+                    for key, model in candidate_seen.items():
+                        seen_models.setdefault(key, model)
+                return version_name
+            first = seen_models.get(version_name) if seen_models is not None else None
+            first_desc = (
+                f"{ModelStore.get_module(first)}.{first.__qualname__}"
+                if first is not None
+                else version_name
+            )
+            second_desc = f"{ModelStore.get_module(fr)}.{fr.__qualname__}"
+            raise SignalSchemaError(
+                f"Model name collision for '{version_name}': "
+                f"'{first_desc}' and '{second_desc}' have incompatible schemas. "
+                "Rename one of the conflicting models."
+            )
+
+        if seen_models is not None:
+            seen_models[version_name] = fr
+        fields = SignalSchema._serialize_model_fields(fr, custom_types, seen_models)
 
         bases = SignalSchema._get_bases(fr)
 
@@ -460,7 +507,11 @@ class SignalSchema:
         return version_name
 
     @staticmethod
-    def _serialize_type(fr: Any, custom_types: dict[str, Any]) -> str:
+    def _serialize_type(
+        fr: Any,
+        custom_types: dict[str, Any],
+        seen_models: dict[str, type[BaseModel]] | None = None,
+    ) -> str:
         """Serialize a given type to a string, including automatic ModelStore
         registration, and save this type and subtypes to custom_types as well."""
         inner, is_opt = unwrap_optional(fr)
@@ -478,14 +529,17 @@ class SignalSchema:
                 # If the main type is Pydantic, then use the ModelStore version name.
                 type_name = st_version_name
             # Save this type to custom_types.
-            SignalSchema._serialize_custom_model(st_version_name, st, custom_types)
+            SignalSchema._serialize_custom_model(
+                st_version_name, st, custom_types, seen_models
+            )
         return type_name
 
     def serialize(self) -> dict[str, Any]:
         signals: dict[str, Any] = {}
         custom_types: dict[str, Any] = {}
+        seen_models: dict[str, type[BaseModel]] = {}
         for name, fr_type in self.values.items():
-            signals[name] = self._serialize_type(fr_type, custom_types)
+            signals[name] = self._serialize_type(fr_type, custom_types, seen_models)
         if custom_types:
             signals["_custom_types"] = custom_types
         return signals

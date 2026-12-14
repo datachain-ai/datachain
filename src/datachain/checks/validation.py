@@ -1,6 +1,7 @@
 import codecs
 import inspect
 import json
+import math
 import re
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
+from pydantic.fields import FieldInfo
 
 from datachain.checks.security import _MAX_CHECK_DETAILS
 from datachain.checks.spec import CheckSpec
@@ -19,7 +21,7 @@ from datachain.checks.types import Check
 from datachain.hash_utils import hash_callable
 from datachain.lib.file import AudioFile, File, ImageFile, VideoFile
 
-_SCHEMA_FP_VERSION = 3
+_SCHEMA_FP_VERSION = 4
 _MEDIA_FP_VERSION = 3
 _HEADER_SNIFF_BYTES = 4096
 _STREAM_CHUNK_BYTES = 64 * 1024
@@ -105,8 +107,18 @@ _SCHEMA_CONFIG_FLAGS = (
     "strict",
     "extra",
     "str_strip_whitespace",
+    "str_to_lower",
+    "str_to_upper",
+    "str_min_length",
+    "str_max_length",
     "coerce_numbers_to_str",
     "populate_by_name",
+    "validate_by_name",
+    "validate_by_alias",
+    "allow_inf_nan",
+    "validate_default",
+    "from_attributes",
+    "arbitrary_types_allowed",
 )
 
 _OBJ_ADDR_RE = re.compile(r"<[^>]*\bat 0x[0-9a-fA-F]+>")
@@ -288,24 +300,78 @@ def _validate_schema(value: Any, *, model: type[BaseModel]) -> Check:
     return Check(passed=True)
 
 
-def _schema_fingerprint(model: type[BaseModel]) -> tuple[Any, ...]:
-    try:
-        schema_repr: Any = json.dumps(model.model_json_schema(), sort_keys=True)
-    except Exception:  # noqa: BLE001
-        schema_repr = tuple(
-            (
-                fname,
-                repr(finfo.annotation),
-                finfo.alias,
-                repr(finfo.validation_alias),
-                finfo.is_required(),
-                repr(finfo.metadata),
+def _stable_repr(val: Any) -> str:
+    return _HEX_ADDR_RE.sub("<addr>", _OBJ_ADDR_RE.sub("<obj>", repr(val)))
+
+
+def _json_safe_config_value(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return val
+    return _stable_repr(val)
+
+
+def _fingerprint_callable(func: Any) -> str:
+    if isinstance(func, (classmethod, staticmethod)):
+        func = func.__func__
+    if inspect.isfunction(func) or inspect.ismethod(func):
+        digest = hash_callable(func)
+        if getattr(func, "__name__", None) == "<lambda>" and hasattr(func, "__code__"):
+            code = func.__code__
+            return (
+                f"{digest}:{_stable_repr(code.co_consts)}:{_stable_repr(code.co_names)}"
             )
-            for fname, finfo in sorted(model.model_fields.items())
+        return digest
+    if inspect.isclass(func) or isinstance(
+        func,
+        (
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+            types.MethodDescriptorType,
+            types.WrapperDescriptorType,
+        ),
+    ):
+        mod = getattr(func, "__module__", "") or ""
+        qual = getattr(func, "__qualname__", None) or getattr(func, "__name__", "")
+        return f"builtin:{mod}.{qual}"
+    call_attr = inspect.getattr_static(type(func), "__call__", None)
+    if inspect.isfunction(call_attr) or inspect.ismethod(call_attr):
+        return hash_callable(func)
+    return f"callable:{_stable_repr(func)}"
+
+
+def _fingerprint_field_default(finfo: FieldInfo) -> tuple[str, str | None]:
+    if finfo.default_factory is not None:
+        return ("factory", _fingerprint_callable(finfo.default_factory))
+    if not finfo.is_required():
+        return ("default", _stable_repr(finfo.default))
+    return ("required", None)
+
+
+def _fingerprint_metadata(meta: Any) -> Any:
+    if isinstance(meta, FieldInfo):
+        return (
+            "FieldInfo",
+            meta.alias,
+            _stable_repr(meta.validation_alias),
+            _fingerprint_field_default(meta),
+            tuple(_fingerprint_metadata(m) for m in meta.metadata),
         )
-    cfg = model.model_config
-    config_flags = {flag: cfg.get(flag) for flag in _SCHEMA_CONFIG_FLAGS}
-    decorators = getattr(model, "__pydantic_decorators__", None)
+    func = getattr(meta, "func", None)
+    if callable(func):
+        return (
+            type(meta).__qualname__,
+            _fingerprint_callable(func),
+            _stable_repr(meta),
+        )
+    if callable(meta):
+        return (type(meta).__qualname__, _fingerprint_callable(meta))
+    return _stable_repr(meta)
+
+
+def _fingerprint_model_validators(cls: type[BaseModel]) -> tuple[tuple[Any, ...], ...]:
+    decorators = getattr(cls, "__pydantic_decorators__", None)
     validator_fps: list[tuple[Any, ...]] = []
     if decorators is not None:
         for kind in (
@@ -320,13 +386,84 @@ def _schema_fingerprint(model: type[BaseModel]) -> tuple[Any, ...]:
                 fields = tuple(getattr(info, "fields", ()))
                 mode = getattr(info, "mode", None)
                 validator_fps.append(
-                    (kind, vname, fields, mode, hash_callable(dec.func))
+                    (kind, vname, fields, mode, _fingerprint_callable(dec.func))
                 )
+    return tuple(validator_fps)
+
+
+def _schema_fingerprint(model: type[BaseModel]) -> tuple[Any, ...]:
+    try:
+        schema_repr: Any = json.dumps(model.model_json_schema(), sort_keys=True)
+    except Exception:  # noqa: BLE001
+        schema_repr = tuple(
+            (
+                fname,
+                _stable_repr(finfo.annotation),
+                finfo.alias,
+                _stable_repr(finfo.validation_alias),
+                finfo.is_required(),
+                tuple(_fingerprint_metadata(m) for m in finfo.metadata),
+            )
+            for fname, finfo in sorted(model.model_fields.items())
+        )
+
+    seen: set[type[BaseModel]] = set()
+    model_fps: list[tuple[Any, ...]] = []
+
+    def _walk_type(tp: Any, inline_meta: list[Any]) -> None:
+        if tp is None or tp is type(None) or tp is Ellipsis:
+            return
+        if inspect.isclass(tp) and issubclass(tp, BaseModel):
+            _walk_model(tp)
+            return
+        origin = get_origin(tp)
+        if origin is Annotated:
+            args = get_args(tp)
+            if args:
+                _walk_type(args[0], inline_meta)
+                for meta in args[1:]:
+                    inline_meta.append(_fingerprint_metadata(meta))
+            return
+        if origin is not None:
+            if inspect.isclass(origin) and issubclass(origin, BaseModel):
+                _walk_model(origin)
+            for arg in get_args(tp):
+                _walk_type(arg, inline_meta)
+
+    def _walk_model(cls: type[BaseModel]) -> None:
+        if cls in seen:
+            return
+        seen.add(cls)
+        cfg = cls.model_config
+        config_flags = {
+            flag: _json_safe_config_value(cfg.get(flag))
+            for flag in _SCHEMA_CONFIG_FLAGS
+        }
+        validator_fps = _fingerprint_model_validators(cls)
+        field_fps: list[tuple[Any, ...]] = []
+        for fname, finfo in sorted(cls.model_fields.items()):
+            inline_meta: list[Any] = []
+            _walk_type(finfo.annotation, inline_meta)
+            field_fps.append(
+                (
+                    fname,
+                    _stable_repr(finfo.annotation),
+                    finfo.alias,
+                    _stable_repr(finfo.validation_alias),
+                    _fingerprint_field_default(finfo),
+                    tuple(_fingerprint_metadata(m) for m in finfo.metadata),
+                    tuple(inline_meta),
+                )
+            )
+        model_fps.append(
+            (cls.__qualname__, config_flags, validator_fps, tuple(field_fps))
+        )
+
+    _walk_model(model)
     return (
         model.__qualname__,
         schema_repr,
-        config_flags,
-        tuple(validator_fps),
+        tuple(model_fps),
         _SCHEMA_FP_VERSION,
     )
 
