@@ -301,6 +301,53 @@ def test_checkpoints_check_valid_chain_is_returned(
     assert ds.order_by("num").to_list("num") == [(1,), (2,), (3,), (4,), (5,), (6,)]
 
 
+@pytest.mark.parametrize("remove_first", [False, True])
+def test_checkpoint_reuse_matches_chain_when_saves_share_name(
+    test_session, nums_dataset, remove_first
+):
+    first = nums_dataset.filter(dc.C.num <= 1).save("filtered")
+    second = nums_dataset.filter(dc.C.num <= 3).save("filtered")
+    if remove_first:
+        test_session.catalog.remove_dataset(
+            "filtered", version=first.version, force=True
+        )
+
+    result = nums_dataset.filter(dc.C.num <= 1).save("filtered")
+
+    assert result.to_values("num") == [1]
+    if remove_first:
+        assert result.version not in (first.version, second.version)
+    else:
+        assert result.version == first.version
+
+
+def test_checkpoint_ignores_recreated_version(test_session, nums_dataset):
+    first = nums_dataset.filter(dc.C.num <= 1).save("filtered")
+    test_session.catalog.remove_dataset("filtered", force=True, keep_metadata=False)
+    replacement = nums_dataset.filter(dc.C.num <= 3).save("filtered")
+    assert replacement.version == first.version
+
+    result = nums_dataset.filter(dc.C.num <= 1).save("filtered")
+    assert result.to_values("num") == [1]
+
+
+def test_checkpoint_reuse_after_delta_update(test_session, nums_dataset, capsys):
+    def save():
+        return dc.read_dataset(
+            "nums", session=test_session, delta=True, delta_on="num"
+        ).save("delta_result")
+
+    save()
+    dc.read_values(num=[1, 2, 3], session=test_session).save("nums")
+    updated = save()
+    capsys.readouterr()
+
+    assert save().version == updated.version
+    assert (
+        f"Reusing dataset 'delta_result@{updated.version}'" in capsys.readouterr().err
+    )
+
+
 def test_checkpoint_reuse_reports_reused_dataset_version(
     test_session, capsys, nums_dataset
 ):
