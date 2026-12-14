@@ -151,14 +151,6 @@ def _collect_models(
     return True
 
 
-def _literal_args(anno: Any) -> tuple[Any, ...] | None:
-    while get_origin(anno) is Annotated:
-        anno = get_args(anno)[0]
-    if get_origin(anno) is Literal:
-        return get_args(anno)
-    return None
-
-
 def _same_origin_type(
     t1: Any, t2: Any, o1: Any, o2: Any, seen: set[tuple[int, int]] | None
 ) -> bool:
@@ -276,24 +268,6 @@ def _widened_model_fingerprint(
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, default=repr).encode()
     ).hexdigest()
-
-
-def _widen_non_model_inner(l_inner: Any, r_inner: Any) -> Any:
-    """Widen compatible non-model inner types (str Literals)."""
-    l_lit, r_lit = _literal_args(l_inner), _literal_args(r_inner)
-    if (
-        l_lit is not None
-        and r_lit is not None
-        and all(isinstance(v, str) for v in (*l_lit, *r_lit))
-    ):
-        return Literal[tuple(dict.fromkeys((*l_lit, *r_lit)))]
-    if (
-        l_lit is not None and r_inner is str and all(isinstance(v, str) for v in l_lit)
-    ) or (
-        r_lit is not None and l_inner is str and all(isinstance(v, str) for v in r_lit)
-    ):
-        return str
-    return _NO_WIDENED_MATCH
 
 
 class _UnionSchemaWidener:
@@ -818,12 +792,6 @@ class _UnionSchemaWidener:
 
         if not multi_arm and _same_type(l_inner, r_inner):
             merged_inner: Any = l_inner
-        elif (
-            not multi_arm
-            and (widened_scalar := _widen_non_model_inner(l_inner, r_inner))
-            is not _NO_WIDENED_MATCH
-        ):
-            merged_inner = widened_scalar
         elif (
             not multi_arm
             and ModelStore.is_pydantic(l_inner)

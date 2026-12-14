@@ -413,28 +413,6 @@ def test_serialize_and_deserialize_model_store_safety(fresh_model_store):
     restored_child = SignalSchema.deserialize(child_saved).values["c"]
     assert set(restored_child.model_fields) == {"x", "y"}
 
-    lit_old = _m("LitState", state=(Literal["old"], ...))
-    lit_saved = SignalSchema({"m": lit_old}).serialize()
-    _m("LitState", state=(Literal["new"], ...))
-    assert SignalSchema.deserialize(lit_saved).values["m"](state="old").state == "old"
-
-    # Legacy schemas omit `literal_values`; keep registered model classes.
-    class LegacyVerdict(DataModel):
-        status: Literal["ok", "fail"]
-
-        def is_ok(self) -> bool:
-            return self.status == "ok"
-
-    class LegacyWrapper(DataModel):
-        verdict: LegacyVerdict
-
-    nested_saved = SignalSchema({"w": LegacyWrapper}).serialize()
-    for ct_dict in nested_saved["_custom_types"].values():
-        ct_dict.pop("literal_values", None)
-    restored_w = SignalSchema.deserialize(nested_saved).values["w"]
-    assert restored_w is LegacyWrapper
-    assert restored_w(verdict=LegacyVerdict(status="ok")).verdict.is_ok() is True
-
     rv1 = _m("ReconstView", x=(int, ...))
     rv1_saved = SignalSchema({"v": rv1}).serialize()
     ModelStore.store = {}
@@ -463,9 +441,7 @@ def test_serialize_and_deserialize_model_store_safety(fresh_model_store):
     assert ModelStore.get("ReconstView", 1) is rv2
 
 
-def test_union_widens_and_validates_literal_fields_and_containers(
-    test_session, fresh_model_store
-):
+def test_union_validates_literal_fields_and_containers(test_session, fresh_model_store):
     assert not _same_type(Literal["a"], Literal["b"])
     assert not _same_type(Literal[1], Literal[True])
     assert _same_type(Literal["a", "b"], Literal["b", "a"])
@@ -481,26 +457,18 @@ def test_union_widens_and_validates_literal_fields_and_containers(
     c2 = _row(test_session, 2, "m", lit_b(kind="b"), lit_b)
     c3 = _row(test_session, 3, "m", lit_str(kind="freeform"), lit_str)
 
-    u_lit = c1.union(c2).order_by("id")
-    assert u_lit.schema["m"].model_fields["kind"].annotation == Literal["a", "b"]
-    assert [(i, m.kind) for i, m in u_lit.to_list("id", "m")] == [(1, "a"), (2, "b")]
-    u_str = c1.union(c3).order_by("id")
-    assert u_str.schema["m"].model_fields["kind"].annotation is str
-    assert [(i, m.kind) for i, m in u_str.to_list("id", "m")] == [
-        (1, "a"),
-        (3, "freeform"),
-    ]
+    # Differing Literal sets and Literal-vs-str are rejected cleanly.
+    with pytest.raises(UnionSchemaMismatchError, match=r"m\.kind"):
+        c1.union(c2)
+    with pytest.raises(UnionSchemaMismatchError, match=r"m\.kind"):
+        c1.union(c3)
 
     list_a = _m("LitListField", tags=(list[Literal["a"]], ...))
     list_b = _m("LitListField", tags=(list[Literal["b"]], ...))
     list_int = _m("LitListField", tags=(list[int], ...))
     lc1 = _row(test_session, 1, "m", list_a(tags=["a"]), list_a)
-    lu = lc1.union(_row(test_session, 2, "m", list_b(tags=["b"]), list_b)).order_by(
-        "id"
-    )
-    assert lu.schema["m"].model_fields["tags"].annotation == list[Literal["a", "b"]]
-    assert [(i, m.tags) for i, m in lu.to_list("id", "m")] == [(1, ["a"]), (2, ["b"])]
-
+    with pytest.raises(UnionSchemaMismatchError, match=r"m\.tags"):
+        lc1.union(_row(test_session, 2, "m", list_b(tags=["b"]), list_b))
     with pytest.raises(UnionSchemaMismatchError, match=r"m\.tags"):
         lc1.union(_row(test_session, 3, "m", list_int(tags=[1]), list_int))
     lit_int = _m("LitIntField", kind=(int, ...))
@@ -669,45 +637,6 @@ def test_deserialize_file_subclass_legacy_added_columns(fresh_model_store):
     assert restored_child is not ChildLegacyFile
     assert issubclass(restored_child, ParentLegacyFile)
     assert issubclass(restored_child, File)
-
-
-def test_delta_with_evolved_literal_models(test_session, fresh_model_store):
-    src, res = _uid("delta_lit_src"), _uid("delta_lit_res")
-    dc.read_values(id=[1, 2], session=test_session).save(src)
-
-    shared = {
-        "tier": (Literal["free", "pro"] | None, None),
-        "tags": (list[Literal["x", "y"]], ...),
-        "score": (float, ...),
-    }
-
-    def _save_meta(cls: Any, **kw: Any) -> None:
-        dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
-            meta=lambda id: cls(**kw, score=float(id)), output=cls
-        ).save(res)
-
-    meta_v1 = _m("LitEvoMeta", kind=(Literal["cat", "dog"], ...), **shared)
-    _save_meta(meta_v1, kind="cat", tier="free", tags=["x"])
-
-    meta_v2 = _m(
-        "LitEvoMeta",
-        kind=(Literal["cat", "dog", "bird"], ...),
-        **shared,
-        color=(str | None, None),
-    )
-    dc.read_values(id=[1, 2, 3], session=test_session).save(src)
-    _save_meta(meta_v2, kind="bird", tier=None, tags=["y"], color="brown")
-
-    rows = (
-        dc.read_dataset(res, version="1.0.1", session=test_session)
-        .order_by("id")
-        .to_list("id", "meta")
-    )
-    assert [(i, m.kind, m.tier, m.tags, m.color) for i, m in rows] == [
-        (1, "cat", "free", ["x"], None),
-        (2, "cat", "free", ["x"], None),
-        (3, "bird", None, ["y"], "brown"),
-    ]
 
 
 def test_deserialize_preserves_user_class_across_legacy_type_formats(
@@ -936,22 +865,7 @@ def test_serialize_conflicts_staging_and_plain_basemodel(fresh_model_store):
     assert set(restored.model_fields) == {"a"}
 
 
-def test_nested_literals_aliases_and_cache_refill(fresh_model_store):
-    # Nested Literal values round-trip and distinguish different literal sets.
-    m_a = _m("NestedLit", tags=(list[Literal["a"]], ...))
-    saved_a = SignalSchema({"m": m_a}).serialize()
-    m_b = _m("NestedLit", tags=(list[Literal["b"]], ...))
-    restored_a = SignalSchema.deserialize(saved_a).values["m"]
-    assert restored_a is not m_b
-    assert restored_a.model_fields["tags"].annotation == list[Literal["a"]]
-
-    # Reordered Literal args reuse live class and serialize together cleanly.
-    l1 = _m("ReordLit", kind=(Literal["a", "b"], ...))
-    saved_l1 = SignalSchema({"m": l1}).serialize()
-    l2 = _m("ReordLit", kind=(Literal["b", "a"], ...))
-    assert SignalSchema.deserialize(saved_l1).values["m"] is l2
-    SignalSchema({"x": l1, "y": l2}).serialize()
-
+def test_aliases_and_cache_refill(fresh_model_store):
     # Legacy List[Union[int, NoneType]] matches live list[int | None], while
     # stored `int` does NOT match a live required `int | None`.
     class AliasLive(DataModel):

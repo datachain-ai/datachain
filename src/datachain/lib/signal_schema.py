@@ -20,11 +20,9 @@ from operator import itemgetter
 from typing import (
     IO,
     TYPE_CHECKING,
-    Annotated,
     Any,
     ClassVar,
     Final,
-    Literal,
     NamedTuple,
     Optional,
     Union,
@@ -218,7 +216,6 @@ class CustomType(BaseModel):
     hidden_fields: list[str] | None = None
     partial_fingerprint: str | None = None
     excluded_added_fields: list[str] | None = None
-    literal_values: dict[str, list[Any]] | None = None
 
     @classmethod
     def deserialize(cls, data: dict[str, Any], type_name: str) -> "CustomType":
@@ -248,57 +245,6 @@ _TYPING_ALIAS_HEADS = {
     "Set": "set",
     "FrozenSet": "frozenset",
 }
-
-
-def _extract_literal_values(anno: Any, key: str, out: dict[str, list[Any]]) -> None:
-    inner, _ = unwrap_optional(anno)
-    while get_origin(inner) is Annotated:
-        inner = get_args(inner)[0]
-    origin = get_origin(inner)
-    if origin is Literal:
-        out[key] = list(get_args(inner))
-    elif origin in (list, dict, Sequence, Mapping):
-        for i, arg in enumerate(get_args(inner)):
-            _extract_literal_values(arg, f"{key}[{i}]", out)
-
-
-def _apply_literal_values(
-    anno: Any, key: str, literal_values: Mapping[str, list[Any]]
-) -> Any:
-    inner, is_opt = unwrap_optional(anno)
-    if key in literal_values and (vals := tuple(literal_values[key])):
-        lit: Any = Literal[vals]
-        return (lit | None) if is_opt else lit
-    origin = get_origin(inner)
-    args = get_args(inner)
-    if origin in (list, dict, Sequence, Mapping) and args:
-        new_args = tuple(
-            _apply_literal_values(arg, f"{key}[{i}]", literal_values)
-            for i, arg in enumerate(args)
-        )
-        if new_args != args:
-            rebuilt = origin[new_args[0]] if len(new_args) == 1 else origin[new_args]
-            return (rebuilt | None) if is_opt else rebuilt
-    return anno
-
-
-def _canonical_literal_values(
-    literal_map: Mapping[str, list[Any]] | None,
-) -> dict[str, set[tuple[str, Any]]]:
-    return {
-        k: {(type(v).__qualname__, v) for v in vals}
-        for k, vals in (literal_map or {}).items()
-    }
-
-
-def _same_custom_type_dump(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
-    if a == b:
-        return True
-    return {k: v for k, v in a.items() if k != "literal_values"} == {
-        k: v for k, v in b.items() if k != "literal_values"
-    } and _canonical_literal_values(
-        a.get("literal_values")
-    ) == _canonical_literal_values(b.get("literal_values"))
 
 
 def _is_real_builtin_model(model: type[BaseModel], model_name: str) -> bool:
@@ -399,19 +345,9 @@ def _entry_matches_stored(
         for f in sorted(live_data.get("hidden_fields") or ())
         if f not in missing_added
     ]
-    lits_ok = target_ct.literal_values is None or _canonical_literal_values(
-        target_ct.literal_values
-    ) == _canonical_literal_values(
-        {
-            k: v
-            for k, v in (live_data.get("literal_values") or {}).items()
-            if k.split("[", 1)[0] not in missing_added
-        }
-    )
     live_model_fields = live_model.model_fields if live_model is not None else {}
     return (
         hidden_ok
-        and lits_ok
         and sorted(excluded) == sorted(live_data.get("excluded_added_fields") or ())
         and all(
             _field_str_matches(
@@ -806,11 +742,6 @@ class SignalSchema:
                 _seen_ids=seen_ids,
                 _to_register=_to_register,
             )
-            literal_values: dict[str, list[Any]] = {}
-            for field_name, info in fr.model_fields.items():
-                field_type = info.annotation
-                assert field_type
-                _extract_literal_values(field_type, field_name, literal_values)
 
             bases = SignalSchema._get_bases(fr)
 
@@ -824,7 +755,6 @@ class SignalSchema:
                 excluded_added_fields=list(excluded)
                 if (excluded := getattr(fr, "_excluded_file_fields", ()))
                 else None,
-                literal_values=literal_values or None,
             )
             dumped = ct.model_dump(exclude_none=True)
             custom_types[version_name] = dumped
@@ -975,14 +905,10 @@ class SignalSchema:
             ):
                 return existing
 
-            fields: dict[str, Any] = {}
-            for field_name, field_type_str in ct.fields.items():
-                field_type = SignalSchema._resolve_type(field_type_str, custom_types)
-                if ct.literal_values:
-                    field_type = _apply_literal_values(
-                        field_type, field_name, ct.literal_values
-                    )
-                fields[field_name] = field_type
+            fields = {
+                field_name: SignalSchema._resolve_type(field_type_str, custom_types)
+                for field_name, field_type_str in ct.fields.items()
+            }
 
             base_model = _resolve_base_model(ct)
 
