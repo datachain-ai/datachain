@@ -857,7 +857,7 @@ def test_range_fallback_stream_seek_read1_and_errors(tmp_path, catalog, monkeypa
         def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
             raise ValueError("no range support on seek")
 
-        def read1(self, size: int = -1) -> bytes:
+        def read1(self, size: int | None = -1) -> bytes:
             raise ValueError("no range support on read1")
 
     monkeypatch.setattr(File, "ensure_cached", lambda _self: None)
