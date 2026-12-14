@@ -285,7 +285,7 @@ def _build_schema_node(
             child_specs.append(
                 (TYPE_TAG_FIELD, str | None, is_hidden, None, guards, "optional_tag")
             )
-        hidden = getattr(typ, "_hidden_fields", None) or ()
+        hidden = getattr(fr, "_hidden_fields", None) or ()
         for fname, finfo in fr.model_fields.items():
             child_specs.append(
                 (

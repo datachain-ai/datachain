@@ -34,38 +34,59 @@ def _select_union_arm(
     return None, 0
 
 
-def resolve_arm_node(graph: SchemaGraph, path: str) -> SchemaNode | None:
+def _match_seg(
+    candidates: list[SchemaNode], rem: str, sep: str
+) -> tuple[SchemaNode | None, str]:
+    best: SchemaNode | None = None
+    for cand in candidates:
+        n = cand.raw_name
+        if (rem == n or rem.startswith(n + sep)) and (
+            best is None or len(n) > len(best.raw_name)
+        ):
+            best = cand
+    if best is None:
+        return None, rem
+    return best, rem[len(best.raw_name) + len(sep) :]
+
+
+def resolve_arm_node(
+    graph: SchemaGraph, path: str, *, allow_dunder: bool = False
+) -> SchemaNode | None:
     """Resolve a readable union arm path (``block.name`` -> ``block.Text.name``).
     Returns the canonical ``SchemaNode`` only when at least one union arm was
     traversed/rewritten, else ``None``. Raises ``SignalResolvingError`` if
     ambiguous across arms."""
-    parts = path.split(".") if "." in path else path.split(DEFAULT_DELIMITER)
-    if len(parts) < 2:
+    if "." in path:
+        sep = "."
+    elif allow_dunder and DEFAULT_DELIMITER in path:
+        sep = DEFAULT_DELIMITER
+    else:
         return None
-    cur = graph.roots.get(parts[0])
-    if cur is None:
-        return None
+
+    cur, rem = _match_seg(list(graph.roots.values()), path, sep)
     rewrote = False
-    i = 1
-    while i < len(parts):
+    while cur is not None and rem:
         if cur.is_multiarm_union:
-            arm_node, consumed = _select_union_arm(cur, parts[i])
-            if arm_node is None:
-                return None
-            cur = arm_node
+            arms = [c for c in cur.children if not c.is_type_tag]
+            hit, rem_after = _match_seg(arms, rem, sep)
+            if hit is not None:
+                cur, rem, rewrote = hit, rem_after, True
+                continue
+            matches = [
+                a
+                for a in arms
+                if _match_seg([c for c in a.children if not c.is_type_tag], rem, sep)[0]
+                is not None
+            ]
+            if len(matches) > 1:
+                _select_union_arm(cur, rem.split(sep, 1)[0])
+            cur = matches[0] if matches else None
             rewrote = True
-            i += consumed
         else:
-            seg = parts[i]
-            nxt = next(
-                (c for c in cur.children if not c.is_type_tag and c.raw_name == seg),
-                None,
+            cur, rem = _match_seg(
+                [c for c in cur.children if not c.is_type_tag], rem, sep
             )
-            if nxt is None:
-                return None
-            cur = nxt
-            i += 1
-    return cur if rewrote else None
+    return cur if cur is not None and rewrote else None
 
 
 def multiarm_root_error(
@@ -101,6 +122,10 @@ def resolve_user_path(
     if node is None and "." in name:
         node = resolve_arm_node(graph, name)
     if node is not None:
+        if node.is_type_tag:
+            raise DataChainColumnError(
+                name, "internal _type_tag column cannot be selected directly"
+            )
         if not allow_subtree and not node.is_leaf:
             if (err := multiarm_root_error(graph, name, node)) is not None:
                 raise err
@@ -111,9 +136,17 @@ def resolve_user_path(
         err := multiarm_root_error(graph, name)
     ) is not None:
         raise err
-    raise SignalResolvingError(
-        name.split(".") if "." in name else [name], "is not found"
-    )
+    parts = name.split(".") if "." in name else [name]
+    if (
+        "." not in name
+        and DEFAULT_DELIMITER in name
+        and (cand := graph.leaf_by_db.get(name) or graph.node_by_db.get(name))
+        is not None
+    ):
+        raise SignalResolvingError(
+            parts, f"is not found (did you mean '{cand.dotted}'?)"
+        )
+    raise SignalResolvingError(parts, "is not found")
 
 
 def resolve_db_column(
@@ -132,7 +165,7 @@ def resolve_db_column(
         node = graph.node_by_db.get(db_name)
     if node is None:
         # Handle DB-style arm shorthand or dotted inputs passed internally.
-        arm = resolve_arm_node(graph, db_name)
+        arm = resolve_arm_node(graph, db_name, allow_dunder=True)
         if arm is not None and (with_subtree or arm.is_leaf):
             node = arm
         elif "." in db_name:
@@ -159,7 +192,7 @@ def resolve_col_ref(graph: SchemaGraph, col: Column) -> SchemaNode | None:
     raw = getattr(col, "signal_name", col.name)
     node = graph.by_dotted.get(raw)
     if node is None and ("." in raw or DEFAULT_DELIMITER in raw):
-        node = resolve_arm_node(graph, raw)
+        node = resolve_arm_node(graph, raw, allow_dunder=True)
     if node is None:
         node = graph.leaf_by_db.get(col.name)
     if node is not None:

@@ -1188,7 +1188,11 @@ class SignalSchema:
     def type_tag_column(self, db_col: str) -> str | None:
         """DB name of the ``_type_tag`` discriminator when ``db_col`` is itself a
         tagged-union node (``Optional[DataModel]`` or a multi-arm union), else None."""
-        node = self._graph.by_dotted.get(db_col) or self._graph.node_by_db.get(db_col)
+        node = (
+            self._graph.by_dotted.get(db_col)
+            or (resolve_arm_node(self._graph, db_col) if "." in db_col else None)
+            or self._graph.node_by_db.get(db_col)
+        )
         return node.type_tag_col if node is not None else None
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
@@ -1270,20 +1274,22 @@ class SignalSchema:
         node = self._graph.leaf_by_db.get(db_col) or self._graph.node_by_db.get(db_col)
         return node.tagged_parent_tuple() if node is not None else None
 
-    def multiarm_union_root(self, col: str) -> str | None:
+    def multiarm_union_root(
+        self, col: str, *, allow_dunder: bool = False
+    ) -> str | None:
         """Dotted name of the outermost multi-arm union enclosing ``col``, else None."""
         node = self._graph.by_dotted.get(col)
-        if node is None and ("." in col or DEFAULT_DELIMITER in col):
+        if node is None and ("." in col or (allow_dunder and DEFAULT_DELIMITER in col)):
             sep = "." if "." in col else DEFAULT_DELIMITER
             try:
-                node = resolve_arm_node(self._graph, col)
+                node = resolve_arm_node(self._graph, col, allow_dunder=allow_dunder)
             except SignalResolvingError:
                 parts = col.split(sep)
                 lookup = self._graph.by_dotted if sep == "." else self._graph.node_by_db
                 for i in range(len(parts) - 1, 0, -1):
                     if (node := lookup.get(sep.join(parts[:i]))) is not None:
                         break
-        if node is None:
+        if node is None and allow_dunder:
             node = self._graph.node_by_db.get(ColumnMeta.to_db_name(col))
         root = self._graph.multiarm_root_for(node) if node is not None else None
         return root.dotted if root is not None else None
@@ -1296,14 +1302,13 @@ class SignalSchema:
             if n.added_file_info is not None
         ]
 
-    def resolve_arm_path(self, path: str) -> str | None:
+    def resolve_arm_path(self, path: str, *, allow_dunder: bool = False) -> str | None:
         """Validate + normalize a readable arm path, e.g. ``block.name`` ->
-        ``block.Text.name`` (arms are stored under their type name). ``path`` may be
-        dotted or ``__``-joined. None when not a multi-arm union arm; raises on an
-        ambiguous field."""
+        ``block.Text.name`` (arms are stored under their type name). None when not a
+        multi-arm union arm; raises on an ambiguous field."""
         if path in self._graph.roots:
             return None
-        node = resolve_arm_node(self._graph, path)
+        node = resolve_arm_node(self._graph, path, allow_dunder=allow_dunder)
         return node.dotted if node is not None else None
 
     def to_db_col(self, name: str) -> str:
@@ -1455,9 +1460,9 @@ class SignalSchema:
                 new_values[name] = value
 
             if is_nested:
-                widened = self.multiarm_union_root(name) is not None and (
-                    unwrap_optional(new_values[name])[0] == current_type
-                )
+                widened = self.multiarm_union_root(
+                    name, allow_dunder=True
+                ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
                 if current_type != new_values[name] and not widened:
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
@@ -1730,6 +1735,10 @@ class SignalSchema:
                             f"{parent.model_cls.__name__}"
                         )
                     raise SignalSchemaError(f"Column {column} not found in the schema")
+            if self._graph.by_dotted[column].is_type_tag:
+                raise DataChainColumnError(
+                    column, "internal _type_tag column cannot be selected directly"
+                )
             return parts
 
         def _merge_selection(parts: list[str]) -> None:
@@ -1789,7 +1798,10 @@ class SignalSchema:
             # We don't need to do partial model in that case
             prefix = ".".join(path)
             model_leaves = [s for s in leaf_signals if s.startswith(f"{prefix}.")]
-            if all(leaf in columns for leaf in model_leaves):
+            if all(
+                any(leaf == c or leaf.startswith(f"{c}.") for c in columns)
+                for leaf in model_leaves
+            ):
                 return base_type
 
             field_types: dict[str, Any] = {}

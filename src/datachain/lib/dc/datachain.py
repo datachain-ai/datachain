@@ -69,6 +69,8 @@ from datachain.lib.schema.resolver import (
     pair_keys,
     resolve_arm_node,
     resolve_col_ref,
+    resolve_db_column,
+    resolve_user_path,
 )
 from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema
@@ -363,22 +365,25 @@ class DataChain:
         otherwise raises an exception.
         """
         g = self.signals_schema._graph
-        node = g.by_dotted.get(name) or (
-            g.node_by_db.get(name)
-            if DEFAULT_DELIMITER in name and "." not in name
-            else None
-        )
-        if node is None:
-            node = resolve_arm_node(g, name)
-        if node is not None:
-            if (err := multiarm_root_error(g, node.dotted, node)) is not None:
-                raise err
-            return Column(node.dotted, python_to_sql(node.typ))
-        raise ValueError(f"Column with name {name} not found in the schema")
+        try:
+            node = resolve_user_path(g, name)
+        except SignalResolvingError as err:
+            if "is ambiguous across union arms" in str(err):
+                raise
+            raise ValueError(
+                f"Column with name {name} not found in the schema"
+            ) from err
+        if (root_err := multiarm_root_error(g, name, node)) is not None:
+            raise root_err
+        return Column(node.dotted, python_to_sql(node.typ))
 
     def c(self, column: str | Column) -> Column:
         """Returns Column instance attached to the current chain."""
-        c = self.column(column) if isinstance(column, str) else self.column(column.name)
+        if isinstance(column, str):
+            c = self.column(column)
+        else:
+            ref = resolve_col_ref(self.signals_schema._graph, column)
+            c = self.column(ref.dotted if ref is not None else column.signal_name)
         c.table = self._query.table
         return c
 
@@ -1568,16 +1573,16 @@ class DataChain:
             processed_partition_columns: list[ColumnExpr] = []
             for col in list_partition_by:
                 if isinstance(col, str):
+                    resolve_user_path(self.signals_schema._graph, col)
                     columns = self.signals_schema.db_signals(name=col, as_columns=True)
-                    if not columns:
-                        raise SignalResolvingError([col], "is not found")
                     processed_partition_columns.extend(cast("list[Column]", columns))
                 elif isinstance(col, Function):
                     column = col.get_column(self.signals_schema)
                     processed_partition_columns.append(column)
                 else:
-                    # Assume it's already a ColumnExpr
-                    processed_partition_columns.append(col)
+                    processed_partition_columns.append(
+                        bind_expr(col, self.signals_schema._graph).sa_expr
+                    )
 
             processed_partition_by = processed_partition_columns
         else:
@@ -1871,12 +1876,11 @@ class DataChain:
         for col in partition_by:
             if isinstance(col, str):
                 # a union is atomic: partition by the whole union, not one arm
+                resolve_user_path(self.signals_schema._graph, col)
                 union_root = self.signals_schema.multiarm_union_root(col)
                 if union_root is not None:
                     col = union_root
                 columns = self.signals_schema.db_signals(name=col, as_columns=True)
-                if not columns:
-                    raise SignalResolvingError([col], "is not found")
                 for leaf in cast("list[Column]", columns):
                     add_partition_col(leaf)
                     # GROUP BY the ancestor sentinel so the result keeps _type_tag.
@@ -1930,6 +1934,11 @@ class DataChain:
 
         signal_schema = self.signals_schema.group_by(
             schema_partition_by, signal_columns
+        )
+        signal_columns.extend(
+            cast("Column", sqlalchemy.func.max(Column(n.db_name)).label(n.db_name))
+            for n in signal_schema._graph.all_leaves
+            if n.is_type_tag and n.db_name not in seen_partition_cols
         )
 
         return self._evolve(
@@ -1994,14 +2003,16 @@ class DataChain:
 
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
+        g = self.signals_schema._graph
         resolved_kwargs = dict(kwargs)
         for col_name, expr in kwargs.items():
-            if (
-                isinstance(expr, Column)
-                and (resolved := self.signals_schema.resolve_arm_path(expr.name))
-                is not None
-            ):
-                resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
+            if isinstance(expr, Column):
+                raw = expr.signal_name
+                if (
+                    raw not in g.by_dotted
+                    and (arm := resolve_arm_node(g, raw, allow_dunder=True)) is not None
+                ):
+                    resolved_kwargs[col_name] = Column(arm.dotted)
         return resolved_kwargs
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
@@ -2340,8 +2351,39 @@ class DataChain:
             ```
         )
         """
-        merged, _ = self._merge_with_renames(right_ds, on, right_on, inner, full, rname)
+        merged, _ = self._merge_with_renames(
+            right_ds, on, right_on, inner, full, rname, strict_keys=True
+        )
         return merged
+
+    @staticmethod
+    def _resolve_merge_key(
+        ds: "DataChain",
+        col: MergeColType,
+        on: MergeColType | Sequence[MergeColType],
+        right_on: MergeColType | Sequence[MergeColType] | None,
+        *,
+        strict_keys: bool = False,
+    ):
+        if isinstance(col, Function):
+            return ds.c(col.get_column())
+        if isinstance(col, str):
+            g = ds.signals_schema._graph
+            node = (
+                resolve_user_path(g, col)
+                if strict_keys
+                else resolve_db_column(g, col, with_subtree=True)
+            )
+            if (err := multiarm_root_error(g, col, node)) is not None:
+                raise err
+            if not node.is_leaf:
+                raise DatasetMergeError(
+                    on, right_on, f"Cannot merge on complex object '{col}'"
+                )
+            c = Column(node.dotted, python_to_sql(node.typ))
+            c.table = ds._query.table
+            return c
+        return ds.c(col) if isinstance(col, C) else col
 
     def _merge_with_renames(
         self,
@@ -2351,6 +2393,8 @@ class DataChain:
         inner: bool,
         full: bool,
         rname: str = "right_",
+        *,
+        strict_keys: bool = False,
     ) -> "tuple[Self, dict[str, str]]":
         if on is None:
             raise DatasetMergeError(["None"], None, "'on' must be specified")
@@ -2409,10 +2453,10 @@ class DataChain:
             side: str | None,
         ):
             try:
-                if isinstance(col, Function):
-                    return ds.c(col.get_column())
-                return ds.c(col) if isinstance(col, (str, C)) else col
-            except ValueError:
+                return self._resolve_merge_key(
+                    ds, col, on, right_on, strict_keys=strict_keys
+                )
+            except (ValueError, SignalResolvingError):
                 if side:
                     errors.append(f"{_get_merge_error_str(col)} in {side}")
 

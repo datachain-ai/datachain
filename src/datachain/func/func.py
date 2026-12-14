@@ -15,9 +15,13 @@ from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.expr import bind_expr
-from datachain.lib.schema.resolver import resolve_db_column
+from datachain.lib.schema.graph import SchemaNode
+from datachain.lib.schema.resolver import (
+    resolve_db_column,
+    resolve_user_path,
+)
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import numeric
 from datachain.sql.functions.conversion import datetime_to_string
 from datachain.sql.types import SQLType
@@ -36,6 +40,14 @@ if TYPE_CHECKING:
 ColT = Union[str, tuple, Column, ColumnExpr, "Func"]
 
 
+def _col_node(
+    schema: "SignalSchema", col: str | Column, *, with_subtree: bool = False
+) -> SchemaNode:
+    if isinstance(col, str):
+        return resolve_user_path(schema._graph, col, allow_subtree=with_subtree)
+    return resolve_db_column(schema._graph, col.signal_name, with_subtree=with_subtree)
+
+
 def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> bool:
     """True when ``col`` resolves to a column that may hold NULL — a leaf under an
     ``Optional[DataModel]`` or an ``Optional[basic]`` column, a nullable ``Func``
@@ -44,10 +56,10 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
         return False
     if isinstance(col, Func):
         return col.is_nullable_result(signals_schema)
-    if not isinstance(col, str):
-        return bind_expr(col, signals_schema._graph).nullable
-    node = resolve_db_column(signals_schema._graph, col)
-    return bool(node.enclosing_tag_col is not None or unwrap_optional(node.typ)[1])
+    if isinstance(col, str):
+        node = _col_node(signals_schema, col, with_subtree=True)
+        return bool(node.enclosing_tag_col is not None or unwrap_optional(node.typ)[1])
+    return bind_expr(col, signals_schema._graph).nullable
 
 
 class Func(Function):  # noqa: PLW1641
@@ -140,11 +152,11 @@ class Func(Function):  # noqa: PLW1641
     def _result_type_from_db_cols(
         self, signals_schema: "SignalSchema"
     ) -> "DataType | None":
-        if not self._raw_cols:
+        if not self.cols:
             return None
 
-        col_type = infer_col_type(signals_schema, self._raw_cols[0])
-        for col in self._raw_cols[1:]:
+        col_type = infer_col_type(signals_schema, self.cols[0])
+        for col in self.cols[1:]:
             if infer_col_type(signals_schema, col) != col_type:
                 raise DataChainColumnError(
                     str(self),
@@ -323,7 +335,7 @@ class Func(Function):  # noqa: PLW1641
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
         return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self._raw_cols
+            _source_is_nullable(c, signals_schema) for c in self.cols
         )
 
     def get_result_type(
@@ -362,12 +374,13 @@ class Func(Function):  # noqa: PLW1641
         if not signals_schema:
             return
 
-        for arg in self._raw_cols:
-            if not isinstance(arg, str):
+        for arg in self.cols:
+            if not isinstance(arg, (str, Column)):
                 continue
-            t_with_sub = signals_schema.get_column_type(arg, with_subtree=True)
-            if ModelStore.is_pydantic(t_with_sub):
-                user_col = arg.replace(DEFAULT_DELIMITER, ".")
+            if ModelStore.is_pydantic(
+                _col_node(signals_schema, arg, with_subtree=True).typ
+            ):
+                user_col = arg if isinstance(arg, str) else arg.signal_name
                 raise DataChainParamsError(
                     f"Function {self.name} doesn't support complex object "
                     f"columns like '{user_col}'. Use a leaf field (e.g., "
@@ -402,19 +415,14 @@ class Func(Function):  # noqa: PLW1641
         if isinstance(col, Func):
             return col.get_column(signals_schema, table=table)
 
-        if isinstance(col, str) and not string_as_literal:
+        if isinstance(col, Column) or (isinstance(col, str) and not string_as_literal):
             if signals_schema is not None:
-                if (resolved := signals_schema.resolve_arm_path(col)) is not None:
-                    col = resolved
-                node = resolve_db_column(signals_schema._graph, col)
-                column_sql_type = python_to_sql(node.typ)
-                col_name = node.dotted
+                node = _col_node(signals_schema, col)
+                c_sql, c_name = python_to_sql(node.typ), node.dotted
             else:
-                column_sql_type = sql_type
-                col_name = col
-            if inspect.isclass(column_sql_type):
-                column_sql_type = column_sql_type()
-            column = Column(col_name, column_sql_type)
+                c_sql = col.type if isinstance(col, Column) else sql_type
+                c_name = col.signal_name if isinstance(col, Column) else col
+            column = Column(c_name, c_sql() if inspect.isclass(c_sql) else c_sql)
             column.table = table
             return column
 
@@ -425,11 +433,15 @@ class Func(Function):  # noqa: PLW1641
         return col
 
     def _window_col(self, key, signals_schema):
-        if not isinstance(key, str):
-            return key
-        if signals_schema is None:
-            return ColumnMeta.to_db_name(key)
-        return signals_schema.to_db_col(key)
+        if isinstance(key, str):
+            if signals_schema is None:
+                return ColumnMeta.to_db_name(key)
+            return resolve_user_path(
+                signals_schema._graph, key, allow_subtree=False
+            ).db_name
+        if isinstance(key, ColumnExpr) and signals_schema is not None:
+            return bind_expr(key, signals_schema._graph).sa_expr
+        return key
 
     def _finalize_column(
         self,
@@ -478,8 +490,7 @@ class Func(Function):  # noqa: PLW1641
             sql_type = SQLType.as_nullable(sql_type)
 
         cols = [
-            self._resolve_col(col, sql_type, signals_schema, table)
-            for col in self._raw_cols
+            self._resolve_col(col, sql_type, signals_schema, table) for col in self.cols
         ]
 
         kwargs = {
@@ -512,11 +523,11 @@ class _TagAwareFunc(Func):
         label: str | None = None,
         table: "TableClause | None" = None,
     ) -> Column:
-        col = self._raw_cols[0] if self._raw_cols else None
-        if signals_schema is not None and isinstance(col, str):
-            tag_path = signals_schema.type_tag_column(col)
-            if tag_path is not None:
-                return self._tag_column(tag_path, label, table)
+        col = self.cols[0] if self.cols else None
+        if signals_schema is not None and isinstance(col, (str, Column)):
+            node = _col_node(signals_schema, col, with_subtree=True)
+            if node.type_tag_col is not None:
+                return self._tag_column(node.type_tag_col, label, table)
         return super().get_column(signals_schema, label, table)
 
     def _tag_column(
@@ -553,7 +564,7 @@ class CastFunc(Func):
         self._validate_sql_func_columns(signals_schema)
 
         sql_type = self.args[0]
-        source_col = self._raw_cols[0]
+        source_col = self.cols[0]
         value = self._resolve_col(
             source_col,
             sql_type,
@@ -593,10 +604,8 @@ def infer_col_type(
             str(col),
             "A dataset context is required to infer column type",
         )
-    elif isinstance(col, str):
-        result_type = signals_schema.get_column_type(col)
-    elif isinstance(col, Column):
-        result_type = signals_schema.get_column_type(col.signal_name)
+    elif isinstance(col, (str, Column)):
+        result_type = _col_node(signals_schema, col).typ
     elif isinstance(col, ColumnElement):
         result_type = bind_expr(col, signals_schema._graph).py_type
     else:
