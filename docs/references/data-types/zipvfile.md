@@ -4,7 +4,18 @@
 downloading the whole archive.
 
 Use `process_zip` in a `gen()` step to turn a ZIP `File` into virtual `File`
-rows backed by `ZipVFile`.
+rows backed by `ZipVFile`:
+
+```python
+import datachain as dc
+from datachain.lib.zip import process_zip
+
+entries = (
+    dc.read_storage("s3://bucket/archives/*.zip")
+    .settings(prefetch=0)
+    .gen(file=process_zip)
+)
+```
 
 ::: datachain.lib.file.ZipVFile
 

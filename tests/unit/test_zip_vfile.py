@@ -671,3 +671,226 @@ def test_process_zip_with_custom_added_fields_subclass(tmp_path, catalog):
     assert member.location[0]["parent"]["md5"] == ""
     assert member.location[0]["parent"]["is_deleted"] is False
     assert member.read_bytes() == b"payload"
+
+
+def test_process_zip_skips_encrypted_nul_normalizes_backslash_and_rejects_dup_offsets(
+    range_archive,
+):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(r"dir\win.txt", b"win")
+        archive.writestr("secret.txt", b"ciphertext")
+        archive.writestr("safe.txtXhidden", b"nul")
+    raw = bytearray(buf.getvalue())
+    # Mark second central directory entry ("secret.txt") as encrypted (flag bit 0),
+    # and embed a literal NUL byte inside the third entry's filename.
+    cd1 = raw.index(b"PK\x01\x02")
+    cd2 = raw.index(b"PK\x01\x02", cd1 + 4)
+    raw[cd2 + 8] |= 0x01
+    raw = bytearray(bytes(raw).replace(b"safe.txtXhidden", b"safe.txt\x00hidden"))
+    parent, _ = range_archive(bytes(raw))
+    parent.is_latest = False
+    (member,) = process_zip(parent)
+    assert member.path == "logs.eval/dir/win.txt"
+    assert member.is_latest is False
+    assert member.read_bytes() == b"win"
+
+    # Duplicate header_offset in central directory must be rejected.
+    dup = bytearray(buf.getvalue())
+    d1 = dup.index(b"PK\x01\x02")
+    d2 = dup.index(b"PK\x01\x02", d1 + 4)
+    dup[d2 + 42 : d2 + 46] = dup[d1 + 42 : d1 + 46]
+    dup_parent, _ = range_archive(bytes(dup))
+    with pytest.raises(zipfile.BadZipFile, match="Duplicate ZIP local header offset"):
+        list(process_zip(dup_parent))
+
+
+def test_open_archive_and_member_validation_errors(tmp_path, catalog, monkeypatch):
+    from datachain.lib.zip import _CheckedZstd, open_zip_member
+
+    # Missing catalog and nested ZIP are rejected.
+    uninit = File(source=tmp_path.as_uri(), path="a.zip")
+    with pytest.raises(RuntimeError, match="catalog is not set"):
+        list(process_zip(uninit))
+
+    archive_path = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("hello.txt", b"hello")
+    info = catalog.get_client(tmp_path.as_uri()).get_file_info(archive_path.name)
+    parent = File(**info.model_dump())
+    parent._set_stream(catalog)
+    (member,) = process_zip(parent)
+
+    with pytest.raises(VFileError, match="Nested ZIP"):
+        list(process_zip(member))
+
+    # Corrupt bounds, out-of-range end_offset, local header mismatch, invalid UTF-8.
+    loc = dict(member.location[0])
+    with pytest.raises(zipfile.BadZipFile, match="Invalid ZIP member bounds"):
+        with open_zip_member(parent, {**loc, "header_offset": -1}):
+            pass
+    with pytest.raises(zipfile.BadZipFile, match="Invalid ZIP member bounds"):
+        with open_zip_member(parent, {**loc, "compress_size": loc["size"] + 1}):
+            pass
+    with pytest.raises(zipfile.BadZipFile, match="Invalid ZIP member bounds"):
+        with open_zip_member(
+            parent, {**loc, "end_offset": len(archive_path.read_bytes()) + 50}
+        ):
+            pass
+    with pytest.raises(zipfile.BadZipFile, match="disagrees with central directory"):
+        with open_zip_member(parent, {**loc, "name": "wrong.txt"}):
+            pass
+
+    # Local header with UTF-8 flag (0x800) and invalid UTF-8 bytes in filename.
+    raw = bytearray(archive_path.read_bytes())
+    raw[7] |= 0x08  # set UTF-8 flag bit 11 in local header
+    raw[30:32] = b"\xff\xfe"
+    bad_utf8_path = tmp_path / "bad_utf8.zip"
+    bad_utf8_path.write_bytes(raw)
+    bad_info = catalog.get_client(tmp_path.as_uri()).get_file_info(bad_utf8_path.name)
+    bad_parent = File(**bad_info.model_dump())
+    bad_parent._set_stream(catalog)
+    with pytest.raises(zipfile.BadZipFile, match="disagrees with central directory"):
+        with open_zip_member(bad_parent, {**loc, "flags": loc["flags"] | 0x800}):
+            pass
+
+    # _CheckedZstd rejects mismatched decompressed length.
+    class _FakeReader:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = io.BytesIO(payload)
+
+        def readinto(self, b):
+            return self._buf.readinto(b)
+
+    checked = _CheckedZstd(_FakeReader(b"short"), {"size": 10, "crc": 0})
+    buf = bytearray(16)
+    assert checked.readinto(buf) == 5
+    with pytest.raises(zipfile.BadZipFile, match="Invalid zstd member size"):
+        checked.readinto(buf)
+
+
+def test_range_fallback_stream_seek_read1_and_errors(tmp_path, catalog, monkeypatch):
+    from datachain.lib.zip import _RangeFallbackStream
+
+    archive_path = tmp_path / "fb.zip"
+    archive_path.write_bytes(b"0123456789")
+    info = catalog.get_client(tmp_path.as_uri()).get_file_info(archive_path.name)
+    parent = File(**info.model_dump())
+    parent._set_stream(catalog)
+    client = catalog.get_client(parent.source)
+
+    class _FailSeekAndRead(io.BytesIO):
+        def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
+            raise ValueError("no range support on seek")
+
+        def read1(self, size: int = -1) -> bytes:
+            raise ValueError("no range support on read1")
+
+    monkeypatch.setattr(File, "ensure_cached", lambda _self: None)
+    monkeypatch.setattr(client.cache, "get_path", lambda _f: str(archive_path))
+
+    # seek() ValueError falls back; read1() uses fallback; closed stream re-raises.
+    stream = _RangeFallbackStream(parent, client, _FailSeekAndRead(b"0123456789"))
+    assert stream.readable() is True
+    assert stream.seek(4) == 4
+    assert stream.read1(3) == b"456"
+    stream.close()
+    with pytest.raises(ValueError):
+        stream.read(1)
+    with pytest.raises(ValueError):
+        stream.seek(0)
+
+    # read1() ValueError triggers fallback directly.
+    stream2 = _RangeFallbackStream(parent, client, _FailSeekAndRead(b"0123456789"))
+    assert stream2.read1(4) == b"0123"
+    stream2.close()
+
+    # seek(SEEK_CUR) ValueError repositions fallback to _pos before relative seek.
+    class _FailCurSeekAfterRead(io.BytesIO):
+        def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
+            if whence == io.SEEK_CUR:
+                raise ValueError("no range support on SEEK_CUR")
+            return super().seek(pos, whence)
+
+    cur_stream = _RangeFallbackStream(
+        parent, client, _FailCurSeekAfterRead(b"0123456789")
+    )
+    assert cur_stream.read(2) == b"01"
+    assert cur_stream.seek(3, io.SEEK_CUR) == 5
+    assert cur_stream.read(2) == b"56"
+    cur_stream.close()
+
+    # Cache returning None after ensure_cached wraps into VFileError.
+    monkeypatch.setattr(client.cache, "get_path", lambda _f: None)
+    stream3 = _RangeFallbackStream(parent, client, _FailSeekAndRead(b"0123456789"))
+    with pytest.raises(VFileError, match="Archive was not cached"):
+        stream3.read1(1)
+    stream3.close()
+
+    # VFileError from ensure_cached propagates directly without double-wrapping.
+    monkeypatch.setattr(
+        File,
+        "ensure_cached",
+        Mock(side_effect=VFileError("direct vfile error", parent.source, parent.path)),
+    )
+    stream4 = _RangeFallbackStream(parent, client, _FailSeekAndRead(b"0123456789"))
+    with pytest.raises(VFileError, match="direct vfile error"):
+        stream4.read1(1)
+    stream4.close()
+
+    # Fallback read failure after open wraps in VFileError.
+    class _BrokenFallback(io.BytesIO):
+        def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
+            raise OSError("disk read failed")
+
+    stream5 = _RangeFallbackStream(parent, client, _FailSeekAndRead(b"0123456789"))
+    monkeypatch.setattr(stream5, "_open_fallback", lambda: _BrokenFallback(b""))
+    with pytest.raises(VFileError, match="Failed to read ZIP archive after fallback"):
+        stream5.read1(1)
+    stream5.close()
+
+    # ReadonlyCache fallback detects size mismatch after download.
+    from datachain.cache import ReadonlyCache
+
+    ro_client = Mock(
+        cache=ReadonlyCache(str(tmp_path), str(tmp_path)),
+        check_unchanged=Mock(),
+    )
+
+    async def _short_get_file(_src, dst, **_kw):
+        import asyncio
+        from pathlib import Path
+
+        await asyncio.to_thread(Path(dst).write_bytes, b"123")
+
+    ro_client.get_file = _short_get_file
+    ro_stream = _RangeFallbackStream(parent, ro_client, _FailSeekAndRead(b"0123456789"))
+    with pytest.raises(VFileError, match="size changed"):
+        ro_stream.read1(1)
+    ro_stream.close()
+
+
+def test_zstd_multiframe_and_legacy_method_20(tmp_path, catalog):
+    import struct
+    import zlib
+
+    zstandard = pytest.importorskip("zstandard")
+    cctx = zstandard.ZstdCompressor()
+    multi_frame = cctx.compress(b"hello ") + cctx.compress(b"world")
+    z_buf = io.BytesIO()
+    with zipfile.ZipFile(z_buf, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("mf.txt", multi_frame)
+    z_raw = bytearray(z_buf.getvalue())
+    crc = zlib.crc32(b"hello world") & 0xFFFFFFFF
+    struct.pack_into("<H", z_raw, 8, 20)
+    struct.pack_into("<III", z_raw, 14, crc, len(multi_frame), 11)
+    cd = z_raw.index(b"PK\x01\x02")
+    struct.pack_into("<H", z_raw, cd + 10, 20)
+    struct.pack_into("<III", z_raw, cd + 16, crc, len(multi_frame), 11)
+    z_path = tmp_path / "zstd20.zip"
+    z_path.write_bytes(bytes(z_raw))
+    z_info = catalog.get_client(tmp_path.as_uri()).get_file_info(z_path.name)
+    z_parent = File(**z_info.model_dump())
+    z_parent._set_stream(catalog)
+    (z_member,) = process_zip(z_parent)
+    assert z_member.read_bytes() == b"hello world"

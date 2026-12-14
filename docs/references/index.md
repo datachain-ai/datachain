@@ -14,6 +14,7 @@ DataChain's API is organized into several modules:
     - [VideoFile](./data-types/videofile.md) - Video file
     - [AudioFile](./data-types/audiofile.md) - Audio file
     - [TarVFile](./data-types/tarvfile.md) - Virtual file model for files extracted from tar archives
+    - [ZipVFile](./data-types/zipvfile.md) - Virtual file reader for members inside ZIP archives
     - [ArrowRow](./data-types/arrowrow.md) - Working with Arrow-supported file
     - [BBox](./data-types/bbox.md) - Bounding box data type
     - [Pose](./data-types/pose.md) - Pose data type

@@ -233,11 +233,11 @@ class ZipVFile(VFile):
 
     Reads each member using byte ranges without downloading the whole archive
     (skips full-archive prefetch). Supports STORE, DEFLATE, BZIP2, LZMA, and
-    ZSTD (requires ``zstandard``). Encrypted, patched, and nested ZIP archives
+    ZSTD (requires `zstandard`). Encrypted, patched, and nested ZIP archives
     are not supported.
 
-    Use :func:`datachain.lib.zip.process_zip` to create virtual ``File`` rows
-    for members of a ZIP archive.
+    Use `datachain.lib.zip.process_zip` with `.settings(prefetch=0)` in a
+    `gen()` step to create virtual `File` rows for members of a ZIP archive.
     """
 
     supports_partial_read: ClassVar[bool] = True
@@ -1363,6 +1363,7 @@ class File(DataModel):
                 f"{parent.source if parent else self.source}"
             ) from e
 
+        res: Self | None = None
         try:
             if parent is not None:
                 parent._raise_if_deleted()
@@ -1374,23 +1375,11 @@ class File(DataModel):
                     and (not parent._has_inherited_md5() or current.md5 == parent.md5)
                 ):
                     res = self.model_copy()
-                    res._set_stream(
-                        self._catalog,
-                        caching_enabled=self._caching_enabled,
-                        download_cb=self._download_cb,
-                    )
-                    return res
             else:
                 converted_info = client.get_file_info(self.path)
                 # get_file_info always returns a base File; re-wrap as type(self)
                 # so resolve() preserves the subclass (TextFile, ImageFile, …).
                 res = type(self)(**converted_info.model_dump())
-                res._set_stream(
-                    self._catalog,
-                    caching_enabled=self._caching_enabled,
-                    download_cb=self._download_cb,
-                )
-                return res
         except (FileNotFoundError, PermissionError, OSError) as e:
             logger.warning(
                 "Error when resolving %s/%s: %s",
@@ -1399,16 +1388,17 @@ class File(DataModel):
                 str(e),
             )
 
-        res = type(self)(
-            path=self.path,
-            source=self.source,
-            size=0,
-            etag="",
-            version="",
-            is_latest=True,
-            last_modified=TIME_ZERO,
-            md5="",
-        )
+        if res is None:
+            res = type(self)(
+                path=self.path,
+                source=self.source,
+                size=0,
+                etag="",
+                version="",
+                is_latest=True,
+                last_modified=TIME_ZERO,
+                md5="",
+            )
         res._set_stream(
             self._catalog,
             caching_enabled=self._caching_enabled,

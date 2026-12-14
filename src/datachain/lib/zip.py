@@ -20,13 +20,13 @@ from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, File, VFileError, ZipVFi
 
 _LOCAL_HEADER = struct.Struct("<4s5H3I2H")
 _END_SIZE = 22
-_ZSTD = 93
+_ZSTD_METHODS = {20, 93}
 _METHODS = {
     zipfile.ZIP_STORED,
     zipfile.ZIP_DEFLATED,
     zipfile.ZIP_BZIP2,
     zipfile.ZIP_LZMA,
-    _ZSTD,
+    *_ZSTD_METHODS,
 }
 
 
@@ -53,10 +53,20 @@ class _RangeFallbackStream(io.BufferedIOBase):
         return self._active.seekable()
 
     def tell(self) -> int:
+        self._checkClosed()
         return self._active.tell()
 
     def seek(self, position: int, whence: int = io.SEEK_SET) -> int:
-        pos = self._active.seek(position, whence)
+        self._checkClosed()
+        try:
+            pos = self._active.seek(position, whence)
+        except ValueError:
+            if self._fallback_fd is not None:
+                raise
+            fallback = self._open_fallback()
+            if whence == io.SEEK_CUR:
+                fallback.seek(self._pos)
+            pos = fallback.seek(position, whence)
         self._pos = pos
         return pos
 
@@ -97,6 +107,12 @@ class _RangeFallbackStream(io.BufferedIOBase):
                         version_id=self.file.version,
                     ),
                 )
+                if self.file.size > 0 and os.path.getsize(tmp_path) != self.file.size:
+                    raise VFileError(
+                        "Downloaded ZIP archive size changed",
+                        self.file.source,
+                        self.file.path,
+                    )
                 self._fallback_fd = self._stack.enter_context(
                     open(tmp_path, "rb")  # noqa: SIM115
                 )
@@ -121,6 +137,7 @@ class _RangeFallbackStream(io.BufferedIOBase):
         return target.read(count)
 
     def _read_with_fallback(self, use_read1: bool, size: int | None) -> bytes:
+        self._checkClosed()
         pos = self._pos
         if self._fallback_fd is not None:
             data = self._read_from(self._fallback_fd, use_read1, size)
@@ -131,8 +148,6 @@ class _RangeFallbackStream(io.BufferedIOBase):
             self._pos += len(data)
             return data
         except ValueError as exc:
-            if self.closed:
-                raise
             fallback = self._open_fallback()
             try:
                 fallback.seek(pos)
@@ -164,14 +179,18 @@ def _open_archive(file: File) -> Iterator[BinaryIO]:
     if file.location:
         raise VFileError("Nested ZIP archives are unsupported", file.source, file.path)
     client = file._catalog.get_client(file.source)
-    with client.open_object(file, use_cache=True, exact_ranges=True) as fd:
+    with client.open_object(
+        file, use_cache=True, cb=file._download_cb, block_size=0
+    ) as fd:
         try:
             fd.seek(0, io.SEEK_END)
         except (OSError, ValueError) as exc:
             raise VFileError(
                 "ZIP requires a seekable archive", file.source, file.path
             ) from exc
-        if client.cache.get_path(file) is not None:
+        if client.cache.get_path(file) is not None or not file.source.startswith(
+            ("http://", "https://")
+        ):
             yield fd
             return
         with _RangeFallbackStream(file, client, fd) as stream:
@@ -218,21 +237,28 @@ def _directory_stream(fd: BinaryIO):
 
 
 def process_zip(file: File) -> Iterator[File]:
-    """Yield a virtual ``File`` for each regular member in a ZIP archive.
+    """Yield a virtual `File` for each regular member in a ZIP archive.
 
     Reads only the ZIP footer and central directory using byte ranges, without
-    downloading the whole archive. Skips directories, symlinks, unsafe paths,
-    and unsupported compression methods.
+    downloading the whole archive (pair with `.settings(prefetch=0)` in a
+    `gen()` step so input archives are not prefetched). Skips directories,
+    symlinks, unsafe paths, encrypted/patched entries, and unsupported
+    compression methods.
     """
     with _open_archive(file) as fd, zipfile.ZipFile(_directory_stream(fd)) as archive:
         entries = archive.infolist()
         end = archive.start_dir  # type: ignore[attr-defined]
         ends = {}
+        seen_offsets: set[int] = set()
         for info in sorted(
             entries, key=lambda entry: entry.header_offset, reverse=True
         ):
-            ends[info] = end
-            end = info.header_offset
+            if info.header_offset in seen_offsets:
+                raise zipfile.BadZipFile("Duplicate ZIP local header offset")
+            seen_offsets.add(info.header_offset)
+            if 0 <= info.header_offset < end:
+                ends[info] = end
+                end = info.header_offset
         parent_dump = file.model_dump_custom()
         for field, default in File._ADDED_COLUMNS.items():
             if not type(file)._inherits_added_field(field):
@@ -244,15 +270,18 @@ def process_zip(file: File) -> Iterator[File]:
                 info.is_dir()
                 or stat.S_ISLNK(info.external_attr >> 16)
                 or path.anchor
-                or "\x00" in info.filename
+                or "\x00" in info.orig_filename
                 or any(part in ("", ".", "..") for part in normalized.split("/"))
                 or info.compress_type not in _METHODS
+                or info.flag_bits & 0x61
+                or info not in ends
             ):
                 continue
             member = File(
                 source=file.source,
-                path=f"{file.path}/{info.filename}",
+                path=f"{file.path}/{normalized}",
                 version=file.version,
+                is_latest=file.is_latest,
                 last_modified=file.last_modified,
                 size=info.file_size,
                 etag=f"{file.etag}-{info.header_offset}-{info.CRC:08x}",
@@ -271,7 +300,11 @@ def process_zip(file: File) -> Iterator[File]:
                     }
                 ],
             )
-            member._set_stream(file._catalog)
+            member._set_stream(
+                file._catalog,
+                caching_enabled=file._caching_enabled,
+                download_cb=file._download_cb,
+            )
             yield member
 
 
@@ -289,45 +322,53 @@ def open_zip_member(parent: File, loc: dict, block_size: int | None = None):
         or length < _LOCAL_HEADER.size
         or loc["compress_size"] < 0
         or loc["size"] < 0
+        or (method == zipfile.ZIP_STORED and loc["compress_size"] != loc["size"])
     ):
         raise zipfile.BadZipFile("Invalid ZIP member bounds")
     buffer_size = PARTIAL_READ_BLOCK_SIZE if block_size is None else max(1, block_size)
-    with (
-        _open_archive(parent) as archive,
-        io.BufferedReader(
+    with _open_archive(parent) as archive:
+        if loc["end_offset"] > archive.tell():
+            raise zipfile.BadZipFile("Invalid ZIP member bounds")
+        with io.BufferedReader(
             FileSlice(archive, loc["header_offset"], length, loc["name"]),
             buffer_size=min(length, buffer_size),
-        ) as fd,
-    ):
-        header = fd.read(_LOCAL_HEADER.size)
-        if len(header) != _LOCAL_HEADER.size:
-            raise zipfile.BadZipFile("Truncated local header")
-        fields = _LOCAL_HEADER.unpack(header)
-        signature, flags, compression = fields[0], fields[2], fields[3]
-        name_len, extra_len = fields[-2:]
-        start = fd.tell() + name_len + extra_len
-        if (
-            signature != b"PK\x03\x04"
-            or (flags ^ loc["flags"]) & (0x61 | 0x800)
-            or compression != method
-            or start + loc["compress_size"] > length
-            or fd.read(name_len).decode("utf-8" if flags & 0x800 else "cp437")
-            != loc["name"]
-        ):
-            raise zipfile.BadZipFile("Local header disagrees with central directory")
+        ) as fd:
+            header = fd.read(_LOCAL_HEADER.size)
+            fields = _LOCAL_HEADER.unpack(header)
+            signature, flags, compression = fields[0], fields[2], fields[3]
+            name_len, extra_len = fields[-2:]
+            start = fd.tell() + name_len + extra_len
+            try:
+                raw_name = fd.read(name_len).decode(
+                    "utf-8" if flags & 0x800 else "cp437"
+                )
+            except UnicodeDecodeError as exc:
+                raise zipfile.BadZipFile(
+                    "Local header disagrees with central directory"
+                ) from exc
+            if (
+                signature != b"PK\x03\x04"
+                or (flags ^ loc["flags"]) & 0x61
+                or compression != method
+                or start + loc["compress_size"] > length
+                or raw_name != loc["name"]
+            ):
+                raise zipfile.BadZipFile(
+                    "Local header disagrees with central directory"
+                )
 
-        with FileSlice(fd, start, loc["compress_size"], loc["name"]) as payload:
-            if method == _ZSTD:
-                with _open_zstd(payload, loc) as stream:
-                    yield stream
-            else:
-                info = zipfile.ZipInfo(loc["name"])
-                info.compress_type = method
-                info.compress_size = loc["compress_size"]
-                info.file_size = loc["size"]
-                info.CRC = loc["crc"]
-                with zipfile.ZipExtFile(payload, "r", info) as member:
-                    yield member
+            with FileSlice(fd, start, loc["compress_size"], loc["name"]) as payload:
+                if method in _ZSTD_METHODS:
+                    with _open_zstd(payload, loc) as stream:
+                        yield stream
+                else:
+                    info = zipfile.ZipInfo(loc["name"])
+                    info.compress_type = method
+                    info.compress_size = loc["compress_size"]
+                    info.file_size = loc["size"]
+                    info.CRC = loc["crc"]
+                    with zipfile.ZipExtFile(payload, "r", info) as member:
+                        yield member
 
 
 class _CheckedZstd(io.RawIOBase):
@@ -359,7 +400,9 @@ def _open_zstd(payload: FileSlice, loc: dict):
         raise ImportError("ZIP method 93 requires the zstandard package") from exc
 
     with (
-        zstandard.ZstdDecompressor().stream_reader(cast("BinaryIO", payload)) as reader,
+        zstandard.ZstdDecompressor().stream_reader(
+            cast("BinaryIO", payload), read_across_frames=True
+        ) as reader,
         io.BufferedReader(_CheckedZstd(reader, loc)) as result,
     ):
         yield result
