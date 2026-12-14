@@ -160,12 +160,13 @@ def test_read_lerobot_multi_campaign_and_metadata_only_io(
     assert a0[1].fps == 10.0
     assert a0[1].codebase_version == "v3.0"
     assert a0[1].tasks_file is not None
-    assert a0[1].stats is not None
+    assert a0[1].stats_file is not None
+    assert a0[1].stats_file.path == "meta/stats.json"
     assert json.loads(a0[1].features_json)["action"]["dtype"] == "float32"
     assert (a0[2], a1[2], b0[2], b1[2]) == ("pick", "place", "fold", "fold")
     assert a0[5] is None
     assert b0[5] is not None
-    assert b0[1].stats is None
+    assert b0[1].stats_file is None
     assert all(r[6] == [] for r in rows)
 
 
@@ -230,6 +231,8 @@ def test_read_lerobot_missing_policies_and_malformed_spans(
     assert "Skipped 2 of 2 episodes" in caplog.text
 
     with pytest.raises(FileNotFoundError, match="missing_data"):
+        dc.read_lerobot(camp, session=test_session)
+    with pytest.raises(FileNotFoundError, match="missing_data"):
         dc.read_lerobot(camp, session=test_session, missing="raise")
 
     # Reversed frame range & reversed video timestamps are flagged as issues, not valid.
@@ -261,6 +264,8 @@ def test_read_lerobot_missing_policies_and_malformed_spans(
     assert top is None
     assert any("invalid frame range" in i for i in issues)
     assert any("invalid timestamp range" in i for i in issues)
+    with pytest.raises(ValueError, match="invalid frame range"):
+        dc.read_lerobot(bad, session=test_session)
     with pytest.raises(ValueError, match="invalid frame range"):
         dc.read_lerobot(bad, session=test_session, missing="raise")
 
@@ -298,6 +303,8 @@ def test_read_lerobot_null_and_duplicate_episode_index_and_float_coords(
     assert rows[0][2] is not None
     assert rows[1][2] is None
     assert all("missing_data: missing episode_index" in r[3] for r in rows)
+    with pytest.raises(ValueError, match="missing episode_index"):
+        dc.read_lerobot(camp, session=test_session)
     with pytest.raises(ValueError, match="missing episode_index"):
         dc.read_lerobot(camp, session=test_session, missing="raise")
 
@@ -543,10 +550,13 @@ def test_read_lerobot_parent_dir_dedup_and_validation_errors(tmp_dir, test_sessi
     lit = _make_campaign(tmp_dir / "camp_{literal}", cameras=[TOP], lengths=[2])
     assert dc.read_lerobot(lit, session=test_session).count() == 1
 
+    assert dc.read_lerobot(camp, session=test_session, delta=False).count() == 1
     with pytest.raises(ValueError, match="Invalid missing policy"):
         dc.read_lerobot(camp, session=test_session, missing="bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="delta is not supported"):
         dc.read_lerobot(camp, session=test_session, delta=True)
+    with pytest.raises(ValueError, match="delta is not supported"):
+        dc.read_lerobot(camp, session=test_session, delta=False, delta_on="uid")
     with pytest.raises(ValueError, match="delta is not supported"):
         dc.read_lerobot(camp, session=test_session, delta_unsafe=True)
     with pytest.raises(ValueError, match="versions='all'"):

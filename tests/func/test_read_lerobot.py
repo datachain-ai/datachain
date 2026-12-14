@@ -183,6 +183,9 @@ def test_read_lerobot_skips_episodes_with_missing_videos(
         / VIDEO_PATH.format(video_key=WRIST, chunk_index=0, file_index=1)
     ).unlink()
 
+    with pytest.raises(FileNotFoundError, match="missing_video"):
+        dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
+
     with caplog.at_level(logging.WARNING, logger="datachain"):
         chain = dc.read_lerobot(
             lerobot_dataset.as_uri(), session=test_session, missing="skip"
@@ -190,6 +193,11 @@ def test_read_lerobot_skips_episodes_with_missing_videos(
 
     assert sorted(chain.to_values("episode_index")) == [0, 1]
     assert "Skipped 1 of 3 episodes" in caplog.text
+
+    kept = dc.read_lerobot(
+        lerobot_dataset.as_uri(), session=test_session, missing="keep"
+    )
+    assert sorted(kept.to_values("episode_index")) == [0, 1, 2]
 
 
 def test_read_lerobot_rejects_non_v3(tmp_dir, test_session):

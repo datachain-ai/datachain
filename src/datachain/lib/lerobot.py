@@ -20,7 +20,7 @@ class LeRobotSource(DataModel):
     codebase_version: str
     features_json: str
     tasks_file: File | None = None
-    stats: File | None = None
+    stats_file: File | None = None
     video_fields: dict[str, str] | None = None
 
 

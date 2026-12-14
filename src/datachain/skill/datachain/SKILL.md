@@ -270,7 +270,7 @@ scored = (
 
 Columns: `uid`, `source` (`dc.LeRobotSource` with `uri`, `fps`, `robot_type`, ...), `task`, `frames` (`dc.LeRobotFrames` with `.to_pandas(columns=...)` / `.to_arrow(columns=...)`), `videos` (one `dc.VideoFragment | None` per camera), `issues` (`list[str]`), plus `meta/episodes/` columns (`episode_index`, `length`, `tasks`, ...).
 Names are normalized: camera `observation.images.wrist` is `videos.observation_images_wrist`, column `data/file_index` is `data_file_index`.
-By default (`missing="keep"`), episodes with missing data or video files stay in the chain with `None` in the missing field and details in `issues`; pass `missing="skip"` to drop them with a warning or `missing="raise"` to fail immediately. `stats/` columns are dropped: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats.
+By default (`missing="raise"`), missing data or video files raise immediately; pass `missing="keep"` to keep those rows with `None` in the missing field and details in `issues`, or `missing="skip"` to drop them with a warning. `stats/` columns are dropped: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats.
 
 ### Search saved embeddings (follow-up questions)
 

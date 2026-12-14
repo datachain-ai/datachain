@@ -332,7 +332,7 @@ stuck = (
 )
 ```
 
-By default (`missing="keep"`), episodes with missing data or video files stay in the chain with `None` in the missing field and details in `issues`; pass `missing="skip"` to drop them with a warning, or `missing="raise"` to fail. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
+By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
 
 ## SQL Databases
 

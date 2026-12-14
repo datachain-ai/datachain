@@ -406,7 +406,7 @@ def _load_campaign(uri: str, listing: "DataChain") -> _Campaign:
 
     from .datachain import C
 
-    uri, marker, tasks_file, stats = _resolve_markers(uri, listing)
+    uri, marker, tasks_file, stats_file = _resolve_markers(uri, listing)
     prefix = marker.path.removesuffix("meta/info.json")
     with _open(marker) as stream:
         info = json.load(stream)
@@ -483,7 +483,7 @@ def _load_campaign(uri: str, listing: "DataChain") -> _Campaign:
         codebase_version=version,
         features_json=json.dumps(info["features"], sort_keys=True),
         tasks_file=tasks_file,
-        stats=stats,
+        stats_file=stats_file,
     )
     return _Campaign(
         source=source,
@@ -590,7 +590,7 @@ def _campaign_records(
     col_map: list[tuple[str, str]],
     validators: dict[str, Any],
     videos_model: Any,
-    missing: Literal["keep", "skip", "raise"],
+    missing: Literal["raise", "keep", "skip"],
 ) -> list[dict[str, Any]]:
     ctrl_cols = [
         c
@@ -686,7 +686,7 @@ def read_lerobot(
     session: Session | None = None,
     settings: dict | None = None,
     *,
-    missing: Literal["keep", "skip", "raise"] = "keep",
+    missing: Literal["raise", "keep", "skip"] = "raise",
     **kwargs: Any,
 ) -> "DataChain":
     """Generate a chain with one row per episode of a LeRobot v3 dataset.
@@ -709,12 +709,13 @@ def read_lerobot(
         session: Session to use for the chain.
         settings: Settings to use for the chain.
         missing: How to handle episodes with missing data or video files:
-            `"keep"` (default) keeps the row with `None` in the missing field and
-            records a description in `issues`; `"skip"` drops the row with a warning;
-            `"raise"` raises `FileNotFoundError` (or `ValueError` for corrupt bounds).
+            `"raise"` (default) raises `FileNotFoundError` (or `ValueError` for
+            corrupt bounds); `"keep"` keeps the row with `None` in the missing
+            field and records a description in `issues`; `"skip"` drops the row
+            with a warning.
         kwargs: Storage options forwarded to `read_storage` (`anon`, `client_config`,
-            `in_memory`, `update`, `versions`; `versions="all"` and `delta*` are
-            not supported).
+            `in_memory`, `update`, `versions`; `versions="all"`, `delta=True`, and
+            `delta_*` are not supported).
 
     Example:
         ```py
@@ -735,7 +736,8 @@ def read_lerobot(
 
     if missing not in ("keep", "skip", "raise"):
         raise ValueError(f"Invalid missing policy: {missing!r}")
-    if "delta" in kwargs or any(k.startswith("delta_") for k in kwargs):
+    delta = kwargs.pop("delta", False)
+    if delta is not False or any(k.startswith("delta_") for k in kwargs):
         raise ValueError(
             "delta is not supported by read_lerobot(); save the chain and use "
             "read_dataset(..., delta=True, delta_on='uid') for incremental processing"
