@@ -850,3 +850,54 @@ def test_read_mcap_delta_param_changes_recompute_without_mixing(
         dc.read_mcap(
             uri, missing="raise", session=test_session, delta=True, update=True
         ).save("mcap_delta_missing")
+
+
+def test_read_mcap_delta_canonical_topics_and_empty(tmp_dir, test_session, mocker):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "delta_topics"
+    logs.mkdir()
+    (logs / "ep1.mcap").write_bytes(mcap_bytes())
+    uri = logs.as_uri()
+
+    # Reordered/duplicated topics share params_hash and must NOT recompute under delta.
+    reset_session_job_state()
+    w_ab = dc.read_mcap(
+        uri,
+        topics=["/a", "/b"],
+        duration=5,
+        session=test_session,
+        delta=True,
+        update=True,
+    ).save("mcap_delta_canon")
+    assert all(s.topics == ["/a", "/b"] for s in w_ab.to_values("mcap"))
+
+    spy = mocker.spy(McapFile, "summary")
+    reset_session_job_state()
+    w_ba = dc.read_mcap(
+        uri,
+        topics=["/b", "/a", "/a"],
+        duration=5,
+        session=test_session,
+        delta=True,
+        update=True,
+    ).save("mcap_delta_canon")
+    assert spy.call_count == 0
+    assert w_ba.count() == 2
+    assert all(s.topics == ["/a", "/b"] for s in w_ba.to_values("mcap"))
+
+    # Empty topics=[] matches topics=None (all topics) without recomputing under delta.
+    reset_session_job_state()
+    w_all = dc.read_mcap(
+        uri, topics=None, duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_canon")
+    assert w_all.count() == 2
+
+    spy.reset_mock()
+    reset_session_job_state()
+    w_empty = dc.read_mcap(
+        uri, topics=[], duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_canon")
+    assert spy.call_count == 0
+    assert w_empty.count() == 2
+    assert all(s.topics == [] for s in w_empty.to_values("mcap"))

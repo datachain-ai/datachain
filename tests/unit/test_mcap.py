@@ -1201,3 +1201,59 @@ def test_delta_spec_params_hash():
     h2 = DeltaSpec(on="file.path", params_hash="opts_2").hash()
     assert h1 != DeltaSpec(on="file.path").hash()
     assert h1 != h2
+
+
+def test_read_mcap_topics_canonical_params_hash_and_empty_consistency(
+    tmp_dir, test_session
+):
+    (tmp_dir / "ep.mcap").write_bytes(build_mcap())
+    uri = tmp_dir.as_uri()
+
+    def _params_hashes(**kwargs):
+        chain = dc.read_mcap(uri, session=test_session, delta=True, **kwargs)
+        return [
+            src.delta_spec.params_hash
+            for src in chain._query.delta_sources()
+            if src.delta_spec is not None
+        ]
+
+    h_ab = _params_hashes(topics=["/a", "/b"])
+    assert len(h_ab) == 1 and h_ab[0] is not None
+    assert _params_hashes(topics=["/b", "/a", "/a"]) == h_ab
+    assert _params_hashes(topics=("/b", "/a")) == h_ab
+
+    h_all = _params_hashes(topics=None)
+    assert _params_hashes(topics=[]) == h_all
+    assert _params_hashes(topics=()) == h_all
+    assert _params_hashes(topics="/a") == _params_hashes(topics=["/a", "/a"])
+    assert _params_hashes(topics="/a") != h_ab
+    assert h_all != h_ab
+
+    # Empty topics=[] behaves identically to topics=None in read_mcap and McapSlice.
+    assert dc.read_mcap(uri, topics=[], session=test_session).to_values(
+        "summary.messages"
+    ) == [9]
+    slices_empty = dc.read_mcap(
+        uri, topics=[], duration=10, session=test_session
+    ).to_values("mcap")
+    slices_none = dc.read_mcap(
+        uri, topics=None, duration=10, session=test_session
+    ).to_values("mcap")
+    assert slices_empty == slices_none
+    assert len(slices_empty) == 1 and slices_empty[0].topics == []
+    direct = McapSlice(
+        mcap=slices_empty[0].mcap,
+        start=slices_empty[0].start,
+        end=slices_empty[0].end,
+        topics=[],
+    )
+    assert [m.data for m in slices_empty[0].messages()] == [
+        m.data for m in direct.messages()
+    ]
+    assert len(list(direct.messages())) == 9
+
+    # Canonicalized McapSlice.topics stores sorted unique names.
+    (canon_slice,) = dc.read_mcap(
+        uri, topics=["/b", "/a", "/a"], duration=10, session=test_session
+    ).to_values("mcap")
+    assert canon_slice.topics == ["/a", "/b"]

@@ -155,7 +155,8 @@ def read_mcap(
     Parameters:
         path: Storage path(s) or URI(s), e.g. `s3://bucket/logs/`. Supports globs.
         topics: Topics the summary counts and slice `messages()` return.
-            Files with no messages on these topics give no slices.
+            `None` or an empty sequence includes all topics (matching
+            `McapSlice`). Files with no messages on these topics give no slices.
         duration: Slice length in seconds. Slice `start` and `end` are log times
             in nanoseconds.
         session: Session to use for the chain.
@@ -182,8 +183,8 @@ def read_mcap(
         McapFile,
         McapSlice,
         McapSummary,
+        _canonical_topics,
         _duration_ns,
-        _topic_list,
     )
 
     from .datachain import C
@@ -201,7 +202,7 @@ def read_mcap(
         raise ValueError("versions='all' is not supported by read_mcap()")
 
     storage_uri = _normalize_mcap_paths(path)
-    topics = _topic_list(topics)
+    topics = _canonical_topics(topics)
     chain = read_storage(storage_uri, session=session, settings=settings, **kwargs)
     chain = chain.filter(C("file.path").glob("*.mcap"))
 

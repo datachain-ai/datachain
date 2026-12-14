@@ -86,6 +86,12 @@ def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
     return [topics] if isinstance(topics, str) else list(topics)
 
 
+def _canonical_topics(topics: str | Sequence[str] | None) -> list[str] | None:
+    """Normalize topics for `read_mcap`: empty -> `None` (all), else sorted unique."""
+    names = _topic_list(topics)
+    return sorted(set(names)) if names else None
+
+
 def _duration_ns(duration: Any) -> int:
     if isinstance(duration, bool) or not isinstance(duration, numbers.Real):
         raise TypeError("duration must be a positive number")
@@ -592,6 +598,7 @@ class McapFile(File):
     ) -> McapSummary | None:
         """Read the footer summary section, optionally counting just `topics`.
 
+        `topics=None` counts all topics; an empty sequence counts none.
         By default, only the footer is read (fast, no message data is read).
         If the summary is missing, incomplete, or truncated:
 
@@ -694,6 +701,7 @@ class McapFile(File):
     ) -> Iterator[McapMessage]:
         """Yield messages in log-time order, logged in `[start, end)` nanoseconds.
 
+        `topics=None` includes all topics; an empty sequence yields no messages.
         Only the chunks that may hold matching messages are read. With
         `decoder_factories` (e.g. `mcap_protobuf.decoder.DecoderFactory()`), each
         message also carries its `decoded` object. With `allow_full_scan=True`,
