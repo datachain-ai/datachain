@@ -5,8 +5,9 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from datachain import json
 from datachain.lib.data_model import unwrap_optional
 from datachain.lib.udf import BindContext, BoundSpec
 from datachain.lib.utils import DataChainParamsError
@@ -32,6 +33,58 @@ logger = logging.getLogger("datachain")
 OnError = Literal["raise", "null"]
 ON_ERROR_VALUES = get_args(OnError)
 ColInput = str | Sequence[str] | Mapping[str, str]
+
+_FATAL_HTTP_STATUSES = frozenset({400, 401, 402, 403, 404})
+_FATAL_ERROR_NAMES = frozenset(
+    {
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "NotFoundError",
+        "BadRequestError",
+        "InvalidRequestError",
+        "UnsupportedParamsError",
+        "UnsupportedEndpointError",
+        "EndpointNotSupportedByModelError",
+        "LiteLLMUnknownProvider",
+        "MalformedRequestFieldError",
+        "MissingMessageRoleError",
+        "PaymentRequiredError",
+        "ModelNotMappedError",
+        "RejectedRequestError",
+    }
+)
+_ROW_BAD_REQUEST_NAMES = frozenset(
+    {
+        "ContextWindowExceededError",
+        "ContentPolicyViolationError",
+        "ImageFetchError",
+    }
+)
+
+
+def _is_fatal_input_error(exc: Exception) -> bool:
+    return isinstance(exc, (ImportError, LLMConfigError, DataChainParamsError))
+
+
+def _is_fatal_model_error(exc: Exception) -> bool:
+    if isinstance(exc, (ImportError, LLMConfigError, DataChainParamsError)):
+        return True
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if "RateLimitError" in mro_names or (mro_names & _ROW_BAD_REQUEST_NAMES):
+        return False
+    if isinstance(exc, (TypeError, ValueError)) and not isinstance(
+        exc, (*json.JSONDecodeError, ValidationError)
+    ):
+        return True
+    resp = getattr(exc, "response", None)
+    return bool(
+        (mro_names & _FATAL_ERROR_NAMES)
+        or getattr(exc, "status_code", None) in _FATAL_HTTP_STATUSES
+        or (
+            resp is not None
+            and getattr(resp, "status_code", None) in _FATAL_HTTP_STATUSES
+        )
+    )
 
 
 def _normalize_multi_col(col: Any) -> tuple[tuple[str, str], ...]:
@@ -367,19 +420,17 @@ class LLMSpec(BoundSpec):
             return self._empty(to_many)
         resolved_params = get_params()
         try:
-            result, usage = self._call(model, resolved_params, value, context)
-        except ImportError:
-            raise
+            payload = self._prepare_input(value, context)
         except Exception as exc:
-            if self.on_error != "null":
+            if self.on_error != "null" or _is_fatal_input_error(exc):
                 raise
-            logger.warning(
-                "llm.%s failed for a row, storing None (on_error='null'): %s: %s",
-                self.kind,
-                type(exc).__name__,
-                exc,
-            )
-            return self._empty(to_many)
+            return self._handle_row_error(exc, to_many)
+        try:
+            result, usage = self._invoke_model(model, resolved_params, payload)
+        except Exception as exc:
+            if self.on_error != "null" or _is_fatal_model_error(exc):
+                raise
+            return self._handle_row_error(exc, to_many)
         if to_many:  # .gen(): fan the list out, one row per item
             if not self.include_usage:
                 return result
@@ -388,64 +439,75 @@ class LLMSpec(BoundSpec):
             return [(item, usage if i == 0 else rest) for i, item in enumerate(result)]
         return (result, usage) if self.include_usage else result
 
+    def _handle_row_error(self, exc: Exception, to_many: bool) -> Any:
+        logger.warning(
+            "llm.%s failed for a row, storing None (on_error='null'): %s: %s",
+            self.kind,
+            type(exc).__name__,
+            exc,
+        )
+        return self._empty(to_many)
+
     def _empty(self, to_many: bool) -> Any:
         if to_many:
             return []
         return (None, Usage()) if self.include_usage else None
 
-    def _call(
-        self, model: str, params: dict[str, Any], value: Any, context: Any
-    ) -> tuple[Any, Usage]:
-        """Run the model call, returning ``(value, usage)``; ``value`` is the whole
-        list for a list schema."""
+    def _prepare_input(self, value: Any, context: Any) -> Any:
+        """Encode row input(s) before making a provider call."""
         if self.kind == "embed":
-            return engine.embed(
-                model, to_text(value), self.retries, self.fallback, params
-            )
+            return to_text(value)
 
         if self._multi_cols is not None:
             items = [
                 (label, v)
                 for (label, _), v in zip(self._multi_cols, value, strict=True)
             ]
-            messages = build_multi_messages(
+            return build_multi_messages(
                 self._build_prompt(),
                 items,
                 context,
                 frames=self.frames,
                 max_edge=self.max_edge,
             )
-        else:
-            messages = build_messages(
-                self._build_prompt(),
-                value,
-                self.type,
-                context,
-                frames=self.frames,
-                max_edge=self.max_edge,
-            )
+        return build_messages(
+            self._build_prompt(),
+            value,
+            self.type,
+            context,
+            frames=self.frames,
+            max_edge=self.max_edge,
+        )
+
+    def _invoke_model(
+        self, model: str, params: dict[str, Any], payload: Any
+    ) -> tuple[Any, Usage]:
+        """Run the provider call, returning ``(value, usage)``; ``value`` is the
+        whole list for a list schema."""
+        if self.kind == "embed":
+            return engine.embed(model, payload, self.retries, self.fallback, params)
         if self.kind == "classify":
             return engine.classify(
                 model,
-                messages,
+                payload,
                 tuple(self.into or []),
                 self.retries,
                 self.fallback,
                 params,
             )
         if self.kind == "score":
-            return engine.score(model, messages, self.retries, self.fallback, params)
+            return engine.score(model, payload, self.retries, self.fallback, params)
         if self.schema is None:
             return engine.complete_text(
-                model, messages, self.retries, self.fallback, params
+                model, payload, self.retries, self.fallback, params
             )
         elem, is_list = _element_type(self.schema)
         if is_list:
             return engine.complete_structured_list(
-                model, messages, elem, self.retries, self.fallback, params
+                model, payload, elem, self.retries, self.fallback, params
             )
         return engine.complete_structured(
-            model, messages, self.schema, self.retries, self.fallback, params
+            model, payload, self.schema, self.retries, self.fallback, params
         )
 
     def _validate_target(self, target: Any) -> None:

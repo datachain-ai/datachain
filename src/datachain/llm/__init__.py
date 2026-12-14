@@ -57,8 +57,10 @@ def complete(
         frames (int): Frames sampled from each ``VideoFragment`` input.
         max_edge (int): Longest side, in pixels, of each sampled video frame.
         on_error ("raise" | "null"): ``"null"`` stores ``None`` for a row whose
-            input cannot be read or whose model call fails (no rows in
-            ``.gen()``) and logs a warning, instead of failing the whole job.
+            input cannot be read, whose output cannot be parsed, or that hits a
+            transient provider error (no rows in ``.gen()``) and logs a warning,
+            instead of failing the whole job. Fatal configuration, auth,
+            not-found, and invalid-request errors still raise immediately.
         params (Any): Extra arguments forwarded to the underlying model call.
 
     Returns:

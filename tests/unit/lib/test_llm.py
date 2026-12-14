@@ -1143,6 +1143,163 @@ def test_on_error_raises_default_and_config_or_import_errors(fake_llm, monkeypat
         bind(llm.complete("c", on_error="null"), llm="m")("x")
 
 
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
+def test_on_error_null_reraises_fatal_http_statuses(fake_llm, status):
+    fake_llm.fatal_status = status
+    for spec in (
+        llm.complete("c", on_error="null"),
+        llm.complete("c", schema=Scene, on_error="null"),
+        llm.classify("c", into=["a", "b"], on_error="null"),
+        llm.score("c", on_error="null"),
+        llm.embed("c", on_error="null"),
+    ):
+        with pytest.raises(RuntimeError, match=f"http {status}"):
+            bind(spec, llm="m")("x")
+
+    with pytest.raises(RuntimeError, match=f"http {status}"):
+        bind(
+            llm.complete("c", schema=list[Chunk], on_error="null"),
+            target=GEN,
+            llm="m",
+        )("x")
+
+
+def test_on_error_null_reraises_response_status_and_named_fatal_errors(
+    fake_llm, monkeypatch
+):
+    from datachain.lib.utils import DataChainParamsError
+
+    class _RespError(Exception):
+        def __init__(self, code: int) -> None:
+            super().__init__(f"resp {code}")
+            self.response = types.SimpleNamespace(status_code=code)
+
+    fake_llm.completion = lambda **_kw: (_ for _ in ()).throw(_RespError(401))
+    with pytest.raises(_RespError, match="resp 401"):
+        bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    for cls_name in (
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "NotFoundError",
+        "BadRequestError",
+        "InvalidRequestError",
+        "UnsupportedParamsError",
+        "LiteLLMUnknownProvider",
+        "ModelNotMappedError",
+    ):
+        exc_cls = type(cls_name, (Exception,), {})
+        fake_llm.completion = lambda *_a, _c=exc_cls, **_kw: (_ for _ in ()).throw(
+            _c("fatal")
+        )
+        with pytest.raises(exc_cls, match="fatal"):
+            bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    for exc in (
+        TypeError("bad kwarg type"),
+        ValueError("invalid temperature"),
+        LLMConfigError("bad config"),
+        DataChainParamsError("bad param"),
+    ):
+        fake_llm.completion = lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e)
+        with pytest.raises(type(exc)):
+            bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    # Invalid llm_params callback raises immediately even with on_error="null".
+    fn = bind(
+        llm.complete("c", on_error="null"), llm="m", llm_params=lambda: "not-dict"
+    )
+    with pytest.raises(TypeError, match="llm_params must resolve to a dict"):
+        fn("x")
+
+    # Missing input dependency (ImportError) during input prep still raises.
+    monkeypatch.setattr(
+        "datachain.llm.spec.build_messages",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ImportError("missing av")),
+    )
+    with pytest.raises(ImportError, match="missing av"):
+        bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+
+def test_on_error_null_swallows_transient_provider_and_row_errors(
+    fake_llm, monkeypatch
+):
+    from datachain import json as dc_json
+
+    for status in (408, 429, 500, 502, 503, 504):
+        fake_llm.fatal_status = status
+        assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+        assert bind(llm.embed("c", on_error="null"), llm="m")("x") is None
+    fake_llm.fatal_status = None
+
+    # RateLimitError subclassing ValueError (like SyncRequestOverDeploymentTpmError)
+    # and per-row BadRequest subclasses (ContextWindowExceededError) stay row errors.
+    rate_limit_val_cls = type("RateLimitError", (ValueError,), {})
+    sync_tpm_cls = type("SyncRequestOverDeploymentTpmError", (rate_limit_val_cls,), {})
+    for cls_name, code in (
+        ("RateLimitError", 429),
+        ("Timeout", 408),
+        ("APITimeoutError", 408),
+        ("APIConnectionError", 503),
+        ("InternalServerError", 500),
+        ("ServiceUnavailableError", 503),
+        ("BadGatewayError", 502),
+        ("ContextWindowExceededError", 400),
+        ("ContentPolicyViolationError", 400),
+        ("ImageFetchError", 400),
+    ):
+        exc_cls = type(cls_name, (Exception,), {"status_code": code})
+        fake_llm.completion = lambda *_a, _c=exc_cls, **_kw: (_ for _ in ()).throw(
+            _c("transient/row")
+        )
+        assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+    fake_llm.completion = lambda **_kw: (_ for _ in ()).throw(
+        sync_tpm_cls("tpm exceeded")
+    )
+    assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+    fake_llm.completion = lambda **_kw: (_ for _ in ()).throw(
+        dc_json.JSONDecodeError[1]("bad", "x", 0)
+    )
+    assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+    # Per-row storage 404/403 during input reading returns None under on_error="null".
+    class _StorageNotFoundError(Exception):
+        status_code = 404
+
+    monkeypatch.setattr(
+        "datachain.llm.spec.build_messages",
+        lambda *_a, **_kw: (_ for _ in ()).throw(_StorageNotFoundError("missing file")),
+    )
+    assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+
+def test_on_error_null_reraises_real_litellm_fatal_exceptions(fake_llm):
+    litellm = pytest.importorskip("litellm")
+    le = litellm.exceptions
+
+    for exc in (
+        le.AuthenticationError("bad key", llm_provider="openai", model="m"),
+        le.NotFoundError("unknown model", model="m", llm_provider="openai"),
+        le.BadRequestError("bad request", model="m", llm_provider="openai"),
+        le.UnsupportedParamsError("bad param", llm_provider="openai", model="m"),
+        le.LiteLLMUnknownProvider(model="bogus/m"),
+    ):
+        fake_llm.completion = lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e)
+        with pytest.raises(type(exc)):
+            bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    for row_exc in (
+        le.RateLimitError("429", llm_provider="openai", model="m"),
+        le.ContextWindowExceededError("too long", model="m", llm_provider="openai"),
+        le.ContentPolicyViolationError("blocked", model="m", llm_provider="openai"),
+        le.Timeout("timed out", model="m", llm_provider="openai"),
+    ):
+        fake_llm.completion = lambda *_a, _e=row_exc, **_kw: (_ for _ in ()).throw(_e)
+        assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+
 def test_usage_reports_response_model(fake_llm):
     _, usage_empty = bind(llm.complete("c", include_usage=True), llm="m")("x")
     assert usage_empty.model == ""

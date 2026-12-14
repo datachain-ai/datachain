@@ -76,6 +76,12 @@ class FakeLiteLLM:
 
     def embedding(self, **kwargs):
         self.embedding_calls.append(kwargs)
+        if self.fatal_status is not None:
+            exc = RuntimeError(f"http {self.fatal_status}")
+            exc.status_code = self.fatal_status  # type: ignore[attr-defined]
+            raise exc
+        if kwargs.get("model") in self.fail_models and not kwargs.get("fallbacks"):
+            raise RuntimeError(f"model {kwargs.get('model')} failed")
         if self.embedding_empty:
             return types.SimpleNamespace(data=[])
         vector = list(self.embedding_response)
