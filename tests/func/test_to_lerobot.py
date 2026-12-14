@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 
 import numpy as np
 import pyarrow as pa
@@ -122,7 +123,7 @@ def test_multicampaign_lazy_init_tasks_and_dataloader(tmp_path, test_session, mo
     chain = dc.read_lerobot([right, left], session=test_session).save("episodes")
     opened = mocker.spy(Client, "open_object")
     download = mocker.spy(Client, "_download")
-    ds = chain.order_by("uid").settings(cache=True).to_lerobot()
+    ds = chain.order_by("uid").settings(cache=True).to_pytorch_lerobot()
 
     # Construction is lazy: zero data parquet reads or downloads.
     assert all(not c.args[1].path.startswith("data/") for c in opened.call_args_list)
@@ -156,7 +157,7 @@ def test_multicampaign_lazy_init_tasks_and_dataloader(tmp_path, test_session, mo
 
     # Differing campaign stats leave meta.stats empty instead of crashing.
     diff = _campaign(tmp_path / "c", stats={"action": {"mean": [99.0, 99.0]}})
-    ds_diff = dc.read_lerobot([left, diff], session=test_session).to_lerobot()
+    ds_diff = dc.read_lerobot([left, diff], session=test_session).to_pytorch_lerobot()
     assert ds_diff.meta.stats == {}
 
 
@@ -171,7 +172,7 @@ def test_spawned_worker_reads_frames_and_sanitizes_catalog(
     monkeypatch.setitem(catalog.source_client_configs, "s3://unused", {"fn": lambda: 0})
     monkeypatch.setitem(catalog.lance_storage_options, "secret", "drop_me")
 
-    ds = chain.to_lerobot()
+    ds = chain.to_pytorch_lerobot()
     assert ds._file_catalog.source_client_configs == {source: {"auto_mkdir": True}}
     assert ds._file_catalog.lance_storage_options == {}
     loader = torch.utils.data.DataLoader(
@@ -190,7 +191,7 @@ def test_spawned_worker_reads_frames_and_sanitizes_catalog(
 def test_temporal_windows_and_transform(tmp_path, test_session):
     root = _campaign(tmp_path / "robot")
     chain = dc.read_lerobot(root, session=test_session).order_by("episode_index")
-    ds = chain.to_lerobot(
+    ds = chain.to_pytorch_lerobot(
         delta_timestamps={"action": [0.1, -0.1, 0], "reward": [0.10001]},
         transform=lambda item: {**item, "label": item["task"].upper()},
     )
@@ -208,17 +209,23 @@ def test_temporal_windows_and_transform(tmp_path, test_session):
 
     # 0.1 + 0.2 stays on the 10 FPS grid even at tolerance_s=0.
     assert (
-        len(chain.to_lerobot(delta_timestamps={"action": [0.1 + 0.2]}, tolerance_s=0))
+        len(
+            chain.to_pytorch_lerobot(
+                delta_timestamps={"action": [0.1 + 0.2]}, tolerance_s=0
+            )
+        )
         == 6
     )
     with pytest.raises(ValueError, match="tolerance_s"):
-        chain.to_lerobot(delta_timestamps={"action": [0.10001]}, tolerance_s=1e-6)
+        chain.to_pytorch_lerobot(
+            delta_timestamps={"action": [0.10001]}, tolerance_s=1e-6
+        )
     with pytest.raises(ValueError, match="representable range"):
-        chain.to_lerobot(delta_timestamps={"action": [1e18]})
+        chain.to_pytorch_lerobot(delta_timestamps={"action": [1e18]})
     with pytest.raises(ValueError, match="non-empty 1D"):
-        chain.to_lerobot(delta_timestamps={"action": []})
+        chain.to_pytorch_lerobot(delta_timestamps={"action": []})
     with pytest.raises(ValueError, match=r"delta_timestamps.*actions"):
-        chain.to_lerobot(delta_timestamps={"actions": [0]})
+        chain.to_pytorch_lerobot(delta_timestamps={"actions": [0]})
 
 
 def test_video_windows_boundaries_and_missing_camera(tmp_path, test_session):
@@ -234,7 +241,7 @@ def test_video_windows_boundaries_and_missing_camera(tmp_path, test_session):
     pq.write_table(pa.Table.from_pylist(rows), shard)
 
     chain = dc.read_lerobot(root, session=test_session).order_by("episode_index")
-    ds = chain.filter(dc.C("episode_index") == 2).to_lerobot(
+    ds = chain.filter(dc.C("episode_index") == 2).to_pytorch_lerobot(
         delta_timestamps={TOP: [-0.1, 0.0]}, tolerance_s=0
     )
     batch = next(iter(torch.utils.data.DataLoader(ds, batch_size=2)))
@@ -245,7 +252,7 @@ def test_video_windows_boundaries_and_missing_camera(tmp_path, test_session):
     )
 
     # Single-frame fragment [0.0, 0.0] succeeds on frame 0.
-    ds1 = chain.filter(dc.C("episode_index") == 1).to_lerobot()
+    ds1 = chain.filter(dc.C("episode_index") == 1).to_pytorch_lerobot()
     assert ds1[0][TOP].shape == (3, 16, 16)
 
     # Timestamp 0.19995 in [0.0, 0.2) must NOT leak next episode's frame at pts=0.2.
@@ -262,15 +269,22 @@ def test_video_windows_boundaries_and_missing_camera(tmp_path, test_session):
     ds0 = (
         dc.read_lerobot(root, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match=r"outside fragment|tolerance_s"):
         _ = ds0[1]
 
-    # Missing video camera raises clearly instead of emitting fabricated zero frames.
+    # Missing video camera raises by default and skips on missing='skip'.
     (root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0)).unlink()
-    with pytest.raises(ValueError, match="Missing video"):
-        dc.read_lerobot(root, session=test_session, update=True).to_lerobot()
+    kept = dc.read_lerobot(root, session=test_session, update=True, missing="keep")
+    with pytest.raises(ValueError, match="Missing video") as exc_info:
+        kept.to_pytorch_lerobot()
+    assert "missing='skip'" in str(exc_info.value)
+    assert "issues" in str(exc_info.value)
+    ds_skip = kept.to_pytorch_lerobot(missing="skip")
+    assert [ep.index for ep in ds_skip.episodes] == [1, 2]
+    assert len(ds_skip) == 4
+    assert ds_skip[2][TOP].shape == (3, 16, 16)
 
 
 def test_inline_images_and_optional_metadata_fallback(tmp_path, test_session):
@@ -297,7 +311,7 @@ def test_inline_images_and_optional_metadata_fallback(tmp_path, test_session):
     ds = (
         dc.read_lerobot(root, session=test_session)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     assert ds.meta.camera_keys == [key]
     with pytest.raises(ValueError, match="embedded bytes"):
@@ -327,7 +341,7 @@ def test_delta_dataset_restored_aliases_and_shifted_shard(
         "wider_ep", delta=True, delta_on="uid", session=test_session
     )
     for src, key in (("a", "Top"), ("b", "top")):
-        ds = restored.filter(dc.C("source.name") == src).to_lerobot()
+        ds = restored.filter(dc.C("source.name") == src).to_pytorch_lerobot()
         assert ds.meta.camera_keys == [key]
         assert all(
             ep.cameras[key].video.path.startswith(f"videos/{key}/")
@@ -361,12 +375,13 @@ def test_delta_dataset_restored_aliases_and_shifted_shard(
         ),
         shifted / DATA.format(chunk_index=0, file_index=0),
     )
-    ds_s = dc.read_lerobot(shifted, session=test_session).to_lerobot()
+    ds_s = dc.read_lerobot(shifted, session=test_session).to_pytorch_lerobot()
     assert [ds_s[i]["action"].tolist() for i in range(2)] == [[2.0, -2.0], [3.0, -3.0]]
 
 
 def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
-    # Skipped campaign does not pollute retained campaign tasks/stats.
+    # Missing frames raise by default; missing='skip' drops them without polluting
+    # retained campaign tasks/stats.
     bad = _campaign(
         tmp_path / "bad",
         tasks=("ghost_a", "ghost_b"),
@@ -375,23 +390,32 @@ def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
     for s in (0, 1):
         (bad / DATA.format(chunk_index=0, file_index=s)).unlink()
     good = _campaign(tmp_path / "good", stats={"action": {"mean": [1, 2]}})
-    ds = dc.read_lerobot([bad, good], session=test_session).to_lerobot()
+    kept = dc.read_lerobot([bad, good], session=test_session, missing="keep")
+    with pytest.raises(ValueError, match="Missing frames") as exc_info:
+        kept.to_pytorch_lerobot()
+    assert "missing='skip'" in str(exc_info.value)
+    assert "issues" in str(exc_info.value)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        ds = kept.to_pytorch_lerobot(missing="skip")
     assert ds.meta.tasks == {0: "pick", 1: "place"}
     np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [1, 2])
-    assert "'frames=None': 3" in caplog.text
+    assert "Skipped 3 incomplete episodes" in caplog.text
+    assert "'missing_frames': 3" in caplog.text
 
     # Empty selection & incompatible campaign fps/features.
-    with pytest.raises(ValueError, match="without frames"):
+    with pytest.raises(ValueError, match="without complete episodes"):
         dc.read_lerobot(good, session=test_session).filter(
             dc.C("episode_index") < 0
-        ).to_lerobot()
+        ).to_pytorch_lerobot()
     other = _campaign(tmp_path / "other")
     info_path = other / "meta/info.json"
     info = json.loads(info_path.read_text())
     info["fps"] = 30
     info_path.write_text(json.dumps(info))
     with pytest.raises(ValueError, match="Incompatible fps"):
-        dc.read_lerobot([good, other], session=test_session).to_lerobot()
+        dc.read_lerobot([good, other], session=test_session).to_pytorch_lerobot()
 
     # Unsafe cast (uint8 range), bad timestamp, missing required col, reserved name.
     root = _campaign(tmp_path / "errors")
@@ -400,7 +424,7 @@ def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
     info["features"]["dc_uid"] = {"dtype": "int64", "shape": [1]}
     marker.write_text(json.dumps(info))
     with pytest.raises(ValueError, match=r"Reserved frame feature.*dc_uid"):
-        dc.read_lerobot(root, session=test_session).to_lerobot()
+        dc.read_lerobot(root, session=test_session).to_pytorch_lerobot()
 
     del info["features"]["dc_uid"]
     info["features"]["reward"] = {"dtype": "uint8", "shape": [1]}
@@ -416,7 +440,7 @@ def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
     ds_cast = (
         dc.read_lerobot(root, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match="Cannot cast"):
         _ = ds_cast[0]
@@ -432,7 +456,7 @@ def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
     ds_ts = (
         dc.read_lerobot(root, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match="tolerance_s"):
         _ = ds_ts[0]
@@ -441,23 +465,28 @@ def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
     ds_missing = (
         dc.read_lerobot(root, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match=r"Missing frame features.*observation\.state"):
         _ = ds_missing[0]
 
 
 def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
-    # Conflicting snapshots of the same URI (changed tasks.parquet) are rejected.
-    snap = _campaign(tmp_path / "snap")
+    # Conflicting snapshots of the same URI (changed stats.json / tasks.parquet) fail.
+    snap = _campaign(tmp_path / "snap", stats={"action": {"mean": [1, 2]}})
     c1 = dc.read_lerobot(snap, session=test_session).save("snap_v1")
+    (snap / "meta/stats.json").write_text(json.dumps({"action": {"mean": [7, 8]}}))
+    c_stats = dc.read_lerobot(snap, session=test_session, update=True)
+    with pytest.raises(ValueError, match=r"Conflicting snapshots.*stats_file"):
+        c1.union(c_stats).to_pytorch_lerobot()
+
     pq.write_table(
         pa.table({"task": ["wash", "place"], "task_index": [0, 1]}),
         snap / "meta/tasks.parquet",
     )
     c2 = dc.read_lerobot(snap, session=test_session, update=True)
-    with pytest.raises(ValueError, match="Conflicting snapshots"):
-        c1.union(c2).to_lerobot()
+    with pytest.raises(ValueError, match=r"Conflicting snapshots.*tasks_file"):
+        c1.union(c2).to_pytorch_lerobot()
 
     # Absent tasks.parquet with episode task string and multiple task_index values.
     (snap / "meta/tasks.parquet").unlink()
@@ -467,7 +496,7 @@ def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
     ds_mt = (
         dc.read_lerobot(snap, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match="Multiple task_index"):
         _ = ds_mt[0]
@@ -475,7 +504,7 @@ def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
     # Malformed stats.json raises TypeError instead of AttributeError.
     (snap / "meta/stats.json").write_text(json.dumps({"action": None}))
     with pytest.raises(TypeError, match="Invalid stats entry"):
-        dc.read_lerobot(snap, session=test_session, update=True).to_lerobot()
+        dc.read_lerobot(snap, session=test_session, update=True).to_pytorch_lerobot()
 
     # Mixed scalar () and list [1] for shape=[1] batches cleanly across shards.
     mixed = _campaign(tmp_path / "mixed")
@@ -492,7 +521,7 @@ def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
     ds_mix = (
         dc.read_lerobot(mixed, session=test_session)
         .order_by("episode_index")
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     batch = next(iter(torch.utils.data.DataLoader(ds_mix, batch_size=6)))
     assert batch["reward"].tolist() == list(range(6))
@@ -554,7 +583,7 @@ def test_columns_extension_array_casting_and_metadata():
 
 def test_error_paths_and_video_fragment_guards(tmp_path, test_session):
     with pytest.raises(ValueError, match="LeRobot episode columns"):
-        dc.read_values(x=[1], session=test_session).to_lerobot()
+        dc.read_values(x=[1], session=test_session).to_pytorch_lerobot()
 
     left = _campaign(tmp_path / "a")
     right = _campaign(tmp_path / "b")
@@ -563,13 +592,13 @@ def test_error_paths_and_video_fragment_guards(tmp_path, test_session):
     info["features"]["action"]["shape"] = [3]
     info_path.write_text(json.dumps(info))
     with pytest.raises(ValueError, match="Incompatible features"):
-        dc.read_lerobot([left, right], session=test_session).to_lerobot()
+        dc.read_lerobot([left, right], session=test_session).to_pytorch_lerobot()
 
     chain = dc.read_lerobot(left, session=test_session)
     with pytest.raises(ValueError, match="tolerance_s"):
-        chain.to_lerobot(tolerance_s=-1.0)
+        chain.to_pytorch_lerobot(tolerance_s=-1.0)
     with pytest.raises(ValueError, match="must be finite"):
-        chain.to_lerobot(delta_timestamps={"action": [float("nan")]})
+        chain.to_pytorch_lerobot(delta_timestamps={"action": [float("nan")]})
 
     # Unknown task_index in frame parquet raises ValueError.
     s0 = left / DATA.format(chunk_index=0, file_index=0)
@@ -583,7 +612,7 @@ def test_error_paths_and_video_fragment_guards(tmp_path, test_session):
     ds_ti = (
         dc.read_lerobot(left, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match="Unknown task_index"):
         _ = ds_ti[0]
@@ -599,7 +628,7 @@ def test_error_paths_and_video_fragment_guards(tmp_path, test_session):
     ds_start = (
         dc.read_lerobot(vroot, session=test_session)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match="outside fragment"):
         _ = ds_start[0]
@@ -611,7 +640,7 @@ def test_error_paths_and_video_fragment_guards(tmp_path, test_session):
     ds_end = (
         dc.read_lerobot(vroot, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match="outside video fragment"):
         _ = ds_end[1]
@@ -635,7 +664,7 @@ def test_non_seekable_video_fallback_and_corrupt_video_error(
     ds = (
         dc.read_lerobot(root, session=test_session)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot(delta_timestamps={TOP: [-0.1, 0.0]}, tolerance_s=0)
+        .to_pytorch_lerobot(delta_timestamps={TOP: [-0.1, 0.0]}, tolerance_s=0)
     )
     seekable_frame = ds[1][TOP]
 
@@ -651,7 +680,7 @@ def test_non_seekable_video_fallback_and_corrupt_video_error(
     ds_bad = (
         dc.read_lerobot(corrupt, session=test_session)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(dc.FileError):
         _ = ds_bad[0]
@@ -717,7 +746,7 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
     ds = (
         dc.read_lerobot(root, session=test_session)
         .order_by("episode_index")
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     for ep in range(8):
         assert ds[ep]["action"].tolist() == [ep, -ep]
@@ -735,7 +764,9 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
     info = json.loads(info_path.read_text())
     info["features"]["action"]["info"] = {"source": "rig_b"}
     info_path.write_text(json.dumps(info))
-    ds_compat = dc.read_lerobot([left, right], session=test_session).to_lerobot()
+    ds_compat = dc.read_lerobot(
+        [left, right], session=test_session
+    ).to_pytorch_lerobot()
     assert len(ds_compat) == 12
 
     # Missing tasks.parquet and no episode task column raises ValueError on load.
@@ -743,7 +774,7 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
     ds_notask = (
         dc.read_lerobot(left, session=test_session, update=True)
         .filter(dc.C("episode_index") == 0)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     with pytest.raises(ValueError, match="No task for episode"):
         _ = ds_notask[0]
@@ -751,7 +782,7 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
     # Non-dict stats.json root raises TypeError.
     (left / "meta/stats.json").write_text("[]")
     with pytest.raises(TypeError, match=r"Invalid meta/stats\.json"):
-        dc.read_lerobot(left, session=test_session, update=True).to_lerobot()
+        dc.read_lerobot(left, session=test_session, update=True).to_pytorch_lerobot()
 
 
 def test_episode_and_camera_metadata_validation(tmp_path, test_session):
@@ -762,8 +793,10 @@ def test_episode_and_camera_metadata_validation(tmp_path, test_session):
     # Camera schema validation on missing videos, column alias, or field mapping.
     root = _campaign(tmp_path / "cam", cameras=[TOP])
     _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0), 4)
-    row_videos, row_source = next(
-        dc.read_lerobot(root, session=test_session).to_iter("videos", "source")
+    row_videos, row_source = (
+        dc.read_lerobot(root, session=test_session)
+        .limit(1)
+        .to_list("videos", "source")[0]
     )
     with pytest.raises(ValueError, match="Missing videos column"):
         _resolve_video_fields(None, row_source, [TOP])
@@ -781,7 +814,7 @@ def test_episode_and_camera_metadata_validation(tmp_path, test_session):
     info["fps"] = 0
     info_path.write_text(json.dumps(info))
     with pytest.raises(ValueError, match="positive finite fps"):
-        dc.read_lerobot(bad_fps, session=test_session).to_lerobot()
+        dc.read_lerobot(bad_fps, session=test_session).to_pytorch_lerobot()
 
     # Null episode_index falls back to frames.episode_index, and fails if both are null.
     ds_fallback = (
@@ -789,14 +822,14 @@ def test_episode_and_camera_metadata_validation(tmp_path, test_session):
         .filter(dc.C("episode_index") == 0)
         .select_except("episode_index")
         .map(episode_index=lambda: None, output=int | None)
-        .to_lerobot()
+        .to_pytorch_lerobot()
     )
     assert ds_fallback[0]["episode_index"].item() == 0
 
-    uid, task, frames, videos, source = next(
+    uid, task, frames, videos, source = (
         dc.read_lerobot(root, session=test_session)
         .filter(dc.C("episode_index") == 0)
-        .to_iter("uid", "task", "frames", "videos", "source")
+        .to_list("uid", "task", "frames", "videos", "source")[0]
     )
     with pytest.raises(ValueError, match="Invalid episode_index"):
         dc.read_values(
@@ -807,4 +840,83 @@ def test_episode_and_camera_metadata_validation(tmp_path, test_session):
             videos=[videos],
             source=[source],
             session=test_session,
-        ).to_lerobot()
+        ).to_pytorch_lerobot()
+
+
+def test_missing_policy_unified_across_frames_and_videos(
+    tmp_path, test_session, caplog
+):
+    # Campaign 1: missing video on ALL episodes (should not pollute meta.tasks/stats).
+    bad_vid = _campaign(
+        tmp_path / "bad_vid",
+        tasks=("ghost_vid", "ghost_vid_2"),
+        cameras=[TOP],
+        stats={"action": {"mean": [99, 99]}},
+    )
+    for s in (0, 1):
+        (bad_vid / VIDEO.format(video_key=TOP, chunk_index=0, file_index=s)).unlink()
+
+    # Campaign 2: missing data on ep 0, empty frames on ep 1, valid ep 2.
+    mixed = _campaign(
+        tmp_path / "mixed",
+        cameras=[TOP],
+        stats={"action": {"mean": [1, 2]}},
+    )
+    _write_video(mixed / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0), 4)
+    _write_video(mixed / VIDEO.format(video_key=TOP, chunk_index=0, file_index=1), 4)
+    (mixed / DATA.format(chunk_index=0, file_index=0)).unlink()
+    ep_meta = mixed / "meta/episodes/chunk-000/file-000.parquet"
+    rows = pq.read_table(ep_meta).to_pylist()
+    rows[1]["dataset_to_index"] = rows[1]["dataset_from_index"]
+    rows[1]["length"] = 0
+    pq.write_table(pa.Table.from_pylist(rows), ep_meta)
+
+    kept_vid = dc.read_lerobot(bad_vid, session=test_session, missing="keep")
+    with pytest.raises(ValueError, match="Missing video") as vid_exc:
+        kept_vid.to_pytorch_lerobot()
+    assert "missing='skip'" in str(vid_exc.value)
+    assert "issues" in str(vid_exc.value)
+    with pytest.raises(ValueError, match="without complete episodes"):
+        kept_vid.to_pytorch_lerobot(missing="skip")
+
+    kept_mixed = dc.read_lerobot(mixed, session=test_session, missing="keep")
+    # Ep 0 has missing frames -> raises under missing='raise'.
+    with pytest.raises(ValueError, match="Missing frames") as frame_exc:
+        kept_mixed.to_pytorch_lerobot(missing="raise")
+    assert "missing='skip'" in str(frame_exc.value)
+
+    # Ep 1 alone has empty frames (end == start) -> raises under missing='raise'.
+    with pytest.raises(ValueError, match="Empty or invalid frames") as empty_exc:
+        kept_mixed.filter(dc.C("episode_index") == 1).to_pytorch_lerobot()
+    assert "missing='skip'" in str(empty_exc.value)
+    assert "issues" in str(empty_exc.value)
+
+    # Invalid missing policy is rejected strictly.
+    for bad_policy in ("keep", "ignore", "", None):
+        with pytest.raises(ValueError, match="Invalid missing policy"):
+            kept_mixed.to_pytorch_lerobot(missing=bad_policy)  # type: ignore[arg-type]
+
+    # Combined chain under missing='skip' emits ONE warning and retains only ep 2.
+    combined = dc.read_lerobot(
+        [bad_vid, mixed], session=test_session, missing="keep"
+    ).order_by("uid")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        ds = combined.to_pytorch_lerobot(missing="skip")
+
+    warnings_emitted = [
+        rec.message
+        for rec in caplog.records
+        if "Skipped" in rec.message and "incomplete episodes" in rec.message
+    ]
+    assert len(warnings_emitted) == 1
+    assert "Skipped 5 incomplete episodes" in warnings_emitted[0]
+    assert "'missing_video': 3" in warnings_emitted[0]
+    assert "'missing_frames': 1" in warnings_emitted[0]
+    assert "'empty_frames': 1" in warnings_emitted[0]
+
+    assert ds.meta.tasks == {0: "pick", 1: "place"}
+    np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [1, 2])
+    assert [ep.index for ep in ds.episodes] == [2]
+    assert len(ds) == 2
+    assert ds[0][TOP].shape == (3, 16, 16)

@@ -336,7 +336,7 @@ stuck = (
 
 By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
 
-**Train in PyTorch with `.to_lerobot()`** (requires `datachain[torch]`, plus `datachain[video]` for video cameras):
+**Train in PyTorch with `.to_pytorch_lerobot()`** (requires `datachain[torch]`, plus `datachain[video]` for video cameras):
 
 ```python
 from torch.utils.data import DataLoader
@@ -344,7 +344,7 @@ from torch.utils.data import DataLoader
 ds = (
     healthy.order_by("uid")
     .settings(cache=True)
-    .to_lerobot(delta_timestamps={"action": [0.0, 0.1]})  # 10 FPS
+    .to_pytorch_lerobot(delta_timestamps={"action": [0.0, 0.1]})  # 10 FPS
 )
 loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```

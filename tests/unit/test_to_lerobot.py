@@ -1,0 +1,191 @@
+import inspect
+import json
+import logging
+from typing import get_type_hints
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import datachain as dc
+
+torch = pytest.importorskip("torch")
+
+
+def _make_campaign(root, *, with_video=False):
+    (root / "meta" / "episodes" / "chunk-000").mkdir(parents=True)
+    features = {
+        "action": {"dtype": "float32", "shape": [2]},
+    }
+    if with_video:
+        features["observation.images.top"] = {
+            "dtype": "video",
+            "shape": [16, 16, 3],
+        }
+    info = {
+        "codebase_version": "v3.0",
+        "robot_type": "aloha",
+        "fps": 10.0,
+        "features": features,
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "video_path": (
+            "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+        ),
+    }
+    (root / "meta" / "info.json").write_text(json.dumps(info))
+    (root / "meta" / "stats.json").write_text(
+        json.dumps({"action": {"mean": [1.5, 2.5]}})
+    )
+
+    ep_rows = []
+    for ep in (0, 1):
+        row = {
+            "episode_index": ep,
+            "tasks": [["pick"]],
+            "length": 2,
+            "data/chunk_index": 0,
+            "data/file_index": ep,
+            "dataset_from_index": ep * 2,
+            "dataset_to_index": ep * 2 + 2,
+        }
+        if with_video:
+            row.update(
+                {
+                    "videos/observation.images.top/chunk_index": 0,
+                    "videos/observation.images.top/file_index": ep,
+                    "videos/observation.images.top/from_timestamp": 0.0,
+                    "videos/observation.images.top/to_timestamp": 0.2,
+                }
+            )
+            vpath = (
+                root
+                / "videos"
+                / "observation.images.top"
+                / "chunk-000"
+                / f"file-{ep:03d}.mp4"
+            )
+            vpath.parent.mkdir(parents=True, exist_ok=True)
+            vpath.write_bytes(b"video bytes")
+        ep_rows.append(row)
+
+    pq.write_table(
+        pa.Table.from_pylist(ep_rows),
+        root / "meta" / "episodes" / "chunk-000" / "file-000.parquet",
+    )
+    for ep in (0, 1):
+        dpath = root / "data" / "chunk-000" / f"file-{ep:03d}.parquet"
+        dpath.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "index": [ep * 2, ep * 2 + 1],
+                    "episode_index": [ep, ep],
+                    "action": pa.array(
+                        [[1.0, 2.0], [3.0, 4.0]], pa.list_(pa.float32())
+                    ),
+                }
+            ),
+            dpath,
+        )
+    return root
+
+
+def test_to_pytorch_lerobot_signature_annotation_and_stats_file(tmp_dir, test_session):
+    from datachain.lib.lerobot_dataset import LeRobotDataset
+
+    assert not hasattr(dc.DataChain, "to_lerobot")
+    assert hasattr(dc.DataChain, "to_pytorch_lerobot")
+
+    sig = inspect.signature(dc.DataChain.to_pytorch_lerobot)
+    assert list(sig.parameters) == [
+        "self",
+        "delta_timestamps",
+        "tolerance_s",
+        "transform",
+        "missing",
+    ]
+    assert sig.parameters["missing"].default == "raise"
+    hints = get_type_hints(
+        dc.DataChain.to_pytorch_lerobot,
+        localns={"LeRobotDataset": LeRobotDataset},
+    )
+    assert hints["return"] is LeRobotDataset
+
+    camp = _make_campaign(tmp_dir / "camp")
+    ds = dc.read_lerobot(camp, session=test_session).to_pytorch_lerobot()
+    assert isinstance(ds, LeRobotDataset)
+    np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [1.5, 2.5])
+
+
+@pytest.mark.parametrize("bad_policy", ["keep", "bad", "", None, 123])
+def test_to_pytorch_lerobot_rejects_invalid_missing_policy(
+    tmp_dir, test_session, bad_policy
+):
+    camp = _make_campaign(tmp_dir / "camp")
+    chain = dc.read_lerobot(camp, session=test_session)
+    with pytest.raises(ValueError, match="Invalid missing policy"):
+        chain.to_pytorch_lerobot(missing=bad_policy)  # type: ignore[arg-type]
+
+
+def test_to_pytorch_lerobot_missing_frames_and_empty_frames(
+    tmp_dir, test_session, caplog
+):
+    camp = _make_campaign(tmp_dir / "camp_frames")
+    (camp / "data" / "chunk-000" / "file-000.parquet").unlink()
+    kept = dc.read_lerobot(camp, session=test_session, missing="keep")
+
+    with pytest.raises(ValueError, match="Missing frames") as exc_info:
+        kept.to_pytorch_lerobot()
+    assert "missing='skip'" in str(exc_info.value)
+    assert "issues" in str(exc_info.value)
+
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        ds = kept.to_pytorch_lerobot(missing="skip")
+    assert [ep.index for ep in ds.episodes] == [1]
+    assert "Skipped 1 incomplete episodes" in caplog.text
+    assert "'missing_frames': 1" in caplog.text
+
+    # Empty frames (end == start) and negative bounds (start < 0) also trigger missing.
+    (uid, task, frames, videos, source) = (
+        dc.read_lerobot(_make_campaign(tmp_dir / "camp_empty"), session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .to_list("uid", "task", "frames", "videos", "source")[0]
+    )
+    empty_frames = frames.model_copy(update={"end": frames.start})
+    neg_frames = frames.model_copy(update={"start": -1})
+    synth = dc.read_values(
+        uid=[f"{uid}:empty", f"{uid}:neg", f"{uid}:ok"],
+        episode_index=[0, 1, 2],
+        task=[task, task, task],
+        frames=[empty_frames, neg_frames, frames],
+        videos=[videos, videos, videos],
+        source=[source, source, source],
+        session=test_session,
+    )
+    with pytest.raises(ValueError, match="Empty or invalid frames"):
+        synth.to_pytorch_lerobot()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        ds_ok = synth.to_pytorch_lerobot(missing="skip")
+    assert [ep.index for ep in ds_ok.episodes] == [2]
+    assert "Skipped 2 incomplete episodes" in caplog.text
+    assert "'empty_frames': 2" in caplog.text
+
+
+def test_to_pytorch_lerobot_missing_videos(tmp_dir, test_session, caplog):
+    camp = _make_campaign(tmp_dir / "camp_vid", with_video=True)
+    (camp / "videos" / "observation.images.top" / "chunk-000" / "file-000.mp4").unlink()
+    kept = dc.read_lerobot(camp, session=test_session, missing="keep")
+
+    with pytest.raises(ValueError, match="Missing video") as exc_info:
+        kept.to_pytorch_lerobot()
+    assert "missing='skip'" in str(exc_info.value)
+    assert "issues" in str(exc_info.value)
+
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        ds = kept.to_pytorch_lerobot(missing="skip")
+    assert [ep.index for ep in ds.episodes] == [1]
+    assert "Skipped 1 incomplete episodes" in caplog.text
+    assert "'missing_video': 1" in caplog.text

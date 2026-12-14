@@ -5,9 +5,11 @@ import json
 import logging
 from bisect import bisect_right
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, cast
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Literal, Union, cast, get_args, get_origin
 
 import numpy as np
 import pyarrow as pa
@@ -178,91 +180,189 @@ def _resolve_video_fields(
         return {}
     if videos is None:
         raise ValueError(f"Missing videos column for cameras {keys}")
-    model = type(videos)
+    model = videos if isinstance(videos, type) else type(videos)
     if hasattr(model, "_model_fields_by_aliases"):
         aliases = model._model_fields_by_aliases()
-        if missing := [k for k in keys if k not in aliases]:
-            raise ValueError(f"Missing camera columns in videos: {missing}")
+        if missing_cams := [k for k in keys if k not in aliases]:
+            raise ValueError(f"Missing camera columns in videos: {missing_cams}")
         return {k: aliases[k][0] for k in keys}
     video_fields = getattr(source, "video_fields", None) or {}
-    if missing := [
+    if missing_cams := [
         k for k in keys if k not in video_fields or not hasattr(videos, video_fields[k])
     ]:
-        raise ValueError(f"Missing camera field mapping for videos: {missing}")
+        raise ValueError(f"Missing camera field mapping for videos: {missing_cams}")
     return {k: video_fields[k] for k in keys}
+
+
+def _schema_videos_type(chain: "DataChain") -> Any:
+    schema_videos = chain.schema.get("videos")
+    if get_origin(schema_videos) in (Union, UnionType):
+        non_none = [t for t in get_args(schema_videos) if t is not type(None)]
+        return non_none[0] if len(non_none) == 1 else None
+    return schema_videos
+
+
+def _check_source_snapshot(
+    sources: dict[str, "LeRobotSource"], source: "LeRobotSource"
+) -> None:
+    prev = sources.setdefault(source.uri, source)
+    if prev is source:
+        return
+    for attr in ("tasks_file", "stats_file"):
+        old, new = getattr(prev, attr), getattr(source, attr)
+        if (old and old.get_hash()) != (new and new.get_hash()):
+            raise ValueError(
+                f"Conflicting snapshots of {source.uri!r}: different {attr}"
+            )
+
+
+def _extract_cameras(
+    videos: Any,
+    fields: dict[str, str],
+    uid: str,
+    missing: Literal["raise", "skip"],
+) -> dict[str, "VideoFragment"] | None:
+    cameras: dict[str, VideoFragment] = {}
+    missing_cams: list[str] = []
+    for k, field_name in fields.items():
+        frag = None if videos is None else getattr(videos, field_name)
+        if frag is None:
+            missing_cams.append(k)
+        else:
+            cameras[k] = frag
+    if missing_cams:
+        if missing == "raise":
+            cams = ", ".join(repr(c) for c in missing_cams)
+            raise ValueError(
+                f"Missing video for camera {cams} in episode {uid}; "
+                "filter dc.func.array.length('issues') == 0 or pass missing='skip'"
+            )
+        return None
+    return cameras
+
+
+def _resolve_row_fields(
+    videos: Any,
+    schema_videos: Any,
+    source: "LeRobotSource",
+    keys: list[str],
+    fields_cache: dict[tuple[str, type[Any]], dict[str, str]],
+) -> dict[str, str]:
+    video_target = (
+        videos
+        if videos is not None
+        else (
+            schema_videos
+            if hasattr(schema_videos, "_model_fields_by_aliases")
+            else None
+        )
+    )
+    model = video_target if isinstance(video_target, type) else type(video_target)
+    if hasattr(model, "_model_fields_by_aliases"):
+        cache_key = (source.features_json, model)
+        if cache_key not in fields_cache:
+            fields_cache[cache_key] = _resolve_video_fields(video_target, source, keys)
+        return fields_cache[cache_key]
+    return _resolve_video_fields(video_target, source, keys)
 
 
 def _read_episodes(
     chain: "DataChain",
+    missing: Literal["raise", "skip"] = "raise",
 ) -> tuple[list[_Episode], dict[str, "LeRobotSource"], float, Features]:
+    if missing not in ("raise", "skip"):
+        raise ValueError(f"Invalid missing policy: {missing!r}")
     cols = ("uid", "episode_index", "task", "frames", "videos")
-    if missing := {*cols, "source"} - chain.schema.keys():
+    if missing_cols := {*cols, "source"} - chain.schema.keys():
         raise ValueError(
-            f"to_lerobot requires LeRobot episode columns: {sorted(missing)}"
+            f"to_pytorch_lerobot requires LeRobot episode columns: "
+            f"{sorted(missing_cols)}"
         )
 
+    schema_videos = _schema_videos_type(chain)
     sources: dict[str, LeRobotSource] = {}
     episodes: list[_Episode] = []
     skipped: Counter[str] = Counter()
     first: LeRobotSource | None = None
-    features: Features = {}
-    fields: dict[str, str] = {}
+    first_features: Features = {}
+    features_cache: dict[str, tuple[Features, list[str]]] = {}
+    fields_cache: dict[tuple[str, type[Any]], dict[str, str]] = {}
 
-    rows = cast(
-        "Iterator["
-        "tuple[str, Any, str | None, LeRobotFrames | None, Any, LeRobotSource]"
-        "]",
-        chain.to_iter(*cols, "source"),
-    )
-    for uid, index, task, frames, videos, source in rows:
-        if frames is None or frames.start < 0 or frames.end <= frames.start:
-            skipped["frames=None" if frames is None else "end <= start"] += 1
-            continue
-        if first is None:
-            first = source
-            if not np.isfinite(first.fps) or first.fps <= 0:
-                raise ValueError(f"Expected a positive finite fps, got {first.fps}")
-            features = json.loads(first.features_json)
-            keys = [k for k, f in features.items() if f["dtype"] == "video"]
-            fields = _resolve_video_fields(videos, source, keys)
-        else:
-            _compatible(first, source)
-        prev = sources.setdefault(source.uri, source)
-        if prev is not source:
-            for attr in ("tasks_file", "stats"):
-                old, new = getattr(prev, attr), getattr(source, attr)
-                if (old and old.get_hash()) != (new and new.get_hash()):
-                    raise ValueError(
-                        f"Conflicting snapshots of {source.uri!r}: different {attr}"
+    with closing(chain.to_iter(*cols, "source")) as raw_rows:
+        rows = cast(
+            "Iterator["
+            "tuple[str, Any, str | None, LeRobotFrames | None, Any, LeRobotSource]"
+            "]",
+            raw_rows,
+        )
+        for uid, index, task, frames, videos, source in rows:
+            if frames is None or frames.start < 0 or frames.end <= frames.start:
+                if missing == "raise":
+                    reason = (
+                        "Missing frames"
+                        if frames is None
+                        else f"Empty or invalid frames [{frames.start}, {frames.end})"
                     )
-        ep_idx = _as_int(index)
-        if ep_idx is None:
-            ep_idx = frames.episode_index
-        if ep_idx is None:
-            raise ValueError(f"Invalid episode_index {index!r} for episode {uid}")
-        cameras: dict[str, VideoFragment] = {}
-        for k, field_name in fields.items():
-            frag = None if videos is None else getattr(videos, field_name)
-            if frag is None:
-                raise ValueError(
-                    f"Missing video for camera {k!r} in episode {uid}; "
-                    "filter dc.func.array.length('issues') == 0 or pass missing='skip'"
+                    raise ValueError(
+                        f"{reason} for episode {uid}; "
+                        "filter dc.func.array.length('issues') == 0 "
+                        "or pass missing='skip'"
+                    )
+                skipped["missing_frames" if frames is None else "empty_frames"] += 1
+                continue
+
+            cached = features_cache.get(source.features_json)
+            if cached is None:
+                parsed = json.loads(source.features_json)
+                cached = (
+                    parsed,
+                    [k for k, f in parsed.items() if f["dtype"] == "video"],
                 )
-            cameras[k] = frag
-        episodes.append(_Episode(uid, ep_idx, source.uri, task, frames, cameras))
+                features_cache[source.features_json] = cached
+            row_features, keys = cached
+
+            fields = _resolve_row_fields(
+                videos, schema_videos, source, keys, fields_cache
+            )
+            cameras = _extract_cameras(videos, fields, uid, missing)
+            if cameras is None:
+                skipped["missing_video"] += 1
+                continue
+
+            if first is None:
+                if not np.isfinite(source.fps) or source.fps <= 0:
+                    raise ValueError(
+                        f"Expected a positive finite fps, got {source.fps}"
+                    )
+                first = source
+                first_features = row_features
+            else:
+                _compatible(first, source)
+            _check_source_snapshot(sources, source)
+
+            ep_idx = _as_int(index)
+            if ep_idx is None:
+                ep_idx = frames.episode_index
+            if ep_idx is None:
+                raise ValueError(f"Invalid episode_index {index!r} for episode {uid}")
+            episodes.append(_Episode(uid, ep_idx, source.uri, task, frames, cameras))
 
     if skipped:
-        logger.warning("Skipped episodes without frames: %s", dict(skipped))
+        logger.warning(
+            "Skipped %d incomplete episodes: %s",
+            sum(skipped.values()),
+            dict(skipped),
+        )
     if not episodes or first is None:
-        raise ValueError("Cannot create a LeRobot dataset without frames")
-    return episodes, sources, first.fps, features
+        raise ValueError("Cannot create a LeRobot dataset without complete episodes")
+    return episodes, sources, first.fps, first_features
 
 
 def _campaign_stats(sources: "Sequence[LeRobotSource]", features: Features) -> Stats:
     allowed = features.keys() - _IDS
     summaries: list[dict[str, dict[str, Any]]] = []
     for s in sources:
-        raw = json.loads(s.stats.read()) if s.stats else {}
+        raw = json.loads(s.stats_file.read()) if s.stats_file else {}
         if not isinstance(raw, dict):
             raise TypeError(f"Invalid meta/stats.json for {s.uri!r}")
         summary: dict[str, dict[str, Any]] = {}
@@ -330,7 +430,7 @@ def _image(value: Any, key: str) -> torch.Tensor:
 class LeRobotDataset(Dataset):
     """Map-style PyTorch `Dataset` over LeRobot v3 episodes.
 
-    Created by `DataChain.to_lerobot()`.
+    Created by `DataChain.to_pytorch_lerobot()`.
     """
 
     def __init__(
@@ -339,11 +439,14 @@ class LeRobotDataset(Dataset):
         deltas: dict[str, list[float]] | None = None,
         tolerance_s: float = 1e-4,
         transform: "Callable | None" = None,
+        missing: Literal["raise", "skip"] = "raise",
     ) -> None:
+        if missing not in ("raise", "skip"):
+            raise ValueError(f"Invalid missing policy: {missing!r}")
         if not np.isfinite(tolerance_s) or tolerance_s < 0:
             raise ValueError("tolerance_s must be finite and non-negative")
         self.tolerance_s, self.transform = tolerance_s, transform
-        self.episodes, sources, fps, features = _read_episodes(chain)
+        self.episodes, sources, fps, features = _read_episodes(chain, missing=missing)
         self.offsets = _window_offsets(deltas, features, fps, tolerance_s)
         reserved = {"dc_uid", *(f"{key}_is_pad" for key in self.offsets)}
         if conflicts := reserved.intersection(features):

@@ -50,7 +50,7 @@ Never use: `from datachain import File, C, func`
 - `.persist()` -- anonymous cache for branching
 - `.to_pandas()`, `.to_parquet()`, `.to_lance()`, `.to_csv()`, `.to_json()` -- export formats
 - `.to_pytorch(transform=..., tokenizer=...)` -- iterable PyTorch Dataset for a DataLoader
-- `.to_lerobot(delta_timestamps=...)` -- lazy map-style PyTorch Dataset over `read_lerobot()` episodes with temporal windows
+- `.to_pytorch_lerobot(delta_timestamps=...)` -- lazy map-style PyTorch Dataset over `read_lerobot()` episodes with temporal windows
 - `.to_storage("s3://output/")` -- write files to storage
 - `.to_database("table", "connection_string")` -- write to SQL database
 

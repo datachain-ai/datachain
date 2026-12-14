@@ -144,6 +144,7 @@ if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
     from datachain.checkpoint import Checkpoint
+    from datachain.lib.lerobot_dataset import LeRobotDataset
     from datachain.lib.settings import LLMParams
 
     P = ParamSpec("P")
@@ -2383,32 +2384,43 @@ class DataChain:
                 signals_schema.set_file_streams(objs, catalog, cache)
                 yield tuple(objs)
 
-    def to_lerobot(
+    def to_pytorch_lerobot(
         self,
         *,
         delta_timestamps: dict[str, list[float]] | None = None,
         tolerance_s: float = 1e-4,
         transform: Callable | None = None,
-    ):
+        missing: Literal["raise", "skip"] = "raise",
+    ) -> "LeRobotDataset":
         """Return a lazy map-style PyTorch `LeRobotDataset` for LeRobot episodes.
 
-        Raises `ValueError` if campaigns have mismatched `fps`/features or if any
-        selected episode is missing a declared camera video (filter with
-        `dc.func.array.length("issues") == 0` or pass `missing="skip"` to
-        `read_lerobot()` first). Each sample includes `dc_uid` matching the source
-        episode's `uid`; call `.order_by(...)` first for deterministic global frame
-        `index` ordering. Enable `.settings(cache=True)` for shuffled remote
-        `DataLoader` workloads.
+        Raises `ValueError` if campaigns have mismatched `fps`/features or (when
+        `missing="raise"`) if any selected episode has missing/empty `frames` or
+        is missing a declared camera video (filter with
+        `dc.func.array.length("issues") == 0`, pass `missing="skip"`, or pass
+        `missing="skip"` to `read_lerobot()`). Each sample includes `dc_uid`
+        matching the source episode's `uid`; call `.order_by(...)` first for
+        deterministic global frame `index` ordering. Enable `.settings(cache=True)`
+        for shuffled remote `DataLoader` workloads.
 
         Parameters:
             delta_timestamps: Per-feature offsets in seconds. Clamps to episode
                 bounds and adds `<key>_is_pad` masks.
             tolerance_s: Max timestamp alignment error in seconds.
             transform: Callable applied to each sample dict.
+            missing: How to handle incomplete episodes (missing/empty `frames` or
+                missing `videos.<cam>`): `"raise"` (default) raises `ValueError`;
+                `"skip"` drops them with a warning.
         """
         from datachain.lib.lerobot_dataset import LeRobotDataset
 
-        return LeRobotDataset(self, delta_timestamps, tolerance_s, transform)
+        return LeRobotDataset(
+            self,
+            delta_timestamps,
+            tolerance_s,
+            transform,
+            missing=missing,
+        )
 
     def to_pytorch(
         self,
