@@ -3211,9 +3211,9 @@ class DatasetQuery:
             # Respect limit in chunks
             query.steps = self._chunk_limit(query.steps, index, total)
 
-            # Prepend the chunk filter to the step chain.
-            query = query.filter(C.sys__rand % total == index)
-            query.steps = query.steps[-1:] + query.steps[:-1]
+            # Prepend the chunk filter to the step chain without merging into
+            # a trailing SQLFilter (which may reference post-sample/map columns).
+            query.steps.insert(0, SQLFilter((C.sys__rand % total == index,)))
 
         if query.starting_step is not None:
             result = query.starting_step.apply()
@@ -3256,24 +3256,45 @@ class DatasetQuery:
         return result.query_generator
 
     @staticmethod
+    def _chunk_quota(n: int, index: int, total: int) -> int:
+        quota = n // total
+        if index < n % total:
+            quota += 1
+        return quota
+
+    @staticmethod
     def _chunk_limit(steps: list["Step"], index: int, total: int) -> list["Step"]:
-        no_limit_steps = []
-        limit = None
+        from .sample import SQLSample
+
+        no_limit_steps: list[Step] = []
+        limit: int | None = None
+        has_chunked_sample = False
         for step in steps:
             # Remember last limit
             if isinstance(step, SQLLimit):
                 limit = step.n
+            elif isinstance(step, SQLSample) and not step.is_frac:
+                if isinstance(step.target, tuple):
+                    target: float | tuple[tuple[tuple[Any, ...], float], ...] = tuple(
+                        (k, float(DatasetQuery._chunk_quota(int(v), index, total)))
+                        for k, v in step.target
+                    )
+                else:
+                    target = DatasetQuery._chunk_quota(int(step.target), index, total)
+                no_limit_steps.append(attrs.evolve(step, target=target))
+                has_chunked_sample = True
             # Only keep non-limit steps
             else:
                 no_limit_steps.append(step)
         # Chunk the limit
         if limit:
-            limit_modulo = limit % total
-            limit = limit // total
-            if index < limit_modulo:
-                limit += 1
+            return [
+                *no_limit_steps,
+                SQLLimit(DatasetQuery._chunk_quota(limit, index, total)),
+            ]
+        if limit is not None and has_chunked_sample:
             return [*no_limit_steps, SQLLimit(limit)]
-        return steps
+        return no_limit_steps if has_chunked_sample else steps
 
     def cleanup(self) -> None:
         """Cleanup any temporary tables."""

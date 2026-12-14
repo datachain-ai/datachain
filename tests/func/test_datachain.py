@@ -2556,3 +2556,22 @@ def test_agg_sample(catalog_tmpfile, parallel, sample):
     records = list(ds.to_records())
     assert len(records) == sample
     assert all(row["count"] == 1 for row in records)
+
+
+def test_sample_chunk(catalog_tmpfile):
+    ds = dc.read_values(
+        id=list(range(100)),
+        session=catalog_tmpfile.session,
+    ).save("sample-chunk-func-ds")
+
+    c0 = ds.sample(4).chunk(0, 2).to_values("id")
+    c1 = ds.sample(4).chunk(1, 2).to_values("id")
+    assert [len(c0), len(c1)] == [2, 2]
+    assert set(c0).isdisjoint(set(c1))
+    assert len(set(c0) | set(c1)) == 4
+
+    s0 = ds.sample(4, seed=42).chunk(0, 2).to_values("id")
+    s1 = ds.sample(4, seed=42).chunk(1, 2).to_values("id")
+    assert [len(s0), len(s1)] == [2, 2]
+    assert set(s0).isdisjoint(set(s1))
+    assert len(set(s0) | set(s1)) == 4

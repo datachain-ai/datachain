@@ -788,7 +788,7 @@ def test_sample_no_sys_id_skips_non_orderable_columns(test_session):
         .select()
         .compile(dialect=test_session.catalog.warehouse.db.dialect)
     )
-    win_order = sql_text.rsplit("ORDER BY ", 1)[1].split(")", 1)[0]
+    win_order = sql_text.rsplit("OVER (ORDER BY ", 1)[1].split(")", 1)[0]
     assert "file__path" in win_order
     assert "file__location" not in win_order
     assert "tags" not in win_order
@@ -835,3 +835,105 @@ def test_sample_no_sys_id_skips_non_orderable_columns(test_session):
     assert len(key_names) == 1
     sub_sql = str(sa.select(sub).compile(dialect=postgresql.dialect()))
     assert "row_number() OVER ()" in sub_sql
+
+
+def test_sample_simple_n_uses_top_n_limit_without_window_sort(test_session):
+    chain = dc.read_values(id=list(range(50)), session=test_session)
+    dialect = test_session.catalog.warehouse.db.dialect
+
+    for n in (10, 0, 100):
+        sampled = chain.sample(n, seed=42)
+        sql_text = str(sampled._query.apply_steps().select().compile(dialect=dialect))
+        assert "LIMIT" in sql_text.upper()
+        assert "ORDER BY" in sql_text.upper()
+        assert "row_number" not in sql_text.lower()
+        assert "over (" not in sql_text.lower()
+
+        with_prob = chain.sample(n, seed=42, prob_col="p")
+        assert (
+            "row_number"
+            in str(
+                with_prob._query.apply_steps().select().compile(dialect=dialect)
+            ).lower()
+        )
+        got = sampled.to_values("id")
+        expected = with_prob.to_values("id")
+        assert len(got) == min(n, 50)
+        assert sorted(got) == sorted(expected)
+        if dialect.name == "sqlite":
+            assert got == expected
+
+    assert chain.sample(0, seed=42).to_records() == []
+    assert chain.sample(10, seed=42).limit(3).count() == 3
+    assert chain.sample(10, seed=42).filter(C("id") >= 0).count() == 10
+
+
+def test_sample_chunk_splits_quota_disjointly(test_session):
+    ds = dc.read_values(
+        id=list(range(100)),
+        s=["a" if i < 50 else "b" for i in range(100)],
+        session=test_session,
+    ).save("sample_chunk_unit_ds")
+
+    u0 = ds.sample(4).chunk(0, 2).to_values("id")
+    u1 = ds.sample(4).chunk(1, 2).to_values("id")
+    assert [len(u0), len(u1)] == [2, 2]
+    assert set(u0).isdisjoint(set(u1)) and len(set(u0) | set(u1)) == 4
+
+    d0 = ds.sample(4, seed=42).chunk(0, 2).to_values("id")
+    d1 = ds.sample(4, seed=42).chunk(1, 2).to_values("id")
+    assert [len(d0), len(d1)] == [2, 2]
+    assert set(d0).isdisjoint(set(d1)) and len(set(d0) | set(d1)) == 4
+    assert ds.sample(4, seed=42).chunk(0, 2).to_values("id") == d0
+    assert ds.sample(4, seed=42).chunk(1, 2).to_values("id") == d1
+
+    odd0 = ds.sample(5, seed=42).chunk(0, 2).to_values("id")
+    odd1 = ds.sample(5, seed=42).chunk(1, 2).to_values("id")
+    assert [len(odd0), len(odd1)] == [3, 2]
+    assert set(odd0).isdisjoint(set(odd1)) and len(set(odd0) | set(odd1)) == 5
+
+    tri = [ds.sample(4, seed=42).chunk(i, 3).to_values("id") for i in range(3)]
+    assert [len(c) for c in tri] == [2, 1, 1]
+    assert len(set().union(*tri)) == 4
+
+    assert [
+        len(ds.sample(1, seed=42).chunk(i, 2).to_values("id")) for i in range(2)
+    ] == [1, 0]
+    assert [
+        len(ds.sample(0, seed=42).chunk(i, 2).to_values("id")) for i in range(2)
+    ] == [0, 0]
+
+    st0 = ds.sample({"a": 4, "b": 2}, strata="s", seed=42).chunk(0, 2).to_records()
+    st1 = ds.sample({"a": 4, "b": 2}, strata="s", seed=42).chunk(1, 2).to_records()
+    assert [len(st0), len(st1)] == [3, 3]
+    all_st = st0 + st1
+    assert len({r["id"] for r in all_st}) == 6
+    assert sum(1 for r in all_st if r["s"] == "a") == 4
+    assert sum(1 for r in all_st if r["s"] == "b") == 2
+
+    f0 = ds.sample(frac=0.5, seed=42).chunk(0, 2).to_values("id")
+    f1 = ds.sample(frac=0.5, seed=42).chunk(1, 2).to_values("id")
+    assert set(f0).isdisjoint(set(f1))
+    assert set(f0) | set(f1) == set(ds.sample(frac=0.5, seed=42).to_values("id"))
+
+    pf0 = (
+        ds.sample(4, seed=42, prob_col="p")
+        .filter(C("p") > 0)
+        .chunk(0, 2)
+        .to_values("id")
+    )
+    pf1 = (
+        ds.sample(4, seed=42, prob_col="p")
+        .filter(C("p") > 0)
+        .chunk(1, 2)
+        .to_values("id")
+    )
+    assert [len(pf0), len(pf1)] == [2, 2]
+    assert set(pf0).isdisjoint(set(pf1))
+
+    assert [
+        len(ds.sample(4).limit(2).chunk(i, 2).to_values("id")) for i in range(2)
+    ] == [1, 1]
+    assert [
+        len(ds.sample(4).limit(0).chunk(i, 2).to_values("id")) for i in range(2)
+    ] == [0, 0]

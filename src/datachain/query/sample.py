@@ -220,13 +220,42 @@ class SQLSample(Step):
         base_sub, key_names = self._ensure_row_keys(base_query.subquery(), self.by_cols)
         used = set(base_sub.c.keys())
         u_label = _unique_label("__dc_sample_u", used)
-        t_label = _unique_label(
-            "__dc_sample_p" if self.is_frac else "__dc_sample_q", used
-        )
-
         u_expr = _deterministic_u_expr(
             self.seed, [base_sub.c[c] for c in key_names]
         ).label(u_label)
+        keep = set(self.keep_db_cols) if self.keep_db_cols is not None else None
+
+        def _out_cols(src: sa.Subquery) -> list[ColumnElement]:
+            return [
+                src.c[name]
+                for name in orig_col_names
+                if (keep is None or name in keep) and name != self.prob_col
+            ]
+
+        def _order_cols(src: sa.Subquery) -> list[ColumnElement]:
+            return [
+                src.c[u_label],
+                *(sa.nulls_last(src.c[c]) for c in key_names),
+            ]
+
+        if (
+            not self.is_frac
+            and not self.by_cols
+            and not self.strata_cols
+            and self.prob_col is None
+        ):
+            assert not isinstance(self.target, tuple)
+            src_sub = sa.select(*base_sub.c, u_expr).select_from(base_sub).subquery()
+            return (
+                sa.select(*_out_cols(src_sub))
+                .select_from(src_sub)
+                .order_by(*_order_cols(src_sub))
+                .limit(int(self.target))
+            )
+
+        t_label = _unique_label(
+            "__dc_sample_p" if self.is_frac else "__dc_sample_q", used
+        )
         t_expr = self._target_expr([base_sub.c[c] for c in self.strata_cols]).label(
             t_label
         )
@@ -240,13 +269,9 @@ class SQLSample(Step):
         else:
             rn_label = _unique_label("__dc_sample_rn", used)
             part_cols = [src_sub.c[c] for c in self.strata_cols] or None
-            order_cols = [
-                src_sub.c[u_label],
-                *(sa.nulls_last(src_sub.c[c]) for c in key_names),
-            ]
             rank_fn = f.dense_rank if self.by_cols else f.row_number
             rn_expr = sa.cast(
-                rank_fn().over(partition_by=part_cols, order_by=order_cols),
+                rank_fn().over(partition_by=part_cols, order_by=_order_cols(src_sub)),
                 sql_types.Int64(),
             ).label(rn_label)
             src_sub = sa.select(*src_sub.c, rn_expr).select_from(src_sub).subquery()
@@ -269,12 +294,7 @@ class SQLSample(Step):
                 )
             pred = src_sub.c[rn_label] <= src_sub.c[t_label]
 
-        keep = set(self.keep_db_cols) if self.keep_db_cols is not None else None
-        out_cols: list[ColumnElement] = [
-            src_sub.c[name]
-            for name in orig_col_names
-            if (keep is None or name in keep) and name != self.prob_col
-        ]
+        out_cols = _out_cols(src_sub)
         if self.prob_col is not None:
             assert prob_expr is not None
             out_cols.append(
@@ -357,7 +377,10 @@ class SQLSample(Step):
                 state.warehouse, check_src, self.by_cols, non_by_strata
             )
 
-        final_sub = self._build_query(prepared_query, orig_col_names).subquery()
+        built_query = state.warehouse.normalize_limit_offset(
+            self._build_query(prepared_query, orig_col_names)
+        )
+        final_sub = built_query.subquery()
         new_query = sa.select(*final_sub.c).select_from(final_sub)
         state.reset()
 
