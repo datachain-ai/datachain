@@ -1014,7 +1014,7 @@ def test_local_file_with_prefetch_keeps_get_local_path_none_and_checks_changes(
         .map(inspect_unchanged, output={"local": str | None, "fs": str, "text": str})
         .to_list("local", "fs", "text")
     )
-    assert rows == [(None, str(path), "v1")]
+    assert rows == [(None, path.as_posix(), "v1")]
 
     # Modifying the local file after listing still raises FileChangedError in UDFs
     # (both direct reads and ensure_cached()) when prefetch>0 and cache=False.
