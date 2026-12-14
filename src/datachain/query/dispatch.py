@@ -1,5 +1,4 @@
 import contextlib
-import logging
 import os
 import threading
 import traceback
@@ -7,20 +6,18 @@ from collections.abc import Iterable, Iterator, Sequence
 from itertools import chain
 from queue import Empty
 from sys import stdin
-from tempfile import mkdtemp
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Literal, TypeVar
 
 import multiprocess
 from cloudpickle import load, loads
-from dvc_objects.fs.utils import remove
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from multiprocess.context import Process
 from multiprocess.queues import Queue as MultiprocessQueue
 
 from datachain.catalog import Catalog
-from datachain.catalog.catalog import DataChainDir, clone_catalog_with_cache
+from datachain.catalog.catalog import clone_catalog_with_cache
 from datachain.catalog.loader import DISTRIBUTED_IMPORT_PATH, get_udf_distributor_class
 from datachain.lib.model_store import ModelStore
 from datachain.lib.udf import UdfRunError, _get_cache
@@ -44,7 +41,6 @@ if TYPE_CHECKING:
 
 STOP_SIGNAL = "STOP"
 OK_STATUS = "OK"
-logger = logging.getLogger("datachain")
 FINISHED_STATUS = "FINISHED"
 FAILED_STATUS = "FAILED"
 NOTIFY_STATUS = "NOTIFY"
@@ -154,9 +150,7 @@ class UDFDispatcher:
             self._catalog = Catalog(metastore, warehouse, **self.catalog_init_params)
         return self._catalog
 
-    def _create_worker(
-        self, worker_index: int = 0, tmp_dir: str | None = None
-    ) -> "UDFWorker":
+    def _create_worker(self, worker_index: int = 0) -> "UDFWorker":
         udf: UDFAdapter = loads(self.udf_data)
         # Ensure all registered DataModels have rebuilt schemas in worker processes.
         ModelStore.rebuild_all()
@@ -173,12 +167,11 @@ class UDFDispatcher:
             self.udf_fields,
             self._writer_no(worker_index),
             self.parts,
-            tmp_dir=tmp_dir,
         )
 
-    def _run_worker(self, worker_index: int, tmp_dir: str | None = None) -> None:
+    def _run_worker(self, worker_index: int) -> None:
         try:
-            worker = self._create_worker(worker_index, tmp_dir=tmp_dir)
+            worker = self._create_worker(worker_index)
             worker.run()
         except (Exception, KeyboardInterrupt) as e:
             if self.done_queue:
@@ -305,43 +298,6 @@ class UDFDispatcher:
         run_size = min(max(self.granule_items, self.min_items), task_size)
         return task_size - task_size % run_size, run_size
 
-    @contextlib.contextmanager
-    def _run_tmp_dir(self) -> Iterator[str | None]:
-        base_tmp = DataChainDir(
-            cache=self.catalog_init_params.get("cache_dir"),
-            tmp=self.catalog_init_params.get("tmp_dir"),
-        ).tmp
-        if not base_tmp:
-            yield None
-            return
-        os.makedirs(base_tmp, exist_ok=True)
-        run_tmp_dir = mkdtemp(prefix="run-", dir=base_tmp)
-        try:
-            yield run_tmp_dir
-        finally:
-            if os.path.exists(run_tmp_dir):
-                attempts = 5 if os.name == "nt" else 1
-                for attempt in range(attempts):
-                    try:
-                        remove(run_tmp_dir)
-                        break
-                    except PermissionError as e:
-                        if attempt + 1 < attempts:
-                            sleep(0.05)
-                            continue
-                        logger.warning(
-                            "Failed to remove temporary prefetch directory %r: %s",
-                            run_tmp_dir,
-                            e,
-                        )
-                    except OSError as e:
-                        logger.warning(
-                            "Failed to remove temporary prefetch directory %r: %s",
-                            run_tmp_dir,
-                            e,
-                        )
-                        break
-
     def run_udf_parallel(  # noqa: C901, PLR0912
         self,
         n_workers: int,
@@ -353,93 +309,85 @@ class UDFDispatcher:
         self.task_queue = self.ctx.Queue()
         self.done_queue = self.ctx.Queue()
 
-        with self._run_tmp_dir() as run_tmp_dir:
-            pool: list[Process] = []
-            try:
-                pool = [
-                    self.ctx.Process(
-                        name=f"Worker-UDF-{i}",
-                        target=self._run_worker,
-                        args=(i, run_tmp_dir),
-                    )
-                    for i in range(n_workers)
-                ]
-                for p in pool:
-                    p.start()
+        pool = [
+            self.ctx.Process(name=f"Worker-UDF-{i}", target=self._run_worker, args=(i,))
+            for i in range(n_workers)
+        ]
+        for p in pool:
+            p.start()
 
-                # Will be set to True when the input is exhausted
-                input_finished = False
+        try:
+            # Will be set to True when the input is exhausted
+            input_finished = False
 
-                if isinstance(self.batching, Partition):
-                    input_rows = batched_by_rows(input_rows, self.task_size(n_workers))
-                else:
-                    task_size, run_size = self.task_and_run_size(n_workers)
-                    input_rows = round_robin_batched(
-                        input_rows if self.is_batching else flatten(input_rows),
-                        task_size,
-                        n_workers,
-                        run_size,
-                    )
+            if isinstance(self.batching, Partition):
+                input_rows = batched_by_rows(input_rows, self.task_size(n_workers))
+            else:
+                task_size, run_size = self.task_and_run_size(n_workers)
+                input_rows = round_robin_batched(
+                    input_rows if self.is_batching else flatten(input_rows),
+                    task_size,
+                    n_workers,
+                    run_size,
+                )
 
-                # Stop all workers after the input rows have finished processing
-                input_data = chain(input_rows, [STOP_SIGNAL] * n_workers)
+            # Stop all workers after the input rows have finished processing
+            input_data = chain(input_rows, [STOP_SIGNAL] * n_workers)
 
-                # Add initial buffer of tasks
-                for _ in range(self.buffer_size):
+            # Add initial buffer of tasks
+            for _ in range(self.buffer_size):
+                try:
+                    put_into_queue(self.task_queue, next(input_data))
+                except StopIteration:
+                    input_finished = True
+                    break
+
+            # Process all tasks
+            while n_workers > 0:
+                while True:
+                    try:
+                        result = self.done_queue.get_nowait()
+                        break
+                    except Empty:
+                        for p in pool:
+                            exitcode = p.exitcode
+                            if exitcode not in (None, 0):
+                                message = (
+                                    f"Worker {p.name} exited unexpectedly with "
+                                    f"code {exitcode}"
+                                )
+                                raise RuntimeError(message) from None
+                        sleep(0.01)
+
+                if bytes_downloaded := result.get("bytes_downloaded"):
+                    download_cb.relative_update(bytes_downloaded)
+                if downloaded := result.get("downloaded"):
+                    download_cb.increment_file_count(downloaded)
+                if processed := result.get("processed"):
+                    processed_cb.relative_update(processed)
+                if generated := result.get("generated"):
+                    generated_cb.relative_update(generated)
+
+                status = result["status"]
+                if status in (OK_STATUS, NOTIFY_STATUS):
+                    pass  # Do nothing here
+                elif status == FINISHED_STATUS:
+                    n_workers -= 1  # Worker finished
+                else:  # Failed / error
+                    n_workers -= 1
+                    if exc := result.get("exception"):
+                        if isinstance(exc, KeyboardInterrupt):
+                            raise exc
+                        raise UdfRunError(exc, stacktrace=result.get("stacktrace"))
+                    raise RuntimeError("Internal error: Parallel UDF execution failed")
+
+                if status == OK_STATUS and not input_finished:
                     try:
                         put_into_queue(self.task_queue, next(input_data))
                     except StopIteration:
                         input_finished = True
-                        break
-
-                # Process all tasks
-                while n_workers > 0:
-                    while True:
-                        try:
-                            result = self.done_queue.get_nowait()
-                            break
-                        except Empty:
-                            for p in pool:
-                                exitcode = p.exitcode
-                                if exitcode not in (None, 0):
-                                    message = (
-                                        f"Worker {p.name} exited unexpectedly with "
-                                        f"code {exitcode}"
-                                    )
-                                    raise RuntimeError(message) from None
-                            sleep(0.01)
-
-                    if bytes_downloaded := result.get("bytes_downloaded"):
-                        download_cb.relative_update(bytes_downloaded)
-                    if downloaded := result.get("downloaded"):
-                        download_cb.increment_file_count(downloaded)
-                    if processed := result.get("processed"):
-                        processed_cb.relative_update(processed)
-                    if generated := result.get("generated"):
-                        generated_cb.relative_update(generated)
-
-                    status = result["status"]
-                    if status in (OK_STATUS, NOTIFY_STATUS):
-                        pass  # Do nothing here
-                    elif status == FINISHED_STATUS:
-                        n_workers -= 1  # Worker finished
-                    else:  # Failed / error
-                        n_workers -= 1
-                        if exc := result.get("exception"):
-                            if isinstance(exc, KeyboardInterrupt):
-                                raise exc
-                            raise UdfRunError(exc, stacktrace=result.get("stacktrace"))
-                        raise RuntimeError(
-                            "Internal error: Parallel UDF execution failed"
-                        )
-
-                    if status == OK_STATUS and not input_finished:
-                        try:
-                            put_into_queue(self.task_queue, next(input_data))
-                        except StopIteration:
-                            input_finished = True
-            finally:
-                self._shutdown_workers(pool)
+        finally:
+            self._shutdown_workers(pool)
 
     def _shutdown_workers(self, pool: list[Process]) -> None:
         self._terminate_pool(pool)
@@ -590,7 +538,6 @@ class UDFWorker:
         udf_fields: Sequence[str],
         writer_no: int | None = None,
         parts: "Table | None" = None,
-        tmp_dir: str | None = None,
     ) -> None:
         self.catalog = catalog
         self.udf = udf
@@ -604,7 +551,6 @@ class UDFWorker:
         self.udf_fields = udf_fields
         self.writer_no = writer_no
         self.parts = parts
-        self.tmp_dir = tmp_dir
 
         self.stats = WorkerStats(self.done_queue)
         self.download_cb = DownloadCallback(self.stats)
@@ -615,12 +561,7 @@ class UDFWorker:
         prefetch = self.udf.prefetch
         with (
             self.stats.track(),
-            _get_cache(
-                self.catalog.cache,
-                prefetch,
-                use_cache=self.cache,
-                tmp_dir=self.tmp_dir,
-            ) as _cache,
+            _get_cache(self.catalog.cache, prefetch, use_cache=self.cache) as _cache,
         ):
             catalog = clone_catalog_with_cache(self.catalog, _cache)
             udf_results = self.udf.run(

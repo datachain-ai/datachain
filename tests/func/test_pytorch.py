@@ -145,7 +145,7 @@ def test_prefetch_skips_local_files_when_cache_disabled(catalog, fake_dataset):
     ds = fake_dataset.limit(3).settings(cache=False, prefetch=2).to_pytorch()
     with closing(ds), closing(iter(ds)) as rows:
         assert next(rows)
-        assert not os.path.exists(ds._cache.cache_dir)
+        assert os.listdir(ds._cache.cache_dir) == []
     assert not os.path.exists(ds._cache.cache_dir)
 
 

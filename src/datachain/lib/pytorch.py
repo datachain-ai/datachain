@@ -90,12 +90,7 @@ class PytorchDataset(IterableDataset):
         if prefetch and not self.cache:
             tmp_dir = catalog.cache.tmp_dir
             assert tmp_dir
-            self._prefetch_cache = get_temp_cache(
-                tmp_dir,
-                prefix="prefetch-",
-                fallback=catalog.cache.as_readonly(),
-                create=False,
-            )
+            self._prefetch_cache = get_temp_cache(tmp_dir, prefix="prefetch-")
             self._cache = self._prefetch_cache
             weakref.finalize(self, self._prefetch_cache.destroy)
 
@@ -166,7 +161,6 @@ class PytorchDataset(IterableDataset):
             self.prefetch,
             download_cb=download_cb,
             remove_prefetched=self._remove_prefetched,
-            skip_local=not self.cache,
         )
 
         with download_cb, closing(rows):

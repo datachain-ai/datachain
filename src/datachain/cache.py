@@ -1,6 +1,5 @@
 import asyncio
 import os
-import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from tempfile import mkdtemp
@@ -30,15 +29,9 @@ def get_temp_cache(
     tmp_dir: str,
     prefix: str | None = None,
     fallback: "Cache | None" = None,
-    *,
-    create: bool = True,
 ) -> "Cache":
-    if create:
-        os.makedirs(tmp_dir, exist_ok=True)
-        cache_dir = mkdtemp(prefix=prefix, dir=tmp_dir)
-    else:
-        cache_dir = os.path.join(tmp_dir, f"{prefix or 'tmp'}{secrets.token_hex(6)}")
-    return Cache(cache_dir, tmp_dir=tmp_dir, fallback=fallback, _lazy=not create)
+    cache_dir = mkdtemp(prefix=prefix, dir=tmp_dir)
+    return Cache(cache_dir, tmp_dir=tmp_dir, fallback=fallback)
 
 
 @contextmanager
@@ -47,10 +40,8 @@ def temporary_cache(
     prefix: str | None = None,
     delete: bool = True,
     fallback: "Cache | None" = None,
-    *,
-    create: bool = True,
 ) -> Iterator["Cache"]:
-    cache = get_temp_cache(tmp_dir, prefix=prefix, fallback=fallback, create=create)
+    cache = get_temp_cache(tmp_dir, prefix=prefix, fallback=fallback)
     try:
         yield cache
     finally:
@@ -62,15 +53,12 @@ class Cache:  # noqa: PLW1641
     _download_locks: ClassVar[WeakValueDictionary[tuple[str, str], asyncio.Lock]] = (
         WeakValueDictionary()
     )
-    _materialized: bool = True
 
     def __init__(
         self,
         cache_dir: str,
         tmp_dir: str,
         fallback: "Cache | None" = None,
-        *,
-        _lazy: bool = False,
     ):
         self.odb = LocalHashFileDB(
             LocalFileSystem(),
@@ -79,12 +67,6 @@ class Cache:  # noqa: PLW1641
         )
         # Read-only fallback consulted on cache misses.
         self._fallback = fallback
-        self._materialized = not _lazy
-
-    def _ensure_cache_dir(self) -> None:
-        if not self._materialized:
-            os.makedirs(self.cache_dir, mode=0o700, exist_ok=True)
-            self._materialized = True
 
     def _download_lock(self, file: "File") -> asyncio.Lock:
         key = (self.cache_dir, file.get_hash())
@@ -104,9 +86,9 @@ class Cache:  # noqa: PLW1641
     def tmp_dir(self):
         return self.odb.tmp_dir
 
-    def as_readonly(self, tmp_dir: str | None = None) -> "ReadonlyCache":
+    def as_readonly(self) -> "ReadonlyCache":
         """Return a read-only Cache backed by the same files."""
-        return ReadonlyCache(self.cache_dir, tmp_dir or self.tmp_dir)
+        return ReadonlyCache(self.cache_dir, self.tmp_dir)
 
     def get_path(self, file: "File") -> str | None:
         oid = file.get_hash()
@@ -128,8 +110,6 @@ class Cache:  # noqa: PLW1641
         return self.odb.oid_to_path(checksum)
 
     def remove(self, file: "File") -> None:
-        if not self._materialized and not os.path.exists(self.cache_dir):
-            return
         oid = file.get_hash()
         if self.odb.exists(oid):
             self.odb.delete(oid)
@@ -141,9 +121,6 @@ class Cache:  # noqa: PLW1641
 
         from_path = file.get_fs_path()
         odb_fs = self.odb.fs
-        assert self.odb.tmp_dir is not None
-        os.makedirs(self.odb.tmp_dir, mode=0o700, exist_ok=True)
-        self._ensure_cache_dir()
         tmp_info = odb_fs.join(self.odb.tmp_dir, tmp_fname())  # type: ignore[arg-type]
         size = file.size
         if size < 0:
@@ -181,7 +158,6 @@ class Cache:  # noqa: PLW1641
         self.odb.protect(self.odb.oid_to_path(oid))
 
     def store_data(self, file: "File", contents: bytes) -> None:
-        self._ensure_cache_dir()
         self.odb.add_bytes(file.get_hash(), contents)
 
     def clear(self) -> None:
@@ -192,9 +168,7 @@ class Cache:  # noqa: PLW1641
 
     def destroy(self) -> None:
         # `clear` leaves the prefix directory structure intact.
-        if os.path.exists(self.cache_dir):
-            remove(self.cache_dir)
-        self._materialized = False
+        remove(self.cache_dir)
 
     def get_total_size(self) -> int:
         total = 0

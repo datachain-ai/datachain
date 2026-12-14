@@ -933,7 +933,7 @@ def test_local_files_do_not_prefetch_to_temp_cache_when_cache_disabled(
     def read_and_check(file: File) -> str:
         assert file.get_local_path() is None
         assert not file._catalog.cache.contains(file)
-        assert set(os.listdir(cache.tmp_dir)) == before_tmp
+        assert os.listdir(file._catalog.cache.cache_dir) == []
         return file.read_text()
 
     texts = (
@@ -1001,7 +1001,7 @@ def test_local_generator_skips_prefetch_without_custom_override(
     test_session, tmp_path, mocker
 ):
     files = _write(tmp_path, 200, 200, 200)
-    spy = mocker.spy(File, "_prefetch")
+    spy = mocker.spy(FileClient, "_download")
 
     def emit(file: File) -> Iterator[str]:
         assert file.get_local_path() is None
@@ -1191,7 +1191,7 @@ def test_local_tar_members_skip_temp_prefetch_when_cache_disabled(
     b_shard = File(source=tmp_path.as_uri(), path="b.tar", size=len(raw))
 
     def read_member(file: File) -> bytes:
-        assert set(os.listdir(cache.tmp_dir)) == before_tmp
+        assert os.listdir(file._catalog.cache.cache_dir) == []
         return file.read()
 
     res = (
@@ -1204,41 +1204,3 @@ def test_local_tar_members_skip_temp_prefetch_when_cache_disabled(
     assert set(os.listdir(cache.tmp_dir)) == before_tmp
     assert cache.contains(a_shard)
     assert not cache.contains(b_shard)
-
-
-def test_get_cache_scopes_tmp_dir_for_writable_and_readonly_caches(tmp_path):
-    from datachain.cache import Cache, ReadonlyCache
-    from datachain.lib.udf import _get_cache
-
-    cache_dir = str(tmp_path / "cache")
-    default_tmp = str(tmp_path / "default-tmp")
-    run_tmp = str(tmp_path / "run-tmp")
-    fallback = Cache(str(tmp_path / "fallback"), default_tmp).as_readonly()
-    base = Cache(cache_dir, default_tmp, fallback=fallback)
-
-    # Writable cache with use_cache=True scopes staging tmp_dir while keeping cache_dir.
-    with _get_cache(base, prefetch=2, use_cache=True, tmp_dir=run_tmp) as scoped:
-        assert not isinstance(scoped, ReadonlyCache)
-        assert scoped.cache_dir == cache_dir
-        assert scoped.tmp_dir == run_tmp
-        assert scoped._fallback is fallback
-
-    # ReadonlyCache with use_cache=True stays read-only when tmp_dir is overridden.
-    ro = base.as_readonly()
-    with _get_cache(ro, prefetch=2, use_cache=True, tmp_dir=run_tmp) as scoped_ro:
-        assert isinstance(scoped_ro, ReadonlyCache)
-        assert scoped_ro.cache_dir == cache_dir
-        assert scoped_ro.tmp_dir == run_tmp
-
-    # use_cache=False without prefetch returns a ReadonlyCache using the run tmp_dir.
-    with _get_cache(base, prefetch=0, use_cache=False, tmp_dir=run_tmp) as ro_no_pf:
-        assert isinstance(ro_no_pf, ReadonlyCache)
-        assert ro_no_pf.cache_dir == cache_dir
-        assert ro_no_pf.tmp_dir == run_tmp
-
-    # use_cache=False with prefetch creates a lazy temp cache rooted inside run_tmp.
-    with _get_cache(base, prefetch=2, use_cache=False, tmp_dir=run_tmp) as temp_pf:
-        assert os.path.dirname(temp_pf.cache_dir) == run_tmp
-        assert not os.path.exists(temp_pf.cache_dir)
-        assert temp_pf._fallback is not None
-        assert temp_pf._fallback.cache_dir == cache_dir

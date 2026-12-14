@@ -88,34 +88,6 @@ def test_temporary_cache(tmp_path):
     assert not os.path.exists(temp.cache_dir)
 
 
-def test_temporary_cache_lazy_create(tmp_path):
-    with temporary_cache(tmp_path, prefix="lazy-", create=False) as temp:
-        assert not os.path.exists(temp.cache_dir)
-        assert not os.listdir(tmp_path)
-        file = File(source="s3://foo", path="data/bar", etag="xyz", size=3)
-        assert not temp.contains(file)
-        temp.remove(file)
-        assert not os.path.exists(temp.cache_dir)
-
-        temp.store_data(file, b"foo")
-        assert os.path.isdir(temp.cache_dir)
-        if os.name != "nt":
-            assert (os.stat(temp.cache_dir).st_mode & 0o777) == 0o700
-        assert temp.contains(file)
-        temp.remove(file)
-        assert not temp.contains(file)
-    assert not os.path.exists(temp.cache_dir)
-    assert not os.listdir(tmp_path)
-
-
-def test_get_temp_cache_creates_missing_parent_tmp_dir(tmp_path):
-    nested_tmp = tmp_path / "missing-run-dir"
-    temp = get_temp_cache(str(nested_tmp), prefix="lance-", create=True)
-    assert os.path.isdir(temp.cache_dir)
-    temp.destroy()
-    assert not os.path.exists(temp.cache_dir)
-
-
 @pytest.mark.parametrize("method", ["remove", "store_data", "clear", "destroy"])
 def test_readonly_blocks_sync_mutating_methods(cache, method):
     file = File(source="s3://foo", path="data/bar", etag="xyz", size=3, location=None)

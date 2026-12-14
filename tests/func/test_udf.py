@@ -472,7 +472,7 @@ def test_map_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
         if is_local:
-            assert not os.path.exists(catalog.cache.cache_dir)
+            assert os.listdir(catalog.cache.cache_dir) == []
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)
@@ -622,7 +622,7 @@ def test_gen_file(cloud_test_catalog, use_cache, prefetch, monkeypatch):
         assert head == catalog.cache.tmp_dir
         assert tail.startswith("prefetch-")
         if is_local:
-            assert not os.path.exists(catalog.cache.cache_dir)
+            assert os.listdir(catalog.cache.cache_dir) == []
 
     def with_checks(func, seen=[]):  # noqa: B006
         @functools.wraps(func)

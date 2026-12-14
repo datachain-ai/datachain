@@ -31,7 +31,7 @@ def test_cache(catalog, cache, prefetch):
     head, tail = os.path.split(ds._cache.cache_dir)
     assert head == catalog.cache.tmp_dir
     assert tail.startswith("prefetch-")
-    assert not os.path.exists(ds._cache.cache_dir)
+    assert os.path.exists(ds._cache.cache_dir)
 
 
 @pytest.mark.parametrize("cache", [True, False])
