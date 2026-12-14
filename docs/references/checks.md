@@ -19,21 +19,18 @@ from datachain import C, checks, evals, func
 checked = (
     dc.read_values(text=["Normal reply", "Oops: sk-live1234567890abcdefghij"])
     .settings(parallel=True)
-    .map(
-        leak=checks.secrets("text"),
-        pii=checks.pii("text"),
-    )
+    .map(leak=checks.secrets("text"))
     .save("checked")
 )
-# leak: [Check(passed=True, rules=[], details=[], error=None),
-#        Check(passed=False, rules=["openai"], details=["openai@offset 6"], error=None)]
+# [Check(passed=True, rules=[], details=[], error=None),
+#  Check(passed=False, rules=["openai"], details=["openai@offset 6"], error=None)]
 
 # Filter by status or matched rule at database speed, then grade clean rows:
 openai_leaks = checked.filter(func.array.contains("leak.rules", "openai"))
 failed = checked.filter(C("leak.passed") == False)
 errors = checked.filter(C("leak.error").isnot(None))
 scored = (
-    checked.filter(C("leak.passed") & C("pii.passed"))
+    checked.filter(C("leak.passed"))
     .settings(llm="openai/gpt-4o-mini")
     .map(grade=evals.judge("text", "Is the reply helpful?"))
 )
