@@ -972,3 +972,24 @@ def test_zstd_multiframe_and_legacy_method_20(tmp_path, catalog):
     z_parent._set_stream(catalog)
     (z_member,) = process_zip(z_parent)
     assert z_member.read_bytes() == b"hello world"
+
+
+def test_zip_module_all_and_backslash_path_normalization_regression(range_archive):
+    import datachain.lib.zip as zip_mod
+    from datachain.lib.zip import open_zip_member
+
+    assert zip_mod.__all__ == ["process_zip"]
+    assert callable(open_zip_member)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(r"dir\sub\win.txt", b"nested-win")
+        archive.writestr("dir\\", b"")
+        archive.writestr(r"a\..\escape.txt", b"bad-dotdot")
+        archive.writestr(r"\abs.txt", b"bad-root")
+        archive.writestr(r"C:\drive.txt", b"bad-drive")
+
+    parent, _ = range_archive(buf.getvalue())
+    (member,) = process_zip(parent)
+    assert member.path == "logs.eval/dir/sub/win.txt"
+    assert member.read_bytes() == b"nested-win"

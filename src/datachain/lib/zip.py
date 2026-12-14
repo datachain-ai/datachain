@@ -18,6 +18,8 @@ from datachain.cache import ReadonlyCache
 from datachain.client.fileslice import FileSlice, FileWrapper
 from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, File, VFileError, ZipVFile
 
+__all__ = ["process_zip"]
+
 _LOCAL_HEADER = struct.Struct("<4s5H3I2H")
 _END_SIZE = 22
 _ZSTD_METHODS = {20, 93}
