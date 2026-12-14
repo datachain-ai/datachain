@@ -84,6 +84,8 @@ from datachain.lib.file import File
 from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
 from datachain.lib.signal_schema_compat import (
     get_or_create_synthetic_model,
+    is_legacy_file_fields,
+    is_real_builtin_model,
     matches_stored,
     resolve_base_model,
     resolve_file_origin,
@@ -701,14 +703,15 @@ class SignalSchema:
                     ct.bases
                     or ModelStore.get_module(existing) != BUILTIN_MODELS.get(model_name)
                     or existing.model_fields.keys() == ct.fields.keys()
-                    or (
-                        issubclass(existing, File)
-                        and existing.model_fields.keys() - File._ADDED_COLUMNS.keys()
-                        <= ct.fields.keys()
-                        <= existing.model_fields.keys()
-                    )
+                    or is_legacy_file_fields(existing, ct.fields)
                 )
-                and matches_stored(existing, ct, custom_types)
+                and (
+                    (
+                        not ct.excluded_added_fields
+                        and is_real_builtin_model(existing, model_name)
+                    )
+                    or matches_stored(existing, ct, custom_types)
+                )
             ):
                 return existing
 

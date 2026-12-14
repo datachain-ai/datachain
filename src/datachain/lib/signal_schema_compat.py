@@ -38,6 +38,16 @@ def is_real_builtin_model(model: type[BaseModel], model_name: str) -> bool:
     )
 
 
+def is_legacy_file_fields(model: type[BaseModel], fields: Mapping[str, Any]) -> bool:
+    """Whether ``fields`` matches a legacy schema_version=1 ``File`` record
+    (allowing missing ``_ADDED_COLUMNS`` and the removed ``vtype`` column)."""
+    return issubclass(model, File) and (
+        model.model_fields.keys() - File._ADDED_COLUMNS.keys()
+        <= fields.keys()
+        <= model.model_fields.keys() | {"vtype"}
+    )
+
+
 def resolve_file_origin(model: Any) -> type[File] | None:
     """Resolve ``File``, a ``File`` subclass, or a partial of one to its originating
     ``File`` class without mutating ``ModelStore``."""
@@ -143,31 +153,18 @@ def _entry_matches_stored(
     live_fields = live_data["fields"]
     excluded = set(target_ct.excluded_added_fields or ())
     missing_added = live_fields.keys() - target_ct.fields.keys()
-    base_name, _ = ModelStore.parse_name_version(target_ct.name)
-    is_builtin = (
-        live_model is not None
-        and not excluded
-        and bool(target_ct.bases)
-        and is_real_builtin_model(live_model, base_name)
-    )
     if not (
         target_ct.fields.keys() <= live_fields.keys()
-        and (
-            is_builtin
-            or missing_added <= _inherited_added_file_fields(live_model) - excluded
-        )
+        and missing_added <= _inherited_added_file_fields(live_model) - excluded
     ):
         return False
-    hidden_ok = (
-        is_builtin
-        or target_ct.schema_version < 2
-        or [f for f in sorted(target_ct.hidden_fields or ()) if f not in missing_added]
-        == [
-            f
-            for f in sorted(live_data.get("hidden_fields") or ())
-            if f not in missing_added
-        ]
-    )
+    hidden_ok = target_ct.schema_version < 2 or [
+        f for f in sorted(target_ct.hidden_fields or ()) if f not in missing_added
+    ] == [
+        f
+        for f in sorted(live_data.get("hidden_fields") or ())
+        if f not in missing_added
+    ]
     live_model_fields = live_model.model_fields if live_model is not None else {}
     return (
         hidden_ok
@@ -206,6 +203,22 @@ def matches_stored(
         else:
             continue
         live_model = live_models.get(name)
+        base_name, _ = ModelStore.parse_name_version(name)
+        if (
+            name != ct.name
+            and live_model is not None
+            and not target_ct.excluded_added_fields
+            and is_real_builtin_model(live_model, base_name)
+            and (
+                (target_ct.bases[0][1] == BUILTIN_MODELS.get(base_name))
+                if target_ct.bases
+                else (
+                    target_ct.fields.keys() == live_data["fields"].keys()
+                    or is_legacy_file_fields(live_model, target_ct.fields)
+                )
+            )
+        ):
+            continue
         if not _entry_matches_stored(target_ct, live_data, live_model, custom_types):
             return False
     return True

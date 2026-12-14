@@ -1504,29 +1504,173 @@ def test_annotated_and_sequence_mapping_widening(test_session, fresh_model_store
         )
 
 
-def test_builtin_with_extra_or_modified_field_not_silently_dropped(fresh_model_store):
-    # Top-level builtin with an extra rogue field or modified field type
-    # must reconstruct a synthetic model instead of returning File.
+def test_legacy_file_schemas_deserialize_as_real_file_and_user_models_reconstruct(
+    test_session, tmp_path, fresh_model_store
+):
+    from pydantic import create_model
+
+    # 1. Legacy File@v1 schemas (with removed `vtype`, `Optional[int]` on `size`,
+    # legacy `location` spelling, and both schema_version=2 and schema_version=1)
+    # must deserialize as real `File`, not synthetic `File_v1`.
+    (tmp_path / "legacy.txt").write_bytes(b"legacy-bytes")
     saved = SignalSchema({"file": File}).serialize()
-    rogue = copy.deepcopy(saved)
-    rogue["_custom_types"]["File@v1"]["fields"]["rogue"] = "str"
-    restored_rogue = SignalSchema.deserialize(rogue).values["file"]
-    assert restored_rogue is not File
-    assert "rogue" in restored_rogue.model_fields
 
-    modified = copy.deepcopy(saved)
-    modified["_custom_types"]["File@v1"]["fields"]["size"] = "str"
-    restored_mod = SignalSchema.deserialize(modified).values["file"]
-    assert restored_mod is not File
-    assert restored_mod.model_fields["size"].annotation is str
+    v2_vtype = copy.deepcopy(saved)
+    v2_vtype["_custom_types"]["File@v1"]["fields"].pop("md5", None)
+    v2_vtype["_custom_types"]["File@v1"]["fields"].pop("is_deleted", None)
+    v2_vtype["_custom_types"]["File@v1"]["fields"]["vtype"] = "str"
 
-    # Nested builtin inside a user model must also not drop extra rogue fields.
-    wrap = _m("FileWrapRogue", f=(File, ...))
+    v2_altered = copy.deepcopy(saved)
+    v2_altered["_custom_types"]["File@v1"]["fields"]["size"] = "Optional[int]"
+    v2_altered["_custom_types"]["File@v1"]["fields"]["location"] = (
+        "Optional[Union[dict, list[dict]]]"
+    )
+
+    v1_legacy = {
+        "file": "File@v1",
+        "_custom_types": {
+            "File@v1": {
+                "source": "str",
+                "path": "str",
+                "size": "Optional[int]",
+                "version": "str",
+                "etag": "str",
+                "is_latest": "bool",
+                "last_modified": "datetime",
+                "location": "Union",
+                "vtype": "str",
+            }
+        },
+    }
+
+    for label, legacy_schema in (
+        ("v2_vtype", v2_vtype),
+        ("v2_altered", v2_altered),
+        ("v1_legacy", v1_legacy),
+    ):
+        restored = SignalSchema.deserialize(legacy_schema)
+        assert restored.values["file"] is File, label
+        assert restored.slice({"file": File}).values["file"] is File, label
+
+    def _read_legacy(file: File) -> tuple[str, bytes]:
+        return file.path, file.read()
+
+    # End-to-end dataset read + `.map(fn(file: File))` + `file.read()` on legacy schema.
+    for idx, legacy_schema in enumerate((v2_vtype, v2_altered, v1_legacy)):
+        ds_name = _uid(f"legacy_file_{idx}")
+        dc.read_values(
+            file=[File(source=tmp_path.as_uri(), path="legacy.txt")],
+            session=test_session,
+        ).save(ds_name)
+        ds_rec = test_session.catalog.get_dataset(ds_name, versions=None)
+        test_session.catalog.metastore.update_dataset_version(
+            ds_rec, ds_rec.latest_version, feature_schema=legacy_schema
+        )
+        loaded = dc.read_dataset(ds_name, session=test_session)
+        assert loaded.schema["file"] is File
+        assert loaded.map(
+            _read_legacy,
+            output={"path": str, "bytes": bytes},
+        ).to_list("path", "bytes") == [("legacy.txt", b"legacy-bytes")]
+
+    # Nested legacy File@v1 inside a user model preserves the live outer class.
+    wrap = _m("FileWrapLegacy", f=(File, ...))
     wrap_saved = SignalSchema({"w": wrap}).serialize()
-    wrap_saved["_custom_types"]["File@v1"]["fields"]["rogue"] = "str"
+    wrap_saved["_custom_types"]["File@v1"]["fields"]["vtype"] = "str"
+    wrap_saved["_custom_types"]["File@v1"]["fields"]["size"] = "Optional[int]"
     restored_wrap = SignalSchema.deserialize(wrap_saved).values["w"]
-    assert restored_wrap is not wrap
-    assert "rogue" in restored_wrap.model_fields["f"].annotation.model_fields
+    assert restored_wrap is wrap
+    assert restored_wrap.model_fields["f"].annotation is File
+
+    # 2. Non-builtin / user-module models (even sharing a builtin name) with an
+    # extra or modified field must still reconstruct a synthetic model.
+    user_file = create_model(
+        "File", __base__=DataModel, __module__="user_models", size=(int, ...)
+    )
+    user_saved = SignalSchema({"file": user_file}).serialize()
+    user_rogue = copy.deepcopy(user_saved)
+    user_rogue["_custom_types"]["File@v1"]["fields"]["rogue"] = "str"
+    restored_user_rogue = SignalSchema.deserialize(user_rogue).values["file"]
+    assert restored_user_rogue is not user_file
+    assert "rogue" in restored_user_rogue.model_fields
+
+    user_mod = copy.deepcopy(user_saved)
+    user_mod["_custom_types"]["File@v1"]["fields"]["size"] = "str"
+    restored_user_mod = SignalSchema.deserialize(user_mod).values["file"]
+    assert restored_user_mod is not user_file
+    assert restored_user_mod.model_fields["size"].annotation is str
+
+    user_wrap = _m("UserFileWrap", f=(user_file, ...))
+    user_wrap_saved = SignalSchema({"w": user_wrap}).serialize()
+    user_wrap_saved["_custom_types"]["File@v1"]["fields"]["rogue"] = "str"
+    restored_user_wrap = SignalSchema.deserialize(user_wrap_saved).values["w"]
+    assert restored_user_wrap is not user_wrap
+    assert "rogue" in restored_user_wrap.model_fields["f"].annotation.model_fields
+
+
+def test_union_after_select_or_gen_dropping_column_does_not_leak_stale_sql_type(
+    test_session, fresh_model_store
+):
+    from datachain.sql.types import String
+
+    src_name = _uid("stale_drop_src")
+    dc.read_values(id=[1], code=[123], session=test_session).save(src_name)
+
+    base = dc.read_dataset(src_name, session=test_session)
+    dropped_sides = [
+        ("select", base.select("id")),
+        ("select_except", base.select_except("code")),
+        ("gen", base.gen(id=lambda id: [id], output={"id": int})),
+    ]
+    right = dc.read_values(
+        id=[2],
+        code=["007"],
+        output={"id": int, "code": str | None},
+        session=test_session,
+    )
+
+    for label, left in dropped_sides:
+        for swap in (False, True):
+            out_name = _uid(f"stale_drop_{label}_{swap}")
+            merged = right.union(left) if swap else left.union(right)
+            merged.save(out_name)
+
+            out_rec = test_session.catalog.get_dataset(out_name, versions=None)
+            col_sql_type = out_rec.get_version(out_rec.latest_version).schema["code"]
+            assert isinstance(col_sql_type, String), (label, swap, col_sql_type)
+
+            loaded = dc.read_dataset(out_name, session=test_session).order_by("id")
+            assert loaded.schema["code"] == str | None
+            rows = loaded.to_list("id", "code")
+            assert rows == [(1, None), (2, "007")], (label, swap, rows)
+            assert isinstance(rows[1][1], str) and rows[1][1] == "007"
+
+    # Also verify replacing `code: int` with `code: str | None` via gen()/select().map()
+    # does not keep stale Int64 from the source table when unioned with a narrower side.
+    narrow_right = dc.read_values(id=[2], output={"id": int}, session=test_session)
+    replaced_sides = [
+        (
+            "gen_replace",
+            base.gen(
+                lambda id: [(id, "007")],
+                output={"id": int, "code": str | None},
+            ),
+        ),
+        (
+            "select_map_replace",
+            base.select("id").map(code=lambda id: "007", output=str | None),
+        ),
+    ]
+    for label, left in replaced_sides:
+        for swap in (False, True):
+            out_name = _uid(f"stale_replace_{label}_{swap}")
+            (narrow_right.union(left) if swap else left.union(narrow_right)).save(
+                out_name
+            )
+            loaded = dc.read_dataset(out_name, session=test_session).order_by("id")
+            rows = loaded.to_list("id", "code")
+            assert rows == [(1, "007"), (2, None)], (label, swap, rows)
+            assert isinstance(rows[0][1], str) and rows[0][1] == "007"
 
 
 def test_delta_safe_union_preserves_nested_list_mismatch_with_dropped_optional(
