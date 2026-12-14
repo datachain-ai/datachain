@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel
+from sqlalchemy import and_, case
 
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import (
@@ -17,7 +18,7 @@ from datachain.lib.data_model import (
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainColumnError
-from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import SQLType
 
 from .errors import SignalSchemaError
@@ -202,6 +203,20 @@ class SchemaNode:
     def sql_type(self) -> Any:
         sql_t = python_to_sql(self.typ)
         return SQLType.as_nullable(sql_t) if self.is_nullable() else sql_t
+
+    def presence_expr(self) -> Any:
+        """Predicate holding when every enclosing optional/union arm is active."""
+        if not self.guards:
+            return None
+        preds = [Column(g.tag_db_col) == g.arm_tag for g in self.guards]
+        return preds[0] if len(preds) == 1 else and_(*preds)
+
+    def guard_write(self, expr: Any) -> Any:
+        """Guard a nested field write so inactive union/Optional rows stay default."""
+        if (cond := self.presence_expr()) is None:
+            return expr
+        fallback = None if self.is_nullable() else Column(self.db_name, self.sql_type())
+        return case((cond, expr), else_=fallback)
 
     def key_presence_for(self, root_path: tuple[str, ...]) -> KeyPresence:
         for g in reversed(self.guards):

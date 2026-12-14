@@ -87,13 +87,20 @@ from datachain.lib.schema.resolver import (
     multiarm_root_error,
     resolve_arm_node,
     resolve_db_column,
+    resolve_mutate_targets,
     resolve_user_path,
+    validate_mutate_plan,
 )
 from datachain.lib.utils import (
     DataChainColumnError,
     type_to_str,
 )
-from datachain.query.schema import DEFAULT_DELIMITER, C, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import (
+    DEFAULT_DELIMITER,
+    Column,
+    ColumnExpr,
+    ColumnMeta,
+)
 from datachain.sql.types import SQLType, String
 
 if TYPE_CHECKING:
@@ -1414,26 +1421,20 @@ class SignalSchema:
         return SignalSchema(schema)
 
     def mutate(self, args_map: dict) -> "SignalSchema":
-        new_values = self.values.copy()
-        primitives = (bool, str, int, float)
-
         from datachain.func.func import _eval_scope
 
-        for name, value in args_map.items():
-            current_type = None
-            assumed: frozenset[ArmGuard] = frozenset()
-            is_nested = name not in self.values and C.is_nested(name)
+        new_values = self.values.copy()
+        primitives = (bool, str, int, float)
+        targets = resolve_mutate_targets(self._graph, args_map)
+        validate_mutate_plan(self._graph, args_map, targets)
 
-            if is_nested:
-                try:
-                    target_node = resolve_db_column(
-                        self._graph, name, with_subtree=True
-                    )
-                    current_type = target_node.typ
-                    assumed = frozenset(target_node.guards)
-                except SignalResolvingError as err:
-                    msg = f"Creating new nested columns directly is not allowed: {name}"
-                    raise ValueError(msg) from err
+        for name, value in args_map.items():
+            t_node = targets.get(name)
+            current_type = t_node.typ if t_node is not None else None
+            assumed: frozenset[ArmGuard] = (
+                frozenset(t_node.guards) if t_node is not None else frozenset()
+            )
+            is_nested = t_node is not None
 
             if (
                 isinstance(value, Column)
@@ -1445,10 +1446,19 @@ class SignalSchema:
                 del new_values[src_name]
                 new_values[name] = self.values[src_name]
             elif isinstance(value, Column):
-                # adding new signal from existing signal field
-                new_values[name] = self.get_column_type(
-                    value.signal_name, with_subtree=True
+                src_node = resolve_db_column(
+                    self._graph, value.signal_name, with_subtree=True
                 )
+                has_unassumed = any(g not in assumed for g in src_node.guards)
+                if has_unassumed and (
+                    src_node.model_cls is not None or src_node.is_tagged_root
+                ):
+                    raise DataChainColumnError(
+                        value.signal_name,
+                        f"Cannot copy model or union '{value.signal_name}' out of "
+                        "an optional or union parent; copy its scalar fields instead",
+                    )
+                new_values[name] = self._optionalize(src_node.typ, has_unassumed)
             elif isinstance(value, Func):
                 # adding new signal with function
                 with _eval_scope(self, assumed_present=assumed):

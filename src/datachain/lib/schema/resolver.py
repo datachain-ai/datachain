@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnMeta
@@ -227,6 +228,64 @@ def pair_keys(
         pairs.extend(paired[0])
         presence.extend(paired[1])
     return pairs, presence
+
+
+def resolve_mutate_targets(
+    graph: SchemaGraph, names: Iterable[str]
+) -> dict[str, SchemaNode]:
+    """Resolve all nested/arm targets in ``names`` for ``mutate()``."""
+    targets: dict[str, SchemaNode] = {}
+    for name in names:
+        if name in graph.roots or not ColumnMeta.is_nested(name):
+            continue
+        try:
+            node = resolve_arm_node(
+                graph, name, allow_dunder=True
+            ) or resolve_db_column(graph, name, with_subtree=True)
+        except SignalResolvingError as err:
+            raise ValueError(
+                f"Creating new nested columns directly is not allowed: {name}"
+            ) from err
+        if node.is_type_tag:
+            raise DataChainColumnError(
+                name, f"Mutating internal type tag column '{name}' is not allowed"
+            )
+        targets[name] = node
+    return targets
+
+
+def validate_mutate_plan(
+    graph: SchemaGraph,
+    args_map: Mapping[str, Any],
+    targets: Mapping[str, SchemaNode],
+) -> None:
+    """Reject duplicate targets, duplicate renames, and parent/field overlaps."""
+    seen: dict[str, str] = {}
+    renamed: dict[str, str] = {}
+    touched: list[tuple[tuple[str, ...], str]] = []
+    for name, value in args_map.items():
+        if (node := targets.get(name)) is not None:
+            if (prev := seen.setdefault(node.db_name, name)) != name:
+                msg = f"Duplicate mutate target '{node.dotted}' from '{prev}'/{name!r}"
+                raise DataChainColumnError(name, msg)
+            path = node.path
+        else:
+            path = (name,)
+        touched.append((path, name))
+        if isinstance(value, Column) and (src := value.signal_name) in graph.roots:
+            if (prev := renamed.setdefault(src, name)) != name:
+                raise DataChainColumnError(
+                    name, f"Cannot rename '{src}' twice (already renamed to '{prev}')"
+                )
+            touched.append(((src,), src))
+    for i, (p1, n1) in enumerate(touched):
+        for p2, n2 in touched[i + 1 :]:
+            short, long_ = (p1, p2) if len(p1) < len(p2) else (p2, p1)
+            if len(short) < len(long_) and long_[: len(short)] == short:
+                parent, child = (n1, n2) if len(p1) < len(p2) else (n2, n1)
+                raise DataChainColumnError(
+                    parent, f"Cannot modify both '{parent}' and '{child}' in mutate()"
+                )
 
 
 def common_keys(

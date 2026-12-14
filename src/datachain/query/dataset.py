@@ -22,7 +22,7 @@ from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
 from sqlalchemy import Column
 from sqlalchemy.sql import func as f
-from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label, TextClause
+from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label, Over, TextClause
 from sqlalchemy.sql.expression import label
 from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
@@ -219,6 +219,7 @@ class QueryState:
 
     def __init__(self, warehouse: "AbstractWarehouse") -> None:
         self.warehouse = warehouse
+        self.cte_idx = 0
         self.reset()
 
     def reset(self) -> None:
@@ -226,6 +227,7 @@ class QueryState:
         self.limited = False
         self.offset_applied = False
         self.distinct = False
+        self.subquery_depth = 0
 
     @property
     def has_finalizing_clause(self) -> bool:
@@ -233,19 +235,29 @@ class QueryState:
         return self.grouped or self.limited or self.offset_applied or self.distinct
 
     def emit_boundary(self, query_generator: "QueryGenerator") -> "QueryGenerator":
-        """Materialize the in-flight query as a subquery and reset flags.
-
-        After this call, the returned generator represents a fresh state:
-        any prior ``LIMIT``/``OFFSET``/``GROUP BY``/``DISTINCT`` is folded
-        into the inner subquery, so the caller can apply its clause to the
-        outer level without affecting underlying rows.
-        """
-        query: GenerativeSelect = query_generator.select()
-        # Some warehouses need dialect-specific LIMIT/OFFSET normalization
-        # before the query is wrapped.
-        query = self.warehouse.normalize_limit_offset(query)
+        """Materialize the in-flight query as a subquery and reset flags."""
+        query: GenerativeSelect = self.warehouse.normalize_limit_offset(
+            query_generator.select()
+        )
         sub = query.subquery()
         new_query = sqlalchemy.select(*sub.c).select_from(sub)
+
+        def q(*columns):
+            return new_query.with_only_columns(*columns)
+
+        depth = self.subquery_depth + 1
+        self.reset()
+        self.subquery_depth = depth
+        return QueryGenerator(func=q, columns=tuple(new_query.selected_columns))
+
+    def emit_cte(self, query_generator: "QueryGenerator") -> "QueryGenerator":
+        """Flatten deep subquery nesting into a CTE without changing state semantics."""
+        query: GenerativeSelect = self.warehouse.normalize_limit_offset(
+            query_generator.select()
+        )
+        cte = query.cte(f"_dc_cte_{self.cte_idx}")
+        self.cte_idx += 1
+        new_query = sqlalchemy.select(*cte.c).select_from(cte)
 
         def q(*columns):
             return new_query.with_only_columns(*columns)
@@ -1828,11 +1840,14 @@ class SQLClause(Step, ABC):
     ) -> StepResult:
         if self.requires_boundary(state):
             query_generator = state.emit_boundary(query_generator)
+        if state.subquery_depth >= 8:
+            query_generator = state.emit_cte(query_generator)
 
         query = query_generator.select()
         new_query = self.apply_sql_clause(query)
         new_query = state.warehouse.normalize_limit_offset(new_query)
         self.update_query_state(state)
+        state.subquery_depth += 1
 
         def q(*columns):
             return new_query.with_only_columns(*columns)
@@ -1889,6 +1904,36 @@ class RegenerateSystemColumns(Step):
         return step_result(q, new_query.selected_columns)
 
 
+def _unwrap_passthrough_from(query: Select) -> Any:
+    """Return ``query``'s sole FROM when ``query`` is a pure column passthrough."""
+    if (
+        query.whereclause is not None
+        or query._group_by_clauses
+        or query._limit_clause is not None
+        or query._offset_clause is not None
+        or query._distinct
+        or query._order_by_clauses
+        or query._independent_ctes
+        or len(query._from_obj) > 1
+    ):
+        return query.subquery()
+    cols = list(query.selected_columns)
+    raw = [c.element if isinstance(c, Label) else c for c in cols]
+    tables = {getattr(c, "table", None) for c in raw}
+    if (
+        len(tables) == 1
+        and (src := next(iter(tables))) is not None
+        and (not query._from_obj or query._from_obj == (src,))
+    ):
+        fcols = list(src.c)
+        if len(cols) == len(fcols) and all(
+            c is fc or (isinstance(c, Label) and c.element is fc and c.name == fc.name)
+            for c, fc in zip(cols, fcols, strict=True)
+        ):
+            return src
+    return query.subquery()
+
+
 @frozen
 class SQLSelect(SQLClause):
     bounds_columns: ClassVar[bool] = True
@@ -1937,7 +1982,7 @@ class SQLMutate(SQLClause):
         return _expr_columns(self.args)
 
     def apply_sql_clause(self, query: Select) -> Select:
-        original_subquery = query.subquery()
+        original_subquery = _unwrap_passthrough_from(query)
         to_mutate = {c.name for c in self.args}
 
         # Drop the original versions to avoid name collisions, exclude renamed
@@ -1950,12 +1995,10 @@ class SQLMutate(SQLClause):
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
 
-        # Create intermediate subquery to properly handle window functions
         intermediate_query = sqlalchemy.select(*base_cols, *self.args).select_from(
             original_subquery
         )
         intermediate_subquery = intermediate_query.subquery()
-
         return sqlalchemy.select(*intermediate_subquery.c).select_from(
             intermediate_subquery
         )
@@ -2600,6 +2643,42 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
     return filters
 
 
+def _has_window(expr: Any) -> bool:
+    return any(isinstance(n, Over) for n in iter_expr_nodes(expr))
+
+
+def _compact_sql_steps(steps: Sequence[Step]) -> list[Step]:
+    """Fold adjacent independent ``SQLMutate`` steps to keep wide SQL shallow."""
+    compacted: list[Step] = []
+    for step in steps:
+        if (
+            compacted
+            and isinstance(compacted[-1], SQLMutate)
+            and isinstance(step, SQLMutate)
+            and not any(_has_window(a) for a in compacted[-1].args)
+            and not any(_has_window(a) for a in step.args)
+        ):
+            prev = compacted[-1]
+            w1 = {a.name for a in prev.args}
+            r1 = _expr_columns(prev.args) or set()
+            w2 = {a.name for a in step.args}
+            r2 = _expr_columns(step.args) or set()
+            keep = set(step.new_schema.db_signals())
+            if (
+                not (r2 & w1)
+                and not (w2 & (r1 | w1))
+                and all(
+                    c in prev.new_schema.db_signals() or c.startswith("sys__")
+                    for c in r2
+                )
+            ):
+                merged = [a for a in prev.args if a.name in keep] + list(step.args)
+                compacted[-1] = SQLMutate(tuple(merged), step.new_schema)
+                continue
+        compacted.append(step)
+    return compacted
+
+
 def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
@@ -2871,9 +2950,10 @@ class DatasetQuery:
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
-        for i, step in enumerate(query.steps):
+        steps = _compact_sql_steps(query.steps)
+        for i, step in enumerate(steps):
             hash_input = _hash
-            step = _project_step(step, query.steps[i + 1 :])
+            step = _project_step(step, steps[i + 1 :])
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash
