@@ -10,16 +10,7 @@ for rows that actually need judgment in [`datachain.evals`](evals.md) or
 [`datachain.llm`](llm.md).
 
 Pass any check to `.map()` to get a `Check` column (`passed`, `rules`,
-`details`, `error`). Every `Check` follows a strict three-state contract:
-`passed=True` (clean, empty `rules`/`details`, `error=None`), `passed=False`
-(non-empty unique `rules`, capped `details` with no matched values stored), or
-`passed=None` (check could not run, `error` set).
-
-When scanning storage files, pass `.settings(prefetch=0)` so storage read
-errors are isolated per row as `error="read_error: ..."` instead of aborting
-prefetch. Note that `~C("leak.passed")` excludes rows where `passed` is `None`
-(unread/error rows)—filter failed rows with `C("leak.passed") == False` and
-errors with `C("leak.error").isnot(None)`.
+`details`, `error`).
 
 ```python
 import datachain as dc
