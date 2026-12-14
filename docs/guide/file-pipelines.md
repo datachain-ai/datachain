@@ -209,8 +209,10 @@ selected.to_parquet("recording_manifest.parquet")
 print(selected.count())  # 1
 ```
 
-Use a cloud URI instead of `recordings/*.mcap` for your own logs. The reader requires complete
-MCAP summaries. Topic presence does not establish sensor validity or synchronization.
+Use a cloud URI instead of `recordings/*.mcap` for your own logs. Files without a complete
+summary (e.g. unfinalized or missing statistics) stay in the chain with `summary=None` (pass
+`allow_full_scan=True` to scan them).
+Topic presence does not establish sensor validity or synchronization.
 For message processing, `dc.read_mcap(path, topics="/joint_states", duration=10)` produces
 `McapSlice` windows. Apply your Python reader with `.map()` to compute features from their messages.
 `duration` is in seconds; message timestamps and slice boundaries are in nanoseconds.

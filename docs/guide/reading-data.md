@@ -242,7 +242,9 @@ import datachain as dc
 # joint states are logged at 15 Hz; find logs that recorded less
 joints = dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
 hz = dc.C("summary.messages") / dc.C("summary.duration")
-dropped = joints.mutate(hz=hz).filter(dc.C("hz") < 14)
+dropped = (
+    joints.filter(dc.C("summary.duration") > 0).mutate(hz=hz).filter(dc.C("hz") < 14)
+)
 ```
 
 ```python
@@ -277,9 +279,36 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-If a recording crashed before writing its summary (or was written without one), pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan the file from the start instead; slower, since the whole file is read, but it recovers the summary, metadata, and messages.
+If a recording crashed before writing its summary (or was written without one), `read_mcap()` keeps it in the chain with `summary=None` instead of failing; pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan the file from the start instead (slower, since the whole file is read).
 
 Windows seek only in files with chunk indexes (the MCAP writers' default); for files without them, process each file in one pass with `mcap.messages(topics)` (or `mcap.messages(topics, allow_full_scan=True)` on unfinalized logs) on the rows of `dc.read_mcap(path)`.
+
+**Custom episodes or intervals** compose cleanly from `mcap.metadata()` or a joined sidecar table using `dc.McapSlice` and `.windows(duration)`:
+
+```python
+def episode_windows(mcap: dc.McapFile):
+    for rec in mcap.metadata("episode"):
+        # `end` is exclusive; use int(end_ns) + 1 if your metadata end_ns is inclusive
+        ep = dc.McapSlice(
+            mcap=mcap,
+            start=int(rec.metadata["start_ns"]),
+            end=int(rec.metadata["end_ns"]),
+            topics=["/joint_states"],
+        )
+        for win in ep.windows(10):
+            yield rec.metadata.get("task"), win
+
+
+windows = (
+    dc.read_mcap("s3://bucket/logs/")
+    .settings(prefetch=0)
+    .gen(
+        episode_windows,
+        params=["mcap"],
+        output={"task": str | None, "mcap": dc.McapSlice},
+    )
+)
+```
 
 ## LeRobot Datasets
 

@@ -1,5 +1,7 @@
 import contextlib
 import io
+import math
+import numbers
 import struct
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, Literal, overload
@@ -11,6 +13,8 @@ from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, File, FileError
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _MAX_RECORD_SIZE = 4 * 2**30  # 4 GiB
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
 _SKIP_CHUNK_SIZE = 64 * 1024
 _MAX_SCAN_BUFFER_BYTES = 32 * 1024 * 1024
 
@@ -80,6 +84,30 @@ def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
     if topics is None:
         return None
     return [topics] if isinstance(topics, str) else list(topics)
+
+
+def _duration_ns(duration: Any) -> int:
+    if isinstance(duration, bool) or not isinstance(duration, numbers.Real):
+        raise TypeError("duration must be a positive number")
+    if isinstance(duration, numbers.Integral):
+        step = int(duration) * 1_000_000_000
+        if not 0 < step <= _MAX_INT64:
+            raise ValueError(
+                "duration must be positive and within int64 nanosecond range"
+            )
+        return step
+    val = float(duration)
+    if not math.isfinite(val):
+        raise ValueError("duration must be positive and finite")
+    if val <= 0:
+        raise ValueError("duration must be positive")
+    scaled = val * 1e9
+    if scaled > _MAX_INT64:
+        raise ValueError("duration must be positive and within int64 nanosecond range")
+    step = round(scaled)
+    if step <= 0:
+        raise ValueError("duration must be positive (at least 1 nanosecond)")
+    return step
 
 
 def _schema_fields(schema) -> dict[str, str]:
@@ -786,3 +814,23 @@ class McapSlice(DataModel):
             decoder_factories,
             allow_full_scan=allow_full_scan,
         )
+
+    def windows(self, duration: float) -> Iterator["McapSlice"]:
+        """Yield `duration`-second windows covering this `[start, end)` slice."""
+        step = _duration_ns(duration)
+        if not (
+            _MIN_INT64 <= self.start <= _MAX_INT64
+            and _MIN_INT64 <= self.end <= _MAX_INT64
+        ):
+            raise ValueError("slice start and end must be within signed int64 range")
+
+        def _iter() -> Iterator["McapSlice"]:
+            for start in range(self.start, self.end, step):
+                yield McapSlice(
+                    mcap=self.mcap,
+                    start=start,
+                    end=min(start + step, self.end),
+                    topics=list(self.topics),
+                )
+
+        return _iter()

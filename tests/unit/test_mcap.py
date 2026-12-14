@@ -298,8 +298,8 @@ def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
 
     (nosum_dir / "nosum.mcap").write_bytes(build_mcap(**NO_SUMMARY_OPTS))
     uri = nosum_dir.as_uri()
-    with pytest.raises(FileError, match="no complete summary"):
-        dc.read_mcap(uri, session=test_session).to_list("summary")
+    assert dc.read_mcap(uri, session=test_session).to_values("summary") == [None]
+    assert dc.read_mcap(uri, duration=3, session=test_session).count() == 0
 
     [(mcap, summary)] = dc.read_mcap(
         uri, session=test_session, allow_full_scan=True
@@ -1084,3 +1084,72 @@ def test_try_get_summary_handles_large_summary_and_overflow(tmp_dir, test_sessio
             return super().seek(offset, whence)
 
     assert _try_get_summary(_OverflowSeek(raw)) is None
+
+
+def test_mcap_slice_windows(tmp_dir, test_session):
+    import numpy as np
+
+    from datachain.lib.mcap import _duration_ns
+
+    mcap = make_mcap_file(tmp_dir, test_session, "win.mcap", build_mcap())
+    ep = McapSlice(
+        mcap=mcap,
+        start=T0,
+        end=T0 + 5 * SEC,
+        topics=["/a"],
+    )
+    it = ep.windows(2)
+    assert iter(it) is it  # lazy iterator
+    wins = list(it)
+    assert [(w.start - T0, w.end - T0) for w in wins] == [
+        (0, 2 * SEC),
+        (2 * SEC, 4 * SEC),
+        (4 * SEC, 5 * SEC),
+    ]
+    assert all(w.topics == ["/a"] for w in wins)
+    assert list(McapSlice(mcap=mcap, start=T0, end=T0).windows(2)) == []
+
+    # Exact integer arithmetic and NumPy real scalars.
+    assert _duration_ns(9_223_372_035) == 9_223_372_035_000_000_000
+    assert _duration_ns(np.int64(2)) == 2 * SEC
+    assert _duration_ns(np.float32(0.5)) == SEC // 2
+
+    # Validation runs eagerly on .windows() call, not on first next().
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        ep.windows(True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        ep.windows(np.bool_(True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duration must be positive"):
+        ep.windows(0)
+    with pytest.raises(ValueError, match="duration must be positive"):
+        ep.windows(-0.5)
+    with pytest.raises(ValueError, match="at least 1 nanosecond"):
+        ep.windows(1e-10)
+    with pytest.raises(ValueError, match="duration must be positive and finite"):
+        ep.windows(float("inf"))
+    with pytest.raises(ValueError, match="int64 nanosecond range"):
+        ep.windows(1e12)
+    with pytest.raises(ValueError, match="int64 nanosecond range"):
+        ep.windows(10**400)
+    with pytest.raises(ValueError, match="signed int64 range"):
+        McapSlice(mcap=mcap, start=(1 << 63) - 2, end=1 << 63).windows(1)
+    with pytest.raises(ValueError, match="signed int64 range"):
+        McapSlice(mcap=mcap, start=-(1 << 63) - 1, end=0).windows(1)
+
+
+def test_map_delta_result_on_keys():
+    from datachain.lib.dc.mcap import _map_delta_result_on
+
+    assert _map_delta_result_on("file", "mcap.") == "mcap"
+    assert _map_delta_result_on("file", "mcap.mcap.") == "mcap.mcap"
+    assert _map_delta_result_on(["file"], "mcap.") == ("mcap",)
+    assert _map_delta_result_on("file.path", "mcap.") == "mcap.path"
+    assert _map_delta_result_on("custom", "mcap.") == "custom"
+    # GCS versioned single-bucket and multi-bucket keys
+    assert _map_delta_result_on(("file.path", "file.version"), "mcap.") == (
+        "mcap.path",
+        "mcap.version",
+    )
+    assert _map_delta_result_on(
+        ("file.source", "file.path", "file.version"), "mcap.mcap."
+    ) == ("mcap.mcap.source", "mcap.mcap.path", "mcap.mcap.version")
