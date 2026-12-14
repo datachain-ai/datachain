@@ -752,10 +752,11 @@ class AbstractMetastore(ABC, Serializable):
         namespace_name: str,
         project_name: str,
         job_id: str,
+        checkpoint_hash: str | None = None,
     ) -> DatasetVersion | None:
         """
         Find the dataset version that was created by any job in the ancestry.
-        Returns the most recently linked version from these jobs.
+        Return the most recently linked version matching the optional save hash.
         """
 
 
@@ -3157,6 +3158,7 @@ class AbstractDBMetastore(AbstractMetastore):
         namespace_name: str,
         project_name: str,
         job_id: str,
+        checkpoint_hash: str | None = None,
     ) -> DatasetVersion | None:
         # Get job ancestry (current job + all ancestors)
         job_ancestry = [job_id, *self.get_ancestor_job_ids(job_id)]
@@ -3164,6 +3166,23 @@ class AbstractDBMetastore(AbstractMetastore):
         query = self._get_dataset_version_for_job_ancestry_query(
             dataset_name, namespace_name, project_name, job_ancestry
         )
+        if checkpoint_hash is not None:
+            # A job can save several chains under the same name. Only the
+            # completed save event ties a chain hash to its output version.
+            events = self._checkpoint_events.c
+            prefix = f"{namespace_name}.{project_name}.{dataset_name}@"
+            query = query.where(
+                select(1)
+                .where(
+                    events.job_id == self._dataset_version_jobs.c.job_id,
+                    events.event_type == CheckpointEventType.DATASET_SAVE_COMPLETED,
+                    events.checkpoint_hash == checkpoint_hash,
+                    events.dataset_name == prefix + self._datasets_versions.c.version,
+                    # Removing metadata allows the version number to be reused.
+                    events.timestamp >= self._datasets_versions.c.created_at,
+                )
+                .exists()
+            )
 
         results = list(self.db.execute(query))
         if not results:
