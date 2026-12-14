@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     from sqlalchemy import CTE, Delete, Insert, Select, Subquery, Update
     from sqlalchemy.schema import SchemaItem
     from sqlalchemy.sql.elements import ColumnElement
+    from sqlalchemy.types import TypeEngine
 
     from datachain.data_storage import schema
     from datachain.data_storage.db_engine import DatabaseEngine
@@ -776,6 +777,8 @@ class AbstractDBMetastore(AbstractMetastore):
     CHECKPOINTS_TABLE = "checkpoints"
     CHECKPOINT_EVENTS_TABLE = "checkpoint_events"
 
+    UUID_TYPE: "type[TypeEngine] | TypeEngine" = Text
+
     db: "DatabaseEngine"
 
     def close(self) -> None:
@@ -903,7 +906,7 @@ class AbstractDBMetastore(AbstractMetastore):
             Column("sources", Text, nullable=False, default=""),
             Column("query_script", Text, nullable=False, default=""),
             Column("schema", JSON, nullable=True),
-            Column("job_id", Text, nullable=True),
+            Column("job_id", cls.UUID_TYPE, nullable=True),
             Column("content_hash", Text, nullable=True),
             Column("removed_at", DateTime(timezone=True), nullable=True),
             Column("pending_metadata_drop", Boolean, nullable=False, default=False),
@@ -2468,12 +2471,12 @@ class AbstractDBMetastore(AbstractMetastore):
     # Jobs
     #
 
-    @staticmethod
-    def _jobs_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _jobs_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
@@ -2499,8 +2502,8 @@ class AbstractDBMetastore(AbstractMetastore):
             Column("error_stack", Text, nullable=False, default=""),
             Column("params", JSON, nullable=False),
             Column("metrics", JSON, nullable=False),
-            Column("parent_job_id", Text, nullable=True),
-            Column("rerun_from_job_id", Text, nullable=True),
+            Column("parent_job_id", cls.UUID_TYPE, nullable=True),
+            Column("rerun_from_job_id", cls.UUID_TYPE, nullable=True),
             Column("run_group_id", Text, nullable=True),
             Column("is_remote_execution", Boolean, nullable=False, default=False),
             Index("idx_jobs_parent_job_id", "parent_job_id"),
@@ -2711,17 +2714,17 @@ class AbstractDBMetastore(AbstractMetastore):
     # Checkpoints
     #
 
-    @staticmethod
-    def _checkpoints_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _checkpoints_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=True),
+            Column("job_id", cls.UUID_TYPE, nullable=True),
             Column("hash", Text, nullable=False),
             Column("partial", Boolean, default=False),
             Column("created_at", DateTime(timezone=True), nullable=False),
@@ -2748,17 +2751,17 @@ class AbstractDBMetastore(AbstractMetastore):
     # Checkpoint Events
     #
 
-    @staticmethod
-    def _checkpoint_events_columns() -> "list[SchemaItem]":
+    @classmethod
+    def _checkpoint_events_columns(cls) -> "list[SchemaItem]":
         return [
             Column(
                 "id",
-                Text,
+                cls.UUID_TYPE,
                 default=uuid4,
                 primary_key=True,
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=False),
+            Column("job_id", cls.UUID_TYPE, nullable=False),
             Column("run_group_id", Text, nullable=True),
             Column("timestamp", DateTime(timezone=True), nullable=False),
             Column("event_type", Text, nullable=False),
@@ -2823,7 +2826,7 @@ class AbstractDBMetastore(AbstractMetastore):
                 ForeignKey(f"{cls.DATASET_VERSION_TABLE}.id", ondelete="CASCADE"),
                 nullable=False,
             ),
-            Column("job_id", Text, nullable=False),
+            Column("job_id", cls.UUID_TYPE, nullable=False),
             Column("is_creator", Boolean, nullable=False, default=False),
             Column("created_at", DateTime(timezone=True)),
             UniqueConstraint("dataset_version_id", "job_id"),

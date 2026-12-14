@@ -3,6 +3,7 @@
 import socket
 import time
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -214,7 +215,7 @@ def test_get_dataset_versions_to_clean_scoped_to_job(
 
     # Non-existent job_id returns nothing
     to_clean = test_session.catalog.metastore.get_dataset_versions_to_clean(
-        job_id="nonexistent"
+        job_id=str(uuid4())
     )
     assert len(to_clean) == 0
 
@@ -366,7 +367,7 @@ def test_remove_dataset_versions_job_id_filter(test_session, job, dataset_create
 
     assert (
         test_session.catalog.remove_dataset_versions(
-            version_ids=[vid], job_id="wrong-job-id"
+            version_ids=[vid], job_id=str(uuid4())
         )
         == 0
     )
