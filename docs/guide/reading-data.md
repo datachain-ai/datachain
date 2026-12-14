@@ -277,7 +277,9 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Files without a complete summary section can still be read with `allow_full_scan=True`. Windows seek only in files with chunk indexes (the MCAP writers' default); for files without them, process each file in one pass with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+If a recording crashed before writing its summary (or was written without one), pass `allow_full_scan=True` to scan the file from the start instead — slower, since the whole file is read, but it recovers the summary and messages.
+
+Windows seek only in files with chunk indexes (the MCAP writers' default); for files without them, process each file in one pass with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
 
 ## LeRobot Datasets
 
