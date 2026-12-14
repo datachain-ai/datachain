@@ -795,7 +795,7 @@ def _make_sibling_specs(
 
             def _run(val: str) -> str:
                 calls.append(val)
-                res = f"ans:{val}"
+                res = f"out:{val}"
                 buf[out_name] = f"rec:{val}"
                 return res
 
@@ -867,7 +867,7 @@ def test_fill_map_sibling_bound_spec_and_shared_bind_context(test_session, monke
     res_new = base.fill_map(answer=producer, meta=companion)
     assert sorted(res_new.to_list("id", "answer", "meta")) == [
         (1, "cached-a", None),
-        (2, "ans:b", "meta:rec:b:ans:b"),
+        (2, "out:b", "meta:rec:b:out:b"),
         (3, "cached-c", None),
     ]
     assert calls == ["b"]
@@ -894,7 +894,7 @@ def test_fill_map_sibling_bound_spec_and_shared_bind_context(test_session, monke
         res_existing = existing_both.fill_map(meta=companion, answer=producer)
         assert sorted(res_existing.to_list("id", "answer", "meta")) == [
             (1, "cached-a", "keep-a"),
-            (2, "ans:b", "meta:rec:b:ans:b"),
+            (2, "out:b", "meta:rec:b:out:b"),
             (3, "cached-c", "keep-c"),
         ]
         assert calls == ["b"]
@@ -905,7 +905,7 @@ def test_fill_map_sibling_bound_spec_and_shared_bind_context(test_session, monke
     res_where = fresh.fill_map(where=C("id") == 2, answer=producer, meta=companion)
     assert sorted(res_where.to_list("id", "answer", "meta")) == [
         (1, None, None),
-        (2, "ans:y", "meta:rec:y:ans:y"),
+        (2, "out:y", "meta:rec:y:out:y"),
     ]
     assert calls == ["y"]
 
@@ -949,7 +949,7 @@ def test_fill_map_generic_sibling_spec_and_fallback_bind_context(
         ).fill_map(answer=producer, sib=_GenericSiblingSpec())
         assert sorted(res_generic.to_list("id", "answer", "sib")) == [
             (1, "cached-a", None),
-            (2, "ans:b", "sib:ans:b"),
+            (2, "out:b", "sib:out:b"),
             (3, "cached-c", None),
         ]
         assert calls == ["b"]
