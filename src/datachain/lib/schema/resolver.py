@@ -5,7 +5,7 @@ from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnMeta
 
 from .errors import SignalResolvingError
-from .graph import KeyPresence, SchemaGraph, SchemaNode, pair_key_nodes
+from .graph import KeyPresence, SchemaGraph, SchemaNode, is_file_owner, pair_key_nodes
 
 
 def _select_union_arm(
@@ -309,3 +309,59 @@ def common_keys(
         signals = [(a, b) for a, b in signals if a not in cols] + paired[0]
         presence.extend(paired[1])
     return signals, presence
+
+
+def _has_file_union(node: SchemaNode) -> bool:
+    return is_file_owner(node.model_cls) or (
+        node.is_multiarm_union
+        and any(not c.is_type_tag and is_file_owner(c.model_cls) for c in node.children)
+    )
+
+
+def _suggest_file_paths(root: SchemaNode, prefix: str) -> list[str]:
+    if _has_file_union(root):
+        return [prefix]
+    return [
+        path
+        for c in root.children
+        if not c.is_type_tag
+        for path in _suggest_file_paths(c, f"{prefix}.{c.raw_name}")
+    ]
+
+
+def resolve_file_export_arms(
+    graph: SchemaGraph, signal: str | Column
+) -> tuple[str, list[SchemaNode]]:
+    """Resolve ``to_storage(signal=...)`` to ``(iter_signal, file_arm_nodes)``."""
+    if isinstance(signal, Column):
+        sig_name = signal.signal_name
+        arm = (
+            resolve_arm_node(graph, sig_name, allow_dunder=True)
+            if "." in sig_name or DEFAULT_DELIMITER in sig_name
+            else None
+        )
+        node = (
+            graph.by_dotted.get(sig_name)
+            or arm
+            or resolve_db_column(graph, signal.name, with_subtree=True)
+        )
+    else:
+        sig_name = signal
+        node = resolve_user_path(graph, signal, allow_subtree=True)
+
+    arms = (
+        [c for c in node.children if not c.is_type_tag and is_file_owner(c.model_cls)]
+        if node.is_multiarm_union
+        else ([node] if is_file_owner(node.model_cls) else [])
+    )
+    if arms:
+        return sig_name, arms
+
+    suggestions = [
+        p
+        for c in node.children
+        if not c.is_type_tag
+        for p in _suggest_file_paths(c, f"{sig_name}.{c.raw_name}")
+    ]
+    hint = f"; did you mean {', '.join(suggestions)}?" if suggestions else ""
+    raise DataChainParamsError(f"Signal '{sig_name}' is not a file{hint}")

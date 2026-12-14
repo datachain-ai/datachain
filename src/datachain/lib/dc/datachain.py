@@ -61,7 +61,12 @@ from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.errors import SignalResolvingError, SignalResolvingTypeError
 from datachain.lib.schema.expr import bind_expr, map_sa_expr
-from datachain.lib.schema.graph import KeyPresence, is_file_owner, validate_signal_names
+from datachain.lib.schema.graph import (
+    KeyPresence,
+    SchemaNode,
+    is_file_owner,
+    validate_signal_names,
+)
 from datachain.lib.schema.resolver import (
     common_keys,
     multiarm_root_error,
@@ -69,6 +74,7 @@ from datachain.lib.schema.resolver import (
     resolve_arm_node,
     resolve_col_ref,
     resolve_db_column,
+    resolve_file_export_arms,
     resolve_mutate_targets,
     resolve_user_path,
 )
@@ -3661,10 +3667,13 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
+        sig_name, file_arms = resolve_file_export_arms(
+            self.signals_schema._graph, signal
+        )
         chain = self.persist()
         count = chain.count()
 
-        _preflight_to_storage(chain, signal, output, placement)
+        _preflight_to_storage(chain, file_arms, output, placement)
 
         if anon is not None:
             client_config = (client_config or {}) | {"anon": anon}
@@ -3685,7 +3694,7 @@ class DataChain:
             max_threads=num_threads or 1,
             client_config=client_config,
         )
-        with closing(chain.to_iter(signal)) as rows_iter:
+        with closing(chain.to_iter(sig_name)) as rows_iter:
             file_exporter.run(
                 (rows[0] for rows in rows_iter),
                 progress_bar,
@@ -3996,94 +4005,114 @@ class DataChain:
         return self.to_iter()
 
 
-def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
-    try:
-        return schema.to_db_col(f"{signal}.{field}")
-    except SignalResolvingError:
+def _arm_field_expr(
+    file_arms: Sequence[SchemaNode],
+    field: str,
+    cols: Any = None,
+    *,
+    inherit_only: set[str] | None = None,
+) -> Any:
+    whens = []
+    for arm in file_arms:
+        child = next((c for c in arm.children if c.raw_name == field), None)
+        if child is None or (
+            inherit_only is not None and child.db_name not in inherit_only
+        ):
+            continue
+        if cols is not None and child.db_name not in cols:
+            continue
+        val = C(child.db_name) if cols is None else cols[child.db_name]
+        cond = arm.presence_expr()
+        if cond is None:
+            return val
+        if cols is not None:
+            cond = map_sa_expr(
+                cond,
+                lambda e: (
+                    cols[e.name]
+                    if isinstance(e, ColumnClause) and e.name in cols
+                    else None
+                ),
+            )
+        whens.append((cond, val))
+    if not whens:
         return None
+    return sqlalchemy.case(*whens, else_=None)
 
 
 def _preflight_to_storage(
     chain: DataChain,
-    signal: str,
+    file_arms: Sequence[SchemaNode],
     output: str | os.PathLike[str],
     placement: FileExportPlacement,
 ) -> None:
-    if placement == "filename":
-        filename_path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-        named = chain._query.filter(C(filename_path_col).isnot(None))
-        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
+    if (
+        placement == "filename"
+        and (path_expr := _arm_field_expr(file_arms, "path")) is not None
+    ):
+        named = chain._query.filter(path_expr.isnot(None))
+        if named.distinct(pathfunc.name(path_expr)).count() != named.count():
             raise ValueError("Files with the same name found")
 
     schema = chain.signals_schema
-    source_col = _resolve_file_db_col(schema, signal, "source")
-    path_col = _resolve_file_db_col(schema, signal, "path")
-    deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
-    has_inherited_deleted = bool(
-        deleted_col
-        and deleted_col in schema._graph.inherited_file_columns("is_deleted")
+    inherited_deleted = schema._graph.inherited_file_columns("is_deleted")
+    has_deleted = any(
+        c.raw_name == "is_deleted" and c.db_name in inherited_deleted
+        for arm in file_arms
+        for c in arm.children
     )
     check_collision = placement in ("filepath", "fullpath")
-    if not has_inherited_deleted and not check_collision:
+    if not has_deleted and not check_collision:
         return
 
     db = chain._query.catalog.warehouse.db
     subq = chain._query.apply_steps().select().subquery()
-
-    if has_inherited_deleted and deleted_col and deleted_col in subq.c:
-        src_expr = (
-            subq.c[source_col]
-            if source_col and source_col in subq.c
-            else sqlalchemy.literal("")
+    if has_deleted:
+        deleted_expr = _arm_field_expr(
+            file_arms, "is_deleted", subq.c, inherit_only=inherited_deleted
         )
-        pth_expr = (
-            subq.c[path_col]
-            if path_col and path_col in subq.c
-            else sqlalchemy.literal("")
-        )
-        stmt = (
-            sqlalchemy.select(src_expr, pth_expr)
-            .where(subq.c[deleted_col] == sqlalchemy.true())
-            .limit(1)
-        )
-        if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
-            raise FileError(
-                "object was deleted",
-                deleted_row[0] or "",
-                deleted_row[1] or "",
+        if deleted_expr is not None:
+            src_expr = _arm_field_expr(file_arms, "source", subq.c)
+            pth_expr = _arm_field_expr(file_arms, "path", subq.c)
+            stmt = (
+                sqlalchemy.select(
+                    sqlalchemy.literal("") if src_expr is None else src_expr,
+                    sqlalchemy.literal("") if pth_expr is None else pth_expr,
+                )
+                .where(deleted_expr == sqlalchemy.true())
+                .limit(1)
             )
+            if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
+                raise FileError(
+                    "object was deleted", deleted_row[0] or "", deleted_row[1] or ""
+                )
 
     if check_collision:
-        _check_to_storage_collisions(
-            db, subq, schema, signal, output, placement, source_col, path_col
-        )
+        _check_to_storage_collisions(db, subq, file_arms, output, placement)
 
 
 def _check_to_storage_collisions(
     db: Any,
     subq: Any,
-    schema: SignalSchema,
-    signal: str,
+    file_arms: Sequence[SchemaNode],
     output: str | os.PathLike[str],
     placement: FileExportPlacement,
-    source_col: str | None,
-    path_col: str | None,
 ) -> None:
-    version_col = _resolve_file_db_col(schema, signal, "version")
-    etag_col = _resolve_file_db_col(schema, signal, "etag")
-    cols = (source_col, path_col, version_col, etag_col)
-    if not all(cols) or not set(cols) <= set(subq.c.keys()):
+    src_col = _arm_field_expr(file_arms, "source", subq.c)
+    pth_col = _arm_field_expr(file_arms, "path", subq.c)
+    ver_col = _arm_field_expr(file_arms, "version", subq.c)
+    etg_col = _arm_field_expr(file_arms, "etag", subq.c)
+    if any(c is None for c in (src_col, pth_col, ver_col, etg_col)):
         return
 
     from datachain.client.fsspec import Client
     from datachain.client.local import FileClient
 
-    assert source_col and path_col and version_col and etag_col
     is_local = Client.get_implementation(output) is FileClient
-    src = sqlalchemy.func.coalesce(subq.c[source_col], "")
-    pth = subq.c[path_col]
-    ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
-    etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
+    src = sqlalchemy.func.coalesce(src_col, "")
+    pth = pth_col
+    ver = sqlalchemy.func.coalesce(ver_col, "")
+    etg = sqlalchemy.func.coalesce(etg_col, "")
 
     where = [pth.isnot(None), pth != ""]
     if is_local:
