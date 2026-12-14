@@ -691,6 +691,7 @@ def test_partial_chunk_index_falls_back_to_full_scan(tmp_dir, test_session):
         )
     )
     c1_off = len(MCAP_MAGIC) + len(hdr)
+    c2_off = c1_off + len(c1)
     data = MCAP_MAGIC + hdr + c1 + c2 + _pack(DataEnd(data_section_crc=0))
     # Only index chunk 1 even though statistics reports chunk_count=2
     ci1 = _pack(
@@ -706,6 +707,19 @@ def test_partial_chunk_index_falls_back_to_full_scan(tmp_dir, test_session):
             uncompressed_size=len(c1_body),
         )
     )
+    ci2 = _pack(
+        ChunkIndex(
+            message_start_time=T0 + SEC,
+            message_end_time=T0 + SEC,
+            chunk_start_offset=c2_off,
+            chunk_length=len(c2),
+            message_index_offsets={},
+            message_index_length=0,
+            compression="",
+            compressed_size=len(c2_body),
+            uncompressed_size=len(c2_body),
+        )
+    )
     stats = _stats(
         message_count=2,
         channel_count=1,
@@ -714,29 +728,44 @@ def test_partial_chunk_index_falls_back_to_full_scan(tmp_dir, test_session):
         message_end_time=T0 + SEC,
         channel_message_counts={1: 2},
     )
-    raw = _with_footer(data, ch + stats + ci1)
-    mcap = make_mcap_file(tmp_dir, test_session, "partial_chunks.mcap", raw)
-    assert mcap.summary().messages == 2
-    with pytest.raises(FileError, match="incomplete chunk index"):
-        list(mcap.messages())
-    assert [m.data for m in mcap.messages(allow_full_scan=True)] == [
-        b"first",
-        b"second",
-    ]
-
     for case, summary_body in [
+        ("partial_chunks", ch + stats + ci1),
         ("duplicate_chunk_index", ch + stats + ci1 + ci1),
-        ("chunk_index_without_stats", ch + ci1),
+        ("duplicate_chunk_index_no_stats", ch + ci1 + ci1),
     ]:
         bad = make_mcap_file(
             tmp_dir, test_session, f"{case}.mcap", _with_footer(data, summary_body)
         )
+        if case == "partial_chunks":
+            assert bad.summary().messages == 2
         with pytest.raises(FileError, match="incomplete chunk index"):
             list(bad.messages())
         assert [m.data for m in bad.messages(allow_full_scan=True)] == [
             b"first",
             b"second",
         ]
+
+    # Statistics is optional per MCAP spec: duplicate-free chunk indexes succeed.
+    valid_no_stats = make_mcap_file(
+        tmp_dir,
+        test_session,
+        "valid_chunk_index_without_stats.mcap",
+        _with_footer(data, ch + ci1 + ci2),
+    )
+    assert [m.data for m in valid_no_stats.messages()] == [b"first", b"second"]
+    assert [m.data for m in valid_no_stats.messages(allow_full_scan=True)] == [
+        b"first",
+        b"second",
+    ]
+
+    no_stats_writer = make_mcap_file(
+        tmp_dir,
+        test_session,
+        "no_stats_writer.mcap",
+        build_mcap(use_statistics=False),
+    )
+    assert len(list(no_stats_writer.messages())) == 9
+    assert len(list(no_stats_writer.messages(allow_full_scan=True))) == 9
 
     no_chunk_idx = make_mcap_file(
         tmp_dir,
@@ -987,6 +1016,70 @@ def test_mcap_slice_v2_reads_saved_v1_schema_without_allow_full_scan(
         ModelStore.store.pop("McapSlice", None)
         ModelStore.register(McapSlice)
         assert ModelStore.get("McapSlice", 1, autoload=False) is _McapSliceV1
+    finally:
+        ModelStore.store["McapSlice"] = saved_store
+        ModelStore.register(McapSlice)
+
+
+def test_mcap_slice_v1_containers_compat_map(tmp_dir, test_session):
+    from datachain.lib.mcap import _McapSliceV1
+    from datachain.lib.model_store import ModelStore
+    from datachain.lib.signal_schema import SignalResolvingError
+
+    mcap = make_mcap_file(tmp_dir, test_session, "v1_containers.mcap", build_mcap())
+    clip1 = _McapSliceV1(mcap=mcap, start=T0, end=T0 + SEC, topics=["/a"])
+    clip2 = _McapSliceV1(mcap=mcap, start=T0 + SEC, end=T0 + 2 * SEC, topics=["/a"])
+    dc.read_values(
+        id=[1, 2],
+        clips=[[clip1], [clip2, clip1]],
+        opt_clips=[[clip1], None],
+        output={
+            "id": int,
+            "clips": list[_McapSliceV1],
+            "opt_clips": list[_McapSliceV1] | None,
+        },
+        session=test_session,
+    ).save("legacy_mcap_slice_containers")
+
+    saved_store = dict(ModelStore.store.get("McapSlice", {}))
+    ModelStore.store.pop("McapSlice", None)
+    ModelStore.store.pop("_McapSliceV1", None)
+    try:
+        reloaded = dc.read_dataset("legacy_mcap_slice_containers", session=test_session)
+
+        def count_clips(clips: list[McapSlice]) -> int:
+            return sum(len(list(c.messages())) for c in clips)
+
+        def count_opt_clips(opt_clips: list[McapSlice] | None) -> int:
+            return (
+                -1
+                if opt_clips is None
+                else sum(len(list(c.messages())) for c in opt_clips)
+            )
+
+        def count_opt_clips_nonnull(opt_clips: list[McapSlice]) -> int:
+            return (
+                -1
+                if opt_clips is None
+                else sum(len(list(c.messages())) for c in opt_clips)
+            )
+
+        def count_clips_batch(clips: list[list[McapSlice]]) -> list[int]:
+            return [sum(len(list(c.messages())) for c in row) for row in clips]
+
+        def wrong_clips_type(clips: list[McapMetadata]) -> int:
+            return len(clips)
+
+        assert reloaded.order_by("id").map(n=count_clips).to_values("n") == [1, 2]
+        assert reloaded.order_by("id").map(n=count_opt_clips).to_values("n") == [1, -1]
+        assert reloaded.order_by("id").map(n=count_opt_clips_nonnull).to_values(
+            "n"
+        ) == [1, -1]
+        assert reloaded.order_by("id").batch_map(
+            n=count_clips_batch, batch=2
+        ).to_values("n") == [1, 2]
+        with pytest.raises(SignalResolvingError):
+            reloaded.map(n=wrong_clips_type)
     finally:
         ModelStore.store["McapSlice"] = saved_store
         ModelStore.register(McapSlice)

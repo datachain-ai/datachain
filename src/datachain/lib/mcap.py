@@ -206,14 +206,15 @@ def _make_summary(
 
 
 def _chunk_indexes_complete(s) -> bool:
-    """Whether `s.chunk_indexes` covers every chunk reported by `s.statistics`."""
-    st = s.statistics if s is not None else None
-    return (
-        s is not None
-        and st is not None
-        and len(s.chunk_indexes) == st.chunk_count
-        and len({ci.chunk_start_offset for ci in s.chunk_indexes}) == st.chunk_count
-    )
+    """Whether `s.chunk_indexes` is duplicate-free and matches `s.statistics`."""
+    if s is None:
+        return False
+    n = len(s.chunk_indexes)
+    if len({ci.chunk_start_offset for ci in s.chunk_indexes}) != n:
+        return False
+    if s.statistics is not None:
+        return n == s.statistics.chunk_count
+    return n > 0
 
 
 def _summary_from_footer(s, topics: list[str] | None) -> McapSummary | None:

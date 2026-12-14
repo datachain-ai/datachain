@@ -2,6 +2,7 @@ import copy
 import hashlib
 import logging
 import math
+import operator
 import types
 import warnings
 import weakref
@@ -14,7 +15,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property
+from functools import cached_property, reduce
 from inspect import isclass
 from operator import itemgetter
 from typing import (
@@ -307,6 +308,30 @@ class SignalReader(NamedTuple):
     layout: "UnionLayout | None"
     model: "type[BaseModel] | None"
     columns: list[str]
+
+
+def _resolve_compat_type(tp: Any) -> Any:
+    """Replace compat-version DataModels in `tp` with their `_compat_target`."""
+    if isclass(tp):
+        return getattr(tp, "_compat_target", tp)
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is None or not args:
+        return tp
+    if origin in (Union, types.UnionType):
+        resolved = tuple(_resolve_compat_type(arg) for arg in args)
+        return tp if resolved == args else reduce(operator.or_, resolved)
+    if is_mapping_annotation(tp) or is_sequence_annotation(tp):
+        resolved = tuple(
+            arg if arg is Ellipsis else _resolve_compat_type(arg) for arg in args
+        )
+        if resolved != args:
+            return (
+                tp.copy_with(resolved)
+                if hasattr(tp, "copy_with")
+                else types.GenericAlias(origin, resolved)
+            )
+    return tp
 
 
 def _tag_col(prefix: str) -> str:
@@ -1073,16 +1098,12 @@ class SignalSchema:
                 if schema_opt:
                     param_type = unwrap_optional(param_type)[0]
 
-            compat_target = getattr(schema_inner, "_compat_target", None)
-            if (
-                param_type == schema_inner
-                or (compat_target is not None and param_type == compat_target)
-                or (
-                    isclass(param_type)
-                    and isclass(schema_inner)
-                    and issubclass(param_type, File)
-                    and issubclass(schema_inner, File)
-                )
+            resolved_schema = _resolve_compat_type(schema_inner)
+            if param_type in (schema_inner, resolved_schema) or (
+                isclass(param_type)
+                and isclass(schema_inner)
+                and issubclass(param_type, File)
+                and issubclass(schema_inner, File)
             ):
                 schema[param] = schema_type
                 continue
