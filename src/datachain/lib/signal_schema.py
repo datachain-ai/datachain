@@ -251,7 +251,7 @@ def _is_real_builtin_model(model: type[BaseModel], model_name: str) -> bool:
     builtin_module = BUILTIN_MODELS.get(model_name)
     return (
         builtin_module is not None
-        and "_modelstore_base_name" not in vars(model)
+        and not vars(model).get("_is_synthetic", False)
         and ModelStore.get_module(model) == builtin_module
     )
 
@@ -453,6 +453,7 @@ def create_feature_model(
     meta_attrs: dict[str, Any] = {
         "_version": (ClassVar[int], parsed_version),
         "_modelstore_base_name": (ClassVar[str], base_name),
+        "_is_synthetic": (ClassVar[bool], True),
     }
     if module is not None:
         meta_attrs["_modelstore_module"] = (ClassVar[str], module)

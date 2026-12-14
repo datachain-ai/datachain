@@ -1127,18 +1127,27 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
+            result_schema = result_ds.signals_schema.clone_without_sys_signals()
+            saved_schema = (
+                SignalSchema(
+                    {"sys": self.signals_schema.values["sys"]} | result_schema.values
+                )
+                if "sys" in self.signals_schema.values
+                else result_schema
+            )
             saved = self._evolve(
                 query=result_ds._query.save(
                     name=name,
                     version=version,
                     project=project,
-                    feature_schema=schema,
+                    feature_schema=result_schema.serialize(),
                     dependencies=dependencies,
                     description=description,
                     attrs=attrs,
                     update_version=update_version,
                     **kwargs,
-                )
+                ),
+                signal_schema=saved_schema,
             )
             if params_hash is not None:
                 assert saved.version is not None

@@ -1352,3 +1352,295 @@ def test_union_widens_versioned_compat_models_v1_and_v2(
                 UnrelatedOther,
             )
         )
+
+
+def test_p0_p1_delta_save_reconstructed_req_and_nullable_columns(
+    test_session, fresh_model_store
+):
+    from pydantic import BaseModel
+
+    # 1. Delta save persists widened result_ds schema (not narrower input schema).
+    src, res = _uid("delta_wide_src"), _uid("delta_wide_res")
+    dc.read_values(id=[1], session=test_session).save(src)
+    dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
+        lambda id: (id * 10, "kept"),
+        output={"a": int, "note": str | None},
+    ).save(res)
+
+    dc.read_values(id=[1, 2], session=test_session).save(src)
+    saved_v2 = (
+        dc.read_dataset(src, session=test_session, delta=True, delta_on="id")
+        .map(a=lambda id: id * 10, output=int)
+        .save(res)
+    )
+    assert "note" in saved_v2.schema
+    assert saved_v2.order_by("id").to_list("id", "a", "note") == [
+        (1, 10, "kept"),
+        (2, 20, None),
+    ]
+    reloaded = dc.read_dataset(res, session=test_session)
+    assert reloaded.order_by("id").to_list("id", "a", "note") == [
+        (1, 10, "kept"),
+        (2, 20, None),
+    ]
+    dc.read_values(id=[1, 2, 3], session=test_session).save(src)
+    saved_v3 = (
+        dc.read_dataset(src, session=test_session, delta=True, delta_on="id")
+        .map(a=lambda id: id * 10, output=int)
+        .save(res)
+    )
+    assert saved_v3.order_by("id").to_list("id", "a", "note") == [
+        (1, 10, "kept"),
+        (2, 20, None),
+        (3, 30, None),
+    ]
+
+    # 2. Reconstructed synthetic versioned models reject missing required fields.
+    class GhostV1(DataModel):
+        _version: typing.ClassVar[int] = 1
+        _modelstore_base_name: typing.ClassVar[str] = "GhostReq"
+        x: int
+
+    class GhostV2(DataModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "GhostReq"
+        x: int
+        required_new: int
+
+    ds_g1, ds_g2 = _uid("ghost_v1"), _uid("ghost_v2")
+    _row(test_session, 1, "m", GhostV1(x=1), GhostV1).save(ds_g1)
+    _row(test_session, 2, "m", GhostV2(x=2, required_new=9), GhostV2).save(ds_g2)
+    ModelStore.store = {}
+    with pytest.raises(UnionSchemaMismatchError, match=r"m\.required_new"):
+        dc.read_dataset(ds_g1, session=test_session).union(
+            dc.read_dataset(ds_g2, session=test_session)
+        )
+
+    # 3. Guarded compat defaults and list[int] U list[int | None] keep dc_nullable=True.
+    class GuardV1(DataModel):
+        _version: typing.ClassVar[int] = 1
+        _modelstore_base_name: typing.ClassVar[str] = "GuardNull"
+        x: int
+
+    class GuardV2(DataModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "GuardNull"
+        x: int
+        flag: bool = False
+
+    c_gv1 = dc.read_values(
+        id=[1, 2],
+        opt=[GuardV1(x=1), None],
+        output={"id": int, "opt": GuardV1 | None},
+        session=test_session,
+    )
+    c_gv2 = dc.read_values(
+        id=[3],
+        opt=[GuardV2(x=3, flag=True)],
+        output={"id": int, "opt": GuardV2 | None},
+        session=test_session,
+    )
+    for merged_g in (c_gv1.union(c_gv2), c_gv2.union(c_gv1)):
+        cols_by_name = {c.name: c for c in merged_g._query.apply_steps().columns}
+        assert cols_by_name["opt__flag"].type.dc_nullable is True
+
+    c_lint = dc.read_values(xs=[[1, 2]], output={"xs": list[int]}, session=test_session)
+    c_lopt = dc.read_values(
+        xs=[[None, 3]], output={"xs": list[int | None]}, session=test_session
+    )
+    for merged_l in (c_lint.union(c_lopt), c_lopt.union(c_lint)):
+        cols_by_name = {c.name: c for c in merged_l._query.apply_steps().columns}
+        assert cols_by_name["xs"].type.item_type.dc_nullable is True
+
+    # 4. Re-running union() after cold-reloading its saved widened model succeeds.
+    ma = _m("ReloadWideA", x=(int, ...), a=(str | None, None))
+    mb = _m("ReloadWideB", x=(int, ...), b=(str | None, None))
+    ds_rw = _uid("reload_wide")
+    _row(test_session, 1, "m", ma(x=1, a="a"), ma).union(
+        _row(test_session, 2, "m", mb(x=2, b="b"), mb)
+    ).save(ds_rw)
+    ModelStore.store = {}
+    dc.read_dataset(ds_rw, session=test_session)
+    re_merged = _row(test_session, 3, "m", ma(x=3), ma).union(
+        _row(test_session, 4, "m", mb(x=4), mb)
+    )
+    assert [r[0] for r in re_merged.order_by("id").to_list("id")] == [3, 4]
+
+    # 5. User-defined _modelstore_base_name replaces synthetic stub, and plain
+    # BaseModel wrapping an older DataModel does not clobber live DataModel.
+    class UserVerV2(DataModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "UserVer"
+        x: int
+
+    saved_uv = SignalSchema({"m": UserVerV2}).serialize()
+    ModelStore.store = {}
+    synth_uv = SignalSchema.deserialize(saved_uv).values["m"]
+    assert synth_uv is not UserVerV2
+    ModelStore.register(UserVerV2)
+    assert ModelStore.get("UserVer", 2) is UserVerV2
+
+    inner_v1 = _m("WrapChild", a=(int, ...))
+
+    class OuterPlain(BaseModel):
+        child: inner_v1  # type: ignore[valid-type]
+
+    inner_v2 = _m("WrapChild", a=(int, ...), b=(str, ...))
+    assert ModelStore.get("WrapChild", 1) is inner_v2
+    SignalSchema({"o": OuterPlain}).serialize()
+    assert ModelStore.get("WrapChild", 1) is inner_v2
+
+
+def test_p1_conflicts_codecs_legacy_empty_tag_and_collection_cold_reload(
+    test_session, fresh_model_store
+):
+    from types import SimpleNamespace
+
+    from datachain.lib.dc.schema_widening import _UnionSchemaWidener
+    from datachain.sql.types import JSON, Binary, DateTime
+
+    # 1. Cross-column / one-sided Optional / T-vs-Optional model conflicts save cleanly.
+    obj_v1 = _m("CrossOne", x=(int, ...))
+    obj_v2 = _m("CrossOne", x=(int, ...), note=(str | None, None))
+    c_l1 = dc.read_values(
+        id=[1],
+        a=[obj_v1(x=9)],
+        b=[obj_v1(x=1)],
+        output={"id": int, "a": obj_v1 | None, "b": obj_v1},
+        session=test_session,
+    )
+    c_r1 = dc.read_values(
+        id=[2],
+        b=[obj_v2(x=2, note="hi")],
+        output={"id": int, "b": obj_v2},
+        session=test_session,
+    )
+    ds_c1 = _uid("cross_one_sided")
+    c_l1.union(c_r1).save(ds_c1)
+    assert len(dc.read_dataset(ds_c1, session=test_session).to_list("id")) == 2
+
+    twin_a = _m("TwinOne", a=(int, ...))
+    twin_b = _m("TwinOne", b=(str, ...))
+    c_ta = dc.read_values(
+        id=[1],
+        leftonly=[twin_a(a=1)],
+        output={"id": int, "leftonly": twin_a | None},
+        session=test_session,
+    )
+    c_tb = dc.read_values(
+        id=[2],
+        rightonly=[twin_b(b="z")],
+        output={"id": int, "rightonly": twin_b | None},
+        session=test_session,
+    )
+    ds_tw = _uid("cross_twins")
+    c_ta.union(c_tb).save(ds_tw)
+    tw_rows = (
+        dc.read_dataset(ds_tw, session=test_session)
+        .order_by("id")
+        .to_list("id", "leftonly", "rightonly")
+    )
+    assert (tw_rows[0][1].a, tw_rows[0][2]) == (1, None)
+    assert (tw_rows[1][1], tw_rows[1][2].b) == (None, "z")
+
+    # 2. Array(JSON) default (tuple[int, float]) round-trips on SQLite + CH encoding.
+    class TupV1(DataModel):
+        _version: typing.ClassVar[int] = 1
+        _modelstore_base_name: typing.ClassVar[str] = "TupCompat"
+        x: int
+
+    class TupV2(DataModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "TupCompat"
+        x: int
+        pair: tuple[int, float] = (1, 2.5)
+
+    ds_tup = _uid("tup_compat")
+    _row(test_session, 1, "m", TupV1(x=1), TupV1).union(
+        _row(test_session, 2, "m", TupV2(x=2, pair=(3, 4.5)), TupV2)
+    ).save(ds_tup)
+    assert [
+        (i, m.pair)
+        for i, m in dc.read_dataset(ds_tup, session=test_session)
+        .order_by("id")
+        .to_list("id", "m")
+    ] == [(1, (1, 2.5)), (2, (3, 4.5))]
+
+    ch_w = _UnionSchemaWidener(SimpleNamespace(name="clickhouse"))
+    assert ch_w._default_literal_expr({"a": 3}, JSON()).value == '{"a":3}'
+    assert ch_w._default_literal_expr([{"x": 3}], Array(JSON())).value == ['{"x":3}']
+    bin_sql = str(ch_w._default_literal_expr(b"\xff\x00", Binary()))
+    assert "unhex" in bin_sql.lower()
+    dt_expr = ch_w._default_literal_expr(
+        datetime(2025, 1, 2, 3, 4, 5, 987654, tzinfo=UTC), DateTime()
+    )
+    assert dt_expr.clause.value == "2025-01-02 03:04:05.987654"
+
+    # 3. Compat defaults inside list[Model] & dict[str, Model] survive cold reload.
+    class CollVer1(DataModel):
+        _version: typing.ClassVar[int] = 1
+        _modelstore_base_name: typing.ClassVar[str] = "ColdColl"
+        x: int
+
+    class CollVer2(DataModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "ColdColl"
+        x: int
+        limit: int = 17
+        flag: bool = False
+
+    ds_cc = _uid("cold_coll")
+    dc.read_values(
+        id=[1],
+        items=[[CollVer1(x=1)]],
+        by_k=[{"a": CollVer1(x=2)}],
+        output={"id": int, "items": list[CollVer1], "by_k": dict[str, CollVer1]},
+        session=test_session,
+    ).union(
+        dc.read_values(
+            id=[2],
+            items=[[CollVer2(x=3, limit=99, flag=True)]],
+            by_k=[{"b": CollVer2(x=4, limit=88, flag=True)}],
+            output={"id": int, "items": list[CollVer2], "by_k": dict[str, CollVer2]},
+            session=test_session,
+        )
+    ).save(ds_cc)
+    ModelStore.store = {}
+    cc_rows = (
+        dc.read_dataset(ds_cc, session=test_session)
+        .order_by("id")
+        .to_list("id", "items", "by_k")
+    )
+    assert (cc_rows[0][1][0].limit, cc_rows[0][1][0].flag) == (17, False)
+    assert (cc_rows[0][2]["a"].limit, cc_rows[0][2]["a"].flag) == (17, False)
+    assert (cc_rows[1][1][0].limit, cc_rows[1][1][0].flag) == (99, True)
+
+    # 4. Legacy empty-string _type_tag stays None across Optional[A] U Optional[B].
+    import sqlalchemy as sa
+
+    opt_a = _m("EmptyTagA", x=(str, ...))
+    opt_b = _m("EmptyTagB", x=(str, ...), note=(str | None, None))
+    ds_et = _uid("empty_tag")
+    dc.read_values(
+        id=[1, 2],
+        f=[opt_a(x="ok"), opt_a(x="")],
+        output={"id": int, "f": opt_a | None},
+        session=test_session,
+    ).save(ds_et)
+    wh = test_session.catalog.warehouse
+    ds_rec = test_session.catalog.get_dataset(ds_et, versions=None)
+    tbl = wh.get_table(wh.dataset_table_name(ds_rec, ds_rec.latest_version))
+    wh.db.execute(sa.update(tbl).where(tbl.c.id == 2).values(f___type_tag=""))
+
+    merged_et = dc.read_dataset(ds_et, session=test_session).union(
+        dc.read_values(
+            id=[3],
+            f=[opt_b(x="hi", note="n")],
+            output={"id": int, "f": opt_b | None},
+            session=test_session,
+        )
+    )
+    et_rows = merged_et.order_by("id").to_list("id", "f")
+    assert (
+        et_rows[0][1].x == "ok" and et_rows[1][1] is None and et_rows[2][1].note == "n"
+    )

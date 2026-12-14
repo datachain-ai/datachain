@@ -107,6 +107,13 @@ class ModelStore:
         return base_name
 
     @classmethod
+    def _is_data_model(cls, model: type[BaseModel]) -> bool:
+        return any(
+            c.__name__ == "DataModel" and c.__module__ == "datachain.lib.data_model"
+            for c in model.__mro__
+        )
+
+    @classmethod
     def register(cls, fr: type, *, overwrite: bool = True):
         """Register a class as a data model for deserialization."""
         if (model := ModelStore.to_pydantic(fr)) is None:
@@ -116,7 +123,7 @@ class ModelStore:
         unique_name = model.__name__
         version = ModelStore.get_version(model)
         is_builtin = model.__module__ == BUILTIN_MODELS.get(base_name)
-        is_synthetic = "_modelstore_base_name" in vars(model)
+        is_synthetic = bool(vars(model).get("_is_synthetic", False))
         allow_overwrite = overwrite and not is_synthetic
 
         # Register under both:
@@ -128,10 +135,11 @@ class ModelStore:
         for name in (base_name, unique_name):
             versions = cls.store.setdefault(name, {})
             existing = versions.get(version)
+            existing_is_synthetic = existing is not None and bool(
+                vars(existing).get("_is_synthetic", False)
+            )
             can_replace = allow_overwrite or (
-                not is_synthetic
-                and existing is not None
-                and "_modelstore_base_name" in vars(existing)
+                not is_synthetic and existing_is_synthetic
             )
             if not can_replace:
                 versions.setdefault(version, model)
@@ -141,8 +149,7 @@ class ModelStore:
                 and existing is not None
                 and existing.__module__ != model.__module__
                 and (
-                    "_modelstore_base_name" not in vars(existing)
-                    or "_modelstore_module" in vars(existing)
+                    not existing_is_synthetic or "_modelstore_module" in vars(existing)
                 )
             ):
                 continue
@@ -150,7 +157,10 @@ class ModelStore:
 
         for f_info in model.model_fields.values():
             if (anno := ModelStore.to_pydantic(f_info.annotation)) is not None:
-                cls.register(anno, overwrite=allow_overwrite)
+                cls.register(
+                    anno,
+                    overwrite=allow_overwrite and not cls._is_data_model(anno),
+                )
 
     @classmethod
     def get(

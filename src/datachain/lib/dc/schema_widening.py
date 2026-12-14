@@ -4,6 +4,7 @@ import types
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -41,9 +42,13 @@ from datachain.lib.signal_schema import (
     create_feature_model,
 )
 from datachain.lib.utils import DataChainColumnError
-from datachain.query.dataset import UnionSchemaMismatchError, _added_file_column_expr
+from datachain.query.dataset import (
+    UnionSchemaMismatchError,
+    _added_file_column_expr,
+    _key_present,
+)
 from datachain.query.schema import DEFAULT_DELIMITER, Column
-from datachain.sql.types import JSON, Array, SQLType
+from datachain.sql.types import JSON, Array, Binary, DateTime, SQLType
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -122,9 +127,12 @@ def _field_default(field_info: FieldInfo) -> tuple[bool, Any]:
     if field_info.is_required():
         return False, None
     try:
-        return True, field_info.get_default(call_default_factory=True)
-    except TypeError:
+        val = field_info.get_default(call_default_factory=True)
+    except (TypeError, ValueError):
         return False, None
+    if val is None and not unwrap_optional(field_info.annotation)[1]:
+        return False, None
+    return True, val
 
 
 def _collect_models(
@@ -291,8 +299,11 @@ class _UnionSchemaWidener:
         )
         self._schemas: tuple[SignalSchema, SignalSchema] | None = None
         self._db_cols: tuple[set[str], set[str]] = (set(), set())
+        self._coll_defaults: tuple[
+            list[tuple[tuple[str, ...], Any]], list[tuple[tuple[str, ...], Any]]
+        ] = ([], [])
 
-    def _models_conflict(self, candidate: "type[BaseModel]") -> bool:
+    def _models_conflict(self, candidate: Any) -> bool:
         cand_models: dict[str, type[BaseModel]] = {}
         if not _collect_models(candidate, cand_models):
             return True
@@ -303,6 +314,74 @@ class _UnionSchemaWidener:
 
     def _record_models(self, anno: Any) -> None:
         _collect_models(anno, self._used_models)
+
+    def _clone_for_conflict(self, model: "type[BaseModel]") -> "type[BaseModel]":
+        hidden = list(getattr(model, "_hidden_fields", []))
+        excluded = list(getattr(model, "_excluded_file_fields", ()))
+        base: type[BaseModel] | None = next(
+            (
+                cls
+                for cls in model.__mro__[1:]
+                if cls is not DataModel and issubclass(cls, DataModel)
+            ),
+            None,
+        )
+        field_defs = {k: (fi.annotation, fi) for k, fi in model.model_fields.items()}
+        if base is not None and issubclass(base, File):
+            for added_field in _inherited_added(model):
+                if added_field in field_defs and added_field in base.model_fields:
+                    del field_defs[added_field]
+        base_name, _ = ModelStore.parse_name_version(ModelStore.get_name(model))
+        base_name = re.sub(r"Widened_[0-9a-f]{10}$", "", base_name) or base_name
+        fp = _widened_model_fingerprint(
+            field_defs, hidden, base=base, excluded_added_fields=excluded
+        )
+        widened_base_name = f"{base_name}Widened_{fp[:10]}"
+        existing = ModelStore.get(widened_base_name, 1)
+        if existing is not None and self._model_matches(
+            existing,
+            {k: fi.annotation for k, fi in model.model_fields.items()},
+            hidden,
+            base=base,
+            excluded=excluded,
+            expected_inherited=_inherited_added(model),
+            expected_defaults=field_defs,
+        ):
+            self._record_models(existing)
+            return existing
+        created = create_feature_model(
+            f"{widened_base_name}@v1",
+            field_defs,
+            base=base,
+            hidden_fields=hidden,
+            excluded_added_fields=excluded or None,
+            module=ModelStore.get_module(model),
+        )
+        self._record_models(created)
+        return created
+
+    def _resolve_one_sided_conflicts(
+        self, side: _Side, path: tuple[str, ...], name: str, typ: Any
+    ) -> Any:
+        if not self._models_conflict(typ):
+            self._record_models(typ)
+            return typ
+        inner, is_opt = unwrap_optional(typ)
+        if (m := ModelStore.to_pydantic(inner)) is not None:
+            renamed = self._clone_for_conflict(m)
+            if is_opt and arm_selector(m) != arm_selector(renamed):
+                tag_name = DEFAULT_DELIMITER.join((*path, name, TYPE_TAG_FIELD))
+                tag_expr: Any = sqlalchemy.case(
+                    (
+                        _key_present(None, (tag_name, None)),
+                        literal(arm_selector(renamed)),
+                    ),
+                    else_=sqlalchemy.null(),
+                )
+                tag_expr.type = SQLType.as_nullable(python_to_sql(str))
+                side.add[tag_name] = tag_expr
+            return (renamed | None) if is_opt else renamed
+        return typ
 
     def _can_synthesize_added_file_col(
         self,
@@ -363,6 +442,68 @@ class _UnionSchemaWidener:
         for db_name, col in self._leaf_cols(path, name, typ, include_sentinels=True):
             side.add[db_name] = self._typed_null_expr(col)
 
+    def _default_literal_expr(self, val: Any, col_type: Any) -> Any:
+        from datachain.data_storage.codec import check_value, encode_json, to_jsonable
+
+        is_sqlite = self.dialect.name == "sqlite"
+        if isinstance(col_type, Array):
+            val = check_value(col_type, json_array_text=not is_sqlite)(val)
+            return sqlalchemy.literal(val, type_=col_type)
+        if isinstance(col_type, JSON):
+            val = to_jsonable(val) if is_sqlite else encode_json(val)
+            return sqlalchemy.literal(val, type_=col_type)
+        if isinstance(col_type, Binary) and not is_sqlite and isinstance(val, bytes):
+            return sqlalchemy.type_coerce(sqlalchemy.func.unhex(val.hex()), col_type)
+        if (
+            isinstance(col_type, DateTime)
+            and not is_sqlite
+            and isinstance(val, datetime)
+        ):
+            ts = (
+                val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+                if val.tzinfo is not None
+                else val.strftime("%Y-%m-%d %H:%M:%S.%f")
+            )
+            return sqlalchemy.cast(sqlalchemy.literal(ts), col_type)
+        return sqlalchemy.literal(val, type_=col_type)
+
+    def _materialize_collection_defaults(
+        self,
+        db_name: str,
+        col_type: Any,
+        defaults: Sequence[tuple[tuple[str, ...], Any]],
+        *,
+        is_mapping: bool,
+    ) -> Any:
+        from datachain.data_storage.codec import to_jsonable
+
+        col = Column(db_name)
+        je = sqlalchemy.func.json_each(col).table_valued("key", "value")
+        val_expr: Any = je.c.value
+        for rel_path, default_val in defaults:
+            json_path = "$." + ".".join(
+                f'"{k.replace(chr(34), chr(92) + chr(34))}"' for k in rel_path
+            )
+            encoded = json.dumps(
+                to_jsonable(default_val), ensure_ascii=False, serialize_numpy=True
+            )
+            val_expr = sqlalchemy.func.json_insert(
+                val_expr, json_path, sqlalchemy.func.json(encoded)
+            )
+        elem_expr = sqlalchemy.case(
+            (je.c.value.is_(None), sqlalchemy.null()), else_=val_expr
+        )
+        agg = (
+            sqlalchemy.func.json_group_object(je.c.key, elem_expr)
+            if is_mapping
+            else sqlalchemy.func.json_group_array(elem_expr)
+        )
+        inner = sqlalchemy.select(agg).select_from(je).scalar_subquery()
+        return sqlalchemy.type_coerce(
+            sqlalchemy.case((col.is_(None), sqlalchemy.null()), else_=inner),
+            col_type,
+        )
+
     def _project_default(
         self,
         side: _Side,
@@ -371,8 +512,6 @@ class _UnionSchemaWidener:
         field_info: FieldInfo,
         guard: str | None,
     ) -> None:
-        from datachain.data_storage.codec import array_json_key, to_jsonable
-
         typ = field_info.annotation
         assert typ is not None
         has_default, default_val = _field_default(field_info)
@@ -385,11 +524,7 @@ class _UnionSchemaWidener:
             if val is None:
                 side.add[db_name] = self._typed_null_expr(col)
                 continue
-            if isinstance(col.type, Array):
-                val = to_jsonable(val, array_json_key)
-            elif isinstance(col.type, JSON):
-                val = to_jsonable(val)
-            expr: Any = sqlalchemy.literal(val, type_=col.type)
+            expr: Any = self._default_literal_expr(val, col.type)
             if guard is not None:
                 null_type = (
                     SQLType.as_nullable(col.type)
@@ -397,9 +532,12 @@ class _UnionSchemaWidener:
                     and col.type.python_type in NULLABLE_SCALARS
                     else col.type
                 )
-                expr = sqlalchemy.case(
-                    (Column(guard).is_not(None), expr),
-                    else_=self._typed_null_expr(Column(db_name, null_type)),
+                expr = sqlalchemy.type_coerce(
+                    sqlalchemy.case(
+                        (_key_present(None, (guard, None)), expr),
+                        else_=self._typed_null_expr(Column(db_name, null_type)),
+                    ),
+                    null_type,
                 )
             side.add[db_name] = expr
 
@@ -427,7 +565,8 @@ class _UnionSchemaWidener:
             tag_lit = literal(arm_selector(inner))
             tag: Any = (
                 sqlalchemy.case(
-                    (Column(guard).is_not(None), tag_lit), else_=sqlalchemy.null()
+                    (_key_present(None, (guard, None)), tag_lit),
+                    else_=sqlalchemy.null(),
                 )
                 if guard is not None
                 else tag_lit
@@ -503,6 +642,41 @@ class _UnionSchemaWidener:
             return (w_type, None)
         return (w_type, l_fi if not l_fi.is_required() else r_fi)
 
+    def _project_one_sided_field(
+        self,
+        missing_side: int,
+        path: tuple[str, ...],
+        name: str,
+        typ: Any,
+        *,
+        is_synth: bool,
+        compat_field: FieldInfo | None,
+        guard: str | None,
+    ) -> Any:
+        col_typ = self._resolve_one_sided_conflicts(
+            self.sides[1 - missing_side], path, name, typ
+        )
+        if self._in_collection:
+            if not unwrap_optional(col_typ)[1] and compat_field is not None:
+                has_def, def_val = _field_default(compat_field)
+                if has_def and def_val is not None:
+                    self._coll_defaults[missing_side].append(((*path, name), def_val))
+            return col_typ
+        if is_synth:
+            assert self._schemas is not None
+            db_name = DEFAULT_DELIMITER.join((*path, name))
+            presence = self._schemas[missing_side].presence_for_path(path)
+            self.sides[missing_side].add[db_name] = _added_file_column_expr(
+                name, presence
+            )
+        elif not unwrap_optional(col_typ)[1] and compat_field is not None:
+            self._project_default(
+                self.sides[missing_side], path, name, compat_field, guard
+            )
+        else:
+            self._project_nulls(self.sides[missing_side], path, name, col_typ)
+        return col_typ
+
     def _merge_fields(
         self,
         path: tuple[str, ...],
@@ -546,6 +720,19 @@ class _UnionSchemaWidener:
                 {f"{prefix}{k}" for k in missing_l},
             )
 
+        # Pre-register models that will be kept verbatim (shared same-inner and
+        # non-conflicting one-sided fields) so widened models avoid name clashes.
+        for name in dict.fromkeys([*l_map, *r_map]):
+            if name in l_map and name in r_map:
+                l_in, _ = unwrap_optional(l_map[name])
+                r_in, _ = unwrap_optional(r_map[name])
+                if _same_type(l_in, r_in):
+                    self._record_models(l_in)
+            else:
+                one_typ = l_map[name] if name in l_map else r_map[name]
+                if not self._models_conflict(one_typ):
+                    self._record_models(one_typ)
+
         widened: dict[str, Any] = {}
         for name in dict.fromkeys([*l_map, *r_map]):
             if name in l_map and name in r_map:
@@ -553,31 +740,25 @@ class _UnionSchemaWidener:
                     path, name, l_map[name], r_map[name], guards
                 )
             elif name in r_map:
-                if name in synth_l:
-                    assert self._schemas is not None
-                    db_name = DEFAULT_DELIMITER.join((*path, name))
-                    presence = self._schemas[0].presence_for_path(path)
-                    self.sides[0].add[db_name] = _added_file_column_expr(name, presence)
-                elif not unwrap_optional(r_map[name])[1] and name in r_compat:
-                    self._project_default(
-                        self.sides[0], path, name, r_compat[name], guards[0]
-                    )
-                else:
-                    self._project_nulls(self.sides[0], path, name, r_map[name])
-                widened[name] = r_map[name]
+                widened[name] = self._project_one_sided_field(
+                    0,
+                    path,
+                    name,
+                    r_map[name],
+                    is_synth=name in synth_l,
+                    compat_field=r_compat.get(name),
+                    guard=guards[0],
+                )
             else:
-                if name in synth_r:
-                    assert self._schemas is not None
-                    db_name = DEFAULT_DELIMITER.join((*path, name))
-                    presence = self._schemas[1].presence_for_path(path)
-                    self.sides[1].add[db_name] = _added_file_column_expr(name, presence)
-                elif not unwrap_optional(l_map[name])[1] and name in l_compat:
-                    self._project_default(
-                        self.sides[1], path, name, l_compat[name], guards[1]
-                    )
-                else:
-                    self._project_nulls(self.sides[1], path, name, l_map[name])
-                widened[name] = l_map[name]
+                widened[name] = self._project_one_sided_field(
+                    1,
+                    path,
+                    name,
+                    l_map[name],
+                    is_synth=name in synth_r,
+                    compat_field=l_compat.get(name),
+                    guard=guards[1],
+                )
         return widened
 
     def _widen_models(
@@ -695,6 +876,18 @@ class _UnionSchemaWidener:
         version = 1
         existing = ModelStore.get(widened_base_name, version)
         if existing is not None:
+            if not self._model_matches(
+                existing,
+                widened,
+                hidden,
+                base=base,
+                excluded=excluded,
+                expected_inherited=expected_inherited,
+            ):
+                raise SignalSchemaError(
+                    f"widened model name collision '{widened_base_name}@v{version}' "
+                    "with a different shape"
+                )
             if self._model_matches(
                 existing,
                 widened,
@@ -707,10 +900,6 @@ class _UnionSchemaWidener:
             ):
                 self._record_models(existing)
                 return existing
-            raise SignalSchemaError(
-                f"widened model name collision '{widened_base_name}@v{version}' "
-                "with a different shape"
-            )
         created = create_feature_model(
             f"{widened_base_name}@v{version}",
             field_defs,
@@ -728,6 +917,8 @@ class _UnionSchemaWidener:
         name: str,
         l_inner: Any,
         r_inner: Any,
+        *,
+        is_opt: bool = False,
     ) -> Any:
         origin = get_origin(l_inner)
         l_args, r_args = get_args(l_inner), get_args(r_inner)
@@ -743,8 +934,12 @@ class _UnionSchemaWidener:
         type_only = _UnionSchemaWidener(
             self.dialect, in_collection=True, used_models=self._used_models
         )
+        prefix_len = len((*path, name))
+        is_mapping = False
+        result: Any = _NO_WIDENED_MATCH
         try:
             if is_mapping_annotation(l_inner) and len(l_args) == 2 and len(r_args) == 2:
+                is_mapping = True
                 w_key = type_only._widen_types(
                     path, name, l_args[0], r_args[0], (None, None)
                 )
@@ -758,8 +953,8 @@ class _UnionSchemaWidener:
                     w_val = type_only._widen_types(
                         path, name, l_args[1], r_args[1], (None, None)
                     )
-                return origin[w_key, w_val]
-            if (
+                result = origin[w_key, w_val]
+            elif (
                 is_sequence_annotation(l_inner)
                 and len(l_args) == 1
                 and len(r_args) == 1
@@ -767,10 +962,50 @@ class _UnionSchemaWidener:
                 w_elem = type_only._widen_types(
                     path, name, l_args[0], r_args[0], (None, None)
                 )
-                return origin[w_elem]
+                result = origin[w_elem]
         except DataChainColumnError:
             return _NO_WIDENED_MATCH
-        return _NO_WIDENED_MATCH
+
+        if result is _NO_WIDENED_MATCH or self._in_collection:
+            return result
+
+        # Materialize missing compat defaults into JSON collections (SQLite) and
+        # re-type narrow collection columns when SQL element nullability widens.
+        db_name, merged_col = self._leaf_cols(
+            path, name, (result | None) if is_opt else result, include_sentinels=False
+        )[0]
+        for side_idx, (orig_inner, defaults) in enumerate(
+            (
+                (l_inner, type_only._coll_defaults[0]),
+                (r_inner, type_only._coll_defaults[1]),
+            )
+        ):
+            rel_defaults = [
+                (p[prefix_len:], v) for p, v in defaults if len(p) > prefix_len
+            ]
+            if rel_defaults and self.dialect.name == "sqlite":
+                self.sides[side_idx].add[db_name] = (
+                    self._materialize_collection_defaults(
+                        db_name,
+                        merged_col.type,
+                        rel_defaults,
+                        is_mapping=is_mapping,
+                    )
+                )
+            else:
+                orig_col = self._leaf_cols(
+                    path, name, orig_inner, include_sentinels=False
+                )[0][1]
+                if (
+                    isinstance(merged_col.type, Array)
+                    and isinstance(orig_col.type, Array)
+                    and getattr(orig_col.type.item_type, "dc_nullable", False)
+                    != getattr(merged_col.type.item_type, "dc_nullable", False)
+                ):
+                    ref = Column(db_name)
+                    ref.type = merged_col.type
+                    self.sides[side_idx].add[db_name] = ref
+        return result
 
     def _widen_types(
         self,
@@ -791,6 +1026,7 @@ class _UnionSchemaWidener:
         )
 
         if not multi_arm and _same_type(l_inner, r_inner):
+            self._record_models(l_inner)
             merged_inner: Any = l_inner
         elif (
             not multi_arm
@@ -807,7 +1043,11 @@ class _UnionSchemaWidener:
             )
         elif (
             not multi_arm
-            and (widened_coll := self._widen_collection(path, name, l_inner, r_inner))
+            and (
+                widened_coll := self._widen_collection(
+                    path, name, l_inner, r_inner, is_opt=l_opt or r_opt
+                )
+            )
             is not _NO_WIDENED_MATCH
         ):
             merged_inner = widened_coll
@@ -839,7 +1079,7 @@ class _UnionSchemaWidener:
                     tag_name = DEFAULT_DELIMITER.join((*path, name, TYPE_TAG_FIELD))
                     tag_expr: Any = sqlalchemy.case(
                         (
-                            Column(tag_name).is_not(None),
+                            _key_present(None, (tag_name, None)),
                             literal(arm_selector(merged_inner)),
                         ),
                         else_=sqlalchemy.null(),
