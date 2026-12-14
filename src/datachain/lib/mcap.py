@@ -690,16 +690,26 @@ class McapFile(File):
             yield message
 
 
-class _McapSliceV1(DataModel):
-    """Legacy `McapSlice@v1` without `allow_full_scan` (for saved v1 datasets)."""
+class McapSlice(DataModel):
+    """A `[start, end)` log-time window of an MCAP file, in nanoseconds.
 
-    _version: ClassVar[int] = 1
-    _modelstore_base_name: ClassVar[str] = "McapSlice"
+    Attributes:
+        mcap: The MCAP file.
+        start: Window start, inclusive.
+        end: Window end, exclusive.
+        topics: Topics `messages()` returns by default; empty means all.
+        allow_full_scan: If `True`, read the whole file when the MCAP has no
+            complete summary section.
+    """
+
+    _version: ClassVar[int] = 2
+    _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     mcap: McapFile
     start: int
     end: int
     topics: list[str] = Field(default_factory=list)
+    allow_full_scan: bool = False
 
     def messages(
         self,
@@ -718,18 +728,18 @@ class _McapSliceV1(DataModel):
         )
 
 
-class McapSlice(_McapSliceV1):
-    """A `[start, end)` log-time window of an MCAP file, in nanoseconds.
+class _McapSliceV1(DataModel):
+    """Legacy `McapSlice@v1` without `allow_full_scan` (for saved v1 datasets)."""
 
-    Attributes:
-        mcap: The MCAP file.
-        start: Window start, inclusive.
-        end: Window end, exclusive.
-        topics: Topics `messages()` returns by default; empty means all.
-        allow_full_scan: If `True`, read the whole file when the MCAP has no
-            complete summary section.
-    """
+    _version: ClassVar[int] = 1
+    _modelstore_base_name: ClassVar[str] = "McapSlice"
 
-    _version: ClassVar[int] = 2
+    mcap: McapFile
+    start: int
+    end: int
+    topics: list[str] = Field(default_factory=list)
 
-    allow_full_scan: bool = False
+    messages = McapSlice.messages
+
+
+McapSlice._compat_versions = (_McapSliceV1,)

@@ -118,7 +118,10 @@ class ModelStore:
         #   `ModelStore.get("Foo", 1)` after deserialization/restore.
         # - `unique_name` (Python class `__name__`, e.g. `Foo_v1`) so callers can also
         #   resolve by the runtime class name.
-        for name in (base_name, unique_name):
+        names = (
+            (base_name,) if unique_name.startswith("_") else (base_name, unique_name)
+        )
+        for name in names:
             versions = cls.store.setdefault(name, {})
             if (
                 is_builtin
@@ -165,14 +168,10 @@ class ModelStore:
             cls.register(model)
             if version in (None, cls.get_version(model)):
                 return model
-            for base in model.__mro__[1:]:
-                if (
-                    cls.is_pydantic(base)
-                    and cls._base_name(base) == name
-                    and cls.get_version(base) == version
-                ):
-                    cls.register(base)
-                    return base
+            for compat in getattr(model, "_compat_versions", ()):
+                if cls.get_version(compat) == version:
+                    cls.register(compat)
+                    return compat
             return None
         return None
 
@@ -194,7 +193,10 @@ class ModelStore:
         base_name = cls._base_name(fr)
         unique_name = fr.__name__
 
-        for name in (base_name, unique_name):
+        names = (
+            (base_name,) if unique_name.startswith("_") else (base_name, unique_name)
+        )
+        for name in names:
             if name in cls.store and version in cls.store[name]:
                 del cls.store[name][version]
 
