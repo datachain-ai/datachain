@@ -1,6 +1,6 @@
 import io
 import struct
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Literal, overload
 
 from pydantic import Field, PrivateAttr
@@ -94,14 +94,12 @@ def _decode_errors() -> tuple[type[BaseException], ...]:
         McapError,
         struct.error,
         UnicodeDecodeError,
-        RuntimeError,
-        StopIteration,
     ]
     try:
         import zstandard
 
         errs.append(zstandard.ZstdError)
-    except ImportError:
+    except ImportError:  # pragma: no cover
         pass
     return tuple(errs)
 
@@ -167,7 +165,6 @@ def _read_summary(stream):
 
 
 def _try_get_summary(stream):
-    from mcap.exceptions import McapError
     from mcap.reader import FOOTER_SIZE, MAGIC_SIZE
 
     if not stream.seekable():
@@ -176,11 +173,8 @@ def _try_get_summary(stream):
         if stream.seek(0, io.SEEK_END) < MAGIC_SIZE + FOOTER_SIZE + MAGIC_SIZE:
             return None
         stream.seek(0, io.SEEK_SET)
-    except ValueError:
-        return None
-    try:
         return _reader(stream).get_summary()
-    except (McapError, struct.error, UnicodeDecodeError, StopIteration, ValueError):
+    except (*_decode_errors(), ValueError):
         return None
 
 
@@ -249,45 +243,42 @@ def _skip(stream, n: int) -> None:
         n -= len(chunk)
 
 
-def _iter_records(stream, *, skip_chunks: bool = False) -> Iterator[Any]:
-    """Yield data-section records up to `DataEnd`; stops at first unreadable one."""
-    from mcap.data_stream import ReadDataStream
-    from mcap.opcode import Opcode
-    from mcap.records import Channel, Chunk, Header, Message, Metadata, Schema
-    from mcap.stream_reader import breakup_chunk
+def _iter_data_records(stream) -> Iterator[Any]:
+    """Yield data-section records via `StreamReader` up to `DataEnd` or first error."""
+    from mcap.exceptions import UnsupportedCompressionError
+    from mcap.records import Chunk, DataEnd, Header
+    from mcap.stream_reader import StreamReader, breakup_chunk
 
-    parsers: dict[int, Any] = {
-        Opcode.HEADER: Header.read,
-        Opcode.SCHEMA: Schema.read,
-        Opcode.CHANNEL: Channel.read,
-        Opcode.MESSAGE: Message.read,
-        Opcode.METADATA: Metadata.read,
-    }
-    if not skip_chunks:
-        parsers[Opcode.CHUNK] = Chunk.read
-
-    rs = ReadDataStream(stream)
+    decode_errs = _decode_errors()
+    chunk_errs: tuple[type[BaseException], ...] = (*decode_errs, RuntimeError)
     try:
-        if rs.read(len(_MCAP_MAGIC)) != _MCAP_MAGIC:
-            return
         first = True
-        while (op := rs.read1()) != Opcode.DATA_END:
-            n = rs.read8()
-            if first and op != Opcode.HEADER:
+        reader = StreamReader(
+            stream, emit_chunks=True, record_size_limit=_MAX_RECORD_SIZE
+        )
+        for rec in reader.records:
+            if first:
+                if not isinstance(rec, Header):
+                    return
+                first = False
+            if isinstance(rec, DataEnd):
                 return
-            first = False
-            if n > _MAX_RECORD_SIZE:
-                return
-            if op not in parsers:
-                _skip(stream, n)
+            if isinstance(rec, Chunk):
+                if rec.compression not in ("", "zstd", "lz4"):
+                    raise UnsupportedCompressionError(rec.compression)
+                if rec.uncompressed_size > _MAX_RECORD_SIZE:
+                    return
+                try:
+                    yield from breakup_chunk(rec)
+                except UnsupportedCompressionError:
+                    raise
+                except chunk_errs:
+                    return
                 continue
-            raw = rs.read(n)
-            if len(raw) < n:
-                return
-            body = ReadDataStream(io.BytesIO(raw))
-            rec = Message.read(body, n) if op == Opcode.MESSAGE else parsers[op](body)
-            yield from breakup_chunk(rec) if isinstance(rec, Chunk) else (rec,)
-    except _decode_errors():
+            yield rec
+    except UnsupportedCompressionError:
+        raise
+    except decode_errs:
         return
 
 
@@ -295,13 +286,11 @@ def _scan(
     stream,
     schemas: dict[int, Any],
     channels: dict[int, Any],
-    *,
-    skip_chunks: bool = False,
 ) -> Iterator[Any]:
     """Scan data section, populating `schemas`/`channels` and validating references."""
     from mcap.records import Channel, Header, Message, Metadata, Schema
 
-    for rec in _iter_records(stream, skip_chunks=skip_chunks):
+    for rec in _iter_data_records(stream):
         if isinstance(rec, Schema):
             schemas[rec.id] = rec
         elif isinstance(rec, Channel):
@@ -340,26 +329,52 @@ def _scan_summary(stream, topics: list[str] | None) -> McapSummary | None:
 
 
 def _scan_metadata(stream, name: str | None) -> list[McapMetadata]:
-    from mcap.records import Metadata
+    """Scan data-section `Metadata` records while skipping chunk payloads."""
+    from mcap.data_stream import ReadDataStream
+    from mcap.opcode import Opcode
+    from mcap.records import Header, Metadata
 
-    return [
-        McapMetadata(name=rec.name, metadata=dict(rec.metadata))
-        for rec in _scan(stream, {}, {}, skip_chunks=True)
-        if isinstance(rec, Metadata) and (name is None or rec.name == name)
-    ]
+    out: list[McapMetadata] = []
+    rs = ReadDataStream(stream)
+    try:
+        if rs.read(len(_MCAP_MAGIC)) != _MCAP_MAGIC:
+            return out
+        first = True
+        while (op := rs.read1()) != Opcode.DATA_END:
+            n = rs.read8()
+            if (first and op != Opcode.HEADER) or n > _MAX_RECORD_SIZE:
+                return out
+            first = False
+            if op not in (Opcode.HEADER, Opcode.METADATA):
+                _skip(stream, n)
+                continue
+            raw = rs.read(n)
+            if len(raw) < n:
+                return out
+            body = ReadDataStream(io.BytesIO(raw))
+            if op == Opcode.HEADER:
+                Header.read(body)
+            else:
+                rec = Metadata.read(body)
+                if name is None or rec.name == name:
+                    out.append(McapMetadata(name=rec.name, metadata=dict(rec.metadata)))
+    except _decode_errors():
+        return out
+    return out
 
 
 def _read_indexed_metadata(
     stream, summary, name: str | None
 ) -> tuple[list[McapMetadata] | None, bool]:
     """Read metadata via footer `MetadataIndex`; returns `(records, complete)`."""
+    from mcap.data_stream import ReadDataStream
+    from mcap.opcode import Opcode
     from mcap.records import Metadata
-    from mcap.stream_reader import StreamReader
 
     indexes = summary.metadata_indexes
-    if any(i.offset < 0 or i.length < 9 for i in indexes) or (
-        len({i.offset for i in indexes}) != len(indexes)
-    ):
+    if any(
+        i.offset < 0 or i.length < 9 or i.length > _MAX_RECORD_SIZE for i in indexes
+    ) or (len({i.offset for i in indexes}) != len(indexes)):
         return None, False
 
     st = summary.statistics
@@ -371,17 +386,16 @@ def _read_indexed_metadata(
             continue
         try:
             stream.seek(idx.offset, io.SEEK_SET)
-            rec = next(
-                StreamReader(
-                    stream,
-                    skip_magic=True,
-                    emit_chunks=True,
-                    record_size_limit=idx.length,
-                ).records
-            )
+            raw = stream.read(idx.length)
+            if len(raw) != idx.length or raw[0] != Opcode.METADATA:
+                return None, False
+            (body_len,) = struct.unpack_from("<Q", raw, 1)
+            if 9 + body_len != idx.length:
+                return None, False
+            rec = Metadata.read(ReadDataStream(io.BytesIO(raw[9:])))
         except decode_errs:
             return None, False
-        if not isinstance(rec, Metadata) or rec.name != idx.name:
+        if rec.name != idx.name:
             return None, False
         records.append(McapMetadata(name=rec.name, metadata=dict(rec.metadata)))
     return records, complete
@@ -538,11 +552,9 @@ class McapFile(File):
         raise FileError("MCAP file has no complete summary", self.source, self.path)
 
     def _try_read_summary(self):
-        from mcap.exceptions import McapError
-
         try:
             return self._read_summary()
-        except (McapError, struct.error, UnicodeDecodeError, StopIteration):
+        except _decode_errors():
             return None
 
     def _read_summary(self):
@@ -593,6 +605,13 @@ class McapFile(File):
         with self._open_read(block_size=None, cache=True) as f:
             return _scan_metadata(f, name)
 
+    def _is_local_or_cached(self) -> bool:
+        return not self.location and (
+            not self.source
+            or self.source.startswith("file://")
+            or (self._catalog is not None and self.get_local_path() is not None)
+        )
+
     def messages(
         self,
         topics: str | Sequence[str] | None = None,
@@ -617,11 +636,16 @@ class McapFile(File):
             seek_ok = False
             if allow_full_scan:
                 s = _try_get_summary(f)
-                use_scan = (
-                    s is None
-                    or not s.chunk_indexes
-                    or _summary_from_footer(s, None) is None
+                st = s.statistics if s is not None else None
+                chunk_indexes_ok = (
+                    s is not None
+                    and st is not None
+                    and st.chunk_count > 0
+                    and len(s.chunk_indexes) == st.chunk_count
+                    and len({ci.chunk_start_offset for ci in s.chunk_indexes})
+                    == st.chunk_count
                 )
+                use_scan = not chunk_indexes_ok or _summary_from_footer(s, None) is None
                 if f.seekable():
                     try:
                         f.seek(0, io.SEEK_SET)
@@ -630,27 +654,13 @@ class McapFile(File):
                         pass
 
             if use_scan:
-                can_rewind = seek_ok and (
-                    not self.location
-                    and (
-                        not self.source
-                        or self.source.startswith("file://")
-                        or (
-                            self._catalog is not None
-                            and self._catalog.get_client(self.source).cache.get_path(
-                                self
-                            )
-                            is not None
-                        )
-                    )
-                )
                 rows: Any = _scan_messages(
                     f,
                     names,
                     start,
                     end,
                     decoder_factories,
-                    can_rewind=can_rewind,
+                    can_rewind=seek_ok and self._is_local_or_cached(),
                 )
             else:
                 reader = _reader(f, decoder_factories)
@@ -661,38 +671,35 @@ class McapFile(File):
                     else ((*row, None) for row in reader.iter_messages(**args))
                 )
 
-            for schema, channel, msg, decoded in rows:
-                message = McapMessage(
-                    topic=channel.topic,
-                    log_time=msg.log_time,
-                    publish_time=msg.publish_time,
-                    data=msg.data,
-                    message_encoding=channel.message_encoding,
-                    **_schema_fields(schema),
-                )
-                message._decoded = decoded
-                yield message
+            yield from self._yield_messages(rows)
+
+    @staticmethod
+    def _yield_messages(
+        rows: Iterable[tuple[Any, Any, Any, Any]],
+    ) -> Iterator[McapMessage]:
+        for schema, channel, msg, decoded in rows:
+            message = McapMessage(
+                topic=channel.topic,
+                log_time=msg.log_time,
+                publish_time=msg.publish_time,
+                data=msg.data,
+                message_encoding=channel.message_encoding,
+                **_schema_fields(schema),
+            )
+            message._decoded = decoded
+            yield message
 
 
-class McapSlice(DataModel):
-    """A `[start, end)` log-time window of an MCAP file, in nanoseconds.
+class _McapSliceV1(DataModel):
+    """Legacy `McapSlice@v1` without `allow_full_scan` (for saved v1 datasets)."""
 
-    Attributes:
-        mcap: The MCAP file.
-        start: Window start, inclusive.
-        end: Window end, exclusive.
-        topics: Topics `messages()` returns by default; empty means all.
-        allow_full_scan: If `True`, read the whole file when the MCAP has no
-            complete summary section.
-    """
-
-    _version: ClassVar[int] = 2
+    _version: ClassVar[int] = 1
+    _modelstore_base_name: ClassVar[str] = "McapSlice"
 
     mcap: McapFile
     start: int
     end: int
     topics: list[str] = Field(default_factory=list)
-    allow_full_scan: bool = False
 
     def messages(
         self,
@@ -707,5 +714,22 @@ class McapSlice(DataModel):
             self.start,
             self.end,
             decoder_factories,
-            allow_full_scan=self.allow_full_scan,
+            allow_full_scan=getattr(self, "allow_full_scan", False),
         )
+
+
+class McapSlice(_McapSliceV1):
+    """A `[start, end)` log-time window of an MCAP file, in nanoseconds.
+
+    Attributes:
+        mcap: The MCAP file.
+        start: Window start, inclusive.
+        end: Window end, exclusive.
+        topics: Topics `messages()` returns by default; empty means all.
+        allow_full_scan: If `True`, read the whole file when the MCAP has no
+            complete summary section.
+    """
+
+    _version: ClassVar[int] = 2
+
+    allow_full_scan: bool = False

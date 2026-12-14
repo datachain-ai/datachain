@@ -277,7 +277,7 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Files need a complete summary section. Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+By default, files need a complete summary section; pass `allow_full_scan=True` to read files without one (or truncated/unfinalized files) by scanning from the start, and pass `settings={"cache": True}` with `duration=` on remote files to avoid re-downloading per window. Native MCAP metadata records are available via `mcap.metadata(name=...)` (also supporting `allow_full_scan=True`). Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` (adding `allow_full_scan=True` if the file has no complete summary) on the rows of `dc.read_mcap(path)`.
 
 ## LeRobot Datasets
 

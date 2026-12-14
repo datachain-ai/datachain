@@ -155,7 +155,7 @@ def _track_bytes_read(mocker, test_session, mcap: McapFile):
     return spy, totals
 
 
-def test_l1_summary_and_native_metadata_zero_chunk_reads(tmp_dir, test_session, mocker):
+def test_summary_and_metadata_avoid_reading_chunks(tmp_dir, test_session, mocker):
     meta_records = [
         ("episode", {"seq": "0", "task": "pick"}),
         ("episode", {"seq": "1", "task": "place"}),
@@ -197,7 +197,7 @@ def test_l1_summary_and_native_metadata_zero_chunk_reads(tmp_dir, test_session, 
         ("garbage", b"not an mcap file" * 10),
     ],
 )
-def test_l2_missing_or_corrupt_summary_fallback(tmp_dir, test_session, case, raw):
+def test_missing_or_corrupt_summary_behavior(tmp_dir, test_session, case, raw):
     mcap = make_mcap_file(tmp_dir, test_session, f"{case}.mcap", raw)
     with pytest.raises(FileError, match="no complete summary"):
         mcap.summary()
@@ -208,7 +208,7 @@ def test_l2_missing_or_corrupt_summary_fallback(tmp_dir, test_session, case, raw
         assert mcap.summary(allow_missing=True, allow_full_scan=True) is None
 
 
-def test_l2_no_summary_does_not_read_message_payload(tmp_dir, test_session, mocker):
+def test_missing_summary_does_not_read_message_payload(tmp_dir, test_session, mocker):
     raw = build_mcap(
         **NO_SUMMARY_OPTS,
         metadata=[("episode", {"seq": "0"})],
@@ -233,7 +233,7 @@ def test_l2_no_summary_does_not_read_message_payload(tmp_dir, test_session, mock
         {"use_chunking": False, "use_statistics": False},
     ],
 )
-def test_l3_full_scan_matches_l1_summary(tmp_dir, test_session, writer_options):
+def test_full_scan_matches_footer_summary(tmp_dir, test_session, writer_options):
     ref = make_mcap_file(
         tmp_dir, test_session, "ref.mcap", build_mcap(add_empty_channel=True)
     )
@@ -248,7 +248,7 @@ def test_l3_full_scan_matches_l1_summary(tmp_dir, test_session, writer_options):
     assert nosum.summary([], allow_full_scan=True) == ref.summary([])
 
 
-def test_l3_full_scan_unfinalized_and_truncated(tmp_dir, test_session):
+def test_full_scan_unfinalized_and_truncated(tmp_dir, test_session):
     unfinalized = build_mcap(finish=False, chunk_size=64)
     for name, raw in [
         ("unfinalized.mcap", unfinalized),
@@ -263,7 +263,7 @@ def test_l3_full_scan_unfinalized_and_truncated(tmp_dir, test_session):
         assert {t.topic for t in s.topics} == {"/a", "/b"}
 
 
-def test_l3_metadata_full_scan_for_unfinalized_and_unindexed(tmp_dir, test_session):
+def test_metadata_full_scan_for_unfinalized_and_unindexed(tmp_dir, test_session):
     meta_records = [("episode", {"seq": "0"}), ("robot", {"model": "so101"})]
     expected = [McapMetadata(name=n, metadata=d) for n, d in meta_records]
     for name, raw in [
@@ -314,7 +314,7 @@ def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
     assert sum(len(list(s.messages())) for s in slices) == 9
 
 
-def test_empty_channel_message_counts_falls_back_to_l3(tmp_dir, test_session):
+def test_empty_channel_message_counts_falls_back_to_full_scan(tmp_dir, test_session):
     schema = _pack(Schema(id=1, name="A", encoding="jsonschema", data=b"{}"))
     ch = _ch(1, "/a", schema_id=1, enc="json")
     data = (
@@ -368,7 +368,9 @@ def test_fallback_slices_readable_after_save(tmp_dir, test_session, case, option
     assert b_msgs and all(m.topic == "/b" for m in b_msgs)
 
 
-def test_non_seekable_stream_skips_l1_l2_and_supports_l3(tmp_dir, test_session, mocker):
+def test_non_seekable_stream_skips_footer_and_supports_full_scan(
+    tmp_dir, test_session, mocker
+):
     raw = build_mcap(
         metadata=[("episode", {"seq": "0"})],
         payload_size=4096,
@@ -399,6 +401,19 @@ def test_non_seekable_stream_skips_l1_l2_and_supports_l3(tmp_dir, test_session, 
     assert mcap.metadata(allow_full_scan=True) == [
         McapMetadata(name="episode", metadata={"seq": "0"})
     ]
+    assert len(list(mcap.messages(allow_full_scan=True))) == 9
+
+    class _SeekRaisesValueError(io.BytesIO):
+        def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+            raise ValueError("cannot seek on non-range HTTP stream")
+
+    mocker.patch.object(
+        mcap, "_open_read", side_effect=lambda *a, **kw: _SeekRaisesValueError(raw)
+    )
+    assert len(list(mcap.messages(allow_full_scan=True))) == 9
+    assert mcap.metadata(allow_full_scan=True) == [
+        McapMetadata(name="episode", metadata={"seq": "0"})
+    ]
 
 
 def test_transport_value_error_propagates(tmp_dir, test_session, mocker):
@@ -418,7 +433,10 @@ def test_transport_value_error_propagates(tmp_dir, test_session, mocker):
         mcap.summary(allow_full_scan=True)
 
 
-def test_l3_data_section_invariants(tmp_dir, test_session):
+def test_full_scan_data_section_invariants(tmp_dir, test_session, monkeypatch):
+    from mcap import stream_reader
+    from mcap.exceptions import UnsupportedCompressionError
+
     base = MCAP_MAGIC + _hdr() + _ch(1, "/a") + _msg()
     bad_utf8_ch = _pack_raw(
         Opcode.CHANNEL, struct.pack("<HHI", 2, 0, 2) + b"\xff\xfe" + b"\x00" * 8
@@ -446,10 +464,24 @@ def test_l3_data_section_invariants(tmp_dir, test_session):
         + _ch(1, "/a")
         + _msg(data=b"x")
     )
+    unknown_schema = base + _ch(2, "/b", schema_id=99) + _msg(cid=2, t=T0 + SEC, seq=1)
+    huge_chunk = _pack(
+        Chunk(
+            message_start_time=T0,
+            message_end_time=T0,
+            uncompressed_size=2**40,
+            uncompressed_crc=0,
+            compression="zstd",
+            data=b"x",
+        )
+    )
     cases = [
+        ("clean_eof", base, [("/a", 1)]),
         ("bad_utf8_ch", base + bad_utf8_ch, [("/a", 1)]),
         ("bad_zstd", base + bad_zstd, [("/a", 1)]),
+        ("huge_chunk", base + huge_chunk, [("/a", 1)]),
         ("unknown_ch", base + _msg(cid=99, t=T0 + 10_000 * SEC, seq=1), [("/a", 1)]),
+        ("unknown_schema", unknown_schema, [("/a", 1), ("/b", 0)]),
         ("data_end", data_end + _ch(1, "/hijacked"), [("/real", 1)]),
         ("oversized", base + struct.pack("<BQ", 0x7F, 2**63 - 1), [("/a", 1)]),
         ("no_hdr", no_hdr, None),
@@ -465,36 +497,155 @@ def test_l3_data_section_invariants(tmp_dir, test_session):
             if case == "oversized":
                 assert [m.data for m in mcap.messages(allow_full_scan=True)] == [b"ok"]
 
+    unknown_codec_chunk = _pack(
+        Chunk(
+            message_start_time=T0,
+            message_end_time=T0,
+            uncompressed_size=16,
+            uncompressed_crc=0,
+            compression="unknown_codec",
+            data=b"0" * 16,
+        )
+    )
+    bad_codec = make_mcap_file(
+        tmp_dir, test_session, "unknown_codec.mcap", base + unknown_codec_chunk
+    )
+    with pytest.raises(UnsupportedCompressionError):
+        bad_codec.summary(allow_full_scan=True)
+    with pytest.raises(UnsupportedCompressionError):
+        list(bad_codec.messages(allow_full_scan=True))
 
-def test_l3_metadata_preserves_prefix_before_bad_utf8(tmp_dir, test_session):
+    zstd_chunk = make_mcap_file(
+        tmp_dir, test_session, "zstd_missing_dep.mcap", base + bad_zstd
+    )
+    monkeypatch.setattr(stream_reader, "zstandard", None)
+    with pytest.raises(UnsupportedCompressionError):
+        zstd_chunk.summary(allow_full_scan=True)
+    with pytest.raises(UnsupportedCompressionError):
+        list(zstd_chunk.messages(allow_full_scan=True))
+
+
+def test_storage_runtime_error_propagates(tmp_dir, test_session, mocker):
+    # Uninitialized McapFile (no catalog) must raise RuntimeError, not FileError
+    uninit = McapFile(source="", path="x.mcap")
+    with pytest.raises(RuntimeError, match="catalog is not set"):
+        uninit.summary()
+
+    # Storage RuntimeError mid-stream (e.g. FileSlice unexpected EOF) must propagate
+    raw = MCAP_MAGIC + _hdr() + _ch(1, "/a") + _msg()
+    mcap = make_mcap_file(tmp_dir, test_session, "storage_err.mcap", raw)
+
+    class _ExplodingAfterPrefix(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            if self.tell() >= len(raw):
+                raise RuntimeError("unexpected end of data")
+            return super().read(size)
+
+    mocker.patch.object(
+        mcap,
+        "_open_read",
+        side_effect=lambda *a, **kw: _ExplodingAfterPrefix(raw),
+    )
+    with pytest.raises(RuntimeError, match="unexpected end of data"):
+        mcap.summary(allow_full_scan=True)
+    with pytest.raises(RuntimeError, match="unexpected end of data"):
+        list(mcap.messages(allow_full_scan=True))
+
+
+def test_metadata_full_scan_preserves_prefix_before_bad_utf8(
+    tmp_dir, test_session, mocker
+):
     bad_meta = _pack_raw(
         Opcode.METADATA, struct.pack("<I", 2) + b"\xff\xfe" + struct.pack("<I", 0)
     )
-    raw = (
-        MCAP_MAGIC
-        + _hdr()
-        + _pack(Metadata(name="episode", metadata={"seq": "0"}))
-        + bad_meta
-    )
+    ep = _pack(Metadata(name="episode", metadata={"seq": "0"}))
+    raw = MCAP_MAGIC + _hdr() + ep + bad_meta
     mcap = make_mcap_file(tmp_dir, test_session, "bad_meta_utf8.mcap", raw)
     assert mcap.metadata(allow_full_scan=True) == [
         McapMetadata(name="episode", metadata={"seq": "0"})
     ]
 
+    garbage = make_mcap_file(tmp_dir, test_session, "garbage_meta.mcap", b"not mcap")
+    assert garbage.metadata(allow_full_scan=True) == []
 
-@pytest.mark.parametrize("mode", ["wrong_name", "duplicate_offset", "partial_no_stats"])
+    # Truncated metadata body, zero-length unknown record, and truncated skipped record
+    trunc_meta = make_mcap_file(
+        tmp_dir,
+        test_session,
+        "trunc_meta.mcap",
+        MCAP_MAGIC + _hdr() + _pack_raw(0x7F, b"") + ep + ep[:-3],
+    )
+    assert trunc_meta.metadata(allow_full_scan=True) == [
+        McapMetadata(name="episode", metadata={"seq": "0"})
+    ]
+
+    class _NonSeekable(io.BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+    trunc_skip = MCAP_MAGIC + _hdr() + ep + struct.pack("<BQ", 0x7F, 100) + b"short"
+    mcap_skip = make_mcap_file(tmp_dir, test_session, "trunc_skip.mcap", trunc_skip)
+    mocker.patch.object(
+        mcap_skip, "_open_read", side_effect=lambda *a, **kw: _NonSeekable(trunc_skip)
+    )
+    assert mcap_skip.metadata(allow_full_scan=True) == [
+        McapMetadata(name="episode", metadata={"seq": "0"})
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "wrong_name",
+        "duplicate_offset",
+        "partial_no_stats",
+        "corrupt_target",
+        "escaped_unknown_opcode",
+        "bad_body_len",
+    ],
+)
 def test_corrupt_or_incomplete_metadata_index_falls_back(tmp_dir, test_session, mode):
     hdr = _hdr()
+    unk = _pack_raw(0x7F, b"pad")
     m1 = _pack(Metadata(name="episode", metadata={"seq": "0"}))
     m2 = _pack(Metadata(name="robot", metadata={"model": "so101"}))
-    m1_off = len(MCAP_MAGIC) + len(hdr)
+    unk_off = len(MCAP_MAGIC) + len(hdr)
+    m1_off = unk_off + len(unk)
     m2_off = m1_off + len(m1)
-    data = MCAP_MAGIC + hdr + m1 + m2 + _pack(DataEnd(data_section_crc=0))
+    data = MCAP_MAGIC + hdr + unk + m1 + m2 + _pack(DataEnd(data_section_crc=0))
     idx1 = _pack(MetadataIndex(offset=m1_off, length=len(m1), name="episode"))
     if mode == "wrong_name":
         idx_bad1 = _pack(MetadataIndex(offset=m2_off, length=len(m2), name="episode"))
         idx_bad2 = _pack(MetadataIndex(offset=m1_off, length=len(m1), name="robot"))
         summary = _stats(metadata_count=2) + idx_bad1 + idx_bad2
+    elif mode == "corrupt_target":
+        bad_meta = _pack_raw(
+            Opcode.METADATA, struct.pack("<I", 2) + b"\xff\xfe" + struct.pack("<I", 0)
+        )
+        bad_off = m2_off + len(m2)
+        data = (
+            MCAP_MAGIC
+            + hdr
+            + unk
+            + m1
+            + m2
+            + bad_meta
+            + _pack(DataEnd(data_section_crc=0))
+        )
+        idx_corrupt = _pack(
+            MetadataIndex(offset=bad_off, length=len(bad_meta), name="episode")
+        )
+        summary = _stats(metadata_count=1) + idx_corrupt
+    elif mode == "escaped_unknown_opcode":
+        idx_escape = _pack(
+            MetadataIndex(offset=unk_off, length=len(unk), name="episode")
+        )
+        summary = _stats(metadata_count=1) + idx_escape
+    elif mode == "bad_body_len":
+        idx_bad_len = _pack(
+            MetadataIndex(offset=m1_off, length=len(m1) + 1, name="episode")
+        )
+        summary = _stats(metadata_count=1) + idx_bad_len
     else:
         summary = (
             (_stats(metadata_count=2) + idx1 + idx1)
@@ -512,7 +663,66 @@ def test_corrupt_or_incomplete_metadata_index_falls_back(tmp_dir, test_session, 
     ]
 
 
-def test_deterministic_topic_order_l1_vs_l3(tmp_dir, test_session):
+def test_partial_chunk_index_falls_back_to_full_scan(tmp_dir, test_session):
+    from mcap.records import ChunkIndex
+
+    hdr = _hdr()
+    ch = _ch(1, "/a")
+    c1_body = ch + _msg(1, T0, b"first", seq=0)
+    c2_body = _msg(1, T0 + SEC, b"second", seq=1)
+    c1 = _pack(
+        Chunk(
+            message_start_time=T0,
+            message_end_time=T0,
+            uncompressed_size=len(c1_body),
+            uncompressed_crc=0,
+            compression="",
+            data=c1_body,
+        )
+    )
+    c2 = _pack(
+        Chunk(
+            message_start_time=T0 + SEC,
+            message_end_time=T0 + SEC,
+            uncompressed_size=len(c2_body),
+            uncompressed_crc=0,
+            compression="",
+            data=c2_body,
+        )
+    )
+    c1_off = len(MCAP_MAGIC) + len(hdr)
+    data = MCAP_MAGIC + hdr + c1 + c2 + _pack(DataEnd(data_section_crc=0))
+    # Only index chunk 1 even though statistics reports chunk_count=2
+    ci1 = _pack(
+        ChunkIndex(
+            message_start_time=T0,
+            message_end_time=T0,
+            chunk_start_offset=c1_off,
+            chunk_length=len(c1),
+            message_index_offsets={},
+            message_index_length=0,
+            compression="",
+            compressed_size=len(c1_body),
+            uncompressed_size=len(c1_body),
+        )
+    )
+    stats = _stats(
+        message_count=2,
+        channel_count=1,
+        chunk_count=2,
+        message_start_time=T0,
+        message_end_time=T0 + SEC,
+        channel_message_counts={1: 2},
+    )
+    raw = _with_footer(data, ch + stats + ci1)
+    mcap = make_mcap_file(tmp_dir, test_session, "partial_chunks.mcap", raw)
+    assert [m.data for m in mcap.messages(allow_full_scan=True)] == [
+        b"first",
+        b"second",
+    ]
+
+
+def test_deterministic_topic_order_footer_vs_full_scan(tmp_dir, test_session):
     ch1, ch2 = _ch(1, "/first"), _ch(2, "/second")
     data = (
         MCAP_MAGIC
@@ -600,16 +810,31 @@ def test_scan_messages_lazy_decode_and_bounded_streaming(
 
     decoded_calls: list[bytes] = []
 
+    class _NullDecoder:
+        def decoder_for(self, message_encoding, schema):
+            return None
+
     class _SpyDecoder:
         def decoder_for(self, message_encoding, schema):
             return lambda data: decoded_calls.append(data) or data.upper()
 
     raw_ordered = build_mcap(**NO_SUMMARY_OPTS, payload_size=32)
     mcap_ordered = make_mcap_file(tmp_dir, test_session, "ordered.mcap", raw_ordered)
-    it = mcap_ordered.messages(decoder_factories=[_SpyDecoder()], allow_full_scan=True)
+    it = mcap_ordered.messages(
+        decoder_factories=[_NullDecoder(), _SpyDecoder()], allow_full_scan=True
+    )
     first = next(it)
     assert len(decoded_calls) == 1 and first.decoded == first.data.upper()
     assert len(list(it)) == 8 and len(decoded_calls) == 9
+
+    from mcap.exceptions import DecoderNotFoundError
+
+    with pytest.raises(DecoderNotFoundError):
+        next(
+            mcap_ordered.messages(
+                decoder_factories=[_NullDecoder()], allow_full_scan=True
+            )
+        )
 
     decoded_calls.clear()
     monkeypatch.setattr(mcap_mod, "_MAX_SCAN_BUFFER_BYTES", 64)
@@ -631,49 +856,40 @@ def test_scan_messages_lazy_decode_and_bounded_streaming(
 def test_mcap_slice_v2_reads_saved_v1_schema_without_allow_full_scan(
     tmp_dir, test_session
 ):
-    from pydantic import Field, create_model
-
-    from datachain.lib.data_model import DataModel
+    from datachain.lib.mcap import _McapSliceV1
     from datachain.lib.model_store import ModelStore
     from datachain.lib.signal_schema import SignalSchema
 
     assert ModelStore.get_name(McapSlice) == "McapSlice@v2"
-    legacy_slice = create_model(
-        "McapSlice",
-        __base__=DataModel,
-        __module__="datachain.lib.mcap",
-        mcap=(McapFile, ...),
-        start=(int, ...),
-        end=(int, ...),
-        topics=(list[str], Field(default_factory=list)),
-    )
+    assert ModelStore.get_name(_McapSliceV1) == "McapSlice@v1"
 
-    def _drop_v1():
-        ModelStore.store.get("McapSlice", {}).pop(1, None)
-        ModelStore.store.pop("McapSlice_v1", None)
+    saved_schema = SignalSchema({"clip": _McapSliceV1}).serialize()
+    assert saved_schema["clip"] == "McapSlice@v1"
+    v1_fields = saved_schema["_custom_types"]["McapSlice@v1"]["fields"]
+    assert "allow_full_scan" not in v1_fields
 
+    mcap = make_mcap_file(tmp_dir, test_session, "v1.mcap", build_mcap())
+    clip = _McapSliceV1(mcap=mcap, start=T0, end=T0 + SEC, topics=["/a"])
+    dc.read_values(clip=[clip], session=test_session).save("legacy_mcap_slice")
+
+    # Simulate a fresh process where ModelStore has not registered McapSlice@v1 yet
+    ModelStore.store.get("McapSlice", {}).pop(1, None)
+    ModelStore.store.pop("_McapSliceV1", None)
     try:
-        saved_schema = SignalSchema({"clip": legacy_slice}).serialize()
-        assert saved_schema["clip"] == "McapSlice@v1"
-        v1_fields = saved_schema["_custom_types"]["McapSlice@v1"]["fields"]
-        assert "allow_full_scan" not in v1_fields
-
-        mcap = make_mcap_file(tmp_dir, test_session, "v1.mcap", build_mcap())
-        clip = legacy_slice(mcap=mcap, start=T0, end=T0 + SEC, topics=["/a"])
-        dc.read_values(clip=[clip], session=test_session).save("legacy_mcap_slice")
-
-        _drop_v1()
-        ModelStore.register(McapSlice)
-        assert ModelStore.get("McapSlice", 1, module="datachain.lib.mcap") is None
         restored = SignalSchema.deserialize(saved_schema).values["clip"]
+        assert restored is _McapSliceV1
         assert list(restored.model_fields) == ["mcap", "start", "end", "topics"]
 
-        _drop_v1()
+        ModelStore.store.get("McapSlice", {}).pop(1, None)
+        ModelStore.store.pop("_McapSliceV1", None)
         (loaded,) = dc.read_dataset(
             "legacy_mcap_slice", session=test_session
         ).to_values("clip")
+        assert isinstance(loaded, _McapSliceV1)
         assert type(loaded.mcap) is McapFile
         assert (loaded.start, loaded.end, loaded.topics) == (T0, T0 + SEC, ["/a"])
+        msgs = list(loaded.messages())
+        assert len(msgs) == 1 and msgs[0].topic == "/a" and msgs[0].log_time == T0
     finally:
-        _drop_v1()
+        ModelStore.register(_McapSliceV1)
         ModelStore.register(McapSlice)

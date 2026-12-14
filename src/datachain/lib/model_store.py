@@ -163,7 +163,17 @@ class ModelStore:
                     raise
                 return None
             cls.register(model)
-            return model if version in (None, cls.get_version(model)) else None
+            if version in (None, cls.get_version(model)):
+                return model
+            for base in model.__mro__[1:]:
+                if (
+                    cls.is_pydantic(base)
+                    and cls._base_name(base) == name
+                    and cls.get_version(base) == version
+                ):
+                    cls.register(base)
+                    return base
+            return None
         return None
 
     @classmethod
