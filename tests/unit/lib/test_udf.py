@@ -984,8 +984,10 @@ def test_local_ensure_cached_is_evicted_when_cache_disabled(test_session, tmp_pa
         for prev in seen:
             assert not prev._catalog.cache.contains(prev)
         seen.append(file)
+        assert file.get_local_path() is None
         file.ensure_cached()
         assert file._catalog.cache.contains(file)
+        assert file.get_local_path() is not None
         return file.path
 
     res = (
@@ -995,6 +997,56 @@ def test_local_ensure_cached_is_evicted_when_cache_disabled(test_session, tmp_pa
         .to_values("p")
     )
     assert sorted(res) == sorted(f.path for f in files)
+
+
+def test_local_file_with_prefetch_keeps_get_local_path_none_and_checks_changes(
+    test_session, tmp_path
+):
+    path = tmp_path / "item.txt"
+    path.write_text("v1")
+    chain = dc.read_storage(tmp_path.as_uri(), session=test_session).persist()
+
+    def inspect_unchanged(file: File) -> tuple[str | None, str, str]:
+        return file.get_local_path(), file.get_fs_path(), file.read_text()
+
+    rows = (
+        chain.settings(cache=False, prefetch=2)
+        .map(inspect_unchanged, output={"local": str | None, "fs": str, "text": str})
+        .to_list("local", "fs", "text")
+    )
+    assert rows == [(None, str(path), "v1")]
+
+    # Modifying the local file after listing still raises FileChangedError in UDFs
+    # (both direct reads and ensure_cached()) when prefetch>0 and cache=False.
+    st = path.stat()
+    path.write_text("v2-changed")
+    os.utime(path, (st.st_atime, st.st_mtime + 2))
+
+    with pytest.raises((FileChangedError, UdfRunError)) as excinfo:
+        (
+            chain.settings(cache=False, prefetch=2)
+            .map(text=lambda file: file.read_text(), output=str)
+            .to_values("text")
+        )
+    err = excinfo.value
+    assert isinstance(err, FileChangedError) or isinstance(
+        err.__cause__, FileChangedError
+    )
+
+    def ensure_and_read(file: File) -> str:
+        file.ensure_cached()
+        return file.get_local_path() or ""
+
+    with pytest.raises((FileChangedError, UdfRunError)) as excinfo:
+        (
+            chain.settings(cache=False, prefetch=2)
+            .map(p=ensure_and_read, output=str)
+            .to_values("p")
+        )
+    err = excinfo.value
+    assert isinstance(err, FileChangedError) or isinstance(
+        err.__cause__, FileChangedError
+    )
 
 
 def test_local_generator_skips_prefetch_without_custom_override(

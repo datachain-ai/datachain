@@ -108,6 +108,10 @@ def test_put_in_cache_stale_local_etag_reports_raw_value_and_mtime(tmp_path, cat
     message = str(err)
     assert rel_path in message
     assert "changed in storage since it was recorded" in message
+    assert "update=True" in message
+    assert "original dc.read_storage" in message
+    # source is the storage root, not necessarily the URI that created the listing
+    assert f"read_storage('{client.uri}'" not in message
     # raw etag matches what dc.show() prints; local files also include mtime
     assert stale_etag in message
     assert "mtime " in message
@@ -118,6 +122,8 @@ def test_file_changed_error_export_and_pickle():
     err = FileChangedError("file:///tmp", "logs/a.jsonl", "etag changed")
     assert isinstance(err, FileError)
     assert isinstance(err, FileNotFoundError)
+    assert "update=True" in str(err)
+    assert "original dc.read_storage" in str(err)
     restored = pickle.loads(pickle.dumps(err))  # noqa: S301
     assert isinstance(restored, FileChangedError)
     assert restored.source == "file:///tmp"

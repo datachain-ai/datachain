@@ -140,7 +140,11 @@ class FileChangedError(FileError, FileNotFoundError):
 
     def __init__(self, source: str, path: str, change: str):
         self.change = change
-        msg = f"{source}/{path} changed in storage since it was recorded ({change})."
+        msg = (
+            f"{source}/{path} changed in storage since it was recorded ({change}). "
+            "Re-run the original dc.read_storage(...) call "
+            "with update=True to refresh the listing."
+        )
         self.message = msg
         self.source = source
         self.path = path
