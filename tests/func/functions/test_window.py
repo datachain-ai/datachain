@@ -207,6 +207,10 @@ def test_window_validation_errors(test_session):
     ):
         with pytest.raises(DataChainParamsError, match=match):
             func.window(**kw)
+    with pytest.raises(TypeError, match="takes from 0 to 3 positional arguments"):
+        func.window("a", "b", False, (-1, 0))  # type: ignore[misc]
+    with pytest.raises(TypeError, match="takes from 0 to 3 positional arguments"):
+        func.window("a", "b", False, None, (-1, 0))  # type: ignore[misc]
 
     for bad in (-1, 1.5, True, "1"):
         with pytest.raises(DataChainParamsError, match="non-negative integer"):

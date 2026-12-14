@@ -96,6 +96,7 @@ def window(
     partition_by: WindowColT | Sequence[WindowColT] | None = None,
     order_by: WindowColT | Sequence[WindowColT] | None = None,
     desc: bool = False,
+    *,
     rows: FrameBoundsT | None = None,
     range_: FrameBoundsT | None = None,
 ) -> Window:

@@ -103,8 +103,6 @@ def setup():
         aggregate.arg_min,
         aggregate.stddev_samp,
         aggregate.stddev_pop,
-        aggregate.pass_at_k,
-        aggregate.pass_hat_k,
     ):
         compiles(agg_cls, "sqlite")(compile_dc_aggregate)
 
@@ -370,92 +368,6 @@ class SqliteStddevPop(_SqliteStddev):
     _ddof = 0
 
 
-def _as_integral_count(val: Any) -> int | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    if isinstance(val, float):
-        return int(val) if math.isfinite(val) and val.is_integer() else None
-    return val
-
-
-def _stirling_log_comb_ratio(n_i: int, m_i: int, k_i: int, d_i: int) -> float:
-    """Cancellation-free Stirling log-ratio for ``min(k_i, n_i - m_i) > 10_000``."""
-    nk, r_i = n_i - k_i, m_i - k_i
-    log_mn = math.log1p(-d_i / n_i) if d_i <= m_i else math.log(m_i / n_i)
-    log_nkn = math.log1p(-k_i / n_i) if k_i <= nk else math.log(nk / n_i)
-    if r_i <= 10_000:
-        return min(
-            0.0,
-            math.fsum(
-                (
-                    (m_i + 0.5) * log_mn,
-                    (nk + 0.5) * log_nkn,
-                    (r_i + 0.5) * math.log(n_i) - r_i + 0.5 * math.log(2.0 * math.pi),
-                    -math.lgamma(r_i + 1),
-                    1 / (12 * m_i) + 1 / (12 * nk) - 1 / (12 * n_i),
-                )
-            ),
-        )
-    term1 = (
-        ((2 * r_i + 1) * k_i * d_i) / (2 * n_i * r_i)
-        if k_i * d_i * 10**20 < n_i * r_i
-        else (r_i + 0.5) * math.log1p((k_i * d_i) / (n_i * r_i))
-    )
-    s12 = -((k_i * d_i * (n_i + r_i)) / (12 * m_i * r_i * n_i * nk))
-    return min(0.0, math.fsum([term1, k_i * log_mn, d_i * log_nkn, s12]))
-
-
-def _log_comb_ratio(n_i: int, m_i: int, k_i: int) -> float:
-    """Compute ``log(C(m_i, k_i) / C(n_i, k_i)) <= 0`` for ``1 <= k_i <= m_i < n_i``."""
-    f = n_i - m_i
-    steps, num = (k_i, f) if k_i <= f else (f, k_i)
-    if steps > 10_000:
-        return _stirling_log_comb_ratio(n_i, m_i, k_i, f)
-    log_ratio = 0.0
-    for i in range(steps):
-        den = n_i - i
-        ratio = num / den
-        if ratio <= 0.5:
-            log_ratio += math.log1p(-ratio)
-        elif (frac := (den - num) / den) <= 0.0:
-            return -math.inf
-        else:
-            log_ratio += math.log(frac)
-    return min(0.0, log_ratio)
-
-
-def _sqlite_pass_k(n: Any, c: Any, k: Any, *, is_hat: bool) -> float | None:
-    n_i, c_i, k_i = _as_integral_count(n), _as_integral_count(c), _as_integral_count(k)
-    if (
-        n_i is None
-        or c_i is None
-        or k_i is None
-        or k_i < 1
-        or n_i < k_i
-        or not 0 <= c_i <= n_i
-    ):
-        return None
-    m_i = c_i if is_hat else n_i - c_i
-    if m_i < k_i:
-        return 0.0 if is_hat else 1.0
-    if m_i == n_i:
-        return 1.0 if is_hat else 0.0
-    if k_i == 1:
-        return c_i / n_i
-    lr = _log_comb_ratio(n_i, m_i, k_i)
-    return math.exp(lr) if is_hat else 0.0 - math.expm1(lr)
-
-
-def sqlite_pass_at_k(n: Any, c: Any, k: Any) -> float | None:
-    """Unbiased Chen et al. pass@k estimator."""
-    return _sqlite_pass_k(n, c, k, is_hat=False)
-
-
-def sqlite_pass_hat_k(n: Any, c: Any, k: Any) -> float | None:
-    """Unbiased pass^k consistency estimator: C(c, k) / C(n, k)."""
-    return _sqlite_pass_k(n, c, k, is_hat=True)
-
-
 def sqlite_bit_hamming_distance(a: int, b: int) -> int:
     """Calculate the Hamming distance between two integers."""
     diff = (a & MAX_INT64) ^ (b & MAX_INT64)
@@ -614,10 +526,6 @@ def register_user_defined_sql_functions() -> None:
             conn.create_aggregate(name, 3, cls)
         conn.create_aggregate("dc_stddev_samp", 1, SqliteStddevSamp)
         conn.create_aggregate("dc_stddev_pop", 1, SqliteStddevPop)
-        _create_function(conn, "dc_pass_at_k", 3, sqlite_pass_at_k, deterministic=True)
-        _create_function(
-            conn, "dc_pass_hat_k", 3, sqlite_pass_hat_k, deterministic=True
-        )
 
     _registered_function_creators["aggregate_functions"] = create_aggregate_functions
 
@@ -813,8 +721,6 @@ _SQL_AGGREGATE_FUNCS = (
     aggregate.arg_min,
     aggregate.stddev_samp,
     aggregate.stddev_pop,
-    aggregate.pass_at_k,
-    aggregate.pass_hat_k,
     sa.sql.functions.count,
     sa.sql.functions.sum,
 )
@@ -829,15 +735,11 @@ _SQL_AGGREGATE_NAMES = frozenset(
         "count",
         "dc_arg_max",
         "dc_arg_min",
-        "dc_pass_at_k",
-        "dc_pass_hat_k",
         "dc_stddev_pop",
         "dc_stddev_samp",
         "group_concat",
         "json_group_array",
         "json_group_object",
-        "pass_at_k",
-        "pass_hat_k",
         "stddev_pop",
         "stddev_samp",
         "sum",

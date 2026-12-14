@@ -1,21 +1,17 @@
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
-from sqlalchemy import Boolean as sa_Boolean
 from sqlalchemy import Float as sa_Float
 from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import distinct as sa_distinct
 from sqlalchemy import func as sa_func
-from sqlalchemy import literal as sa_literal
-from sqlalchemy import null as sa_null
 from sqlalchemy.sql.elements import ColumnElement
 
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import aggregate
-from datachain.sql.types import Boolean
 from datachain.sql.types import Float as DCFloat
 
 from .func import (
@@ -481,86 +477,6 @@ def stddev(col: AggColT, *, pop: bool = False) -> Func:
         cols=[col],
         result_type=float,
     )
-
-
-def pass_at_k(
-    n: AggColT | float | None,
-    c: AggColT | float | None,
-    k: int,
-) -> Func:
-    """Return the unbiased ``pass@k`` estimator, ``1 - C(n - c, k) / C(n, k)``.
-
-    Pass aggregate expressions (like ``func.count()`` and ``func.sum(...)``)
-    inside ``group_by()``, or pre-aggregated count columns inside ``mutate()``.
-    Returns ``None`` if ``n`` or ``c`` is ``None``, bool, non-finite, or
-    non-integral, or when ``k < 1``, ``n < k``, ``c < 0``, or ``c > n``; returns
-    ``1.0`` when ``n - c < k``.
-
-    Example:
-        ```py
-        dc.group_by(
-            pass_at_5=func.pass_at_k(func.count(), func.sum("passed"), 5),
-            partition_by="task_id",
-        )
-        ```
-    """
-    return _pass_k("pass_at_k", aggregate.pass_at_k, n, c, k)
-
-
-def _pass_k(
-    name: str,
-    inner_fn: Any,
-    n: AggColT | float | None,
-    c: AggColT | float | None,
-    k: int,
-) -> Func:
-    if isinstance(k, bool) or not isinstance(k, int):
-        raise TypeError(f"{name}() requires an integer k")
-    cols: list[ColT] = [
-        sa_null()
-        if v is None or isinstance(v, bool)
-        else sa_literal(v)
-        if isinstance(v, (int, float))
-        else v
-        for v in (n, c)
-    ]
-
-    def _inner(n_expr: Any, c_expr: Any, k_arg: Any) -> Any:
-        return inner_fn(
-            *(
-                sa_null()
-                if isinstance(getattr(a, "type", None), (Boolean, sa_Boolean))
-                else a
-                for a in (n_expr, c_expr)
-            ),
-            k_arg,
-        )
-
-    return _AggFunc(name, inner=_inner, cols=cols, args=[k], result_type=float)
-
-
-def pass_hat_k(
-    n: AggColT | float | None,
-    c: AggColT | float | None,
-    k: int,
-) -> Func:
-    """Return the unbiased ``pass^k`` consistency estimator, ``C(c, k) / C(n, k)``.
-
-    Pass aggregate expressions (like ``func.count()`` and ``func.sum(...)``)
-    inside ``group_by()``, or pre-aggregated count columns inside ``mutate()``.
-    Returns ``None`` if ``n`` or ``c`` is ``None``, bool, non-finite, or
-    non-integral, or when ``k < 1``, ``n < k``, ``c < 0``, or ``c > n``; returns
-    ``0.0`` when ``c < k``.
-
-    Example:
-        ```py
-        dc.group_by(
-            pass_hat_4=func.pass_hat_k(func.count(), func.sum("passed"), 4),
-            partition_by="task_id",
-        )
-        ```
-    """
-    return _pass_k("pass_hat_k", aggregate.pass_hat_k, n, c, k)
 
 
 class _RankingFunc(Func):

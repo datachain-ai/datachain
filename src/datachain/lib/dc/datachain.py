@@ -1864,8 +1864,7 @@ class DataChain:
 
         The supported functions:
            count(), count_distinct(), sum(), avg(), min(), max(), arg_max(),
-           arg_min(), stddev(), pass_at_k(), pass_hat_k(), any_value(), collect(),
-           concat(), xor_agg()
+           arg_min(), stddev(), any_value(), collect(), concat(), xor_agg()
 
         Example:
             ```py
