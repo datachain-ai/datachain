@@ -2597,22 +2597,26 @@ class DataChain:
         return self._evolve(query=query, signal_schema=merged), renames
 
     @delta_disabled
-    def union(self, other: "Self") -> "Self":
+    def union(self, other: "Self", *, widen: bool = True) -> "Self":
         """Return the set union of the two datasets.
 
         Parameters:
             other: chain whose rows will be added to `self`.
+            widen: Whether to widen compatible differing schemas automatically
+                (additive `Optional` fields are filled with `None`, `T` with
+                `T | None` widens to `T | None`, and compatible versioned models
+                promote using field defaults). When `False`, enforce strict
+                schema equality and raise `UnionSchemaMismatchError` on any
+                schema mismatch.
 
         Note:
-            Compatible schemas are widened automatically (additive `Optional`
-            fields are filled with `None`, and `T` with `T | None` widens to
-            `T | None`). Incompatible schemas raise `UnionSchemaMismatchError`.
+            Incompatible schemas raise `UnionSchemaMismatchError`.
         """
         from .schema_widening import _UnionSchemaWidener
 
         left, right = _UnionSchemaWidener(
             self.session.catalog.warehouse.db.dialect
-        ).align(self, other)
+        ).align(self, other, widen=widen)
         # Evolve, don't mutate `left` in place — it may be the caller's own chain.
         return left._evolve(
             query=left._query.union(right._query),

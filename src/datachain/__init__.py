@@ -7,7 +7,11 @@ from datachain.lazy import lazy_exports
 if TYPE_CHECKING:
     from datachain import checks, evals, func, llm
     from datachain.client import BucketStatus, bucket_status
-    from datachain.error import DataChainSkipException
+    from datachain.error import (
+        DataChainError,
+        DataChainSkipException,
+        SchemaDriftError,
+    )
     from datachain.lib.data_model import DataModel, DataType, is_chain_type
     from datachain.lib.dataset_description import DatasetDescription
     from datachain.lib.dc import (
@@ -70,8 +74,9 @@ if TYPE_CHECKING:
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
     from datachain.lib.udf import Aggregator, BatchMapper, Generator, Mapper
-    from datachain.lib.utils import AbstractUDF, DataChainError
+    from datachain.lib.utils import AbstractUDF
     from datachain.query import metrics, param
+    from datachain.query.dataset import UnionSchemaMismatchError
     from datachain.query.session import Session
 
     __version__: str
@@ -90,7 +95,7 @@ _LAZY = {
     "Column": "datachain.lib.dc:Column",
     "ColumnExpr": "datachain.lib.dc:ColumnExpr",
     "DataChain": "datachain.lib.dc:DataChain",
-    "DataChainError": "datachain.lib.utils:DataChainError",
+    "DataChainError": "datachain.error:DataChainError",
     "DataChainSchema": "datachain.lib.dc:DataChainSchema",
     "DataChainSkipException": "datachain.error:DataChainSkipException",
     "DataModel": "datachain.lib.data_model:DataModel",
@@ -111,10 +116,12 @@ _LAZY = {
     "McapFile": "datachain.lib.mcap:McapFile",
     "McapSlice": "datachain.lib.mcap:McapSlice",
     "ModelStore": "datachain.lib.model_store:ModelStore",
+    "SchemaDriftError": "datachain.error:SchemaDriftError",
     "Session": "datachain.query.session:Session",
     "Sys": "datachain.lib.dc:Sys",
     "TarVFile": "datachain.lib.file:TarVFile",
     "TextFile": "datachain.lib.file:TextFile",
+    "UnionSchemaMismatchError": "datachain.query.dataset:UnionSchemaMismatchError",
     "Video": "datachain.lib.file:Video",
     "VideoFile": "datachain.lib.file:VideoFile",
     "VideoFragment": "datachain.lib.file:VideoFragment",
@@ -189,10 +196,12 @@ __all__ = [
     "McapFile",
     "McapSlice",
     "ModelStore",
+    "SchemaDriftError",
     "Session",
     "Sys",
     "TarVFile",
     "TextFile",
+    "UnionSchemaMismatchError",
     "Video",
     "VideoFile",
     "VideoFragment",

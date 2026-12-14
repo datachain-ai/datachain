@@ -1136,3 +1136,305 @@ def test_delta_drift_reports_type_mismatch_with_additive_col(
             lambda id: (f"{id}", None),
             output={"score": str, "note": str | None},
         ).save(res)
+
+
+def test_error_hierarchy_and_top_level_exports():
+    from datachain.error import DataChainError as ErrDataChainError
+    from datachain.error import SchemaDriftError as ErrSchemaDriftError
+    from datachain.lib.dc import DataChain
+    from datachain.lib.utils import DataChainError as UtilsDataChainError
+    from datachain.query.dataset import (
+        UnionSchemaMismatchError as QueryUnionSchemaMismatchError,
+    )
+
+    assert dc.DataChain is DataChain
+    assert dc.DataChainError is ErrDataChainError is UtilsDataChainError
+    assert dc.SchemaDriftError is ErrSchemaDriftError
+    assert dc.UnionSchemaMismatchError is QueryUnionSchemaMismatchError
+    assert {"SchemaDriftError", "UnionSchemaMismatchError"} <= set(dc.__all__)
+
+    assert issubclass(SchemaDriftError, dc.DataChainError)
+    assert issubclass(SchemaDriftError, ErrDataChainError)
+    assert issubclass(SchemaDriftError, RuntimeError)
+    assert issubclass(UnionSchemaMismatchError, dc.DataChainError)
+    assert issubclass(UnionSchemaMismatchError, ErrDataChainError)
+    assert issubclass(UnionSchemaMismatchError, ValueError)
+
+    for exc_type in (dc.DataChainError, ErrDataChainError, RuntimeError):
+        with pytest.raises(exc_type, match="drift"):
+            raise SchemaDriftError("drift")
+
+
+def test_union_widen_false_enforces_strict_schema_equality(
+    test_session, fresh_model_store
+):
+    a = dc.read_values(id=[1], label=["a"], session=test_session)
+    b_reordered = dc.read_values(label=["b"], id=[2], session=test_session)
+    strict_ok = a.union(b_reordered, widen=False).order_by("id")
+    assert strict_ok.to_list("id", "label") == [(1, "a"), (2, "b")]
+
+    # Equivalent spelling / reordered Union arms remain valid in strict mode.
+    u1 = dc.read_values(
+        id=[1],
+        xs=[[1]],
+        v=["x"],
+        output={"id": int, "xs": typing.List[int], "v": str | int},  # noqa: UP006
+        session=test_session,
+    )
+    u2 = dc.read_values(
+        id=[2],
+        xs=[[2]],
+        v=[9],
+        output={"id": int, "xs": list[int], "v": int | str},
+        session=test_session,
+    )
+    assert u1.union(u2, widen=False).order_by("id").to_list("id", "xs", "v") == [
+        (1, [1], "x"),
+        (2, [2], 9),
+    ]
+
+    # Positional `widen` argument must be rejected (keyword-only).
+    with pytest.raises(TypeError):
+        a.union(b_reordered, False)  # type: ignore[misc]
+
+    # Top-level additive Optional column fails fast when widen=False.
+    b_opt = dc.read_values(
+        id=[2],
+        label=["b"],
+        note=[None],
+        output={"id": int, "label": str, "note": str | None},
+        session=test_session,
+    )
+    with pytest.raises(UnionSchemaMismatchError, match="note"):
+        a.union(b_opt, widen=False)
+    with pytest.raises(UnionSchemaMismatchError, match="note"):
+        b_opt.union(a, widen=False)
+
+    # Plain T vs Optional[T] (scalar and DataModel) fails fast when widen=False.
+    plain_s = dc.read_values(x=[1], output={"x": int}, session=test_session)
+    opt_s = dc.read_values(x=[None], output={"x": int | None}, session=test_session)
+    with pytest.raises(UnionSchemaMismatchError, match="x"):
+        plain_s.union(opt_s, widen=False)
+
+    m1 = _m("StrictVer", x=(int, ...))
+    m2 = _m("StrictVer", x=(int, ...), note=(str | None, None))
+    c_m1 = _row(test_session, 1, "m", m1(x=1), m1)
+    c_m1_opt = _row(test_session, 2, "m", None, m1 | None)
+    c_m2 = _row(test_session, 3, "m", m2(x=3, note="hi"), m2)
+    with pytest.raises(UnionSchemaMismatchError, match="m"):
+        c_m1.union(c_m1_opt, widen=False)
+    with pytest.raises(UnionSchemaMismatchError, match="m"):
+        c_m1.union(c_m2, widen=False)
+
+    # Incompatible scalar or Literal types fail fast when widen=False.
+    s_int = dc.read_values(score=[1], session=test_session)
+    s_str = dc.read_values(score=["one"], session=test_session)
+    with pytest.raises(UnionSchemaMismatchError, match="score"):
+        s_int.union(s_str, widen=False)
+
+    lit_a_m = _m("StrictLit", k=(Literal["a"], ...))
+    lit_b_m = _m("StrictLit", k=(Literal["b"], ...))
+    lit_a = _row(test_session, 1, "m", lit_a_m(k="a"), lit_a_m)
+    lit_b = _row(test_session, 2, "m", lit_b_m(k="b"), lit_b_m)
+    with pytest.raises(UnionSchemaMismatchError, match="m"):
+        lit_a.union(lit_b, widen=False)
+
+    # Multi-arm union vs scalar fails fast when widen=False.
+    u_multi = dc.read_values(v=["a"], output={"v": str | int}, session=test_session)
+    u_scalar = dc.read_values(v=["b"], output={"v": str}, session=test_session)
+    with pytest.raises(UnionSchemaMismatchError, match="v"):
+        u_multi.union(u_scalar, widen=False)
+
+    # Partial File vs full File fails fast when widen=False.
+    full_f = dc.read_values(file=[File(path="a.txt")], session=test_session)
+    partial_f = full_f.select_except("file.location")
+    with pytest.raises(UnionSchemaMismatchError, match="file"):
+        full_f.union(partial_f, widen=False)
+
+
+def test_union_widens_versioned_compat_models_v1_and_v2(
+    test_session, fresh_model_store
+):
+    from pydantic import BaseModel, Field
+
+    class McapSliceV1(DataModel):
+        _version: typing.ClassVar[int] = 1
+        _modelstore_base_name: typing.ClassVar[str] = "CompatSlice"
+
+        path: str
+        start: int
+        topics: list[str] = Field(default_factory=list)
+
+    class McapSliceV2(DataModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "CompatSlice"
+        _compat_versions: typing.ClassVar[tuple[type[DataModel], ...]] = (McapSliceV1,)
+
+        path: str
+        start: int
+        topics: list[str] = Field(default_factory=list)
+        allow_full_scan: bool = False
+        note: str | None = None
+
+    c_v1 = dc.read_values(
+        id=[1],
+        mcap=[McapSliceV1(path="a.mcap", start=10, topics=["/imu"])],
+        opt_mcap=[None],
+        slices=[[McapSliceV1(path="a.mcap", start=10)]],
+        output={
+            "id": int,
+            "mcap": McapSliceV1,
+            "opt_mcap": McapSliceV1 | None,
+            "slices": list[McapSliceV1],
+        },
+        session=test_session,
+    )
+    c_v2 = dc.read_values(
+        id=[2],
+        mcap=[
+            McapSliceV2(
+                path="b.mcap",
+                start=20,
+                topics=["/cam"],
+                allow_full_scan=True,
+                note="full",
+            )
+        ],
+        opt_mcap=[McapSliceV2(path="b_opt.mcap", start=30, allow_full_scan=True)],
+        slices=[[McapSliceV2(path="b.mcap", start=20, allow_full_scan=True)]],
+        output={
+            "id": int,
+            "mcap": McapSliceV2,
+            "opt_mcap": McapSliceV2 | None,
+            "slices": list[McapSliceV2],
+        },
+        session=test_session,
+    )
+
+    with pytest.raises(UnionSchemaMismatchError):
+        c_v1.union(c_v2, widen=False)
+
+    for swap in (False, True):
+        unioned = c_v2.union(c_v1) if swap else c_v1.union(c_v2)
+        assert unioned.schema["mcap"] is McapSliceV2
+        assert unioned.schema["opt_mcap"] == McapSliceV2 | None
+        assert unioned.schema["slices"] == list[McapSliceV2]
+
+        ds_name = _uid(f"compat_slice_{swap}")
+        unioned.save(ds_name)
+        rows = (
+            dc.read_dataset(ds_name, session=test_session)
+            .order_by("id")
+            .to_list("id", "mcap", "opt_mcap", "slices")
+        )
+        assert [(r[0], r[1].allow_full_scan, r[1].note) for r in rows] == [
+            (1, False, None),
+            (2, True, "full"),
+        ]
+        assert rows[0][2] is None
+        assert rows[1][2] is not None and rows[1][2].allow_full_scan is True
+        assert [s.allow_full_scan for s in rows[0][3]] == [False]
+        assert [s.allow_full_scan for s in rows[1][3]] == [True]
+
+    # Plain BaseModel versioned models (Usage@v0 / @v1 vs @v2) promote cleanly too,
+    # including reconstructed synthetic @v1 after clearing ModelStore.
+    class UsageV0(BaseModel):
+        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
+        input_tokens: int = 0
+        output_tokens: int = 0
+
+    class UsageV1(BaseModel):
+        _version: typing.ClassVar[int] = 1
+        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
+        input_tokens: int = 0
+        output_tokens: int = 0
+        model: str = ""
+
+    class UsageV2(BaseModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
+        _compat_versions: typing.ClassVar[tuple[type[BaseModel], ...]] = (UsageV1,)
+
+        input_tokens: int = 0
+        output_tokens: int = 0
+        model: str = ""
+        cache_read_tokens: int | None = None
+        cost_usd: float | None = None
+
+    ds_u1 = _uid("usage_v1")
+    _row(
+        test_session,
+        1,
+        "usage",
+        UsageV1(input_tokens=10, output_tokens=5, model="gpt-4o"),
+        UsageV1,
+    ).save(ds_u1)
+    ModelStore.store = {}
+    ModelStore.register(UsageV2)
+
+    u1_loaded = dc.read_dataset(ds_u1, session=test_session)
+    u2_chain = _row(
+        test_session,
+        2,
+        "usage",
+        UsageV2(
+            input_tokens=20,
+            output_tokens=8,
+            model="claude",
+            cache_read_tokens=4,
+            cost_usd=0.01,
+        ),
+        UsageV2,
+    )
+    u0_chain = _row(
+        test_session, 0, "usage", UsageV0(input_tokens=3, output_tokens=2), UsageV0
+    )
+
+    merged_u = u1_loaded.union(u2_chain).union(u0_chain).order_by("id")
+    assert merged_u.schema["usage"] is UsageV2
+    assert [
+        (i, u.input_tokens, u.model, u.cache_read_tokens, u.cost_usd)
+        for i, u in merged_u.to_list("id", "usage")
+    ] == [
+        (0, 3, "", None, None),
+        (1, 10, "gpt-4o", None, None),
+        (2, 20, "claude", 4, 0.01),
+    ]
+
+    # Negative guards: required fields, incompatible types, or unrelated models fail.
+    class UsageV2Req(BaseModel):
+        _version: typing.ClassVar[int] = 2
+        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
+        _compat_versions: typing.ClassVar[tuple[type[BaseModel], ...]] = (UsageV1,)
+        input_tokens: int = 0
+        output_tokens: int = 0
+        model: str = ""
+        required_new: int
+
+    with pytest.raises(UnionSchemaMismatchError, match=r"usage\.required_new"):
+        u1_loaded.union(
+            _row(
+                test_session,
+                3,
+                "usage",
+                UsageV2Req(required_new=1),
+                UsageV2Req,
+            )
+        )
+
+    class UnrelatedOther(DataModel):
+        path: str
+        start: int
+        topics: list[str] = Field(default_factory=list)
+        allow_full_scan: bool = False
+
+    with pytest.raises(UnionSchemaMismatchError, match=r"mcap\.allow_full_scan"):
+        c_v1.select("id", "mcap").union(
+            _row(
+                test_session,
+                4,
+                "mcap",
+                UnrelatedOther(path="c.mcap", start=1),
+                UnrelatedOther,
+            )
+        )

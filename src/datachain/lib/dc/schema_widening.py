@@ -21,8 +21,10 @@ from pydantic.fields import FieldInfo
 
 from datachain import json
 from datachain.func import literal
+from datachain.lib.convert.flatten import flatten_value
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
     TYPE_TAG_FIELD,
     DataModel,
     arm_selector,
@@ -41,7 +43,7 @@ from datachain.lib.signal_schema import (
 from datachain.lib.utils import DataChainColumnError
 from datachain.query.dataset import UnionSchemaMismatchError, _added_file_column_expr
 from datachain.query.schema import DEFAULT_DELIMITER, Column
-from datachain.sql.types import SQLType
+from datachain.sql.types import JSON, Array, SQLType
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -88,6 +90,41 @@ def _default_fp(default: Any) -> tuple[Any, ...]:
     else:
         val = default
     return ("default", type(val).__qualname__, repr(val))
+
+
+def _compat_versions_of(model: "type[BaseModel]") -> tuple[Any, ...]:
+    compat = getattr(model, "_compat_versions", ())
+    if hasattr(compat, "default"):
+        compat = compat.default
+    return tuple(compat) if isinstance(compat, (tuple, list, set, frozenset)) else ()
+
+
+def _is_compat_version_pair(
+    l_model: "type[BaseModel]", r_model: "type[BaseModel]"
+) -> bool:
+    l_name, r_name = ModelStore.get_name(l_model), ModelStore.get_name(r_model)
+    l_base, l_ver = ModelStore.parse_name_version(l_name)
+    r_base, r_ver = ModelStore.parse_name_version(r_name)
+    if l_base == r_base and l_ver != r_ver:
+        return True
+    l_compat = _compat_versions_of(l_model)
+    r_compat = _compat_versions_of(r_model)
+    return (
+        r_model in l_compat
+        or l_model in r_compat
+        or any(ModelStore.get_name(c) == r_name for c in l_compat)
+        or any(ModelStore.get_name(c) == l_name for c in r_compat)
+    )
+
+
+def _field_default(field_info: FieldInfo) -> tuple[bool, Any]:
+    """Return `(has_default, default_value)` for a model field."""
+    if field_info.is_required():
+        return False, None
+    try:
+        return True, field_info.get_default(call_default_factory=True)
+    except TypeError:
+        return False, None
 
 
 def _collect_models(
@@ -352,6 +389,46 @@ class _UnionSchemaWidener:
         for db_name, col in self._leaf_cols(path, name, typ, include_sentinels=True):
             side.add[db_name] = self._typed_null_expr(col)
 
+    def _project_default(
+        self,
+        side: _Side,
+        path: tuple[str, ...],
+        name: str,
+        field_info: FieldInfo,
+        guard: str | None,
+    ) -> None:
+        from datachain.data_storage.codec import array_json_key, to_jsonable
+
+        typ = field_info.annotation
+        assert typ is not None
+        has_default, default_val = _field_default(field_info)
+        if not has_default or default_val is None or unwrap_optional(typ)[1]:
+            self._project_nulls(side, path, name, typ)
+            return
+        cols = self._leaf_cols(path, name, typ, include_sentinels=True)
+        flat_vals = flatten_value(default_val, typ)
+        for (db_name, col), val in zip(cols, flat_vals, strict=True):
+            if val is None:
+                side.add[db_name] = self._typed_null_expr(col)
+                continue
+            if isinstance(col.type, Array):
+                val = to_jsonable(val, array_json_key)
+            elif isinstance(col.type, JSON):
+                val = to_jsonable(val)
+            expr: Any = sqlalchemy.literal(val, type_=col.type)
+            if guard is not None:
+                null_type = (
+                    SQLType.as_nullable(col.type)
+                    if isinstance(col.type, SQLType)
+                    and col.type.python_type in NULLABLE_SCALARS
+                    else col.type
+                )
+                expr = sqlalchemy.case(
+                    (Column(guard).is_not(None), expr),
+                    else_=self._typed_null_expr(Column(db_name, null_type)),
+                )
+            side.add[db_name] = expr
+
     def _promote_optional(
         self,
         side: _Side,
@@ -363,7 +440,12 @@ class _UnionSchemaWidener:
         for db_name, col in self._leaf_cols(
             path, name, inner | None, include_sentinels=False
         ):
-            if db_name not in side.add:
+            if db_name in side.add:
+                if isinstance(col.type, SQLType) and col.type.dc_nullable:
+                    side.add[db_name] = sqlalchemy.type_coerce(
+                        side.add[db_name], col.type
+                    )
+            else:
                 ref = Column(db_name)
                 ref.type = col.type
                 side.add[db_name] = ref
@@ -453,7 +535,10 @@ class _UnionSchemaWidener:
         l_map: dict[str, Any],
         r_map: dict[str, Any],
         guards: tuple[str | None, str | None],
+        compat_fields: tuple[Mapping[str, FieldInfo], Mapping[str, FieldInfo]]
+        | None = None,
     ) -> dict[str, Any]:
+        l_compat, r_compat = compat_fields or ({}, {})
         synth_l = {
             k
             for k in r_map
@@ -467,12 +552,18 @@ class _UnionSchemaWidener:
         missing_r = {
             k
             for k, v in l_map.items()
-            if k not in r_map and k not in synth_r and not unwrap_optional(v)[1]
+            if k not in r_map
+            and k not in synth_r
+            and not unwrap_optional(v)[1]
+            and not (k in l_compat and _field_default(l_compat[k])[0])
         }
         missing_l = {
             k
             for k, v in r_map.items()
-            if k not in l_map and k not in synth_l and not unwrap_optional(v)[1]
+            if k not in l_map
+            and k not in synth_l
+            and not unwrap_optional(v)[1]
+            and not (k in r_compat and _field_default(r_compat[k])[0])
         }
         if missing_r or missing_l:
             prefix = f"{'.'.join(path)}." if path else ""
@@ -493,6 +584,10 @@ class _UnionSchemaWidener:
                     db_name = DEFAULT_DELIMITER.join((*path, name))
                     presence = self._schemas[0].presence_for_path(path)
                     self.sides[0].add[db_name] = _added_file_column_expr(name, presence)
+                elif not unwrap_optional(r_map[name])[1] and name in r_compat:
+                    self._project_default(
+                        self.sides[0], path, name, r_compat[name], guards[0]
+                    )
                 else:
                     self._project_nulls(self.sides[0], path, name, r_map[name])
                 widened[name] = r_map[name]
@@ -502,6 +597,10 @@ class _UnionSchemaWidener:
                     db_name = DEFAULT_DELIMITER.join((*path, name))
                     presence = self._schemas[1].presence_for_path(path)
                     self.sides[1].add[db_name] = _added_file_column_expr(name, presence)
+                elif not unwrap_optional(l_map[name])[1] and name in l_compat:
+                    self._project_default(
+                        self.sides[1], path, name, l_compat[name], guards[1]
+                    )
                 else:
                     self._project_nulls(self.sides[1], path, name, l_map[name])
                 widened[name] = l_map[name]
@@ -529,11 +628,13 @@ class _UnionSchemaWidener:
                         f"'{col_path}'"
                     )
 
+        is_compat = _is_compat_version_pair(l_model, r_model)
         widened = self._merge_fields(
             path,
             {k: fi.annotation for k, fi in l_fields.items()},
             {k: fi.annotation for k, fi in r_fields.items()},
             guards,
+            compat_fields=(l_fields, r_fields) if is_compat else None,
         )
         hidden = list(
             dict.fromkeys(
@@ -565,9 +666,21 @@ class _UnionSchemaWidener:
             )
         }
         one_sided = (
-            tuple(l_fields.keys() ^ r_fields.keys()) if self._in_collection else ()
+            tuple(
+                k
+                for k in (l_fields.keys() ^ r_fields.keys())
+                if unwrap_optional(widened[k])[1]
+            )
+            if self._in_collection
+            else ()
         )
-        for candidate in (l_model, r_model):
+        candidates = (
+            (r_model, l_model)
+            if is_compat
+            and ModelStore.get_version(r_model) > ModelStore.get_version(l_model)
+            else (l_model, r_model)
+        )
+        for candidate in candidates:
             if self._model_matches(
                 candidate,
                 widened,
@@ -579,11 +692,17 @@ class _UnionSchemaWidener:
                 self._record_models(candidate)
                 return candidate
 
+        def _one_sided_field_def(name: str, typ: Any) -> tuple[Any, Any]:
+            if unwrap_optional(typ)[1]:
+                return (typ, None)
+            src_fi = l_fields[name] if name in l_fields else r_fields[name]
+            return (typ, src_fi)
+
         field_defs = {
             k: (
                 self._shared_field_def(v, l_fields[k], r_fields[k])
                 if k in l_fields and k in r_fields
-                else (v, None)
+                else _one_sided_field_def(k, v)
             )
             for k, v in widened.items()
         }
@@ -762,7 +881,43 @@ class _UnionSchemaWidener:
             return merged_inner | None
         return merged_inner
 
-    def align(self, left: "T", right: "T") -> "tuple[T, T]":
+    @staticmethod
+    def _check_duplicate_sql_columns(schema: SignalSchema) -> None:
+        names = schema.db_signals(include_sentinels=True)
+        dupes = [
+            n
+            for n, c in Counter(n.translate(_ASCII_LOWER) for n in names).items()
+            if c > 1
+        ]
+        if dupes:
+            raise UnionSchemaMismatchError(
+                f"Cannot perform union. Conflicting physical SQL column(s): "
+                f"{', '.join(sorted(dupes))}"
+            )
+
+    @staticmethod
+    def _validate_strict_union(left: "T", right: "T") -> None:
+        l_map = {k: v for k, v in left.signals_schema.values.items() if k != "sys"}
+        r_map = {k: v for k, v in right.signals_schema.values.items() if k != "sys"}
+        only_left = l_map.keys() - r_map.keys()
+        only_right = r_map.keys() - l_map.keys()
+        if only_left or only_right:
+            raise UnionSchemaMismatchError.from_column_sets(only_left, only_right)
+        for name, l_type in l_map.items():
+            r_type = r_map[name]
+            if not _same_type(l_type, r_type):
+                l_str = SignalSchema._type_to_str(l_type, register_pydantic=False)
+                r_str = SignalSchema._type_to_str(r_type, register_pydantic=False)
+                raise UnionSchemaMismatchError(
+                    f"Cannot perform union. Incompatible column types for "
+                    f"'{name}' ({l_str} vs {r_str})"
+                )
+        _UnionSchemaWidener._check_duplicate_sql_columns(SignalSchema(l_map))
+
+    def align(self, left: "T", right: "T", *, widen: bool = True) -> "tuple[T, T]":
+        if not widen:
+            self._validate_strict_union(left, right)
+            return left, right
         lvals = left.signals_schema.values
         rvals = right.signals_schema.values
         l_schema = left.signals_schema.clone_without_sys_signals()
@@ -778,17 +933,7 @@ class _UnionSchemaWidener:
             if k in r_map and _same_type(v, r_map[k]):
                 self._record_models(v)
         widened = self._merge_fields((), l_map, r_map, (None, None))
-        names = SignalSchema(widened).db_signals(include_sentinels=True)
-        dupes = [
-            n
-            for n, c in Counter(n.translate(_ASCII_LOWER) for n in names).items()
-            if c > 1
-        ]
-        if dupes:
-            raise UnionSchemaMismatchError(
-                f"Cannot perform union. Conflicting physical SQL column(s): "
-                f"{', '.join(sorted(dupes))}"
-            )
+        self._check_duplicate_sql_columns(SignalSchema(widened))
 
         res: list[T] = []
         for chain, vals, side in (

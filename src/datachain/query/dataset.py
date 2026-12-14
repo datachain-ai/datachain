@@ -70,7 +70,7 @@ from datachain.lib.signal_schema import (
     merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
-from datachain.lib.utils import unique_name
+from datachain.lib.utils import DataChainParamsError, unique_name
 from datachain.progress import (
     CombinedDownloadCallback,
     TqdmCombinedDownloadCallback,
@@ -2586,7 +2586,7 @@ class SQLGroupBy(SQLClause):
         state.grouped = True
 
 
-class UnionSchemaMismatchError(ValueError):
+class UnionSchemaMismatchError(DataChainParamsError, ValueError):
     """Union input columns mismatch."""
 
     @classmethod
