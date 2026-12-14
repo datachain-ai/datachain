@@ -149,6 +149,8 @@ def _collect_arms(
             }
             buckets[ak] = bucket
         val, st = row[1 + n_keys], row[2 + n_keys]
+        if st == "error":
+            bucket["n_error"] += 1
         if n_keys > 0:
             key = row[1 : 1 + n_keys]
             if not _is_valid_key(key):
@@ -161,8 +163,6 @@ def _collect_arms(
                     "deduplicate or aggregate upstream (e.g. with .group_by())"
                 )
             bucket["by_key"][key] = val
-        if st == "error":
-            bucket["n_error"] += 1
         if val is not None:
             bucket["vals"].append(float(val))
         elif st != "error":
@@ -257,10 +257,11 @@ def compare(
     When `on=` is given, requires at most one row per `(arm, on)` key
     (deduplicate or aggregate upstream if there are multiple attempts per key),
     and excludes rows with null/empty/NaN keys from `n`/`mean` (counting them
-    in `n_unpaired`, along with unmatched and half-scored shared keys). Each
-    arm's `mean`, `ci_low`, and `ci_high` are computed over all scored rows in
-    that arm, while `delta`, `delta_ci_*`, and `p_value` are computed over
-    matched keys (`n_matched`) scored in both arms.
+    in `n_unpaired`, along with unmatched and half-scored shared keys; errors on
+    those rows are still counted in `n_error`). Each arm's `mean`, `ci_low`,
+    and `ci_high` are computed over all scored rows in that arm, while `delta`,
+    `delta_ci_*`, and `p_value` are computed over matched keys (`n_matched`)
+    scored in both arms.
 
     `n_error` always counts rows with `status == "error"` regardless of the
     `errors=` policy; under `errors="as_failure"`, error rows are scored as

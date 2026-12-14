@@ -20,6 +20,7 @@ from datachain.evals.sql import (
 if TYPE_CHECKING:
     from sqlalchemy.sql.elements import ColumnElement
 
+    from datachain.evals.sql import ErrorPolicy
     from datachain.lib.dc import DataChain
 
 
@@ -28,7 +29,14 @@ def _sdiv(num: float, den: float) -> float | None:
 
 
 def _compute_metrics(
-    tp: int, fp: int, tn: int, fn: int, n_abs: int, n_err: int
+    tp: int,
+    fp: int,
+    tn: int,
+    fn: int,
+    n_abs: int,
+    n_err: int,
+    *,
+    errors: ErrorPolicy = "exclude",
 ) -> dict[str, float | None]:
     n = tp + fp + tn + fn
     prec = _sdiv(tp, tp + fp)
@@ -37,7 +45,9 @@ def _compute_metrics(
     acc = _sdiv(tp + tn, n)
     spec = _sdiv(tn, tn + fp)
     bal_acc = (rec + spec) / 2.0 if rec is not None and spec is not None else None
-    abs_rate = _sdiv(n_abs, n + n_abs + n_err)
+    # Under errors="as_failure", error rows are already included in n (tp..fn).
+    abs_den = n + n_abs + (n_err if errors == "exclude" else 0)
+    abs_rate = _sdiv(n_abs, abs_den)
     num_k = 2.0 * (tp * tn - fp * fn)
     den_k = (tp + fp) * (fp + tn) + (tp + fn) * (fn + tn)
     kappa = num_k / den_k if n > 0 and den_k > 0 else None
@@ -58,20 +68,25 @@ def validate(
     pred: str,
     gold: str,
     by: str | None = None,
+    errors: ErrorPolicy = "exclude",
     threshold: float | None = None,
     positive: bool = True,
 ) -> DataChain:
     """Validate a judge, check, or classifier column against ground-truth labels.
 
-    For labeled rows (valid binary `gold`), every row is counted in exactly one
-    of `tp`, `fp`, `tn`, `fn`, `n_abstain`, `n_error`, or `n_missing_pred`
-    (where `n_missing_pred` counts labeled rows whose `pred` is missing or
-    non-finite without an explicit `"error"` or `"abstain"` status, such as
-    unmatched left-join rows). Rows without a valid binary `gold` label are
-    counted in `n_missing_gold`.
+    For labeled rows (valid binary `gold`), under `errors="exclude"` every row
+    is counted in exactly one of `tp`, `fp`, `tn`, `fn`, `n_abstain`,
+    `n_error`, or `n_missing_pred` (where `n_missing_pred` counts labeled rows
+    whose `pred` is missing or non-finite without an explicit `"error"` or
+    `"abstain"` status, such as unmatched left-join rows). Under
+    `errors="as_failure"`, labeled rows with `pred` `status == "error"` are
+    scored as `0.0` (matching `compare()` and `diff()`) and counted in
+    `tp`/`fp`/`tn`/`fn` and `n`, while still counted in `n_error` (and not
+    double-counted in the `abstain_rate` denominator). Rows without a valid
+    binary `gold` label are counted in `n_missing_gold`.
 
     Both `pred` and `gold` must use the same polarity. For detectors like
-    `checks.secrets()` where `passed=False` means a leak, align a `has_secret`
+    `checks.secrets()` where `status="fail"` means a leak, align a `has_secret`
     label via `.mutate(is_clean=~C("has_secret"))` (then use `positive=False`
     for leak-detection precision/recall), or pass `positive=False` directly
     when both `pred` and `gold` encode the target as `False`/`0`.
@@ -83,6 +98,11 @@ def validate(
         gold: Ground-truth binary column (`bool`, `0`/`1`, `Score`, or `Check`).
         by: Optional scalar column to compute metrics per group (emitted as
             `group`).
+        errors: `"exclude"` (default, exclude error rows from confusion counts
+            and metrics while reporting `n_error`) or `"as_failure"` (score
+            `pred` error rows as `0.0` so under `positive=True` they count as
+            negative predictions and under `positive=False` they count as
+            failures/`0.0`, while still reporting them in `n_error`).
         threshold: Cutoff (`value >= threshold`) required when `pred` is
             continuous numeric.
         positive: Which binary class is treated as positive for both `pred`
@@ -114,7 +134,7 @@ def validate(
     """
     if not isinstance(positive, bool):
         raise TypeError(f"positive must be a bool, got {positive!r}")
-    validate_errors_and_threshold(threshold=threshold)
+    validate_errors_and_threshold(errors=errors, threshold=threshold)
 
     by_col = (
         resolve_scalar_col(chain.signals_schema, by, param="by")
@@ -125,7 +145,7 @@ def validate(
         chain, gold, errors="exclude", threshold=None, param="gold"
     )
     p_spec = metric_sql_spec(
-        chain, pred, errors="exclude", threshold=threshold, param="pred"
+        chain, pred, errors=errors, threshold=threshold, param="pred"
     )
 
     work = snapshot_cols(
@@ -146,7 +166,7 @@ def validate(
     pv: ColumnElement[Any] = sa.column("_ev_p")
     pst: ColumnElement[Any] = sa.column("_ev_st")
     has_g, has_p = gv.is_not(None), pv.is_not(None)
-    is_err = sa.and_(sa.not_(has_p), pst == "error")
+    is_err = pst == "error"
     is_abs = sa.and_(sa.not_(has_p), pst == "abstain")
     is_missing_p = sa.and_(
         sa.not_(has_p),
@@ -216,7 +236,7 @@ def validate(
             n_error=n_err,
             n_missing_pred=n_mp,
             n_missing_gold=n_mg,
-            **_compute_metrics(tp, fp, tn, fn, n_abs, n_err),
+            **_compute_metrics(tp, fp, tn, fn, n_abs, n_err, errors=errors),
         )
         records.append(rec)
 

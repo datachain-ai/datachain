@@ -913,7 +913,22 @@ regs = (
     .filter(dc.C("change") == "regressed")
     .order_by("delta")
 )
-report = dc.evals.validate(scored, pred="grade", gold="human_label")
+report = dc.evals.validate(scored, pred="grade", gold="human_label", errors="exclude")
+
+# Multi-trial pass@k and pass^k consistency estimators in group_by() or mutate():
+by_task = scored.group_by(
+    pass_at_2=dc.evals.pass_at_k(
+        dc.func.count(),
+        dc.func.sum(dc.func.ifelse(dc.C("grade.value") >= 1.0, 1, 0)),
+        2,
+    ),
+    pass_hat_2=dc.evals.pass_hat_k(
+        dc.func.count(),
+        dc.func.sum(dc.func.ifelse(dc.C("grade.value") >= 1.0, 1, 0)),
+        2,
+    ),
+    partition_by=("arm", "task"),
+)
 ```
 
 For storage files, pass `"file"` directly to `dc.checks.secrets("file")`, `dc.checks.pii("file")`, `dc.checks.canary("file")`, `dc.checks.patterns("file", ...)`, `dc.checks.schema("file", Model)`, or `dc.checks.media("file", mode="decode")` (`secrets`/`canary`/`patterns`/`pii` stream files, while `schema` reads the full file; matched text is never stored in `details`, and with `.settings(prefetch=0)` storage read errors are isolated in `error="read_error: ..."` with `status="error"`, or `status="fail"` when partial findings were already matched before the error), `.save(...)` the result, then filter by `dc.C("leak.status")` (`== "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`):

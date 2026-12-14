@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from pydantic import Field
 from sqlalchemy.dialects import sqlite as sa_sqlite
 
 import datachain as dc
@@ -43,7 +44,9 @@ def test_lazy_numpy_import():
     code = (
         "import sys, datachain.evals as e; "
         "assert 'numpy' not in sys.modules; "
-        "assert hasattr(e, 'compare') and hasattr(e, 'diff') and hasattr(e, 'validate')"
+        "assert hasattr(e, 'compare') and hasattr(e, 'diff'); "
+        "assert hasattr(e, 'validate') and hasattr(e, 'pass_at_k'); "
+        "assert hasattr(e, 'pass_hat_k')"
     )
     proc = subprocess.run(  # noqa: S603
         [sys.executable, "-c", code],
@@ -411,10 +414,10 @@ def test_compare_edge_cases_types_duplicates_and_udf(test_session):
         ts=[t0, t0, t1, t1],
         meta=[Meta(task="a"), Meta(task="b"), Meta(task="a"), Meta(task="b")],
         chk=[
-            Check(passed=True),
-            Check(passed=False, rules=["aws"]),
-            Check(passed=True),
-            Check(passed=True),
+            Check(status="pass"),
+            Check(status="fail", rules=["aws"]),
+            Check(status="pass"),
+            Check(status="pass"),
         ],
         session=test_session,
     )
@@ -485,7 +488,7 @@ def test_compare_validation_errors(test_session, kwargs, exc, match):
         task=["t1", "t1"],
         score=[1.0, 0.5],
         ok=[True, False],
-        chk=[Check(passed=True), Check(passed=False, rules=["aws"])],
+        chk=[Check(status="pass"), Check(status="fail", rules=["aws"])],
         text=["hi", "yo"],
         meta=[Meta(task="t1"), Meta(task="t1")],
         box=[Box(cfg={"a": 1}), Box(cfg={"a": 1})],
@@ -576,11 +579,11 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session):
         arm=["v1", "v1", "v2", "v2"],
         wrap=[OptWrap(tag="a"), None, OptWrap(tag="a"), OptWrap(tag="b")],
         chk=[
-            Check(passed=True),
-            Check(passed=True),
+            Check(status="pass"),
+            Check(status="pass"),
             # Confirmed failure + partial read error stays finite 0.0 with rules
-            Check(passed=False, rules=["aws", "gh"], error="read_error: OSError"),
-            Check(passed=None, error="read_failed"),
+            Check(status="fail", rules=["aws", "gh"], error="read_error: OSError"),
+            Check(status="error", error="read_failed"),
         ],
         session=test_session,
     )
@@ -655,11 +658,24 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session):
     assert diff_status.filter(C.pairing == "matched").to_list("status", "pairing") == [
         ("y", "matched")
     ]
-    # Check(passed=None, error="") is valid and still classified as status="error"
+
+    # Versioned reconstructed Check with empty error string resolves status="error"
+    class RebuiltCheck(DataModel):
+        status: str = "pass"
+        rules: list[str] = Field(default_factory=list)
+        details: list[str] = Field(default_factory=list)
+        error: str | None = None
+
+    RebuiltCheck._modelstore_base_name = "Check"  # type: ignore[attr-defined]
+    RebuiltCheck._modelstore_module = Check.__module__  # type: ignore[attr-defined]
+
     empty_err = dc.read_values(
         arm=["a", "b"],
         task=["t1", "t1"],
-        chk=[Check(passed=True), Check(passed=None, error="")],
+        chk=[
+            RebuiltCheck(status="pass"),
+            RebuiltCheck(status="error", error=""),
+        ],
         session=test_session,
     )
     empty_err_row = evals.diff(
@@ -755,9 +771,9 @@ def test_diff_unified_status_vocabulary(test_session):
             Score(status="error", reason="boom"),
         ],
         chk=[
-            Check(passed=True),
-            Check(passed=False, rules=["r1"]),
-            Check(passed=None, error="io"),
+            Check(status="pass"),
+            Check(status="fail", rules=["r1"]),
+            Check(status="error", error="io"),
         ],
         session=test_session,
     )
@@ -875,10 +891,10 @@ def test_validate_overall_grouped_and_partial_check_error(test_session):
     # (positive=False treats False/0.0 as the positive class for both pred and gold).
     sec = dc.read_values(
         chk=[
-            Check(passed=False, rules=["aws"], error="read_error: OSError"),
-            Check(passed=True),
-            Check(passed=False, rules=["generic"]),
-            Check(passed=True),
+            Check(status="fail", rules=["aws"], error="read_error: OSError"),
+            Check(status="pass"),
+            Check(status="fail", rules=["generic"]),
+            Check(status="pass"),
         ],
         is_clean=[False, True, True, False],
         session=test_session,
@@ -939,8 +955,8 @@ def test_validate_positive_false_uniform_polarity_and_null_preds(test_session):
         "tp", "fp", "tn", "fn"
     ) == [(1, 0, 0, 1)]
     c_chk = dc.read_values(
-        pred=[Check(passed=False, rules=["a"]), Check(passed=True)],
-        gold=[Check(passed=False, rules=["a"]), Check(passed=True)],
+        pred=[Check(status="fail", rules=["a"]), Check(status="pass")],
+        gold=[Check(status="fail", rules=["a"]), Check(status="pass")],
         session=test_session,
     )
     assert evals.validate(c_chk, pred="pred", gold="gold", positive=False).to_list(
@@ -1119,15 +1135,16 @@ def test_evals_strict_model_typing_and_input_validation(test_session):
         reason: str
 
     class CheckLookalike(DataModel):
-        passed: bool | None
+        status: str
         rules: list[str]
+        details: list[str]
         error: str | None
 
     c_models = dc.read_values(
         arm=["a", "b"],
         task=["t1", "t1"],
         sl=[ScoreLookalike(value=1.0, status="ok", reason="r")] * 2,
-        cl=[CheckLookalike(passed=True, rules=[], error=None)] * 2,
+        cl=[CheckLookalike(status="pass", rules=[], details=[], error=None)] * 2,
         v=[1.0, 2.0],
         ok=[True, False],
         meta=[Meta(task="t1"), Meta(task="t1")],
@@ -1225,7 +1242,7 @@ def test_diff_compact_query_and_check_error(test_session):
     c_ce = dc.read_values(
         arm=["a", "b"],
         task=["t1", "t1"],
-        chk=[Check(passed=True), Check(passed=None, error="io_err")],
+        chk=[Check(status="pass"), Check(status="error", error="io_err")],
         session=test_session,
     )
     rec = evals.diff(
@@ -1276,3 +1293,164 @@ def test_diff_arm_types_and_input_validation(test_session):
         )
     with pytest.raises(TypeError, match="seed must be an int"):
         evals.compare(c_bool, by="arm", metric="v", seed="bad")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("errors", ["exclude", "as_failure"])
+@pytest.mark.parametrize("kind", ["score", "check"])
+def test_compare_invalid_keys_preserve_n_error(test_session, errors, kind):
+    if kind == "score":
+        a_metrics = [
+            Score(value=1.0),
+            Score(status="error", reason="null_key_err"),
+            Score(status="error", reason="empty_key_err"),
+            Score(status="error", reason="valid_key_err"),
+        ]
+        b_metrics = [
+            Score(value=1.0),
+            Score(value=0.0),
+            Score(value=1.0),
+            Score(status="abstain", reason="blurry"),
+        ]
+    else:
+        a_metrics = [
+            Check(status="pass"),
+            Check(status="error", error="null_key_err"),
+            Check(status="error", error="empty_key_err"),
+            Check(status="error", error="valid_key_err"),
+        ]
+        b_metrics = [
+            Check(status="pass"),
+            Check(status="fail", rules=["r1"]),
+            Check(status="pass"),
+            Check(status="error", error="cand_err"),
+        ]
+
+    chain = dc.read_values(
+        arm=["a", "a", "a", "a", "b", "b", "b", "b"],
+        task=["t1", None, "", "t2", "t1", "t2", None, ""],
+        m=[*a_metrics, *b_metrics],
+        session=test_session,
+    )
+    rows = _cmp(
+        chain,
+        "n",
+        "mean",
+        "n_error",
+        "n_unscored",
+        "n_unpaired",
+        "n_matched",
+        "delta",
+        by="arm",
+        metric="m",
+        baseline="a",
+        on="task",
+        errors=errors,
+        resamples=0,
+    )
+    if errors == "exclude":
+        assert rows["a"] == (1, pytest.approx(1.0), 3, 0, 2, None, 0.0)
+        b_err = 0 if kind == "score" else 1
+        assert rows["b"] == (2, pytest.approx(0.5), b_err, 0, 5, 1, 0.0)
+    else:
+        assert rows["a"] == (2, pytest.approx(0.5), 3, 0, 2, None, 0.0)
+        b_err = 0 if kind == "score" else 1
+        assert rows["b"] == (2, pytest.approx(0.5), b_err, 0, 4, 2, 0.0)
+
+
+def test_validate_errors_policy_exclude_and_as_failure(test_session):
+    chain = dc.read_values(
+        pred=[
+            Score(value=1.0, status="ok"),  # tp
+            Score(value=0.0, status="ok"),  # tn
+            Score(status="abstain", reason="blurry"),  # abstain
+            Score(status="error", reason="timeout"),  # gold=True -> fn
+            Score(status="error", reason="timeout"),  # gold=False -> tn
+            None,  # missing_pred
+            Score(value=1.0, status="ok"),  # missing_gold (gold=error)
+        ],
+        gold=[
+            Score(value=1.0, status="ok"),
+            Score(value=0.0, status="ok"),
+            Score(value=1.0, status="ok"),
+            Score(value=1.0, status="ok"),
+            Score(value=0.0, status="ok"),
+            Score(value=1.0, status="ok"),
+            Score(status="error", reason="gold_err"),
+        ],
+        session=test_session,
+    )
+    rec_excl = evals.validate(chain, pred="pred", gold="gold").to_records()[0]
+    assert (
+        rec_excl["n"],
+        rec_excl["tp"],
+        rec_excl["fp"],
+        rec_excl["tn"],
+        rec_excl["fn"],
+        rec_excl["n_abstain"],
+        rec_excl["n_error"],
+        rec_excl["n_missing_pred"],
+        rec_excl["n_missing_gold"],
+    ) == (2, 1, 0, 1, 0, 1, 2, 1, 1)
+    assert rec_excl["precision"] == pytest.approx(1.0)
+    assert rec_excl["recall"] == pytest.approx(1.0)
+    assert rec_excl["accuracy"] == pytest.approx(1.0)
+    assert rec_excl["cohen_kappa"] == pytest.approx(1.0)
+    assert rec_excl["abstain_rate"] == pytest.approx(1.0 / 5.0)
+
+    rec_fail = evals.validate(
+        chain, pred="pred", gold="gold", errors="as_failure"
+    ).to_records()[0]
+    assert (
+        rec_fail["n"],
+        rec_fail["tp"],
+        rec_fail["fp"],
+        rec_fail["tn"],
+        rec_fail["fn"],
+        rec_fail["n_abstain"],
+        rec_fail["n_error"],
+        rec_fail["n_missing_pred"],
+        rec_fail["n_missing_gold"],
+    ) == (4, 1, 0, 2, 1, 1, 2, 1, 1)
+    assert rec_fail["precision"] == pytest.approx(1.0)
+    assert rec_fail["recall"] == pytest.approx(0.5)
+    assert rec_fail["f1"] == pytest.approx(2.0 / 3.0)
+    assert rec_fail["accuracy"] == pytest.approx(0.75)
+    assert rec_fail["balanced_accuracy"] == pytest.approx(0.75)
+    assert rec_fail["cohen_kappa"] == pytest.approx(0.5)
+    # Error rows are not double-counted in abstain_rate denominator
+    assert rec_fail["abstain_rate"] == pytest.approx(1.0 / 5.0)
+
+    # Check column under positive=True vs positive=False (error -> 0.0 / fail)
+    chk_chain = dc.read_values(
+        pred=[
+            Check(status="pass"),
+            Check(status="fail", rules=["r1"]),
+            Check(status="error", error="io1"),
+            Check(status="error", error="io2"),
+        ],
+        gold=[True, False, True, False],
+        session=test_session,
+    )
+    assert evals.validate(
+        chk_chain, pred="pred", gold="gold", errors="as_failure", positive=True
+    ).to_list("n", "tp", "fp", "tn", "fn", "n_error") == [(4, 1, 0, 2, 1, 2)]
+    assert evals.validate(
+        chk_chain, pred="pred", gold="gold", errors="as_failure", positive=False
+    ).to_list("n", "tp", "fp", "tn", "fn", "n_error") == [(4, 2, 1, 1, 0, 2)]
+
+    # Continuous Score with threshold + errors="as_failure"
+    cont_chain = dc.read_values(
+        pred=[Score(value=0.8), Score(value=0.2), Score(status="error")],
+        gold=[True, False, True],
+        session=test_session,
+    )
+    assert evals.validate(
+        cont_chain,
+        pred="pred",
+        gold="gold",
+        errors="as_failure",
+        threshold=0.5,
+    ).to_list("n", "tp", "tn", "fn", "n_error") == [(3, 1, 1, 1, 1)]
+
+    with pytest.raises(ValueError, match="errors must be"):
+        evals.validate(chain, pred="pred", gold="gold", errors="bad")  # type: ignore[arg-type]

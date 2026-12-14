@@ -297,7 +297,7 @@ def _is_score_model(cls: Any, db_col: str, cols: dict[str, Any]) -> bool:
 def _is_check_model(cls: Any, db_col: str, cols: dict[str, Any]) -> bool:
     if not _matches_model(cls, Check):
         return False
-    leaves = (f"{db_col}__passed", f"{db_col}__rules", f"{db_col}__error")
+    leaves = (f"{db_col}__status", f"{db_col}__rules", f"{db_col}__error")
     return all(lf in cols for lf in leaves)
 
 
@@ -359,25 +359,25 @@ def metric_sql_spec(
             raise ValueError(
                 f"threshold= is not supported for Check {param} column {col!r}"
             )
-        p_col = sa.column(f"{db_col}__passed", type_=cols[f"{db_col}__passed"].type)
+        s_col = sa.column(f"{db_col}__status", type_=cols[f"{db_col}__status"].type)
         err_col = sa.column(f"{db_col}__error", type_=cols[f"{db_col}__error"].type)
         rules_joined = sa.func.nullif(
             func.array.join(f"{col}.rules", ", ").get_column(schema), ""
         )
-        # Preserve confirmed failures (passed=False) even when partial read error exists
-        is_fail = p_col == sa.false()
-        is_pass = p_col == sa.true()
-        has_err = err_col.is_not(None)
+        # Partial read error after confirmed findings keeps status="fail" and 0.0
+        is_fail = s_col == "fail"
+        is_pass = s_col == "pass"
+        is_err = s_col == "error"
         val_e = sa.case(
-            (is_fail, 0.0), (is_pass, 1.0), (has_err, err_val), else_=_NULL_F64
+            (is_fail, 0.0), (is_pass, 1.0), (is_err, err_val), else_=_NULL_F64
         )
         st_e = sa.case(
-            (is_fail, "ok"), (is_pass, "ok"), (has_err, "error"), else_=_NULL_STR
+            (is_fail, "ok"), (is_pass, "ok"), (is_err, "error"), else_=_NULL_STR
         )
         rsn_e = sa.case(
             (is_fail, sa.func.coalesce(rules_joined, sa.func.nullif(err_col, ""))),
             (is_pass, _NULL_STR),
-            (has_err, sa.func.nullif(err_col, "")),
+            (is_err, sa.func.nullif(err_col, "")),
             else_=_NULL_STR,
         )
         return MetricSpec(

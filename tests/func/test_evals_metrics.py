@@ -1,0 +1,182 @@
+"""Functional tests for dc.evals.pass_at_k and dc.evals.pass_hat_k."""
+
+import math
+
+import pytest
+
+import datachain as dc
+from datachain import evals, func
+from datachain.lib.data_model import unwrap_optional
+
+
+def test_evals_pass_k_inline_and_preaggregated(test_session):
+    assert {"pass_at_k", "pass_hat_k"} <= set(evals.__all__)
+    tasks = (
+        ["all_fail"] * 10
+        + ["all_pass"] * 10
+        + ["few"] * 10
+        + ["many"] * 10
+        + ["under"] * 5
+    )
+    passed = (
+        [0] * 10 + [1] * 10 + [1, 1] + [0] * 8 + [1] * 8 + [0] * 2 + [1, 1, 1, 0, 0]
+    )
+    grouped = dc.read_values(
+        task=tasks,
+        passed=passed,
+        score=[float(p) for p in passed],
+        session=test_session,
+    ).group_by(
+        n=func.count(),
+        c=func.sum("passed"),
+        p1=evals.pass_at_k(func.count(), func.sum("passed"), 1),
+        p8=evals.pass_at_k(func.count(), func.sum("passed"), 8),
+        p8_e=evals.pass_at_k(
+            func.count(), func.sum(func.ifelse(dc.C("score") >= 1.0, 1, 0)), 8
+        ),
+        ph1=evals.pass_hat_k(func.count(), func.sum("passed"), 1),
+        ph4=evals.pass_hat_k(func.count(), func.sum("passed"), 4),
+        ph8=evals.pass_hat_k(func.count(), func.sum("passed"), 8),
+        ph4_e=evals.pass_hat_k(
+            func.count(), func.sum(func.ifelse(dc.C("score") >= 1.0, 1, 0)), 4
+        ),
+        partition_by="task",
+    )
+    assert all(
+        unwrap_optional(grouped.signals_schema.values[c]) == (float, True)
+        for c in ("p1", "p8", "ph1", "ph4", "ph8")
+    )
+    grouped.save("pass_k_saved")
+    sv = {
+        r["task"]: r
+        for r in dc.read_dataset("pass_k_saved", session=test_session).to_records()
+    }
+    af, ap, fw, mn, ud = (
+        sv[k] for k in ("all_fail", "all_pass", "few", "many", "under")
+    )
+    assert (af["p1"], af["p8"], af["ph1"], af["ph8"]) == (0.0, 0.0, 0.0, 0.0)
+    assert (ap["p1"], ap["p8"], ap["ph1"], ap["ph8"]) == (1.0, 1.0, 1.0, 1.0)
+    assert fw["p8"] == pytest.approx(1.0 - 1.0 / 45.0)
+    assert fw["p8_e"] == pytest.approx(1.0 - 1.0 / 45.0)
+    assert (fw["ph1"], fw["ph4"], fw["ph8"]) == (pytest.approx(0.2), 0.0, 0.0)
+    assert mn["ph4"] == pytest.approx(math.comb(8, 4) / math.comb(10, 4))
+    assert mn["ph4_e"] == pytest.approx(math.comb(8, 4) / math.comb(10, 4))
+    assert mn["ph8"] == pytest.approx(1.0 / 45.0)
+    assert ud["p8"] is None and ud["p8_e"] is None and ud["ph8"] is None
+
+    pre = grouped.mutate(
+        p8_m=evals.pass_at_k("n", "c", 8), ph4_m=evals.pass_hat_k("n", "c", 4)
+    )
+    assert unwrap_optional(pre.signals_schema.values["p8_m"]) == (float, True)
+    pr = {r["task"]: r for r in pre.to_records()}
+    assert pr["under"]["p8_m"] is None and pr["few"]["p8_m"] == pytest.approx(
+        1.0 - 1.0 / 45.0
+    )
+    assert pr["many"]["ph4_m"] == pytest.approx(math.comb(8, 4) / math.comb(10, 4))
+
+
+def test_evals_pass_k_edge_cases_and_validation(test_session):
+    for fn in (evals.pass_at_k, evals.pass_hat_k):
+        for bad_k in (1.5, True, False, "2", None):
+            with pytest.raises(TypeError, match="integer k"):
+                fn("n", "c", bad_k)  # type: ignore[arg-type]
+
+    ds = dc.read_values(
+        case=[
+            "c2",
+            "c_zero",
+            "c_neg",
+            "c_gt_n",
+            "nmc_eq_k",
+            "nmc_lt_k",
+            "c_eq_n",
+            "n_null",
+            "c_null",
+        ],
+        n=[10, 5, 5, 5, 5, 5, 5, None, 10],
+        c=[2, 0, -1, 6, 3, 4, 5, 2, None],
+        flag=[True, False, True, False, True, False, True, False, True],
+        output={"case": str, "n": int | None, "c": int | None, "flag": bool},
+        session=test_session,
+    ).mutate(
+        p2=evals.pass_at_k("n", "c", 2),
+        p0=evals.pass_at_k("n", "c", 0),
+        p_bcol=evals.pass_at_k("flag", "c", 1),
+        p_blit=evals.pass_at_k(True, 1, 1),
+        ph2=evals.pass_hat_k("n", "c", 2),
+        ph_neg=evals.pass_hat_k("n", "c", -3),
+        ph_bexpr=evals.pass_hat_k(dc.C("n") > 0, "c", 1),
+    )
+    rows = {r["case"]: r for r in ds.to_records()}
+    assert rows["c2"]["p2"] == pytest.approx(1.0 - math.comb(8, 2) / math.comb(10, 2))
+    assert rows["c2"]["ph2"] == pytest.approx(1.0 / 45.0)
+    assert rows["c_zero"]["p2"] == 0.0 and rows["c_zero"]["ph2"] == 0.0
+    assert rows["nmc_eq_k"]["p2"] == pytest.approx(0.9) and rows["nmc_eq_k"][
+        "ph2"
+    ] == pytest.approx(0.3)
+    assert rows["nmc_lt_k"]["p2"] == pytest.approx(1.0) and rows["c_eq_n"]["ph2"] == 1.0
+    for nc in ("c_neg", "c_gt_n", "n_null", "c_null"):
+        assert rows[nc]["p2"] is None and rows[nc]["ph2"] is None
+    assert all(
+        r[col] is None
+        for r in rows.values()
+        for col in ("p0", "p_bcol", "p_blit", "ph_neg", "ph_bexpr")
+    )
+
+
+def test_evals_pass_k_into_compare_and_diff(test_session):
+    # Aggregate multi-trial Score outcomes to per-(arm, task) pass@2, then compare/diff
+    trials = dc.read_values(
+        arm=["v1"] * 4 + ["v2"] * 4,
+        task=["t1", "t1", "t2", "t2", "t1", "t1", "t2", "t2"],
+        grade=[
+            evals.Score(value=1.0),
+            evals.Score(value=0.0),
+            evals.Score(value=0.0),
+            evals.Score(value=0.0),
+            evals.Score(value=1.0),
+            evals.Score(value=1.0),
+            evals.Score(value=1.0),
+            evals.Score(value=0.0),
+        ],
+        session=test_session,
+    )
+    per_task = trials.group_by(
+        pass2=evals.pass_at_k(
+            func.count(),
+            func.sum(func.ifelse(dc.C("grade.value") >= 1.0, 1, 0)),
+            2,
+        ),
+        partition_by=("arm", "task"),
+    )
+    cmp_rows = {
+        r["group"]: r
+        for r in evals.compare(
+            per_task,
+            by="arm",
+            metric="pass2",
+            baseline="v1",
+            on="task",
+            resamples=0,
+        ).to_records()
+    }
+    assert cmp_rows["v1"]["mean"] == pytest.approx(0.5)
+    assert cmp_rows["v2"]["mean"] == pytest.approx(1.0)
+    assert cmp_rows["v2"]["delta"] == pytest.approx(0.5)
+
+    diff_rows = (
+        evals.diff(
+            per_task,
+            by="arm",
+            baseline="v1",
+            candidate="v2",
+            metric="pass2",
+            on="task",
+        )
+        .order_by("task")
+        .to_records()
+    )
+    assert [(r["task"], r["change"], r["delta"]) for r in diff_rows] == [
+        ("t1", "same", 0.0),
+        ("t2", "improved", 1.0),
+    ]
