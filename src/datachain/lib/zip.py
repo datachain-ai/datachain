@@ -15,7 +15,7 @@ from fsspec.asyn import get_loop, sync
 from fsspec.callbacks import DEFAULT_CALLBACK
 
 from datachain.cache import ReadonlyCache
-from datachain.client.fileslice import FileSlice
+from datachain.client.fileslice import FileSlice, FileWrapper
 from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, File, VFileError, ZipVFile
 
 _LOCAL_HEADER = struct.Struct("<4s5H3I2H")
@@ -58,6 +58,10 @@ class _RangeFallbackStream(io.BufferedIOBase):
 
     def seek(self, position: int, whence: int = io.SEEK_SET) -> int:
         self._checkClosed()
+        if whence not in (io.SEEK_SET, io.SEEK_CUR, io.SEEK_END) or (
+            whence == io.SEEK_SET and position < 0
+        ):
+            raise ValueError("Invalid seek arguments")
         try:
             pos = self._active.seek(position, whence)
         except ValueError:
@@ -182,19 +186,25 @@ def _open_archive(file: File) -> Iterator[BinaryIO]:
     with client.open_object(
         file, use_cache=True, cb=file._download_cb, block_size=0
     ) as fd:
+        if isinstance(fd, FileWrapper) and file.source.startswith(
+            ("http://", "https://")
+        ):
+            with _RangeFallbackStream(file, client, fd) as stream:
+                try:
+                    stream.seek(0, io.SEEK_END)
+                except (OSError, ValueError) as exc:
+                    raise VFileError(
+                        "ZIP requires a seekable archive", file.source, file.path
+                    ) from exc
+                yield cast("BinaryIO", stream)
+            return
         try:
             fd.seek(0, io.SEEK_END)
         except (OSError, ValueError) as exc:
             raise VFileError(
                 "ZIP requires a seekable archive", file.source, file.path
             ) from exc
-        if client.cache.get_path(file) is not None or not file.source.startswith(
-            ("http://", "https://")
-        ):
-            yield fd
-            return
-        with _RangeFallbackStream(file, client, fd) as stream:
-            yield cast("BinaryIO", stream)
+        yield fd
 
 
 class _CommentlessZip(FileSlice):
@@ -221,16 +231,19 @@ def _directory_stream(fd: BinaryIO):
     fd.seek(pos)
     tail = fd.read(end - pos)
     index = tail.rfind(b"PK\x05\x06")
-    best_end = stop_at = 0
+    best_end = stop_at = fallback_stop = 0
     while index >= 0:
         stop = index + _END_SIZE
         if stop <= len(tail):
+            if not fallback_stop:
+                fallback_stop = stop
             length = int.from_bytes(tail[stop - 2 : stop], "little")
             if best_end < stop + length <= len(tail):
                 best_end, stop_at = stop + length, stop
                 if best_end == len(tail):
                     break
         index = tail.rfind(b"PK\x05\x06", 0, index)
+    stop_at = stop_at or fallback_stop
     if not stop_at:
         raise zipfile.BadZipFile("End of central directory not found")
     return _CommentlessZip(fd, pos, tail[:stop_at])
@@ -248,64 +261,62 @@ def process_zip(file: File) -> Iterator[File]:
     with _open_archive(file) as fd, zipfile.ZipFile(_directory_stream(fd)) as archive:
         entries = archive.infolist()
         end = archive.start_dir  # type: ignore[attr-defined]
-        ends = {}
-        seen_offsets: set[int] = set()
-        for info in sorted(
-            entries, key=lambda entry: entry.header_offset, reverse=True
+    ends = {}
+    seen_offsets: set[int] = set()
+    for info in sorted(entries, key=lambda entry: entry.header_offset, reverse=True):
+        if info.header_offset in seen_offsets:
+            raise zipfile.BadZipFile("Duplicate ZIP local header offset")
+        seen_offsets.add(info.header_offset)
+        if 0 <= info.header_offset < end:
+            ends[info] = end
+            end = info.header_offset
+    parent_dump = file.model_dump_custom()
+    for field, default in File._ADDED_COLUMNS.items():
+        if not type(file)._inherits_added_field(field):
+            parent_dump[field] = default
+    for info in entries:
+        path = PureWindowsPath(info.filename)
+        normalized = info.filename.replace("\\", "/")
+        if (
+            info.is_dir()
+            or stat.S_ISLNK(info.external_attr >> 16)
+            or path.anchor
+            or "\x00" in info.orig_filename
+            or any(part in ("", ".", "..") for part in normalized.split("/"))
+            or info.compress_type not in _METHODS
+            or info.flag_bits & 0x61
+            or info not in ends
         ):
-            if info.header_offset in seen_offsets:
-                raise zipfile.BadZipFile("Duplicate ZIP local header offset")
-            seen_offsets.add(info.header_offset)
-            if 0 <= info.header_offset < end:
-                ends[info] = end
-                end = info.header_offset
-        parent_dump = file.model_dump_custom()
-        for field, default in File._ADDED_COLUMNS.items():
-            if not type(file)._inherits_added_field(field):
-                parent_dump[field] = default
-        for info in entries:
-            path = PureWindowsPath(info.filename)
-            normalized = info.filename.replace("\\", "/")
-            if (
-                info.is_dir()
-                or stat.S_ISLNK(info.external_attr >> 16)
-                or path.anchor
-                or "\x00" in info.orig_filename
-                or any(part in ("", ".", "..") for part in normalized.split("/"))
-                or info.compress_type not in _METHODS
-                or info.flag_bits & 0x61
-                or info not in ends
-            ):
-                continue
-            member = File(
-                source=file.source,
-                path=f"{file.path}/{normalized}",
-                version=file.version,
-                is_latest=file.is_latest,
-                last_modified=file.last_modified,
-                size=info.file_size,
-                etag=f"{file.etag}-{info.header_offset}-{info.CRC:08x}",
-                location=[
-                    {
-                        "vtype": ZipVFile.get_vtype(),
-                        "parent": dict(parent_dump),
-                        "header_offset": info.header_offset,
-                        "end_offset": ends[info],
-                        "compress_size": info.compress_size,
-                        "size": info.file_size,
-                        "method": info.compress_type,
-                        "flags": info.flag_bits,
-                        "crc": info.CRC,
-                        "name": info.orig_filename,
-                    }
-                ],
-            )
-            member._set_stream(
-                file._catalog,
-                caching_enabled=file._caching_enabled,
-                download_cb=file._download_cb,
-            )
-            yield member
+            continue
+        member = File(
+            source=file.source,
+            path=f"{file.path}/{normalized}",
+            version=file.version,
+            is_latest=file.is_latest,
+            last_modified=file.last_modified,
+            size=info.file_size,
+            etag=f"{file.etag}-{info.header_offset}-{info.CRC:08x}",
+            location=[
+                {
+                    "vtype": ZipVFile.get_vtype(),
+                    "parent": dict(parent_dump),
+                    "header_offset": info.header_offset,
+                    "end_offset": ends[info],
+                    "compress_size": info.compress_size,
+                    "size": info.file_size,
+                    "method": info.compress_type,
+                    "flags": info.flag_bits,
+                    "crc": info.CRC,
+                    "name": info.orig_filename,
+                }
+            ],
+        )
+        member._set_stream(
+            file._catalog,
+            caching_enabled=file._caching_enabled,
+            download_cb=file._download_cb,
+        )
+        yield member
 
 
 @contextmanager
@@ -325,7 +336,13 @@ def open_zip_member(parent: File, loc: dict, block_size: int | None = None):
         or (method == zipfile.ZIP_STORED and loc["compress_size"] != loc["size"])
     ):
         raise zipfile.BadZipFile("Invalid ZIP member bounds")
-    buffer_size = PARTIAL_READ_BLOCK_SIZE if block_size is None else max(1, block_size)
+    if block_size is None:
+        buffer_size = PARTIAL_READ_BLOCK_SIZE
+    else:
+        header_overhead = _LOCAL_HEADER.size + len(loc["name"].encode("utf-8")) + 256
+        buffer_size = (
+            max(zipfile.ZipExtFile.MIN_READ_SIZE, block_size) + header_overhead
+        )
     with _open_archive(parent) as archive:
         if loc["end_offset"] > archive.tell():
             raise zipfile.BadZipFile("Invalid ZIP member bounds")

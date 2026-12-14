@@ -1370,8 +1370,8 @@ class File(DataModel):
                 current = client.get_file_info(parent.path, parent.version)
                 if (
                     not current._is_deleted_object()
-                    and (current.etag, current.version, current.size)
-                    == (parent.etag, parent.version, parent.size)
+                    and (current.version, current.size) == (parent.version, parent.size)
+                    and (client._is_pinned(parent) or current.etag == parent.etag)
                     and (not parent._has_inherited_md5() or current.md5 == parent.md5)
                 ):
                     res = self.model_copy()

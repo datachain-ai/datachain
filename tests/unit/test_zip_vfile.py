@@ -319,23 +319,30 @@ def test_listing_skips_links_and_unsafe_names(range_archive):
     assert member.path == "logs.eval/sub/ok"
 
 
-@pytest.mark.parametrize("field", ["etag", "version", "size", "deleted", "unchanged"])
+@pytest.mark.parametrize(
+    "field", ["etag_unpinned", "etag_pinned", "version", "size", "deleted", "unchanged"]
+)
 def test_resolve_checks_indexed_parent(range_archive, catalog, monkeypatch, field):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
         archive.writestr("member", b"data")
     parent, _ = range_archive(buf.getvalue())
     (member,) = process_zip(parent)
+    client = catalog.get_client(parent.source)
+    if field == "etag_unpinned":
+        monkeypatch.setattr(client, "_is_pinned", lambda _f: False)
     lookup = Mock(return_value=parent.model_copy())
     if field == "deleted":
         lookup.side_effect = FileNotFoundError
+    elif field in ("etag_unpinned", "etag_pinned"):
+        lookup.return_value.etag = "changed"
     elif field != "unchanged":
         setattr(lookup.return_value, field, 0 if field == "size" else "changed")
-    monkeypatch.setattr(catalog.get_client(parent.source), "get_file_info", lookup)
+    monkeypatch.setattr(client, "get_file_info", lookup)
     resolved = member.resolve()
     lookup.assert_called_once_with(parent.path, parent.version)
     assert resolved is not member
-    if field == "unchanged":
+    if field in ("unchanged", "etag_pinned"):
         assert resolved == member
         assert resolved.read_bytes() == b"data"
     else:
@@ -379,17 +386,62 @@ def test_offsets_from_physical_order(range_archive, monkeypatch):
     assert requests[1][1] == requests[0][0]
 
 
-def test_zip_requires_seekable_http_source(catalog, monkeypatch):
-    parent = File(source="https://example.test", path="archive")
+def test_zip_requires_seekable_source_and_http_stream_fallback(
+    tmp_path, catalog, monkeypatch
+):
+    # Non-HTTP unseekable stream raises VFileError("seekable archive") and closes.
+    archive_path = tmp_path / "unseek.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("a.txt", b"alpha")
+    parent = File(source=tmp_path.as_uri(), path="unseek.zip")
     parent._set_stream(catalog)
     client = catalog.get_client(parent.source)
+
+    class _Unseekable(io.BytesIO):
+        closed_called = False
+
+        def seek(self, pos: int, whence: int = io.SEEK_SET) -> int:
+            raise ValueError("Cannot seek stream")
+
+        def close(self) -> None:
+            self.closed_called = True
+            super().close()
+
+    orig_get_client = catalog.get_client
+    stream = _Unseekable()
     monkeypatch.setattr(catalog, "get_client", lambda *a: client)
-    stream = Mock(wraps=io.BytesIO())
-    stream.seek.side_effect = ValueError("Cannot seek streaming HTTP file")
-    monkeypatch.setattr(client.fs, "open", lambda *a, **kw: stream)
+    monkeypatch.setattr(client, "open_object", lambda *a, **kw: stream)
     with pytest.raises(VFileError, match="seekable archive"):
         list(process_zip(parent))
-    stream.close.assert_called_once()
+    assert stream.closed_called
+
+    # HTTP server advertising Accept-Ranges: none (HTTPStreamFile) falls back cleanly,
+    # and process_zip closes the HTTP stream before yielding the first member.
+    http_parent = File(
+        source="https://example.test",
+        path="archive.zip",
+        size=archive_path.stat().st_size,
+    )
+    http_parent._set_stream(catalog)
+    http_client = orig_get_client(http_parent.source)
+    monkeypatch.setattr(catalog, "get_client", lambda *a: http_client)
+    http_stream = _Unseekable()
+    cached = False
+
+    def _cache_now(_self):
+        nonlocal cached
+        cached = True
+
+    monkeypatch.setattr(http_client.fs, "open", lambda *a, **kw: http_stream)
+    monkeypatch.setattr(File, "ensure_cached", _cache_now)
+    monkeypatch.setattr(
+        http_client.cache, "get_path", lambda _f: str(archive_path) if cached else None
+    )
+    gen = process_zip(http_parent)
+    member = next(gen)
+    assert http_stream.closed_called
+    gen.close()
+    assert member.read_bytes() == b"alpha"
 
 
 def test_http_block_size_forwards_only_zero(catalog, monkeypatch):
@@ -695,6 +747,28 @@ def test_process_zip_skips_encrypted_nul_normalizes_backslash_and_rejects_dup_of
     assert member.is_latest is False
     assert member.read_bytes() == b"win"
 
+    # Small prefix read_bytes(N) fetches local header + payload in one Range-GET,
+    # and process_zip closes the archive stream before yielding the first member.
+    big_buf = io.BytesIO()
+    with zipfile.ZipFile(big_buf, "w") as archive:
+        archive.writestr("prefix.bin", b"0123456789abcdef" + b"x" * 10_000)
+    big_parent, big_reqs = range_archive(big_buf.getvalue())
+    gen = process_zip(big_parent)
+    first = next(gen)
+    big_reqs.clear()
+    assert first.read_bytes(16) == b"0123456789abcdef"
+    assert len(big_reqs) == 1
+    gen.close()
+
+    # Truncated EOCD comment is accepted like CPython zipfile.
+    trunc_buf = io.BytesIO()
+    with zipfile.ZipFile(trunc_buf, "w") as archive:
+        archive.writestr("ok.txt", b"ok")
+        archive.comment = b"0123456789"
+    trunc_parent, _ = range_archive(trunc_buf.getvalue()[:-4])
+    (trunc_member,) = process_zip(trunc_parent)
+    assert trunc_member.read_bytes() == b"ok"
+
     # Duplicate header_offset in central directory must be rejected.
     dup = bytearray(buf.getvalue())
     d1 = dup.index(b"PK\x01\x02")
@@ -792,6 +866,10 @@ def test_range_fallback_stream_seek_read1_and_errors(tmp_path, catalog, monkeypa
     # seek() ValueError falls back; read1() uses fallback; closed stream re-raises.
     stream = _RangeFallbackStream(parent, client, _FailSeekAndRead(b"0123456789"))
     assert stream.readable() is True
+    with pytest.raises(ValueError, match="Invalid seek arguments"):
+        stream.seek(-1, io.SEEK_SET)
+    with pytest.raises(ValueError, match="Invalid seek arguments"):
+        stream.seek(0, 99)
     assert stream.seek(4) == 4
     assert stream.read1(3) == b"456"
     stream.close()
