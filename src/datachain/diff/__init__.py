@@ -7,9 +7,9 @@ import sqlalchemy as sa
 from datachain.func import ifelse
 from datachain.lib.schema.errors import SignalResolvingError
 from datachain.lib.schema.graph import pair_compare_nodes
-from datachain.lib.schema.resolver import resolve_user_path
+from datachain.lib.schema.resolver import pair_keys, resolve_user_path
 from datachain.lib.signal_schema import SignalSchema
-from datachain.lib.utils import DataChainColumnError, unique_name
+from datachain.lib.utils import DataChainColumnError, DataChainParamsError, unique_name
 from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import String
 
@@ -59,17 +59,15 @@ def _default_compare(
     every matched row modified."""
 
     def nodes(schema: SignalSchema, keys: list[str]) -> list[tuple[str, bool]]:
-        paths = [schema.to_db_col(k) for k in keys]
+        key_paths = [resolve_user_path(schema._graph, k).path for k in keys]
         # Skip keys with their fields and parent models; the parents' other
         # fields stay.
         return [
             (node.db_name, not node.is_leaf)
             for node in schema._graph.walk(include_sys=False)
             if not any(
-                k == node.db_name
-                or k.startswith(node.db_name + DEFAULT_DELIMITER)
-                or node.db_name.startswith(k + DEFAULT_DELIMITER)
-                for k in paths
+                node.path[: len(kp)] == kp or kp[: len(node.path)] == node.path
+                for kp in key_paths
             )
         ]
 
@@ -95,6 +93,11 @@ def _pair_keys(
 ) -> tuple[list[str], list[str]]:
     lcols, rcols = _pair_leaves(left, right, on, right_on or on)
     if lcols is None or rcols is None:  # differently shaped keys pair positionally
+        try:
+            pairs, _ = pair_keys(left._graph, on, right._graph, right_on or on)
+            return [a for a, _ in pairs], [b for _, b in pairs]
+        except DataChainParamsError:
+            pass
         lcols = cast("list[str]", left.resolve(*on).db_signals())
         rcols = cast("list[str]", right.resolve(*(right_on or on)).db_signals())
     return lcols, rcols
@@ -162,9 +165,12 @@ def _compare(  # noqa: C901, PLR0912
         (right.signals_schema, right_on or on),
     ):
         for path in paths:
-            if (root := sch.multiarm_union_root(path)) is not None:
+            node = resolve_user_path(sch._graph, path)
+            if (root := sch.multiarm_union_root(path)) is not None or any(
+                s.is_multiarm_union for s in node.iter_subtree()
+            ):
                 raise DataChainColumnError(
-                    root,
+                    root or path,
                     "a Union cannot be a diff() key: its inactive arms are NULL"
                     " and never compare equal; key on another column",
                 )

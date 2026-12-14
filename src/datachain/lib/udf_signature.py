@@ -11,16 +11,15 @@ from datachain.lib.data_model import (
     is_chain_type,
     validate_chain_type,
 )
+from datachain.lib.schema.graph import validate_signal_names
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import UDFBase, reject_var_params
 from datachain.lib.utils import (
     AbstractUDF,
     DataChainParamsError,
-    assert_unique_export_columns,
     callable_name,
     type_to_str,
 )
-from datachain.query.schema import DEFAULT_DELIMITER
 
 
 def _resolve_annotation(anno: Any, func: Callable) -> Any:
@@ -180,15 +179,10 @@ class UdfSignature:  # noqa: PLW1641
             else:
                 udf_output_map = {signal_name: func_outs_sign[0]}
 
+        validate_signal_names(udf_output_map, allow_sys=True)
         for signal, anno in udf_output_map.items():
             UdfSignature._validate_type(chain, signal, anno)
-        assert_unique_export_columns(
-            [
-                c.split(DEFAULT_DELIMITER)
-                for c in SignalSchema(udf_output_map).db_signals()
-            ],
-            DEFAULT_DELIMITER,
-        )
+        SignalSchema(udf_output_map)._graph.validate_collisions()
 
         return cls(
             func=udf_func,

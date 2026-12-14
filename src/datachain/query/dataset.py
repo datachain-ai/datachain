@@ -1738,18 +1738,6 @@ class UDFSignal(UDFStep):
                 + ", ".join(sorted(overlap))
             )
 
-        def _root(name: str) -> str:
-            return name.split(DEFAULT_DELIMITER, 1)[0]
-
-        existing_roots = {_root(name) for name in original_names}
-        new_roots = {_root(name) for name in new_names}
-        root_conflicts = existing_roots & new_roots
-        if root_conflicts:
-            raise ValueError(
-                "Signals already exist in the previous steps: "
-                + ", ".join(sorted(root_conflicts))
-            )
-
         def q(*columns):
             cols1 = []
             cols2 = []

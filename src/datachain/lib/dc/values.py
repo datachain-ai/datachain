@@ -6,6 +6,8 @@ from datachain.lib.convert.values_to_tuples import values_to_tuples
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.dc.records import create_records_dataset
 from datachain.lib.dc.utils import OutputType
+from datachain.lib.schema.graph import validate_signal_names
+from datachain.lib.signal_schema import SignalSchema
 from datachain.query import Session
 
 if TYPE_CHECKING:
@@ -90,12 +92,16 @@ def read_values(
         chain.to_values("row.fib")  # [1, 2, 3]
         ```
     """
+    validate_signal_names([column] if column else fr_map, allow_sys=False)
+    if isinstance(output, dict) and not column:
+        validate_signal_names(output, allow_sys=False)
     tuple_type, output, tuples = values_to_tuples(output, **fr_map)
     if column:
         rows = tuples if len(fr_map) > 1 else [(v,) for v in tuples]
         # The UDF stores tuples as they are, so rows are flattened here.
         tuples = [_flat_row(r, output) for r in rows]  # type: ignore[arg-type]
         output = {column: dict_to_data_model(column, output)}  # type: ignore[arg-type]
+    SignalSchema(output)._graph.validate_collisions(with_sys=True)  # type: ignore[arg-type]
 
     def _func_fr() -> Iterator[tuple_type]:  # type: ignore[valid-type]
         yield from tuples

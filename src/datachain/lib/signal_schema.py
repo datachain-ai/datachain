@@ -81,6 +81,7 @@ from datachain.lib.schema.graph import (
     is_file_owner,
     merge_root_mapping,
     tag_col,
+    validate_signal_names,
 )
 from datachain.lib.schema.resolver import (
     multiarm_root_error,
@@ -1125,15 +1126,21 @@ class SignalSchema:
     ) -> list[str] | list[Column]:
         """Returns DB columns as strings or Column objects with proper types,
         optionally filtered to a single root or nested object."""
-        target = self.to_db_col(name) if name else ""
-        prefix = f"{target}{DEFAULT_DELIMITER}" if target else ""
+        if name:
+            node = (
+                self._graph.by_dotted.get(name)
+                or resolve_arm_node(self._graph, name)
+                or self._graph.node_by_db.get(ColumnMeta.to_db_name(name))
+            )
+            nodes = tuple(node.iter_subtree()) if node is not None else ()
+        else:
+            nodes = self._graph.all_nodes
         return [  # type: ignore[return-value]
             Column(n.db_name, n.sql_type()) if as_columns else n.db_name
-            for n in self._graph.walk(
-                include_hidden=include_hidden, include_sentinels=include_sentinels
-            )
+            for n in nodes
             if n.is_leaf
-            and (not target or n.db_name == target or n.db_name.startswith(prefix))
+            and (include_hidden or not n.is_hidden)
+            and (include_sentinels or not n.is_type_tag)
         ]
 
     def user_signals(
@@ -1181,7 +1188,7 @@ class SignalSchema:
     def type_tag_column(self, db_col: str) -> str | None:
         """DB name of the ``_type_tag`` discriminator when ``db_col`` is itself a
         tagged-union node (``Optional[DataModel]`` or a multi-arm union), else None."""
-        node = self._graph.node_by_db.get(db_col)
+        node = self._graph.by_dotted.get(db_col) or self._graph.node_by_db.get(db_col)
         return node.type_tag_col if node is not None else None
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
@@ -1205,17 +1212,32 @@ class SignalSchema:
             if tc in flat:
                 continue
             arms = (
-                [(c.db_name, c.raw_name) for c in node.children if not c.is_type_tag]
+                [
+                    (
+                        c.raw_name,
+                        {
+                            s.db_name
+                            for s in c.iter_subtree()
+                            if s.is_leaf and not s.is_type_tag
+                        },
+                    )
+                    for c in node.children
+                    if not c.is_type_tag
+                ]
                 if node.is_multiarm_union
-                else [(node.db_name, node.guards[-1].arm_tag)]
+                else [
+                    (
+                        node.guards[-1].arm_tag,
+                        {
+                            s.db_name
+                            for s in node.iter_subtree()
+                            if s.is_leaf and not s.is_type_tag
+                        },
+                    )
+                ]
             )
-            for arm_col, name in arms:
-                if any(
-                    v is not None
-                    and c != tc
-                    and (c == arm_col or c.startswith(arm_col + DEFAULT_DELIMITER))
-                    for c, v in flat.items()
-                ):
+            for name, arm_leaves in arms:
+                if any(flat.get(col) is not None for col in arm_leaves):
                     flat[tc] = name
                     break
 
@@ -1224,7 +1246,7 @@ class SignalSchema:
         ancestor of leaf ``db_col``, or None when ``db_col`` is not such a leaf (or is
         itself a discriminator).
         """
-        node = self._graph.node_by_db.get(db_col)
+        node = self._graph.by_dotted.get(db_col) or self._graph.node_by_db.get(db_col)
         if node is not None:
             return node.enclosing_tag_col
         # Handle fallback for an interior path not in node_by_db if ever passed
@@ -1321,6 +1343,7 @@ class SignalSchema:
     def group_by(
         self, partition_by: Sequence[str], new_column: Sequence[Column]
     ) -> "SignalSchema":
+        validate_signal_names([c.name for c in new_column], allow_sys=False)
         orig_schema = SignalSchema(copy.deepcopy(self.values))
         schema = orig_schema.to_partial(*partition_by)
 
@@ -1330,7 +1353,9 @@ class SignalSchema:
             )
             for c in new_column
         }
-        return SignalSchema(schema.values | vals)
+        result = SignalSchema(schema.values | vals)
+        result._graph.validate_collisions(with_sys=False)
+        return result
 
     def select_except_signals(self, *args: str) -> "SignalSchema":
         """Return a schema excluding the provided signals.
@@ -1388,23 +1413,29 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
+            is_nested = name not in self.values and C.is_nested(name)
 
-            if C.is_nested(name):
+            if is_nested:
                 try:
                     current_type = self.get_column_type(name)
                 except SignalResolvingError as err:
                     msg = f"Creating new nested columns directly is not allowed: {name}"
                     raise ValueError(msg) from err
 
-            if isinstance(value, Column) and value.name in self.values:
+            if (
+                isinstance(value, Column)
+                and (src_name := value.signal_name) in self.values
+            ):
                 # renaming existing signal
                 # Note: it won't touch nested signals here (e.g. file__path)
                 # we don't allow removing nested columns to keep objects consistent
-                del new_values[value.name]
-                new_values[name] = self.values[value.name]
+                del new_values[src_name]
+                new_values[name] = self.values[src_name]
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
-                new_values[name] = self.get_column_type(value.name, with_subtree=True)
+                new_values[name] = self.get_column_type(
+                    value.signal_name, with_subtree=True
+                )
             elif isinstance(value, Func):
                 # adding new signal with function
                 result_type = value.get_result_type(self)
@@ -1423,7 +1454,7 @@ class SignalSchema:
             else:
                 new_values[name] = value
 
-            if C.is_nested(name):
+            if is_nested:
                 widened = self.multiarm_union_root(name) is not None and (
                     unwrap_optional(new_values[name])[0] == current_type
                 )
@@ -1480,8 +1511,14 @@ class SignalSchema:
             right_schema = SignalSchema(
                 {k: _nullable(t, True) for k, t in right_schema.values.items()}
             )
+        left_leaf_ci = {n.db_name.casefold() for n in self._graph.all_leaves}
+        colliding_right = [
+            n.path[0]
+            for n in right_schema._graph.all_leaves
+            if n.db_name.casefold() in left_leaf_ci
+        ]
         roots = merge_root_mapping(
-            map(self._extract_root, self.values),
+            [*map(self._extract_root, self.values), *colliding_right],
             map(self._extract_root, right_schema.values),
             rname,
         )
@@ -1501,7 +1538,9 @@ class SignalSchema:
             node.db_name: ColumnMeta.to_db_name(merged_name(node.dotted))
             for node in flat
         }
-        return SignalSchema(merged), renames
+        result = SignalSchema(merged)
+        result._graph.validate_collisions()
+        return result, renames
 
     @staticmethod
     def _extract_root(name: str) -> str:

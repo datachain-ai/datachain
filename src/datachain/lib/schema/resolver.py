@@ -120,6 +120,13 @@ def resolve_db_column(
     graph: SchemaGraph, db_name: str, *, with_subtree: bool = False
 ) -> SchemaNode:
     """Resolve an internal physical DB column name (e.g. ``file__path``)."""
+    node = graph.by_dotted.get(db_name)
+    if node is not None:
+        if not with_subtree and not node.is_leaf:
+            if (err := multiarm_root_error(graph, db_name, node)) is not None:
+                raise err
+            raise SignalResolvingError([db_name], "is not found")
+        return node
     node = graph.leaf_by_db.get(db_name)
     if node is None and with_subtree:
         node = graph.node_by_db.get(db_name)

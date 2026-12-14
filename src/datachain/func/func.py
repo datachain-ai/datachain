@@ -15,6 +15,7 @@ from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.resolver import resolve_db_column
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import numeric
@@ -45,11 +46,8 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
         return col.is_nullable_result(signals_schema)
     if not isinstance(col, str):
         return bind_expr(col, signals_schema._graph).nullable
-    db_col = signals_schema.to_db_col(col)
-    if signals_schema.enclosing_type_tag(db_col) is not None:
-        return True
-    _, is_optional = unwrap_optional(signals_schema.get_column_type(db_col))
-    return is_optional
+    node = resolve_db_column(signals_schema._graph, col)
+    return bool(node.enclosing_tag_col is not None or unwrap_optional(node.typ)[1])
 
 
 class Func(Function):  # noqa: PLW1641
@@ -124,6 +122,10 @@ class Func(Function):  # noqa: PLW1641
         )
 
     @property
+    def _raw_cols(self) -> Sequence[ColT]:
+        return [c.signal_name if isinstance(c, Column) else c for c in self.cols]
+
+    @property
     def _db_cols(self) -> Sequence[ColT]:
         db_cols: list[ColT] = []
         for col in self.cols:
@@ -138,11 +140,11 @@ class Func(Function):  # noqa: PLW1641
     def _result_type_from_db_cols(
         self, signals_schema: "SignalSchema"
     ) -> "DataType | None":
-        if not self._db_cols:
+        if not self._raw_cols:
             return None
 
-        col_type = infer_col_type(signals_schema, self._db_cols[0])
-        for col in self._db_cols[1:]:
+        col_type = infer_col_type(signals_schema, self._raw_cols[0])
+        for col in self._raw_cols[1:]:
             if infer_col_type(signals_schema, col) != col_type:
                 raise DataChainColumnError(
                     str(self),
@@ -321,7 +323,7 @@ class Func(Function):  # noqa: PLW1641
             col_type = self.get_result_type(signals_schema)
         inner, _ = unwrap_optional(col_type)
         return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self._db_cols
+            _source_is_nullable(c, signals_schema) for c in self._raw_cols
         )
 
     def get_result_type(
@@ -360,7 +362,7 @@ class Func(Function):  # noqa: PLW1641
         if not signals_schema:
             return
 
-        for arg in self._db_cols:
+        for arg in self._raw_cols:
             if not isinstance(arg, str):
                 continue
             t_with_sub = signals_schema.get_column_type(arg, with_subtree=True)
@@ -401,19 +403,18 @@ class Func(Function):  # noqa: PLW1641
             return col.get_column(signals_schema, table=table)
 
         if isinstance(col, str) and not string_as_literal:
-            if (
-                signals_schema is not None
-                and (resolved := signals_schema.resolve_arm_path(col)) is not None
-            ):
-                col = ColumnMeta.to_db_name(resolved)
-            column_sql_type = (
-                python_to_sql(signals_schema.get_column_type(col))
-                if signals_schema
-                else sql_type
-            )
+            if signals_schema is not None:
+                if (resolved := signals_schema.resolve_arm_path(col)) is not None:
+                    col = resolved
+                node = resolve_db_column(signals_schema._graph, col)
+                column_sql_type = python_to_sql(node.typ)
+                col_name = node.dotted
+            else:
+                column_sql_type = sql_type
+                col_name = col
             if inspect.isclass(column_sql_type):
                 column_sql_type = column_sql_type()
-            column = Column(col, column_sql_type)
+            column = Column(col_name, column_sql_type)
             column.table = table
             return column
 
@@ -478,7 +479,7 @@ class Func(Function):  # noqa: PLW1641
 
         cols = [
             self._resolve_col(col, sql_type, signals_schema, table)
-            for col in self._db_cols
+            for col in self._raw_cols
         ]
 
         kwargs = {
@@ -511,7 +512,7 @@ class _TagAwareFunc(Func):
         label: str | None = None,
         table: "TableClause | None" = None,
     ) -> Column:
-        col = self._db_cols[0] if self._db_cols else None
+        col = self._raw_cols[0] if self._raw_cols else None
         if signals_schema is not None and isinstance(col, str):
             tag_path = signals_schema.type_tag_column(col)
             if tag_path is not None:
@@ -552,7 +553,7 @@ class CastFunc(Func):
         self._validate_sql_func_columns(signals_schema)
 
         sql_type = self.args[0]
-        source_col = self._db_cols[0]
+        source_col = self._raw_cols[0]
         value = self._resolve_col(
             source_col,
             sql_type,
@@ -595,7 +596,7 @@ def infer_col_type(
     elif isinstance(col, str):
         result_type = signals_schema.get_column_type(col)
     elif isinstance(col, Column):
-        result_type = signals_schema.get_column_type(col.name)
+        result_type = signals_schema.get_column_type(col.signal_name)
     elif isinstance(col, ColumnElement):
         result_type = bind_expr(col, signals_schema._graph).py_type
     else:

@@ -16,10 +16,33 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
+from datachain.lib.utils import DataChainColumnError
 from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.sql.types import SQLType
 
 from .errors import SignalSchemaError
+
+
+def validate_signal_names(names: Iterable[str], *, allow_sys: bool = True) -> None:
+    """Validate user-created top-level signal or column names."""
+    reserved_suffix = f"{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+    for name in names:
+        if "." in name:
+            raise DataChainColumnError(
+                name,
+                "dotted signal names are not allowed; use nested DataModels instead",
+            )
+        if name.endswith(reserved_suffix):
+            raise DataChainColumnError(
+                name,
+                f"signal names ending with reserved '{reserved_suffix}'"
+                " suffix are not allowed",
+            )
+        if not allow_sys and name == "sys":
+            raise DataChainColumnError(
+                name, "reserved 'sys' signal cannot be defined by user"
+            )
+
 
 KeyPresence = tuple[str, str | None] | None
 NodeKind = Literal[
@@ -388,6 +411,29 @@ class SchemaGraph:
             for n in self.added_file_nodes
             if n.added_file_info and n.added_file_info.field == field
         }
+
+    def validate_collisions(self, *, with_sys: bool = False) -> None:
+        """Raise DataChainColumnError if any two leaves share a physical DB column."""
+
+        def _label(node: SchemaNode) -> str:
+            return ".".join(node.path[:-1]) if node.is_type_tag else node.dotted
+
+        for _, first, second in self.db_collisions:
+            raise DataChainColumnError(
+                _label(second),
+                f"maps to the same export column as '{_label(first)}'; "
+                "rename one of the columns",
+            )
+        if with_sys and "sys" not in self.roots:
+            for node in self.all_leaves:
+                cf = node.db_name.casefold()
+                if cf in ("sys__id", "sys__rand"):
+                    sys_col = "sys.id" if cf == "sys__id" else "sys.rand"
+                    raise DataChainColumnError(
+                        node.dotted,
+                        f"maps to the same export column as '{sys_col}'; "
+                        "rename one of the columns",
+                    )
 
     def missing_file_fields(self, table_cols: Iterable[str]) -> list[AddedFileColumn]:
         added_set = set(self.added_file_nodes)
