@@ -1,4 +1,5 @@
-from typing import TypeAlias
+from collections.abc import Iterator
+from typing import Any, TypeAlias
 
 import sqlalchemy as sa
 from sqlalchemy import Float, Integer, cast
@@ -13,7 +14,7 @@ class ColumnMeta(type):
         return name.replace(".", DEFAULT_DELIMITER)
 
     def __getattr__(cls, name: str):
-        return cls(ColumnMeta.to_db_name(name))
+        return cls(name)
 
     @staticmethod
     def is_nested(name: str) -> bool:
@@ -25,6 +26,7 @@ class Column(sa.ColumnClause, metaclass=ColumnMeta):
 
     def __init__(self, text, type_=None, is_literal=False, _selectable=None):
         """Dataset column."""
+        self.signal_name = text
         self.name = ColumnMeta.to_db_name(text)
         super().__init__(
             self.name, type_=type_, is_literal=is_literal, _selectable=_selectable
@@ -33,7 +35,7 @@ class Column(sa.ColumnClause, metaclass=ColumnMeta):
     def __getattr__(self, name: str):
         if name == "negation_clause":
             raise AttributeError(name)
-        return Column(self.name + DEFAULT_DELIMITER + name)
+        return Column(f"{self.signal_name}.{name}")
 
     def __truediv__(self, other):
         return sa_func.divide(self, other, type_=Float)
@@ -59,3 +61,21 @@ class Column(sa.ColumnClause, metaclass=ColumnMeta):
 C = Column
 
 ColumnExpr: TypeAlias = sa.ColumnElement
+
+
+def iter_expr_nodes(expr: Any) -> Iterator[Any]:
+    """Yield each distinct node in an expression DAG once in pre-order."""
+    if expr is None:
+        return
+    seen: set[int] = set()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in seen:
+            continue
+        seen.add(nid)
+        yield node
+        get_children = getattr(node, "get_children", None)
+        if get_children is not None:
+            stack.extend(reversed(tuple(get_children())))

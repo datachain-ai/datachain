@@ -7,7 +7,6 @@ import warnings
 import weakref
 from collections.abc import (
     Callable,
-    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -32,18 +31,7 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from pydantic import BaseModel, Field, ValidationError, create_model
-from sqlalchemy import and_, asc, cast, desc, nulls_last, or_
-from sqlalchemy.sql import operators as sa_operators
-from sqlalchemy.sql.elements import (
-    AsBoolean,
-    BinaryExpression,
-    BooleanClauseList,
-    Cast,
-    Grouping,
-    Label,
-    UnaryExpression,
-)
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
+from sqlalchemy import asc, desc, nulls_last
 
 from datachain import json
 from datachain.func import literal
@@ -64,11 +52,9 @@ from datachain.lib.convert.unflatten import (
 )
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
-    TYPE_TAG_FIELD,
     DataModel,
     DataType,
     annotation_parts,
-    arm_selector,
     compute_model_fingerprint,
     is_mapping_annotation,
     is_sequence_annotation,
@@ -80,9 +66,30 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.file import File
 from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
+from datachain.lib.schema.errors import (
+    SetupError,
+    SignalRemoveError,
+    SignalResolvingError,
+    SignalResolvingTypeError,
+    SignalSchemaError,
+    SignalSchemaWarning,
+)
+from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.graph import (
+    AddedFileColumn,
+    SchemaGraph,
+    is_file_owner,
+    merge_root_mapping,
+    tag_col,
+)
+from datachain.lib.schema.resolver import (
+    multiarm_root_error,
+    resolve_arm_node,
+    resolve_db_column,
+    resolve_user_path,
+)
 from datachain.lib.utils import (
     DataChainColumnError,
-    DataChainParamsError,
     type_to_str,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, C, Column, ColumnExpr, ColumnMeta
@@ -125,85 +132,6 @@ NAMES_TO_TYPES = {
 _FILE_BEARING_FIELDS: "MutableMapping[type[BaseModel], tuple]" = (
     weakref.WeakKeyDictionary()
 )
-
-
-class SignalSchemaError(DataChainParamsError):
-    pass
-
-
-class SignalSchemaWarning(RuntimeWarning):
-    pass
-
-
-class SignalResolvingError(SignalSchemaError):
-    def __init__(self, path: list[str] | None, msg: str):
-        self._path = path
-        self._msg = msg
-        if path:
-            name = " '" + ".".join(path) + "'"
-            msg = f"cannot resolve signal name{name}: {msg}"
-        super().__init__(msg)
-
-    def __reduce__(self):
-        return self.__class__, (self._path, self._msg)
-
-
-class SetupError(SignalSchemaError):
-    def __init__(self, name: str, msg: str):
-        self._name = name
-        self._msg = msg
-        super().__init__(f"cannot setup value '{name}': {msg}")
-
-    def __reduce__(self):
-        return self.__class__, (self._name, self._msg)
-
-
-def merge_root_mapping(
-    left_roots: Iterable[str], right_roots: Iterable[str], prefix: str
-) -> dict[str, str]:
-    used = set(left_roots)
-    roots = dict.fromkeys(right_roots)
-    mapping = {}
-    for root in roots:
-        target = root
-        if root in used:
-            base = prefix if root in prefix else prefix + root
-            target = base
-            suffix = 0
-            while target in used or target in roots:
-                suffix += 1
-                target = f"{base}_{suffix}"
-        mapping[root] = target
-        used.add(target)
-    return mapping
-
-
-class SignalResolvingTypeError(SignalResolvingError):
-    def __init__(self, method: str, field: Any, supported_types: str = "`str` type"):
-        self._method = method
-        if isinstance(field, str):
-            # Restoring from pickle; field is the pre-computed message
-            msg = field
-        else:
-            msg = (
-                f"{method} supports only {supported_types}"
-                f" while '{field!r}' has type '{type(field).__name__}'"
-            )
-        super().__init__(None, msg)
-
-    def __reduce__(self) -> tuple[type, tuple]:
-        return self.__class__, (self._method, self._msg)
-
-
-class SignalRemoveError(SignalSchemaError):
-    def __init__(self, path: list[str] | None, msg: str):
-        self._path = path
-        self._msg = msg
-        name = " '" + ".".join(path) + "'" if path else ""
-        super().__init__(f"cannot remove signal name{name}: {msg}")
-
-    def __reduce__(self):
-        return self.__class__, (self._path, self._msg)
 
 
 class CustomType(BaseModel):
@@ -309,51 +237,6 @@ class SignalReader(NamedTuple):
     columns: list[str]
 
 
-def _tag_col(prefix: str) -> str:
-    """DB name of the ``_type_tag`` discriminator under ``prefix``."""
-    return f"{prefix}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
-
-
-# Whether a key node holds a value: its ``(tag, arm)`` discriminator is set (arm
-# None) or names ``arm``; None when the node always holds one.
-KeyPresence = tuple[str, str | None] | None
-
-
-class AddedFileColumn(NamedTuple):
-    path: list[str]
-    field: str
-    presence: KeyPresence
-    owner: type
-    tagged_parent: "tuple[list[str], UnionLayout, Any] | None"
-
-
-def _is_file_owner(owner: Any, field: str | None = None) -> bool:
-    """Whether ``owner`` is ``File``, a ``File`` subclass, or a partial of one
-    that did not override ``field``."""
-    if not isinstance(owner, type):
-        return False
-    if issubclass(owner, File):
-        return field is None or owner._inherits_added_field(field)
-    if getattr(owner, "_partial_fingerprint", None) is None:
-        return False
-    base_name = getattr(owner, "_modelstore_base_name", owner.__name__)
-    orig_name, sep, _ = base_name.partition("Partial_")
-    if not sep or not orig_name:
-        return False
-    orig = ModelStore.get(orig_name)
-    return (
-        orig is not None
-        and issubclass(orig, File)
-        and (field is None or orig._inherits_added_field(field))
-    )
-
-
-def _rebuild_unary(node: UnaryExpression, element: Any) -> Any:
-    if isinstance(node, AsBoolean):
-        return AsBoolean(element, node.operator, node.negate)
-    return element.operate(node.operator)
-
-
 def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelReader:
     """Reader that turns a model's flat columns into an instance."""
 
@@ -367,7 +250,6 @@ def _model_reader(build_model: Callable[[type[BaseModel], dict], Any]) -> ModelR
 @dataclass
 class SignalSchema:
     values: dict[str, DataType]
-    tree: dict[str, Any]
     setup_func: dict[str, Callable]
     setup_values: dict[str, Any] | None
 
@@ -377,13 +259,16 @@ class SignalSchema:
         setup: dict[str, Callable] | None = None,
     ):
         self.values = values
-        self.tree = self._build_tree(values)
 
         self.setup_func = setup or {}
         self.setup_values = None
         for key, func in self.setup_func.items():
             if not callable(func):
                 raise SetupError(key, "value must be function or callable class")
+
+    @cached_property
+    def _graph(self) -> SchemaGraph:
+        return SchemaGraph.from_values(self.values)
 
     def _init_setup_values(self) -> None:
         if self.setup_values is not None:
@@ -722,14 +607,11 @@ class SignalSchema:
         return hidden_fields
 
     def to_udf_spec(self) -> dict[str, type[SQLType] | SQLType]:
-        res = {}
-        for path, type_, has_subtree, _ in self.get_flat_tree():
-            if path[0] in self.setup_func:
-                continue
-            if not has_subtree:
-                db_name = DEFAULT_DELIMITER.join(path)
-                res[db_name] = self._db_leaf_sql_type(path, type_)
-        return res
+        return {
+            node.db_name: node.sql_type()
+            for node in self._graph.all_leaves
+            if node.path[0] not in self.setup_func
+        }
 
     @cached_property
     def _signal_plan(self) -> dict[str, SignalReader]:
@@ -1034,7 +916,7 @@ class SignalSchema:
                 schema[param] = str
                 continue
 
-            schema_type = self._find_in_tree(param.split("."))
+            schema_type = resolve_user_path(self._graph, param).typ
 
             if param_type is Any:
                 schema[param] = schema_type
@@ -1223,17 +1105,7 @@ class SignalSchema:
 
         If column is not found, raises `SignalResolvingError`.
         """
-        for path, _type, has_subtree, _ in self.get_flat_tree():
-            if (with_subtree or not has_subtree) and DEFAULT_DELIMITER.join(
-                path
-            ) == col_name:
-                return _type
-        db = self.to_db_col(col_name)
-        if db != col_name:
-            return self.get_column_type(db, with_subtree=with_subtree)
-        if (err := self.multiarm_root_error(col_name)) is not None:
-            raise err
-        raise SignalResolvingError([col_name], "is not found")
+        return resolve_db_column(self._graph, col_name, with_subtree=with_subtree).typ
 
     def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
@@ -1244,15 +1116,6 @@ class SignalSchema:
             return False
         return is_optional or self.enclosing_type_tag(db_col) is not None
 
-    def _db_leaf_sql_type(self, path: list[str], anno: DataType) -> Any:
-        """SQL type for a leaf at ``path``, marked ``dc_nullable`` per
-        ``is_nullable_column`` so the backend stores real NULL, not the type
-        default."""
-        sql_type = python_to_sql(anno)
-        if self.is_nullable_column(DEFAULT_DELIMITER.join(path), anno):
-            sql_type = SQLType.as_nullable(sql_type)
-        return sql_type
-
     def db_signals(
         self,
         name: str | None = None,
@@ -1260,37 +1123,18 @@ class SignalSchema:
         include_hidden: bool = True,
         include_sentinels: bool = True,
     ) -> list[str] | list[Column]:
-        """
-        Returns DB columns as strings or Column objects with proper types
-        Optionally, it can filter results by specific object, returning only his signals
-        """
-
-        signals = [
-            DEFAULT_DELIMITER.join(path)
-            if not as_columns
-            else Column(
-                DEFAULT_DELIMITER.join(path), self._db_leaf_sql_type(path, _type)
-            )
-            for path, _type, has_subtree, _ in self.get_flat_tree(
+        """Returns DB columns as strings or Column objects with proper types,
+        optionally filtered to a single root or nested object."""
+        target = self.to_db_col(name) if name else ""
+        prefix = f"{target}{DEFAULT_DELIMITER}" if target else ""
+        return [  # type: ignore[return-value]
+            Column(n.db_name, n.sql_type()) if as_columns else n.db_name
+            for n in self._graph.walk(
                 include_hidden=include_hidden, include_sentinels=include_sentinels
             )
-            if not has_subtree
+            if n.is_leaf
+            and (not target or n.db_name == target or n.db_name.startswith(prefix))
         ]
-
-        if name:
-            name = self.to_db_col(name)
-
-            def _raw(s: "str | Column") -> str:
-                # Column.name, not str(Column) — the latter quotes mixed-case names
-                return s.name if isinstance(s, Column) else s
-
-            signals = [
-                s
-                for s in signals
-                if _raw(s) == name or _raw(s).startswith(f"{name}{DEFAULT_DELIMITER}")
-            ]
-
-        return signals  # type: ignore[return-value]
 
     def user_signals(
         self,
@@ -1299,13 +1143,13 @@ class SignalSchema:
         include_sys: bool = False,
     ) -> list[str]:
         return [
-            ".".join(path)
-            for path, _, has_subtree, _ in self.get_flat_tree(
+            node.dotted
+            for node in self._graph.walk(
                 include_hidden=include_hidden,
                 include_sys=include_sys,
                 include_sentinels=False,
             )
-            if not has_subtree
+            if node.is_leaf
         ]
 
     def compare_signals(
@@ -1329,71 +1173,23 @@ class SignalSchema:
             if not isinstance(field, str):
                 raise SignalResolvingTypeError("select()", field)
             # readable arm path (block.name) -> arm-qualified (block.Text.name)
-            field = self.resolve_arm_path(field) or field
-            schema[field] = self._find_in_tree(field.split("."))
+            node = resolve_user_path(self._graph, field)
+            schema[node.dotted] = node.typ
 
         return SignalSchema(schema)
-
-    def _find_in_tree(self, path: list[str]) -> DataType:
-        if val := self.tree.get(".".join(path)):
-            # If the path is a single string, we can directly access it
-            # without traversing the tree.
-            return val[0]
-
-        curr_tree = self.tree
-        curr_type = None
-        i = 0
-        while curr_tree is not None and i < len(path):
-            if val := curr_tree.get(path[i]):
-                curr_type, curr_tree = val
-            else:
-                curr_type = None
-                break
-            i += 1
-
-        if curr_type is None or i < len(path):
-            # If we reached the end of the path and didn't find a type,
-            # or if we didn't traverse the entire path, raise an error.
-            if (err := self.multiarm_root_error(".".join(path))) is not None:
-                raise err
-            raise SignalResolvingError(path, "is not found")
-
-        return curr_type
-
-    @cached_property
-    def _tagged_db_cols(self) -> dict[str, "UnionLayout"]:
-        """DB-name -> layout for every node carrying a ``_type_tag`` discriminator:
-        an ``Optional[DataModel]`` (one model arm + None) or a multi-arm union."""
-        return {
-            DEFAULT_DELIMITER.join(path): layout
-            for path, type_, has_subtree, _ in self.get_flat_tree(
-                include_sentinels=False
-            )
-            if has_subtree and (layout := union_layout(type_)) is not None
-        }
-
-    def _tagged_ancestors(self, db_col: str) -> "Iterator[tuple[str, UnionLayout]]":
-        """``(db_prefix, layout)`` for each ancestor of ``db_col`` (and itself) that is
-        a tagged-union node, innermost (longest prefix) first."""
-        parts = db_col.split(DEFAULT_DELIMITER)
-        for i in range(len(parts), 0, -1):
-            prefix = DEFAULT_DELIMITER.join(parts[:i])
-            if (layout := self._tagged_db_cols.get(prefix)) is not None:
-                yield prefix, layout
 
     def type_tag_column(self, db_col: str) -> str | None:
         """DB name of the ``_type_tag`` discriminator when ``db_col`` is itself a
         tagged-union node (``Optional[DataModel]`` or a multi-arm union), else None."""
-        if db_col in self._tagged_db_cols:
-            return _tag_col(db_col)
-        return None
+        node = self._graph.node_by_db.get(db_col)
+        return node.type_tag_col if node is not None else None
 
     def legacy_tag_columns(self, column_types: Mapping[str, Any]) -> list[str]:
         """Discriminator columns stored as a number: the layout written before arm
         names, which queries over this schema cannot read."""
         legacy = []
-        for prefix in self._tagged_db_cols:
-            tag = _tag_col(prefix)
+        for node in self._graph.tagged_roots:
+            tag = tag_col(node.db_name)
             stored = column_types.get(tag)
             if stored is None:
                 continue
@@ -1401,40 +1197,26 @@ class SignalSchema:
                 legacy.append(tag)
         return legacy
 
-    @cached_property
-    def _tagged_arm_cols(self) -> list[tuple[str, list[tuple[str, str]]]]:
-        """Per tagged node: its discriminator column, and each arm's column prefix
-        with the name its tag holds."""
-        return [
-            (
-                _tag_col(prefix),
-                [
-                    (
-                        f"{prefix}{DEFAULT_DELIMITER}{arm_selector(arm)}"
-                        if layout.use_slots
-                        else prefix,
-                        arm_selector(arm),
-                    )
-                    for arm in layout.arms
-                ],
-            )
-            for prefix, layout in self._tagged_db_cols.items()
-        ]
-
     def infer_type_tags(self, flat: dict[str, Any]) -> None:
         """Fill a pre-flattened record's missing ``_type_tag`` from the arm columns
         carrying a value: ``to_records()`` hides it, so a round trip rebuilds it."""
-        for tag_col, arms in self._tagged_arm_cols:
-            if tag_col in flat:
+        for node in self._graph.tagged_roots:
+            tc = tag_col(node.db_name)
+            if tc in flat:
                 continue
+            arms = (
+                [(c.db_name, c.raw_name) for c in node.children if not c.is_type_tag]
+                if node.is_multiarm_union
+                else [(node.db_name, node.guards[-1].arm_tag)]
+            )
             for arm_col, name in arms:
                 if any(
-                    value is not None
-                    and col != tag_col
-                    and (col == arm_col or col.startswith(arm_col + DEFAULT_DELIMITER))
-                    for col, value in flat.items()
+                    v is not None
+                    and c != tc
+                    and (c == arm_col or c.startswith(arm_col + DEFAULT_DELIMITER))
+                    for c, v in flat.items()
                 ):
-                    flat[tag_col] = name
+                    flat[tc] = name
                     break
 
     def enclosing_type_tag(self, db_col: str) -> str | None:
@@ -1442,289 +1224,65 @@ class SignalSchema:
         ancestor of leaf ``db_col``, or None when ``db_col`` is not such a leaf (or is
         itself a discriminator).
         """
-        for prefix, _ in self._tagged_ancestors(db_col):
-            sentinel = _tag_col(prefix)
-            return None if sentinel == db_col else sentinel
+        node = self._graph.node_by_db.get(db_col)
+        if node is not None:
+            return node.enclosing_tag_col
+        # Handle fallback for an interior path not in node_by_db if ever passed
+        parts = db_col.split(DEFAULT_DELIMITER)
+        for i in range(len(parts), 0, -1):
+            cand = self._graph.node_by_db.get(DEFAULT_DELIMITER.join(parts[:i]))
+            if cand is not None and cand.is_tagged_root:
+                sentinel = tag_col(cand.db_name)
+                return None if sentinel == db_col else sentinel
         return None
 
     def tagged_parent(self, path: str) -> "tuple[str, UnionLayout, Any] | None":
         """The closest optional model or union holding ``path``, as its dotted name,
-        its layout and the arm ``path`` is in; None when there is none. ``path`` is
-        present only when that parent's ``_type_tag`` selects the arm."""
+        its layout and the arm ``path`` is in; None when there is none."""
         if "." in path:
-            parts = path.split(".")
-            cur_tree: dict[str, Any] | None = self.tree
-            closest: tuple[str, UnionLayout, Any] | None = None
-            idx = 0
-            while idx < len(parts) - 1 and cur_tree is not None:
-                key = None
-                end = idx + 1
-                for k in range(len(parts) - 1, idx, -1):
-                    cand = ".".join(parts[idx:k])
-                    if cand in cur_tree:
-                        key, end = cand, k
-                        break
-                if key is None:
-                    return None
-                node_type, sub = cur_tree[key]
-                layout = union_layout(node_type)
-                parent_name = ".".join(parts[:end])
-                if layout is not None and layout.use_slots:
-                    if sub is None or end >= len(parts):
-                        break
-                    arm_entry = sub.get(parts[end])
-                    if arm_entry is None:
-                        break
-                    arm_type, arm_sub = arm_entry
-                    closest = (parent_name, layout, arm_type)
-                    cur_tree = arm_sub
-                    idx = end + 1
-                else:
-                    if layout is not None:
-                        closest = (parent_name, layout, layout.arms[0])
-                    cur_tree = sub
-                    idx = end
-            return closest
-        if path in self.tree:
+            node = self._graph.by_dotted.get(path)
+            return node.tagged_parent_tuple() if node is not None else None
+        if path in self._graph.roots:
             return None
         db_col = ColumnMeta.to_db_name(path)
-        for prefix, layout in self._tagged_ancestors(db_col):
-            if prefix == db_col:
-                continue
-            parent = prefix.split(DEFAULT_DELIMITER)
-            arm = layout.arms[0]
-            if layout.use_slots:
-                name = db_col.split(DEFAULT_DELIMITER)[len(parent)]
-                arm = next(a for a in layout.arms if arm_selector(a) == name)
-            return ".".join(parent), layout, arm
-        return None
+        node = self._graph.leaf_by_db.get(db_col) or self._graph.node_by_db.get(db_col)
+        return node.tagged_parent_tuple() if node is not None else None
 
     def multiarm_union_root(self, col: str) -> str | None:
-        """Dotted name of the outermost multi-arm union enclosing ``col``, else None. A
-        union is atomic, so group_by/select must carry all its columns, not one arm."""
-        db_col = ColumnMeta.to_db_name(col)
-        slots = [p for p, layout in self._tagged_ancestors(db_col) if layout.use_slots]
-        return ".".join(slots[-1].split(DEFAULT_DELIMITER)) if slots else None
-
-    def key_columns(self, name: str) -> tuple[dict[str, str], set[str]]:
-        """DB columns of key ``name`` by their path below it, and the paths of its
-        ``Optional[DataModel]`` nodes. Such a node's tag names its model class, so it is
-        not a column: keys compare whether the node holds a value (``key_presence``).
-        A multi-arm union keeps its tag, which names the active arm."""
-        root = self.to_db_col(name)
-        columns: list[str] = self.resolve(name).db_signals()  # type: ignore[assignment]
-        optional = {
-            _tag_col(prefix): prefix
-            for prefix, layout in self._tagged_db_cols.items()
-            if not layout.use_slots
-        }
-        return (
-            {col.removeprefix(root): col for col in columns if col not in optional},
-            {optional[col].removeprefix(root) for col in columns if col in optional},
-        )
-
-    def key_presence(self, name: str, path: str) -> KeyPresence:
-        """Whether the node at ``path`` below key ``name`` holds a value, told by its
-        innermost tagged node within the key: ``(tag, None)`` when that tag is set,
-        ``(tag, arm)`` when it names the union arm holding the node. None when it
-        always does: a model under an absent parent still reads as a model."""
-        root = self.to_db_col(name)
-        node = root + path
-        for prefix, layout in self._tagged_ancestors(node):
-            if len(prefix) < len(root):
-                break
-            if layout.use_slots and prefix != node:
-                arm = node[len(prefix) + len(DEFAULT_DELIMITER) :]
-                return _tag_col(prefix), arm.split(DEFAULT_DELIMITER)[0]
-            return _tag_col(prefix), None
-        return None
+        """Dotted name of the outermost multi-arm union enclosing ``col``, else None."""
+        node = self._graph.by_dotted.get(col)
+        if node is None and ("." in col or DEFAULT_DELIMITER in col):
+            sep = "." if "." in col else DEFAULT_DELIMITER
+            try:
+                node = resolve_arm_node(self._graph, col)
+            except SignalResolvingError:
+                parts = col.split(sep)
+                lookup = self._graph.by_dotted if sep == "." else self._graph.node_by_db
+                for i in range(len(parts) - 1, 0, -1):
+                    if (node := lookup.get(sep.join(parts[:i]))) is not None:
+                        break
+        if node is None:
+            node = self._graph.node_by_db.get(ColumnMeta.to_db_name(col))
+        root = self._graph.multiarm_root_for(node) if node is not None else None
+        return root.dotted if root is not None else None
 
     def added_file_columns(self) -> list[AddedFileColumn]:
         """Added ``File`` fields in this schema, with path, owner, and presence."""
-        found: list[AddedFileColumn] = []
-
-        def walk(
-            tree: dict[str, Any],
-            prefix: list[str],
-            presence: KeyPresence,
-            owner: type | None,
-            tagged: "tuple[list[str], UnionLayout, Any] | None",
-        ) -> None:
-            for field, (type_, subtree) in tree.items():
-                path = [*prefix, *field.split(".")]
-                if subtree is not None:
-                    layout = union_layout(type_)
-                    tag = _tag_col(DEFAULT_DELIMITER.join(path))
-                    if layout is not None and layout.use_slots:
-                        for arm, (arm_type, arm_tree) in subtree.items():
-                            if arm_tree is not None:
-                                arm_inner, _ = unwrap_optional(arm_type)
-                                walk(
-                                    arm_tree,
-                                    [*path, arm],
-                                    (tag, arm),
-                                    ModelStore.to_pydantic(arm_inner),
-                                    (path, layout, arm_type),
-                                )
-                    else:
-                        inner, _ = unwrap_optional(type_)
-                        walk(
-                            subtree,
-                            path,
-                            (tag, None) if layout else presence,
-                            ModelStore.to_pydantic(inner),
-                            (path, layout, layout.arms[0]) if layout else tagged,
-                        )
-                    continue
-                if (
-                    len(path) >= 2
-                    and field in File._ADDED_COLUMNS
-                    and owner is not None
-                    and _is_file_owner(owner, field)
-                    and type_ == File.model_fields[field].annotation
-                ):
-                    found.append(AddedFileColumn(path, field, presence, owner, tagged))
-
-        walk(self.tree, [], None, None, None)
-        return found
-
-    def _walk_model_node(
-        self, path: Sequence[str]
-    ) -> tuple[type | None, KeyPresence] | None:
-        """Resolve model owner and presence for structured model path ``path``."""
-        cur_tree: dict[str, Any] | None = self.tree
-        presence: KeyPresence = None
-        owner: type | None = None
-        prefix: list[str] = []
-        idx = 0
-        while idx < len(path) and cur_tree is not None:
-            key = None
-            end = idx + 1
-            for k in range(len(path), idx, -1):
-                cand = ".".join(path[idx:k])
-                if cand in cur_tree:
-                    key, end = cand, k
-                    break
-            if key is None:
-                return None
-            node_type, sub = cur_tree[key]
-            prefix = [*prefix, *key.split(".")]
-            layout = union_layout(node_type)
-            tag = _tag_col(DEFAULT_DELIMITER.join(prefix))
-            if layout is not None and layout.use_slots:
-                if sub is None or end >= len(path):
-                    return None
-                arm = path[end]
-                arm_entry = sub.get(arm)
-                if arm_entry is None:
-                    return None
-                arm_type, arm_sub = arm_entry
-                arm_inner, _ = unwrap_optional(arm_type)
-                owner = ModelStore.to_pydantic(arm_inner)
-                presence = (tag, arm)
-                prefix = [*prefix, arm]
-                cur_tree = arm_sub
-                idx = end + 1
-            else:
-                inner, _ = unwrap_optional(node_type)
-                owner = ModelStore.to_pydantic(inner)
-                if layout is not None:
-                    presence = (tag, None)
-                cur_tree = sub
-                idx = end
-        return (owner, presence) if idx == len(path) else None
-
-    def file_owner(self, path: Sequence[str], field: str | None = None) -> type | None:
-        node = self._walk_model_node(path)
-        if node is not None and _is_file_owner(node[0], field):
-            return node[0]
-        return None
-
-    def has_file_owner(self, path: Sequence[str], field: str | None = None) -> bool:
-        return self.file_owner(path, field) is not None
-
-    def presence_for_path(self, path: Sequence[str]) -> KeyPresence:
-        node = self._walk_model_node(path)
-        return None if node is None else node[1]
-
-    def reject_union_keys(self, method: str, *paths: str) -> None:
-        """Raise when a diff key touches a multi-arm union: the comparison runs over
-        its columns, and an inactive arm's NULL has no order."""
-        for path in paths:
-            if (root := self.multiarm_union_root(path)) is not None:
-                raise DataChainColumnError(
-                    root,
-                    f"a Union cannot be a {method}() key: its inactive arms are NULL"
-                    " and never compare equal; key on another column",
-                )
-
-    @staticmethod
-    def _field_type(cur: DataType, name: str) -> "DataType | None":
-        """Annotation of model field ``name`` on ``cur`` (unwrapping Optional), or
-        None when ``cur`` is not a model or has no such field."""
-        fr = ModelStore.to_pydantic(unwrap_optional(cur)[0])
-        if fr is None or name not in fr.model_fields:
-            return None
-        return fr.model_fields[name].annotation  # type: ignore[return-value]
-
-    def _select_union_arm(
-        self, layout: "UnionLayout", segment: str
-    ) -> tuple[int | None, DataType | None, int]:
-        """The single arm ``segment`` selects, by arm type name (consumes it) or a
-        model field name (does not). An arm name wins; an ambiguous field raises.
-        Returns ``(index, arm, consumed)``; index None when nothing matches."""
-        # an arm name is exact and unique, so it wins over any field of that name
-        for idx, arm in enumerate(layout.arms):
-            if arm_selector(arm) == segment:
-                return idx, arm, 1
-        matches = [
-            (idx, arm, 0)
-            for idx, arm in enumerate(layout.arms)
-            if (fr := ModelStore.to_pydantic(arm)) is not None
-            and segment in fr.model_fields
+        return [
+            n.added_file_info
+            for n in self._graph.added_file_nodes
+            if n.added_file_info is not None
         ]
-        if len(matches) > 1:
-            names = ", ".join(arm_selector(arm) for _, arm, _ in matches)
-            raise SignalResolvingError(
-                [segment],
-                f"is ambiguous across union arms ({names}); reference it with a "
-                "type-qualified path like '<signal>.<ArmType>' or "
-                "'<signal>.<ArmType>.<field>'",
-            )
-        if matches:
-            return matches[0]
-        return None, None, 0
 
     def resolve_arm_path(self, path: str) -> str | None:
         """Validate + normalize a readable arm path, e.g. ``block.name`` ->
         ``block.Text.name`` (arms are stored under their type name). ``path`` may be
         dotted or ``__``-joined. None when not a multi-arm union arm; raises on an
         ambiguous field."""
-        parts = path.split(".") if "." in path else path.split(DEFAULT_DELIMITER)
-        if len(parts) < 2 or parts[0] not in self.values:
+        if path in self._graph.roots:
             return None
-        cur: DataType = self.values[parts[0]]
-        out = [parts[0]]
-        rewrote = False
-        i = 1
-        while i < len(parts):
-            layout = union_layout(cur)
-            if layout is not None and layout.use_slots:
-                idx, arm, consumed = self._select_union_arm(layout, parts[i])
-                if idx is None or arm is None:
-                    return None
-                cur = arm
-                out.append(arm_selector(arm))
-                rewrote = True
-                i += consumed
-            else:
-                nxt = self._field_type(cur, parts[i])
-                if nxt is None:
-                    return None
-                out.append(parts[i])
-                cur = nxt
-                i += 1
-        return ".".join(out) if rewrote else None
+        node = resolve_arm_node(self._graph, path)
+        return node.dotted if node is not None else None
 
     def to_db_col(self, name: str) -> str:
         """Readable signal/arm path -> DB column name, e.g. ``block.name`` ->
@@ -1734,30 +1292,7 @@ class SignalSchema:
     def multiarm_root_error(self, name: str) -> "DataChainColumnError | None":
         """Error for referencing a signal that has no single column — a multi-arm
         union or an Optional model — by its root name; None if ``name`` is fine."""
-        if "." in name:
-            name_path = name.split(".")
-        elif DEFAULT_DELIMITER in name:
-            name_path = name.split(DEFAULT_DELIMITER)
-        else:
-            name_path = [name]
-        for path, type_, _, _ in self.get_flat_tree():
-            if path != name_path:
-                continue
-            layout = union_layout(type_)
-            if layout is None:
-                return None
-            if layout.use_slots:
-                hint = (
-                    "a multi-arm Union signal has no single column; reference "
-                    "a specific arm (e.g. C('col.int')) or a scalar key instead"
-                )
-            else:
-                hint = (
-                    "an Optional model signal has no single column; reference "
-                    "a nested field (e.g. C('addr.city')) or use func.isnone"
-                )
-            return DataChainColumnError(name, hint)
-        return None
+        return multiarm_root_error(self._graph, name)
 
     def order_by_column(
         self, db_col: str, *, descending: bool = False
@@ -1765,84 +1300,23 @@ class SignalSchema:
         """Order-by expression for a nullable column with explicit ``NULLS LAST``
         (SQLite sorts NULLs first otherwise). None when ``db_col`` isn't nullable."""
         try:
-            anno = self.get_column_type(db_col)
+            node = resolve_db_column(self._graph, db_col, with_subtree=False)
         except SignalResolvingError:
             return None
-        if not self.is_nullable_column(db_col, anno):
+        if not node.is_nullable():
             return None
         col = Column(db_col)
         return nulls_last(desc(col) if descending else asc(col))
 
     def enrich_expr_types(self, expr: "ColumnExpr") -> "ColumnExpr":
-        """Rebuild a ColumnExpr expression with typed columns from the schema.
-
-        dc.C("col") creates untyped columns (NullType). This method rebuilds the
-        expression tree replacing them with typed columns so SQLAlchemy propagates
-        types correctly through operators.
-        """
-
-        typed_cols = {
-            c.name: c for c in self.db_signals(as_columns=True) if isinstance(c, Column)
-        }
-
-        def replace_col(node, **_kw):
-            # readable arm path (C("block.name")) -> arm-qualified column
-            if not isinstance(node, Column):
-                return None
-            db_col = self.to_db_col(node.name)
-            if db_col in typed_cols:
-                return typed_cols[db_col]
-            if (err := self.multiarm_root_error(node.name)) is not None:
-                raise err
-            return None
-
-        # Reconstruct explicitly so SQLAlchemy recomputes node types from rewritten
-        # children (a plain clone would keep stale cached types).
-        def rebuild(node):  # noqa: PLR0911
-            if isinstance(node, Column):
-                replaced = replace_col(node)
-                return node if replaced is None else replaced
-            if isinstance(node, Label):
-                return rebuild(node.element).label(node.name)
-            if isinstance(node, Grouping):
-                return Grouping(rebuild(node.element))
-            if isinstance(node, BinaryExpression):
-                if node.operator in (
-                    sa_operators.between_op,
-                    sa_operators.not_between_op,
-                ) and hasattr(node.right, "clauses"):
-                    return rebuild(node.left).operate(
-                        node.operator,
-                        *[rebuild(c) for c in node.right.clauses],
-                        symmetric=bool(node.modifiers.get("symmetric")),
-                    )
-                return rebuild(node.left).operate(node.operator, rebuild(node.right))
-            if isinstance(node, BooleanClauseList):
-                joiner = or_ if node.operator is sa_operators.or_ else and_
-                return joiner(*[rebuild(c) for c in node.clauses])
-            if isinstance(node, UnaryExpression) and node.operator is not None:
-                return _rebuild_unary(node, rebuild(node.element))
-            if isinstance(node, Cast):
-                return cast(rebuild(node.clause), node.typeclause.type)
-            # other node types: rewrite columns in place, leave literals untouched
-            if any(isinstance(n, Column) for n in iterate(node)):
-                return replacement_traverse(node, {}, replace_col)
-            return node
-
-        return rebuild(expr)
+        """Rebuild a ColumnExpr expression with typed columns from the schema."""
+        return bind_expr(expr, self._graph).sa_expr
 
     @staticmethod
     def _optionalize(py_type: DataType, nullable: bool) -> DataType:
         """Wrap a derived/result column type as ``Optional[T]`` when it may hold
         NULL, so the persisted schema stays nullable and None round-trips."""
         return (py_type | None) if nullable else py_type  # type: ignore[return-value]
-
-    @staticmethod
-    def _expr_references_nullable(expr: "ColumnExpr") -> bool:
-        return any(
-            isinstance(node, Column) and getattr(node.type, "dc_nullable", False)
-            for node in iterate(expr)
-        )
 
     def group_by(
         self, partition_by: Sequence[str], new_column: Sequence[Column]
@@ -1873,14 +1347,11 @@ class SignalSchema:
 
         if not args:
             return self
-
         leaf_signals = set(self.user_signals(include_hidden=True, include_sys=True))
         keep = set(leaf_signals)
-
         for signal in args:
             if not isinstance(signal, str):
                 raise SignalResolvingTypeError("select_except()", signal)
-
             root = self.multiarm_union_root(signal)
             if root is not None and root != signal:
                 raise SignalRemoveError(
@@ -1888,7 +1359,6 @@ class SignalSchema:
                     f"a Union is atomic; exclude the whole signal ({root!r}), "
                     "not one of its arms",
                 )
-
             matches = {
                 s for s in leaf_signals if s == signal or s.startswith(f"{signal}.")
             }
@@ -1898,7 +1368,6 @@ class SignalSchema:
                     "select_except() error - the signal does not exist",
                 )
             keep -= matches
-
         return self.to_partial(*sorted(keep)) if keep else SignalSchema({})
 
     def clone_without_file_signals(self) -> "SignalSchema":
@@ -1949,11 +1418,8 @@ class SignalSchema:
                 new_values[name] = sql_to_python(val)
             elif isinstance(value, ColumnExpr):
                 # adding new signal
-                enriched = self.enrich_expr_types(value)
-                new_values[name] = self._optionalize(
-                    sql_to_python(enriched),
-                    self._expr_references_nullable(enriched),
-                )
+                bound = bind_expr(value, self._graph)
+                new_values[name] = self._optionalize(bound.py_type, bound.nullable)
             else:
                 new_values[name] = value
 
@@ -2030,12 +1496,10 @@ class SignalSchema:
         # Flatten after renaming. A trailing underscore in a root overlaps
         # the DB delimiter, including on a model's _type_tag. Leaves go last,
         # so a model node never shadows a column of the same DB name.
-        flat = sorted(right_schema.get_flat_tree(), key=lambda node: not node[2])
+        flat = sorted(right_schema._graph.all_nodes, key=lambda node: node.is_leaf)
         renames = {
-            DEFAULT_DELIMITER.join(path): ColumnMeta.to_db_name(
-                merged_name(".".join(path))
-            )
-            for path, _, _, _ in flat
+            node.db_name: ColumnMeta.to_db_name(merged_name(node.dotted))
+            for node in flat
         }
         return SignalSchema(merged), renames
 
@@ -2051,11 +1515,10 @@ class SignalSchema:
         return SignalSchema(self.values | missing_schema)
 
     def get_signals(self, target_type: type[DataModel]) -> Iterator[str]:
-        for path, type_, has_subtree, _ in self.get_flat_tree():
-            # isclass guards issubclass against a Union; unwrap keeps Optional[File].
-            inner, _ = unwrap_optional(type_)
-            if has_subtree and isclass(inner) and issubclass(inner, target_type):
-                yield ".".join(path)
+        for node in self._graph.all_nodes:
+            inner, _ = unwrap_optional(node.typ)
+            if not node.is_leaf and isclass(inner) and issubclass(inner, target_type):
+                yield node.dotted
 
     def create_model(self, name: str) -> type[DataModel]:
         fields = {key: (value, None) for key, value in self.values.items()}
@@ -2068,60 +1531,18 @@ class SignalSchema:
                 **fields,  # type: ignore[arg-type]
             )
 
-    @staticmethod
-    def _build_tree(
-        values: dict[str, DataType],
-    ) -> dict[str, tuple[DataType, dict | None]]:
-        return {
-            name: (val, SignalSchema._build_tree_for_type(val))
-            for name, val in values.items()
-        }
-
     def get_flat_tree(
         self,
         include_hidden: bool = True,
         include_sys: bool = True,
         include_sentinels: bool = True,
     ) -> Iterator[tuple[list[str], DataType, bool, int]]:
-        yield from self._get_flat_tree(
-            self.tree, [], 0, include_hidden, include_sys, include_sentinels
-        )
-
-    def _get_flat_tree(
-        self,
-        tree: dict,
-        prefix: list[str],
-        depth: int,
-        include_hidden: bool,
-        include_sys: bool,
-        include_sentinels: bool,
-    ) -> Iterator[tuple[list[str], DataType, bool, int]]:
-        for name, (type_, substree) in tree.items():
-            suffix = name.split(".")
-            new_prefix = prefix + suffix
-            if not include_sys and new_prefix and new_prefix[0] == "sys":
-                continue
-            if not include_sentinels and name == TYPE_TAG_FIELD:
-                continue
-            hidden_fields = getattr(type_, "_hidden_fields", None)
-            if hidden_fields and substree and not include_hidden:
-                substree = {
-                    field: info
-                    for field, info in substree.items()
-                    if field not in hidden_fields
-                }
-
-            has_subtree = substree is not None
-            yield new_prefix, type_, has_subtree, depth
-            if substree is not None:
-                yield from self._get_flat_tree(
-                    substree,
-                    new_prefix,
-                    depth + 1,
-                    include_hidden,
-                    include_sys,
-                    include_sentinels,
-                )
+        for node in self._graph.walk(
+            include_hidden=include_hidden,
+            include_sys=include_sys,
+            include_sentinels=include_sentinels,
+        ):
+            yield list(node.path), node.typ, not node.is_leaf, node.depth
 
     def print_tree(
         self,
@@ -2156,17 +1577,14 @@ class SignalSchema:
         include_sentinels: bool = False,
     ):
         paths = [
-            path
-            for path, _, has_subtree, _ in self.get_flat_tree(
+            list(node.path)
+            for node in self._graph.walk(
                 include_hidden=include_hidden, include_sentinels=include_sentinels
             )
-            if not has_subtree
+            if node.is_leaf
         ]
-        max_length = max([len(path) for path in paths], default=0)
-        return [
-            path + [""] * (max_length - len(path)) if len(path) < max_length else path
-            for path in paths
-        ], max_length
+        max_length = max((len(path) for path in paths), default=0)
+        return [path + [""] * (max_length - len(path)) for path in paths], max_length
 
     def __or__(self, other):
         new_values = dict(self.values)
@@ -2210,61 +1628,6 @@ class SignalSchema:
             warn_with=_warn,
             register_pydantic=True,
         )
-
-    # `_type_tag` = the active arm's selector name (``int``, ``Pet``), or NULL for None
-    # — the same name that keys the arm's columns. Leading-underscore internal column.
-    _TYPE_TAG_TYPE = str | None  # type: ignore[valid-type]
-
-    @staticmethod
-    def _model_subtree(
-        fr: type[BaseModel], is_optional: bool
-    ) -> dict[str, tuple[DataType, dict | None]]:
-        """Flat tree for a model, prepending the ``_type_tag`` discriminator when the
-        field is ``Optional[DataModel]``."""
-        subtree = SignalSchema._build_tree_for_model(fr) or {}
-        if is_optional:
-            sentinel: tuple[Any, Any] = (SignalSchema._TYPE_TAG_TYPE, None)
-            subtree = {TYPE_TAG_FIELD: sentinel, **subtree}
-        return subtree
-
-    @staticmethod
-    def _union_subtree(
-        layout: "UnionLayout",
-    ) -> dict[str, tuple[DataType, dict | None]]:
-        """Subtree for a multi-arm union: ``_type_tag`` plus one slot per arm."""
-        sentinel: tuple[Any, Any] = (SignalSchema._TYPE_TAG_TYPE, None)
-        subtree: dict[str, tuple[DataType, dict | None]] = {TYPE_TAG_FIELD: sentinel}
-        for arm in layout.arms:
-            arm_sub = (
-                SignalSchema._build_tree_for_model(fr)
-                if (fr := ModelStore.to_pydantic(arm)) is not None
-                else None
-            )
-            subtree[arm_selector(arm)] = (arm, arm_sub)
-        return subtree
-
-    @staticmethod
-    def _build_tree_for_type(
-        model: DataType,
-    ) -> dict[str, tuple[DataType, dict | None]] | None:
-        if (layout := union_layout(model)) is not None and layout.use_slots:
-            return SignalSchema._union_subtree(layout)
-        inner, is_optional = unwrap_optional(model)
-        if (fr := ModelStore.to_pydantic(inner)) is not None:
-            return SignalSchema._model_subtree(fr, is_optional)
-        return None
-
-    @staticmethod
-    def _build_tree_for_model(
-        model: type[BaseModel],
-    ) -> dict[str, tuple[DataType, dict | None]] | None:
-        res: dict[str, tuple[DataType, dict | None]] = {}
-
-        for name, f_info in model.model_fields.items():
-            anno = f_info.annotation
-            res[name] = (anno, SignalSchema._build_tree_for_type(anno))  # type: ignore[assignment, arg-type]
-
-        return res
 
     def to_partial(self, *columns: str) -> "SignalSchema":  # noqa: C901, PLR0915
         """Return a schema that contains only the requested signals.
@@ -2315,28 +1678,19 @@ class SignalSchema:
 
         def _validate_and_split_path(column: str) -> list[str]:
             parts = column.split(".")
-            if parts[0] not in self.tree:
-                raise SignalSchemaError(f"Column {column} not found in the schema")
-
-            curr_type, curr_tree = self.tree[parts[0]]
-
-            for part in parts[1:]:
-                if curr_tree is None:
-                    raise SignalSchemaError(f"Column {column} not found in the schema")
-
-                node = curr_tree.get(part)
-                if node is None:
-                    inner, _ = unwrap_optional(curr_type)
-                    parent_model = ModelStore.to_pydantic(inner)
-                    if parent_model is not None:
+            for i in range(1, len(parts) + 1):
+                if ".".join(parts[:i]) not in self._graph.by_dotted:
+                    parent = (
+                        self._graph.by_dotted.get(".".join(parts[: i - 1]))
+                        if i > 1
+                        else None
+                    )
+                    if parent is not None and parent.model_cls is not None:
                         raise SignalSchemaError(
-                            f"Field {part} not found in custom type "
-                            f"{parent_model.__name__}"
+                            f"Field {parts[i - 1]} not found in custom type "
+                            f"{parent.model_cls.__name__}"
                         )
                     raise SignalSchemaError(f"Column {column} not found in the schema")
-
-                curr_type, curr_tree = node
-
             return parts
 
         def _merge_selection(parts: list[str]) -> None:
@@ -2428,7 +1782,7 @@ class SignalSchema:
                             for fname in File._ADDED_COLUMNS
                             if fname in model.model_fields
                             and fname not in field_types
-                            and _is_file_owner(model, fname)
+                            and is_file_owner(model, fname)
                         ),
                     }
                 )

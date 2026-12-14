@@ -4,15 +4,16 @@ from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
 import sqlalchemy
 from sqlalchemy.sql.elements import BindParameter
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
+from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain.error import DataChainSkipException
 
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
 from datachain.func import base
 from datachain.lib.data_model import DataModel, DataType
+from datachain.lib.schema.expr import bind_expr
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
+from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr, iter_expr_nodes
 from datachain.utils import getenv_bool
 
 if TYPE_CHECKING:
@@ -74,7 +75,7 @@ def resolve_columns(
             plain_bind_params: list[BindParameter] = []
             func_bind_replacements: dict[int, ColumnExpr] = {}
 
-            for element in iterate(expr):
+            for element in iter_expr_nodes(expr):
                 if not isinstance(element, BindParameter):
                     continue
                 if isinstance(element.value, Function):
@@ -94,7 +95,7 @@ def resolve_columns(
                     lambda element, **_kwargs: func_bind_replacements.get(id(element)),
                 )
 
-            return self.signals_schema.enrich_expr_types(expr)
+            return bind_expr(expr, self.signals_schema._graph).sa_expr
 
         for arg in args:
             if isinstance(arg, Function):

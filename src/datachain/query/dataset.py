@@ -31,7 +31,7 @@ from sqlalchemy.sql.selectable import (
     SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
+from sqlalchemy.sql.visitors import replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
 from datachain.catalog import catalog as _catalog
@@ -63,12 +63,8 @@ from datachain.job import Job
 from datachain.lib.data_model import NULLABLE_SCALARS
 from datachain.lib.file import File
 from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
-from datachain.lib.signal_schema import (
-    KeyPresence,
-    SignalSchema,
-    SignalSchemaError,
-    merge_root_mapping,
-)
+from datachain.lib.schema.graph import KeyPresence, merge_root_mapping
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.progress import (
     CombinedDownloadCallback,
@@ -76,7 +72,7 @@ from datachain.progress import (
     tqdm,
 )
 from datachain.project import Project
-from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
+from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr, iter_expr_nodes
 from datachain.query.session import Session
 from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
@@ -357,42 +353,14 @@ def _added_file_column_expr(
     return sa.type_coerce(value, sql_type)
 
 
-def _check_added_file_column_collisions(signals: SignalSchema) -> None:
-    added = signals.added_file_columns()
-    if not added:
-        return
-    leaf_paths_by_db: dict[str, list[list[str]]] = {}
-    for path, _, has_subtree, _ in signals.get_flat_tree(include_sentinels=True):
-        if not has_subtree:
-            leaf_paths_by_db.setdefault(
-                DEFAULT_DELIMITER.join(path).casefold(), []
-            ).append(path)
-    for info in added:
-        db_name = DEFAULT_DELIMITER.join(info.path)
-        for other in leaf_paths_by_db.get(db_name.casefold(), ()):
-            if other != info.path:
-                raise SignalSchemaError(
-                    f"Physical column name collision on '{db_name}': added File field "
-                    f"'{'.'.join(info.path)}' collides with existing signal "
-                    f"'{'.'.join(other)}'"
-                )
-
-
 def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
     """Defaults for new File fields, preserving optional/union presence."""
-    _check_added_file_column_collisions(signals)
-    cols = []
-    for info in signals.added_file_columns():
-        name = DEFAULT_DELIMITER.join(info.path)
-        if name in table.c:
-            continue
-        parent = DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
-        if not any(column.name.startswith(parent) for column in table.c):
-            continue
-        cols.append(
-            _added_file_column_expr(info.field, info.presence, table.c).label(name)
+    return [
+        _added_file_column_expr(info.field, info.presence, table.c).label(
+            DEFAULT_DELIMITER.join(info.path)
         )
-    return cols
+        for info in signals._graph.missing_file_fields(table.c.keys())
+    ]
 
 
 @frozen
@@ -2580,7 +2548,7 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
         if isinstance(expr, Function):
             expr = expr.get_column()
         count_star: set[int] = set()
-        for elem in iterate(expr):
+        for elem in iter_expr_nodes(expr):
             if isinstance(elem, sa_count):
                 # count(*) names no column.
                 count_star.update(

@@ -52,8 +52,8 @@ if TYPE_CHECKING:
     from datachain.catalog import Catalog
     from datachain.data_storage import AbstractWarehouse
     from datachain.data_storage.codec import RowCodec
+    from datachain.lib.schema.graph import KeyPresence
     from datachain.lib.settings import Settings
-    from datachain.lib.signal_schema import KeyPresence
     from datachain.lib.udf_signature import UdfSignature
     from datachain.query.batch import RowsOutput
 

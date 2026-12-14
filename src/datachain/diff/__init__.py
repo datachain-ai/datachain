@@ -5,7 +5,10 @@ from typing import TYPE_CHECKING, cast
 import sqlalchemy as sa
 
 from datachain.func import ifelse
-from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.schema.errors import SignalResolvingError
+from datachain.lib.schema.graph import pair_compare_nodes
+from datachain.lib.schema.resolver import resolve_user_path
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import String
@@ -57,17 +60,15 @@ def _default_compare(
 
     def nodes(schema: SignalSchema, keys: list[str]) -> list[tuple[str, bool]]:
         paths = [schema.to_db_col(k) for k in keys]
-        tree = schema.get_flat_tree(include_sys=False)
-        names = [(DEFAULT_DELIMITER.join(p), sub) for p, _, sub, _ in tree]
         # Skip keys with their fields and parent models; the parents' other
         # fields stay.
         return [
-            (n, sub)
-            for n, sub in names
+            (node.db_name, not node.is_leaf)
+            for node in schema._graph.walk(include_sys=False)
             if not any(
-                k == n
-                or k.startswith(n + DEFAULT_DELIMITER)
-                or n.startswith(k + DEFAULT_DELIMITER)
+                k == node.db_name
+                or k.startswith(node.db_name + DEFAULT_DELIMITER)
+                or node.db_name.startswith(k + DEFAULT_DELIMITER)
                 for k in paths
             )
         ]
@@ -78,36 +79,15 @@ def _default_compare(
     return [n for n, sub in left_nodes if not sub]
 
 
-def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool]]:
-    """Each node under ``name`` by its DB path relative to ``name``: its DB name
-    and whether it is a model node."""
-    prefix = schema.to_db_col(name)
-    nodes = (
-        (DEFAULT_DELIMITER.join(path), sub)
-        for path, _, sub, _ in schema.resolve(name).get_flat_tree(include_sys=False)
-    )
-    return {db.removeprefix(prefix): (db, sub) for db, sub in nodes}
-
-
 def _pair_leaves(
     left: SignalSchema, right: SignalSchema, names: list[str], right_names: list[str]
 ) -> tuple[list[str] | None, list[str] | None]:
     """DB columns of each compared pair, matched by their path under it; None when
     the shapes differ."""
-    lpaths = [_paths(left, name) for name in names]
-    rpaths = [_paths(right, name) for name in right_names]
-    lcols: list[str] = []
-    rcols: list[str] = []
-    for lp, rp in zip(lpaths, rpaths, strict=True):
-        if {(k, sub) for k, (_, sub) in lp.items()} != {
-            (k, sub) for k, (_, sub) in rp.items()
-        }:
-            return None, None
-        for path, (col, sub) in lp.items():
-            if not sub:
-                lcols.append(col)
-                rcols.append(rp[path][0])
-    return lcols, rcols
+    return pair_compare_nodes(
+        [resolve_user_path(left._graph, n) for n in names],
+        [resolve_user_path(right._graph, n) for n in right_names],
+    )
 
 
 def _pair_keys(
@@ -132,7 +112,7 @@ def _status(
     return sa.case(*branches, else_=matched) if branches else matched
 
 
-def _compare(  # noqa: C901
+def _compare(  # noqa: C901, PLR0912
     left: "DataChain",
     right: "DataChain",
     on: str | Sequence[str],
@@ -177,8 +157,17 @@ def _compare(  # noqa: C901
 
     right_schema = right.signals_schema.clone_without_sys_signals()
 
-    left.signals_schema.reject_union_keys("diff", *on)
-    right.signals_schema.reject_union_keys("diff", *(right_on or on))
+    for sch, paths in (
+        (left.signals_schema, on),
+        (right.signals_schema, right_on or on),
+    ):
+        for path in paths:
+            if (root := sch.multiarm_union_root(path)) is not None:
+                raise DataChainColumnError(
+                    root,
+                    "a Union cannot be a diff() key: its inactive arms are NULL"
+                    " and never compare equal; key on another column",
+                )
 
     default_compare = not compare
     if compare:
@@ -219,16 +208,8 @@ def _compare(  # noqa: C901
         else set()
     )
     default_md5_cols = (
-        {
-            DEFAULT_DELIMITER.join(info.path)
-            for info in schema.added_file_columns()
-            if info.field == "md5"
-        }
-        & {
-            DEFAULT_DELIMITER.join(info.path)
-            for info in right_schema.added_file_columns()
-            if info.field == "md5"
-        }
+        schema._graph.inherited_file_columns("md5")
+        & right_schema._graph.inherited_file_columns("md5")
         & synthesized_md5
         if default_compare
         else set()
@@ -375,13 +356,6 @@ def compare_and_split(
     return chains
 
 
-def _is_file_md5_col(schema: SignalSchema, db_col: str) -> bool:
-    return any(
-        info.field == "md5" and DEFAULT_DELIMITER.join(info.path) == db_col
-        for info in schema.added_file_columns()
-    )
-
-
 def _by_md5(
     differs: list[sa.ColumnElement[bool]],
     left: SignalSchema,
@@ -398,7 +372,10 @@ def _by_md5(
         rm = cast("list[str]", right.resolve(md5[1]).db_signals())[0]
     except SignalResolvingError:
         return differs
-    if not (_is_file_md5_col(left, lm) and _is_file_md5_col(right, rm)):
+    if not (
+        lm in left._graph.inherited_file_columns("md5")
+        and rm in right._graph.inherited_file_columns("md5")
+    ):
         return differs
     left_md5, right_md5 = C(lm), right_column(rm)
     both = sa.func.coalesce(sa.and_(left_md5 != "", right_md5 != ""), sa.false())

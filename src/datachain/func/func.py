@@ -1,8 +1,10 @@
 import copy
 import inspect
+import operator
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import cast as typing_cast
 
 from sqlalchemy import Integer, asc, desc, nulls_last
 from sqlalchemy import cast as sa_cast
@@ -10,9 +12,9 @@ from sqlalchemy.sql import func as sa_func
 from sqlalchemy.sql.elements import ColumnElement
 
 from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.expr import bind_expr
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import numeric
@@ -33,38 +35,16 @@ if TYPE_CHECKING:
 ColT = Union[str, tuple, Column, ColumnExpr, "Func"]
 
 
-def _referenced_column_names(expr: Any) -> list[str]:
-    """Column names referenced in a ``ColumnExpr`` tree, e.g. ``["a"]`` for
-    ``C("a") > 5``."""
-    names: list[str] = []
-
-    def _walk(node: Any) -> None:
-        if isinstance(node, Column) and getattr(node, "name", None):
-            names.append(node.name)
-        get_children = getattr(node, "get_children", None)
-        if get_children is not None:
-            for child in get_children():
-                _walk(child)
-
-    _walk(expr)
-    return names
-
-
 def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> bool:
     """True when ``col`` resolves to a column that may hold NULL — a leaf under an
     ``Optional[DataModel]`` or an ``Optional[basic]`` column, a nullable ``Func``
-    operand, or a ``ColumnExpr`` referencing a nullable column (so nullability
-    propagates through composed expressions and comparisons)."""
+    operand, or a ``ColumnExpr`` referencing a nullable column."""
     if signals_schema is None:
         return False
     if isinstance(col, Func):
         return col.is_nullable_result(signals_schema)
     if not isinstance(col, str):
-        # ColumnExpr operand: nullable if any referenced column is.
-        return any(
-            _source_is_nullable(name, signals_schema)
-            for name in _referenced_column_names(col)
-        )
+        return bind_expr(col, signals_schema._graph).nullable
     db_col = signals_schema.to_db_col(col)
     if signals_schema.enclosing_type_tag(db_col) is not None:
         return True
@@ -189,221 +169,126 @@ class Func(Function):  # noqa: PLW1641
 
         return list[col_type] if self.is_array else col_type  # type: ignore[valid-type]
 
+    def _binop(
+        self,
+        name: str,
+        fn: Callable,
+        other: ColT | float,
+        *,
+        reverse: bool = False,
+        result_type: "DataType | None" = None,
+        literal_types: tuple[type, ...] = (int, float),
+    ) -> "Func":
+        if isinstance(other, literal_types):
+            inner = (
+                (lambda a, fn=fn, other=other: fn(other, a))
+                if reverse
+                else (lambda a, fn=fn, other=other: fn(a, other))
+            )
+            return Func(name, inner, [self], result_type=result_type)
+        operand = typing_cast("ColT", other)
+        cols = [operand, self] if reverse else [self, operand]
+        return Func(name, fn, cols, result_type=result_type)
+
     def __add__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("add", lambda a: a + other, [self])
-        return Func("add", lambda a1, a2: a1 + a2, [self, other])
+        return self._binop("add", operator.add, other)
 
     def __radd__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("add", lambda a: other + a, [self])
-        return Func("add", lambda a1, a2: a1 + a2, [other, self])
+        return self._binop("add", operator.add, other, reverse=True)
 
     def __sub__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("sub", lambda a: a - other, [self])
-        return Func("sub", lambda a1, a2: a1 - a2, [self, other])
+        return self._binop("sub", operator.sub, other)
 
     def __rsub__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("sub", lambda a: other - a, [self])
-        return Func("sub", lambda a1, a2: a1 - a2, [other, self])
+        return self._binop("sub", operator.sub, other, reverse=True)
 
     def __mul__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("mul", lambda a: a * other, [self])
-        return Func("mul", lambda a1, a2: a1 * a2, [self, other])
+        return self._binop("mul", operator.mul, other)
 
     def __rmul__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("mul", lambda a: other * a, [self])
-        return Func("mul", lambda a1, a2: a1 * a2, [other, self])
+        return self._binop("mul", operator.mul, other, reverse=True)
 
     def __truediv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("div", lambda a: _truediv(a, other), [self], result_type=float)
-        return Func("div", _truediv, [self, other], result_type=float)
+        return self._binop("div", _truediv, other, result_type=float)
 
     def __rtruediv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("div", lambda a: _truediv(other, a), [self], result_type=float)
-        return Func("div", _truediv, [other, self], result_type=float)
+        return self._binop("div", _truediv, other, reverse=True, result_type=float)
 
     def __floordiv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "floordiv", lambda a: _floordiv(a, other), [self], result_type=int
-            )
-        return Func("floordiv", _floordiv, [self, other], result_type=int)
+        return self._binop("floordiv", _floordiv, other, result_type=int)
 
     def __rfloordiv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "floordiv", lambda a: _floordiv(other, a), [self], result_type=int
-            )
-        return Func("floordiv", _floordiv, [other, self], result_type=int)
+        return self._binop("floordiv", _floordiv, other, reverse=True, result_type=int)
 
     def __mod__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("mod", lambda a: a % other, [self], result_type=int)
-        return Func("mod", lambda a1, a2: a1 % a2, [self, other], result_type=int)
+        return self._binop("mod", operator.mod, other, result_type=int)
 
     def __rmod__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("mod", lambda a: other % a, [self], result_type=int)
-        return Func("mod", lambda a1, a2: a1 % a2, [other, self], result_type=int)
+        return self._binop("mod", operator.mod, other, reverse=True, result_type=int)
 
     def __and__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "and", lambda a: numeric.bit_and(a, other), [self], result_type=int
-            )
-        return Func(
-            "and",
-            numeric.bit_and,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("and", numeric.bit_and, other, result_type=int)
 
     def __rand__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "and", lambda a: numeric.bit_and(other, a), [self], result_type=int
-            )
-        return Func(
-            "and",
-            numeric.bit_and,
-            [other, self],
-            result_type=int,
-        )
+        return self._binop("and", numeric.bit_and, other, reverse=True, result_type=int)
 
     def __or__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "or", lambda a: numeric.bit_or(a, other), [self], result_type=int
-            )
-        return Func("or", numeric.bit_or, [self, other], result_type=int)
+        return self._binop("or", numeric.bit_or, other, result_type=int)
 
     def __ror__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "or", lambda a: numeric.bit_or(other, a), [self], result_type=int
-            )
-        return Func("or", numeric.bit_or, [other, self], result_type=int)
+        return self._binop("or", numeric.bit_or, other, reverse=True, result_type=int)
 
     def __xor__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "xor", lambda a: numeric.bit_xor(a, other), [self], result_type=int
-            )
-        return Func(
-            "xor",
-            numeric.bit_xor,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("xor", numeric.bit_xor, other, result_type=int)
 
     def __rxor__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "xor", lambda a: numeric.bit_xor(other, a), [self], result_type=int
-            )
-        return Func(
-            "xor",
-            numeric.bit_xor,
-            [other, self],
-            result_type=int,
-        )
+        return self._binop("xor", numeric.bit_xor, other, reverse=True, result_type=int)
 
     def __rshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "rshift",
-                lambda a: numeric.bit_rshift(a, other),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "rshift",
-            numeric.bit_rshift,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("rshift", numeric.bit_rshift, other, result_type=int)
 
     def __rrshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "rshift",
-                lambda a: numeric.bit_rshift(other, a),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "rshift",
-            numeric.bit_rshift,
-            [other, self],
-            result_type=int,
+        return self._binop(
+            "rshift", numeric.bit_rshift, other, reverse=True, result_type=int
         )
 
     def __lshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "lshift",
-                lambda a: numeric.bit_lshift(a, other),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "lshift",
-            numeric.bit_lshift,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("lshift", numeric.bit_lshift, other, result_type=int)
 
     def __rlshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "lshift",
-                lambda a: numeric.bit_lshift(other, a),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "lshift",
-            numeric.bit_lshift,
-            [other, self],
-            result_type=int,
+        return self._binop(
+            "lshift", numeric.bit_lshift, other, reverse=True, result_type=int
         )
 
     def __lt__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("lt", lambda a: a < other, [self], result_type=bool)
-        return Func("lt", lambda a1, a2: a1 < a2, [self, other], result_type=bool)
+        return self._binop(
+            "lt", operator.lt, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __le__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("le", lambda a: a <= other, [self], result_type=bool)
-        return Func("le", lambda a1, a2: a1 <= a2, [self, other], result_type=bool)
+        return self._binop(
+            "le", operator.le, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __eq__(self, other):
-        if isinstance(other, (int, float, str)):
-            return Func("eq", lambda a: a == other, [self], result_type=bool)
-        return Func("eq", lambda a1, a2: a1 == a2, [self, other], result_type=bool)
+        return self._binop(
+            "eq", operator.eq, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __ne__(self, other):
-        if isinstance(other, (int, float, str)):
-            return Func("ne", lambda a: a != other, [self], result_type=bool)
-        return Func("ne", lambda a1, a2: a1 != a2, [self, other], result_type=bool)
+        return self._binop(
+            "ne", operator.ne, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __gt__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("gt", lambda a: a > other, [self], result_type=bool)
-        return Func("gt", lambda a1, a2: a1 > a2, [self, other], result_type=bool)
+        return self._binop(
+            "gt", operator.gt, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __ge__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("ge", lambda a: a >= other, [self], result_type=bool)
-        return Func("ge", lambda a1, a2: a1 >= a2, [self, other], result_type=bool)
+        return self._binop(
+            "ge", operator.ge, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def label(self, label: str) -> "Func":
         new = copy.copy(self)
@@ -534,7 +419,7 @@ class Func(Function):  # noqa: PLW1641
 
         if isinstance(col, ColumnElement) and signals_schema is not None:
             # resolve arm paths inside an expression operand (e.g. case/ifelse)
-            return signals_schema.enrich_expr_types(col)
+            return bind_expr(col, signals_schema._graph, table=table).sa_expr
 
         return col
 
@@ -607,7 +492,7 @@ class Func(Function):  # noqa: PLW1641
             for k, v in self.kwargs.items()
         }
         args = [
-            signals_schema.enrich_expr_types(a)
+            bind_expr(a, signals_schema._graph, table=table).sa_expr
             if signals_schema is not None and isinstance(a, ColumnElement)
             else a
             for a in self.args
@@ -712,7 +597,7 @@ def infer_col_type(
     elif isinstance(col, Column):
         result_type = signals_schema.get_column_type(col.name)
     elif isinstance(col, ColumnElement):
-        result_type = sql_to_python(signals_schema.enrich_expr_types(col))
+        result_type = bind_expr(col, signals_schema._graph).py_type
     else:
         raise DataChainColumnError(
             str(col),
