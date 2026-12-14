@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import inspect
 import os
 import stat
 import subprocess
@@ -139,6 +140,13 @@ class TestTreeFileModelAndPersistence:
             0o755,
             digest,
         )
+
+    def test_as_tree_file_sentinel_signature_repr(self):
+        for cls in (File, TreeFile):
+            sig = inspect.signature(cls.as_tree_file)
+            assert "<object object at" not in str(sig)
+            for param_name in ("mode", "digest"):
+                assert repr(sig.parameters[param_name].default) == "<UNSET>"
 
     def test_fresh_process_reload_and_export(self, tmp_path, catalog_tmpfile):
         src, sub_out = tmp_path / "src", tmp_path / "out"

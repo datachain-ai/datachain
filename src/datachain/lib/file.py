@@ -74,7 +74,17 @@ FileType = Literal["binary", "text", "image", "video", "audio"]
 PARTIAL_READ_BLOCK_SIZE = 1024 * 1024
 TAR_READ_BLOCK_SIZE = 5 * 1024 * 1024
 
-_UNSET: Any = object()
+
+class _UnsetType:
+    """Sentinel type for omitted optional arguments."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<UNSET>"
+
+
+_UNSET = _UnsetType()
 
 
 class VFileError(DataChainError):
@@ -500,8 +510,8 @@ class File(DataModel):
         self,
         relpath: str,
         *,
-        mode: int | None = _UNSET,
-        digest: str | None = _UNSET,
+        mode: int | _UnsetType | None = _UNSET,
+        digest: str | _UnsetType | None = _UNSET,
     ) -> "TreeFile":
         """Convert this file to a `TreeFile`.
 
@@ -526,8 +536,8 @@ class File(DataModel):
         file = TreeFile(
             **data,
             relpath=relpath,
-            mode=None if mode is _UNSET else mode,
-            digest=None if digest is _UNSET else digest,
+            mode=None if isinstance(mode, _UnsetType) else mode,
+            digest=None if isinstance(digest, _UnsetType) else digest,
         )
         file._set_stream(
             self._catalog,

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from pydantic import Field, field_validator
 
 from datachain.client.writeconfig import WriteConfig
-from datachain.lib.file import _UNSET, File, FileError
+from datachain.lib.file import _UNSET, File, FileError, _UnsetType
 from datachain.lib.file_export import ExportPlacement, _atomic_write_local, _sha256_copy
 
 if TYPE_CHECKING:
@@ -69,13 +69,13 @@ class TreeFile(File):
         self,
         relpath: str,
         *,
-        mode: int | None = _UNSET,
-        digest: str | None = _UNSET,
+        mode: int | _UnsetType | None = _UNSET,
+        digest: str | _UnsetType | None = _UNSET,
     ) -> "TreeFile":
         return super().as_tree_file(
             relpath,
-            mode=self.mode if mode is _UNSET else mode,
-            digest=self.digest if digest is _UNSET else digest,
+            mode=self.mode if isinstance(mode, _UnsetType) else mode,
+            digest=self.digest if isinstance(digest, _UnsetType) else digest,
         )
 
     def _on_write_open(self) -> None:
