@@ -833,6 +833,15 @@ def test_signal_schema_model_name_collision_and_repeated_builtins(
         with pytest.raises(SignalSchemaError, match="Score@v1"):
             SignalSchema(schema_dict).serialize()
 
+    # Distinct classes sharing a name with identical serialized fields still serialize.
+    class IdenticalUserScore(DataModel):
+        points: int
+
+    IdenticalUserScore.__name__ = "Score"
+    IdenticalUserScore._modelstore_base_name = "Score"  # type: ignore[attr-defined]
+    ser_same = SignalSchema({"a": UserScore, "b": IdenticalUserScore}).serialize()
+    assert ser_same["a"] == "Score@v1" and ser_same["b"] == "Score@v1"
+
     for schema_dict in (
         {"u": UserCheck, "c": Check},
         {"c": Check, "u": UserCheck},
@@ -915,7 +924,10 @@ def test_judge_rejects_coerced_verdict_types(
     assert score.value is None
 
 
-def test_judge_verdict_json_schema_and_system_prompt_separation(fake_llm, test_session):
+def test_judge_verdict_json_schema_and_system_prompt_separation(
+    fake_llm, test_session, monkeypatch
+):
+    from datachain.evals import judges as judges_mod
     from datachain.evals.judges import (
         _NumericAbstainVerdict,
         _NumericVerdict,
@@ -983,3 +995,26 @@ def test_judge_verdict_json_schema_and_system_prompt_separation(fake_llm, test_s
         "type": "text",
         "text": "<context>\nCheck page 1\n</context>",
     }
+
+    # Missing dependency (ImportError) during input resolution propagates fail-fast.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            judges_mod,
+            "resolve_parts",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ImportError("av missing")),
+        )
+        with pytest.raises(ImportError, match="av missing"):
+            dc.read_values(x=["a"], session=test_session).settings(
+                llm="openai/gpt-4o-mini"
+            ).map(s=evals.judge("x", "ok?")).to_values("s")
+
+    # Invalid judge() static config fails fast at construction time.
+    for bad_args in (
+        {"col": "", "prompt": "ok"},
+        {"col": "x", "prompt": "   "},
+        {"col": "x", "prompt": "ok", "llm": "  "},
+        {"col": "x", "prompt": "ok", "type": "audio"},
+        {"col": "x", "prompt": "ok", "max_input_tokens": 0},
+    ):
+        with pytest.raises(ValueError):
+            evals.judge(**bad_args)  # type: ignore[arg-type]

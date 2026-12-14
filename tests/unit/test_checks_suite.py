@@ -943,6 +943,48 @@ def test_schema_nested_fingerprint_cache_invalidation_and_cycles(
         != checks.schema("p", _OuterValB).identity()
     )
 
+
+def test_schema_fingerprint_tracks_annotated_callables_and_generics() -> None:
+    from typing import Generic, TypeVar
+
+    _T = TypeVar("_T")
+
+    class _MinCheck:
+        def __init__(self, lo: int) -> None:
+            self.lo = lo
+
+        def __call__(self, v: int) -> int:
+            if v < self.lo:
+                raise ValueError("too low")
+            return v
+
+    class _GenBox(BaseModel, Generic[_T]):
+        item: _T
+
+    class _InnerA(BaseModel):
+        model_config = ConfigDict(strict=False)
+        n: int
+
+    class _InnerB(BaseModel):
+        model_config = ConfigDict(strict=True)
+        n: int
+
+    class _MetaA(BaseModel):
+        lam: Annotated[int, AfterValidator(lambda v: v + 1)]
+        obj: Annotated[int, AfterValidator(_MinCheck(1))]
+        fld: Annotated[int, Field(ge=0)] = 0
+        box: _GenBox[_InnerA]
+
+    class _MetaB(BaseModel):
+        lam: Annotated[int, AfterValidator(lambda v: v + 2)]
+        obj: Annotated[int, AfterValidator(_MinCheck(9))]
+        fld: Annotated[int, Field(ge=5)] = 5
+        box: _GenBox[_InnerB]
+
+    assert (
+        checks.schema("p", _MetaA).identity() != checks.schema("p", _MetaB).identity()
+    )
+
     # Cyclic / self-referential model must not infinite-loop and remains deterministic.
     class _CyclicNode(BaseModel):
         value: int
@@ -1787,3 +1829,43 @@ def test_media_non_seekable_streaming_zero_wav_and_io_errors(
             lambda *_a, **_kw: _Stream(big_png, seekable=False, fail_on="seekable"),
         )
         assert checks.media().evaluate(big_f) == checks.Check(passed=True)
+
+
+def test_media_audio_missing_deps_and_base_exception_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing optional audio deps: .m4a needs av; corrupt WAV keeps wave error.
+    m4a_f = _file(tmp_path, "clip.m4a", b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 32)
+    bad_wav = _file(
+        tmp_path, "bad_hdr.wav", b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 20
+    )
+    with monkeypatch.context() as mp:
+        from datachain.checks import validation as chk_val
+
+        mp.setattr(chk_val, "_try_import_av", lambda: None)
+        mp.setattr(chk_val, "_try_import_soundfile", lambda: None)
+        m4a_res = checks.media().evaluate(m4a_f)
+        assert m4a_res.passed is None and m4a_res.error == "missing_dependency: av"
+        wav_bad = checks.media().evaluate(bad_wav)
+        assert wav_bad.passed is False and wav_bad.rules == ["corrupt_audio"]
+
+    # BaseException (e.g. KeyboardInterrupt) closes the file handle and propagates.
+    closed_flag = False
+    img_f = _file(tmp_path, "abort.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    class _AbortStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            nonlocal closed_flag
+            closed_flag = True
+
+        def read(self, _n: int = -1) -> bytes:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dc.File, "open", lambda *_a, **_kw: _AbortStream())
+        with pytest.raises(KeyboardInterrupt):
+            checks.media().evaluate(img_f)
+    assert closed_flag is True
