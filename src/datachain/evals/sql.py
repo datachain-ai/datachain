@@ -127,14 +127,14 @@ def project_typed(
 def snapshot_cols(
     chain: DataChain, cols: Sequence[str], *, persist: bool = False
 ) -> DataChain:
-    """Prune unused root columns; persist only when multi-pass & upstream has steps."""
+    """Prune unused root columns; persist if multi-pass & (steps or delta)."""
     schema = chain.signals_schema
     had_steps = bool(chain._query.steps)
     roots = list(dict.fromkeys(schema.to_db_col(c).split("__", 1)[0] for c in cols))
     non_sys = [k for k in schema.values if k != "sys"]
     if len(roots) < len(non_sys):
         chain = chain.select(*roots)
-    return chain.persist() if (persist and had_steps) else chain
+    return chain.persist() if (persist and (had_steps or chain.delta)) else chain
 
 
 # ---------------------------------------------------------------------------

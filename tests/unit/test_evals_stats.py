@@ -20,6 +20,7 @@ from datachain.checks import Check
 from datachain.evals import Score
 from datachain.evals.resampling import adjust_pvalues, mcnemar_exact_p
 from datachain.evals.sql import arm_sort_key
+from datachain.lib.model_store import ModelStore
 
 
 class Meta(DataModel):
@@ -571,7 +572,11 @@ def test_diff_statuses_changes_reasons_and_dot_paths(test_session):
     assert top1 == [("b", -4.0)]
 
 
-def test_diff_check_partial_error_optional_model_and_errors(test_session):
+def test_diff_check_partial_error_optional_model_and_errors(test_session, monkeypatch):
+    monkeypatch.setattr(
+        ModelStore, "store", {k: dict(v) for k, v in ModelStore.store.items()}
+    )
+
     class OptWrap(DataModel):
         tag: Literal["a", "b"]
 
@@ -820,6 +825,67 @@ def test_diff_unified_status_vocabulary(test_session):
         ("t1", 1.0, 0.0, "ok", "ok", None, "r1"),
         ("t2", None, None, None, "error", None, "io"),
     ]
+
+
+def test_diff_delta_dataset_without_steps(test_session):
+    # Direct dc.read_dataset(..., delta=True) has zero upstream steps, so
+    # snapshot_cols(..., persist=True) must still persist to clear the delta flag
+    # before distinct()/merge() in evals.diff().
+    dc.read_values(
+        arm=["v1", "v1", "v2", "v2"],
+        task=["t1", "t2", "t1", "t2"],
+        grade=[Score(value=1.0), Score(value=0.0), Score(value=0.0), Score(value=1.0)],
+        session=test_session,
+    ).save("eval_delta_exact")
+    ds_exact = dc.read_dataset(
+        "eval_delta_exact", delta=True, delta_on="task", session=test_session
+    )
+    assert ds_exact.delta
+    assert not ds_exact._query.steps
+    diff_exact = evals.diff(
+        ds_exact, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
+    )
+    assert not diff_exact.delta
+    assert [
+        (r["task"], r["change"], r["delta"])
+        for r in diff_exact.order_by("task").to_records()
+    ] == [("t1", "regressed", -1.0), ("t2", "improved", 1.0)]
+
+    # Same when extra columns exist so snapshot_cols() prunes via .select(*roots).
+    dc.read_values(
+        arm=["v1", "v2"],
+        task=["t1", "t1"],
+        grade=[1.0, 0.5],
+        extra=["unused_a", "unused_b"],
+        session=test_session,
+    ).save("eval_delta_pruned")
+    ds_pruned = dc.read_dataset(
+        "eval_delta_pruned", delta=True, delta_on="task", session=test_session
+    )
+    assert ds_pruned.delta
+    assert not ds_pruned._query.steps
+    diff_pruned = evals.diff(
+        ds_pruned, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
+    )
+    assert not diff_pruned.delta
+    assert diff_pruned.to_list("task", "change", "delta") == [("t1", "regressed", -0.5)]
+
+    # Empty delta=True dataset also clears delta and returns empty diff
+    dc.read_values(
+        arm=["v1"],
+        task=["t1"],
+        grade=[1.0],
+        session=test_session,
+    ).filter(C("arm") == "nope").save("eval_delta_empty")
+    ds_empty = dc.read_dataset(
+        "eval_delta_empty", delta=True, delta_on="task", session=test_session
+    )
+    assert ds_empty.delta
+    diff_empty = evals.diff(
+        ds_empty, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
+    )
+    assert not diff_empty.delta
+    assert diff_empty.to_records() == []
 
 
 # ---------------------------------------------------------------------------
@@ -1127,7 +1193,11 @@ def test_evals_preserve_chain_settings(test_session):
         assert res._settings.llm == "test/model"
 
 
-def test_evals_strict_model_typing_and_input_validation(test_session):
+def test_evals_strict_model_typing_and_input_validation(test_session, monkeypatch):
+    monkeypatch.setattr(
+        ModelStore, "store", {k: dict(v) for k, v in ModelStore.store.items()}
+    )
+
     # Unrelated models matching Score/Check field names and types are NOT duck-typed
     class ScoreLookalike(DataModel):
         value: float | None
