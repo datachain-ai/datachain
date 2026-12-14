@@ -68,6 +68,8 @@ class AbstractWarehouse(ABC, Serializable):
     INSERT_FLUSH_INTERVAL: float = 2.0
     # Bumped when full join results change, so checkpoints of the old ones miss.
     FULL_JOIN_VERSION: int = 0
+    # Reading any row reads this many neighboring rows, e.g. a ClickHouse granule.
+    READ_GRANULE_SIZE: int = 1
 
     schema: "schema.Schema"
     db: "DatabaseEngine"

@@ -871,6 +871,8 @@ class UDFStep(Step, ABC):
                         rows_total=rows_to_process,
                         batch_size=self.batch_size,
                         parts=parts,
+                        read_granule_size=catalog.warehouse.READ_GRANULE_SIZE,
+                        min_task_size=self.min_task_size or 1,
                     )
 
                     # Run the UDFDispatcher in another process to avoid needing
@@ -3365,8 +3367,9 @@ class DatasetQuery:
         workers can optionally be specified as >= 1 for a specific number of workers,
         or set to True for the default of all nodes in the cluster.
         As well, a custom minimum task size (min_task_size) can be provided to send
-        at least that minimum number of rows to each distributed worker, mostly useful
-        if there are a very large number of small tasks to process.
+        at least that minimum number of rows in each task to distributed workers
+        and to parallel processes, mostly useful if there are a very large number
+        of small tasks to process.
         """
         query = self.clone()
         query.steps.append(

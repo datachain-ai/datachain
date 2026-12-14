@@ -25,6 +25,8 @@ import datachain as dc
 
 Each process loads its own copy of your function and of any model it uses. Watch the memory: eight processes that each hold a 2 GB model need 16 GB.
 
+In a local run, the processes take rows in small tasks, so a process that finishes early takes rows that the others have not started. Slow rows that sit next to each other, such as large files in one directory, are spread across the processes. With `partition_by`, each task holds whole partitions. `settings(min_task_size=N)` gives each process at least N consecutive rows at a time, so with fewer than N rows per process some processes stay idle.
+
 A `settings()` call applies to every operation that follows it in the chain. A later `settings()` call changes only the values it sets, and `reset_settings()` restores the defaults.
 
 ## Distributed Execution
@@ -241,7 +243,7 @@ Settings are passed to `settings()` in the chain:
 |---|---|---|
 | `parallel` | 1 | Processes on each worker, or on your machine in a local run. `True` uses one per available CPU. |
 | `workers` | The job's start count | Workers an operation asks for. Studio only. |
-| `min_task_size` | 1 | Minimum rows per task. Studio only. |
+| `min_task_size` | 1 | Minimum rows per task. |
 | `prefetch` | 16, or 2 in `batch_map()` | Files each process downloads ahead, or batches in `batch_map()`. `0` turns it off. See [Async Prefetch](#async-prefetch). |
 | `prefetch_bytes` | 512 MiB | Total size of the files each process downloads ahead in `map()` and `gen()`. See [Async Prefetch](#async-prefetch). |
 | `batch_size` | 10,000 locally, 8,192 in Studio | Rows written to the database at once. Lower it if results are large and memory runs out. For rows per `batch_map()` call, use its `batch` argument. |
