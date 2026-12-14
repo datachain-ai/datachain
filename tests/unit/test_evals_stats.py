@@ -1039,6 +1039,39 @@ def test_evals_strict_model_typing_and_input_validation(test_session):
         evals.compare(c_models, by="arm", metric="sl")
     with pytest.raises(TypeError, match="metric column"):
         evals.compare(c_models, by="arm", metric="cl")
+
+    # ModelStore-reconstructed versioned Score/Check from datachain modules still work,
+    # while a same-named model from another module is rejected.
+    class RebuiltScore(DataModel):
+        value: float | None = None
+        status: str = "ok"
+        reason: str = ""
+
+    RebuiltScore._modelstore_base_name = "Score"  # type: ignore[attr-defined]
+    RebuiltScore._modelstore_module = Score.__module__  # type: ignore[attr-defined]
+
+    class ForeignScore(DataModel):
+        value: float | None = None
+        status: str = "ok"
+        reason: str = ""
+
+    ForeignScore._modelstore_base_name = "Score"  # type: ignore[attr-defined]
+    ForeignScore._modelstore_module = "user_app.models"  # type: ignore[attr-defined]
+
+    c_ver = dc.read_values(
+        arm=["a", "b"],
+        sv=[RebuiltScore(value=1.0, status="ok", reason="r")] * 2,
+        fv=[ForeignScore(value=1.0, status="ok", reason="r")] * 2,
+        session=test_session,
+    )
+    assert [
+        r["mean"] for r in evals.compare(c_ver, by="arm", metric="sv").to_records()
+    ] == [
+        1.0,
+        1.0,
+    ]
+    with pytest.raises(TypeError, match="metric column"):
+        evals.compare(c_ver, by="arm", metric="fv")
     with pytest.raises(TypeError, match="system column"):
         evals.compare(c_models, by="arm", metric="v", on="sys__id")
     with pytest.raises(TypeError, match="sequence of names"):

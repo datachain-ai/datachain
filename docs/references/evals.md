@@ -38,7 +38,7 @@ scored = (
 
 Use `evals.compare()` to compare arms with bootstrap confidence intervals and
 significance tests (reporting `n_error`, `n_unscored`, `n_unpaired`, and
-`n_matched`), `evals.diff()` to inspect key-by-key regressions (`match`,
+`n_matched`), `evals.diff()` to inspect key-by-key regressions (`pairing`,
 `change`, `delta`), and `evals.validate()` to measure precision, recall, F1,
 and Cohen's kappa against ground-truth labels.
 

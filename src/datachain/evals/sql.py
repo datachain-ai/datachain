@@ -274,15 +274,28 @@ class MetricSpec(NamedTuple):
     is_continuous: bool
 
 
+def _matches_model(cls: Any, target: type[Any]) -> bool:
+    if not isinstance(cls, type):
+        return False
+    if issubclass(cls, target):
+        return True
+    if not issubclass(cls, BaseModel):
+        return False
+    if vars(cls).get("_modelstore_base_name") != target.__name__:
+        return False
+    mod = vars(cls).get("_modelstore_module")
+    return mod is None or mod == target.__module__
+
+
 def _is_score_model(cls: Any, db_col: str, cols: dict[str, Any]) -> bool:
-    if not (isinstance(cls, type) and issubclass(cls, Score)):
+    if not _matches_model(cls, Score):
         return False
     leaves = (f"{db_col}__value", f"{db_col}__status", f"{db_col}__reason")
     return all(lf in cols for lf in leaves)
 
 
 def _is_check_model(cls: Any, db_col: str, cols: dict[str, Any]) -> bool:
-    if not (isinstance(cls, type) and issubclass(cls, Check)):
+    if not _matches_model(cls, Check):
         return False
     leaves = (f"{db_col}__passed", f"{db_col}__rules", f"{db_col}__error")
     return all(lf in cols for lf in leaves)
