@@ -725,9 +725,10 @@ class DataChain:
     ) -> "Self":
         """Expand a list or sequence column into one row per element.
 
-        Unlike :meth:`explode` (which flattens a mapping column using a Python
-        UDF), ``unnest`` expands a sequence column directly in the query engine
-        with no Python UDF overhead.
+        Unlike :meth:`explode` (which expands a JSON object ``dict`` or ``str``
+        column 1:1 into structured model columns using a Python UDF),
+        ``unnest`` expands a sequence column 1:N into rows directly in the query
+        engine with no Python UDF overhead.
 
         Args:
             col: Name of the list or sequence column to unnest (e.g.
