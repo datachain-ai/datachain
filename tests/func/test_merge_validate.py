@@ -466,3 +466,14 @@ def test_merge_validate_full_join_null_models_and_zero_extra_copies(
         "k", "item", "right_k", "right_item"
     )
     assert sorted(res, key=str) == sorted(expected, key=str)
+
+
+def test_merge_validate_keyword_only_and_error_export(test_session):
+    assert dc.DatasetMergeError is DatasetMergeError
+    assert "DatasetMergeError" in dc.__all__
+    assert issubclass(DatasetMergeError, dc.DataChainError)
+
+    left = dc.read_values(id=[1], session=test_session)
+    right = dc.read_values(id=[1], session=test_session)
+    with pytest.raises(TypeError):
+        left.merge(right, "id", None, False, False, "right_", "1:1")  # type: ignore[misc]

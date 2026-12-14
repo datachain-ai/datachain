@@ -2404,6 +2404,7 @@ class DataChain:
         inner=False,
         full=False,
         rname="right_",
+        *,
         validate: MergeValidateType | None = None,
     ) -> "Self":
         """Merge two chains based on the specified criteria.
