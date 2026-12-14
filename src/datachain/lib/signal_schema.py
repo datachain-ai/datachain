@@ -765,9 +765,11 @@ class SignalSchema:
         ``Optional[Model]``) hydrates only its active arm; ``convert_scalar`` (if
         given) post-processes a plain scalar leaf."""
         if reader.layout is not None:
-            return read_union(reader.layout, row, pos, read_model)
+            val, next_pos = read_union(reader.layout, row, pos, read_model)
+            return (val._to_compat() if hasattr(val, "_to_compat") else val), next_pos
         if reader.model is not None:
-            return read_model(reader.model, row, pos)
+            val, next_pos = read_model(reader.model, row, pos)
+            return (val._to_compat() if hasattr(val, "_to_compat") else val), next_pos
         value = row[pos]
         if convert_scalar is not None:
             value = convert_scalar(reader.anno, value)
@@ -1071,11 +1073,16 @@ class SignalSchema:
                 if schema_opt:
                     param_type = unwrap_optional(param_type)[0]
 
-            if param_type == schema_inner or (
-                isclass(param_type)
-                and isclass(schema_inner)
-                and issubclass(param_type, File)
-                and issubclass(schema_inner, File)
+            compat_target = getattr(schema_inner, "_compat_target", None)
+            if (
+                param_type == schema_inner
+                or (compat_target is not None and param_type == compat_target)
+                or (
+                    isclass(param_type)
+                    and isclass(schema_inner)
+                    and issubclass(param_type, File)
+                    and issubclass(schema_inner, File)
+                )
             ):
                 schema[param] = schema_type
                 continue
@@ -1114,7 +1121,7 @@ class SignalSchema:
                 obj = annotation(**value)
             else:
                 return result
-            result = obj
+            result = obj._to_compat() if hasattr(obj, "_to_compat") else obj
         elif is_sequence_annotation(annotation):
             parts = annotation_parts(annotation)
             if parts and isinstance(value, (list, tuple)):

@@ -139,6 +139,9 @@ class ModelStore:
             if (anno := ModelStore.to_pydantic(f_info.annotation)) is not None:
                 cls.register(anno)
 
+        for compat in vars(model).get("_compat_versions", ()):
+            cls.register(compat)
+
     @classmethod
     def get(
         cls,

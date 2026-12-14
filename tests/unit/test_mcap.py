@@ -716,10 +716,36 @@ def test_partial_chunk_index_falls_back_to_full_scan(tmp_dir, test_session):
     )
     raw = _with_footer(data, ch + stats + ci1)
     mcap = make_mcap_file(tmp_dir, test_session, "partial_chunks.mcap", raw)
+    assert mcap.summary().messages == 2
+    with pytest.raises(FileError, match="incomplete chunk index"):
+        list(mcap.messages())
     assert [m.data for m in mcap.messages(allow_full_scan=True)] == [
         b"first",
         b"second",
     ]
+
+    for case, summary_body in [
+        ("duplicate_chunk_index", ch + stats + ci1 + ci1),
+        ("chunk_index_without_stats", ch + ci1),
+    ]:
+        bad = make_mcap_file(
+            tmp_dir, test_session, f"{case}.mcap", _with_footer(data, summary_body)
+        )
+        with pytest.raises(FileError, match="incomplete chunk index"):
+            list(bad.messages())
+        assert [m.data for m in bad.messages(allow_full_scan=True)] == [
+            b"first",
+            b"second",
+        ]
+
+    no_chunk_idx = make_mcap_file(
+        tmp_dir,
+        test_session,
+        "no_chunk_idx.mcap",
+        build_mcap(index_types=IndexType.NONE),
+    )
+    assert no_chunk_idx.summary().messages == 9
+    assert len(list(no_chunk_idx.messages())) == 9
 
 
 def test_deterministic_topic_order_footer_vs_full_scan(tmp_dir, test_session):
@@ -858,10 +884,12 @@ def test_mcap_slice_v2_reads_saved_v1_schema_without_allow_full_scan(
 ):
     from datachain.lib.mcap import _McapSliceV1
     from datachain.lib.model_store import ModelStore
-    from datachain.lib.signal_schema import SignalSchema
+    from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 
     assert ModelStore.get_name(McapSlice) == "McapSlice@v2"
     assert ModelStore.get_name(_McapSliceV1) == "McapSlice@v1"
+    assert McapSlice._compat_versions == (_McapSliceV1,)
+    assert _McapSliceV1._compat_target is McapSlice
 
     saved_schema = SignalSchema({"clip": _McapSliceV1}).serialize()
     assert saved_schema["clip"] == "McapSlice@v1"
@@ -869,27 +897,96 @@ def test_mcap_slice_v2_reads_saved_v1_schema_without_allow_full_scan(
     assert "allow_full_scan" not in v1_fields
 
     mcap = make_mcap_file(tmp_dir, test_session, "v1.mcap", build_mcap())
-    clip = _McapSliceV1(mcap=mcap, start=T0, end=T0 + SEC, topics=["/a"])
-    dc.read_values(clip=[clip], session=test_session).save("legacy_mcap_slice")
+    clip1 = _McapSliceV1(mcap=mcap, start=T0, end=T0 + SEC, topics=["/a"])
+    clip2 = _McapSliceV1(mcap=mcap, start=T0 + SEC, end=T0 + 2 * SEC, topics=["/a"])
+    dc.read_values(
+        id=[1, 2],
+        clip=[clip1, clip2],
+        opt_clip=[clip1, None],
+        clips=[[clip1], []],
+        output={
+            "id": int,
+            "clip": _McapSliceV1,
+            "opt_clip": _McapSliceV1 | None,
+            "clips": list[_McapSliceV1],
+        },
+        session=test_session,
+    ).save("legacy_mcap_slice")
 
+    # Also test a stored feature_schema whose bases come from legacy BaseModel/0.62.x.
+    catalog = test_session.catalog
+    ds_v1 = catalog.get_dataset("legacy_mcap_slice", versions=None)
+    legacy_feature_schema = dict(ds_v1.get_version(ds_v1.latest_version).feature_schema)
+    legacy_custom = dict(legacy_feature_schema["_custom_types"])
+    legacy_mcap_slice = dict(legacy_custom["McapSlice@v1"])
+    legacy_mcap_slice["bases"] = [
+        ["McapSlice", "datachain.lib.mcap", None],
+        ["BaseModel", "pydantic.main", None],
+        ["object", "builtins", None],
+    ]
+    legacy_custom["McapSlice@v1"] = legacy_mcap_slice
+    legacy_feature_schema["_custom_types"] = legacy_custom
+    catalog.metastore.update_dataset_version(
+        ds_v1, ds_v1.latest_version, feature_schema=legacy_feature_schema
+    )
+
+    saved_store = dict(ModelStore.store.get("McapSlice", {}))
     # Simulate a fresh process where ModelStore has not registered McapSlice@v1 yet
-    ModelStore.store.get("McapSlice", {}).pop(1, None)
+    ModelStore.store.pop("McapSlice", None)
     ModelStore.store.pop("_McapSliceV1", None)
     try:
         restored = SignalSchema.deserialize(saved_schema).values["clip"]
         assert restored is _McapSliceV1
         assert list(restored.model_fields) == ["mcap", "start", "end", "topics"]
 
-        ModelStore.store.get("McapSlice", {}).pop(1, None)
+        ModelStore.store.pop("McapSlice", None)
         ModelStore.store.pop("_McapSliceV1", None)
-        (loaded,) = dc.read_dataset(
-            "legacy_mcap_slice", session=test_session
-        ).to_values("clip")
-        assert isinstance(loaded, _McapSliceV1)
-        assert type(loaded.mcap) is McapFile
+        reloaded = dc.read_dataset("legacy_mcap_slice", session=test_session)
+        rows = sorted(
+            reloaded.to_list("id", "clip", "opt_clip", "clips"), key=lambda r: r[0]
+        )
+        (_, loaded, opt1, list1), (_, loaded2, opt2, list2) = rows
+        for s in (loaded, loaded2, opt1, *list1):
+            assert isinstance(s, McapSlice)
+            assert type(s) is McapSlice
+            assert s.allow_full_scan is False
+            assert type(s.mcap) is McapFile
         assert (loaded.start, loaded.end, loaded.topics) == (T0, T0 + SEC, ["/a"])
+        assert opt1 == McapSlice(
+            mcap=loaded.mcap, start=T0, end=T0 + SEC, topics=["/a"]
+        )
+        assert opt2 is None
+        assert list1 == [opt1]
+        assert list2 == []
         msgs = list(loaded.messages())
         assert len(msgs) == 1 and msgs[0].topic == "/a" and msgs[0].log_time == T0
+
+        def count_clip(clip: McapSlice) -> int:
+            return len(list(clip.messages()))
+
+        def count_opt(opt_clip: McapSlice | None) -> int:
+            return 0 if opt_clip is None else len(list(opt_clip.messages()))
+
+        def count_batch(clip: list[McapSlice]) -> list[int]:
+            return [len(list(c.messages())) for c in clip]
+
+        def wrong_type(clip: McapMetadata) -> int:
+            return len(clip.metadata)
+
+        assert reloaded.order_by("id").map(n=count_clip).to_values("n") == [1, 1]
+        assert reloaded.order_by("id").map(n=count_opt).to_values("n") == [1, 0]
+        assert reloaded.order_by("id").batch_map(n=count_batch, batch=2).to_values(
+            "n"
+        ) == [
+            1,
+            1,
+        ]
+        with pytest.raises(SignalResolvingError):
+            reloaded.map(n=wrong_type)
+
+        ModelStore.store.pop("McapSlice", None)
+        ModelStore.register(McapSlice)
+        assert ModelStore.get("McapSlice", 1, autoload=False) is _McapSliceV1
     finally:
-        ModelStore.register(_McapSliceV1)
+        ModelStore.store["McapSlice"] = saved_store
         ModelStore.register(McapSlice)

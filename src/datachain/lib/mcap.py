@@ -205,6 +205,17 @@ def _make_summary(
     )
 
 
+def _chunk_indexes_complete(s) -> bool:
+    """Whether `s.chunk_indexes` covers every chunk reported by `s.statistics`."""
+    st = s.statistics if s is not None else None
+    return (
+        s is not None
+        and st is not None
+        and len(s.chunk_indexes) == st.chunk_count
+        and len({ci.chunk_start_offset for ci in s.chunk_indexes}) == st.chunk_count
+    )
+
+
 def _summary_from_footer(s, topics: list[str] | None) -> McapSummary | None:
     st = s and s.statistics
     if st is None or (st.channel_count, st.schema_count) != (
@@ -634,16 +645,12 @@ class McapFile(File):
         with self.open(block_size=PARTIAL_READ_BLOCK_SIZE if window else None) as f:
             use_scan = False
             seek_ok = False
+            reader = None
             if allow_full_scan:
                 s = _try_get_summary(f)
                 st = s.statistics if s is not None else None
                 chunk_indexes_ok = (
-                    s is not None
-                    and st is not None
-                    and st.chunk_count > 0
-                    and len(s.chunk_indexes) == st.chunk_count
-                    and len({ci.chunk_start_offset for ci in s.chunk_indexes})
-                    == st.chunk_count
+                    st is not None and st.chunk_count > 0 and _chunk_indexes_complete(s)
                 )
                 use_scan = not chunk_indexes_ok or _summary_from_footer(s, None) is None
                 if f.seekable():
@@ -652,6 +659,20 @@ class McapFile(File):
                         seek_ok = True
                     except ValueError:
                         pass
+            else:
+                reader = _reader(f, decoder_factories)
+                if f.seekable():
+                    s = reader.get_summary()
+                    if (
+                        s is not None
+                        and s.chunk_indexes
+                        and not _chunk_indexes_complete(s)
+                    ):
+                        raise FileError(
+                            "MCAP file has incomplete chunk index",
+                            self.source,
+                            self.path,
+                        )
 
             if use_scan:
                 rows: Any = _scan_messages(
@@ -663,7 +684,8 @@ class McapFile(File):
                     can_rewind=seek_ok and self._is_local_or_cached(),
                 )
             else:
-                reader = _reader(f, decoder_factories)
+                if reader is None:
+                    reader = _reader(f, decoder_factories)
                 args = {"topics": names, "starting_at": start, "ending_before": end}
                 rows = (
                     reader.iter_decoded_messages(**args)
@@ -733,6 +755,7 @@ class _McapSliceV1(DataModel):
 
     _version: ClassVar[int] = 1
     _modelstore_base_name: ClassVar[str] = "McapSlice"
+    _compat_target: ClassVar[type[DataModel]] = McapSlice
 
     mcap: McapFile
     start: int
@@ -740,6 +763,15 @@ class _McapSliceV1(DataModel):
     topics: list[str] = Field(default_factory=list)
 
     messages = McapSlice.messages
+
+    def _to_compat(self) -> McapSlice:
+        return McapSlice(
+            mcap=self.mcap,
+            start=self.start,
+            end=self.end,
+            topics=self.topics,
+            allow_full_scan=False,
+        )
 
 
 McapSlice._compat_versions = (_McapSliceV1,)
