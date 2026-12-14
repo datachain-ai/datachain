@@ -99,51 +99,6 @@ def test_aggregate_sum(test_session):
     assert ds == [(60, 6.0, 120, 12.0)]
 
 
-def test_aggregate_sum_bool(test_session):
-    chain = dc.read_values(
-        fmt=["a", "a", "a", "b", "b", "c"],
-        is_error=[True, True, True, False, False, True],
-        val=[10, -5, 20, -1, -2, 3],
-        raw_int=[5, 7, 0, 0, 0, 9],
-        flag=[True, None, True, None, None, False],
-        opt_num=[5, None, 1, None, None, -1],
-        output={
-            "fmt": str,
-            "is_error": bool,
-            "val": int,
-            "raw_int": int,
-            "flag": bool | None,
-            "opt_num": int | None,
-        },
-        session=test_session,
-    )
-    ds = chain.group_by(
-        partition_by="fmt",
-        n_err=func.sum("is_error"),
-        n_pos=func.sum(dc.C("val") > 0),
-        n_cast=func.sum(func.cast("raw_int", bool)),
-        n_flag=func.sum("flag"),
-        n_opt=func.sum(dc.C("opt_num") > 0),
-    )
-    assert ds.schema["n_err"] is int
-    assert ds.schema["n_pos"] is int
-    assert ds.schema["n_cast"] is int
-    assert ds.schema["n_flag"] == int | None
-    assert ds.schema["n_opt"] == int | None
-    rows = sorted(ds.to_list("fmt", "n_err", "n_pos", "n_cast", "n_flag", "n_opt"))
-    assert rows == [
-        ("a", 3, 2, 2, 2, 2),
-        ("b", 0, 0, 0, None, None),
-        ("c", 1, 1, 1, 0, 0),
-    ]
-    # True == 1 in Python, so verify exact int types rather than bool.
-    assert all(
-        type(r[1]) is int and type(r[2]) is int and type(r[3]) is int for r in rows
-    )
-    assert type(chain.sum("is_error")) is int and chain.sum("is_error") == 4
-    assert type(chain.sum("flag")) is int and chain.sum("flag") == 2
-
-
 def test_aggregate_min_max(test_session):
     class Data(dc.DataModel):
         i: int

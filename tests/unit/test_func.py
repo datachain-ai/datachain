@@ -1301,14 +1301,9 @@ def test_has_window_recurses_nested_operands():
     assert func.lag("v", 1, 0).has_window() is False
 
 
-def test_sqltype_as_nullable_uses_type_copy_and_mixed_float_arithmetic():
+def test_sqltype_as_nullable_uses_type_copy():
     t = Float()
     nullable = SQLType.as_nullable(t)
     assert repr(nullable.impl_instance) == "FLOAT()"
     assert t.dc_nullable is False
     assert nullable.dc_nullable is True
-
-    schema = SignalSchema({"s": str, "a": int, "b": float})
-    assert (strlen("s") * 0.1).get_result_type(schema) is float
-    assert (0.5 + func.min("a")).get_result_type(schema) is float
-    assert (func.min("a") + func.min("b")).get_result_type(schema) is float

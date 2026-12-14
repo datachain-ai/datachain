@@ -1,16 +1,27 @@
+import copy
 from typing import Any
 
-from sqlalchemy import case as sa_case
+import sqlalchemy as sa
+from sqlalchemy import cast as sa_cast
 from sqlalchemy import func as sa_func
 from sqlalchemy import literal_column
 from sqlalchemy import types as sa_types
 from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.elements import BindParameter, ColumnElement
-from sqlalchemy.sql.functions import GenericFunction, ReturnTypeFromArgs
+from sqlalchemy.sql.elements import (
+    BindParameter,
+    ColumnElement,
+    Over,
+)
+from sqlalchemy.sql.functions import (
+    FunctionElement,
+    GenericFunction,
+    ReturnTypeFromArgs,
+)
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
-from datachain.sql.types import JSON, Array, Boolean, Float, Int64, String
+from datachain import json
+from datachain.sql.types import JSON, Array, Float, Int64, String
 from datachain.sql.utils import compiler_not_implemented
 
 
@@ -131,15 +142,6 @@ def _is_sql_type(typ: Any, dc_type: type, sa_type: type) -> bool:
     return False
 
 
-def _sum(value: Any) -> Any:
-    if _is_sql_type(getattr(value, "type", None), Boolean, sa_types.Boolean):
-        return sa_func.sum(
-            sa_case((value.is_(None), None), (value, 1), else_=0),
-            type_=Int64(),
-        )
-    return sa_func.sum(value)
-
-
 @compiles(arg_max, "clickhouse")
 @compiles(arg_min, "clickhouse")
 def compile_arg_extremum_clickhouse(element, compiler, **kwargs) -> str:
@@ -206,24 +208,34 @@ def compile_stddev_clickhouse(element, compiler, **kwargs) -> str:
     )
 
 
-def _rewrite_ch_bytes(expr: ColumnElement[Any]) -> ColumnElement[Any]:
-    # clickhouse_driver's escape_param does not escape bytes parameters.
+def _rewrite_ch_params(expr: ColumnElement[Any]) -> ColumnElement[Any]:
+    # clickhouse_driver's escape_param does not escape bytes parameters, and
+    # JSON/dict columns are stored as JSON strings in ClickHouse.
     if not any(
-        isinstance(el, BindParameter) and isinstance(el.value, (bytes, bytearray))
+        isinstance(el, BindParameter) and isinstance(el.value, (bytes, bytearray, dict))
         for el in iterate(expr)
     ):
         return expr
 
     def replace(element: Any, **kw: Any) -> Any:
-        if isinstance(element, BindParameter) and isinstance(
-            element.value, (bytes, bytearray)
-        ):
-            return literal_column(
-                f"unhex('{bytes(element.value).hex()}')", type_=element.type
-            )
+        if isinstance(element, BindParameter):
+            if isinstance(element.value, (bytes, bytearray)):
+                return literal_column(
+                    f"unhex('{bytes(element.value).hex()}')", type_=element.type
+                )
+            if isinstance(element.value, dict):
+                return sa.literal(json.dumps(element.value), type_=String())
         return None
 
     return replacement_traverse(expr, {}, replace)
+
+
+def _ch_cast_nullable(expr: ColumnElement[Any], target_type: Any) -> ColumnElement[Any]:
+    if getattr(target_type, "dc_nullable", False) and not getattr(
+        getattr(expr, "type", None), "dc_nullable", False
+    ):
+        return sa_cast(expr, target_type)
+    return expr
 
 
 @compiles(lag, "clickhouse")
@@ -236,7 +248,8 @@ def compile_lag_lead_clickhouse(element, compiler, **kwargs) -> str:
         )
     kw = {**kwargs, "within_columns_clause": False}
     ch_name = "lagInFrame" if isinstance(element, lag) else "leadInFrame"
-    args_sql = [compiler.process(_rewrite_ch_bytes(clauses[0]), **kw)]
+    col_expr = _ch_cast_nullable(_rewrite_ch_params(clauses[0]), element.type)
+    args_sql = [compiler.process(col_expr, **kw)]
     if len(clauses) >= 2:
         offset = clauses[1]
         if (
@@ -248,5 +261,69 @@ def compile_lag_lead_clickhouse(element, compiler, **kwargs) -> str:
         else:
             args_sql.append(compiler.process(offset, **kw))
     if len(clauses) == 3:
-        args_sql.append(compiler.process(_rewrite_ch_bytes(clauses[2]), **kw))
+        def_expr = _ch_cast_nullable(_rewrite_ch_params(clauses[2]), element.type)
+        args_sql.append(compiler.process(def_expr, **kw))
     return f"{ch_name}({', '.join(args_sql)})"
+
+
+_CH_EMPTY_FRAME_GUARDED_FUNCS = frozenset({"sum", "avg", "min", "max", "first_value"})
+
+
+def _frame_can_be_empty(frame: Any) -> bool:
+    """Version-compatible check for SQLAlchemy 2.0 tuples and 2.1 FrameClause."""
+    if frame is None:
+        return False
+    if isinstance(frame, tuple):
+        start, end = frame
+        return (isinstance(end, int) and end < 0) or (
+            isinstance(start, int) and start > 0
+        )
+    upper_name = getattr(getattr(frame, "upper_type", None), "name", None)
+    lower_name = getattr(getattr(frame, "lower_type", None), "name", None)
+    return upper_name == "PRECEDING" or lower_name == "FOLLOWING"
+
+
+@compiles(Over, "clickhouse")
+def compile_over_clickhouse(element: Over, compiler: Any, **kwargs: Any) -> str:
+    # ClickHouse lagInFrame/leadInFrame read only within the window frame;
+    # force a full-partition ROWS frame so they match SQL lag/lead semantics.
+    if isinstance(element.element, (lag, lead)):
+        full_over = Over(
+            element.element,
+            partition_by=element.partition_by,
+            order_by=element.order_by,
+            rows=(None, None),
+        )
+        return compiler.visit_over(full_over, **kwargs)
+
+    # Guard empty frames with COUNT(...) OVER (...) > 0 so ClickHouse returns
+    # NULL (or empty collection) instead of scalar defaults (0, '', NaN).
+    frame = element.rows if element.rows is not None else element.range_
+    if (
+        _frame_can_be_empty(frame)
+        and isinstance(element.element, FunctionElement)
+        and (func_name := (element.element.name or "").lower())
+        in _CH_EMPTY_FRAME_GUARDED_FUNCS
+        and element.element.clauses.clauses
+    ):
+        arg0 = element.element.clauses.clauses[0]
+        guard_fn = (
+            sa_func.count() if func_name == "first_value" else sa_func.count(arg0)
+        )
+        guard_over = copy.copy(element)
+        guard_over.element = guard_fn
+        guard_sql = compiler.visit_over(guard_over, **kwargs)
+        over_sql = compiler.visit_over(element, **kwargs)
+        res_type = getattr(element, "type", None)
+        if not isinstance(res_type, (Array, JSON)):
+            res_type = getattr(arg0, "type", None)
+        fallback = (
+            "[]"
+            if isinstance(res_type, Array)
+            else "'{}'"
+            if isinstance(res_type, JSON)
+            else "NULL"
+        )
+        return f"CASE WHEN ({guard_sql} > 0) THEN {over_sql} ELSE {fallback} END"
+
+    return compiler.visit_over(element, **kwargs)

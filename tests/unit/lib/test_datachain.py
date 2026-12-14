@@ -7134,10 +7134,10 @@ def test_window_error(test_session):
     with pytest.raises(
         DataChainParamsError,
         match=re.escape(
-            "length() doesn't support window (over())",
+            "sum() doesn't support window (over())",
         ),
     ):
-        chain.mutate(first=func.string.length("col1").over(window))
+        chain.mutate(first=func.sum("col2").over(window))
 
 
 def test_window_with_column_element(test_session):

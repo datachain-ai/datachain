@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
@@ -271,8 +271,8 @@ def test_lag_lead_ignores_window_frame_sqlite(test_session):
         .get_column(chain.signals_schema)
         .compile(dialect=sqlite.dialect())
     ).upper()
-    assert "2 PRECEDING" not in sql and "CAST(" in sql
-    assert "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" in sql
+    assert "2 PRECEDING" not in sql and "CAST(" not in sql
+    assert "ROWS BETWEEN" not in sql
     ds = chain.mutate(
         pv=func.lag("v", 1).over(wf),
         nv=func.lead("v", 1).over(wf),
@@ -331,10 +331,18 @@ def test_lag_lead_clickhouse_and_postgres_sql_compilation():
     )
     _, bsql = comp(func.lead("raw", 1, b"end").over(w), lit=True)
     assert "leadInFrame(raw, 1, unhex('656e64'))" in bsql
-    for d in (_CH, postgresql.dialect()):
-        assert "CASE WHEN" in comp(func.sum("v").over(wp), d=d)[1].upper()
+    assert "CASE WHEN" in comp(func.sum("v").over(wp), d=_CH)[1].upper()
+    assert (
+        "CASE WHEN"
+        not in comp(func.sum("v").over(wp), d=postgresql.dialect())[1].upper()
+    )
     _, pgsql = comp(func.lag("v", 1).over(wf), d=postgresql.dialect())
-    assert "lag(" in pgsql and "lagInFrame" not in pgsql and ff in pgsql.upper()
+    assert (
+        "lag(" in pgsql
+        and "lagInFrame" not in pgsql
+        and "ROWS BETWEEN" not in pgsql.upper()
+        and "CAST(" not in pgsql.upper()
+    )
 
 
 def test_group_by_rejects_windowed_functions(test_session):
@@ -355,7 +363,7 @@ def test_group_by_rejects_windowed_functions(test_session):
             chain.group_by(n=func.count(), partition_by=bp)
 
 
-def test_compound_column_expr_and_nulls_last(test_session):
+def test_window_func_composition_and_nulls_last(test_session):
     w = func.window(partition_by="g", order_by="ts")
     ds = dc.read_values(
         g=["a", "a", "a"],
@@ -364,17 +372,16 @@ def test_compound_column_expr_and_nulls_last(test_session):
         s=["idle", "idle", "moving"],
         session=test_session,
     ).mutate(
-        sdt=(C("ts") + 1) - func.lag("ts", 1).over(w),
-        rat=C("v") / func.lag("v", 1).over(w),
-        dbl=(C("v") * 2) != func.lag("v", 1).over(w),
-        chg=C("s") != func.lag("s", 1, "").over(w),
+        lag_plus=func.lag("ts", 1).over(w) + 1,
+        rat=func.lag("v", 1).over(w) / C("v"),
+        chg=func.lag("s", 1, "").over(w) != C("s"),
     )
-    assert ds.schema["sdt"] == int | None and ds.schema["rat"] == float | None
-    assert ds.schema["dbl"] == bool | None and ds.schema["chg"] is bool
-    assert ds.order_by("ts").to_list("ts", "sdt", "rat", "dbl", "chg") == [
-        (10, None, None, None, True),
-        (20, 11, 2.0, True, False),
-        (40, 21, 2.0, True, True),
+    assert ds.schema["lag_plus"] == int | None and ds.schema["rat"] == float | None
+    assert ds.schema["chg"] is bool
+    assert ds.order_by("ts").to_list("ts", "lag_plus", "rat", "chg") == [
+        (10, None, None, True),
+        (20, 11, 0.5, False),
+        (40, 21, 0.5, True),
     ]
     dsn = dc.read_values(
         g=["a", "a", "a"], id=[1, 2, 3], k=[20, None, 10], session=test_session
@@ -391,140 +398,7 @@ def test_compound_column_expr_and_nulls_last(test_session):
     ) == {1: 1, 3: 2, 2: 3}
 
 
-def test_window_sum_bool_and_nullable_bool(test_session):
-    wc = func.window(partition_by="g", order_by="s", rows=(None, 0))
-    wp = func.window(partition_by="g", order_by="s", rows=(-2, -1))
-    ds = dc.read_values(
-        g=["a", "a", "a", "b", "b"],
-        s=[1, 2, 3, 1, 2],
-        err=[True, False, True, False, False],
-        opt=[True, None, True, None, None],
-        session=test_session,
-    ).mutate(
-        ce=func.sum("err").over(wc),
-        pe=func.sum("err").over(wp),
-        co=func.sum("opt").over(wc),
-    )
-    assert (
-        ds.schema["ce"] is int
-        and ds.schema["pe"] == int | None
-        and ds.schema["co"] == int | None
-    )
-    rows = sorted(ds.to_list("g", "s", "ce", "pe", "co"))
-    assert rows == [
-        ("a", 1, 1, None, 1),
-        ("a", 2, 1, 1, 1),
-        ("a", 3, 2, 1, 2),
-        ("b", 1, 0, None, None),
-        ("b", 2, 0, 0, None),
-    ]
-    assert all(type(r[2]) is int and (r[3] is None or type(r[3]) is int) for r in rows)
-
-
-def test_timestamp_diff_columns_lag_lead_and_group_by(test_session):
-    t0 = datetime(2026, 11, 7, 12, 0, 0, 0, tzinfo=UTC)
-    t0p2 = t0.astimezone(timezone(timedelta(hours=2)))
-    t1, t2, t3 = (
-        t0 + timedelta(seconds=1, microseconds=234567),
-        t0 + timedelta(microseconds=42),
-        t0 - timedelta(seconds=5, microseconds=500000),
-    )
-    ds = dc.read_values(
-        id=[1, 2, 3, 4],
-        st=[t0] * 4,
-        et=[t1, t2, t3, t0],
-        oe=[t1, None, t3, t0],
-        session=test_session,
-    ).mutate(
-        dc_=func.timestamp_diff(C("et"), C("st")),
-        do_=func.timestamp_diff(C("oe"), "st"),
-        dl_=func.timestamp_diff("et", t0p2),
-        dsl_=func.timestamp_diff(C("et"), func.literal(t0p2)),
-    )
-    assert ds.schema["dc_"] is float and ds.schema["do_"] == float | None
-    for (rid, dc_, do_, dl_, dsl_), exp in zip(
-        ds.order_by("id").to_list("id", "dc_", "do_", "dl_", "dsl_"),
-        [1.234567, 0.000042, -5.5, 0.0],
-        strict=True,
-    ):
-        assert (
-            dc_ == pytest.approx(exp, abs=1e-9)
-            and dl_ == pytest.approx(exp, abs=1e-9)
-            and dsl_ == pytest.approx(exp, abs=1e-9)
-        )
-        assert do_ is None if rid == 2 else do_ == pytest.approx(exp, abs=1e-9)
-
-    base = datetime(2026, 11, 7, 10, 0, 0, tzinfo=UTC)
-    w = func.window(partition_by="ep", order_by="ts")
-    ch = dc.read_values(
-        ep=["ep1", "ep1", "ep1", "ep2", "ep2"],
-        ts=[
-            base,
-            base + timedelta(seconds=2, microseconds=500000),
-            base + timedelta(seconds=2, microseconds=500123),
-            base + timedelta(seconds=10),
-            base + timedelta(seconds=15, microseconds=250000),
-        ],
-        session=test_session,
-    )
-    dsw = ch.mutate(
-        dp=func.timestamp_diff(C("ts"), func.lag("ts", 1).over(w)),
-        dn=func.timestamp_diff(func.lead("ts", 1).over(w), C("ts")),
-        dpd=func.timestamp_diff(C("ts"), func.lag("ts", 1, base).over(w)),
-    )
-    assert dsw.schema["dp"] == float | None and dsw.schema["dpd"] is float
-    expected = [
-        (None, 2.5, 0.0),
-        (2.5, 0.000123, 2.5),
-        (0.000123, None, 0.000123),
-        (None, 5.25, 10.0),
-        (5.25, None, 5.25),
-    ]
-    for (dp, dn, dpd), (ep, en, ed) in zip(
-        dsw.order_by("ep", "ts").to_list("dp", "dn", "dpd"), expected, strict=True
-    ):
-        assert dp == (None if ep is None else pytest.approx(ep, abs=1e-9))
-        assert dn == (None if en is None else pytest.approx(en, abs=1e-9))
-        assert dpd == pytest.approx(ed, abs=1e-9)
-    grp = ch.group_by(
-        partition_by="ep", dur=func.timestamp_diff(func.max("ts"), func.min("ts"))
-    ).order_by("ep")
-    assert grp.schema["dur"] is float and grp.to_values("dur") == [
-        pytest.approx(2.500123, abs=1e-9),
-        pytest.approx(5.25, abs=1e-9),
-    ]
-
-
-def test_timestamp_diff_validation_and_dialect_compilation(test_session):
-    base = datetime(2026, 11, 7, 10, 0, 0, tzinfo=UTC)
-    chain = dc.read_values(
-        ep=["e1", "e1"],
-        ts=[base, base + timedelta(seconds=1)],
-        n=[1, 2],
-        session=test_session,
-    )
-    w = func.window(partition_by="ep", order_by="ts")
-    with pytest.raises(DataChainParamsError, match="requires datetime arguments"):
-        chain.mutate(bad=func.timestamp_diff("n", "ts"))
-    with pytest.raises(DataChainParamsError, match="expects 'start'"):
-        func.timestamp_diff("ts", 123)  # type: ignore[arg-type]
-    with pytest.raises(DataChainParamsError, match="cannot be used in group_by"):
-        chain.group_by(
-            partition_by="ep",
-            dt=func.timestamp_diff(C("ts"), func.lag("ts", 1).over(w)),
-        )
-    expr = func.timestamp_diff(C("ts"), func.lag("ts", 1).over(w)).get_column(
-        chain.signals_schema, label="dt"
-    )
-    sq_sql, ch_sql = (
-        str(expr.compile(dialect=sqlite.dialect())),
-        str(expr.compile(dialect=_CH)),
-    )
-    assert "timestamp_diff(" in sq_sql and " AS ts" not in sq_sql
-    assert "dateDiff('microsecond'," in ch_sql and " AS ts" not in ch_sql
-
-
-def test_window_column_expr_union_func_and_ordering(test_session):
+def test_window_column_expr_union_and_ordering(test_session):
     class Text(dc.DataModel):
         score: int
 
@@ -537,10 +411,9 @@ def test_window_column_expr_union_func_and_ordering(test_session):
     u = dc.read_values(
         id=[1, 2, 3],
         a=[1, 2, 0],
-        s=["aaa", "b", "cc"],
         rec=[Rec(grp="g1"), Rec(grp="g1"), Rec(grp="g2")],
         block=[Text(score=30), Text(score=10), Image(w=5)],
-        output={"id": int, "a": int, "s": str, "rec": Rec, "block": Text | Image},
+        output={"id": int, "a": int, "rec": Rec, "block": Text | Image},
         session=test_session,
     )
     assert u.mutate(
@@ -549,21 +422,27 @@ def test_window_column_expr_union_func_and_ordering(test_session):
         )
     ).order_by("id").to_values("rn") == [1, 2, 3]
     assert u.mutate(
-        rn=func.row_number().over(
-            func.window(order_by=C("a") + func.string.length("s"))
-        )
-    ).order_by("id").to_values("rn") == [3, 2, 1]
+        rn=func.row_number().over(func.window(order_by=C("a") + C("id")))
+    ).order_by("id").to_values("rn") == [1, 3, 2]
     assert u.mutate(
         rn=func.row_number().over(func.window(partition_by="rec", order_by="id"))
     ).order_by("id").to_values("rn") == [1, 2, 1]
+    assert u.mutate(
+        rn=func.row_number().over(func.window(partition_by=C("rec"), order_by="id"))
+    ).order_by("id").to_values("rn") == [1, 2, 1]
     with pytest.raises(DataChainParamsError, match="complex object"):
         u.mutate(rn=func.row_number().over(func.window(order_by="rec")))
+    with pytest.raises(DataChainParamsError, match="complex object"):
+        u.mutate(rn=func.row_number().over(func.window(order_by=C("rec"))))
 
 
 def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
+    from datachain.func.window import contains_window
+
     ds = dc.read_values(
         g=["a", "a", "a"], ts=[1, 2, 3], k=[10, None, 20], session=test_session
     )
+    w = func.window(partition_by="g", order_by="ts")
     framed = func.window(partition_by="g", order_by="ts", rows=(-1, 0))
     nf_w = func.window(partition_by="g", order_by=C("k").nulls_first(), desc=True)
     desc_nf = func.window(partition_by="g", order_by=sa.desc(C("k").nulls_first()))
@@ -584,6 +463,33 @@ def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
         "rn"
     ) == [3, 1, 2]
     with pytest.raises(DataChainParamsError, match="cannot be used in filter"):
-        ds.filter(
-            func.row_number().over(func.window(partition_by="g", order_by="ts")) == 1
-        )
+        ds.filter(func.row_number().over(w) == 1)
+    coalesced = sa.func.coalesce(
+        func.row_number().over(w).get_column(ds.signals_schema), 0
+    )
+    with pytest.raises(DataChainParamsError, match="cannot be used in filter"):
+        ds.filter(coalesced > 0)
+    with pytest.raises(DataChainParamsError, match="cannot be used in group_by"):
+        ds.group_by(n=func.count(), partition_by=coalesced)
+    subq = sa.select(
+        func.row_number().over(w).get_column(ds.signals_schema)
+    ).scalar_subquery()
+    assert contains_window(subq) is False
+    with pytest.raises(DataChainParamsError, match="cannot be nested"):
+        func.lag("ts", 1, func.lag("ts").over(w)).over(w)
+    # Typed-NULL default yields nullable schema; nested list defaults validate.
+    ds_nested = dc.read_values(
+        g=["a", "a"],
+        ts=[1, 2],
+        v=[10, 20],
+        mat=[[[1]], [[2]]],
+        session=test_session,
+    ).mutate(
+        null_def=func.lag("v", 1, sa.literal(None, type_=sa.Integer)).over(w),
+        prev_mat=func.lag("mat", 1, [[0]]).over(w),
+    )
+    assert ds_nested.schema["null_def"] == int | None
+    assert ds_nested.order_by("ts").to_list("null_def", "prev_mat") == [
+        (None, [[0]]),
+        (10, [[1]]),
+    ]

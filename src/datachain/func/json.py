@@ -1,10 +1,35 @@
+from typing import TYPE_CHECKING, get_origin
+
+from sqlalchemy.sql.elements import BindParameter
+
+from datachain.lib.data_model import unwrap_optional
+from datachain.lib.utils import DataChainParamsError
 from datachain.sql.functions.json import json_extract, parse_path
 
-from .func import ColT, Func
+from .func import ColT, Func, infer_col_type
+
+if TYPE_CHECKING:
+    from datachain.lib.signal_schema import SignalSchema
 
 
 class _JsonExtract(Func):
     _nullable = True
+
+    def _validate_sql_func_columns(self, signals_schema: "SignalSchema | None") -> None:
+        super()._validate_sql_func_columns(signals_schema)
+        if signals_schema is None or not self._db_cols:
+            return
+        col = self._db_cols[0]
+        if isinstance(col, BindParameter) and col.value is None:
+            return
+        col_type = infer_col_type(signals_schema, col)
+        inner, _ = unwrap_optional(col_type)
+        if inner not in (str, dict, list) and get_origin(inner) not in (dict, list):
+            type_name = getattr(inner, "__name__", str(inner))
+            raise DataChainParamsError(
+                "json_extract() requires a JSON string or collection column, "
+                f"got {type_name}"
+            )
 
 
 def extract(col: ColT, path: str, *, result_type: type = str) -> Func:

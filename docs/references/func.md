@@ -25,8 +25,6 @@ DataChain provides several categories of functions for different types of operat
     options:
       members: false
 
-::: datachain.func.func.timestamp_diff
-
 ## Usage
 
 ```python
@@ -49,12 +47,11 @@ dc.mutate(
 )
 
 # Some commonly used functions are also available directly
-from datachain import C
-from datachain.func import cast, count, json_extract, sum, timestamp_diff, window
+from datachain.func import cast, count, json_extract, sum, window
 
-# Per-group count and window share of the total
+# Per-group count and window total across all groups
 dc.group_by(n=count(), partition_by="status").mutate(
-    share=C("n") / sum("n").over(window()),
+    total=sum("n").over(window()),
 )
 
 # Cast expressions use normal Python types

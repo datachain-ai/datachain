@@ -10,14 +10,14 @@ from datachain.hash_utils import hash_column_elements
 from datachain.lib.signal_schema import SignalSchema
 from datachain.sql import select
 from datachain.sql.functions import aggregate as sql_agg
-from datachain.sql.sqlite.base import (
+from datachain.sql.sqlite.aggregate import (
     SqliteArgMax,
     SqliteArgMin,
     SqliteStddevPop,
     SqliteStddevSamp,
-    sqlite_dialect,
 )
 from datachain.sql.sqlite.base import setup as sqlite_setup
+from datachain.sql.sqlite.base import sqlite_dialect
 from tests.utils import clickhouse_dialect
 
 _CH_DIALECT = clickhouse_dialect()
@@ -208,3 +208,30 @@ def test_sqlite_welford_and_arg_extremum_units():
     s_ro.count, s_ro.m2 = 2, -1e-16
     assert s_ro.finalize() == 0.0
     assert _agg(SqliteStddevSamp, (1.5e308,), (-1.5e308,)) == inf
+    # Large ints and tiny subnormal-adjacent floats preserve precision.
+    assert _agg(SqliteStddevPop, (2**60,), (2**60 + 1,)) == pytest.approx(0.5)
+    assert _agg(SqliteStddevPop, (-1e-200,), (1e-200,)) == pytest.approx(1e-200)
+
+
+def test_clickhouse_over_array_empty_frame_dict_default_and_sa20_tuple_frames():
+    wp = func.window(partition_by="val", order_by="tie", rows=(-2, -1))
+    arr_sql = str(
+        func.first("tags")
+        .over(wp)
+        .get_column(_SCHEMA, label="ft")
+        .compile(dialect=_CH_DIALECT)
+    )
+    assert "CASE WHEN" in arr_sql.upper() and "ELSE [] END" in arr_sql
+    w = func.window(partition_by="val", order_by="tie")
+    dct_sql = str(
+        func.lag("meta", 1, {"x": 0})
+        .over(w)
+        .get_column(_SCHEMA, label="pm")
+        .compile(dialect=_CH_DIALECT, compile_kwargs={"literal_binds": True})
+    )
+    assert "lagInFrame(meta, 1, '{\"x\":0}')" in dct_sql
+    # SQLAlchemy 2.0 tuple-based frame representation compatibility.
+    assert sql_agg._frame_can_be_empty((None, -1)) is True
+    assert sql_agg._frame_can_be_empty((1, None)) is True
+    assert sql_agg._frame_can_be_empty((-2, 0)) is False
+    assert sql_agg._frame_can_be_empty(None) is False

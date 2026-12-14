@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from sqlalchemy import Float as sa_Float
@@ -6,21 +7,22 @@ from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import distinct as sa_distinct
 from sqlalchemy import func as sa_func
-from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy import literal as sa_literal
+from sqlalchemy.sql.elements import BindParameter, ColumnElement
+from sqlalchemy.sql.sqltypes import NullType as sa_NullType
 
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import aggregate
+from datachain.sql.types import DateTime as DCDateTime
 from datachain.sql.types import Float as DCFloat
+from datachain.sql.types import String as DCString
 
 from .func import (
     ColT,
     Func,
-    _cast_nullable_scalar,
-    _literal_or_expr,
     _source_is_nullable,
-    _TagAwareFunc,
     infer_col_type,
 )
 
@@ -34,21 +36,27 @@ if TYPE_CHECKING:
 AggColT = str | Column | ColumnExpr | Func
 
 
-class _CountFunc(_TagAwareFunc):
+class _CountFunc(Func):
     """``count`` of a tagged union counts present rows (``_type_tag`` not NULL)."""
 
     _nullable = False
 
-    def _tag_column(
+    def get_column(
         self,
-        tag_path: str,
-        label: str | None,
-        table: "TableClause | None",
         signals_schema: "SignalSchema | None" = None,
+        label: str | None = None,
+        table: "TableClause | None" = None,
     ) -> Column:
-        tag = Column(tag_path)
-        tag.table = table
-        return self._finalize_column(sa_func.count(tag), Integer, label, signals_schema)
+        col = self._db_cols[0] if self._db_cols else None
+        if signals_schema is not None and isinstance(col, str):
+            tag_path = signals_schema.type_tag_column(col)
+            if tag_path is not None:
+                tag = Column(tag_path)
+                tag.table = table
+                return self._finalize_column(
+                    sa_func.count(tag), Integer, label, signals_schema
+                )
+        return super().get_column(signals_schema, label, table)
 
 
 def count(col: AggColT | None = None) -> Func:
@@ -93,30 +101,16 @@ def count(col: AggColT | None = None) -> Func:
     )
 
 
-class _SumFunc(Func):
-    """``sum`` widens ``bool`` inputs to ``int``."""
-
-    def get_result_type(
-        self, signals_schema: "SignalSchema | None" = None
-    ) -> "DataType":
-        result_type = super().get_result_type(signals_schema)
-        inner, is_optional = unwrap_optional(result_type)
-        if inner is bool:
-            return int | None if is_optional else int  # type: ignore[return-value]
-        return result_type
-
-
 def sum(col: AggColT) -> Func:
     """
     Returns the sum aggregate function for the specified column.
 
-    The SUM function returns the total sum of a numeric or boolean column or
-    expression in a table. It sums up all the values for the specified input.
+    The SUM function returns the total sum of a numeric column or expression
+    in a table. It sums up all the values for the specified input.
 
     Args:
-        col (str | Column | ColumnExpr | Func): The numeric or boolean column,
-            column expression, or DataChain expression for which to calculate
-            the sum.
+        col (str | Column | ColumnExpr | Func): The numeric column, column
+            expression, or DataChain expression for which to calculate the sum.
 
     Returns:
         Func: A `Func` object that represents the SUM aggregate function.
@@ -131,22 +125,20 @@ def sum(col: AggColT) -> Func:
         )
         ```
 
-        Compute each group's share of the total with a window sum:
+        Compute the total across all groups with a window sum:
         ```py
         w = func.window()
         dc.group_by(n=func.count(), partition_by="status").mutate(
-            share=dc.C("n") / func.sum("n").over(w),
+            total=func.sum("n").over(w),
         )
         ```
 
     Notes:
-        - The `sum` function should be used on numeric or boolean columns or
-          expressions.
-        - Boolean inputs widen to `int` (or `int | None` when nullable).
-        - Otherwise, the result column type is inferred from the input expression.
+        - The `sum` function should be used on numeric columns or expressions.
+        - The result column type is inferred from the input expression.
         - Rows where the value is `None` are skipped.
     """
-    return _SumFunc("sum", inner=aggregate._sum, cols=[col], supports_window=True)
+    return Func("sum", inner=sa_func.sum, cols=[col], supports_window=True)
 
 
 def avg(col: AggColT) -> Func:
@@ -605,18 +597,67 @@ def first(col: AggColT) -> Func:
     return Func("first", inner=sa_func.first_value, cols=[col], is_window=True)
 
 
+def _lag_lead_default_expr(value: Any, *, sql_type: Any) -> ColumnElement[Any]:
+    """Convert a lag/lead default literal or expression into a typed SQL expression."""
+    raw_val = value.value if isinstance(value, BindParameter) else value
+    if isinstance(raw_val, datetime):
+        utc_val = (
+            raw_val.astimezone(UTC).replace(tzinfo=None)
+            if raw_val.tzinfo is not None
+            else raw_val
+        )
+        iso_str = utc_val.isoformat(" ", timespec="microseconds")
+        target = sql_type if sql_type is not None else DCDateTime()
+        return sa_cast(sa_literal(iso_str, type_=DCString()), target)
+    if (
+        isinstance(sql_type, DCFloat)
+        and isinstance(raw_val, int)
+        and not isinstance(raw_val, bool)
+    ):
+        return sa_literal(float(raw_val), type_=sql_type)
+    if isinstance(value, ColumnElement):
+        if isinstance(sql_type, DCFloat) and not isinstance(
+            getattr(value, "type", None), (DCFloat, sa_Float)
+        ):
+            return sa_cast(value, sql_type)
+        return value
+    return sa_literal(value, type_=sql_type)
+
+
+def _is_compatible_literal(value: Any, expected_type: Any) -> bool:
+    """Recursively validate a Python literal default against an expected DataType."""
+    if expected_type is Any:
+        return True
+    inner, is_opt = unwrap_optional(expected_type)
+    if value is None:
+        return is_opt
+    origin = get_origin(inner)
+    if origin is list:
+        elem_type = get_args(inner)[0] if get_args(inner) else Any
+        return isinstance(value, list) and all(
+            _is_compatible_literal(v, elem_type) for v in value
+        )
+    if origin is dict:
+        type_args = get_args(inner)
+        key_type, val_type = type_args if len(type_args) == 2 else (Any, Any)
+        return isinstance(value, dict) and all(
+            _is_compatible_literal(k, key_type) and _is_compatible_literal(v, val_type)
+            for k, v in value.items()
+        )
+    return type(value) is inner or (
+        inner is float and isinstance(value, int) and not isinstance(value, bool)
+    )
+
+
 class _LagLeadFunc(Func):
     """Window ``lag``/``lead`` function with nullability and default validation.
 
     Returns a nullable type when no ``default`` is provided (since boundary
     rows evaluate to NULL), or when the source column or default expression is
-    itself nullable. Ignores user-supplied ``rows``/``range_`` frame clauses and
-    emits a full-partition ``ROWS`` frame so ClickHouse ``*InFrame`` functions
-    read across the entire partition.
+    itself nullable. Ignores user-supplied ``rows``/``range_`` frame clauses.
     """
 
     _uses_window_frame = False
-    _default_window_rows = (None, None)
 
     def __init__(
         self,
@@ -656,44 +697,22 @@ class _LagLeadFunc(Func):
         if default is None:
             return
         inner, _ = unwrap_optional(col_type)
-        inner_origin = get_origin(inner)
         if isinstance(default, (ColumnElement, Func)):
+            if (
+                isinstance(default, BindParameter)
+                and default.value is None
+                and isinstance(default.type, sa_NullType)
+            ):
+                return
             default_type = infer_col_type(signals_schema, default)
             default_inner, _ = unwrap_optional(default_type)
             compatible = default_inner == inner or (
                 inner is float and default_inner is int
             )
             default_repr: Any = default_inner
-        elif inner_origin is list and isinstance(default, list):
-            elem_type = get_args(inner)[0] if get_args(inner) else Any
-            elem_inner, elem_opt = unwrap_optional(elem_type)
-            compatible = elem_type is Any or all(
-                (v is None and elem_opt)
-                or type(v) is elem_inner
-                or (
-                    elem_inner is float
-                    and isinstance(v, int)
-                    and not isinstance(v, bool)
-                )
-                for v in default
-            )
-            default_repr = list
-        elif inner_origin is dict and isinstance(default, dict):
-            key_type, val_type = (
-                get_args(inner) if len(get_args(inner)) == 2 else (Any, Any)
-            )
-            compatible = all(
-                (key_type is Any or type(k) is key_type)
-                and (val_type is Any or type(v) is val_type)
-                for k, v in default.items()
-            )
-            default_repr = dict
         else:
-            default_inner = type(default)
-            compatible = default_inner is inner or (
-                inner is float and default_inner is int
-            )
-            default_repr = default_inner
+            compatible = _is_compatible_literal(default, col_type)
+            default_repr = type(default)
         if not compatible:
             col_name = getattr(inner, "__name__", str(inner))
             def_name = getattr(default_repr, "__name__", str(default_repr))
@@ -720,6 +739,8 @@ class _LagLeadFunc(Func):
             return self._offset > 0 or super().is_nullable_result(
                 signals_schema, col_type
             )
+        if isinstance(default, BindParameter) and default.value is None:
+            return True
         if isinstance(default, (ColumnElement, Func)) and _source_is_nullable(
             default, signals_schema
         ):
@@ -734,23 +755,10 @@ class _LagLeadFunc(Func):
         col_type: "DataType",
         sql_type: Any,
     ) -> Any:
-        is_nullable = getattr(sql_type, "dc_nullable", False)
-        col_expr = (
-            _cast_nullable_scalar(cols[0], col_type, sql_type)
-            if is_nullable
-            else cols[0]
-        )
         sql_args: list[Any] = [args[0]]
         if len(args) > 1:
-            def_expr = _literal_or_expr(args[1], sql_type=sql_type)
-            if isinstance(sql_type, DCFloat) and not isinstance(
-                getattr(def_expr, "type", None), (DCFloat, sa_Float)
-            ):
-                def_expr = sa_cast(def_expr, sql_type)
-            elif is_nullable:
-                def_expr = _cast_nullable_scalar(def_expr, col_type, sql_type)
-            sql_args.append(def_expr)
-        return self.inner(col_expr, *sql_args)
+            sql_args.append(_lag_lead_default_expr(args[1], sql_type=sql_type))
+        return self.inner(cols[0], *sql_args, type_=sql_type)
 
 
 def lag(col: AggColT, offset: int = 1, default: Any = None) -> Func:
@@ -777,17 +785,12 @@ def lag(col: AggColT, offset: int = 1, default: Any = None) -> Func:
         w = func.window(partition_by="episode_id", order_by="ts")
         dc.mutate(
             prev_ts=func.lag("ts", 1).over(w),
-            # For numeric timestamps (e.g. int/float epoch seconds):
-            dt=dc.C("ts") - func.lag("ts", 1).over(w),
+            prev_val=func.lag("value", 1, 0).over(w),
         )
         ```
 
     Notes:
         - Any `rows` or `range_` frame on the window is ignored for `lag`.
-        - For computing time deltas (`dt`) on `datetime` columns, use
-          `func.timestamp_diff(C("ts"), func.lag("ts", 1).over(w))` rather than
-          `-`, since `-` subtraction on `datetime` columns varies across
-          execution environments.
         - Collection (`list`) columns are not wrapped in `Optional`; boundary
           rows yield `None` locally and `[]` in Studio/distributed execution.
     """

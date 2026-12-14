@@ -6,6 +6,7 @@ from sqlalchemy.exc import CompileError
 
 import datachain as dc
 from datachain import func
+from datachain.lib.utils import DataChainParamsError
 from datachain.sql.functions.json import json_extract, parse_path
 from tests.utils import clickhouse_dialect, skip_if_not_sqlite
 
@@ -239,9 +240,9 @@ def test_json_extract_over_window_and_embedded_nullability(test_session):
     ).mutate(
         lx=func.json_extract(func.lag("doc", 1).over(w), "x", result_type=int),
         fx=func.json_extract(func.first("doc").over(we), "x", result_type=int),
-        ls=func.least(dc.C("ir") + func.json_extract("doc", "x", result_type=int), 999),
+        ls=func.least(func.json_extract("doc", "x", result_type=int) + dc.C("ir"), 999),
         gs=func.greatest(
-            dc.C("ir") + func.json_extract("doc", "x", result_type=int), 0
+            func.json_extract("doc", "x", result_type=int) + dc.C("ir"), 0
         ),
     )
     assert all(ch.schema[c] == int | None for c in ("lx", "fx", "ls", "gs"))
@@ -250,6 +251,82 @@ def test_json_extract_over_window_and_embedded_nullability(test_session):
         (2, 100, 100, 220, 220),
         (3, 200, 100, None, None),
     ]
+
+
+def test_json_extract_sqlite_custom_aggregate_and_zero_arg_volatile(
+    test_session, sqlite_db
+):
+    class _LastDocAgg:
+        def __init__(self):
+            self.last = None
+
+        def step(self, val):
+            self.last = val
+
+        def finalize(self):
+            return self.last
+
+    calls = 0
+
+    def _next_doc():
+        nonlocal calls
+        calls += 1
+        return f'{{"n": {calls}}}'
+
+    sqlite_db.db.create_aggregate("custom_last_doc", 1, _LastDocAgg)
+    sqlite_db.db.create_function("zero_arg_doc", 0, _next_doc, deterministic=False)
+
+    docs = ['{"a": 1}', '{"a": 2}']
+    rows = sa.union_all(
+        *(sa.select(sa.literal(d).label("doc")) for d in docs)
+    ).subquery()
+
+    agg_q = sa.select(
+        json_extract(
+            sa.func.custom_last_doc(rows.c.doc),
+            parse_path("a"),
+            int,
+        )
+    ).select_from(rows)
+    assert list(sqlite_db.execute(agg_q)) == [(2,)]
+
+    vol_q = sa.select(
+        json_extract(
+            sa.func.zero_arg_doc(),
+            parse_path("n"),
+            int,
+        )
+    ).select_from(rows)
+    assert list(sqlite_db.execute(vol_q)) == [(1,), (2,)] and calls == 2
+
+    # Non-standard JSON constants (NaN/Infinity), huge int-to-float overflow,
+    # unpaired UTF-16 surrogates, and duplicate keys (first key wins).
+    edge_docs = [
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        f'{{"x": {"9" * 400}}}',
+    ]
+    edge_rows = sa.union_all(
+        *(sa.select(sa.literal(d).label("doc")) for d in edge_docs)
+    ).subquery()
+    edge_q = sa.select(
+        json_extract(edge_rows.c.doc, parse_path("x"), float)
+    ).select_from(edge_rows)
+    assert list(sqlite_db.execute(edge_q)) == [(None,), (None,), (None,)]
+
+    surr_rows = sa.union_all(
+        sa.select(sa.literal('{"s": "\\ud800"}').label("doc")),
+        sa.select(sa.literal('{"s": "ok", "s": "second"}').label("doc")),
+    ).subquery()
+    surr_q = sa.select(json_extract(surr_rows.c.doc, parse_path("s"), str)).select_from(
+        surr_rows
+    )
+    assert list(sqlite_db.execute(surr_q)) == [(None,), ("ok",)]
+
+    with pytest.raises(DataChainParamsError, match="requires a JSON string"):
+        dc.read_values(n=[1, 2], session=test_session).mutate(
+            x=func.json_extract("n", "a")
+        )
 
 
 def test_json_extract_over_aggregates_in_group_by(test_session):
@@ -363,13 +440,12 @@ def test_clickhouse_sql_compilation():
         and "CAST(JSONExtractBool(_dc_json, 'v') AS Bool)" in sb
         and "CAST(NULL AS Nullable(Bool))" in sb
     )
-    assert (
-        str(
-            json_extract(sa.column("doc"), parse_path(f"$[{2**63}]"), int).compile(
-                dialect=d
-            )
-        )
-        == "CAST(NULL AS Nullable(Int64))"
+    assert str(
+        json_extract(
+            sa.func.max(sa.column("doc")), parse_path(f"$[{2**63}]"), int
+        ).compile(dialect=d)
+    ) == (
+        "arrayMap(_dc_json -> CAST(NULL AS Nullable(Int64)), [ifNull(max(doc), '')])[1]"
     )
     with pytest.raises(CompileError, match="Unsupported json_extract result_type"):
         sa.select(json_extract(sa.column("doc"), parse_path("v"), dict)).compile(

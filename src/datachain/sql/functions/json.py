@@ -82,20 +82,21 @@ def compile_json_extract_clickhouse(
             f"Unsupported json_extract result_type: {element.result_type!r}"
         )
     null_sql = f"CAST(NULL AS {ch_null_type})"
+    col = element.clauses.clauses[0]
+    kw = {**kwargs, "within_columns_clause": False}
+    col_sql = compiler.process(col, **kw)
+    doc = "_dc_json"
     if any(
         isinstance(part, int) and part > _CH_MAX_ARRAY_INDEX
         for part in element.path_parts
     ):
-        return null_sql
-
-    col = element.clauses.clauses[0]
-    kw = {**kwargs, "within_columns_clause": False}
-    col_sql = compiler.process(col, **kw)
+        # Preserve col_sql so aggregate cardinality (e.g. json_extract(max(doc), ...))
+        # is not lost when an out-of-range array index always yields NULL.
+        return f"arrayMap({doc} -> {null_sql}, [ifNull({col_sql}, '')])[1]"
 
     def path_sql(parts: tuple[str | int, ...] = element.path_parts) -> str:
         return _compile_ch_path_args(parts, compiler, **kw)
 
-    doc = "_dc_json"
     # ClickHouse JSON* treats integer indices on Objects as field positions;
     # guard every array step by asserting its parent container is an Array.
     guards = [f"isValidJSON({doc})"]

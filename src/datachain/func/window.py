@@ -1,11 +1,28 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy import asc, desc, nulls_first, nulls_last
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import (
+    BindParameter,
+    ClauseElement,
+    ColumnElement,
+    Over,
+    UnaryExpression,
+)
+from sqlalchemy.sql.selectable import SelectBase
 
+from datachain.lib.convert.sql_to_python import sql_to_python
+from datachain.lib.data_model import unwrap_optional
+from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import ColumnExpr
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+
+from .base import Function
+
+if TYPE_CHECKING:
+    from datachain.lib.signal_schema import SignalSchema
 
 WindowColT = str | ColumnExpr
 FrameBoundT = int | None
@@ -90,6 +107,171 @@ class Window:
                 raise DataChainParamsError(
                     "Window with 'range_' frame requires a single 'order_by' column"
                 )
+
+    def can_frame_be_empty(self) -> bool:
+        """Return True if the explicit frame bounds can exclude the current row."""
+        bounds = self.rows if self.rows is not None else self.range_
+        if bounds is None:
+            return False
+        start, end = bounds
+        return (end is not None and end < 0) or (start is not None and start > 0)
+
+    def to_over_kwargs(
+        self,
+        signals_schema: "SignalSchema | None",
+        *,
+        use_frame: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve window clauses into keyword arguments for SQLAlchemy ``over()``."""
+        partition_by = _resolve_window_cols(
+            self.partition_by, signals_schema, expand_model=True
+        )
+        order_by_raw = _resolve_window_cols(self.order_by, signals_schema)
+        if use_frame and self.range_ is not None:
+            _validate_range_order_by(order_by_raw, signals_schema)
+        # NULLS LAST so window ordering matches across backends (SQLite
+        # orders NULLs first by default, ClickHouse last).
+        order_by = [_window_order_col(item, self.desc) for item in order_by_raw]
+        over_kwargs: dict[str, Any] = {
+            "partition_by": partition_by or None,
+            "order_by": order_by or None,
+        }
+        if use_frame:
+            if self.rows is not None:
+                over_kwargs["rows"] = self.rows
+            if self.range_ is not None:
+                over_kwargs["range_"] = self.range_
+        return over_kwargs
+
+
+_ORDER_MODIFIERS = (
+    operators.asc_op,
+    operators.desc_op,
+    operators.nulls_first_op,
+    operators.nulls_last_op,
+)
+
+
+def _resolve_window_col(
+    key: Any,
+    signals_schema: "SignalSchema | None",
+    *,
+    expand_model: bool = False,
+) -> list[Any]:
+    if isinstance(key, Column) and key.name and signals_schema is not None:
+        key = key.name
+    if not isinstance(key, str):
+        if signals_schema is not None and isinstance(key, ColumnElement):
+            return [signals_schema.enrich_expr_types(key)]
+        return [key]
+    if signals_schema is None:
+        return [ColumnMeta.to_db_name(key)]
+    if (err := signals_schema.multiarm_root_error(key)) is not None:
+        raise err
+    db_col = signals_schema.to_db_col(key)
+    col_type = signals_schema.get_column_type(db_col, with_subtree=True)
+    if ModelStore.is_pydantic(col_type):
+        if expand_model:
+            return list(signals_schema.db_signals(name=key))
+        user_col = db_col.replace(DEFAULT_DELIMITER, ".")
+        raise DataChainParamsError(
+            f"Window specification cannot order by complex object "
+            f"column '{user_col}'; use a scalar leaf field instead."
+        )
+    return [db_col]
+
+
+def _resolve_window_cols(
+    spec: Any,
+    signals_schema: "SignalSchema | None",
+    *,
+    expand_model: bool = False,
+) -> list[Any]:
+    cols: list[Any] = []
+    for item in normalize_window_cols(spec) or ():
+        cols.extend(
+            _resolve_window_col(item, signals_schema, expand_model=expand_model)
+        )
+    return cols
+
+
+def _window_order_col(col: Any, default_desc: bool) -> Any:
+    direction_mod = None
+    nulls_mod = None
+    node = col
+    while isinstance(node, UnaryExpression) and node.modifier in _ORDER_MODIFIERS:
+        if node.modifier in (operators.asc_op, operators.desc_op):
+            if direction_mod is None:
+                direction_mod = node.modifier
+        elif nulls_mod is None:
+            nulls_mod = node.modifier
+        node = node.element
+
+    if direction_mod is None:
+        ordering: ColumnElement[Any] = desc(node) if default_desc else asc(node)
+    elif direction_mod is operators.desc_op:
+        ordering = desc(node)
+    else:
+        ordering = asc(node)
+
+    if nulls_mod is operators.nulls_first_op:
+        return nulls_first(ordering)
+    return nulls_last(ordering)
+
+
+def _validate_range_order_by(
+    order_by_raw: list[Any], signals_schema: "SignalSchema | None"
+) -> None:
+    if signals_schema is None or not order_by_raw:
+        return
+    key = order_by_raw[0]
+    while isinstance(key, UnaryExpression) and key.modifier in _ORDER_MODIFIERS:
+        key = key.element
+    if isinstance(key, str):
+        order_type = signals_schema.get_column_type(key)
+    elif isinstance(key, Column):
+        order_type = signals_schema.get_column_type(key.name)
+    else:
+        order_type = sql_to_python(signals_schema.enrich_expr_types(key))
+    order_inner, _ = unwrap_optional(order_type)
+    if order_inner not in (int, float):
+        type_name = getattr(order_inner, "__name__", str(order_inner))
+        raise DataChainParamsError(
+            "Window with 'range_' frame requires a numeric (int or float) "
+            f"'order_by' column, got {type_name}"
+        )
+
+
+def contains_window(obj: Any) -> bool:
+    """Return True if ``obj`` contains a window expression outside a nested subquery."""
+    if isinstance(obj, Over):
+        return True
+    if isinstance(obj, SelectBase):
+        return False
+    if isinstance(obj, Function):
+        has_window = getattr(obj, "has_window", None)
+        return bool(has_window()) if callable(has_window) else False
+    if isinstance(obj, BindParameter):
+        return isinstance(obj.value, (Function, ClauseElement)) and contains_window(
+            obj.value
+        )
+    children = (
+        obj
+        if isinstance(obj, (tuple, list))
+        else obj.get_children()
+        if isinstance(obj, ClauseElement)
+        else ()
+    )
+    return any(contains_window(child) for child in children)
+
+
+def validate_window_placement(op_name: str, *exprs: Any) -> None:
+    """Reject window expressions in SQL clauses that forbid them (WHERE/GROUP BY)."""
+    if any(contains_window(expr) for expr in exprs):
+        raise DataChainParamsError(
+            f"Window functions cannot be used in {op_name}(); "
+            "compute the window column with mutate() first."
+        )
 
 
 def window(
