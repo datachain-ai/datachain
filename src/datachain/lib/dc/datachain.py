@@ -2027,24 +2027,52 @@ class DataChain:
                     resolved_kwargs[col_name] = Column(arm.dotted)
         return resolved_kwargs
 
+    @staticmethod
+    def _delta_node_path(
+        graph: Any, name: str, *, split_dot: bool = False
+    ) -> tuple[str, ...]:
+        if name in graph.roots:
+            return (name,)
+        try:
+            if "." in name or split_dot:
+                return resolve_user_path(graph, name, allow_subtree=True).path
+            if ColumnMeta.is_nested(name):
+                return (
+                    resolve_arm_node(graph, name, allow_dunder=True)
+                    or resolve_db_column(graph, name, with_subtree=True)
+                ).path
+        except (SignalResolvingError, DataChainColumnError):
+            pass
+        return tuple(name.split(".")) if split_dot or "." in name else (name,)
+
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        protected: dict[str, set[str]] = {}
-        for on, result_on in self._delta_key_specs():
+        if not (specs := self._delta_key_specs()):
+            return
+        g, p = self.signals_schema._graph, self._delta_node_path
+        protected: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+        for on, result_on in specs:
             for key, result_key in zip(on, result_on, strict=True):
-                path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
+                protected.setdefault(rp := p(g, result_key, split_dot=True), {rp}).add(
+                    p(g, key, split_dot=True)
+                )
         for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
-                if key == target or key.startswith(target + DEFAULT_DELIMITER):
-                    suffix = key[len(target) :]
-                    unchanged = (
-                        isinstance(value, Column) and value.name + suffix in sources
+            target = p(g, name)
+            val_path = p(g, value.signal_name) if isinstance(value, Column) else None
+            for res_path, sources in protected.items():
+                if res_path[: len(target)] == target:
+                    suffix = res_path[len(target) :]
+                    unchanged = val_path is not None and (
+                        val_path + suffix in sources
+                        or (
+                            bool(suffix)
+                            and p(g, ".".join((*val_path, *suffix)), split_dot=True)
+                            in sources
+                        )
                     )
-                elif target.startswith(key + DEFAULT_DELIMITER):
-                    suffix = target[len(key) :]
-                    unchanged = isinstance(value, Column) and any(
-                        value.name == source + suffix for source in sources
+                elif target[: len(res_path)] == res_path:
+                    suffix = target[len(res_path) :]
+                    unchanged = val_path is not None and any(
+                        val_path == src + suffix for src in sources
                     )
                 else:
                     continue
@@ -2082,8 +2110,8 @@ class DataChain:
         return bound_exprs
 
     def _mutate(self, method: str, **kwargs) -> "Self":
-        validate_signal_names(kwargs, allow_sys=False)
         self._check_delta_key_mutation(method, kwargs)
+        validate_signal_names(kwargs, allow_sys=False)
 
         primitives = (bool, str, int, float)
         from datachain.func.func import _eval_scope
