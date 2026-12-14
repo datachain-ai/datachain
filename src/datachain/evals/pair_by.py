@@ -22,8 +22,8 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
+import datachain.func.aggregate as _agg_mod
 from datachain.func import base
-from datachain.func.aggregate import _AggFunc
 from datachain.func.func import Func
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
@@ -36,14 +36,14 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
-from datachain.lib.utils import DataChainParamsError
+from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.pair_by import SQLPairBy
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql import types as sql_types
 from datachain.sql.types import SQLType
 
 if TYPE_CHECKING:
-    from .datachain import DataChain
+    from datachain.lib.dc.datachain import DataChain
 
 Function = base.Function
 D = TypeVar("D", bound="DataChain")
@@ -71,6 +71,50 @@ _AGG_FUNC_NAMES = (
     | {"stddev", "stddev_pop", "stddev_samp", "string_agg", "sum", "sumif"}
     | {"total", "uniq", "uniqexact", "var_pop", "var_samp", "variance", "xor_agg"}
 )
+
+
+_AGG_FUNC_CLASSES: tuple[type, ...] = tuple(
+    cls
+    for cls in (
+        getattr(_agg_mod, "_AggFunc", None),
+        getattr(_agg_mod, "_CountFunc", None),
+        getattr(_agg_mod, "_SumFunc", None),
+    )
+    if isinstance(cls, type)
+)
+
+
+def _score_or_check_error(col: str, col_type: Any) -> ValueError | None:
+    from datachain.checks.types import Check
+    from datachain.evals.types import Score
+
+    inner, _ = unwrap_optional(col_type)
+    if not isinstance(inner, type):
+        return None
+    if issubclass(inner, Score):
+        return ValueError(
+            f"pair_by() 'score' cannot use Score column {col!r} directly; "
+            f"use {f'{col}.value'!r} instead"
+        )
+    if issubclass(inner, Check):
+        return ValueError(
+            f"pair_by() 'score' cannot use Check column {col!r} directly "
+            "(status is 'pass'/'fail'/'error'); map it to a numeric score "
+            "or use a numeric expression instead"
+        )
+    return None
+
+
+def _complex_column_error(col: str, col_type: Any, param_name: str) -> ValueError:
+    if (
+        param_name == "score"
+        and (err := _score_or_check_error(col, col_type)) is not None
+    ):
+        return err
+    return ValueError(
+        f"pair_by() '{param_name}' cannot reference complex object "
+        f"column {col!r}; reference a scalar leaf field instead"
+    )
 
 
 def _validate_pair_key_type(
@@ -112,13 +156,20 @@ def _validate_pair_key_type(
 def _validate_pair_scalar_node(node: Any, param_name: str) -> None:
     """Reject DataChain or native SQLAlchemy window/aggregate functions."""
     if isinstance(node, Func):
-        if node.is_window or node.window is not None or node.has_window():
+        has_win = getattr(node, "has_window", None)
+        if (
+            node.is_window
+            or node.window is not None
+            or (callable(has_win) and has_win())
+        ):
             raise ValueError(
                 f"pair_by() '{param_name}' cannot contain window functions"
             )
         if (
-            isinstance(node, _AggFunc)
-            or node.supports_window
+            (_AGG_FUNC_CLASSES and isinstance(node, _AGG_FUNC_CLASSES))
+            or type(node).__name__ == "_AggFunc"
+            or getattr(node, "supports_window", False)
+            or getattr(node, "is_aggregate", False)
             or node.name == "concat"
             or node.name.lower() in _AGG_FUNC_NAMES
         ):
@@ -221,15 +272,22 @@ def _rebuild_pair_case(node: sa_el.Case, enrich: Callable[[Any], Any]) -> sa_el.
 def _enrich_pair_expr(
     signals_schema: SignalSchema, node: sa_el.ColumnElement
 ) -> sa_el.ColumnElement:
-    """Enrich ``node`` while handling Case type promotion and AsBoolean locally."""
-    if not any(isinstance(el, (sa_el.Case, sa_el.AsBoolean)) for el in iterate(node)):
+    """Enrich ``node`` while handling Case, AsBoolean, and embedded Func nodes."""
+    if not any(
+        isinstance(el, (sa_el.Case, sa_el.AsBoolean))
+        or (isinstance(el, BindParameter) and isinstance(el.value, Function))
+        for el in iterate(node)
+    ):
         return signals_schema.enrich_expr_types(node)
 
     def _enrich(n: Any) -> Any:
         return _enrich_pair_expr(signals_schema, n)
 
-    if isinstance(node, sa_el.Case):
-        out: Any = _rebuild_pair_case(node, _enrich)
+    if isinstance(node, BindParameter) and isinstance(node.value, Function):
+        col = node.value.get_column(signals_schema)
+        out: Any = col.element if isinstance(col, sa_el.Label) else col
+    elif isinstance(node, sa_el.Case):
+        out = _rebuild_pair_case(node, _enrich)
     elif isinstance(node, sa_el.AsBoolean):
         out = sa_el.AsBoolean(_enrich(node.element), node.operator, node.negate)
     elif isinstance(node, sa_el.Label):
@@ -257,11 +315,12 @@ def _enrich_pair_expr(
     else:
 
         def _replace(element: Any, **kw: Any) -> Any:
-            return (
-                _enrich(element)
-                if isinstance(element, (sa_el.Case, sa_el.AsBoolean))
-                else None
-            )
+            if isinstance(element, (sa_el.Case, sa_el.AsBoolean)) or (
+                isinstance(element, BindParameter)
+                and isinstance(element.value, Function)
+            ):
+                return _enrich(element)
+            return None
 
         out = signals_schema.enrich_expr_types(replacement_traverse(node, {}, _replace))
     return out
@@ -284,12 +343,19 @@ def _resolve_pair_expr(
             and signals_schema.to_db_col(el.name) not in typed_cols
         ):
             if (err := signals_schema.multiarm_root_error(el.name)) is not None:
+                if param_name == "score":
+                    sub_type = signals_schema.get_column_type(
+                        el.name, with_subtree=True
+                    )
+                    col_display = el.name.replace(DEFAULT_DELIMITER, ".")
+                    if (
+                        hint := _score_or_check_error(col_display, sub_type)
+                    ) is not None:
+                        raise hint
                 raise err
-            signals_schema.get_column_type(el.name, with_subtree=True)
-            raise ValueError(
-                f"pair_by() '{param_name}' cannot reference complex object "
-                f"column {el.name!r}; reference a scalar leaf field instead"
-            )
+            sub_type = signals_schema.get_column_type(el.name, with_subtree=True)
+            col_display = el.name.replace(DEFAULT_DELIMITER, ".")
+            raise _complex_column_error(col_display, sub_type, param_name)
     if isinstance(enriched, sa_el.Label):
         enriched = enriched.element
     is_bare = isinstance(enriched, sa_el.ColumnClause) and enriched.table is None
@@ -302,7 +368,15 @@ def _resolve_pair_score(
     if isinstance(score, str):
         if not score.strip():
             raise ValueError("score must be a non-empty column name")
-        py_type = signals_schema.get_column_type(score)
+        try:
+            py_type = signals_schema.get_column_type(score)
+        except (SignalResolvingError, DataChainColumnError) as err:
+            sub_type = signals_schema.get_column_type(score, with_subtree=True)
+            if (hint := _score_or_check_error(score, sub_type)) is not None:
+                raise hint from None
+            if isinstance(err, DataChainColumnError):
+                raise
+            raise _complex_column_error(score, sub_type, "score") from None
         col: sa_el.ColumnElement = _get_scalar_col(signals_schema, score)
         nullable = unwrap_optional(py_type)[1] or (
             signals_schema.enclosing_type_tag(col.name) is not None
@@ -313,6 +387,25 @@ def _resolve_pair_score(
         col = score.get_column(signals_schema)
         if isinstance(col, sa_el.Label):
             col = col.element
+        if isinstance(col, sa_el.Case):
+            col = _rebuild_pair_case(col, lambda n: n)
+            py_type = sql_to_python(col)
+        elif (
+            isinstance(col, FunctionElement)
+            and unwrap_optional(py_type)[0] is int
+            and any(
+                isinstance(
+                    getattr(c, "type", None),
+                    (sql_types.Float, sa.Float, sa.Numeric, sa.DECIMAL),
+                )
+                for c in col.clauses
+            )
+        ):
+            is_null = score.is_nullable_result(signals_schema, py_type)
+            col.type = (
+                SQLType.as_nullable(sql_types.Float) if is_null else sql_types.Float()
+            )
+            py_type = float | None if is_null else float  # type: ignore[assignment]
         is_bare = isinstance(col, sa_el.ColumnClause) and col.table is None
         nullable = (not is_bare) or score.is_nullable_result(signals_schema, py_type)
     elif isinstance(score, sa_el.ColumnElement):
@@ -352,7 +445,12 @@ def _resolve_pair_tie_break(
         if isinstance(item, str):
             if not item.strip():
                 raise ValueError("tie_break entries must be non-empty column names")
-            _validate_pair_key_type(item, signals_schema.get_column_type(item))
+            try:
+                col_type = signals_schema.get_column_type(item)
+            except SignalResolvingError:
+                sub_type = signals_schema.get_column_type(item, with_subtree=True)
+                raise _complex_column_error(item, sub_type, "tie_break") from None
+            _validate_pair_key_type(item, col_type)
             resolved.append((_get_scalar_col(signals_schema, item), False, False))
         elif isinstance(item, Func):
             _validate_pair_scalar_node(item, "tie_break")
@@ -518,7 +616,7 @@ def _parse_pair_by_args(
     min_margin: Any,
     tie_break: Any,
     names: Any = ("high", "low"),
-    index: Any = "pair_idx",
+    index: Any = None,
 ) -> tuple[SignalSchema, SQLPairBy]:
     if k is not None:
         if isinstance(k, bool) or not isinstance(k, int):
@@ -589,7 +687,7 @@ def _parse_pair_by_args(
     )
 
 
-def pair_by_chain(
+def pair_by(
     chain: D,
     by: str | Sequence[str],
     *,
@@ -599,9 +697,69 @@ def pair_by_chain(
     min_margin: float = 0.0,
     tie_break: str | ColumnExpr | Func | Sequence[str | ColumnExpr | Func] = (),
     names: tuple[str, str] = ("high", "low"),
-    index: str | None = "pair_idx",
+    index: str | None = None,
 ) -> D:
-    """Build preference pairs within each group from high- and low-scoring rows."""
+    """Build preference pairs within each group from high- and low-scoring rows.
+
+    Ranks non-``None``, finite ``score`` rows per ``by`` group and pairs top rows
+    with bottom rows symmetrically (1st with Nth, 2nd with (N-1)th, ...),
+    dropping ties or pairs below ``min_margin``. Returns columns ``*by``,
+    ``high``, ``low``, ``high_score``, ``low_score``, ``margin``, and
+    (when ``index`` is set) the index column — or the custom names given by
+    ``names`` and ``index``.
+
+    Parameters:
+        chain: Input ``DataChain`` containing grouped candidate rows to pair.
+        by: Column(s) defining groups to pair within (``None`` keys are
+            kept as valid groups).
+        score: Numeric score column or expression used to rank descending
+            (for a ``Score`` column such as ``grade``, pass ``"grade.value"``).
+        value: Column copied into the paired output columns from ``names``.
+        k: Max disjoint pairs per group, or ``None`` for all ``N // 2``.
+        min_margin: Minimum positive ``high_score - low_score`` kept.
+        tie_break: Optional column(s) or expression(s) ordered ascending
+            (with ``None`` values sorted last) to break score ties.
+        names: Two-tuple ``(high_name, low_name)`` naming the paired value
+            columns and their ``<name>_score`` columns. Defaults to
+            ``("high", "low")``.
+        index: Optional column name for the zero-based within-group pair
+            index (for example ``"pair_idx"``), or ``None`` to omit it.
+            Defaults to ``None``.
+
+    Example:
+        ```py
+        import datachain as dc
+
+        # Pair the highest- and lowest-scoring responses per group:
+        pairs = dc.evals.pair_by(
+            scored, "task_id", score="grade.value", value="answer", min_margin=0.2
+        )
+
+        # Use DPO-friendly column names with an explicit pair index column:
+        dpo_pairs = dc.evals.pair_by(
+            scored,
+            "task_id",
+            score="grade.value",
+            value="answer",
+            names=("chosen", "rejected"),
+            index="pair_idx",
+        )
+        ```
+    """
+    from datachain.lib.dc import DataChain
+
+    if not isinstance(chain, DataChain):
+        raise TypeError(
+            f"pair_by() expects a DataChain as its first argument, "
+            f"got {type(chain).__name__}"
+        )
+    if chain.delta and not chain.delta_unsafe:
+        raise NotImplementedError(
+            "Cannot use pair_by with delta datasets - may cause inconsistency."
+            " Set delta_unsafe=True on every participating delta source"
+            " to allow this operation."
+        )
+
     signal_schema, step = _parse_pair_by_args(
         chain.signals_schema,
         by,

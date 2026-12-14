@@ -154,7 +154,7 @@ class SQLPairBy(Step):
     tie_break: tuple[tuple[ColumnElement, bool, bool], ...] = ()
     value_tag_expr: tuple[str, str, str | None] | None = None
     names: tuple[str, str] = ("high", "low")
-    index: str | None = "pair_idx"
+    index: str | None = None
 
     def hash_inputs(self) -> str:
         payload = {
