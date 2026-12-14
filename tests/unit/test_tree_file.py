@@ -686,7 +686,9 @@ class TestTreeFileExportAndPlacement:
         mtime = plain_src.stat().st_mtime + 2
         plain_src.write_bytes(b"mutated")
         os.utime(plain_src, (mtime, mtime))
-        with pytest.raises(FileNotFoundError, match="changed on the source"):
+        with pytest.raises(
+            FileNotFoundError, match=r"changed (on the source|in storage)"
+        ):
             stale_tf.export(src, use_cache=False, link_type="copy")
 
         # Symlink source exported onto itself with use_cache=True or File.save()
