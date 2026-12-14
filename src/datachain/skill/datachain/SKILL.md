@@ -271,6 +271,7 @@ scored = (
 Columns: `uid`, `source` (`dc.LeRobotSource` with `uri`, `fps`, `robot_type`, ...), `task`, `frames` (`dc.LeRobotFrames` with `.to_pandas(columns=...)` / `.to_arrow(columns=...)`), `videos` (one `dc.VideoFragment | None` per camera), `issues` (`list[str]`), plus `meta/episodes/` columns (`episode_index`, `length`, `tasks`, ...).
 Names are normalized: camera `observation.images.wrist` is `videos.observation_images_wrist`, column `data/file_index` is `data_file_index`.
 By default (`missing="raise"`), missing data or video files raise immediately; pass `missing="keep"` to keep those rows with `None` in the missing field and details in `issues`, or `missing="skip"` to drop them with a warning. `stats/` columns are dropped: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats.
+For PyTorch training, filter `dc.func.array.length("issues") == 0` (or pass `missing="skip"`), `.order_by("uid")`, and call `.settings(cache=True).to_lerobot(delta_timestamps=...)` for a lazy map-style `Dataset` (each sample carries `dc_uid`, plus `<key>_is_pad` masks for windowed keys).
 
 ### Search saved embeddings (follow-up questions)
 

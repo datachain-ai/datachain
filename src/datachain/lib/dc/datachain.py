@@ -2383,6 +2383,33 @@ class DataChain:
                 signals_schema.set_file_streams(objs, catalog, cache)
                 yield tuple(objs)
 
+    def to_lerobot(
+        self,
+        *,
+        delta_timestamps: dict[str, list[float]] | None = None,
+        tolerance_s: float = 1e-4,
+        transform: Callable | None = None,
+    ):
+        """Return a lazy map-style PyTorch `LeRobotDataset` for LeRobot episodes.
+
+        Raises `ValueError` if campaigns have mismatched `fps`/features or if any
+        selected episode is missing a declared camera video (filter with
+        `dc.func.array.length("issues") == 0` or pass `missing="skip"` to
+        `read_lerobot()` first). Each sample includes `dc_uid` matching the source
+        episode's `uid`; call `.order_by(...)` first for deterministic global frame
+        `index` ordering. Enable `.settings(cache=True)` for shuffled remote
+        `DataLoader` workloads.
+
+        Parameters:
+            delta_timestamps: Per-feature offsets in seconds. Clamps to episode
+                bounds and adds `<key>_is_pad` masks.
+            tolerance_s: Max timestamp alignment error in seconds.
+            transform: Callable applied to each sample dict.
+        """
+        from datachain.lib.lerobot_dataset import LeRobotDataset
+
+        return LeRobotDataset(self, delta_timestamps, tolerance_s, transform)
+
     def to_pytorch(
         self,
         transform=None,

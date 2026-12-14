@@ -1,0 +1,498 @@
+import io
+import json
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from PIL import Image
+
+import datachain as dc
+from datachain.client.fsspec import Client
+from tests.func.test_read_lerobot import FPS, TOP, _write_video
+
+torch = pytest.importorskip("torch")
+
+DATA = "data/chunk-{chunk_index:03}/file-{file_index:03}.parquet"
+VIDEO = "videos/{video_key}/chunk-{chunk_index:03}/file-{file_index:03}.mp4"
+
+
+def _campaign(root, tasks=("pick", "place"), base=0, cameras=(), stats=None):
+    (root / "meta/episodes/chunk-000").mkdir(parents=True, exist_ok=True)
+    features = {
+        "action": {"dtype": "float32", "shape": [2], "names": ["x", "y"]},
+        "reward": {"dtype": "int64", "shape": [1]},
+        "observation.state": {"dtype": "float32", "shape": [1]},
+        **{k: {"dtype": "video", "shape": [16, 16, 3]} for k in cameras},
+    }
+    (root / "meta/info.json").write_text(
+        json.dumps(
+            {
+                "codebase_version": "v3.0",
+                "fps": FPS,
+                "robot_type": "arm",
+                "features": features,
+                "data_path": DATA,
+                "video_path": VIDEO,
+            }
+        )
+    )
+    pq.write_table(
+        pa.table({"__index_level_0__": tasks, "task_index": [0, 1]}),
+        root / "meta/tasks.parquet",
+    )
+    if stats is not None:
+        (root / "meta/stats.json").write_text(json.dumps(stats))
+
+    rows = []
+    for ep, shard_idx in ((0, 0), (1, 1), (2, 1)):
+        row = {
+            "episode_index": ep,
+            "length": 2,
+            "task_index": 0,
+            "dataset_from_index": ep * 2,
+            "dataset_to_index": ep * 2 + 2,
+            "data/chunk_index": 0,
+            "data/file_index": shard_idx,
+        }
+        for k in cameras:
+            pfx = f"videos/{k}/"
+            row.update(
+                {
+                    pfx + "chunk_index": 0,
+                    pfx + "file_index": shard_idx,
+                    pfx + "from_timestamp": 0.0,
+                    pfx + "to_timestamp": 0.2,
+                }
+            )
+            vpath = root / VIDEO.format(
+                video_key=k, chunk_index=0, file_index=shard_idx
+            )
+            vpath.parent.mkdir(parents=True, exist_ok=True)
+            if not vpath.exists():
+                vpath.write_bytes(b"unread video payload")
+        rows.append(row)
+    pq.write_table(
+        pa.Table.from_pylist(rows), root / "meta/episodes/chunk-000/file-000.parquet"
+    )
+
+    for shard_idx, indices in enumerate(([0, 1], [2, 3, 4, 5])):
+        values = [i + base for i in indices]
+        dpath = root / DATA.format(chunk_index=0, file_index=shard_idx)
+        dpath.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "index": indices,
+                    "frame_index": [i % 2 for i in indices],
+                    "timestamp": pa.array(
+                        [(i % 2) / FPS for i in indices], pa.float32()
+                    ),
+                    "task_index": [i % 2 for i in indices],
+                    "action": pa.array(
+                        [[x, -x] for x in values], pa.list_(pa.float32())
+                    ),
+                    "observation.state": pa.array(
+                        [[2 * x] for x in values], pa.list_(pa.float32())
+                    ),
+                    "reward": values,
+                }
+            ),
+            dpath,
+            row_group_size=3,
+        )
+    return root
+
+
+def _worker_actions(items):
+    return [(item["dc_uid"], item["action"].tolist()) for item in items]
+
+
+def test_multicampaign_lazy_init_tasks_and_dataloader(tmp_path, test_session, mocker):
+    left_stats = {
+        "index": {"mean": [1.0], "q01": [0.0]},
+        "action": {"mean": [1.0, 2.0], "q01": [0.1, 0.2]},
+    }
+    right_stats = {"index": {"mean": [99.0]}, "action": left_stats["action"]}
+    left = _campaign(tmp_path / "a", stats=left_stats)
+    right = _campaign(tmp_path / "b", ("place", "wash"), 100, stats=right_stats)
+    shard0 = right / DATA.format(chunk_index=0, file_index=0)
+    pq.write_table(pq.read_table(shard0).append_column("extra", [[3, 4]]), shard0)
+
+    chain = dc.read_lerobot([right, left], session=test_session).save("episodes")
+    opened = mocker.spy(Client, "open_object")
+    download = mocker.spy(Client, "_download")
+    ds = chain.order_by("uid").settings(cache=True).to_lerobot()
+
+    # Construction is lazy: zero data parquet reads or downloads.
+    assert all(not c.args[1].path.startswith("data/") for c in opened.call_args_list)
+    assert all(not c.args[1].path.startswith("data/") for c in download.call_args_list)
+    assert isinstance(ds, torch.utils.data.Dataset)
+    assert ds.meta.fps == FPS and ds.meta.camera_keys == []
+    assert ds.meta.tasks == {0: "pick", 1: "place", 2: "wash"}
+    assert "index" not in ds.meta.stats
+    np.testing.assert_array_equal(ds.meta.stats["action"]["q01"], [0.1, 0.2])
+    assert len(ds) == 12
+
+    for idx, item in enumerate(ds):
+        root, base, task_id = (left, 0, 0) if idx < 6 else (right, 100, 1)
+        local, frame = idx % 6, idx % 2
+        assert item["index"] == idx
+        assert "extra" not in item
+        assert item["dc_uid"] == f"{root.as_uri()}:{local // 2}"
+        assert (item["episode_index"], item["frame_index"]) == (local // 2, frame)
+        assert item["timestamp"].dtype == torch.float32
+        assert item["timestamp"] == pytest.approx(frame / FPS)
+        assert item["task_index"] == task_id + frame
+        assert item["task"] == ds.meta.tasks[task_id + frame]
+        assert item["action"].tolist() == [base + local, -(base + local)]
+
+    assert ds[-1]["dc_uid"] == f"{right.as_uri()}:2"
+    with pytest.raises(IndexError):
+        _ = ds[len(ds)]
+    batch = next(iter(torch.utils.data.DataLoader(ds, batch_size=8)))
+    assert batch["action"].shape == (8, 2)
+    assert batch["task_index"].tolist() == [0, 1, 0, 1, 0, 1, 1, 2]
+
+    # Differing campaign stats leave meta.stats empty instead of crashing.
+    diff = _campaign(tmp_path / "c", stats={"action": {"mean": [99.0, 99.0]}})
+    ds_diff = dc.read_lerobot([left, diff], session=test_session).to_lerobot()
+    assert ds_diff.meta.stats == {}
+
+
+def test_spawned_worker_reads_frames_and_sanitizes_catalog(
+    tmp_path, test_session, monkeypatch
+):
+    root = _campaign(tmp_path / "robot")
+    chain = dc.read_lerobot(root, session=test_session).order_by("episode_index")
+    catalog = chain.session.catalog
+    source = root.as_uri()
+    monkeypatch.setitem(catalog.source_client_configs, source, {"auto_mkdir": True})
+    monkeypatch.setitem(catalog.source_client_configs, "s3://unused", {"fn": lambda: 0})
+    monkeypatch.setitem(catalog.lance_storage_options, "secret", "drop_me")
+
+    ds = chain.to_lerobot()
+    assert ds._file_catalog.source_client_configs == {source: {"auto_mkdir": True}}
+    assert ds._file_catalog.lance_storage_options == {}
+    loader = torch.utils.data.DataLoader(
+        ds,
+        batch_size=2,
+        num_workers=1,
+        multiprocessing_context="spawn",
+        collate_fn=_worker_actions,
+    )
+    assert list(loader)[-1] == [
+        (f"{source}:2", [4, -4]),
+        (f"{source}:2", [5, -5]),
+    ]
+
+
+def test_temporal_windows_and_transform(tmp_path, test_session):
+    root = _campaign(tmp_path / "robot")
+    chain = dc.read_lerobot(root, session=test_session).order_by("episode_index")
+    ds = chain.to_lerobot(
+        delta_timestamps={"action": [0.1, -0.1, 0], "reward": [0.10001]},
+        transform=lambda item: {**item, "label": item["task"].upper()},
+    )
+    for i, (expected, padded) in enumerate(
+        [([3, 2, 2], [False, True, False]), ([3, 2, 3], [True, False, False])],
+        start=2,
+    ):
+        item = ds[i]
+        assert item["action"][:, 0].tolist() == expected
+        assert item["action_is_pad"].dtype == torch.bool
+        assert item["action_is_pad"].tolist() == padded
+        assert item["reward"].tolist() == [3]
+        assert item["reward_is_pad"].tolist() == [padded[0]]
+        assert item["label"] == item["task"].upper()
+
+    # 0.1 + 0.2 stays on the 10 FPS grid even at tolerance_s=0.
+    assert (
+        len(chain.to_lerobot(delta_timestamps={"action": [0.1 + 0.2]}, tolerance_s=0))
+        == 6
+    )
+    with pytest.raises(ValueError, match="tolerance_s"):
+        chain.to_lerobot(delta_timestamps={"action": [0.10001]}, tolerance_s=1e-6)
+    with pytest.raises(ValueError, match="representable range"):
+        chain.to_lerobot(delta_timestamps={"action": [1e18]})
+    with pytest.raises(ValueError, match="non-empty 1D"):
+        chain.to_lerobot(delta_timestamps={"action": []})
+    with pytest.raises(ValueError, match=r"delta_timestamps.*actions"):
+        chain.to_lerobot(delta_timestamps={"actions": [0]})
+
+
+def test_video_windows_boundaries_and_missing_camera(tmp_path, test_session):
+    root = _campaign(tmp_path / "robot", cameras=[TOP])
+    _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0), 4)
+    _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=1), 4)
+    shard = root / "meta/episodes/chunk-000/file-000.parquet"
+    rows = pq.read_table(shard).to_pylist()
+    # Episode 0: [0.0, 0.2), episode 1: single-frame [0.0, 0.0], episode 2: [0.2, 0.4).
+    for row, (s, e) in zip(rows, [(0.0, 0.2), (0.0, 0.0), (0.2, 0.4)], strict=True):
+        row[f"videos/{TOP}/from_timestamp"] = s
+        row[f"videos/{TOP}/to_timestamp"] = e
+    pq.write_table(pa.Table.from_pylist(rows), shard)
+
+    chain = dc.read_lerobot(root, session=test_session).order_by("episode_index")
+    ds = chain.filter(dc.C("episode_index") == 2).to_lerobot(
+        delta_timestamps={TOP: [-0.1, 0.0]}, tolerance_s=0
+    )
+    batch = next(iter(torch.utils.data.DataLoader(ds, batch_size=2)))
+    assert batch[TOP].shape == (2, 2, 3, 16, 16)
+    assert batch[TOP + "_is_pad"].tolist() == [[True, False], [False, False]]
+    np.testing.assert_allclose(
+        batch[TOP].mean(dim=(2, 3, 4)) * 255, [[40, 40], [40, 60]], atol=4
+    )
+
+    # Single-frame fragment [0.0, 0.0] succeeds on frame 0.
+    ds1 = chain.filter(dc.C("episode_index") == 1).to_lerobot()
+    assert ds1[0][TOP].shape == (3, 16, 16)
+
+    # Timestamp 0.19995 in [0.0, 0.2) must NOT leak next episode's frame at pts=0.2.
+    data0 = root / DATA.format(chunk_index=0, file_index=0)
+    tbl0 = pq.read_table(data0)
+    pq.write_table(
+        tbl0.set_column(
+            tbl0.schema.get_field_index("timestamp"),
+            "timestamp",
+            pa.array([0.09995, 0.19995], pa.float32()),
+        ),
+        data0,
+    )
+    ds0 = (
+        dc.read_lerobot(root, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match=r"outside fragment|tolerance_s"):
+        _ = ds0[1]
+
+    # Missing video camera raises clearly instead of emitting fabricated zero frames.
+    (root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0)).unlink()
+    with pytest.raises(ValueError, match="Missing video"):
+        dc.read_lerobot(root, session=test_session, update=True).to_lerobot()
+
+
+def test_inline_images_and_optional_metadata_fallback(tmp_path, test_session):
+    key = "observation.images.still"
+    root = _campaign(tmp_path / "robot")
+    marker = root / "meta/info.json"
+    info = json.loads(marker.read_text())
+    info["features"].update(
+        {
+            key: {"dtype": "image", "shape": [2, 3, 3]},
+            "timestamp": {"dtype": "float32", "shape": [1]},
+            "frame_index": {"dtype": "int64", "shape": [1]},
+            "task_index": {"dtype": "int64", "shape": [1]},
+        }
+    )
+    marker.write_text(json.dumps(info))
+    data0 = root / DATA.format(chunk_index=0, file_index=0)
+    buf = io.BytesIO()
+    Image.new("RGB", (3, 2), color="red").save(buf, format="PNG")
+    pixels = pa.array([{"bytes": None, "path": "a.png"}, {"bytes": buf.getvalue()}])
+    table = pq.read_table(data0).drop(["timestamp", "frame_index", "task_index"])
+    pq.write_table(table.append_column(key, pixels), data0)
+
+    ds = (
+        dc.read_lerobot(root, session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    assert ds.meta.camera_keys == [key]
+    with pytest.raises(ValueError, match="embedded bytes"):
+        _ = ds[0]
+    frame = ds[1]
+    assert (frame["task"], frame["task_index"]) == ("pick", 0)
+    assert (frame["frame_index"], frame["timestamp"]) == (1, pytest.approx(1 / FPS))
+    assert frame["timestamp"].dtype == torch.float32
+    assert frame[key].shape == (3, 2, 3)
+    assert frame[key][:, 0, 0].tolist() == [1.0, 0.0, 0.0]
+
+
+def test_delta_dataset_restored_aliases_and_shifted_shard(
+    tmp_path, test_session, monkeypatch
+):
+    from datachain.lib.model_store import ModelStore
+
+    # Restored wider videos model with case-colliding camera names + delta=True.
+    left = _campaign(tmp_path / "a", cameras=["Top"])
+    right = _campaign(tmp_path / "b", cameras=["top"])
+    chain = dc.read_lerobot([left, right], session=test_session)
+    chain.save("wider_ep")
+    monkeypatch.delitem(
+        ModelStore.store, chain.schema["videos"].__name__, raising=False
+    )
+    restored = dc.read_dataset(
+        "wider_ep", delta=True, delta_on="uid", session=test_session
+    )
+    for src, key in (("a", "Top"), ("b", "top")):
+        ds = restored.filter(dc.C("source.name") == src).to_lerobot()
+        assert ds.meta.camera_keys == [key]
+        assert all(
+            ep.cameras[key].video.path.startswith(f"videos/{key}/")
+            for ep in ds.episodes
+        )
+
+    # Shifted shard when an earlier metadata shard is missing.
+    shifted = _campaign(tmp_path / "shifted")
+    meta_shard = shifted / "meta/episodes/chunk-000/file-000.parquet"
+    rows = pq.read_table(meta_shard).to_pylist()
+    pq.write_table(pa.Table.from_pylist([rows[1]]), meta_shard)
+    rows[1]["data/file_index"] = 0
+    rows[1]["dataset_from_index"], rows[1]["dataset_to_index"] = 2, 4
+    pq.write_table(pa.Table.from_pylist([rows[1]]), meta_shard)
+    pq.write_table(
+        pa.table(
+            {
+                "index": [0, 1, 2, 3],
+                "episode_index": [0, 0, 1, 1],
+                "frame_index": [0, 1, 0, 1],
+                "timestamp": pa.array([0.0, 1 / FPS, 0.0, 1 / FPS], pa.float32()),
+                "task_index": [0, 0, 1, 1],
+                "action": pa.array(
+                    [[0, 0], [1, -1], [2, -2], [3, -3]], pa.list_(pa.float32())
+                ),
+                "observation.state": pa.array(
+                    [[0], [2], [4], [6]], pa.list_(pa.float32())
+                ),
+                "reward": [10, 11, 20, 21],
+            }
+        ),
+        shifted / DATA.format(chunk_index=0, file_index=0),
+    )
+    ds_s = dc.read_lerobot(shifted, session=test_session).to_lerobot()
+    assert [ds_s[i]["action"].tolist() for i in range(2)] == [[2.0, -2.0], [3.0, -3.0]]
+
+
+def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
+    # Skipped campaign does not pollute retained campaign tasks/stats.
+    bad = _campaign(
+        tmp_path / "bad",
+        tasks=("ghost_a", "ghost_b"),
+        stats={"action": {"mean": [9, 9]}},
+    )
+    for s in (0, 1):
+        (bad / DATA.format(chunk_index=0, file_index=s)).unlink()
+    good = _campaign(tmp_path / "good", stats={"action": {"mean": [1, 2]}})
+    ds = dc.read_lerobot([bad, good], session=test_session).to_lerobot()
+    assert ds.meta.tasks == {0: "pick", 1: "place"}
+    np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [1, 2])
+    assert "'frames=None': 3" in caplog.text
+
+    # Empty selection & incompatible campaign fps/features.
+    with pytest.raises(ValueError, match="without frames"):
+        dc.read_lerobot(good, session=test_session).filter(
+            dc.C("episode_index") < 0
+        ).to_lerobot()
+    other = _campaign(tmp_path / "other")
+    info_path = other / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["fps"] = 30
+    info_path.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="Incompatible fps"):
+        dc.read_lerobot([good, other], session=test_session).to_lerobot()
+
+    # Unsafe cast (uint8 range), bad timestamp, missing required col, reserved name.
+    root = _campaign(tmp_path / "errors")
+    marker = root / "meta/info.json"
+    info = json.loads(marker.read_text())
+    info["features"]["dc_uid"] = {"dtype": "int64", "shape": [1]}
+    marker.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match=r"Reserved frame feature.*dc_uid"):
+        dc.read_lerobot(root, session=test_session).to_lerobot()
+
+    del info["features"]["dc_uid"]
+    info["features"]["reward"] = {"dtype": "uint8", "shape": [1]}
+    marker.write_text(json.dumps(info))
+    shard0 = root / DATA.format(chunk_index=0, file_index=0)
+    tbl0 = pq.read_table(shard0)
+    pq.write_table(
+        tbl0.set_column(
+            tbl0.schema.get_field_index("reward"), "reward", pa.array([256, -1])
+        ),
+        shard0,
+    )
+    ds_cast = (
+        dc.read_lerobot(root, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match="Cannot cast"):
+        _ = ds_cast[0]
+
+    info["features"]["reward"] = {"dtype": "int64", "shape": [1]}
+    marker.write_text(json.dumps(info))
+    pq.write_table(
+        tbl0.set_column(
+            tbl0.schema.get_field_index("timestamp"), "timestamp", [[0.0, 0.12]]
+        ),
+        shard0,
+    )
+    ds_ts = (
+        dc.read_lerobot(root, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match="tolerance_s"):
+        _ = ds_ts[0]
+
+    pq.write_table(tbl0.drop(["observation.state"]), shard0)
+    ds_missing = (
+        dc.read_lerobot(root, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match=r"Missing frame features.*observation\.state"):
+        _ = ds_missing[0]
+
+
+def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
+    # Conflicting snapshots of the same URI (changed tasks.parquet) are rejected.
+    snap = _campaign(tmp_path / "snap")
+    c1 = dc.read_lerobot(snap, session=test_session).save("snap_v1")
+    pq.write_table(
+        pa.table({"task": ["wash", "place"], "task_index": [0, 1]}),
+        snap / "meta/tasks.parquet",
+    )
+    c2 = dc.read_lerobot(snap, session=test_session, update=True)
+    with pytest.raises(ValueError, match="Conflicting snapshots"):
+        c1.union(c2).to_lerobot()
+
+    # Absent tasks.parquet with episode task string and multiple task_index values.
+    (snap / "meta/tasks.parquet").unlink()
+    ep_meta = snap / "meta/episodes/chunk-000/file-000.parquet"
+    ep_tbl = pq.read_table(ep_meta)
+    pq.write_table(ep_tbl.append_column("task", [["pick", "pick", "pick"]]), ep_meta)
+    ds_mt = (
+        dc.read_lerobot(snap, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match="Multiple task_index"):
+        _ = ds_mt[0]
+
+    # Malformed stats.json raises TypeError instead of AttributeError.
+    (snap / "meta/stats.json").write_text(json.dumps({"action": None}))
+    with pytest.raises(TypeError, match="Invalid stats entry"):
+        dc.read_lerobot(snap, session=test_session, update=True).to_lerobot()
+
+    # Mixed scalar () and list [1] for shape=[1] batches cleanly across shards.
+    mixed = _campaign(tmp_path / "mixed")
+    s1 = mixed / DATA.format(chunk_index=0, file_index=1)
+    t1 = pq.read_table(s1)
+    pq.write_table(
+        t1.set_column(
+            t1.schema.get_field_index("reward"),
+            "reward",
+            pa.array([[v] for v in t1["reward"].to_pylist()], pa.list_(pa.int64())),
+        ),
+        s1,
+    )
+    ds_mix = (
+        dc.read_lerobot(mixed, session=test_session)
+        .order_by("episode_index")
+        .to_lerobot()
+    )
+    batch = next(iter(torch.utils.data.DataLoader(ds_mix, batch_size=6)))
+    assert batch["reward"].tolist() == list(range(6))
