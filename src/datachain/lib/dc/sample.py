@@ -3,6 +3,7 @@ import inspect
 import math
 import numbers
 import operator
+import secrets
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import Enum
@@ -18,6 +19,7 @@ from typing import (
 
 from datachain.lib.data_model import unwrap_optional
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.utils import DataChainColumnError
 from datachain.query.schema import DEFAULT_DELIMITER
 
 if TYPE_CHECKING:
@@ -249,14 +251,12 @@ def _parse_sample_args(
     seed: Any,
     prob_col: Any,
 ) -> tuple[bool, _SampleTarget, int, tuple[str, ...], tuple[str, ...]]:
-    effective_seed = 0 if seed is None else seed
-    if isinstance(effective_seed, bool) or not isinstance(
-        effective_seed, numbers.Integral
-    ):
-        raise TypeError(
-            f"seed must be an int or None, got {type(effective_seed).__name__}"
-        )
-    effective_seed = operator.index(effective_seed)
+    if seed is None:
+        effective_seed = secrets.randbits(63)
+    else:
+        if isinstance(seed, bool) or not isinstance(seed, numbers.Integral):
+            raise TypeError(f"seed must be an int or None, got {type(seed).__name__}")
+        effective_seed = operator.index(seed)
     if prob_col is not None:
         if not isinstance(prob_col, str):
             raise TypeError(
@@ -266,10 +266,24 @@ def _parse_sample_args(
             not prob_col.strip()
             or "." in prob_col
             or DEFAULT_DELIMITER in prob_col
-            or prob_col == "sys"
             or prob_col.startswith(("sys.", "sys__"))
         ):
             raise ValueError(f"Invalid prob_col: {prob_col!r}")
+        if prob_col.casefold() == "sys":
+            raise DataChainColumnError(
+                prob_col,
+                "prob_col 'sys' is reserved for system columns",
+            )
+        existing_cols = {name.casefold(): name for name in signals_schema.values}
+        existing_db = {str(c).casefold(): str(c) for c in signals_schema.db_signals()}
+        conflict = existing_cols.get(prob_col.casefold()) or existing_db.get(
+            prob_col.casefold()
+        )
+        if conflict is not None:
+            raise DataChainColumnError(
+                prob_col,
+                f"prob_col '{prob_col}' conflicts with existing column '{conflict}'",
+            )
 
     by_db_cols, _ = _resolve_sample_cols(signals_schema, by, "by")
     strata_db_cols, strata_specs = _resolve_sample_cols(
@@ -307,7 +321,8 @@ def sample_chain(
         frac: Sampling probability, or per-stratum probability mapping.
         by: Column(s) defining groups sampled whole with a shared hash.
         strata: Column(s) defining strata.
-        seed: Integer hash seed for deterministic sampling.
+        seed: Optional integer hash seed for deterministic sampling; ``None``
+            draws a fresh random sample on each call.
         prob_col: Optional top-level output column for inclusion probability.
 
     Returns:

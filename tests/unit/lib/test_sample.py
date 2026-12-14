@@ -1,4 +1,5 @@
 import math
+import random
 import sqlite3
 from collections import Counter
 from datetime import UTC, datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import datachain as dc
 from datachain import C
 from datachain.lib.dc.sample import _parse_sample_args
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.utils import DataChainColumnError
 
 
 class _Episode(dc.DataModel):
@@ -74,21 +76,69 @@ def test_sample_validation_errors(test_session):
         with pytest.raises(exc, match=match):
             chain.sample(*args, **kwargs)
 
+    for col in ("sys", "id", "ID", "grp", "ep"):
+        with pytest.raises(DataChainColumnError):
+            chain.sample(1, prob_col=col)
+        with pytest.raises(DataChainColumnError):
+            chain.sample(frac=0.5, prob_col=col)
+    with pytest.raises(DataChainColumnError):
+        chain.select("id").sample(1, prob_col="sys")
+
 
 def test_sample_seeded_determinism(test_session):
-    chain = dc.read_values(id=list(range(100)), session=test_session)
-    s0_def = sorted(chain.sample(15, by=None, seed=None, prob_col="p").to_values("id"))
-    s0_exp = sorted(chain.sample(15, seed=0, prob_col="p").to_values("id"))
-    s0_dup = sorted(chain.sample(15, seed=0).to_values("id"))
-    s42 = sorted(chain.sample(15, seed=42).to_values("id"))
-    s99 = sorted(chain.sample(15, seed=99).to_values("id"))
-    assert s0_def == s0_exp == s0_dup
-    assert len(s0_exp) == 15 and s42 not in (s0_exp, s99)
+    chain = dc.read_values(
+        id=list(range(100)),
+        grp=[f"g{i // 2:02d}" for i in range(100)],
+        s=["a" if i < 50 else "b" for i in range(100)],
+        session=test_session,
+    )
 
-    f0_def = sorted(chain.sample(frac=0.3).to_values("id"))
-    f0_exp = sorted(chain.sample(frac=0.3, seed=0).to_values("id"))
-    f42 = sorted(chain.sample(frac=0.3, seed=42).to_values("id"))
-    assert f0_def == f0_exp and f42 != f0_exp and 10 < len(f0_exp) < 55
+    s0_a = sorted(chain.sample(15, seed=0).to_values("id"))
+    s0_b = sorted(chain.sample(15, seed=0, prob_col="p").to_values("id"))
+    s42_a = sorted(chain.sample(15, seed=42).to_values("id"))
+    s42_b = sorted(chain.sample(15, seed=42, prob_col="p").to_values("id"))
+    s99 = sorted(chain.sample(15, seed=99).to_values("id"))
+    assert s0_a == s0_b
+    assert s42_a == s42_b
+    assert len(s42_a) == 15 and s42_a not in (s0_a, s99)
+
+    f42_a = sorted(chain.sample(frac=0.3, seed=42).to_values("id"))
+    f42_b = sorted(chain.sample(frac=0.3, seed=42, prob_col="p").to_values("id"))
+    f0 = sorted(chain.sample(frac=0.3, seed=0).to_values("id"))
+    assert f42_a == f42_b and f42_a != f0 and 10 < len(f42_a) < 55
+
+    g42_a = sorted(chain.sample(10, by="grp", strata="s", seed=42).to_values("id"))
+    g42_b = sorted(
+        chain.sample(10, by="grp", strata="s", seed=42, prob_col="p").to_values("id")
+    )
+    assert g42_a == g42_b and len(g42_a) == 40
+
+    d42_a = sorted(chain.sample({"a": 8, "b": 8}, strata="s", seed=42).to_values("id"))
+    d42_b = sorted(
+        chain.sample({"a": 8, "b": 8}, strata="s", seed=42, prob_col="p").to_values(
+            "id"
+        )
+    )
+    assert d42_a == d42_b and len(d42_a) == 16
+
+    # seed=None must be non-deterministic across calls in every mode
+    # (and unaffected by random.seed).
+    for kw in (
+        {"n": 30},
+        {"n": 30, "prob_col": "p"},
+        {"frac": 0.5},
+        {"frac": 0.5, "prob_col": "p"},
+        {"n": 15, "by": "grp"},
+        {"n": 15, "by": "grp", "prob_col": "p"},
+        {"n": 30, "strata": "s"},
+        {"n": {"a": 15, "b": 15}, "strata": "s"},
+        {"frac": {"a": 0.5, "b": 0.5}, "strata": "s", "prob_col": "p"},
+    ):
+        draws = set()
+        for _ in range(3):
+            random.seed(0)
+            draws.add(tuple(sorted(chain.sample(**kw).to_values("id"))))
+        assert len(draws) > 1, f"Expected non-deterministic draws for {kw}"
 
 
 def test_sample_nested_superset_property(test_session):
@@ -175,9 +225,9 @@ def test_sample_multi_col_by_and_nested_model(test_session):
     )
     all_groups = opt.sample(10, by="ep", seed=0, prob_col="p").to_records()
     assert len(all_groups) == 6 and all(r["p"] == 1.0 for r in all_groups)
-    overwritten = opt.sample(2, by="ep.id", seed=0, prob_col="ep")
-    assert overwritten.schema["ep"] is float
-    assert all(isinstance(r["ep"], float) for r in overwritten.to_records())
+    for col in ("ep", "id"):
+        with pytest.raises(DataChainColumnError):
+            opt.sample(2, by="ep.id", seed=0, prob_col=col)
 
 
 def test_sample_nullable_by_and_strata_distinguishes_none_from_empty(test_session):
@@ -354,15 +404,14 @@ def test_sample_chains_without_sys_and_downstream_ops(test_session):
     assert m1 == m2 and len(m1) == 2 and all(p == 0.5 for _, _, p in m1)
     assert "sys" not in merged.sample(2, seed=7).signals_schema.values
 
-    chained = (
-        merged.sample(2, by="g", strata="g", seed=0, prob_col="p")
-        .sample(1, by="g", seed=1, prob_col="p")
-        .to_records()
-    )
+    first_stage = merged.sample(2, by="g", strata="g", seed=0, prob_col="p")
+    with pytest.raises(DataChainColumnError):
+        first_stage.sample(1, by="g", seed=1, prob_col="p")
+    chained = first_stage.sample(1, by="g", seed=1, prob_col="p2").to_records()
     assert (
         len(chained) == 2
         and len({r["g"] for r in chained}) == 1
-        and all(r["p"] == 0.5 for r in chained)
+        and all(r["p"] == 1.0 and r["p2"] == 0.5 for r in chained)
     )
 
     unioned = left.union(left)
@@ -378,7 +427,7 @@ def test_sample_chains_without_sys_and_downstream_ops(test_session):
         .order_by("id")
         .save("sampled_test_ds")
     )
-    assert len(sampled.sample(2, seed=1, prob_col="p").to_records()) == 2
+    assert len(sampled.sample(2, seed=1, prob_col="p2").to_records()) == 2
     saved = dc.read_dataset("sampled_test_ds", session=test_session)
     assert saved.order_by("id").to_values("id") == [1, 2, 3, 4]
 
@@ -490,8 +539,8 @@ def test_sample_internal_column_name_collisions(test_session):
     ).to_records()
     assert len(g_recs) == 4 and all(r["p"] == 1.0 for r in g_recs)
     assert len(chain.union(chain).sample(3, seed=0, prob_col="p").to_records()) == 3
-    over_recs = chain.sample(2, by="__dc_sample_u", seed=0, prob_col="id").to_records()
-    assert len(over_recs) == 4 and all(r["id"] == 1.0 for r in over_recs)
+    with pytest.raises(DataChainColumnError):
+        chain.sample(2, by="__dc_sample_u", seed=0, prob_col="id")
 
 
 def test_sample_binary_bytes_keys(test_session):
@@ -565,6 +614,7 @@ def test_sample_query_hash_stability_and_canonicalization(test_session):
     assert _h({None: 1, "a": 2}, strata="grp", seed=5) == _h(
         {"a": 2, None: 1}, strata="grp", seed=5
     )
+    assert _h(frac=0.5) != _h(frac=0.5)
 
 
 def test_sample_numpy_types_and_huge_int64_clamp(test_session):

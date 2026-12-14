@@ -3899,9 +3899,9 @@ class DataChain:
     ) -> "Self":
         """Return a sample from the chain.
 
-        Passing only an integer ``n`` uses non-deterministic random sampling.
-        Passing any of ``frac``, ``by``, ``strata``, ``seed``, ``prob_col``, or
-        a dict ``n`` switches to deterministic sampling (default ``seed=0``).
+        By default (``seed=None``), sampling is random across calls in all
+        modes. Pass an explicit integer ``seed`` for deterministic, repeatable
+        sampling.
 
         Parameters:
             n: Row or group quota (``int >= 0`` or ``dict`` mapping stratum keys
@@ -3913,9 +3913,11 @@ class DataChain:
             by: Column(s) defining groups sampled whole with a shared hash.
             strata: Column(s) defining strata. With ``by``, enforces at runtime
                 that no group spans multiple strata.
-            seed: Integer hash seed (defaults to ``0`` in deterministic mode).
+            seed: Optional integer hash seed for deterministic sampling. When
+                ``None`` (default), a fresh random sample is drawn on each call.
             prob_col: Optional top-level output ``float`` column for inclusion
-                probability; overwrites any existing column of that name.
+                probability. Raises ``DataChainColumnError`` if it conflicts
+                with an existing column or ``"sys"``.
 
         Example:
             ```py
@@ -3929,8 +3931,9 @@ class DataChain:
             ```
 
         Note:
-            Deterministic within the same execution environment (e.g. local vs.
-            Studio); pass ``by=<stable_id>`` when cross-run stability matters.
+            When ``seed`` is provided, sampling is deterministic within the
+            same execution environment (e.g. local vs. Studio); pass
+            ``by=<stable_id>`` when cross-run stability matters.
         """
         from .sample import sample_chain
 
