@@ -240,7 +240,7 @@ windows.settings(parallel=True).map(n=message_count).save("joint_windows")
 Per-file columns: `mcap.*` (the file), `summary.messages`, `summary.duration` (seconds), `summary.start`, `summary.end`, `summary.topics`.
 Window columns: `mcap.mcap.*` (the file), `mcap.start`, `mcap.end`, `mcap.topics`. `topics` limits what the summary counts and what windows return.
 Messages carry `topic`, `log_time`, `publish_time` and `data` (bytes); starts, ends and message times are nanoseconds. `mcap.messages(decoder_factories=[DecoderFactory()])`, with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, fills `msg.decoded`.
-By default, files need a complete summary section; pass `allow_full_scan=True` to scan files without one (or truncated/unfinalized files), and `settings={"cache": True}` with `duration=` on remote files to avoid re-downloading per window. Native metadata records are available via `mcap.metadata(name=...)` (also accepts `allow_full_scan=True`). Windows seek only when the file has chunk indexes (MCAP writers' default); a file without them is scanned whole for every window: read it in one pass per file instead, with `mcap.messages(topics)` (adding `allow_full_scan=True` when there is no complete summary) on the rows of `dc.read_mcap(path)`.
+Files without a complete summary need `allow_full_scan=True`. Windows seek only when the file has chunk indexes (MCAP writers' default); otherwise process each file in one pass with `mcap.messages(topics)` on `dc.read_mcap(path)`.
 
 ### LeRobot datasets
 
