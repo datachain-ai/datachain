@@ -22,6 +22,8 @@ from datachain.llm.content import (
 )
 from datachain.llm.spec import (
     _bind_single_runner,
+    _is_fatal_input_error,
+    _is_fatal_model_error,
     _lazy_params,
     _merged_public_params,
     _resolve_model,
@@ -82,10 +84,6 @@ JudgeStrategy = Literal["head_tail", "tail", "windowed"] | Windowed
 _CHARS_PER_TOKEN = 4
 _CTX_WRAPPER_LEN = len("<context>\n\n</context>")
 _TRUNCATE_MARKER = "\n...[truncated]...\n"
-_FATAL_HTTP_STATUSES = frozenset({401, 403, 404})
-_FATAL_ERROR_NAMES = frozenset(
-    {"AuthenticationError", "PermissionDeniedError", "NotFoundError"}
-)
 _JUDGE_RESERVED_PARAMS = engine.RESERVED_PARAMS | {
     "on_error",
     "include_usage",
@@ -279,21 +277,8 @@ def _judge_messages(
     ]
 
 
-def _is_fatal_judge_error(exc: Exception) -> bool:
-    if isinstance(exc, ImportError):
-        return True
-    if any(cls.__name__ in _FATAL_ERROR_NAMES for cls in type(exc).__mro__):
-        return True
-    if getattr(exc, "status_code", None) in _FATAL_HTTP_STATUSES:
-        return True
-    resp = getattr(exc, "response", None)
-    return (
-        resp is not None and getattr(resp, "status_code", None) in _FATAL_HTTP_STATUSES
-    )
-
-
 def _row_error_result(exc: Exception) -> Score:
-    if isinstance(exc, ImportError):
+    if _is_fatal_input_error(exc):
         raise exc
     safe_err = _sanitize_error(exc)
     logger.warning(
@@ -303,7 +288,7 @@ def _row_error_result(exc: Exception) -> Score:
 
 
 def _error_result(exc: Exception) -> Score:
-    if _is_fatal_judge_error(exc):
+    if _is_fatal_model_error(exc):
         raise exc
     return _row_error_result(exc)
 
@@ -680,7 +665,7 @@ def judge(
     bind time (raising `LLMConfigError` if neither is set). Transient and
     row-level errors set `status="error"` (`value=None`) and never become
     `0.0`, while fatal configuration/authentication/unknown-model errors
-    (HTTP 401/403/404, missing dependencies, or invalid `llm_params`) propagate
+    (HTTP 400-404, missing dependencies, or invalid `llm_params`) propagate
     immediately. When input text or context is truncated to fit
     `max_input_tokens`, `Score.reason` includes a `"[truncated]"` marker.
 

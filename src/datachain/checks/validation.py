@@ -258,7 +258,7 @@ def _format_validation_error(exc: ValidationError, model: type[BaseModel]) -> Ch
     if len(errors) > _MAX_CHECK_DETAILS:
         details.append(f"... (+{len(errors) - _MAX_CHECK_DETAILS} more)")
     return Check(
-        passed=False,
+        status="fail",
         rules=list(dict.fromkeys(raw_rules)),
         details=details,
     )
@@ -268,23 +268,23 @@ def _validate_json_bytes(raw: bytes, model: type[BaseModel]) -> Check:
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return Check(passed=False, rules=["invalid_json"], details=["Invalid JSON"])
+        return Check(status="fail", rules=["invalid_json"], details=["Invalid JSON"])
     try:
         model.model_validate_json(text)
     except ValidationError as exc:
         return _format_validation_error(exc, model)
-    return Check(passed=True)
+    return Check(status="pass")
 
 
 def _validate_schema(value: Any, *, model: type[BaseModel]) -> Check:
     if value is None:
-        return Check(passed=None, error="missing_input: No value to validate")
+        return Check(status="error", error="missing_input: No value to validate")
     if isinstance(value, File):
         try:
             with value.open("rb") as stream:
                 raw: bytes = stream.read()
         except Exception as exc:  # noqa: BLE001
-            return Check(passed=None, error=f"read_error: {type(exc).__name__}")
+            return Check(status="error", error=f"read_error: {type(exc).__name__}")
         return _validate_json_bytes(raw, model)
     if isinstance(value, (bytes, bytearray)):
         return _validate_json_bytes(bytes(value), model)
@@ -297,7 +297,7 @@ def _validate_schema(value: Any, *, model: type[BaseModel]) -> Check:
             model.model_validate(value)
     except ValidationError as exc:
         return _format_validation_error(exc, model)
-    return Check(passed=True)
+    return Check(status="pass")
 
 
 def _stable_repr(val: Any) -> str:
@@ -480,12 +480,13 @@ def schema(col: str, model: type[BaseModel]) -> CheckSpec:
         model: Pydantic `BaseModel` subclass defining the expected schema.
 
     Returns:
-        A `Check` column with `passed`, `rules`, `details`, and `error`.
+        A `Check` column with `status` (`"pass"`, `"fail"`, or `"error"`),
+        `rules`, `details`, and `error`.
 
     Example:
         ```py
         checked = chain.map(valid=checks.schema("response", MyOutput))
-        clean = checked.filter(C("valid.passed"))
+        clean = checked.filter(C("valid.status") == "pass")
         ```
     """
     if not (inspect.isclass(model) and issubclass(model, BaseModel)):
@@ -733,11 +734,11 @@ def _probe_image(
     mode: Literal["header", "decode"],
 ) -> Check:
     if ext in _UNSUPPORTED_IMAGE_EXTS:
-        return Check(passed=None, error=f"unsupported_format: {ext}")
+        return Check(status="error", error=f"unsupported_format: {ext}")
     try:
         from PIL import Image
     except ImportError:
-        return Check(passed=None, error="missing_dependency: Pillow")
+        return Check(status="error", error="missing_dependency: Pillow")
     failure: str | None = None
     try:
         with _ensure_seekable_stream(stream) as seekable, Image.open(seekable) as img:
@@ -752,16 +753,16 @@ def _probe_image(
                     img.load()
     except Image.DecompressionBombError:
         return Check(
-            passed=None,
+            status="error",
             error="decompression_bomb: Image exceeds pixel limit",
         )
     except Exception as exc:  # noqa: BLE001
         failure = _format_media_error(exc)
     if tracked.io_error is not None:
-        return Check(passed=None, error=tracked.io_error)
+        return Check(status="error", error=tracked.io_error)
     if failure is not None:
-        return Check(passed=False, rules=["corrupt_image"], details=[failure])
-    return Check(passed=True)
+        return Check(status="fail", rules=["corrupt_image"], details=[failure])
+    return Check(status="pass")
 
 
 def _probe_video(
@@ -770,7 +771,7 @@ def _probe_video(
     try:
         import av
     except ImportError:
-        return Check(passed=None, error="missing_dependency: av")
+        return Check(status="error", error="missing_dependency: av")
     failure: str | None = None
     try:
         with (
@@ -797,10 +798,10 @@ def _probe_video(
     except Exception as exc:  # noqa: BLE001
         failure = _format_media_error(exc)
     if tracked.io_error is not None:
-        return Check(passed=None, error=tracked.io_error)
+        return Check(status="error", error=tracked.io_error)
     if failure is not None:
-        return Check(passed=False, rules=["corrupt_video"], details=[failure])
-    return Check(passed=True)
+        return Check(status="fail", rules=["corrupt_video"], details=[failure])
+    return Check(status="pass")
 
 
 def _probe_wav(
@@ -832,12 +833,12 @@ def _probe_wav(
     except Exception as exc:  # noqa: BLE001
         failure = _format_media_error(exc)
     if tracked.io_error is not None:
-        return Check(passed=None, error=tracked.io_error), False
+        return Check(status="error", error=tracked.io_error), False
     if failure is not None:
-        return Check(passed=False, rules=["corrupt_audio"], details=[failure]), (
+        return Check(status="fail", rules=["corrupt_audio"], details=[failure]), (
             is_wave_err
         )
-    return Check(passed=True), False
+    return Check(status="pass"), False
 
 
 def _probe_audio_av_open(
@@ -872,10 +873,10 @@ def _probe_audio_av_open(
     except Exception as exc:  # noqa: BLE001
         failure = _format_media_error(exc)
     if tracked.io_error is not None:
-        return Check(passed=None, error=tracked.io_error)
+        return Check(status="error", error=tracked.io_error)
     if failure is not None:
-        return Check(passed=False, rules=["corrupt_audio"], details=[failure])
-    return Check(passed=True)
+        return Check(status="fail", rules=["corrupt_audio"], details=[failure])
+    return Check(status="pass")
 
 
 def _probe_audio_soundfile(
@@ -899,10 +900,10 @@ def _probe_audio_soundfile(
     except Exception as exc:  # noqa: BLE001
         failure = _format_media_error(exc)
     if tracked.io_error is not None:
-        return Check(passed=None, error=tracked.io_error)
+        return Check(status="error", error=tracked.io_error)
     if failure is not None:
-        return Check(passed=False, rules=["corrupt_audio"], details=[failure])
-    return Check(passed=True)
+        return Check(status="fail", rules=["corrupt_audio"], details=[failure])
+    return Check(status="pass")
 
 
 def _try_import_soundfile() -> Any | None:
@@ -931,14 +932,16 @@ def _probe_audio_with_decoders(
 ) -> Check:
     if sf is not None:
         res = _probe_audio_soundfile(sf, seekable, tracked, mode=mode)
-        if res.passed is not False or tracked.io_error is not None or av is None:
+        if res.status != "fail" or tracked.io_error is not None or av is None:
             return res
         try:
             seekable.seek(0)
         except Exception:  # noqa: BLE001
-            return Check(passed=None, error=tracked.io_error or "read_error: OSError")
+            return Check(
+                status="error", error=tracked.io_error or "read_error: OSError"
+            )
         av_res = _probe_audio_av_open(av, seekable, tracked, mode=mode)
-        return av_res if av_res.passed is not False else res
+        return av_res if av_res.status != "fail" else res
     return _probe_audio_av_open(av, seekable, tracked, mode=mode)
 
 
@@ -956,7 +959,9 @@ def _probe_wav_with_fallback(
         try:
             seekable.seek(0)
         except Exception:  # noqa: BLE001
-            return Check(passed=None, error=tracked.io_error or "read_error: OSError")
+            return Check(
+                status="error", error=tracked.io_error or "read_error: OSError"
+            )
         return _probe_audio_with_decoders(seekable, tracked, sf=sf, av=av, mode=mode)
 
 
@@ -973,13 +978,13 @@ def _probe_audio(
     if ext in _AV_PREFERRED_AUDIO_EXTS or detected in ("mp4", "mkv", "webm"):
         av = _try_import_av()
         if av is None:
-            return Check(passed=None, error="missing_dependency: av")
+            return Check(status="error", error="missing_dependency: av")
         with _ensure_seekable_stream(stream) as seekable:
             return _probe_audio_av_open(av, seekable, tracked, mode=mode)
     sf = _try_import_soundfile()
     av = _try_import_av()
     if sf is None and av is None:
-        return Check(passed=None, error="missing_dependency: soundfile")
+        return Check(status="error", error="missing_dependency: soundfile")
     with _ensure_seekable_stream(stream) as seekable:
         return _probe_audio_with_decoders(seekable, tracked, sf=sf, av=av, mode=mode)
 
@@ -1011,7 +1016,7 @@ def _probe_jsonl(stream: Any, tracked: _TrackedStream) -> Check:
         try:
             buf += decoder.decode(chunk, final=False)
         except UnicodeDecodeError as exc:
-            return Check(passed=False, rules=["invalid_utf8"], details=[str(exc)])
+            return Check(status="fail", rules=["invalid_utf8"], details=[str(exc)])
         lines = buf.split("\n")
         buf = lines.pop()
         for line in lines:
@@ -1022,27 +1027,27 @@ def _probe_jsonl(stream: Any, tracked: _TrackedStream) -> Check:
                 _parse_json_strict(line)
             except json.JSONDecodeError as exc:
                 return Check(
-                    passed=False,
+                    status="fail",
                     rules=["invalid_json"],
                     details=[f"line {lineno}: {exc.msg}"],
                 )
     try:
         buf += decoder.decode(b"", final=True)
     except UnicodeDecodeError as exc:
-        return Check(passed=False, rules=["invalid_utf8"], details=[str(exc)])
+        return Check(status="fail", rules=["invalid_utf8"], details=[str(exc)])
     if buf.strip():
         lineno += 1
         try:
             _parse_json_strict(buf)
         except json.JSONDecodeError as exc:
             return Check(
-                passed=False,
+                status="fail",
                 rules=["invalid_json"],
                 details=[f"line {lineno}: {exc.msg}"],
             )
     if tracked.io_error is not None:
-        return Check(passed=None, error=tracked.io_error)
-    return Check(passed=True)
+        return Check(status="error", error=tracked.io_error)
+    return Check(status="pass")
 
 
 def _probe_text(
@@ -1058,8 +1063,8 @@ def _probe_text(
         try:
             codecs.getincrementaldecoder("utf-8-sig")("strict").decode(head, final=eof)
         except UnicodeDecodeError as exc:
-            return Check(passed=False, rules=["invalid_utf8"], details=[str(exc)])
-        return Check(passed=True)
+            return Check(status="fail", rules=["invalid_utf8"], details=[str(exc)])
+        return Check(status="pass")
     if ext == ".jsonl":
         return _probe_jsonl(stream, tracked)
     decoder = codecs.getincrementaldecoder("utf-8-sig")("strict")
@@ -1074,13 +1079,13 @@ def _probe_text(
             text_parts.append(tail)
             _parse_json_strict("".join(text_parts))
     except UnicodeDecodeError as exc:
-        return Check(passed=False, rules=["invalid_utf8"], details=[str(exc)])
+        return Check(status="fail", rules=["invalid_utf8"], details=[str(exc)])
     except json.JSONDecodeError as exc:
-        return Check(passed=False, rules=["invalid_json"], details=[exc.msg])
+        return Check(status="fail", rules=["invalid_json"], details=[exc.msg])
     return (
-        Check(passed=None, error=tracked.io_error)
+        Check(status="error", error=tracked.io_error)
         if tracked.io_error is not None
-        else Check(passed=True)
+        else Check(status="pass")
     )
 
 
@@ -1119,7 +1124,7 @@ def _dispatch_media_probe(
         return _probe_audio(stream, tracked, ext=ext, detected=detected, mode=mode)
     if kind == "text":
         return _probe_text(stream, tracked, head=head, eof=eof, ext=ext, mode=mode)
-    return Check(passed=None, error=f"unsupported_format: {ext or 'unknown'}")
+    return Check(status="error", error=f"unsupported_format: {ext or 'unknown'}")
 
 
 def _evaluate_open_media(
@@ -1135,11 +1140,11 @@ def _evaluate_open_media(
             tracked, min_size=min_size, is_seekable=is_seekable
         )
     except Exception:  # noqa: BLE001
-        return Check(passed=None, error=tracked.io_error or "read_error: OSError")
+        return Check(status="error", error=tracked.io_error or "read_error: OSError")
 
     if total < min_size:
         return Check(
-            passed=False,
+            status="fail",
             rules=["empty_file"],
             details=[f"size {total} < {min_size}"],
         )
@@ -1150,7 +1155,7 @@ def _evaluate_open_media(
         expected, compatible = expected_info
         if detected is not None and detected not in compatible:
             return Check(
-                passed=False,
+                status="fail",
                 rules=["extension_mismatch"],
                 details=[f"expected {expected}, got {detected}"],
             )
@@ -1159,7 +1164,9 @@ def _evaluate_open_media(
         try:
             tracked.seek(0)
         except Exception:  # noqa: BLE001
-            return Check(passed=None, error=tracked.io_error or "read_error: OSError")
+            return Check(
+                status="error", error=tracked.io_error or "read_error: OSError"
+            )
         stream: Any = tracked
     else:
         stream = _PrefixStream(prefix, tracked)
@@ -1177,16 +1184,16 @@ def _evaluate_open_media(
         )
     except Exception:
         if tracked.io_error is not None:
-            return Check(passed=None, error=tracked.io_error)
+            return Check(status="error", error=tracked.io_error)
         raise
 
 
 def _merge_close_error(result: Check, close_err: str) -> Check:
-    if result.passed is True:
-        return Check(passed=None, error=close_err)
-    if result.passed is False:
+    if result.status == "pass":
+        return Check(status="error", error=close_err)
+    if result.status == "fail":
         return Check(
-            passed=False,
+            status="fail",
             rules=result.rules,
             details=result.details,
             error=close_err,
@@ -1198,15 +1205,15 @@ def _check_media(
     value: Any, *, mode: Literal["header", "decode"], min_size: int
 ) -> Check:
     if value is None:
-        return Check(passed=None, error="missing_input: No file to check")
+        return Check(status="error", error="missing_input: No file to check")
     if not isinstance(value, File):
-        return Check(passed=None, error="invalid_input: Expected File")
+        return Check(status="error", error="invalid_input: Expected File")
 
     try:
         cm = value.open("rb")
         raw = cm.__enter__()
     except Exception as exc:  # noqa: BLE001
-        return Check(passed=None, error=f"read_error: {type(exc).__name__}")
+        return Check(status="error", error=f"read_error: {type(exc).__name__}")
 
     closed = False
     try:
@@ -1245,8 +1252,8 @@ def media(
     Checks non-empty size, magic-byte vs file-extension agreement, and format
     headers or full decoding for images, videos, audio, UTF-8 text, JSON, and
     JSONL files inside `.map()`. Unrecognized extensions return
-    `Check(passed=None, error="unsupported_format: ...")`, and storage I/O
-    failures are isolated as `Check(passed=None, error="read_error: ...")`
+    `Check(status="error", error="unsupported_format: ...")`, and storage I/O
+    failures are isolated as `Check(status="error", error="read_error: ...")`
     rather than corrupt media.
 
     Args:
@@ -1257,7 +1264,8 @@ def media(
         min_size: Minimum required file size in bytes (default `1`).
 
     Returns:
-        A `Check` column with `passed`, `rules`, `details`, and `error`.
+        A `Check` column with `status` (`"pass"`, `"fail"`, or `"error"`),
+        `rules`, `details`, and `error`.
 
     Example:
         ```py

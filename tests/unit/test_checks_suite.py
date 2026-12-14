@@ -71,10 +71,10 @@ def test_patterns_forbid_require_allow_and_streaming(
         {"todo": r"TODO: ([A-Z]{2,8})", "generic": r"FIXME"},
         allow=["KEEP"],
     )
-    assert forbid.evaluate("TODO: KEEP is fine").passed is True
+    assert forbid.evaluate("TODO: KEEP is fine").status == "pass"
     res = forbid.evaluate("xx TODO: DROP and FIXME")
-    assert (res.passed, res.rules, res.details) == (
-        False,
+    assert (res.status, res.rules, res.details) == (
+        "fail",
         ["todo", "generic"],
         ["todo@offset 3", "generic@offset 18"],
     )
@@ -87,10 +87,10 @@ def test_patterns_forbid_require_allow_and_streaming(
         mode="require",
         allow=["# Ignored"],
     )
-    assert req.evaluate("# Title\nbody\nEND_MARKER").passed is True
+    assert req.evaluate("# Title\nbody\nEND_MARKER").status == "pass"
     missing = req.evaluate("# Ignored\nbody")
-    assert (missing.passed, missing.rules, missing.details, missing.error) == (
-        False,
+    assert (missing.status, missing.rules, missing.details, missing.error) == (
+        "fail",
         ["footer", "heading"],
         ["footer: missing", "heading: missing"],
         None,
@@ -104,18 +104,18 @@ def test_patterns_forbid_require_allow_and_streaming(
     assert (
         checks.patterns("f", {"marker": r"END_MARKER"}, mode="require")
         .evaluate(streamed)
-        .passed
-        is True
+        .status
+        == "pass"
     )
     hit = checks.patterns("f", {"marker": r"END_MARKER"}).evaluate(streamed)
-    assert (hit.passed, hit.rules, hit.details) == (
-        False,
+    assert (hit.status, hit.rules, hit.details) == (
+        "fail",
         ["marker"],
         ["marker@offset 1018"],
     )
 
     # Missing input & validation errors.
-    assert forbid.evaluate(None).passed is None
+    assert forbid.evaluate(None).status == "error"
     with pytest.raises(ValueError, match="At least one pattern"):
         checks.patterns("x", {})
     with pytest.raises(ValueError, match="mode"):
@@ -157,28 +157,28 @@ def test_patterns_io_error_isolation(tmp_path: Path, monkeypatch) -> None:
         dc.File, "open", lambda *_a, **_kw: _MidFailStream("BOOM" + " " * 1024)
     )
     f_res = checks.patterns("f", {"boom": r"BOOM"}).evaluate(sample)
-    assert (f_res.passed, f_res.rules, f_res.error) == (
-        False,
+    assert (f_res.status, f_res.rules, f_res.error) == (
+        "fail",
         ["boom"],
         "read_error: OSError",
     )
 
     # Require mode: if I/O fails before all required patterns are seen, return
-    # passed=None with read_error rather than falsely claiming missing.
+    # status="error" with read_error rather than falsely claiming missing.
     r_missing = checks.patterns(
         "f", {"a": r"BOOM", "b": r"LATER"}, mode="require"
     ).evaluate(sample)
-    assert (r_missing.passed, r_missing.rules, r_missing.error) == (
-        None,
+    assert (r_missing.status, r_missing.rules, r_missing.error) == (
+        "error",
         [],
         "read_error: OSError",
     )
 
-    # Require mode: an interrupted read NEVER returns passed=True even if all
+    # Require mode: an interrupted read NEVER returns status="pass" even if all
     # required patterns were already matched before the I/O failure.
     r_seen = checks.patterns("f", {"a": r"BOOM"}, mode="require").evaluate(sample)
-    assert (r_seen.passed, r_seen.rules, r_seen.error) == (
-        None,
+    assert (r_seen.status, r_seen.rules, r_seen.error) == (
+        "error",
         [],
         "read_error: OSError",
     )
@@ -204,7 +204,7 @@ def test_checks_patterns_import_order_per_rule_dedup_and_chunk_alignment(
                 "from datachain import checks; "
                 "checks.pii('x'); "
                 "res = checks.patterns('x', {'a': 'foo'}).evaluate('foo'); "
-                "assert res.passed is False and res.rules == ['a']"
+                "assert res.status == 'fail' and res.rules == ['a']"
             ),
         ],
         env=env,
@@ -219,8 +219,8 @@ def test_checks_patterns_import_order_per_rule_dedup_and_chunk_alignment(
 
     # Forbid mode deduplicates per named rule rather than merging distinct rules.
     ov = checks.patterns("text", {"one": r"abc", "two": r"bc"}).evaluate("abc")
-    assert (ov.passed, ov.rules, ov.details) == (
-        False,
+    assert (ov.status, ov.rules, ov.details) == (
+        "fail",
         ["one", "two"],
         ["one@offset 0", "two@offset 1"],
     )
@@ -238,12 +238,12 @@ def test_checks_patterns_import_order_per_rule_dedup_and_chunk_alignment(
     pat_spec = checks.patterns("f", {"tok": r"[ab][a-z]"}, allow=["aa", "ab"])
     expected_str = pat_spec.evaluate(body)
     streamed_res = pat_spec.evaluate(f)
-    assert (streamed_res.passed, streamed_res.rules, streamed_res.details) == (
-        expected_str.passed,
+    assert (streamed_res.status, streamed_res.rules, streamed_res.details) == (
+        expected_str.status,
         expected_str.rules,
         expected_str.details,
     )
-    assert streamed_res.passed is False and streamed_res.rules == ["tok"]
+    assert streamed_res.status == "fail" and streamed_res.rules == ["tok"]
 
     # Same alignment & lookbehind behavior for secrets() and pii() custom patterns.
     sec_spec = checks.secrets(
@@ -289,11 +289,14 @@ def test_checks_patterns_import_order_per_rule_dedup_and_chunk_alignment(
 )
 def test_pii_builtin_rules_detect_valid_samples(rule: str, sample: str) -> None:
     res = checks.pii("text").evaluate(f"value: {sample} PAID")
-    assert res.passed is False
+    assert res.status == "fail"
     assert res.rules == [rule]
     assert res.details == [f"{rule}@offset 7"]
     assert sample not in res.model_dump_json()
-    assert checks.pii("text", rules=[rule], allow=[sample]).evaluate(sample).passed
+    assert (
+        checks.pii("text", rules=[rule], allow=[sample]).evaluate(sample).status
+        == "pass"
+    )
 
 
 @pytest.mark.parametrize(
@@ -351,7 +354,7 @@ def test_pii_builtin_rules_detect_valid_samples(rule: str, sample: str) -> None:
     ],
 )
 def test_pii_false_positives_rejected(text: str) -> None:
-    assert checks.pii("x").evaluate(text).passed is True
+    assert checks.pii("x").evaluate(text).status == "pass"
 
 
 def test_pii_custom_patterns_precedence_streaming_and_chain(
@@ -362,8 +365,8 @@ def test_pii_custom_patterns_precedence_streaming_and_chain(
         "text",
         patterns={"corp_email": r"[a-z]{1,64}@acme\.io"},
     ).evaluate("contact alice@acme.io")
-    assert (res.passed, res.rules, res.details) == (
-        False,
+    assert (res.status, res.rules, res.details) == (
+        "fail",
         ["corp_email", "email"],
         ["corp_email@offset 8", "email@offset 8"],
     )
@@ -374,11 +377,11 @@ def test_pii_custom_patterns_precedence_streaming_and_chain(
         patterns={"mrn": r"MRN-[0-9]{6,10}"},
         allow=["MRN-000000"],
     )
-    assert custom_only.evaluate("alice@acme.io MRN-000000").passed is True
+    assert custom_only.evaluate("alice@acme.io MRN-000000").status == "pass"
     f = _file(tmp_path, "patient.txt", "id=MRN-987654")
     f_res = custom_only.evaluate(f)
-    assert (f_res.passed, f_res.rules, f_res.details) == (
-        False,
+    assert (f_res.status, f_res.rules, f_res.details) == (
+        "fail",
         ["mrn"],
         ["mrn@offset 3"],
     )
@@ -394,7 +397,10 @@ def test_pii_custom_patterns_precedence_streaming_and_chain(
     chain = dc.read_values(
         text=["clean", "email alice@acme.io", None], session=test_session
     ).map(pii=checks.pii("text"))
-    assert chain.filter(C("pii.passed") == True).count() == 1  # noqa: E712
+    assert chain.filter(C("pii.status") == "pass").count() == 1
+    assert chain.filter(C("pii.status") == "fail").count() == 1
+    assert chain.filter(C("pii.status") == "error").count() == 1
+    assert chain.filter(C("pii.status") != "pass").count() == 2
     assert chain.filter(func.array.contains("pii.rules", "email")).count() == 1
     assert chain.filter(C("pii.error").is_not(None)).count() == 1
 
@@ -404,21 +410,21 @@ def test_pii_edge_cases_trimming_boundaries_unicode_and_allow() -> None:
     cc_exp = checks.pii("t", rules=["credit_card"]).evaluate(
         "Card: 4532 0151 1283 0366 12/30"
     )
-    assert (cc_exp.passed, cc_exp.rules, cc_exp.details) == (
-        False,
+    assert (cc_exp.status, cc_exp.rules, cc_exp.details) == (
+        "fail",
         ["credit_card"],
         ["credit_card@offset 6"],
     )
     assert (
         checks.pii("t", rules=["credit_card"], allow=["4532 0151 1283 0366"])
         .evaluate("Card: 4532 0151 1283 0366 12/30")
-        .passed
-        is True
+        .status
+        == "pass"
     )
 
     cc_cvv = checks.pii("t", rules=["credit_card"]).evaluate("4242 4242 4242 4242 123")
-    assert (cc_cvv.passed, cc_cvv.rules, cc_cvv.details) == (
-        False,
+    assert (cc_cvv.status, cc_cvv.rules, cc_cvv.details) == (
+        "fail",
         ["credit_card"],
         ["credit_card@offset 0"],
     )
@@ -426,8 +432,8 @@ def test_pii_edge_cases_trimming_boundaries_unicode_and_allow() -> None:
     two_cards = checks.pii("t", rules=["credit_card"]).evaluate(
         "4532 0151 1283 0366 5425 2334 3010 9903"
     )
-    assert (two_cards.passed, two_cards.rules, two_cards.details) == (
-        False,
+    assert (two_cards.status, two_cards.rules, two_cards.details) == (
+        "fail",
         ["credit_card"],
         ["credit_card@offset 0", "credit_card@offset 20"],
     )
@@ -440,26 +446,26 @@ def test_pii_edge_cases_trimming_boundaries_unicode_and_allow() -> None:
         ("+14155550199 123", "+14155550199"),
     ):
         res = checks.pii("t", rules=["phone"]).evaluate(sample)
-        assert (res.passed, res.rules, res.details) == (
-            False,
+        assert (res.status, res.rules, res.details) == (
+            "fail",
             ["phone"],
             ["phone@offset 0"],
         )
         assert (
             checks.pii("t", rules=["phone"], allow=[allowed_phone])
             .evaluate(sample)
-            .passed
-            is True
+            .status
+            == "pass"
         )
 
     # Sentence-final IP matches while 5-octet version is rejected.
     ip_res = checks.pii("t", rules=["ip"]).evaluate("DNS is 8.8.8.8.")
-    assert (ip_res.passed, ip_res.rules, ip_res.details) == (
-        False,
+    assert (ip_res.status, ip_res.rules, ip_res.details) == (
+        "fail",
         ["ip"],
         ["ip@offset 7"],
     )
-    assert checks.pii("t", rules=["ip"]).evaluate("1.2.3.4.5").passed is True
+    assert checks.pii("t", rules=["ip"]).evaluate("1.2.3.4.5").status == "pass"
 
     # Email: _, ', sentence-final dot, reject .123, reject SSH git URL, \n escape.
     for good in (
@@ -469,36 +475,38 @@ def test_pii_edge_cases_trimming_boundaries_unicode_and_allow() -> None:
         "Email john@acme.io: please reply",
     ):
         assert checks.pii("t", rules=["email"]).evaluate(good).rules == ["email"]
-    assert checks.pii("t", rules=["email"]).evaluate("john@acme.io.123").passed is True
     assert (
-        checks.pii("t", rules=["email"]).evaluate("git@github.com:org/repo").passed
-        is True
+        checks.pii("t", rules=["email"]).evaluate("john@acme.io.123").status == "pass"
     )
     assert (
-        checks.pii("t", rules=["email"]).evaluate("git@github.com:/org/repo").passed
-        is True
+        checks.pii("t", rules=["email"]).evaluate("git@github.com:org/repo").status
+        == "pass"
+    )
+    assert (
+        checks.pii("t", rules=["email"]).evaluate("git@github.com:/org/repo").status
+        == "pass"
     )
 
     escaped_jsonl = r'{"msg": "hi\njohn@acme.io"}'
     esc_res = checks.pii("t", rules=["email"]).evaluate(escaped_jsonl)
-    assert (esc_res.passed, esc_res.rules, esc_res.details) == (
-        False,
+    assert (esc_res.status, esc_res.rules, esc_res.details) == (
+        "fail",
         ["email"],
         [f"email@offset {escaped_jsonl.index('john@acme.io')}"],
     )
     assert (
         checks.pii("t", rules=["email"], allow=["john@acme.io"])
         .evaluate(escaped_jsonl)
-        .passed
-        is True
+        .status
+        == "pass"
     )
 
     # IBAN bidirectional allow normalization (formatted allow suppresses compact).
     assert (
         checks.pii("t", rules=["iban"], allow=["DE89 3704 0044 0532 0130 00"])
         .evaluate("DE89370400440532013000")
-        .passed
-        is True
+        .status
+        == "pass"
     )
 
     # Full-width Unicode digits must never trigger or crash Luhn / SSN / IP / phone.
@@ -512,7 +520,7 @@ def test_pii_edge_cases_trimming_boundaries_unicode_and_allow() -> None:
         "8.8.8.8",
         "+1-415-555-0199",
     ):
-        assert checks.pii("t").evaluate(_to_fullwidth(sample)).passed is True
+        assert checks.pii("t").evaluate(_to_fullwidth(sample)).status == "pass"
 
 
 # ---------------------------------------------------------------------------
@@ -543,28 +551,28 @@ def test_schema_validation_inputs_redaction_and_identity(
 
     valid_dict = {"name": "Ada", "inner": {"age": 36}, "bio": "abcdefgh"}
     valid_json = json.dumps(valid_dict)
-    assert spec.evaluate(valid_json).passed is True
-    assert spec.evaluate(valid_json.encode()).passed is True
-    assert spec.evaluate(bytearray(valid_json.encode())).passed is True
-    assert spec.evaluate(valid_dict).passed is True
+    assert spec.evaluate(valid_json).status == "pass"
+    assert spec.evaluate(valid_json.encode()).status == "pass"
+    assert spec.evaluate(bytearray(valid_json.encode())).status == "pass"
+    assert spec.evaluate(valid_dict).status == "pass"
     assert (
         spec.evaluate(
             _OtherModel(name="Ada", inner=_InnerSchema(age=36), bio="abcdefgh")
-        ).passed
-        is True
+        ).status
+        == "pass"
     )
-    assert spec.evaluate(_file(tmp_path, "ok.json", valid_json)).passed is True
+    assert spec.evaluate(_file(tmp_path, "ok.json", valid_json)).status == "pass"
 
     # JSON syntax error -> invalid_json.
     bad_json = spec.evaluate("{not valid json")
-    assert bad_json.passed is False
+    assert bad_json.status == "fail"
     assert bad_json.rules == ["invalid_json"]
     assert len(bad_json.details) == 1
 
     # Nested errors, deduplicated rule names, and sensitive values NEVER leaked.
     sensitive_val = "SUPER_SENSITIVE_INPUT_VALUE"
     bad = spec.evaluate({"name": "Ada", "inner": {"age": sensitive_val}, "bio": "tiny"})
-    assert bad.passed is False
+    assert bad.status == "fail"
     assert bad.rules == ["int_parsing", "string_too_short"]
     assert any(d.startswith("inner.age:") for d in bad.details)
     assert any(d.startswith("bio:") for d in bad.details)
@@ -573,25 +581,27 @@ def test_schema_validation_inputs_redaction_and_identity(
 
     # Unique rules while details preserve per-field diagnostics.
     missing = spec.evaluate({})
-    assert missing.passed is False
+    assert missing.status == "fail"
     assert missing.rules == ["missing"]
     assert len(missing.details) == 3
 
     # Invalid UTF-8 bytes return invalid_json without crashing.
     bad_utf8 = spec.evaluate(b"\xff\xfe")
-    assert (bad_utf8.passed, bad_utf8.rules, bad_utf8.details) == (
-        False,
+    assert (bad_utf8.status, bad_utf8.rules, bad_utf8.details) == (
+        "fail",
         ["invalid_json"],
         ["Invalid JSON"],
     )
 
     # Missing input & File read error.
     none_res = spec.evaluate(None)
-    assert none_res.passed is None and "missing_input" in (none_res.error or "")
+    assert none_res.status == "error" and "missing_input" in (none_res.error or "")
 
     missing_file = dc.File.at(tmp_path / "does_not_exist.json")
     err_res = spec.evaluate(missing_file)
-    assert err_res.passed is None and (err_res.error or "").startswith("read_error: ")
+    assert err_res.status == "error" and (err_res.error or "").startswith(
+        "read_error: "
+    )
 
     # Checkpoint identity reacts to schema changes; rejects non-BaseModel.
     class _UserSchemaV2(BaseModel):
@@ -607,7 +617,8 @@ def test_schema_validation_inputs_redaction_and_identity(
     checked = dc.read_values(payload=[valid_json, "{bad"], session=test_session).map(
         s=checks.schema("payload", _UserSchema)
     )
-    assert checked.filter(C("s.passed") == True).count() == 1  # noqa: E712
+    assert checked.filter(C("s.status") == "pass").count() == 1
+    assert checked.filter(C("s.status") == "fail").count() == 1
     assert checked.filter(func.array.contains("s.rules", "invalid_json")).count() == 1
 
 
@@ -652,7 +663,7 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
             "SECRET_EXTRA_KEY": 1,
         }
     )
-    assert bad.passed is False
+    assert bad.status == "fail"
     assert bad.rules == list(dict.fromkeys(bad.rules))
     assert len(bad.details) >= len(bad.rules)
     dumped = bad.model_dump_json()
@@ -677,7 +688,7 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
             "checked": "SECRET_ASSERT",
         }
     )
-    assert bad_assert.passed is False
+    assert bad_assert.status == "fail"
     assert "SECRET_ASSERT" not in bad_assert.model_dump_json()
     assert bad_assert.details == ["checked: Assertion failed"]
 
@@ -687,13 +698,15 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
 
     aliased_spec = checks.schema("p", _AliasedModel)
     inst = _AliasedModel(userName="Ada")
-    assert aliased_spec.evaluate(inst).passed is True
+    assert aliased_spec.evaluate(inst).status == "pass"
 
     # UTF-8 BOM in bytes, str, and File inputs.
     bom_bytes = b'\xef\xbb\xbf{"userName": "Ada"}'
-    assert aliased_spec.evaluate(bom_bytes).passed is True
-    assert aliased_spec.evaluate('\ufeff{"userName": "Ada"}').passed is True
-    assert aliased_spec.evaluate(_file(tmp_path, "bom.json", bom_bytes)).passed is True
+    assert aliased_spec.evaluate(bom_bytes).status == "pass"
+    assert aliased_spec.evaluate('\ufeff{"userName": "Ada"}').status == "pass"
+    assert (
+        aliased_spec.evaluate(_file(tmp_path, "bom.json", bom_bytes)).status == "pass"
+    )
 
     # Checkpoint salt reflects model_config flags and validator implementations.
     class _NonStrict(BaseModel):
@@ -742,8 +755,8 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
         label: str
 
     arb_spec = checks.schema("p", _ArbModel)
-    assert arb_spec.evaluate({"obj": _Opaque(), "label": "ok"}).passed is True
-    assert arb_spec.evaluate({"obj": "not_opaque", "label": "ok"}).passed is False
+    assert arb_spec.evaluate({"obj": _Opaque(), "label": "ok"}).status == "pass"
+    assert arb_spec.evaluate({"obj": "not_opaque", "label": "ok"}).status == "fail"
 
     # Custom PydanticCustomError message NEVER leaks raw input (allowlist fallback).
     class _CustomErrModel(BaseModel):
@@ -759,7 +772,7 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
     custom_res = checks.schema("p", _CustomErrModel).evaluate(
         {"secret": "TOP_SECRET_LEAK_999"}
     )
-    assert custom_res.passed is False
+    assert custom_res.status == "fail"
     assert custom_res.rules == ["custom_secret_err"]
     assert custom_res.details == ["secret: Validation failed"]
     assert "TOP_SECRET_LEAK_999" not in custom_res.model_dump_json()
@@ -790,7 +803,7 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
             "branch": {"kind": "a", "x": "bad"},
         }
     )
-    assert cl_res.passed is False
+    assert cl_res.status == "fail"
     assert any("items.0.x:" in d for d in cl_res.details)
     assert any("mapping.<key>.x:" in d for d in cl_res.details)
     assert any("[key]" in d for d in cl_res.details)
@@ -800,7 +813,7 @@ def test_schema_sanitization_aliases_bom_salt_and_arbitrary_types(
         nums: list[int]
 
     cap_res = checks.schema("p", _ListModel).evaluate({"nums": ["x"] * 120})
-    assert cap_res.passed is False
+    assert cap_res.status == "fail"
     assert cap_res.rules == ["int_parsing"]
     assert len(cap_res.details) == 101
     assert cap_res.details[-1] == "... (+20 more)"
@@ -841,7 +854,7 @@ def test_schema_nested_fingerprint_cache_invalidation_and_cycles(
     first = cast(
         "Check", dc.read_dataset("cachetest", session=test_session).to_values("ok")[0]
     )
-    assert first.passed is True
+    assert first.status == "pass"
 
     # Switching only the nested model to strict=True must invalidate the checkpoint.
     reset_session_job_state()
@@ -851,7 +864,7 @@ def test_schema_nested_fingerprint_cache_invalidation_and_cycles(
     second = cast(
         "Check", dc.read_dataset("cachetest", session=test_session).to_values("ok")[0]
     )
-    assert second.passed is False
+    assert second.status == "fail"
     assert "int_type" in second.rules
 
     # Nested models inside list, dict, Optional/Union, tuple, and Annotated validators.
@@ -997,10 +1010,10 @@ def test_schema_fingerprint_tracks_annotated_callables_and_generics() -> None:
     assert (
         cyc_spec.evaluate(
             {"value": 1, "child": {"value": 2, "children": [{"value": 3}]}}
-        ).passed
-        is True
+        ).status
+        == "pass"
     )
-    assert cyc_spec.evaluate({"value": 1, "child": {"value": "bad"}}).passed is False
+    assert cyc_spec.evaluate({"value": 1, "child": {"value": "bad"}}).status == "fail"
 
 
 # ---------------------------------------------------------------------------
@@ -1013,25 +1026,25 @@ def test_media_images_wav_mismatch_empty_and_text(tmp_path: Path) -> None:
     for ext, fmt in ((".png", "PNG"), (".jpg", "JPEG")):
         raw = _image_bytes(fmt)
         valid_f = _file(tmp_path, f"good{ext}", raw)
-        assert checks.media("file", mode="header").evaluate(valid_f).passed is True
-        assert checks.media("file", mode="decode").evaluate(valid_f).passed is True
+        assert checks.media("file", mode="header").evaluate(valid_f).status == "pass"
+        assert checks.media("file", mode="decode").evaluate(valid_f).status == "pass"
 
         trunc_f = _file(tmp_path, f"trunc{ext}", raw[: len(raw) // 2])
         res = checks.media("file", mode="decode").evaluate(trunc_f)
-        assert res.passed is False and res.rules == ["corrupt_image"]
+        assert res.status == "fail" and res.rules == ["corrupt_image"]
 
     # HTML / PNG saved as .jpg -> extension_mismatch.
     html_jpg = _file(tmp_path, "error.jpg", b"<!DOCTYPE html><html>404</html>")
     m1 = checks.media().evaluate(html_jpg)
-    assert (m1.passed, m1.rules, m1.details) == (
-        False,
+    assert (m1.status, m1.rules, m1.details) == (
+        "fail",
         ["extension_mismatch"],
         ["expected jpeg, got html"],
     )
     png_as_jpg = _file(tmp_path, "wrong.jpg", _image_bytes("PNG"))
     m2 = checks.media().evaluate(png_as_jpg)
-    assert (m2.passed, m2.rules, m2.details) == (
-        False,
+    assert (m2.status, m2.rules, m2.details) == (
+        "fail",
         ["extension_mismatch"],
         ["expected jpeg, got png"],
     )
@@ -1039,15 +1052,15 @@ def test_media_images_wav_mismatch_empty_and_text(tmp_path: Path) -> None:
     # Empty / too small file.
     empty_f = _file(tmp_path, "empty.jpg", b"")
     e_res = checks.media().evaluate(empty_f)
-    assert (e_res.passed, e_res.rules, e_res.details) == (
-        False,
+    assert (e_res.status, e_res.rules, e_res.details) == (
+        "fail",
         ["empty_file"],
         ["size 0 < 1"],
     )
     tiny_f = _file(tmp_path, "tiny.txt", b"hi")
     t_res = checks.media(min_size=10).evaluate(tiny_f)
-    assert (t_res.passed, t_res.rules, t_res.details) == (
-        False,
+    assert (t_res.status, t_res.rules, t_res.details) == (
+        "fail",
         ["empty_file"],
         ["size 2 < 10"],
     )
@@ -1055,35 +1068,35 @@ def test_media_images_wav_mismatch_empty_and_text(tmp_path: Path) -> None:
     # Valid & truncated WAV (stdlib wave).
     wav_raw = _wav_bytes(200)
     wav_ok = _file(tmp_path, "ok.wav", wav_raw)
-    assert checks.media(mode="header").evaluate(wav_ok).passed is True
-    assert checks.media(mode="decode").evaluate(wav_ok).passed is True
+    assert checks.media(mode="header").evaluate(wav_ok).status == "pass"
+    assert checks.media(mode="decode").evaluate(wav_ok).status == "pass"
 
     wav_trunc = _file(tmp_path, "trunc.wav", wav_raw[:-80])
     wt_res = checks.media(mode="decode").evaluate(wav_trunc)
-    assert wt_res.passed is False and wt_res.rules == ["corrupt_audio"]
+    assert wt_res.status == "fail" and wt_res.rules == ["corrupt_audio"]
 
     # JSON / JSONL / UTF-8 text (including multi-byte char across 4096 boundary).
     ok_json = _file(tmp_path, "ok.json", '{"a": 1}')
     bad_json = _file(tmp_path, "bad.json", '{"a": }')
-    assert checks.media(mode="decode").evaluate(ok_json).passed is True
+    assert checks.media(mode="decode").evaluate(ok_json).status == "pass"
     bj = checks.media(mode="decode").evaluate(bad_json)
-    assert bj.passed is False and bj.rules == ["invalid_json"]
+    assert bj.status == "fail" and bj.rules == ["invalid_json"]
 
     ok_jsonl = _file(tmp_path, "ok.jsonl", '{"a": 1}\n\n{"b": 2}\n')
     bad_jsonl = _file(tmp_path, "bad.jsonl", '{"a": 1}\n{bad}\n')
-    assert checks.media(mode="decode").evaluate(ok_jsonl).passed is True
+    assert checks.media(mode="decode").evaluate(ok_jsonl).status == "pass"
     bjl = checks.media(mode="decode").evaluate(bad_jsonl)
-    assert bjl.passed is False and bjl.rules == ["invalid_json"]
+    assert bjl.status == "fail" and bjl.rules == ["invalid_json"]
     assert bjl.details[0].startswith("line 2:")
 
     # Multi-byte UTF-8 character straddling byte 4096 must pass header mode.
     utf8_boundary = _file(tmp_path, "utf8.txt", (b"a" * 4095) + "é".encode() + b"tail")
-    assert checks.media(mode="header").evaluate(utf8_boundary).passed is True
-    assert checks.media(mode="decode").evaluate(utf8_boundary).passed is True
+    assert checks.media(mode="header").evaluate(utf8_boundary).status == "pass"
+    assert checks.media(mode="decode").evaluate(utf8_boundary).status == "pass"
 
     bad_utf8 = _file(tmp_path, "bad.txt", b"hello \xff\xfe world")
     bad_utf8_res = checks.media(mode="header").evaluate(bad_utf8)
-    assert bad_utf8_res.passed is False and bad_utf8_res.rules == ["invalid_utf8"]
+    assert bad_utf8_res.status == "fail" and bad_utf8_res.rules == ["invalid_utf8"]
 
     # Unrecognized / unsupported file formats return unsupported_format (not pass).
     for fname, data, expected_ext in (
@@ -1093,14 +1106,14 @@ def test_media_images_wav_mismatch_empty_and_text(tmp_path: Path) -> None:
         ("README", b"no extension here", "unknown"),
     ):
         u_res = checks.media(mode="header").evaluate(_file(tmp_path, fname, data))
-        assert u_res.passed is None
+        assert u_res.status == "error"
         assert u_res.error == f"unsupported_format: {expected_ext}"
 
     # Disguised HTML saved as .pdf still fails extension_mismatch before unsupported.
     fake_pdf = _file(tmp_path, "fake.pdf", b"<!DOCTYPE html><html>404</html>")
     fp_res = checks.media(mode="header").evaluate(fake_pdf)
-    assert (fp_res.passed, fp_res.rules, fp_res.details) == (
-        False,
+    assert (fp_res.status, fp_res.rules, fp_res.details) == (
+        "fail",
         ["extension_mismatch"],
         ["expected pdf, got html"],
     )
@@ -1122,7 +1135,7 @@ def test_media_video_mock_missing_deps_io_errors_and_chain(
     fake_av = types.SimpleNamespace(open=_fail_av_open)
     monkeypatch.setitem(sys.modules, "av", fake_av)
     v_res = checks.media(mode="header").evaluate(vid_file)
-    assert v_res.passed is False and v_res.rules == ["corrupt_video"]
+    assert v_res.status == "fail" and v_res.rules == ["corrupt_video"]
 
     # Missing dependency handling (Pillow, av, soundfile).
     real_import = builtins.__import__
@@ -1138,17 +1151,19 @@ def test_media_video_mock_missing_deps_io_errors_and_chain(
     monkeypatch.delitem(sys.modules, "av", raising=False)
     monkeypatch.setattr(builtins, "__import__", _block_import({"av"}))
     miss_av = checks.media().evaluate(vid_file)
-    assert miss_av.passed is None and miss_av.error == "missing_dependency: av"
+    assert miss_av.status == "error" and miss_av.error == "missing_dependency: av"
 
     flac_file = _file(tmp_path, "sound.flac", b"fLaC" + b"\x00" * 64)
     monkeypatch.setattr(builtins, "__import__", _block_import({"soundfile", "av"}))
     miss_sf = checks.media().evaluate(flac_file)
-    assert miss_sf.passed is None and miss_sf.error == "missing_dependency: soundfile"
+    assert (
+        miss_sf.status == "error" and miss_sf.error == "missing_dependency: soundfile"
+    )
 
     png_file = _file(tmp_path, "ok.png", _image_bytes("PNG"))
     monkeypatch.setattr(builtins, "__import__", _block_import({"PIL"}))
     miss_pil = checks.media().evaluate(png_file)
-    assert miss_pil.passed is None and miss_pil.error == "missing_dependency: Pillow"
+    assert miss_pil.status == "error" and miss_pil.error == "missing_dependency: Pillow"
     monkeypatch.setattr(builtins, "__import__", real_import)
 
     # Storage I/O error during Pillow decode returns read_error, not corrupt_image.
@@ -1183,17 +1198,17 @@ def test_media_video_mock_missing_deps_io_errors_and_chain(
 
     monkeypatch.setattr(dc.File, "open", lambda *_a, **_kw: _MidFailBinaryStream())
     io_res = checks.media(mode="decode").evaluate(png_file)
-    assert (io_res.passed, io_res.rules, io_res.error) == (
-        None,
+    assert (io_res.status, io_res.rules, io_res.error) == (
+        "error",
         [],
         "read_error: OSError",
     )
     monkeypatch.undo()
 
     # Non-File, None, invalid args, checkpoint identity.
-    assert checks.media().evaluate(None).passed is None
+    assert checks.media().evaluate(None).status == "error"
     bad_type = checks.media().evaluate("not a file")
-    assert bad_type.passed is None and "invalid_input" in (bad_type.error or "")
+    assert bad_type.status == "error" and "invalid_input" in (bad_type.error or "")
 
     with pytest.raises(ValueError, match="mode"):
         checks.media(mode="bad")  # type: ignore[arg-type]
@@ -1219,15 +1234,15 @@ def test_media_video_mock_missing_deps_io_errors_and_chain(
     )
     rows = cast("list[tuple[dc.File, Check]]", list(checked.to_iter("file", "ok")))
     by_name = {f.name: c for f, c in rows}
-    assert by_name["good.png"].passed is True
+    assert by_name["good.png"].status == "pass"
     assert by_name["bad.jpg"].rules == ["extension_mismatch"]
 
 
 def test_media_tiff_gif_json_and_determinism(tmp_path: Path, monkeypatch) -> None:
     # TIFF (exercises _TrackedStream.readline()).
     tiff_f = _file(tmp_path, "sample.tiff", _image_bytes("TIFF"))
-    assert checks.media(mode="header").evaluate(tiff_f).passed is True
-    assert checks.media(mode="decode").evaluate(tiff_f).passed is True
+    assert checks.media(mode="header").evaluate(tiff_f).status == "pass"
+    assert checks.media(mode="decode").evaluate(tiff_f).status == "pass"
 
     # Multi-frame GIF decode: valid 2-frame GIF passes; frame-2 failure caught.
     gif_buf = io.BytesIO()
@@ -1236,37 +1251,37 @@ def test_media_tiff_gif_json_and_determinism(tmp_path: Path, monkeypatch) -> Non
     f1.save(gif_buf, format="GIF", save_all=True, append_images=[f2])
     gif_raw = gif_buf.getvalue()
     gif_ok = _file(tmp_path, "anim.gif", gif_raw)
-    assert checks.media(mode="decode").evaluate(gif_ok).passed is True
+    assert checks.media(mode="decode").evaluate(gif_ok).status == "pass"
     gif_trunc = _file(tmp_path, "anim_trunc.gif", gif_raw[: len(gif_raw) - 20])
-    assert checks.media(mode="header").evaluate(gif_trunc).passed is True
+    assert checks.media(mode="header").evaluate(gif_trunc).status == "pass"
     gif_bad = checks.media(mode="decode").evaluate(gif_trunc)
-    assert gif_bad.passed is False and gif_bad.rules == ["corrupt_image"]
+    assert gif_bad.status == "fail" and gif_bad.rules == ["corrupt_image"]
 
     # JSON / JSONL: 5000-digit int passes, NaN/Infinity rejected, UTF-8 BOM passes.
     big_int_json = _file(tmp_path, "big.json", '{"n": ' + ("9" * 5000) + "}")
-    assert checks.media(mode="decode").evaluate(big_int_json).passed is True
+    assert checks.media(mode="decode").evaluate(big_int_json).status == "pass"
     big_int_jsonl = _file(tmp_path, "big.jsonl", '{"n": ' + ("9" * 5000) + "}\n")
-    assert checks.media(mode="decode").evaluate(big_int_jsonl).passed is True
+    assert checks.media(mode="decode").evaluate(big_int_jsonl).status == "pass"
 
     for bad_const in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}'):
         bf = _file(tmp_path, "nan.json", bad_const)
         r = checks.media(mode="decode").evaluate(bf)
-        assert r.passed is False and r.rules == ["invalid_json"]
+        assert r.status == "fail" and r.rules == ["invalid_json"]
         bjl = _file(tmp_path, "nan.jsonl", bad_const + "\n")
         rjl = checks.media(mode="decode").evaluate(bjl)
-        assert rjl.passed is False and rjl.rules == ["invalid_json"]
+        assert rjl.status == "fail" and rjl.rules == ["invalid_json"]
 
     bom_json = _file(tmp_path, "bom.json", b'\xef\xbb\xbf{"ok": true}')
-    assert checks.media(mode="decode").evaluate(bom_json).passed is True
+    assert checks.media(mode="decode").evaluate(bom_json).status == "pass"
     bom_jsonl = _file(tmp_path, "bom.jsonl", b'\xef\xbb\xbf{"ok": true}\n')
-    assert checks.media(mode="decode").evaluate(bom_jsonl).passed is True
+    assert checks.media(mode="decode").evaluate(bom_jsonl).status == "pass"
 
     # Deterministic details: repeated checks on identical corrupt image match
     # byte-for-byte with no 0x... object memory addresses.
     corrupt_png = _file(tmp_path, "corrupt.png", b"\x89PNG\r\n\x1a\n" + b"junk" * 10)
     r1 = checks.media(mode="decode").evaluate(corrupt_png)
     r2 = checks.media(mode="decode").evaluate(corrupt_png)
-    assert r1.passed is False and r1.rules == ["corrupt_image"]
+    assert r1.status == "fail" and r1.rules == ["corrupt_image"]
     assert r1.details == r2.details
     assert not any("0x" in d for d in r1.details)
 
@@ -1274,7 +1289,7 @@ def test_media_tiff_gif_json_and_determinism(tmp_path: Path, monkeypatch) -> Non
     svg_path = tmp_path / "icon.svg"
     svg_path.write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>')
     svg_res = checks.media(mode="header").evaluate(dc.ImageFile.at(svg_path))
-    assert svg_res.passed is None and svg_res.error == "unsupported_format: .svg"
+    assert svg_res.status == "error" and svg_res.error == "unsupported_format: .svg"
 
     def _raise_bomb(*_a, **_kw):
         raise Image.DecompressionBombError("Image size exceeds limit")
@@ -1282,7 +1297,7 @@ def test_media_tiff_gif_json_and_determinism(tmp_path: Path, monkeypatch) -> Non
     png_f = _file(tmp_path, "bomb.png", _image_bytes("PNG"))
     monkeypatch.setattr(Image, "open", _raise_bomb)
     bomb_res = checks.media(mode="header").evaluate(png_f)
-    assert bomb_res.passed is None
+    assert bomb_res.status == "error"
     assert (bomb_res.error or "").startswith("decompression_bomb:")
 
 
@@ -1299,8 +1314,8 @@ def test_media_audio_fallbacks_nonseekable_and_full_decode(
     float_wav_buf = io.BytesIO()
     sf.write(float_wav_buf, samples, 8000, format="WAV", subtype="FLOAT")
     float_wav_f = _file(tmp_path, "float32.wav", float_wav_buf.getvalue())
-    assert checks.media(mode="header").evaluate(float_wav_f).passed is True
-    assert checks.media(mode="decode").evaluate(float_wav_f).passed is True
+    assert checks.media(mode="header").evaluate(float_wav_f).status == "pass"
+    assert checks.media(mode="decode").evaluate(float_wav_f).status == "pass"
 
     # Non-seekable FLAC & OGG streams spool cleanly and pass.
     class _NonSeekableBytes:
@@ -1330,8 +1345,8 @@ def test_media_audio_fallbacks_nonseekable_and_full_decode(
         monkeypatch.setattr(
             dc.File, "open", lambda *_a, _d=raw_audio, **_kw: _NonSeekableBytes(_d)
         )
-        assert checks.media(mode="header").evaluate(af).passed is True
-        assert checks.media(mode="decode").evaluate(af).passed is True
+        assert checks.media(mode="header").evaluate(af).status == "pass"
+        assert checks.media(mode="decode").evaluate(af).status == "pass"
     monkeypatch.undo()
 
     # ID3v2-tagged FLAC is not misidentified as mp3 extension_mismatch.
@@ -1356,8 +1371,8 @@ def test_media_audio_fallbacks_nonseekable_and_full_decode(
         for pkt in astream.encode(None):
             out.mux(pkt)
     af_mp4 = dc.AudioFile.at(mp4_audio_path)
-    assert checks.media(mode="header").evaluate(af_mp4).passed is True
-    assert checks.media(mode="decode").evaluate(af_mp4).passed is True
+    assert checks.media(mode="header").evaluate(af_mp4).status == "pass"
+    assert checks.media(mode="decode").evaluate(af_mp4).status == "pass"
 
 
 def test_media_decode_exhaustion_and_decoder_fallbacks(
@@ -1398,14 +1413,14 @@ def test_media_decode_exhaustion_and_decoder_fallbacks(
     mp4_stub = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
     vid_f = _file(tmp_path, "two_frames.mp4", mp4_stub)
     vid_res = checks.media(mode="decode").evaluate(vid_f)
-    assert vid_res.passed is False and vid_res.rules == ["corrupt_video"]
+    assert vid_res.status == "fail" and vid_res.rules == ["corrupt_video"]
     assert not any("0xdeadbeef" in d for d in vid_res.details)
 
     aud_av = types.SimpleNamespace(open=lambda *_a, **_kw: _FakeContainer("audio"))
     monkeypatch.setitem(sys.modules, "av", aud_av)
     af_mp4 = dc.AudioFile.at(tmp_path / "two_frames.mp4")
     aud_res = checks.media(mode="decode").evaluate(af_mp4)
-    assert aud_res.passed is False and aud_res.rules == ["corrupt_audio"]
+    assert aud_res.status == "fail" and aud_res.rules == ["corrupt_audio"]
     assert not any("0xdeadbeef" in d for d in aud_res.details)
     monkeypatch.undo()
 
@@ -1420,7 +1435,7 @@ def test_media_decode_exhaustion_and_decoder_fallbacks(
     flac_ok = _file(tmp_path, "fb.flac", flac_raw)
     monkeypatch.delitem(sys.modules, "soundfile", raising=False)
     monkeypatch.setattr(builtins, "__import__", _oserror_soundfile)
-    assert checks.media(mode="decode").evaluate(flac_ok).passed is True
+    assert checks.media(mode="decode").evaluate(flac_ok).status == "pass"
     monkeypatch.undo()
 
     # soundfile format error (when io_error is None) rewinds and falls back to av.
@@ -1431,7 +1446,7 @@ def test_media_decode_exhaustion_and_decoder_fallbacks(
     monkeypatch.setitem(
         sys.modules, "soundfile", types.SimpleNamespace(SoundFile=_FailingSF)
     )
-    assert checks.media(mode="decode").evaluate(flac_ok).passed is True
+    assert checks.media(mode="decode").evaluate(flac_ok).status == "pass"
     monkeypatch.undo()
 
     # Non-seekable stream mid-spool storage error returns read_error (not corrupt).
@@ -1464,8 +1479,8 @@ def test_media_decode_exhaustion_and_decoder_fallbacks(
         lambda *_a, _d=flac_raw, **_kw: _MidFailNonSeekable(_d),
     )
     spool_err = checks.media(mode="header").evaluate(flac_ok)
-    assert (spool_err.passed, spool_err.rules, spool_err.error) == (
-        None,
+    assert (spool_err.status, spool_err.rules, spool_err.error) == (
+        "error",
         [],
         "read_error: OSError",
     )
@@ -1507,12 +1522,12 @@ def test_media_magic_and_stream_branches(tmp_path: Path, monkeypatch) -> None:
     txt_f = _file(tmp_path, "big_bad.txt", raw_txt)
     monkeypatch.setattr(dc.File, "open", lambda *_a, **_kw: _NonSeek(raw_txt))
     t_res = checks.media(mode="decode", min_size=4500).evaluate(txt_f)
-    assert t_res.passed is False and t_res.rules == ["invalid_utf8"]
+    assert t_res.status == "fail" and t_res.rules == ["invalid_utf8"]
 
     # Non-seekable short file fails min_size cleanly.
     monkeypatch.setattr(dc.File, "open", lambda *_a, **_kw: _NonSeek(b"short"))
     s_res = checks.media(mode="header", min_size=5000).evaluate(txt_f)
-    assert s_res.passed is False and s_res.rules == ["empty_file"]
+    assert s_res.status == "fail" and s_res.rules == ["empty_file"]
     monkeypatch.undo()
 
     # _PrefixStream full read and sub-prefix read.
@@ -1525,7 +1540,7 @@ def test_media_magic_and_stream_branches(tmp_path: Path, monkeypatch) -> None:
     assert checks.media(mode="decode").evaluate(bad_utf8_jl).rules == ["invalid_utf8"]
     bad_tail_jl = _file(tmp_path, "tail.jsonl", b'{"a":1}\n{broken}')
     tail_res = checks.media(mode="decode").evaluate(bad_tail_jl)
-    assert tail_res.passed is False and tail_res.rules == ["invalid_json"]
+    assert tail_res.status == "fail" and tail_res.rules == ["invalid_json"]
     assert tail_res.details[0].startswith("line 2:")
 
 
@@ -1604,8 +1619,8 @@ def test_media_probe_error_branches(tmp_path: Path, monkeypatch) -> None:
             ),
         )
         res = checks.media(mode="decode").evaluate(target_file)
-        assert (res.passed, res.rules, res.details) == (
-            False,
+        assert (res.status, res.rules, res.details) == (
+            "fail",
             [expected_rule],
             [expected_detail],
         )
@@ -1636,14 +1651,16 @@ def test_media_probe_error_branches(tmp_path: Path, monkeypatch) -> None:
             types.SimpleNamespace(SoundFile=lambda *_a, _f=frames, **_kw: _ZeroSF(_f)),
         )
         sres = checks.media(mode="decode").evaluate(flac_f)
-        assert sres.passed is False and sres.rules == ["corrupt_audio"]
+        assert sres.status == "fail" and sres.rules == ["corrupt_audio"]
     monkeypatch.undo()
 
 
 def test_media_stream_io_error_branches(tmp_path: Path, monkeypatch) -> None:
-    # Open error, seek error, and close error merging (passed vs failed).
+    # Open error, seek error, and close error merging (pass vs fail).
     open_err = checks.media().evaluate(dc.File.at(tmp_path / "missing.png"))
-    assert open_err.passed is None and (open_err.error or "").startswith("read_error:")
+    assert open_err.status == "error" and (open_err.error or "").startswith(
+        "read_error:"
+    )
 
     class _FaultyStream:
         def __init__(
@@ -1680,14 +1697,14 @@ def test_media_stream_io_error_branches(tmp_path: Path, monkeypatch) -> None:
         dc.File, "open", lambda *_a, **_kw: _FaultyStream(png_bytes, fail_seek=True)
     )
     seek_err = checks.media().evaluate(png_f)
-    assert seek_err.passed is None and seek_err.error == "read_error: OSError"
+    assert seek_err.status == "error" and seek_err.error == "read_error: OSError"
 
-    # Close error on clean file -> passed=None; on failed file -> preserves failure.
+    # Close error on clean file -> status="error"; on failed file -> preserves failure.
     monkeypatch.setattr(
         dc.File, "open", lambda *_a, **_kw: _FaultyStream(png_bytes, fail_close=True)
     )
     cf_ok = checks.media().evaluate(png_f)
-    assert cf_ok.passed is None and cf_ok.error == "read_error: OSError"
+    assert cf_ok.status == "error" and cf_ok.error == "read_error: OSError"
 
     bad_jpg = _file(tmp_path, "bad_close.jpg", b"<html>404</html>")
     monkeypatch.setattr(
@@ -1696,8 +1713,8 @@ def test_media_stream_io_error_branches(tmp_path: Path, monkeypatch) -> None:
         lambda *_a, **_kw: _FaultyStream(b"<html>404</html>", fail_close=True),
     )
     cf_fail = checks.media().evaluate(bad_jpg)
-    assert (cf_fail.passed, cf_fail.rules, cf_fail.error) == (
-        False,
+    assert (cf_fail.status, cf_fail.rules, cf_fail.error) == (
+        "fail",
         ["extension_mismatch"],
         "read_error: OSError",
     )
@@ -1716,7 +1733,7 @@ def test_pii_boundary_and_format_false_positives() -> None:
     ]
     pii_check = checks.pii("text")
     for sample in clean_samples:
-        assert pii_check.evaluate(sample) == checks.Check(passed=True), sample
+        assert pii_check.evaluate(sample) == checks.Check(status="pass"), sample
 
 
 def test_media_non_seekable_streaming_zero_wav_and_io_errors(
@@ -1783,10 +1800,10 @@ def test_media_non_seekable_streaming_zero_wav_and_io_errors(
     big_f = _file(tmp_path, "stream.png", big_png)
     with monkeypatch.context() as mp:
         mp.setattr(dc.File, "open", lambda *_a, **_kw: _Stream(big_png, seekable=False))
-        assert checks.media(min_size=1).evaluate(big_f) == checks.Check(passed=True)
-        assert checks.media(min_size=600).evaluate(big_f) == checks.Check(passed=True)
+        assert checks.media(min_size=1).evaluate(big_f) == checks.Check(status="pass")
+        assert checks.media(min_size=600).evaluate(big_f) == checks.Check(status="pass")
         too_small = checks.media(min_size=len(big_png) + 100).evaluate(big_f)
-        assert too_small.passed is False and too_small.rules == ["empty_file"]
+        assert too_small.status == "fail" and too_small.rules == ["empty_file"]
 
     # Zero-frame WAV header -> corrupt_audio (never passes silently).
     zero_wav_buf = io.BytesIO()
@@ -1797,7 +1814,7 @@ def test_media_non_seekable_streaming_zero_wav_and_io_errors(
         wf.writeframes(b"")
     zero_wav = _file(tmp_path, "empty_frames.wav", zero_wav_buf.getvalue())
     wav_res = checks.media().evaluate(zero_wav)
-    assert wav_res.passed is False and wav_res.rules == ["corrupt_audio"]
+    assert wav_res.status == "fail" and wav_res.rules == ["corrupt_audio"]
 
     # Storage I/O errors during mid-stream decode, tell(), and seekable() isolate.
     big_jsonl = (b'{"key": "value"}\n') * 60
@@ -1809,7 +1826,7 @@ def test_media_non_seekable_streaming_zero_wav_and_io_errors(
             lambda *_a, **_kw: _Stream(big_jsonl, seekable=False, fail_read_after=2),
         )
         mid_err = checks.media(mode="decode").evaluate(jsonl_f)
-        assert mid_err.passed is None and mid_err.error == "read_error: OSError"
+        assert mid_err.status == "error" and mid_err.error == "read_error: OSError"
 
     wav_bytes = _wav_bytes()
     wav_f = _file(tmp_path, "ok_err.wav", wav_bytes)
@@ -1820,7 +1837,7 @@ def test_media_non_seekable_streaming_zero_wav_and_io_errors(
             lambda *_a, **_kw: _Stream(wav_bytes, seekable=True, fail_on="tell"),
         )
         tell_err = checks.media().evaluate(wav_f)
-        assert tell_err.passed is None and tell_err.error == "read_error: OSError"
+        assert tell_err.status == "error" and tell_err.error == "read_error: OSError"
 
     with monkeypatch.context() as mp:
         mp.setattr(
@@ -1828,7 +1845,7 @@ def test_media_non_seekable_streaming_zero_wav_and_io_errors(
             "open",
             lambda *_a, **_kw: _Stream(big_png, seekable=False, fail_on="seekable"),
         )
-        assert checks.media().evaluate(big_f) == checks.Check(passed=True)
+        assert checks.media().evaluate(big_f) == checks.Check(status="pass")
 
 
 def test_media_audio_missing_deps_and_base_exception_cleanup(
@@ -1845,9 +1862,9 @@ def test_media_audio_missing_deps_and_base_exception_cleanup(
         mp.setattr(chk_val, "_try_import_av", lambda: None)
         mp.setattr(chk_val, "_try_import_soundfile", lambda: None)
         m4a_res = checks.media().evaluate(m4a_f)
-        assert m4a_res.passed is None and m4a_res.error == "missing_dependency: av"
+        assert m4a_res.status == "error" and m4a_res.error == "missing_dependency: av"
         wav_bad = checks.media().evaluate(bad_wav)
-        assert wav_bad.passed is False and wav_bad.rules == ["corrupt_audio"]
+        assert wav_bad.status == "fail" and wav_bad.rules == ["corrupt_audio"]
 
     # BaseException (e.g. KeyboardInterrupt) closes the file handle and propagates.
     closed_flag = False

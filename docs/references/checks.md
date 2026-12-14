@@ -9,7 +9,7 @@ first, filter millions of saved rows at database speed, and save LLM calls
 for rows that actually need judgment in [`datachain.evals`](evals.md) or
 [`datachain.llm`](llm.md).
 
-Pass any check to `.map()` to get a `Check` column (`passed`, `rules`,
+Pass any check to `.map()` to get a `Check` column (`status`, `rules`,
 `details`, `error`).
 
 ```python
@@ -22,15 +22,16 @@ checked = (
     .map(leak=checks.secrets("text"))
     .save("checked")
 )
-# [Check(passed=True, rules=[], details=[], error=None),
-#  Check(passed=False, rules=["openai"], details=["openai@offset 6"], error=None)]
+# [Check(status="pass", rules=[], details=[], error=None),
+#  Check(status="fail", rules=["openai"], details=["openai@offset 6"], error=None)]
 
 # Filter by status or matched rule at database speed, then grade clean rows:
 openai_leaks = checked.filter(func.array.contains("leak.rules", "openai"))
-failed = checked.filter(C("leak.passed") == False)
-errors = checked.filter(C("leak.error").isnot(None))
+failed = checked.filter(C("leak.status") == "fail")
+errors = checked.filter(C("leak.status") == "error")
+flagged_or_error = checked.filter(C("leak.status") != "pass")
 scored = (
-    checked.filter(C("leak.passed"))
+    checked.filter(C("leak.status") == "pass")
     .settings(llm="openai/gpt-4o-mini")
     .map(grade=evals.judge("text", "Is the reply helpful?"))
 )

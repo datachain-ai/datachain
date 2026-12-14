@@ -83,7 +83,7 @@ def test_exports_and_builtin_models(test_session):
         assert ModelStore.get(name) is not None
 
     score = Score(value=1.0, status="ok", reason="clean run")
-    chk = Check(passed=False, rules=["openai"], details=["openai@offset 7"])
+    chk = Check(status="fail", rules=["openai"], details=["openai@offset 7"])
     row = next(
         iter(
             dc.read_values(score=[score], chk=[chk], session=test_session).to_list(
@@ -95,27 +95,31 @@ def test_exports_and_builtin_models(test_session):
 
 
 def test_check_state_validation_and_roundtrip(test_session):
-    clean = Check(passed=True)
-    failed = Check(passed=False, rules=["openai"], details=["openai@offset 0"])
+    clean = Check(status="pass")
+    assert Check() == clean
+    failed = Check(status="fail", rules=["openai"], details=["openai@offset 0"])
     partial = Check(
-        passed=False,
+        status="fail",
         rules=["openai"],
         details=["openai@offset 0"],
         error="read_error: OSError",
     )
-    errored = Check(passed=None, error="missing_input: No text to scan")
+    errored = Check(status="error", error="missing_input: No text to scan")
 
-    with pytest.raises(ValidationError):
-        Check()  # type: ignore[call-arg]
     for bad_kwargs in (
-        {"passed": True, "rules": ["r"]},
-        {"passed": True, "details": ["d"]},
-        {"passed": True, "error": "err"},
-        {"passed": False},
-        {"passed": False, "details": ["d"]},
-        {"passed": None},
-        {"passed": None, "rules": ["r"], "error": "err"},
-        {"passed": None, "details": ["d"], "error": "err"},
+        {"status": "unknown"},
+        {"status": "pass", "rules": ["r"]},
+        {"status": "pass", "details": ["d"]},
+        {"status": "pass", "error": "err"},
+        {"status": "pass", "error": ""},
+        {"status": "fail"},
+        {"status": "fail", "details": ["d"]},
+        {"status": "fail", "rules": ["r"], "error": "   "},
+        {"status": "error"},
+        {"status": "error", "error": ""},
+        {"status": "error", "error": "   "},
+        {"status": "error", "rules": ["r"], "error": "err"},
+        {"status": "error", "details": ["d"], "error": "err"},
     ):
         with pytest.raises(ValidationError):
             Check(**bad_kwargs)  # type: ignore[arg-type]
@@ -124,19 +128,64 @@ def test_check_state_validation_and_roundtrip(test_session):
         c=[clean, failed, partial, errored], session=test_session
     ).to_values("c") == [clean, failed, partial, errored]
 
-    assert dc.read_values(c=[clean, None], session=test_session).to_values("c") == [
-        clean,
-        None,
+    assert list(SignalSchema({"chk": Check}).to_udf_spec()) == [
+        "chk__status",
+        "chk__rules",
+        "chk__details",
+        "chk__error",
     ]
+    chk_spec = SignalSchema({"chk": Check | None}).to_udf_spec()
+    assert getattr(chk_spec["chk__status"], "dc_nullable", False) is True
+    assert getattr(chk_spec["chk__error"], "dc_nullable", False) is True
+
+    assert dc.read_values(
+        c=[clean, None], output={"c": Check | None}, session=test_session
+    ).to_values("c") == [clean, None]
+
+    # Verify explicit 3-state SQL filtering (pass, fail, error, != pass).
+    checked = dc.read_values(
+        k=[1, 2, 3, 4],
+        chk=[clean, failed, partial, errored],
+        session=test_session,
+    ).save("check_status_filter")
+    reloaded_chk = dc.read_dataset("check_status_filter", session=test_session)
+    for ds in (checked, reloaded_chk):
+        assert ds.filter(dc.C("chk.status") == "pass").to_values("k") == [1]
+        assert sorted(ds.filter(dc.C("chk.status") == "fail").to_values("k")) == [2, 3]
+        assert ds.filter(dc.C("chk.status") == "error").to_values("k") == [4]
+        assert sorted(ds.filter(dc.C("chk.status") != "pass").to_values("k")) == [
+            2,
+            3,
+            4,
+        ]
 
     left = dc.read_values(k=[1, 2], session=test_session)
     right = dc.read_values(k=[1], chk=[clean], session=test_session)
-    left.merge(right, on="k", inner=False).save("check_left_merge")
+    derived = (
+        left.merge(right, on="k", inner=False)
+        .mutate(
+            status=dc.C("chk.status"),
+            hi=dc.func.greatest("chk.status", "chk.status"),
+            picked=dc.func.case(
+                (dc.C("chk.status") == "pass", dc.C("chk.status")),
+                else_=dc.C("chk.status"),
+            ),
+        )
+        .save("check_left_merge")
+    )
     reloaded = dc.read_dataset("check_left_merge", session=test_session)
     assert sorted(reloaded.to_list("k", "chk"), key=lambda r: r[0]) == [
         (1, clean),
         (2, None),
     ]
+    assert sorted(
+        reloaded.to_list("k", "status", "hi", "picked"), key=lambda r: r[0]
+    ) == [(1, "pass", "pass", "pass"), (2, None, None, None)]
+    assert derived.order_by("k").to_values("status") == ["pass", None]
+    assert set(reloaded.select("chk.status").to_values("chk.status")) == {
+        "pass",
+        None,
+    }
     assert reloaded.select_except("chk.error").count() == 2
 
 
@@ -388,8 +437,9 @@ def test_judge_type_override_and_fail_fast_fatal_errors(fake_llm, test_session):
     assert any(p["type"] == "image_url" for p in parts)
     assert parts[-1] == {"type": "text", "text": "</input>"}
 
-    # Fatal HTTP 401/403/404 errors fail fast instead of recording Score error.
-    for status in (401, 403, 404):
+    # Fatal HTTP 400-404 errors fail fast instead of recording Score error,
+    # while ContextWindowExceededError stays isolated per row.
+    for status in (400, 401, 403, 404):
         fake_llm.fatal_status = status
         with pytest.raises(RuntimeError, match=f"http {status}"):
             _run_judge(test_session, ["hi"], prompt="ok?", llm="openai/gpt-4o-mini")
@@ -403,14 +453,29 @@ def test_judge_type_override_and_fail_fast_fatal_errors(fake_llm, test_session):
         assert res.status == "error" and str(status) in res.reason
     fake_llm.fatal_status = None
 
-    # Named auth/permission/not-found exception classes also fail fast.
-    for cls_name in ("AuthenticationError", "PermissionDeniedError", "NotFoundError"):
+    # Named auth/permission/not-found/bad-request classes fail fast, whereas
+    # ContextWindowExceededError stays a row-level error.
+    for cls_name in (
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "NotFoundError",
+        "BadRequestError",
+    ):
         exc_cls = type(cls_name, (Exception,), {})
         fake_llm.completion = lambda *_a, _c=exc_cls, **_kw: (_ for _ in ()).throw(
             _c("fatal")
         )  # type: ignore[method-assign]
         with pytest.raises(exc_cls, match="fatal"):
             _run_judge(test_session, ["hi"], prompt="ok?", llm="openai/gpt-4o-mini")
+
+    ctx_exc_cls = type("ContextWindowExceededError", (Exception,), {"status_code": 400})
+    fake_llm.completion = lambda *_a, _c=ctx_exc_cls, **_kw: (_ for _ in ()).throw(
+        _c("too long")
+    )  # type: ignore[method-assign]
+    ctx_err = _run_judge(test_session, ["hi"], prompt="ok?", llm="openai/gpt-4o-mini")[
+        0
+    ]
+    assert ctx_err.status == "error" and "too long" in ctx_err.reason
 
     # Invalid llm_params callable return value propagates TypeError.
     fn = evals.judge("text", "ok?").bind(
@@ -692,7 +757,7 @@ def test_checks_adapter_pickle_immutability_and_validation():
 
     fn_sec = sec.bind(BindContext(Settings(), None))
     assert fn_sec.__name__ == "checks_secrets"
-    assert fn_sec("sk-" + "x" * 20).passed is False
+    assert fn_sec("sk-" + "x" * 20).status == "fail"
 
     for bad_col in ("", None):
         for factory in (checks.secrets, checks.canary):
@@ -881,8 +946,8 @@ def test_signal_schema_model_name_collision_and_repeated_builtins(
     assert row == (
         Score(value=1.0, status="ok", reason="ok"),
         Score(value=1.0, status="ok", reason="ok"),
-        Check(passed=True),
-        Check(passed=True),
+        Check(status="pass"),
+        Check(status="pass"),
     )
 
 

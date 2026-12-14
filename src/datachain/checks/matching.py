@@ -471,15 +471,15 @@ def _scan_patterns_require(
         read_error = f"read_error: {exc.exc_type}"
 
     if read_error is not None:
-        return Check(passed=None, error=read_error)
+        return Check(status="error", error=read_error)
     if remaining:
         missing = sorted(remaining)
         return Check(
-            passed=False,
+            status="fail",
             rules=missing,
             details=_cap_details([f"{r}: missing" for r in missing]),
         )
-    return Check(passed=True)
+    return Check(status="pass")
 
 
 def _scan_patterns(
@@ -490,7 +490,7 @@ def _scan_patterns(
     allow: tuple[str, ...],
 ) -> Check:
     if value is None:
-        return Check(passed=None, error="missing_input: No text to scan")
+        return Check(status="error", error="missing_input: No text to scan")
     allowed = {_normalize_newlines(a) for a in allow}
     compiled_pats = [
         (name, _get_compiled_pattern(pat, flags)) for name, pat, flags in patterns
@@ -525,7 +525,8 @@ def patterns(
         allow: Exact matched strings or capture-group values to ignore.
 
     Returns:
-        A `Check` column with `passed`, `rules`, `details`, and `error`.
+        A `Check` column with `status` (`"pass"`, `"fail"`, or `"error"`),
+        `rules`, `details`, and `error`.
 
     Example:
         ```py
@@ -720,7 +721,7 @@ def _scan_pii(
     patterns: tuple[tuple[str, str, int], ...] = (),
 ) -> Check:
     if value is None:
-        return Check(passed=None, error="missing_input: No text to scan")
+        return Check(status="error", error="missing_input: No text to scan")
     allowed = {_normalize_newlines(a) for a in allow}
     allowed_iban = allowed | {a.replace(" ", "") for a in allowed}
     chunks = _iter_chunks(value, overlap_chars=_overlap_for(allow, 64))
@@ -757,12 +758,13 @@ def pii(
         allow: Exact matched strings (or custom capture-group values) to ignore.
 
     Returns:
-        A `Check` column with `passed`, `rules`, `details`, and `error`.
+        A `Check` column with `status` (`"pass"`, `"fail"`, or `"error"`),
+        `rules`, `details`, and `error`.
 
     Example:
         ```py
         checked = chain.map(pii=checks.pii("text"))
-        clean = checked.filter(C("pii.passed"))
+        clean = checked.filter(C("pii.status") == "pass")
         ```
     """
     if rules == "default":

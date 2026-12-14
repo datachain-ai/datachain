@@ -992,14 +992,14 @@ def _collect_check(
             total=len(spans),
         )
         return Check(
-            passed=False,
+            status="fail",
             rules=rules,
             details=details,
             error=read_error,
         )
     if read_error is not None:
-        return Check(passed=None, error=read_error)
-    return Check(passed=True)
+        return Check(status="error", error=read_error)
+    return Check(status="pass")
 
 
 def _scan_secrets(
@@ -1010,7 +1010,7 @@ def _scan_secrets(
     patterns: tuple[tuple[str, str, int], ...] = (),
 ) -> Check:
     if value is None:
-        return Check(passed=None, error="missing_input: No text to scan")
+        return Check(status="error", error="missing_input: No text to scan")
     allowed = {_normalize_newlines(a) for a in allow}
     chunks = _iter_chunks(value, overlap_chars=_overlap_for(allow, 64))
     rule_pats = [(rule, _RULES[rule]) for rule in rules]
@@ -1065,7 +1065,8 @@ def secrets(
         allow: Exact matched strings or credential values to ignore.
 
     Returns:
-        A `Check` column with `passed`, `rules`, `details`, and `error`.
+        A `Check` column with `status` (`"pass"`, `"fail"`, or `"error"`),
+        `rules`, `details`, and `error`.
 
     Example:
         ```py
@@ -1076,7 +1077,7 @@ def secrets(
                 allow=["sk-test..."],
             )
         )
-        clean = checked.filter(C("leak.passed"))
+        clean = checked.filter(C("leak.status") == "pass")
         ```
     """
     if rules == "default":
@@ -1148,19 +1149,19 @@ def _scan_canary(
     from_metadata: bool,
 ) -> Check:
     if value is None:
-        return Check(passed=None, error="missing_input: No text to scan")
+        return Check(status="error", error="missing_input: No text to scan")
     extracted: tuple[str, ...] = ()
     if from_metadata:
         try:
             value, extracted = _extract_canary_metadata(value)
         except (TypeError, ValueError):
             return Check(
-                passed=None, error="invalid_canaries: Expected non-empty strings"
+                status="error", error="invalid_canaries: Expected non-empty strings"
             )
     meta_markers = tuple(dict.fromkeys(extracted))
     if not include_defaults and not strings and not meta_markers:
         return Check(
-            passed=None, error="missing_canaries: No canaries in input metadata"
+            status="error", error="missing_canaries: No canaries in input metadata"
         )
     tagged_patterns: list[tuple[str, re.Pattern[str]]] = []
     overlap_markers: list[str] = []
@@ -1207,7 +1208,8 @@ def canary(
             left untouched.
 
     Returns:
-        A `Check` column with `passed`, `rules`, `details`, and `error`.
+        A `Check` column with `status` (`"pass"`, `"fail"`, or `"error"`),
+        `rules`, `details`, and `error`.
 
     Example:
         ```py
