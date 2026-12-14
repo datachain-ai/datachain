@@ -496,3 +496,122 @@ def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
     )
     batch = next(iter(torch.utils.data.DataLoader(ds_mix, batch_size=6)))
     assert batch["reward"].tolist() == list(range(6))
+
+
+def test_columns_extension_array_casting_and_metadata():
+    from datachain.lib.lerobot_dataset import _columns
+
+    class _Array2DType(pa.ExtensionType):
+        def __init__(self):
+            super().__init__(pa.list_(pa.list_(pa.float32())), "test.array2d")
+
+        def __arrow_ext_serialize__(self):
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls()
+
+    storage = pa.array(
+        [[[1.0, 2.0], [3.0, 4.0]]], type=pa.list_(pa.list_(pa.float32()))
+    )
+    ext = pa.ExtensionArray.from_storage(_Array2DType(), storage)
+    cols = _columns(
+        pa.table({"mat": ext, "flag": pa.array([0])}),
+        {
+            "mat": {"dtype": "float32", "shape": [2, 2]},
+            "flag": {"dtype": "bool", "shape": [1]},
+        },
+    )
+    assert cols["mat"].shape == (1, 2, 2)
+    assert cols["flag"].dtype == np.bool_ and cols["flag"].tolist() == [False]
+
+    with pytest.raises(ValueError, match="Expected boolean"):
+        _columns(pa.table({"f": [2]}), {"f": {"dtype": "bool", "shape": [1]}})
+    with pytest.raises(ValueError, match="without nulls"):
+        _columns(
+            pa.table({"f": pa.array([1.0, None], pa.float32())}),
+            {"f": {"dtype": "float32", "shape": [1]}},
+        )
+    with pytest.raises(ValueError, match="Overflow"):
+        _columns(
+            pa.table({"f": pa.array([1e40], pa.float64())}),
+            {"f": {"dtype": "float32", "shape": [1]}},
+        )
+    with pytest.raises(ValueError, match="Null or ragged"):
+        _columns(
+            pa.table({"f": pa.array([[1.0], [1.0, 2.0]], pa.list_(pa.float32()))}),
+            {"f": {"dtype": "float32", "shape": [2]}},
+        )
+    with pytest.raises(ValueError, match="Unexpected shape"):
+        _columns(
+            pa.table({"f": pa.array([[1.0, 2.0]], pa.list_(pa.float32()))}),
+            {"f": {"dtype": "float32", "shape": [3]}},
+        )
+    with pytest.raises(ValueError, match="Invalid metadata column"):
+        _columns(pa.table({"timestamp": ["0.0", "0.1"]}), {})
+
+
+def test_error_paths_and_video_fragment_guards(tmp_path, test_session):
+    with pytest.raises(ValueError, match="LeRobot episode columns"):
+        dc.read_values(x=[1], session=test_session).to_lerobot()
+
+    left = _campaign(tmp_path / "a")
+    right = _campaign(tmp_path / "b")
+    info_path = right / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["action"]["shape"] = [3]
+    info_path.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="Incompatible features"):
+        dc.read_lerobot([left, right], session=test_session).to_lerobot()
+
+    chain = dc.read_lerobot(left, session=test_session)
+    with pytest.raises(ValueError, match="tolerance_s"):
+        chain.to_lerobot(tolerance_s=-1.0)
+    with pytest.raises(ValueError, match="must be finite"):
+        chain.to_lerobot(delta_timestamps={"action": [float("nan")]})
+
+    # Unknown task_index in frame parquet raises ValueError.
+    s0 = left / DATA.format(chunk_index=0, file_index=0)
+    t0 = pq.read_table(s0)
+    pq.write_table(
+        t0.set_column(
+            t0.schema.get_field_index("task_index"), "task_index", pa.array([99, 99])
+        ),
+        s0,
+    )
+    ds_ti = (
+        dc.read_lerobot(left, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match="Unknown task_index"):
+        _ = ds_ti[0]
+
+    # Video fragment start/end boundary guards.
+    vroot = _campaign(tmp_path / "v", cameras=[TOP])
+    _write_video(vroot / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0), 4)
+    ep_path = vroot / "meta/episodes/chunk-000/file-000.parquet"
+    rows = pq.read_table(ep_path).to_pylist()
+    rows[0][f"videos/{TOP}/from_timestamp"] = 0.20005
+    rows[0][f"videos/{TOP}/to_timestamp"] = 0.4
+    pq.write_table(pa.Table.from_pylist(rows), ep_path)
+    ds_start = (
+        dc.read_lerobot(vroot, session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match="outside fragment"):
+        _ = ds_start[0]
+
+    # Timestamp >= frag.end fails upfront before decoding.
+    rows[0][f"videos/{TOP}/from_timestamp"] = 0.0
+    rows[0][f"videos/{TOP}/to_timestamp"] = 0.05
+    pq.write_table(pa.Table.from_pylist(rows), ep_path)
+    ds_end = (
+        dc.read_lerobot(vroot, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match="outside video fragment"):
+        _ = ds_end[1]
