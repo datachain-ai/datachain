@@ -902,7 +902,9 @@ scored = (
 errors = scored.filter(dc.C("grade.status") == "error")
 
 # Compare arms on both checks and judge verdicts (group, mean, delta, p_adj, n_error, ...):
-leak_summary = dc.evals.compare(scored, by="arm", metric="leak", baseline="v1", on="task")
+leak_summary = dc.evals.compare(
+    scored, by="arm", metric="leak", baseline="v1", on="task"
+)
 summary = dc.evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
 regs = (
     dc.evals.diff(
