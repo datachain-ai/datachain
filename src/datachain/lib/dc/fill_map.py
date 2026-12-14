@@ -5,6 +5,9 @@ from collections.abc import Callable, Mapping
 from types import UnionType
 from typing import TYPE_CHECKING, Any, TypeVar, Union, cast, get_args, get_origin
 
+from sqlalchemy.sql.elements import BindParameter, ColumnElement, Over
+from sqlalchemy.sql.visitors import iterate
+
 from datachain.func.conditional import (
     _coalesce_literal,
     _is_missing_float,
@@ -150,7 +153,7 @@ def _bind_context(
     shared: dict[str, Any] | None = None,
 ) -> BindContext:
     supported = inspect.signature(BindContext).parameters
-    extra = {
+    extra: dict[str, Any] = {
         k: v
         for k, v in (
             ("output_name", output_name),
@@ -160,6 +163,27 @@ def _bind_context(
         if k in supported
     }
     return BindContext(settings=settings, target=target, **extra)
+
+
+def _contains_window(node: Any) -> bool:
+    if isinstance(node, Func):
+        return (
+            node.is_window
+            or node.window is not None
+            or any(
+                _contains_window(child)
+                for child in (*node.cols, *node.args, *node.kwargs.values())
+            )
+        )
+    if isinstance(node, ColumnElement):
+        return any(
+            isinstance(el, Over)
+            or (isinstance(el, BindParameter) and _contains_window(el.value))
+            for el in iterate(node)
+        )
+    if isinstance(node, (tuple, list)):
+        return any(_contains_window(item) for item in node)
+    return False
 
 
 def _is_companion_spec(
@@ -261,6 +285,17 @@ def fill_map_chain(
         raise DataChainParamsError("fill_map() requires at least one named signal")
     if where is not None and not isinstance(where, (ColumnExpr, Func)):
         raise DataChainParamsError("fill_map() 'where' must be a ColumnExpr or Func")
+    if (
+        where is not None
+        and chain.delta
+        and not chain.delta_unsafe
+        and _contains_window(where)
+    ):
+        raise NotImplementedError(
+            "Cannot use window expressions in fill_map(where=...) with delta"
+            " datasets - may cause inconsistency. Set delta_unsafe=True on"
+            " every participating delta source to allow this operation."
+        )
     for name in signal_map:
         if name == "sys" or name.startswith(("sys.", "sys__")):
             raise DataChainParamsError(

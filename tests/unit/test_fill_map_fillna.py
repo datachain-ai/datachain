@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Any, List, Union  # noqa: UP035
 
 import pytest
+import sqlalchemy as sa
 from pydantic import BaseModel
 
 import datachain as dc
@@ -546,6 +547,59 @@ def test_fill_map_protects_delta_keys(test_session):
     )
     with pytest.raises(DataChainParamsError, match="can't change delta key"):
         ds_key.fill_map(where=C("id") > 0, id=lambda id: id + 100)
+
+
+def test_fill_map_delta_rejects_window_where(test_session):
+    dc.read_values(
+        id=[1, 2, 3],
+        grp=["a", "a", "b"],
+        val=["x", "y", "z"],
+        session=test_session,
+    ).save("delta_win_src")
+
+    win = func.window(partition_by="grp", order_by="id")
+    window_exprs = [
+        func.row_number().over(win) == 1,
+        func.and_(C("id") > 0, func.row_number().over(win) == 1),
+        func.ifelse(func.row_number().over(win) == 1, True, False),
+        C("id") == func.row_number().over(win),
+        sa.func.row_number().over(partition_by=C("grp"), order_by=C("id")) == 1,
+    ]
+
+    safe_delta = dc.read_dataset(
+        "delta_win_src", delta=True, delta_on="id", session=test_session
+    )
+    for where_expr in window_exprs:
+        with pytest.raises(NotImplementedError, match="delta_unsafe=True"):
+            safe_delta.fill_map(where=where_expr, tag=lambda val: f"new:{val}")
+
+    # Non-window where still works on safe delta.
+    ok_delta = safe_delta.fill_map(
+        where=func.and_(C("id") > 1, C("grp") == "a"),
+        tag=lambda val: f"new:{val}",
+    )
+    assert sorted(ok_delta.to_list("id", "tag")) == [
+        (1, None),
+        (2, "new:y"),
+        (3, None),
+    ]
+
+    # delta_unsafe=True and non-delta chains allow window where expressions.
+    for delta_kwargs in (
+        {"delta": True, "delta_on": "id", "delta_unsafe": True},
+        {},
+    ):
+        res = dc.read_dataset(
+            "delta_win_src", session=test_session, **delta_kwargs
+        ).fill_map(
+            where=func.row_number().over(win) == 1,
+            tag=lambda val: f"first:{val}",
+        )
+        assert sorted(res.to_list("id", "tag")) == [
+            (1, "first:x"),
+            (2, None),
+            (3, "first:z"),
+        ]
 
 
 def test_fill_map_hash_distinguishes_swapped_outputs(test_session):
