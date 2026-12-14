@@ -428,6 +428,10 @@ def round_robin_batched(
     batch_size * batch_count items round-robin across up to batch_count batches
     in runs of run_size consecutive items.
     """
+    if run_size >= batch_size:
+        yield from batched(iterable, batch_size)
+        return
+
     for window in batched(iterable, batch_size * batch_count):
         runs = list(batched(window, run_size))
         n_batches = min(batch_count, len(runs))

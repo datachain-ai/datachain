@@ -135,6 +135,20 @@ def test_round_robin_batched(items, batch_size, batch_count, run_size, expected)
     )
 
 
+def test_round_robin_batched_reads_one_batch_at_a_time_when_runs_fill_batches():
+    consumed = []
+
+    def items():
+        for i in range(100):
+            consumed.append(i)
+            yield i
+
+    batches = round_robin_batched(items(), 5, 4, 5)
+
+    assert next(batches) == (0, 1, 2, 3, 4)
+    assert len(consumed) < 10
+
+
 @pytest.mark.parametrize(
     "batching,rows_total,read_granule_size,min_task_size,expected",
     [
