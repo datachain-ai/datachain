@@ -127,22 +127,26 @@ def test_sample_seeded_determinism(test_session):
 
     # seed=None must be non-deterministic across calls in every mode
     # (and unaffected by random.seed).
-    for kw in (
-        {"n": 30},
-        {"n": 30, "prob_col": "p"},
-        {"frac": 0.5},
-        {"frac": 0.5, "prob_col": "p"},
-        {"n": 15, "by": "grp"},
-        {"n": 15, "by": "grp", "prob_col": "p"},
-        {"n": 30, "strata": "s"},
-        {"n": {"a": 15, "b": 15}, "strata": "s"},
-        {"frac": {"a": 0.5, "b": 0.5}, "strata": "s", "prob_col": "p"},
-    ):
-        draws = set()
-        for _ in range(3):
-            random.seed(0)
-            draws.add(tuple(sorted(chain.sample(**kw).to_values("id"))))
-        assert len(draws) > 1, f"Expected non-deterministic draws for {kw}"
+    rng_state = random.getstate()
+    try:
+        for kw in (
+            {"n": 30},
+            {"n": 30, "prob_col": "p"},
+            {"frac": 0.5},
+            {"frac": 0.5, "prob_col": "p"},
+            {"n": 15, "by": "grp"},
+            {"n": 15, "by": "grp", "prob_col": "p"},
+            {"n": 30, "strata": "s"},
+            {"n": {"a": 15, "b": 15}, "strata": "s"},
+            {"frac": {"a": 0.5, "b": 0.5}, "strata": "s", "prob_col": "p"},
+        ):
+            draws = set()
+            for _ in range(3):
+                random.seed(0)
+                draws.add(tuple(sorted(chain.sample(**kw).to_values("id"))))
+            assert len(draws) > 1, f"Expected non-deterministic draws for {kw}"
+    finally:
+        random.setstate(rng_state)
 
 
 def test_sample_nested_superset_property(test_session):
