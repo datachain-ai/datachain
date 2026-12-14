@@ -24,11 +24,10 @@ class _JsonExtract(Func):
             return
         col_type = infer_col_type(signals_schema, col)
         inner, _ = unwrap_optional(col_type)
-        if inner not in (str, dict, list) and get_origin(inner) not in (dict, list):
+        if inner not in (str, dict) and get_origin(inner) is not dict:
             type_name = getattr(inner, "__name__", str(inner))
             raise DataChainParamsError(
-                "json_extract() requires a JSON string or collection column, "
-                f"got {type_name}"
+                f"json_extract() requires a JSON string or dict column, got {type_name}"
             )
 
 

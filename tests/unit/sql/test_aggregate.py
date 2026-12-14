@@ -208,9 +208,13 @@ def test_sqlite_welford_and_arg_extremum_units():
     s_ro.count, s_ro.m2 = 2, -1e-16
     assert s_ro.finalize() == 0.0
     assert _agg(SqliteStddevSamp, (1.5e308,), (-1.5e308,)) == inf
-    # Large ints and tiny subnormal-adjacent floats preserve precision.
+    # Large ints, order-independent large floats, and tiny floats preserve precision.
     assert _agg(SqliteStddevPop, (2**60,), (2**60 + 1,)) == pytest.approx(0.5)
+    assert _agg(SqliteStddevPop, (1e16,), (1e16 + 2,)) == pytest.approx(1.0)
+    assert _agg(SqliteStddevPop, (1e16 + 2,), (1e16,)) == pytest.approx(1.0)
     assert _agg(SqliteStddevPop, (-1e-200,), (1e-200,)) == pytest.approx(1e-200)
+    assert _agg(SqliteStddevPop, (0.0,), (1e-200,)) == pytest.approx(5e-201)
+    assert _agg(SqliteStddevPop, (1e-200,), (0.0,)) == pytest.approx(5e-201)
 
 
 def test_clickhouse_over_array_empty_frame_dict_default_and_sa20_tuple_frames():

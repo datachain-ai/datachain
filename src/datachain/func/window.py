@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 WindowColT = str | ColumnExpr
 FrameBoundT = int | None
 FrameBoundsT = tuple[FrameBoundT, FrameBoundT]
+_MAX_INT64 = (1 << 63) - 1
 
 
 def normalize_window_cols(cols: Any) -> list[Any] | None:
@@ -50,6 +51,8 @@ def _validate_window_cols(name: str, cols: Any) -> list[WindowColT]:
             raise DataChainParamsError(
                 f"Invalid {name} element {item!r}: expected str or ColumnExpr"
             )
+        if contains_window(item):
+            raise DataChainParamsError(f"Window {name} cannot contain window functions")
     return items
 
 
@@ -69,6 +72,10 @@ def _validate_frame_bounds(name: str, bounds: Any) -> FrameBoundsT:
         ):
             raise DataChainParamsError(
                 f"Invalid {name} frame bound {bound!r}: expected int or None"
+            )
+        if bound is not None and abs(bound) > _MAX_INT64:
+            raise DataChainParamsError(
+                f"Invalid {name} frame bound {bound!r}: exceeds 64-bit integer range"
             )
     if start is not None and end is not None and start > end:
         raise DataChainParamsError(

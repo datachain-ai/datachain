@@ -1897,6 +1897,8 @@ class DataChain:
             partition_by = []
         elif isinstance(partition_by, (str, Func, ColumnExpr)):
             partition_by = [partition_by]
+        else:
+            partition_by = list(partition_by)
 
         validate_window_placement("group_by", *partition_by, *kwargs.values())
 

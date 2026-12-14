@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, get_args, get_origin
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
 from sqlalchemy import Float as sa_Float
 from sqlalchemy import Integer
@@ -8,8 +9,9 @@ from sqlalchemy import cast as sa_cast
 from sqlalchemy import distinct as sa_distinct
 from sqlalchemy import func as sa_func
 from sqlalchemy import literal as sa_literal
-from sqlalchemy.sql.elements import BindParameter, ColumnElement
+from sqlalchemy.sql.elements import BindParameter, ColumnElement, Null
 from sqlalchemy.sql.sqltypes import NullType as sa_NullType
+from sqlalchemy.sql.visitors import iterate
 
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.utils import DataChainParamsError
@@ -597,30 +599,38 @@ def first(col: AggColT) -> Func:
     return Func("first", inner=sa_func.first_value, cols=[col], is_window=True)
 
 
+_MAX_INT64 = (1 << 63) - 1
+
+
+def _datetime_literal_expr(value: datetime, *, sql_type: Any) -> ColumnElement[Any]:
+    utc_val = (
+        value.astimezone(UTC).replace(tzinfo=None)
+        if value.tzinfo is not None
+        else value
+    )
+    iso_str = utc_val.isoformat(" ", timespec="microseconds")
+    target = sql_type if sql_type is not None else DCDateTime()
+    return sa_cast(sa_literal(iso_str, type_=DCString()), target)
+
+
 def _lag_lead_default_expr(value: Any, *, sql_type: Any) -> ColumnElement[Any]:
     """Convert a lag/lead default literal or expression into a typed SQL expression."""
-    raw_val = value.value if isinstance(value, BindParameter) else value
-    if isinstance(raw_val, datetime):
-        utc_val = (
-            raw_val.astimezone(UTC).replace(tzinfo=None)
-            if raw_val.tzinfo is not None
-            else raw_val
-        )
-        iso_str = utc_val.isoformat(" ", timespec="microseconds")
-        target = sql_type if sql_type is not None else DCDateTime()
-        return sa_cast(sa_literal(iso_str, type_=DCString()), target)
-    if (
-        isinstance(sql_type, DCFloat)
-        and isinstance(raw_val, int)
-        and not isinstance(raw_val, bool)
-    ):
-        return sa_literal(float(raw_val), type_=sql_type)
     if isinstance(value, ColumnElement):
+        if isinstance(value, BindParameter) and isinstance(value.value, datetime):
+            return _datetime_literal_expr(value.value, sql_type=sql_type)
         if isinstance(sql_type, DCFloat) and not isinstance(
             getattr(value, "type", None), (DCFloat, sa_Float)
         ):
             return sa_cast(value, sql_type)
         return value
+    if isinstance(value, datetime):
+        return _datetime_literal_expr(value, sql_type=sql_type)
+    if (
+        isinstance(sql_type, DCFloat)
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+    ):
+        return sa_literal(float(value), type_=sql_type)
     return sa_literal(value, type_=sql_type)
 
 
@@ -632,6 +642,8 @@ def _is_compatible_literal(value: Any, expected_type: Any) -> bool:
     if value is None:
         return is_opt
     origin = get_origin(inner)
+    if origin in (Union, UnionType):
+        return any(_is_compatible_literal(value, arm) for arm in get_args(inner))
     if origin is list:
         elem_type = get_args(inner)[0] if get_args(inner) else Any
         return isinstance(value, list) and all(
@@ -646,6 +658,13 @@ def _is_compatible_literal(value: Any, expected_type: Any) -> bool:
         )
     return type(value) is inner or (
         inner is float and isinstance(value, int) and not isinstance(value, bool)
+    )
+
+
+def _expr_contains_null(expr: ColumnElement[Any]) -> bool:
+    return any(
+        isinstance(el, Null) or (isinstance(el, BindParameter) and el.value is None)
+        for el in iterate(expr)
     )
 
 
@@ -667,9 +686,15 @@ class _LagLeadFunc(Func):
         offset: int = 1,
         default: Any = None,
     ) -> None:
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < 0
+            or offset > _MAX_INT64
+        ):
             raise DataChainParamsError(
-                f"{name}() offset must be a non-negative integer, got {offset!r}"
+                f"{name}() offset must be a non-negative integer within 64-bit range, "
+                f"got {offset!r}"
             )
         args: list[Any] = [offset] if default is None else [offset, default]
         super().__init__(
@@ -735,14 +760,15 @@ class _LagLeadFunc(Func):
         inner, _ = unwrap_optional(col_type)
         if inner not in NULLABLE_SCALARS:
             return False
-        if default is None:
-            return self._offset > 0 or super().is_nullable_result(
-                signals_schema, col_type
+        if self._offset == 0:
+            return super().is_nullable_result(signals_schema, col_type)
+        if (
+            default is None
+            or (isinstance(default, ColumnElement) and _expr_contains_null(default))
+            or (
+                isinstance(default, (ColumnElement, Func))
+                and _source_is_nullable(default, signals_schema)
             )
-        if isinstance(default, BindParameter) and default.value is None:
-            return True
-        if isinstance(default, (ColumnElement, Func)) and _source_is_nullable(
-            default, signals_schema
         ):
             return True
         return super().is_nullable_result(signals_schema, col_type)

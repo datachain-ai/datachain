@@ -493,3 +493,46 @@ def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
         (None, [[0]]),
         (10, [[1]]),
     ]
+    # Iterator partition_by in group_by must not be consumed by window validation.
+    assert sorted(
+        dc.read_values(g=["a", "b"], v=[1, 2], session=test_session)
+        .group_by(partition_by=iter(["g"]), n=func.count())
+        .to_list("g", "n")
+    ) == [("a", 1), ("b", 1)]
+    # Window functions in window keys, 64-bit bounds/offsets, offset=0 nullability,
+    # union collection defaults, and named bindparam defaults.
+    with pytest.raises(DataChainParamsError, match="cannot contain window functions"):
+        func.window(order_by=sa.func.row_number().over())
+    with pytest.raises(DataChainParamsError, match="64-bit"):
+        func.lag("v", 2**63)
+    with pytest.raises(DataChainParamsError, match="64-bit"):
+        func.window(order_by="ts", rows=(-(2**63), 0))
+    schema_extra = SignalSchema(
+        {
+            "g": str,
+            "ts": int,
+            "v": int,
+            "vf": float,
+            "u": list[int | str],
+        }
+    )
+    assert (
+        func.lag("v", 0, sa.cast(sa.null(), sa.Integer))
+        .over(w)
+        .is_nullable_result(schema_extra)
+        is False
+    )
+    assert (
+        func.lag("v", 1, sa.cast(sa.null(), sa.Integer))
+        .over(w)
+        .is_nullable_result(schema_extra)
+        is True
+    )
+    assert func.lag("u", 1, ["hi", 4]).over(w).get_column(schema_extra) is not None
+    compiled_bp = (
+        func.lag("vf", 1, sa.bindparam("boundary", value=1))
+        .over(w)
+        .get_column(schema_extra)
+        .compile(dialect=sqlite.dialect(paramstyle="named"))
+    )
+    assert ":boundary" in str(compiled_bp) and compiled_bp.params["boundary"] == 1

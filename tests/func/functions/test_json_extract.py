@@ -8,7 +8,7 @@ import datachain as dc
 from datachain import func
 from datachain.lib.utils import DataChainParamsError
 from datachain.sql.functions.json import json_extract, parse_path
-from tests.utils import clickhouse_dialect, skip_if_not_sqlite
+from tests.utils import clickhouse_dialect
 
 
 def test_paths(test_session):
@@ -317,16 +317,18 @@ def test_json_extract_sqlite_custom_aggregate_and_zero_arg_volatile(
     surr_rows = sa.union_all(
         sa.select(sa.literal('{"s": "\\ud800"}').label("doc")),
         sa.select(sa.literal('{"s": "ok", "s": "second"}').label("doc")),
+        sa.select(sa.literal(f'{{"big": {"9" * 4301}, "s": "yes"}}').label("doc")),
     ).subquery()
     surr_q = sa.select(json_extract(surr_rows.c.doc, parse_path("s"), str)).select_from(
         surr_rows
     )
-    assert list(sqlite_db.execute(surr_q)) == [(None,), ("ok",)]
+    assert list(sqlite_db.execute(surr_q)) == [(None,), ("ok",), ("yes",)]
 
-    with pytest.raises(DataChainParamsError, match="requires a JSON string"):
-        dc.read_values(n=[1, 2], session=test_session).mutate(
-            x=func.json_extract("n", "a")
-        )
+    for bad_col, vals in (("n", [1, 2]), ("xs", [[1], [2]])):
+        with pytest.raises(DataChainParamsError, match="requires a JSON string"):
+            dc.read_values(**{bad_col: vals}, session=test_session).mutate(
+                x=func.json_extract(bad_col, "a")
+            )
 
 
 def test_json_extract_over_aggregates_in_group_by(test_session):
@@ -451,34 +453,3 @@ def test_clickhouse_sql_compilation():
         sa.select(json_extract(sa.column("doc"), parse_path("v"), dict)).compile(
             dialect=d
         )
-
-
-# SQLite collect() returns a JSON array string; ClickHouse returns native Array(String).
-@skip_if_not_sqlite
-def test_sqlite_json_extract_over_collect_in_group_by(test_session, sqlite_db):
-    ds = dc.read_values(
-        g=["g1", "g1", "g2", "g2", "g2", "g3"],
-        doc=[f'{{"a":{i}}}' for i in range(10, 70, 10)],
-        session=test_session,
-    )
-    ce = func.json_extract(func.collect("doc"), "$[1]").get_column(
-        ds.signals_schema, label="x"
-    )
-    assert "FROM (SELECT json_group_array" not in str(
-        sa.select(sa.column("g"), ce)
-        .group_by(sa.column("g"))
-        .compile(dialect=sqlite_db.dialect)
-    )
-    grouped = ds.group_by(
-        x=func.json_extract(func.collect("doc"), "$[1]"),
-        lx=func.json_extract(func.collect(func.literal('{"a":1}')), "$[1]"),
-        nx=func.json_extract(
-            func.json_extract(func.collect("doc"), "$[1]"), "a", result_type=int
-        ),
-        partition_by="g",
-    ).order_by("g")
-    assert grouped.to_list("g", "x", "lx", "nx") == [
-        ("g1", '{"a":20}', '{"a":1}', 20),
-        ("g2", '{"a":40}', '{"a":1}', 40),
-        ("g3", None, None, None),
-    ]

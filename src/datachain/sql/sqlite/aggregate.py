@@ -86,7 +86,7 @@ class _SqliteStddev:
         self.count = 0
         self.mean = self.m2 = 0.0
         self.scale = 1.0
-        self.int_shift: int | None = None
+        self.shift: int | float | None = None
         self.has_non_finite = False
 
     def _rescale(self, new_scale: float) -> None:
@@ -95,30 +95,46 @@ class _SqliteStddev:
         self.m2 *= ratio * ratio
         self.scale = new_scale
 
+    def _drop_shift(self) -> None:
+        if self.shift is not None:
+            self.mean += float(self.shift) / self.scale
+            self.shift = None
+
+    def _shifted_value(self, value: Any, fval: float, is_int: bool) -> float:
+        if abs(fval) > _STDDEV_BIG_THRESHOLD:
+            if self.scale != _STDDEV_BIG_SCALE:
+                self._rescale(_STDDEV_BIG_SCALE)
+            self._drop_shift()
+            return fval
+        if self.count == 0:
+            self.shift = value if is_int else fval
+        if self.shift is not None:
+            x = (
+                float(value - self.shift)
+                if is_int and isinstance(self.shift, int)
+                else fval - float(self.shift)
+            )
+            if math.isfinite(x):
+                return x
+            self._rescale(_STDDEV_BIG_SCALE)
+            self._drop_shift()
+        return fval
+
     def step(self, value: Any) -> None:
         if value is None or self.has_non_finite:
             return
-        if isinstance(value, int) and not isinstance(value, bool):
-            if self.count == 0:
-                self.int_shift = value
-            if self.int_shift is not None:
-                x = float(value - self.int_shift)
-            else:
-                x = float(value)
-        else:
-            if self.int_shift is not None:
-                # Re-center accumulated mean back to absolute origin on float input.
-                self.mean += self.int_shift / self.scale
-                self.int_shift = None
-            x = float(value)
-        if not math.isfinite(x):
+        is_int = isinstance(value, int) and not isinstance(value, bool)
+        fval = float(value)
+        if not math.isfinite(fval):
             self.has_non_finite = True
             return
+        x = self._shifted_value(value, fval, is_int)
         ax = abs(x)
-        if self.scale != _STDDEV_BIG_SCALE and ax > _STDDEV_BIG_THRESHOLD:
-            self._rescale(_STDDEV_BIG_SCALE)
-        elif (
-            self.scale == 1.0 and self.count == 0 and 0.0 < ax < _STDDEV_SMALL_THRESHOLD
+        if (
+            self.scale == 1.0
+            and self.mean == 0.0
+            and self.m2 == 0.0
+            and 0.0 < ax < _STDDEV_SMALL_THRESHOLD
         ):
             self.scale = _STDDEV_SMALL_SCALE
         elif self.scale == _STDDEV_SMALL_SCALE and ax >= _STDDEV_SMALL_THRESHOLD:
@@ -173,6 +189,36 @@ def _valid_utf8_str(val: Any) -> str | None:
     return val
 
 
+class _OversizedJsonInt:
+    """Placeholder for JSON integers wider than int64 to avoid int_max_str_digits."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+
+
+def _parse_json_int(s: str) -> int | _OversizedJsonInt:
+    # Signed int64 fits in at most 20 characters (19 digits + optional '-').
+    return _OversizedJsonInt(s) if len(s) > 20 else int(s)
+
+
+def _coerce_json_float(cur: Any) -> float | None:
+    if isinstance(cur, _OversizedJsonInt):
+        try:
+            val = float(cur.raw)
+        except ValueError:
+            return None
+        return val if math.isfinite(val) else None
+    if isinstance(cur, bool) or not isinstance(cur, (int, float)):
+        return None
+    try:
+        val = float(cur)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
+
 def _coerce_json_scalar(cur: Any, kind: str) -> Any:
     if kind == "str":
         return _valid_utf8_str(cur)
@@ -186,12 +232,8 @@ def _coerce_json_scalar(cur: Any, kind: str) -> Any:
             and _MIN_INT64 <= cur <= _MAX_INT64
             else None
         )
-    if kind == "float" and not isinstance(cur, bool) and isinstance(cur, (int, float)):
-        try:
-            val = float(cur)
-        except OverflowError:
-            return None
-        return val if math.isfinite(val) else None
+    if kind == "float":
+        return _coerce_json_float(cur)
     return None
 
 
@@ -203,6 +245,7 @@ def sqlite_json_extract(doc: Any, path: str, kind: str) -> Any:
         cur = json.loads(
             doc,
             parse_constant=_reject_json_constant,
+            parse_int=_parse_json_int,
             object_pairs_hook=_first_key_dict,
         )
     except (ValueError, RecursionError):
