@@ -182,7 +182,48 @@ def test_delta_widens_nested_datamodel_same_base_name_in_same_process(
         assert v2_rows[2][1].cam_wrist.video.path == "wrist_3.mp4"
 
 
-def test_union_symmetric_and_deeply_nested_widening(test_session, fresh_model_store):
+def test_union_opposite_side_and_deeply_nested_widening(
+    test_session, fresh_model_store
+):
+    cams_v1 = _m("DeepCams", cam_top=(VideoFragment, ...))
+    ep_v1 = _m("DeepEpisode", cams=(cams_v1, ...))
+    cams_v2 = _m(
+        "DeepCams",
+        cam_top=(VideoFragment | None, None),
+        cam_wrist=(VideoFragment | None, None),
+    )
+    ep_v2 = _m("DeepEpisode", cams=(cams_v2, ...))
+
+    chain_a = dc.read_values(
+        id=[1],
+        left_note=["from_left"],
+        ep=[ep_v1(cams=cams_v1(cam_top=_video_frag("dtop_1.mp4")))],
+        output={"id": int, "left_note": str | None, "ep": ep_v1},
+        session=test_session,
+    )
+    chain_b = dc.read_values(
+        id=[2],
+        right_note=["from_right"],
+        ep=[ep_v2(cams=cams_v2(cam_top=None, cam_wrist=_video_frag("w_2.mp4")))],
+        output={"id": int, "right_note": str | None, "ep": ep_v2},
+        session=test_session,
+    )
+
+    ds_name = _uid("widen_sym_deep")
+    unioned = chain_a.union(chain_b)
+    assert unioned.schema["ep"] is ep_v2
+    unioned.save(ds_name)
+
+    loaded = dc.read_dataset(ds_name, session=test_session).order_by("id")
+    (_, ln0, rn0, e0), (_, ln1, rn1, e1) = loaded.to_list(
+        "id", "left_note", "right_note", "ep"
+    )
+    assert (ln0, rn0) == ("from_left", None)
+    assert (ln1, rn1) == (None, "from_right")
+    assert (e0.cams.cam_top.video.path, e0.cams.cam_wrist) == ("dtop_1.mp4", None)
+    assert (e1.cams.cam_top, e1.cams.cam_wrist.video.path) == (None, "w_2.mp4")
+
+    # Divergent nested models (neither side is a superset) fail cleanly.
     videos_a = _m(
         "SymVideos",
         cam_top=(VideoFragment | None, None),
@@ -193,50 +234,10 @@ def test_union_symmetric_and_deeply_nested_widening(test_session, fresh_model_st
         cam_top=(VideoFragment | None, None),
         cam_right=(VideoFragment | None, None),
     )
-    registered_before = ModelStore.get("SymVideos", 1)
-    assert registered_before is videos_b
-
-    cams_v1 = _m("DeepCams", cam_top=(VideoFragment, ...))
-    ep_v1 = _m("DeepEpisode", cams=(cams_v1, ...))
-    cams_v2 = _m(
-        "DeepCams",
-        cam_top=(VideoFragment | None, None),
-        cam_wrist=(VideoFragment | None, None),
-    )
-    ep_v2 = _m("DeepEpisode", cams=(cams_v2, ...))
-
-    va = videos_a(cam_top=_video_frag("top_1.mp4"), cam_left=_video_frag("left_1.mp4"))
-    vb = videos_b(
-        cam_top=_video_frag("top_2.mp4"), cam_right=_video_frag("right_2.mp4")
-    )
-    chain_a = dc.read_values(
-        id=[1],
-        videos=[va],
-        ep=[ep_v1(cams=cams_v1(cam_top=_video_frag("dtop_1.mp4")))],
-        output={"id": int, "videos": videos_a, "ep": ep_v1},
-        session=test_session,
-    )
-    chain_b = dc.read_values(
-        id=[2],
-        videos=[vb],
-        ep=[ep_v2(cams=cams_v2(cam_top=None, cam_wrist=_video_frag("w_2.mp4")))],
-        output={"id": int, "videos": videos_b, "ep": ep_v2},
-        session=test_session,
-    )
-
-    ds_name = _uid("widen_sym_deep")
-    chain_a.union(chain_b).save(ds_name)
-    assert ModelStore.get("SymVideos", 1) is registered_before
-
-    loaded = dc.read_dataset(ds_name, session=test_session).order_by("id")
-    assert set(loaded.schema["videos"].model_fields) == (
-        set(videos_a.model_fields) | {"cam_right"}
-    )
-    (_, v0, e0), (_, v1, e1) = loaded.to_list("id", "videos", "ep")
-    assert (v0.cam_left.video.path, v0.cam_right) == ("left_1.mp4", None)
-    assert (v1.cam_left, v1.cam_right.video.path) == (None, "right_2.mp4")
-    assert (e0.cams.cam_top.video.path, e0.cams.cam_wrist) == ("dtop_1.mp4", None)
-    assert (e1.cams.cam_top, e1.cams.cam_wrist.video.path) == (None, "w_2.mp4")
+    with pytest.raises(UnionSchemaMismatchError, match=r"videos\.cam_left"):
+        _row(test_session, 1, "videos", videos_a(), videos_a).union(
+            _row(test_session, 2, "videos", videos_b(), videos_b)
+        )
 
 
 def test_nested_type_tag_stays_null_when_optional_parent_is_absent(
@@ -287,29 +288,27 @@ def test_union_compatible_containers_and_reconstructed_list_models(
     ]
 
 
-def test_synthetic_widened_model_preserves_required_fields_and_hidden_fields(
+def test_widened_superset_model_preserves_required_and_hidden_fields(
     test_session, fresh_model_store
 ):
-    m_left = _m("ReqHidden", s=(str, ...), a=(int | None, None))
-    m_left._hidden_fields = ["s"]
-    m_right = _m("ReqHidden", s=(str, ...), b=(int | None, None))
-    m_right._hidden_fields = []
-
-    c1 = _row(test_session, 1, "m", m_left(s="x", a=1), m_left)
-    c2 = _row(test_session, 2, "m", m_right(s="y", b=2), m_right)
-    unioned = c1.union(c2)
-    widened_cls = unioned.schema["m"]
-    assert widened_cls.model_fields["s"].is_required()
-    assert not widened_cls.model_fields["a"].is_required()
-    assert not widened_cls.model_fields["b"].is_required()
-    assert "s" in getattr(widened_cls, "_hidden_fields", [])
-    assert "m.s" not in unioned.signals_schema.user_signals(include_hidden=False)
-
+    m_narrow = _m("ReqHidden", s=(str, ...), a=(int | None, None))
+    m_narrow._hidden_fields = ["s"]
     m_sup = _m("ReqHiddenSup", s=(str, ...), a=(int | None, None), b=(int | None, None))
-    m_sup._hidden_fields = []
-    unioned_sup = c1.union(_row(test_session, 3, "m", m_sup(s="z", a=3, b=4), m_sup))
+    m_sup._hidden_fields = ["s"]
+    m_unhidden = _m(
+        "ReqUnhiddenSup", s=(str, ...), a=(int | None, None), b=(int | None, None)
+    )
+    m_unhidden._hidden_fields = []
+
+    c1 = _row(test_session, 1, "m", m_narrow(s="x", a=1), m_narrow)
+    unioned_sup = c1.union(_row(test_session, 2, "m", m_sup(s="z", a=3, b=4), m_sup))
+    assert unioned_sup.schema["m"] is m_sup
+    assert unioned_sup.schema["m"].model_fields["s"].is_required()
     assert "s" in getattr(unioned_sup.schema["m"], "_hidden_fields", [])
     assert "m.s" not in unioned_sup.signals_schema.user_signals(include_hidden=False)
+
+    with pytest.raises(UnionSchemaMismatchError):
+        c1.union(_row(test_session, 3, "m", m_unhidden(s="w", a=5, b=6), m_unhidden))
 
 
 @pytest.mark.parametrize(
@@ -476,52 +475,43 @@ def test_union_validates_literal_fields_and_containers(test_session, fresh_model
         c1.union(_row(test_session, 4, "m", lit_int(kind=1), lit_int))
 
 
-def test_union_widened_model_avoids_same_schema_and_sibling_collisions(
+def test_union_rejects_cross_column_serialized_name_conflicts(
     test_session, fresh_model_store
 ):
-    leaf_a = _m("ColLeaf", a=(int | None, None))
-    leaf_b = _m("ColLeafB", b=(int | None, None))
-    leaf_c = _m("ColLeafC", c=(int | None, None))
-    o1_a = _m("OuterOne", leaf=(leaf_a, ...))
-    o1_b = _m("OuterOne", leaf=(leaf_b, ...))
-    o2_a = _m("OuterTwo", leaf=(leaf_a, ...))
-    o2_c = _m("OuterTwo", leaf=(leaf_c, ...))
-
-    left = dc.read_values(
+    obj_v1 = _m("CrossOne", x=(int, ...))
+    obj_v2 = _m("CrossOne", x=(int, ...), note=(str | None, None))
+    c_l1 = dc.read_values(
         id=[1],
-        m=[leaf_a(a=5)],
-        keep=[leaf_a(a=9)],
-        o1=[o1_a(leaf=leaf_a(a=1))],
-        o2=[o2_a(leaf=leaf_a(a=2))],
-        output={"id": int, "m": leaf_a, "keep": leaf_a, "o1": o1_a, "o2": o2_a},
+        a=[obj_v1(x=9)],
+        b=[obj_v1(x=1)],
+        output={"id": int, "a": obj_v1 | None, "b": obj_v1},
         session=test_session,
     )
-    right = dc.read_values(
+    c_r1 = dc.read_values(
         id=[2],
-        m=[leaf_b(b=6)],
-        keep=[leaf_a(a=10)],
-        o1=[o1_b(leaf=leaf_b(b=3))],
-        o2=[o2_c(leaf=leaf_c(c=4))],
-        output={"id": int, "m": leaf_b, "keep": leaf_a, "o1": o1_b, "o2": o2_c},
+        b=[obj_v2(x=2, note="hi")],
+        output={"id": int, "b": obj_v2},
         session=test_session,
     )
+    with pytest.raises(UnionSchemaMismatchError, match="CrossOne@v1"):
+        c_l1.union(c_r1)
 
-    ds_name = _uid("widen_no_collision")
-    left.union(right).save(ds_name)
-    ModelStore.store = {}
-    cols = (
-        "id",
-        "m.a",
-        "m.b",
-        "keep.a",
-        "o1.leaf.a",
-        "o1.leaf.b",
-        "o2.leaf.a",
-        "o2.leaf.c",
+    twin_a = _m("TwinOne", a=(int, ...))
+    twin_b = _m("TwinOne", b=(str, ...))
+    c_ta = dc.read_values(
+        id=[1],
+        leftonly=[twin_a(a=1)],
+        output={"id": int, "leftonly": twin_a | None},
+        session=test_session,
     )
-    assert dc.read_dataset(ds_name, session=test_session).order_by("id").to_list(
-        *cols
-    ) == [(1, 5, None, 9, 1, None, 2, None), (2, None, 6, 10, None, 3, None, 4)]
+    c_tb = dc.read_values(
+        id=[2],
+        rightonly=[twin_b(b="z")],
+        output={"id": int, "rightonly": twin_b | None},
+        session=test_session,
+    )
+    with pytest.raises(UnionSchemaMismatchError, match="TwinOne@v1"):
+        c_ta.union(c_tb)
 
 
 @pytest.mark.parametrize("builtin_cls", [File, VideoFile])
@@ -699,10 +689,8 @@ def test_deserialize_preserves_user_class_across_legacy_type_formats(
 def test_union_widened_file_subclasses_preserve_file_base(
     test_session, tmp_path, fresh_model_store
 ):
-    FileA = _m("FileA", _base=File, a=(str | None, None))  # noqa: N806
-    FileB = _m("FileB", _base=File, b=(str | None, None))  # noqa: N806
-    ImgA = _m("ImgA", _base=ImageFile, tag_a=(str | None, None))  # noqa: N806
-    ImgB = _m("ImgB", _base=ImageFile, tag_b=(str | None, None))  # noqa: N806
+    FileWide = _m("FileWide", _base=File, a=(str | None, None))  # noqa: N806
+    ImgWide = _m("ImgWide", _base=ImageFile, tag_a=(str | None, None))  # noqa: N806
 
     (tmp_path / "one.txt").write_text("hello")
     (tmp_path / "two.txt").write_text("world")
@@ -710,22 +698,22 @@ def test_union_widened_file_subclasses_preserve_file_base(
 
     left = dc.read_values(
         id=[1],
-        f=[FileA(source=src, path="one.txt", a="alpha")],
-        img=[ImgA(source=src, path="one.txt", tag_a="x")],
-        output={"id": int, "f": FileA, "img": ImgA},
+        f=[File(source=src, path="one.txt")],
+        img=[ImageFile(source=src, path="one.txt")],
+        output={"id": int, "f": File, "img": ImageFile},
         session=test_session,
     )
     right = dc.read_values(
         id=[2],
-        f=[FileB(source=src, path="two.txt", b="beta")],
-        img=[ImgB(source=src, path="two.txt", tag_b="y")],
-        output={"id": int, "f": FileB, "img": ImgB},
+        f=[FileWide(source=src, path="two.txt", a="beta")],
+        img=[ImgWide(source=src, path="two.txt", tag_a="y")],
+        output={"id": int, "f": FileWide, "img": ImgWide},
         session=test_session,
     )
 
     unioned = left.union(right)
-    assert issubclass(unioned.schema["f"], File)
-    assert issubclass(unioned.schema["img"], ImageFile)
+    assert unioned.schema["f"] is FileWide
+    assert unioned.schema["img"] is ImgWide
     assert unioned.schema["f"]._inherits_added_field("md5")
     assert unioned.schema["f"]._inherits_added_field("is_deleted")
     assert set(unioned.signals_schema.get_signals(File)) == {"f", "img"}
@@ -737,11 +725,10 @@ def test_union_widened_file_subclasses_preserve_file_base(
     assert issubclass(loaded.schema["f"], File)
     assert issubclass(loaded.schema["img"], ImageFile)
     assert [
-        (i, f.read(), f.a, f.b, img.tag_a, img.tag_b)
-        for i, f, img in loaded.to_list("id", "f", "img")
+        (i, f.read(), f.a, img.tag_a) for i, f, img in loaded.to_list("id", "f", "img")
     ] == [
-        (1, b"hello", "alpha", None, "x", None),
-        (2, b"world", None, "beta", None, "y"),
+        (1, b"hello", None, None),
+        (2, b"world", "beta", "y"),
     ]
 
 
@@ -896,51 +883,25 @@ def test_aliases_and_cache_refill(fresh_model_store):
 
 
 def test_union_regression_edge_cases(test_session, fresh_model_store):
-    # 1. Cross-column name conflict in union output still saves cleanly.
-    obj_v1 = _m("CrossObj", x=(int, ...))
-    keep_m = _m("CrossKeep", x=(int, ...))
-    obj_v2 = _m("CrossObj", x=(int, ...), note=(str | None, None))
-    left_cc = dc.read_values(
-        id=[1],
-        keep=[obj_v1(x=1)],
-        evolve=[obj_v1(x=1)],
-        output={"id": int, "keep": obj_v1, "evolve": obj_v1},
-        session=test_session,
-    )
-    right_cc = dc.read_values(
-        id=[2],
-        keep=[keep_m(x=2)],
-        evolve=[obj_v2(x=2, note="hi")],
-        output={"id": int, "keep": keep_m, "evolve": obj_v2},
-        session=test_session,
-    )
-    cc_ds = _uid("cross_col_save")
-    left_cc.union(right_cc).save(cc_ds)
-    assert len(dc.read_dataset(cc_ds, session=test_session).to_list("id")) == 2
-
-    # 2. Collection element additive nullable fields default to None (not required / 7).
+    # 1. Collection element additive nullable fields without default=None are rejected.
     pet_narrow = _m("CollOptPet", x=(int, ...))
     pet_req_opt = _m("CollOptPet", x=(int, ...), age=(int | None, ...))
     pet_def7 = _m("CollOptPet", x=(int, ...), age=(int | None, 7))
     for wide_pet in (pet_req_opt, pet_def7):
-        merged_coll = _row(
-            test_session, 1, "pets", [pet_narrow(x=1)], list[pet_narrow]
-        ).union(_row(test_session, 2, "pets", [wide_pet(x=2, age=5)], list[wide_pet]))
-        rows = merged_coll.order_by("id").to_list("id", "pets")
-        assert [(i, p[0].x, p[0].age) for i, p in rows] == [(1, 1, None), (2, 2, 5)]
+        with pytest.raises(UnionSchemaMismatchError):
+            _row(test_session, 1, "pets", [pet_narrow(x=1)], list[pet_narrow]).union(
+                _row(test_session, 2, "pets", [wide_pet(x=2, age=5)], list[wide_pet])
+            )
 
-    # 3. dict[str, Any] preserves Any instead of narrowing to int.
+    # 2. dict[str, Any] vs dict[str, int] is rejected (no silent narrowing).
     m_any = _m("AnyMap", attrs=(dict[str, Any], ...))
     m_int = _m("AnyMap", attrs=(dict[str, int], ...))
-    merged_any = _row(test_session, 1, "m", m_any(attrs={"k": "old"}), m_any).union(
-        _row(test_session, 2, "m", m_int(attrs={"k": 1}), m_int)
-    )
-    assert [(i, m.attrs) for i, m in merged_any.order_by("id").to_list("id", "m")] == [
-        (1, {"k": "old"}),
-        (2, {"k": 1}),
-    ]
+    with pytest.raises(UnionSchemaMismatchError, match=r"m\.attrs"):
+        _row(test_session, 1, "m", m_any(attrs={"k": "old"}), m_any).union(
+            _row(test_session, 2, "m", m_int(attrs={"k": 1}), m_int)
+        )
 
-    # 4. Optional[A] union Optional[B] rewrites non-null _type_tag and preserves NULL.
+    # 3. Optional[A] union Optional[B] rewrites non-null _type_tag and preserves NULL.
     opt_a = _m("OptTagA", x=(int, ...))
     opt_b = _m("OptTagB", x=(int, ...), note=(str | None, None))
     c_opt_a = dc.read_values(
@@ -962,14 +923,14 @@ def test_union_regression_edge_cases(test_session, fresh_model_store):
         (3, "OptTagB"),
     ]
 
-    # 5. Incompatible File added-field ownership is rejected.
+    # 4. Incompatible File added-field ownership is rejected.
     class OverrideDeletedFile(File):
         is_deleted: bool = False  # type: ignore[assignment]
 
     class InheritedDeletedWideFile(File):
         extra: str | None = None
 
-    with pytest.raises(UnionSchemaMismatchError, match="Incompatible File field"):
+    with pytest.raises(UnionSchemaMismatchError, match=r"f\.extra|f"):
         _row(
             test_session,
             1,
@@ -986,28 +947,11 @@ def test_union_regression_edge_cases(test_session, fresh_model_store):
             )
         )
 
-    # 6. Changed shared defaults yield distinct widened defaults.
-    d_a7 = _m("DefSharedA", k=(int, 7), a=(str | None, None))
-    d_b7 = _m("DefSharedB", k=(int, 7), b=(str | None, None))
-    w7 = (
-        _row(test_session, 1, "m", d_a7(), d_a7)
-        .union(_row(test_session, 2, "m", d_b7(), d_b7))
-        .schema["m"]
-    )
-    d_a42 = _m("DefSharedA", k=(int, 42), a=(str | None, None))
-    d_b42 = _m("DefSharedB", k=(int, 42), b=(str | None, None))
-    w42 = (
-        _row(test_session, 1, "m", d_a42(), d_a42)
-        .union(_row(test_session, 2, "m", d_b42(), d_b42))
-        .schema["m"]
-    )
-    assert w7().k == 7 and w42().k == 42
-
-    # 7. SQLite ASCII case-folding keeps Unicode street/strasse distinct.
+    # 5. SQLite ASCII case-folding keeps Unicode street/strasse distinct.
     u_chain = dc.read_values(straße=[1], strasse=[2], session=test_session)
     assert len(u_chain.union(u_chain).to_list("straße", "strasse")) == 2
 
-    # 8. Legacy File md5 alignment validates sibling drift and additive Optionals.
+    # 6. Legacy File md5 alignment validates sibling drift and additive Optionals.
     w_str = _m("LegWrapStr", f=(File, ...), score=(str, ...))
     w_int = _m("LegWrapInt", f=(File, ...), score=(int, ...))
     w_note = _m("LegWrapNote", f=(File, ...), score=(str, ...), note=(str | None, None))
@@ -1166,109 +1110,21 @@ def test_union_widen_false_enforces_strict_schema_equality(
         full_f.union(partial_f, widen=False)
 
 
-def test_union_widens_versioned_compat_models_v1_and_v2(
+def test_union_widens_versioned_optional_models_v1_and_v2(
     test_session, fresh_model_store
 ):
-    from pydantic import BaseModel, Field
-
-    class McapSliceV1(DataModel):
-        _version: typing.ClassVar[int] = 1
-        _modelstore_base_name: typing.ClassVar[str] = "CompatSlice"
-
-        path: str
-        start: int
-        topics: list[str] = Field(default_factory=list)
-
-    class McapSliceV2(DataModel):
-        _version: typing.ClassVar[int] = 2
-        _modelstore_base_name: typing.ClassVar[str] = "CompatSlice"
-        _compat_versions: typing.ClassVar[tuple[type[DataModel], ...]] = (McapSliceV1,)
-
-        path: str
-        start: int
-        topics: list[str] = Field(default_factory=list)
-        allow_full_scan: bool = False
-        note: str | None = None
-
-    c_v1 = dc.read_values(
-        id=[1],
-        mcap=[McapSliceV1(path="a.mcap", start=10, topics=["/imu"])],
-        opt_mcap=[None],
-        slices=[[McapSliceV1(path="a.mcap", start=10)]],
-        output={
-            "id": int,
-            "mcap": McapSliceV1,
-            "opt_mcap": McapSliceV1 | None,
-            "slices": list[McapSliceV1],
-        },
-        session=test_session,
-    )
-    c_v2 = dc.read_values(
-        id=[2],
-        mcap=[
-            McapSliceV2(
-                path="b.mcap",
-                start=20,
-                topics=["/cam"],
-                allow_full_scan=True,
-                note="full",
-            )
-        ],
-        opt_mcap=[McapSliceV2(path="b_opt.mcap", start=30, allow_full_scan=True)],
-        slices=[[McapSliceV2(path="b.mcap", start=20, allow_full_scan=True)]],
-        output={
-            "id": int,
-            "mcap": McapSliceV2,
-            "opt_mcap": McapSliceV2 | None,
-            "slices": list[McapSliceV2],
-        },
-        session=test_session,
-    )
-
-    with pytest.raises(UnionSchemaMismatchError):
-        c_v1.union(c_v2, widen=False)
-
-    for swap in (False, True):
-        unioned = c_v2.union(c_v1) if swap else c_v1.union(c_v2)
-        assert unioned.schema["mcap"] is McapSliceV2
-        assert unioned.schema["opt_mcap"] == McapSliceV2 | None
-        assert unioned.schema["slices"] == list[McapSliceV2]
-
-        ds_name = _uid(f"compat_slice_{swap}")
-        unioned.save(ds_name)
-        rows = (
-            dc.read_dataset(ds_name, session=test_session)
-            .order_by("id")
-            .to_list("id", "mcap", "opt_mcap", "slices")
-        )
-        assert [(r[0], r[1].allow_full_scan, r[1].note) for r in rows] == [
-            (1, False, None),
-            (2, True, "full"),
-        ]
-        assert rows[0][2] is None
-        assert rows[1][2] is not None and rows[1][2].allow_full_scan is True
-        assert [s.allow_full_scan for s in rows[0][3]] == [False]
-        assert [s.allow_full_scan for s in rows[1][3]] == [True]
-
-    # Plain BaseModel versioned models (Usage@v0 / @v1 vs @v2) promote cleanly too,
-    # including reconstructed synthetic @v1 after clearing ModelStore.
-    class UsageV0(BaseModel):
-        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
-        input_tokens: int = 0
-        output_tokens: int = 0
+    from pydantic import BaseModel
 
     class UsageV1(BaseModel):
         _version: typing.ClassVar[int] = 1
-        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
+        _modelstore_base_name: typing.ClassVar[str] = "OptUsage"
         input_tokens: int = 0
         output_tokens: int = 0
         model: str = ""
 
     class UsageV2(BaseModel):
         _version: typing.ClassVar[int] = 2
-        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
-        _compat_versions: typing.ClassVar[tuple[type[BaseModel], ...]] = (UsageV1,)
-
+        _modelstore_base_name: typing.ClassVar[str] = "OptUsage"
         input_tokens: int = 0
         output_tokens: int = 0
         model: str = ""
@@ -1300,66 +1156,43 @@ def test_union_widens_versioned_compat_models_v1_and_v2(
         ),
         UsageV2,
     )
-    u0_chain = _row(
-        test_session, 0, "usage", UsageV0(input_tokens=3, output_tokens=2), UsageV0
-    )
 
-    merged_u = u1_loaded.union(u2_chain).union(u0_chain).order_by("id")
-    assert merged_u.schema["usage"] is UsageV2
-    assert [
-        (i, u.input_tokens, u.model, u.cache_read_tokens, u.cost_usd)
-        for i, u in merged_u.to_list("id", "usage")
-    ] == [
-        (0, 3, "", None, None),
-        (1, 10, "gpt-4o", None, None),
-        (2, 20, "claude", 4, 0.01),
-    ]
+    with pytest.raises(UnionSchemaMismatchError):
+        u1_loaded.union(u2_chain, widen=False)
 
-    # Negative guards: required fields, incompatible types, or unrelated models fail.
-    class UsageV2Req(BaseModel):
+    for swap in (False, True):
+        merged = (
+            u2_chain.union(u1_loaded) if swap else u1_loaded.union(u2_chain)
+        ).order_by("id")
+        assert merged.schema["usage"] is UsageV2
+        assert [
+            (i, u.input_tokens, u.model, u.cache_read_tokens, u.cost_usd)
+            for i, u in merged.to_list("id", "usage")
+        ] == [
+            (1, 10, "gpt-4o", None, None),
+            (2, 20, "claude", 4, 0.01),
+        ]
+
+    # Non-Optional new fields (even with defaults) are rejected cleanly.
+    class UsageV2NonOpt(BaseModel):
         _version: typing.ClassVar[int] = 2
-        _modelstore_base_name: typing.ClassVar[str] = "CompatUsage"
-        _compat_versions: typing.ClassVar[tuple[type[BaseModel], ...]] = (UsageV1,)
+        _modelstore_base_name: typing.ClassVar[str] = "OptUsage"
         input_tokens: int = 0
         output_tokens: int = 0
         model: str = ""
-        required_new: int
+        flag: bool = False
 
-    with pytest.raises(UnionSchemaMismatchError, match=r"usage\.required_new"):
-        u1_loaded.union(
-            _row(
-                test_session,
-                3,
-                "usage",
-                UsageV2Req(required_new=1),
-                UsageV2Req,
-            )
-        )
-
-    class UnrelatedOther(DataModel):
-        path: str
-        start: int
-        topics: list[str] = Field(default_factory=list)
-        allow_full_scan: bool = False
-
-    with pytest.raises(UnionSchemaMismatchError, match=r"mcap\.allow_full_scan"):
-        c_v1.select("id", "mcap").union(
-            _row(
-                test_session,
-                4,
-                "mcap",
-                UnrelatedOther(path="c.mcap", start=1),
-                UnrelatedOther,
-            )
-        )
+    with pytest.raises(UnionSchemaMismatchError, match=r"usage\.flag"):
+        u1_loaded.union(_row(test_session, 3, "usage", UsageV2NonOpt(), UsageV2NonOpt))
 
 
-def test_p0_p1_delta_save_reconstructed_req_and_nullable_columns(
+def test_delta_save_nullable_arrays_modelstore_and_legacy_empty_tag(
     test_session, fresh_model_store
 ):
+    import sqlalchemy as sa
     from pydantic import BaseModel
 
-    # 1. Delta save persists widened result_ds schema (not narrower input schema).
+    # 1. Delta save persists widened result_ds schema (keeps dropped Optional note).
     src, res = _uid("delta_wide_src"), _uid("delta_wide_res")
     dc.read_values(id=[1], session=test_session).save(src)
     dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
@@ -1416,34 +1249,7 @@ def test_p0_p1_delta_save_reconstructed_req_and_nullable_columns(
             dc.read_dataset(ds_g2, session=test_session)
         )
 
-    # 3. Guarded compat defaults and list[int] U list[int | None] keep dc_nullable=True.
-    class GuardV1(DataModel):
-        _version: typing.ClassVar[int] = 1
-        _modelstore_base_name: typing.ClassVar[str] = "GuardNull"
-        x: int
-
-    class GuardV2(DataModel):
-        _version: typing.ClassVar[int] = 2
-        _modelstore_base_name: typing.ClassVar[str] = "GuardNull"
-        x: int
-        flag: bool = False
-
-    c_gv1 = dc.read_values(
-        id=[1, 2],
-        opt=[GuardV1(x=1), None],
-        output={"id": int, "opt": GuardV1 | None},
-        session=test_session,
-    )
-    c_gv2 = dc.read_values(
-        id=[3],
-        opt=[GuardV2(x=3, flag=True)],
-        output={"id": int, "opt": GuardV2 | None},
-        session=test_session,
-    )
-    for merged_g in (c_gv1.union(c_gv2), c_gv2.union(c_gv1)):
-        cols_by_name = {c.name: c for c in merged_g._query.apply_steps().columns}
-        assert cols_by_name["opt__flag"].type.dc_nullable is True
-
+    # 3. list[int] U list[int | None] preserves dc_nullable=True in both orders.
     c_lint = dc.read_values(xs=[[1, 2]], output={"xs": list[int]}, session=test_session)
     c_lopt = dc.read_values(
         xs=[[None, 3]], output={"xs": list[int | None]}, session=test_session
@@ -1452,21 +1258,7 @@ def test_p0_p1_delta_save_reconstructed_req_and_nullable_columns(
         cols_by_name = {c.name: c for c in merged_l._query.apply_steps().columns}
         assert cols_by_name["xs"].type.item_type.dc_nullable is True
 
-    # 4. Re-running union() after cold-reloading its saved widened model succeeds.
-    ma = _m("ReloadWideA", x=(int, ...), a=(str | None, None))
-    mb = _m("ReloadWideB", x=(int, ...), b=(str | None, None))
-    ds_rw = _uid("reload_wide")
-    _row(test_session, 1, "m", ma(x=1, a="a"), ma).union(
-        _row(test_session, 2, "m", mb(x=2, b="b"), mb)
-    ).save(ds_rw)
-    ModelStore.store = {}
-    dc.read_dataset(ds_rw, session=test_session)
-    re_merged = _row(test_session, 3, "m", ma(x=3), ma).union(
-        _row(test_session, 4, "m", mb(x=4), mb)
-    )
-    assert [r[0] for r in re_merged.order_by("id").to_list("id")] == [3, 4]
-
-    # 5. User-defined _modelstore_base_name replaces synthetic stub, and plain
+    # 4. User-defined _modelstore_base_name replaces synthetic stub, and plain
     # BaseModel wrapping an older DataModel does not clobber live DataModel.
     class UserVerV2(DataModel):
         _version: typing.ClassVar[int] = 2
@@ -1490,134 +1282,7 @@ def test_p0_p1_delta_save_reconstructed_req_and_nullable_columns(
     SignalSchema({"o": OuterPlain}).serialize()
     assert ModelStore.get("WrapChild", 1) is inner_v2
 
-
-def test_p1_conflicts_codecs_legacy_empty_tag_and_collection_cold_reload(
-    test_session, fresh_model_store
-):
-    from types import SimpleNamespace
-
-    from datachain.lib.dc.schema_widening import _UnionSchemaWidener
-    from datachain.sql.types import JSON, Binary, DateTime
-
-    # 1. Cross-column / one-sided Optional / T-vs-Optional model conflicts save cleanly.
-    obj_v1 = _m("CrossOne", x=(int, ...))
-    obj_v2 = _m("CrossOne", x=(int, ...), note=(str | None, None))
-    c_l1 = dc.read_values(
-        id=[1],
-        a=[obj_v1(x=9)],
-        b=[obj_v1(x=1)],
-        output={"id": int, "a": obj_v1 | None, "b": obj_v1},
-        session=test_session,
-    )
-    c_r1 = dc.read_values(
-        id=[2],
-        b=[obj_v2(x=2, note="hi")],
-        output={"id": int, "b": obj_v2},
-        session=test_session,
-    )
-    ds_c1 = _uid("cross_one_sided")
-    c_l1.union(c_r1).save(ds_c1)
-    assert len(dc.read_dataset(ds_c1, session=test_session).to_list("id")) == 2
-
-    twin_a = _m("TwinOne", a=(int, ...))
-    twin_b = _m("TwinOne", b=(str, ...))
-    c_ta = dc.read_values(
-        id=[1],
-        leftonly=[twin_a(a=1)],
-        output={"id": int, "leftonly": twin_a | None},
-        session=test_session,
-    )
-    c_tb = dc.read_values(
-        id=[2],
-        rightonly=[twin_b(b="z")],
-        output={"id": int, "rightonly": twin_b | None},
-        session=test_session,
-    )
-    ds_tw = _uid("cross_twins")
-    c_ta.union(c_tb).save(ds_tw)
-    tw_rows = (
-        dc.read_dataset(ds_tw, session=test_session)
-        .order_by("id")
-        .to_list("id", "leftonly", "rightonly")
-    )
-    assert (tw_rows[0][1].a, tw_rows[0][2]) == (1, None)
-    assert (tw_rows[1][1], tw_rows[1][2].b) == (None, "z")
-
-    # 2. Array(JSON) default (tuple[int, float]) round-trips on SQLite + CH encoding.
-    class TupV1(DataModel):
-        _version: typing.ClassVar[int] = 1
-        _modelstore_base_name: typing.ClassVar[str] = "TupCompat"
-        x: int
-
-    class TupV2(DataModel):
-        _version: typing.ClassVar[int] = 2
-        _modelstore_base_name: typing.ClassVar[str] = "TupCompat"
-        x: int
-        pair: tuple[int, float] = (1, 2.5)
-
-    ds_tup = _uid("tup_compat")
-    _row(test_session, 1, "m", TupV1(x=1), TupV1).union(
-        _row(test_session, 2, "m", TupV2(x=2, pair=(3, 4.5)), TupV2)
-    ).save(ds_tup)
-    assert [
-        (i, m.pair)
-        for i, m in dc.read_dataset(ds_tup, session=test_session)
-        .order_by("id")
-        .to_list("id", "m")
-    ] == [(1, (1, 2.5)), (2, (3, 4.5))]
-
-    ch_w = _UnionSchemaWidener(SimpleNamespace(name="clickhouse"))
-    assert ch_w._default_literal_expr({"a": 3}, JSON()).value == '{"a":3}'
-    assert ch_w._default_literal_expr([{"x": 3}], Array(JSON())).value == ['{"x":3}']
-    bin_sql = str(ch_w._default_literal_expr(b"\xff\x00", Binary()))
-    assert "unhex" in bin_sql.lower()
-    dt_expr = ch_w._default_literal_expr(
-        datetime(2025, 1, 2, 3, 4, 5, 987654, tzinfo=UTC), DateTime()
-    )
-    assert dt_expr.clause.value == "2025-01-02 03:04:05.987654"
-
-    # 3. Compat defaults inside list[Model] & dict[str, Model] survive cold reload.
-    class CollVer1(DataModel):
-        _version: typing.ClassVar[int] = 1
-        _modelstore_base_name: typing.ClassVar[str] = "ColdColl"
-        x: int
-
-    class CollVer2(DataModel):
-        _version: typing.ClassVar[int] = 2
-        _modelstore_base_name: typing.ClassVar[str] = "ColdColl"
-        x: int
-        limit: int = 17
-        flag: bool = False
-
-    ds_cc = _uid("cold_coll")
-    dc.read_values(
-        id=[1],
-        items=[[CollVer1(x=1)]],
-        by_k=[{"a": CollVer1(x=2)}],
-        output={"id": int, "items": list[CollVer1], "by_k": dict[str, CollVer1]},
-        session=test_session,
-    ).union(
-        dc.read_values(
-            id=[2],
-            items=[[CollVer2(x=3, limit=99, flag=True)]],
-            by_k=[{"b": CollVer2(x=4, limit=88, flag=True)}],
-            output={"id": int, "items": list[CollVer2], "by_k": dict[str, CollVer2]},
-            session=test_session,
-        )
-    ).save(ds_cc)
-    ModelStore.store = {}
-    cc_rows = (
-        dc.read_dataset(ds_cc, session=test_session)
-        .order_by("id")
-        .to_list("id", "items", "by_k")
-    )
-    assert (cc_rows[0][1][0].limit, cc_rows[0][1][0].flag) == (17, False)
-    assert (cc_rows[0][2]["a"].limit, cc_rows[0][2]["a"].flag) == (17, False)
-    assert (cc_rows[1][1][0].limit, cc_rows[1][1][0].flag) == (99, True)
-
-    # 4. Legacy empty-string _type_tag stays None across Optional[A] U Optional[B].
-    import sqlalchemy as sa
-
+    # 5. Legacy empty-string _type_tag stays None across Optional[A] U Optional[B].
     opt_a = _m("EmptyTagA", x=(str, ...))
     opt_b = _m("EmptyTagB", x=(str, ...), note=(str | None, None))
     ds_et = _uid("empty_tag")

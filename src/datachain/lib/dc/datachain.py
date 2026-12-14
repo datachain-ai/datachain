@@ -2612,9 +2612,8 @@ class DataChain:
         Parameters:
             other: chain whose rows will be added to `self`.
             widen: Whether to widen compatible differing schemas automatically
-                (additive `Optional` fields are filled with `None`, `T` with
-                `T | None` widens to `T | None`, and compatible versioned models
-                promote using field defaults). When `False`, enforce strict
+                (additive `Optional` fields are filled with `None`, and `T` with
+                `T | None` widens to `T | None`). When `False`, enforce strict
                 schema equality and raise `UnionSchemaMismatchError` on any
                 schema mismatch.
 
