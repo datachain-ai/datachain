@@ -615,3 +615,140 @@ def test_error_paths_and_video_fragment_guards(tmp_path, test_session):
     )
     with pytest.raises(ValueError, match="outside video fragment"):
         _ = ds_end[1]
+
+
+def test_non_seekable_video_fallback_and_corrupt_video_error(
+    tmp_path, test_session, monkeypatch
+):
+    class _NonSeekable(io.BytesIO):
+        def seekable(self):
+            return False
+
+        def seek(self, *args, **kwargs):
+            raise OSError("not seekable")
+
+    root = _campaign(tmp_path / "robot", cameras=[TOP])
+    vpath = root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0)
+    _write_video(vpath, 4)
+    raw_mp4 = vpath.read_bytes()
+
+    ds = (
+        dc.read_lerobot(root, session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot(delta_timestamps={TOP: [-0.1, 0.0]}, tolerance_s=0)
+    )
+    seekable_frame = ds[1][TOP]
+
+    monkeypatch.setattr(
+        dc.VideoFile, "open", lambda self, *args, **kwargs: _NonSeekable(raw_mp4)
+    )
+    sequential_frame = ds[1][TOP]
+    assert torch.equal(sequential_frame, seekable_frame)
+
+    # Corrupt video shard passes lazy construction and raises FileError on decode.
+    monkeypatch.undo()
+    corrupt = _campaign(tmp_path / "corrupt", cameras=[TOP])
+    ds_bad = (
+        dc.read_lerobot(corrupt, session=test_session)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(dc.FileError):
+        _ = ds_bad[0]
+
+
+def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_session):
+    # 10 episodes (> _EPISODE_CACHE_SIZE=8) exercise LRU touch & eviction.
+    root = tmp_path / "many"
+    (root / "meta/episodes/chunk-000").mkdir(parents=True)
+    features = {
+        "action": {"dtype": "float32", "shape": [2], "names": ["x", "y"]},
+        "reward": {"dtype": "int64", "shape": [1]},
+    }
+    (root / "meta/info.json").write_text(
+        json.dumps(
+            {
+                "codebase_version": "v3.0",
+                "fps": FPS,
+                "robot_type": "arm",
+                "features": features,
+                "data_path": DATA,
+                "video_path": VIDEO,
+            }
+        )
+    )
+    pq.write_table(
+        pa.table({"__index_level_0__": ["pick"], "task_index": [0]}),
+        root / "meta/tasks.parquet",
+    )
+    ep_rows = [
+        {
+            "episode_index": ep,
+            "length": 1,
+            "task_index": 0,
+            "dataset_from_index": ep,
+            "dataset_to_index": ep + 1,
+            "data/chunk_index": 0,
+            "data/file_index": 0,
+        }
+        for ep in range(10)
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(ep_rows), root / "meta/episodes/chunk-000/file-000.parquet"
+    )
+    dpath = root / DATA.format(chunk_index=0, file_index=0)
+    dpath.parent.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "index": list(range(10)),
+                "episode_index": list(range(10)),
+                "frame_index": [0] * 10,
+                "timestamp": pa.array([0.0] * 10, pa.float32()),
+                "task_index": [0] * 10,
+                "action": pa.array(
+                    [[i, -i] for i in range(10)], pa.list_(pa.float32())
+                ),
+                "reward": list(range(10)),
+            }
+        ),
+        dpath,
+    )
+    ds = (
+        dc.read_lerobot(root, session=test_session)
+        .order_by("episode_index")
+        .to_lerobot()
+    )
+    for ep in range(8):
+        assert ds[ep]["action"].tolist() == [ep, -ep]
+    _ = ds[0]  # Touch ep 0 so ep 1 & 2 are evicted next.
+    assert ds[8]["action"].tolist() == [8, -8]
+    assert ds[9]["action"].tolist() == [9, -9]
+    assert len(ds._cache) == 8
+    assert 0 in ds._cache and 1 not in ds._cache and 2 not in ds._cache
+    assert ds[1]["action"].tolist() == [1, -1]
+
+    # Non-structural feature metadata differences (e.g. codec info) remain compatible.
+    left = _campaign(tmp_path / "compat_a")
+    right = _campaign(tmp_path / "compat_b")
+    info_path = right / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["features"]["action"]["info"] = {"source": "rig_b"}
+    info_path.write_text(json.dumps(info))
+    ds_compat = dc.read_lerobot([left, right], session=test_session).to_lerobot()
+    assert len(ds_compat) == 12
+
+    # Missing tasks.parquet and no episode task column raises ValueError on load.
+    (left / "meta/tasks.parquet").unlink()
+    ds_notask = (
+        dc.read_lerobot(left, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_lerobot()
+    )
+    with pytest.raises(ValueError, match="No task for episode"):
+        _ = ds_notask[0]
+
+    # Non-dict stats.json root raises TypeError.
+    (left / "meta/stats.json").write_text("[]")
+    with pytest.raises(TypeError, match=r"Invalid meta/stats\.json"):
+        dc.read_lerobot(left, session=test_session, update=True).to_lerobot()
