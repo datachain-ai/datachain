@@ -59,14 +59,12 @@ def datetime_sql_literal(dt: datetime) -> ColumnElement[Any]:
 
 
 def same_arm(a: Any, b: Any) -> bool:
-    if (
-        isinstance(a, float)
-        and isinstance(b, float)
-        and math.isnan(a)
-        and math.isnan(b)
-    ):
-        return True
     return (type(a) is bool) == (type(b) is bool) and a == b
+
+
+def validate_arm_value(val: Any, *, param: str) -> None:
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"{param} must be finite, got {val!r}")
 
 
 def arm_sort_key(x: Any) -> tuple[int, Any]:
@@ -94,7 +92,6 @@ def records_like(
         records,
         schema=schema,
         session=chain.session,
-        settings=chain._settings.to_dict(),
     )._evolve(settings=chain._settings)
 
 
@@ -119,11 +116,10 @@ def project_typed(
         else expr.label(name)
         for name, expr, _ in specs
     ]
-    q = chain._query.clone()
     q = (
-        q.group_by(labeled, list(group_by)).select()
+        chain._query.group_by(labeled, list(group_by)).select()
         if group_by
-        else q.select(*labeled).select()
+        else chain._query.select(*labeled).select()
     )
     return chain._evolve(query=q, signal_schema=out_schema, _sys=False)
 
@@ -276,40 +272,20 @@ class MetricSpec(NamedTuple):
     reason_expr: ColumnElement[Any]
     is_binary: bool
     is_continuous: bool
-    is_pass_fail_model: bool = False
-
-
-def _field_prim(cls: type[BaseModel], name: str) -> type | None:
-    if name not in cls.model_fields:
-        return None
-    unwrapped = _unwrap_scalar_prim(cls.model_fields[name].annotation)
-    return unwrapped[0] if unwrapped is not None else None
 
 
 def _is_score_model(cls: Any, db_col: str, cols: dict[str, Any]) -> bool:
-    if not (isinstance(cls, type) and issubclass(cls, BaseModel)):
+    if not (isinstance(cls, type) and issubclass(cls, Score)):
         return False
     leaves = (f"{db_col}__value", f"{db_col}__status", f"{db_col}__reason")
-    if not all(lf in cols for lf in leaves):
-        return False
-    if issubclass(cls, Score):
-        return True
-    return (
-        _field_prim(cls, "value") in (int, float)
-        and _field_prim(cls, "status") is str
-        and _field_prim(cls, "reason") is str
-    )
+    return all(lf in cols for lf in leaves)
 
 
 def _is_check_model(cls: Any, db_col: str, cols: dict[str, Any]) -> bool:
-    if not (isinstance(cls, type) and issubclass(cls, BaseModel)):
+    if not (isinstance(cls, type) and issubclass(cls, Check)):
         return False
     leaves = (f"{db_col}__passed", f"{db_col}__rules", f"{db_col}__error")
-    if not all(lf in cols for lf in leaves):
-        return False
-    if issubclass(cls, Check):
-        return True
-    return _field_prim(cls, "passed") is bool and _field_prim(cls, "error") is str
+    return all(lf in cols for lf in leaves)
 
 
 def _numeric_val_status(
@@ -328,12 +304,9 @@ def _numeric_val_status(
         val_e = sa.case(
             (valid_cond, sa.case((passed, 1.0), else_=0.0)), else_=_NULL_F64
         )
-        st_e = sa.case(
-            (valid_cond, sa.case((passed, "pass"), else_="fail")), else_="abstain"
-        )
-        return val_e, st_e
-    val_e = sa.case((valid_cond, val_f64), else_=_NULL_F64)
-    st_e = sa.case((valid_cond, "ok"), else_="abstain")
+    else:
+        val_e = sa.case((valid_cond, val_f64), else_=_NULL_F64)
+    st_e = sa.case((valid_cond, "ok"), else_=_NULL_STR)
     return val_e, st_e
 
 
@@ -357,15 +330,15 @@ def metric_sql_spec(
         s_col = sa.column(f"{db_col}__status", type_=cols[f"{db_col}__status"].type)
         r_col = sa.column(f"{db_col}__reason", type_=cols[f"{db_col}__reason"].type)
         is_err = s_col == "error"
+        is_abs = s_col == "abstain"
         is_ok = sa.and_(s_col == "ok", is_finite_sql(v_col))
         ok_val, ok_st = _numeric_val_status(v_col, is_ok, threshold)
         return MetricSpec(
             sa.case((is_err, err_val), else_=ok_val),
-            sa.case((is_err, "error"), else_=ok_st),
+            sa.case((is_err, "error"), (is_abs, "abstain"), else_=ok_st),
             sa.func.nullif(r_col, ""),
             is_binary=threshold is not None,
             is_continuous=True,
-            is_pass_fail_model=True,
         )
 
     if _is_check_model(inner, db_col, cols):
@@ -380,17 +353,18 @@ def metric_sql_spec(
         )
         # Preserve confirmed failures (passed=False) even when partial read error exists
         is_fail = p_col == sa.false()
-        has_err = sa.and_(err_col.is_not(None), err_col != "")
         is_pass = p_col == sa.true()
+        has_err = err_col.is_not(None)
         val_e = sa.case(
-            (is_fail, 0.0), (has_err, err_val), (is_pass, 1.0), else_=_NULL_F64
+            (is_fail, 0.0), (is_pass, 1.0), (has_err, err_val), else_=_NULL_F64
         )
         st_e = sa.case(
-            (is_fail, "fail"), (has_err, "error"), (is_pass, "pass"), else_="abstain"
+            (is_fail, "ok"), (is_pass, "ok"), (has_err, "error"), else_=_NULL_STR
         )
         rsn_e = sa.case(
             (is_fail, sa.func.coalesce(rules_joined, sa.func.nullif(err_col, ""))),
-            (has_err, err_col),
+            (is_pass, _NULL_STR),
+            (has_err, sa.func.nullif(err_col, "")),
             else_=_NULL_STR,
         )
         return MetricSpec(
@@ -399,7 +373,6 @@ def metric_sql_spec(
             rsn_e,
             is_binary=True,
             is_continuous=False,
-            is_pass_fail_model=True,
         )
 
     unwrapped = _unwrap_scalar_prim(py_t)
@@ -419,7 +392,7 @@ def metric_sql_spec(
         is_t, is_f = raw_col == sa.true(), raw_col == sa.false()
         return MetricSpec(
             sa.case((is_t, 1.0), (is_f, 0.0), else_=_NULL_F64),
-            sa.case((is_t, "pass"), (is_f, "fail"), else_="abstain"),
+            sa.case((sa.or_(is_t, is_f), "ok"), else_=_NULL_STR),
             _NULL_STR,
             is_binary=True,
             is_continuous=False,

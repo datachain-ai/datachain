@@ -898,11 +898,11 @@ scored = (
 # Inspect errors/abstentions separately from failed verdicts:
 errors = scored.filter(dc.C("grade.status") == "error")
 
-# Compare arms, inspect key-by-key regressions, or validate a judge against labels:
+# Compare arms (group, mean, delta, p_adj, n_error, ...), diff regressions (pairing, change, delta), or validate against labels:
 summary = dc.evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
 regs = (
     dc.evals.diff(
-        scored, by="arm", baseline="v1", candidate="v2", on="task", metric="grade"
+        scored, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
     )
     .filter(dc.C("change") == "regressed")
     .order_by("delta")

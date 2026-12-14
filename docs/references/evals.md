@@ -13,16 +13,12 @@ high/low preference pairs.
 
 ```python
 import datachain as dc
-from datachain import C, evals
+from datachain import evals
 
 scored = (
     dc.read_values(
-        arm=["v1", "v1", "v2", "v2"],
-        task=["t1", "t2", "t1", "t2"],
-        split=["val", "val", "test", "test"],
-        question=["What is 2+2?", "What color is the hidden box?"] * 2,
-        answer=["4", "I cannot see the box.", "4", "Blue"],
-        human_label=[True, False, True, True],
+        question=["What is 2+2?", "What color is the hidden box?"],
+        answer=["4", "I cannot see the box in this frame."],
     )
     .settings(llm="openai/gpt-4o-mini")
     .map(
@@ -33,25 +29,44 @@ scored = (
             allow_abstain=True,
         )
     )
-    .save("eval_scores")
 )
-# grade: [Score(value=1.0, status="ok", reason="..."),
-#         Score(value=None, status="abstain", reason="..."), ...]
+# [Score(value=1.0, status="ok", reason="..."),
+#  Score(value=None, status="abstain", reason="...")]
+```
 
-# Compare variants on paired tasks with bootstrap CIs and p-values:
+## Comparing runs and validating judges
+
+Use `evals.compare()` to compare arms with bootstrap confidence intervals and
+significance tests (reporting `n_error`, `n_unscored`, `n_unpaired`, and
+`n_matched`), `evals.diff()` to inspect key-by-key regressions (`match`,
+`change`, `delta`), and `evals.validate()` to measure precision, recall, F1,
+and Cohen's kappa against ground-truth labels.
+
+```python
+import datachain as dc
+from datachain import C, evals
+
+scored = dc.read_values(
+    arm=["v1", "v1", "v2", "v2"],
+    task=["t1", "t2", "t1", "t2"],
+    grade=[
+        evals.Score(value=1.0),
+        evals.Score(value=0.0),
+        evals.Score(value=1.0),
+        evals.Score(value=1.0),
+    ],
+    human_label=[True, False, True, True],
+)
+
 summary = evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
-
-# Inspect regressions key-by-key (worst delta first):
 regs = (
     evals.diff(
-        scored, by="arm", baseline="v1", candidate="v2", on="task", metric="grade"
+        scored, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
     )
     .filter(C("change") == "regressed")
     .order_by("delta")
 )
-
-# Validate a judge or check against human labels:
-report = evals.validate(scored, pred="grade", gold="human_label", by="split")
+report = evals.validate(scored, pred="grade", gold="human_label")
 ```
 
 ::: datachain.evals.Score

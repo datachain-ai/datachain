@@ -31,6 +31,7 @@ from datachain.evals.sql import (
     same_arm,
     snapshot_cols,
     valid_key_cond,
+    validate_arm_value,
     validate_errors_and_threshold,
 )
 
@@ -54,14 +55,14 @@ _COMPARE_FIELDS: dict[str, Any] = {
     "delta_ci_high": float | None,
     "p_value": float | None,
     "p_adj": float | None,
-    "n_excluded": int,
+    "n_error": int,
     "n_unscored": int,
     "n_unpaired": int,
     "n_matched": int | None,
 }
 
 _DIFF_OUT_COLS = (
-    "status",
+    "pairing",
     "change",
     "baseline_value",
     "candidate_value",
@@ -142,7 +143,7 @@ def _collect_arms(
                 "arm": arm,
                 "vals": [],
                 "by_key": {},
-                "n_excluded": 0,
+                "n_error": 0,
                 "n_unscored": 0,
                 "n_invalid": 0,
             }
@@ -163,7 +164,7 @@ def _collect_arms(
         if val is not None:
             bucket["vals"].append(float(val))
         elif st == "error":
-            bucket["n_excluded"] += 1
+            bucket["n_error"] += 1
         else:
             bucket["n_unscored"] += 1
     return buckets
@@ -188,6 +189,7 @@ def _paired_vs_base(
     diffs_list: list[float] = []
     all_binary = True
     n10 = n01 = 0
+    n_half_scored = 0
     for k in shared:
         bv, cv = b_map[k], c_map[k]
         if bv is not None and cv is not None:
@@ -199,9 +201,12 @@ def _paired_vs_base(
                 n10 += 1
             elif bf == 0.0 and cf == 1.0:
                 n01 += 1
+        elif (bv is not None) != (cv is not None):
+            n_half_scored += 1
     n_unpaired = (
         (len(b_map) - len(shared))
         + (len(c_map) - len(shared))
+        + n_half_scored
         + base["n_invalid"]
         + cand["n_invalid"]
     )
@@ -235,8 +240,8 @@ def _validate_int_arg(val: Any, *, name: str) -> int:
 
 def compare(
     chain: DataChain,
-    by: str,
     *,
+    by: str,
     metric: str,
     baseline: Any | None = None,
     on: str | Sequence[str] | None = None,
@@ -252,8 +257,9 @@ def compare(
     When `on=` is given, requires at most one row per `(arm, on)` key
     (deduplicate or aggregate upstream if there are multiple attempts per key),
     and excludes rows with null/empty/NaN keys from `n`/`mean` (counting them
-    in `n_unpaired`). Confidence intervals are unadjusted marginal intervals;
-    `p_adj` applies multiple-testing correction across non-baseline arms.
+    in `n_unpaired`, along with unmatched and half-scored shared keys).
+    Confidence intervals are unadjusted marginal intervals; `p_adj` applies
+    multiple-testing correction across non-baseline arms.
 
     Args:
         chain: Input chain.
@@ -263,7 +269,7 @@ def compare(
         on: Scalar pairing key column(s). Omit for unpaired comparison; pass
             key(s) for paired comparison on matching items.
         errors: `"exclude"` (default) or `"as_failure"` (score errors as `0.0`).
-        threshold: Cutoff (`value >= threshold` -> pass) for continuous metrics.
+        threshold: Cutoff (`value >= threshold` -> `1.0`) for continuous metrics.
         ci: Confidence interval level in `(0, 1)` (default `0.95`).
         correction: Multiple-testing adjustment: `"holm"`, `"bonferroni"`, or
             `"none"`.
@@ -274,7 +280,7 @@ def compare(
     Returns:
         DataChain: One row per arm with `group`, `n`, `mean`, `ci_low`, `ci_high`,
         `delta`, `delta_ci_low`, `delta_ci_high`, `p_value`, `p_adj`,
-        `n_excluded`, `n_unscored`, `n_unpaired`, and `n_matched`.
+        `n_error`, `n_unscored`, `n_unpaired`, and `n_matched`.
 
     Example:
         ```py
@@ -295,6 +301,8 @@ def compare(
     import numpy as np
 
     validate_errors_and_threshold(errors=errors, threshold=threshold)
+    if baseline is not None:
+        validate_arm_value(baseline, param="baseline")
     if isinstance(ci, bool) or not isinstance(ci, (int, float)) or not (0.0 < ci < 1.0):
         raise ValueError(f"ci must be in (0, 1), got {ci!r}")
     if correction not in ("holm", "bonferroni", "none"):
@@ -366,7 +374,7 @@ def compare(
             "mean": mean,
             "ci_low": ci_lo,
             "ci_high": ci_hi,
-            "n_excluded": b["n_excluded"],
+            "n_error": b["n_error"],
             "n_unscored": b["n_unscored"],
             "n_unpaired": b["n_invalid"],
         }
@@ -446,12 +454,12 @@ def _check_unique_keys(
 
 def diff(
     chain: DataChain,
+    *,
     by: str,
     baseline: Any,
     candidate: Any,
-    *,
-    on: str | Sequence[str],
     metric: str,
+    on: str | Sequence[str],
     errors: ErrorPolicy = "exclude",
     threshold: float | None = None,
 ) -> DataChain:
@@ -467,18 +475,19 @@ def diff(
         by: Scalar arm/variant column name.
         baseline: Baseline arm value.
         candidate: Candidate arm value.
-        on: Scalar pairing key column(s) identifying the same item across arms.
         metric: Metric column (`Score`, `Check`, `bool`, `int`, or `float`).
+        on: Scalar pairing key column(s) identifying the same item across arms.
         errors: `"exclude"` (default) or `"as_failure"` (score errors as `0.0`).
-        threshold: Cutoff (`value >= threshold` -> pass) for continuous metrics.
+        threshold: Cutoff (`value >= threshold` -> `1.0`) for continuous metrics.
 
     Returns:
-        DataChain: One row per paired key with `<on keys>`, `status`
-        (`"matched"`, `"baseline_only"`, `"candidate_only"`), `change`
+        DataChain: One row per paired key with `<on keys>`, `pairing`
+        (`"matched"`, `"baseline_only"`, or `"candidate_only"`), `change`
         (`"regressed"`, `"improved"`, `"same"`, or `None`), `baseline_value`,
-        `candidate_value`, `delta`, `baseline_status`, `candidate_status`,
-        `baseline_reason`, and `candidate_reason`. Chain `.order_by("delta")`
-        to view worst regressions first.
+        `candidate_value`, `delta`, `baseline_status` and `candidate_status`
+        (`"ok"`, `"abstain"`, `"error"`, or `None`), and `baseline_reason` and
+        `candidate_reason` (`str | None`). Chain `.order_by("delta")` to view
+        worst regressions first.
 
     Example:
         ```py
@@ -496,14 +505,16 @@ def diff(
                 by="arm",
                 baseline="v1",
                 candidate="v2",
-                on="task",
                 metric="grade",
+                on="task",
             )
             .filter(C("change") == "regressed")
             .order_by("delta")
         )
         ```
     """
+    validate_arm_value(baseline, param="baseline")
+    validate_arm_value(candidate, param="candidate")
     if same_arm(baseline, candidate):
         raise ValueError(
             f"baseline and candidate must be different arms, got {baseline!r}"
@@ -520,7 +531,7 @@ def diff(
 
     out_schema: dict[str, Any] = {
         **{kn: c.prim for kn, c in zip(key_names, on_cols, strict=True)},
-        "status": str,
+        "pairing": str,
         "change": str | None,
         "baseline_value": float | None,
         "candidate_value": float | None,
@@ -566,7 +577,7 @@ def diff(
     c_val: ColumnElement[Any] = sa.column("right__ev_val")
     both_scored = sa.and_(b_in, c_in, b_val.is_not(None), c_val.is_not(None))
 
-    status_e = sa.case(
+    pairing_e = sa.case(
         (sa.and_(b_in, sa.not_(c_in)), "baseline_only"),
         (sa.and_(sa.not_(b_in), c_in), "candidate_only"),
         else_="matched",
@@ -589,7 +600,7 @@ def diff(
             (kn, sa.func.coalesce(sa.column(ka), sa.column(f"right_{ka}")), c.prim)
             for kn, ka, c in zip(key_names, key_aliases, on_cols, strict=True)
         ],
-        ("status", status_e, str),
+        ("pairing", pairing_e, str),
         ("change", change_e, str | None),
         ("baseline_value", b_val, float | None),
         ("candidate_value", c_val, float | None),

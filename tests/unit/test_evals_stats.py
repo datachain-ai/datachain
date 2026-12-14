@@ -80,7 +80,7 @@ def test_compare_unpaired_score_errors_and_abstains(test_session):
         "n",
         "mean",
         "delta",
-        "n_excluded",
+        "n_error",
         "n_unscored",
         "n_unpaired",
         "n_matched",
@@ -97,7 +97,7 @@ def test_compare_unpaired_score_errors_and_abstains(test_session):
         chain,
         "n",
         "mean",
-        "n_excluded",
+        "n_error",
         "n_unscored",
         by="arm",
         metric="grade",
@@ -106,6 +106,63 @@ def test_compare_unpaired_score_errors_and_abstains(test_session):
     )
     assert rows_fail["v1"] == (3, pytest.approx(1.0 / 3.0), 0, 1)
     assert rows_fail["v2"] == (4, pytest.approx(0.75), 0, 0)
+
+
+def test_compare_paired_half_scored_shared_keys(test_session):
+    # t1: both scored; t2: baseline ok / cand error (half-scored);
+    # t3: baseline abstain / cand ok (half-scored);
+    # t4: both abstain; t5: baseline-only.
+    chain = dc.read_values(
+        arm=["v1"] * 5 + ["v2"] * 4,
+        task=["t1", "t2", "t3", "t4", "t5", "t1", "t2", "t3", "t4"],
+        grade=[
+            Score(value=1.0),
+            Score(value=1.0),
+            Score(status="abstain", reason="blurry"),
+            Score(status="abstain", reason="blurry"),
+            Score(value=1.0),
+            Score(value=0.0),
+            Score(status="error", reason="timeout"),
+            Score(value=1.0),
+            Score(status="abstain", reason="blurry"),
+        ],
+        session=test_session,
+    )
+    rows = _cmp(
+        chain,
+        "n",
+        "n_error",
+        "n_unscored",
+        "n_matched",
+        "n_unpaired",
+        "delta",
+        by="arm",
+        metric="grade",
+        baseline="v1",
+        on="task",
+        resamples=0,
+    )
+    assert rows["v1"] == (3, 0, 2, None, 0, 0.0)
+    # Half-scored t2 and t3 + baseline-only t5 => n_unpaired == 3
+    assert rows["v2"] == (2, 1, 1, 1, 3, pytest.approx(-1.0))
+
+    rows_fail = _cmp(
+        chain,
+        "n",
+        "n_error",
+        "n_unscored",
+        "n_matched",
+        "n_unpaired",
+        "delta",
+        by="arm",
+        metric="grade",
+        baseline="v1",
+        on="task",
+        errors="as_failure",
+        resamples=0,
+    )
+    # With errors="as_failure", t2 scores 0.0 and pairs with baseline (n_matched=2)
+    assert rows_fail["v2"] == (3, 0, 1, 2, 2, pytest.approx(-1.0))
 
 
 def test_compare_paired_binary_mcnemar_and_corrections(test_session):
@@ -383,6 +440,8 @@ def test_compare_edge_cases_types_duplicates_and_udf(test_session):
         ({"seed": True}, TypeError, "seed"),
         ({"errors": "bad"}, ValueError, "errors"),
         ({"threshold": float("nan")}, ValueError, "threshold"),
+        ({"baseline": float("nan")}, ValueError, "baseline must be finite"),
+        ({"baseline": float("inf")}, ValueError, "baseline must be finite"),
         ({"baseline": "missing"}, ValueError, "not found"),
         ({"metric": "text"}, TypeError, "metric column"),
         ({"metric": "ok", "threshold": 0.5}, ValueError, "threshold="),
@@ -433,14 +492,14 @@ def test_diff_statuses_changes_reasons_and_dot_paths(test_session):
         session=test_session,
     )
     recs = evals.diff(
-        chain, by="arm", baseline="v1", candidate="v2", on="task", metric="grade"
+        chain, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
     ).to_records()
     by_t = {r["task"]: r for r in recs}
     # Invalid keys (None, "") are filtered out cleanly
     assert set(by_t) == {"t1", "t2", "t3", "t_base", "t_cand"}
     assert by_t["t1"] == {
         "task": "t1",
-        "status": "matched",
+        "pairing": "matched",
         "change": "regressed",
         "baseline_value": 1.0,
         "candidate_value": 0.0,
@@ -452,8 +511,8 @@ def test_diff_statuses_changes_reasons_and_dot_paths(test_session):
     }
     assert by_t["t2"]["change"] == "improved" and by_t["t2"]["delta"] == 1.0
     assert by_t["t3"]["change"] == "same" and by_t["t3"]["delta"] == 0.0
-    assert by_t["t_base"]["status"] == "baseline_only"
-    assert by_t["t_cand"]["status"] == "candidate_only"
+    assert by_t["t_base"]["pairing"] == "baseline_only"
+    assert by_t["t_cand"]["pairing"] == "candidate_only"
     assert by_t["t_cand"]["candidate_status"] == "error"
     assert by_t["t_cand"]["candidate_reason"] == "rate_limit"
 
@@ -470,8 +529,8 @@ def test_diff_statuses_changes_reasons_and_dot_paths(test_session):
             by="arm",
             baseline="v1",
             candidate="v2",
-            on="task",
             metric="val",
+            on="task",
         )
         .filter(C("change") == "regressed")
         .order_by("delta")
@@ -491,7 +550,7 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session):
         chk=[
             Check(passed=True),
             Check(passed=True),
-            # Confirmed failure + partial read error must stay "fail" with rules!
+            # Confirmed failure + partial read error stays finite 0.0 with rules
             Check(passed=False, rules=["aws", "gh"], error="read_error: OSError"),
             Check(passed=None, error="read_failed"),
         ],
@@ -499,7 +558,7 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session):
     )
     rows = (
         evals.diff(
-            chain, by="arm", baseline="v1", candidate="v2", on="wrap.tag", metric="chk"
+            chain, by="arm", baseline="v1", candidate="v2", metric="chk", on="wrap.tag"
         )
         .order_by("wrap_tag")
         .to_records()
@@ -507,19 +566,19 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session):
     assert rows == [
         {
             "wrap_tag": "a",
-            "status": "matched",
+            "pairing": "matched",
             "change": "regressed",
             "baseline_value": 1.0,
             "candidate_value": 0.0,
             "delta": -1.0,
-            "baseline_status": "pass",
-            "candidate_status": "fail",
+            "baseline_status": "ok",
+            "candidate_status": "ok",
             "baseline_reason": None,
             "candidate_reason": "aws, gh",
         },
         {
             "wrap_tag": "b",
-            "status": "candidate_only",
+            "pairing": "candidate_only",
             "change": None,
             "baseline_value": None,
             "candidate_value": None,
@@ -531,7 +590,7 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session):
         },
     ]
 
-    # Duplicate key, same arms, and colliding output column raise ValueError
+    # Duplicate key, same arms, non-finite arms, and colliding output column raise
     dup = dc.read_values(
         arm=["a", "a", "b"],
         task=["t1", "t1", "t1"],
@@ -539,29 +598,184 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session):
         session=test_session,
     )
     with pytest.raises(ValueError, match="duplicate key"):
-        evals.diff(dup, by="arm", baseline="a", candidate="b", on="task", metric="s")
+        evals.diff(dup, by="arm", baseline="a", candidate="b", metric="s", on="task")
     with pytest.raises(ValueError, match="different arms"):
-        evals.diff(dup, by="arm", baseline="a", candidate="a", on="task", metric="s")
+        evals.diff(dup, by="arm", baseline="a", candidate="a", metric="s", on="task")
+    with pytest.raises(ValueError, match="baseline must be finite"):
+        evals.diff(
+            dup, by="arm", baseline=float("nan"), candidate="b", metric="s", on="task"
+        )
+    with pytest.raises(ValueError, match="candidate must be finite"):
+        evals.diff(
+            dup, by="arm", baseline="a", candidate=float("-inf"), metric="s", on="task"
+        )
     colliding = dc.read_values(
-        arm=["a", "b"], status=["x", "x"], s=[1.0, 1.0], session=test_session
+        arm=["a", "b"],
+        pairing=["x", "x"],
+        status=["y", "y"],
+        s=[1.0, 1.0],
+        session=test_session,
     )
     with pytest.raises(ValueError, match="collide"):
         evals.diff(
-            colliding, by="arm", baseline="a", candidate="b", on="status", metric="s"
+            colliding, by="arm", baseline="a", candidate="b", metric="s", on="pairing"
         )
+    # on="status" no longer collides and C.pairing avoids ColumnOperators.match
+    diff_status = evals.diff(
+        colliding, by="arm", baseline="a", candidate="b", metric="s", on="status"
+    )
+    assert diff_status.filter(C.pairing == "matched").to_list("status", "pairing") == [
+        ("y", "matched")
+    ]
+    # Check(passed=None, error="") is valid and still classified as status="error"
+    empty_err = dc.read_values(
+        arm=["a", "b"],
+        task=["t1", "t1"],
+        chk=[Check(passed=True), Check(passed=None, error="")],
+        session=test_session,
+    )
+    empty_err_row = evals.diff(
+        empty_err, by="arm", baseline="a", candidate="b", metric="chk", on="task"
+    ).to_records()[0]
+    assert empty_err_row["candidate_status"] == "error"
+    assert empty_err_row["candidate_reason"] is None
     # Empty diff preserves output schema without error
     empty_d = dup.filter(C("arm") == "nope")
     assert (
         evals.diff(
-            empty_d, by="arm", baseline="a", candidate="b", on="task", metric="s"
+            empty_d, by="arm", baseline="a", candidate="b", metric="s", on="task"
         ).to_records()
         == []
     )
     # Missing arm raises ValueError
     with pytest.raises(ValueError, match="not found"):
         evals.diff(
-            dup, by="arm", baseline="a", candidate="missing", on="task", metric="s"
+            dup, by="arm", baseline="a", candidate="missing", metric="s", on="task"
         )
+
+
+def test_diff_unified_status_vocabulary(test_session):
+    # Status is strictly "ok" | "abstain" | "error" | None across all metric types.
+    c_bool = dc.read_values(
+        arm=["a", "a", "b", "b"],
+        task=["t1", "t2", "t1", "t2"],
+        ok=[True, None, False, True],
+        session=test_session,
+    )
+    b_rows = (
+        evals.diff(
+            c_bool, by="arm", baseline="a", candidate="b", metric="ok", on="task"
+        )
+        .order_by("task")
+        .to_list(
+            "task",
+            "baseline_value",
+            "candidate_value",
+            "baseline_status",
+            "candidate_status",
+        )
+    )
+    assert b_rows == [
+        ("t1", 1.0, 0.0, "ok", "ok"),
+        ("t2", None, 1.0, None, "ok"),
+    ]
+
+    # Float with threshold / non-finite / None emits "ok" or None (no "pass"/"fail")
+    c_num = dc.read_values(
+        arm=["a", "a", "a", "b", "b", "b"],
+        task=["t1", "t2", "t3", "t1", "t2", "t3"],
+        val=[0.9, float("nan"), None, 0.1, float("inf"), 0.8],
+        session=test_session,
+    )
+    n_rows = (
+        evals.diff(
+            c_num,
+            by="arm",
+            baseline="a",
+            candidate="b",
+            metric="val",
+            on="task",
+            threshold=0.5,
+        )
+        .order_by("task")
+        .to_list(
+            "task",
+            "baseline_value",
+            "candidate_value",
+            "baseline_status",
+            "candidate_status",
+        )
+    )
+    assert n_rows == [
+        ("t1", 1.0, 0.0, "ok", "ok"),
+        ("t2", None, None, None, None),
+        ("t3", None, 1.0, None, "ok"),
+    ]
+
+    # Optional[Score] / Optional[Check] (e.g. left join) emit None on missing rows
+    base = dc.read_values(
+        arm=["a", "a", "b", "b"],
+        task=["t1", "t2", "t1", "t2"],
+        row_id=[1, 2, 3, 4],
+        session=test_session,
+    )
+    scores = dc.read_values(
+        row_id=[1, 3, 4],
+        grade=[
+            Score(value=0.9),
+            Score(status="abstain", reason="unsure"),
+            Score(status="error", reason="boom"),
+        ],
+        chk=[
+            Check(passed=True),
+            Check(passed=False, rules=["r1"]),
+            Check(passed=None, error="io"),
+        ],
+        session=test_session,
+    )
+    joined = base.merge(scores, on="row_id")
+    s_rows = (
+        evals.diff(
+            joined,
+            by="arm",
+            baseline="a",
+            candidate="b",
+            metric="grade",
+            on="task",
+            threshold=0.5,
+        )
+        .order_by("task")
+        .to_list(
+            "task",
+            "baseline_value",
+            "candidate_value",
+            "baseline_status",
+            "candidate_status",
+        )
+    )
+    assert s_rows == [
+        ("t1", 1.0, None, "ok", "abstain"),
+        ("t2", None, None, None, "error"),
+    ]
+    k_rows = (
+        evals.diff(
+            joined, by="arm", baseline="a", candidate="b", metric="chk", on="task"
+        )
+        .order_by("task")
+        .to_list(
+            "task",
+            "baseline_value",
+            "candidate_value",
+            "baseline_status",
+            "candidate_status",
+            "baseline_reason",
+            "candidate_reason",
+        )
+    )
+    assert k_rows == [
+        ("t1", 1.0, 0.0, "ok", "ok", None, "r1"),
+        ("t2", None, None, None, "error", None, "io"),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +819,7 @@ def test_validate_overall_grouped_and_partial_check_error(test_session):
     ]
 
     # Confirmed Check failure + partial read error counts as tp under positive=False
+    # (positive=False treats False/0.0 as the positive class for both pred and gold).
     sec = dc.read_values(
         chk=[
             Check(passed=False, rules=["aws"], error="read_error: OSError"),
@@ -612,10 +827,10 @@ def test_validate_overall_grouped_and_partial_check_error(test_session):
             Check(passed=False, rules=["generic"]),
             Check(passed=True),
         ],
-        has_secret=[True, False, False, True],
+        is_clean=[False, True, True, False],
         session=test_session,
     )
-    assert evals.validate(sec, pred="chk", gold="has_secret", positive=False).to_list(
+    assert evals.validate(sec, pred="chk", gold="is_clean", positive=False).to_list(
         "tp", "fp", "tn", "fn", "n_error"
     ) == [(1, 1, 1, 1, 0)]
 
@@ -653,10 +868,21 @@ def test_validate_threshold_empty_and_errors(test_session):
     )
 
 
-def test_r4_three_agent_regression_fixes(test_session):
-    # 1. validate(positive=False) works on binary int/Score and Check-vs-Check gold
-    c_int = dc.read_values(pred=[0, 1], gold=[True, True], session=test_session)
+def test_validate_positive_false_uniform_polarity_and_null_preds(test_session):
+    # positive=False treats False/0.0 as positive uniformly for both pred and gold
+    # across bool, int, Score, and Check columns.
+    c_int = dc.read_values(
+        pred=[0, 1, 0, 1], gold=[False, False, True, True], session=test_session
+    )
     assert evals.validate(c_int, pred="pred", gold="gold", positive=False).to_list(
+        "tp", "fp", "tn", "fn"
+    ) == [(1, 1, 1, 1)]
+    c_score = dc.read_values(
+        pred=[Score(value=0.0), Score(value=1.0)],
+        gold=[Score(value=0.0), Score(value=0.0)],
+        session=test_session,
+    )
+    assert evals.validate(c_score, pred="pred", gold="gold", positive=False).to_list(
         "tp", "fp", "tn", "fn"
     ) == [(1, 0, 0, 1)]
     c_chk = dc.read_values(
@@ -668,7 +894,23 @@ def test_r4_three_agent_regression_fixes(test_session):
         "tp", "fp", "tn", "fn"
     ) == [(1, 0, 1, 0)]
 
-    # 2. validate() with column names matching output aliases (tp/fp/tn)
+    # Plain nullable/non-finite pred has status=None and does NOT count as n_abstain
+    c_null_bool = dc.read_values(
+        pred=[True, False, None], gold=[True, False, True], session=test_session
+    )
+    assert evals.validate(c_null_bool, pred="pred", gold="gold").to_list(
+        "n", "tp", "tn", "n_abstain", "n_error", "abstain_rate"
+    ) == [(2, 1, 1, 0, 0, 0.0)]
+
+    c_null_float = dc.read_values(
+        pred=[0.9, float("nan"), None], gold=[True, False, True], session=test_session
+    )
+    assert evals.validate(
+        c_null_float, pred="pred", gold="gold", threshold=0.5
+    ).to_list("n", "tp", "n_abstain", "n_error", "abstain_rate") == [(1, 1, 0, 0, 0.0)]
+
+
+def test_validate_column_name_alias_isolation(test_session):
     c_alias = dc.read_values(
         tp=[True, False], fp=[True, True], tn=["g1", "g1"], session=test_session
     )
@@ -676,14 +918,20 @@ def test_r4_three_agent_regression_fixes(test_session):
         "group", "tp", "fn"
     ) == [("g1", 1, 1)]
 
-    # 3. Fast O(sqrt(n)) exact McNemar
+
+def test_resampling_mcnemar_and_adjust_pvalues():
     t_start = time.perf_counter()
     assert mcnemar_exact_p(5000, 5000) == 1.0
     p_large = mcnemar_exact_p(5000, 4800)
     assert time.perf_counter() - t_start < 0.5
     assert 0.0 < p_large < 0.05
 
-    # 4. Extreme finite floats (1e308) do not overflow mean or produce fake p-value
+    assert adjust_pvalues([None, None], "holm") == [None, None]
+    with pytest.raises(ValueError, match="correction"):
+        adjust_pvalues([0.5], "bad")  # type: ignore[arg-type]
+
+
+def test_compare_extreme_floats_and_empty_baseline(test_session):
     c_big = dc.read_values(
         arm=["a", "a", "b", "b"],
         val=[1e308, 1e308, 1e308, 1e308],
@@ -701,7 +949,18 @@ def test_r4_three_agent_regression_fixes(test_session):
     )
     assert big_r["b"] == (pytest.approx(1e308), 0.0, 1.0)
 
-    # 5. Default pass/fail judge Score(0/1) gets exact McNemar with resamples=0
+    c_eb = dc.read_values(
+        arm=["a", "b"],
+        g=[Score(status="abstain"), Score(value=1.0)],
+        session=test_session,
+    )
+    assert _cmp(c_eb, "delta", by="arm", metric="g", baseline="a", resamples=0)[
+        "a"
+    ] == (None,)
+
+
+def test_compare_pass_fail_score_mcnemar_and_rng_independence(test_session):
+    # Default pass/fail judge Score(0/1) gets exact McNemar with resamples=0
     c_j = dc.read_values(
         arm=["v1"] * 13 + ["v2"] * 13,
         task=[f"t{i}" for i in range(13)] * 2,
@@ -712,7 +971,7 @@ def test_r4_three_agent_regression_fixes(test_session):
         c_j, "p_value", by="arm", metric="grade", baseline="v1", on="task", resamples=0
     )["v2"][0] == pytest.approx(2.0 / (1 << 13))
 
-    # 6. Per-arm RNG independence: arm c's CI is unaffected by adding arm a
+    # Per-arm RNG independence: arm c's CI is unaffected by adding arm a
     c_only = dc.read_values(
         arm=["c"] * 6, val=[0.1, 0.2, 0.4, 0.6, 0.8, 0.9], session=test_session
     )
@@ -729,7 +988,8 @@ def test_r4_three_agent_regression_fixes(test_session):
     )["c"]
     assert ci_1 == ci_2
 
-    # 7. Preserve .settings(project=..., llm=...) on compare/validate/empty diff
+
+def test_evals_preserve_chain_settings(test_session):
     c_set = dc.read_values(
         arm=["a", "b"],
         task=["t1", "t1"],
@@ -745,53 +1005,73 @@ def test_r4_three_agent_regression_fixes(test_session):
             by="arm",
             baseline="a",
             candidate="b",
-            on="task",
             metric="p",
+            on="task",
         ),
     ):
         assert res._settings.project == "reviewproj"
         assert res._settings.llm == "test/model"
 
-    # 8. Unrelated model rejected; sys__id rejected; set on= rejected; m__a works
-    class FakeScore(DataModel):
-        value: str
+
+def test_evals_strict_model_typing_and_input_validation(test_session):
+    # Unrelated models matching Score/Check field names and types are NOT duck-typed
+    class ScoreLookalike(DataModel):
+        value: float | None
         status: str
         reason: str
 
-    c_fake = dc.read_values(
+    class CheckLookalike(DataModel):
+        passed: bool | None
+        rules: list[str]
+        error: str | None
+
+    c_models = dc.read_values(
         arm=["a", "b"],
         task=["t1", "t1"],
-        fs=[FakeScore(value="x", status="ok", reason="r")] * 2,
+        sl=[ScoreLookalike(value=1.0, status="ok", reason="r")] * 2,
+        cl=[CheckLookalike(passed=True, rules=[], error=None)] * 2,
         v=[1.0, 2.0],
-        extra=[1, 2],
+        ok=[True, False],
         meta=[Meta(task="t1"), Meta(task="t1")],
         session=test_session,
     )
     with pytest.raises(TypeError, match="metric column"):
-        evals.compare(c_fake, by="arm", metric="fs")
+        evals.compare(c_models, by="arm", metric="sl")
+    with pytest.raises(TypeError, match="metric column"):
+        evals.compare(c_models, by="arm", metric="cl")
     with pytest.raises(TypeError, match="system column"):
-        evals.compare(c_fake, by="arm", metric="v", on="sys__id")
+        evals.compare(c_models, by="arm", metric="v", on="sys__id")
     with pytest.raises(TypeError, match="sequence of names"):
-        evals.compare(c_fake, by="arm", metric="v", on={"task"})  # type: ignore[arg-type]
+        evals.compare(c_models, by="arm", metric="v", on={"task"})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="cannot be the same as by"):
-        evals.compare(c_fake, by="arm", metric="v", on="arm")
+        evals.compare(c_models, by="arm", metric="v", on="arm")
     with pytest.raises(ValueError, match="non-negative int"):
-        evals.compare(c_fake, by="arm", metric="v", seed=-1)
+        evals.compare(c_models, by="arm", metric="v", seed=-1)
+
+    # All parameters after chain are strictly keyword-only
+    with pytest.raises(TypeError):
+        evals.compare(c_models, "arm", metric="v")  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        evals.diff(c_models, "arm", "a", "b", metric="v", on="task")  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        evals.validate(c_models, "ok", "ok")  # type: ignore[misc]
+
     assert (
         len(
             evals.diff(
-                c_fake,
+                c_models,
                 by="arm",
                 baseline="a",
                 candidate="b",
-                on="meta__task",
                 metric="v",
+                on="meta__task",
             ).to_records()
         )
         == 1
     )
 
-    # 9. Datetime microsecond arm + int threshold > 2**53 + NaN sort key
+
+def test_diff_datetime_microseconds_and_large_int_threshold(test_session):
     t_us = datetime(2026, 1, 1, 0, 0, 0, 123456, tzinfo=UTC)
     t_s = datetime(2026, 1, 1, 0, 0, 0, 0, tzinfo=UTC)
     c_dt = dc.read_values(
@@ -802,41 +1082,29 @@ def test_r4_three_agent_regression_fixes(test_session):
         by="arm",
         baseline=t_s,
         candidate=t_us,
-        on="task",
         metric="v",
+        on="task",
         threshold=2**53 + 1,
     ).to_records()
     assert d_dt[0]["baseline_value"] == 0.0 and d_dt[0]["candidate_value"] == 1.0
     assert sorted([10.0, float("nan"), 1.0, None], key=arm_sort_key)[:2] == [1.0, 10.0]
 
-    # 10. Empty baseline (n=0) -> delta=None; Check(passed=False, rules=[], error=...)
-    c_eb = dc.read_values(
-        arm=["a", "b"],
-        g=[Score(status="abstain"), Score(value=1.0)],
-        session=test_session,
-    )
-    assert _cmp(c_eb, "delta", by="arm", metric="g", baseline="a", resamples=0)[
-        "a"
-    ] == (None,)
+
+def test_diff_compact_query_and_check_error(test_session):
     c_ce = dc.read_values(
         arm=["a", "b"],
         task=["t1", "t1"],
         chk=[Check(passed=True), Check(passed=None, error="io_err")],
         session=test_session,
     )
-    assert (
-        evals.diff(
-            c_ce, by="arm", baseline="a", candidate="b", on="task", metric="chk"
-        ).to_records()[0]["candidate_reason"]
-        == "io_err"
-    )
+    rec = evals.diff(
+        c_ce, by="arm", baseline="a", candidate="b", metric="chk", on="task"
+    ).to_records()[0]
+    assert rec["candidate_status"] == "error"
+    assert rec["candidate_reason"] == "io_err"
 
-    # 11. Compiled diff() SQL stays compact + adjust_pvalues validation
-    assert adjust_pvalues([None, None], "holm") == [None, None]
-    with pytest.raises(ValueError, match="correction"):
-        adjust_pvalues([0.5], "bad")  # type: ignore[arg-type]
     sql_text = str(
-        evals.diff(c_ce, by="arm", baseline="a", candidate="b", on="task", metric="chk")
+        evals.diff(c_ce, by="arm", baseline="a", candidate="b", metric="chk", on="task")
         ._query.apply_steps()
         .select()
         .compile(dialect=sa_sqlite.dialect())
@@ -854,14 +1122,14 @@ def test_diff_arm_types_and_input_validation(test_session):
     assert (
         len(
             evals.diff(
-                c_bool, by="arm", baseline=True, candidate=False, on="task", metric="v"
+                c_bool, by="arm", baseline=True, candidate=False, metric="v", on="task"
             ).to_records()
         )
         == 1
     )
     assert (
         evals.diff(
-            c_bool, by="arm", baseline=True, candidate=None, on="task", metric="v"
+            c_bool, by="arm", baseline=True, candidate=None, metric="v", on="task"
         ).count()
         == 2
     )
@@ -870,10 +1138,10 @@ def test_diff_arm_types_and_input_validation(test_session):
     with pytest.raises(ValueError, match="non-empty string"):
         evals.compare(c_bool, by="", metric="v")
     with pytest.raises(ValueError, match="must not be empty"):
-        evals.diff(c_bool, by="arm", baseline=True, candidate=False, on=[], metric="v")
+        evals.diff(c_bool, by="arm", baseline=True, candidate=False, metric="v", on=[])
     with pytest.raises(ValueError, match="non-empty string"):
         evals.diff(
-            c_bool, by="arm", baseline=True, candidate=False, on=[""], metric="v"
+            c_bool, by="arm", baseline=True, candidate=False, metric="v", on=[""]
         )
     with pytest.raises(TypeError, match="seed must be an int"):
         evals.compare(c_bool, by="arm", metric="v", seed="bad")  # type: ignore[arg-type]

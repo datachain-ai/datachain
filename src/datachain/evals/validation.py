@@ -72,10 +72,10 @@ def validate(
             `group`).
         threshold: Cutoff (`value >= threshold`) required when `pred` is
             continuous numeric.
-        positive: Polarity (`True` treats pass as positive; pass `False` when
-            failures represent detections, e.g. `checks.secrets()` against a
-            `has_secret` label). When `gold` is also a `Score` or `Check`,
-            `positive=False` treats failures as positive for both columns.
+        positive: Which binary class is treated as positive for both `pred`
+            and `gold` (`True`, default, treats `True`/`1.0`/pass as positive;
+            `False` treats `False`/`0.0`/fail as positive, e.g. measuring
+            precision and recall on failure detection).
 
     Returns:
         DataChain: One row overall (or per `group`) with confusion counts
@@ -132,15 +132,12 @@ def validate(
     pv: ColumnElement[Any] = sa.column("_ev_p")
     pst: ColumnElement[Any] = sa.column("_ev_st")
     has_g, has_p = gv.is_not(None), pv.is_not(None)
-    is_err = pst == "error"
-    is_abs = sa.and_(sa.not_(has_p), sa.not_(is_err))
+    is_err = sa.and_(sa.not_(has_p), pst == "error")
+    is_abs = sa.and_(sa.not_(has_p), pst == "abstain")
     bad_g = sa.and_(has_g, gv != 0.0, gv != 1.0)
     bad_p = sa.and_(has_p, pv != 0.0, pv != 1.0)
 
-    p_pos, p_neg = (1.0, 0.0) if positive else (0.0, 1.0)
-    g_pos, g_neg = (
-        (0.0, 1.0) if (not positive and g_spec.is_pass_fail_model) else (1.0, 0.0)
-    )
+    pos, neg = (1.0, 0.0) if positive else (0.0, 1.0)
 
     agg_specs: list[tuple[str, ColumnElement[Any], Any]] = []
     group_by: list[ColumnElement[Any]] = []
@@ -150,10 +147,10 @@ def validate(
         group_by.append(by_e)
     agg_specs.extend(
         [
-            ("tp", sum_bool(sa.and_(has_g, has_p, gv == g_pos, pv == p_pos)), int),
-            ("fp", sum_bool(sa.and_(has_g, has_p, gv == g_neg, pv == p_pos)), int),
-            ("tn", sum_bool(sa.and_(has_g, has_p, gv == g_neg, pv == p_neg)), int),
-            ("fn", sum_bool(sa.and_(has_g, has_p, gv == g_pos, pv == p_neg)), int),
+            ("tp", sum_bool(sa.and_(has_g, has_p, gv == pos, pv == pos)), int),
+            ("fp", sum_bool(sa.and_(has_g, has_p, gv == neg, pv == pos)), int),
+            ("tn", sum_bool(sa.and_(has_g, has_p, gv == neg, pv == neg)), int),
+            ("fn", sum_bool(sa.and_(has_g, has_p, gv == pos, pv == neg)), int),
             ("n_abstain", sum_bool(sa.and_(has_g, is_abs)), int),
             ("n_error", sum_bool(sa.and_(has_g, is_err)), int),
             ("n_missing_gold", sum_bool(sa.not_(has_g)), int),
