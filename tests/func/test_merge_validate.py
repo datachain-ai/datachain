@@ -477,3 +477,102 @@ def test_merge_validate_keyword_only_and_error_export(test_session):
     right = dc.read_values(id=[1], session=test_session)
     with pytest.raises(TypeError):
         left.merge(right, "id", None, False, False, "right_", "1:1")  # type: ignore[misc]
+
+
+def test_merge_validate_nondeterministic_inputs_use_single_snapshot(
+    test_session, monkeypatch
+):
+    wh = test_session.catalog.warehouse
+    before_tmp = set(wh.get_temp_table_names())
+
+    left = dc.read_values(k=[1, 2], lv=["l1", "l2"], session=test_session)
+    right = dc.read_values(k=[1, 1, 2], rv=["a", "b", "c"], session=test_session)
+
+    # Exact P0 repro: left.merge(right.sample(2), on="k", validate="m:1")
+    # Every iteration must either raise DatasetMergeError or return true m:1 rows
+    # with zero duplicate keys for k=1.
+    for _ in range(40):
+        merged = left.merge(right.sample(2), on="k", validate="m:1")
+        try:
+            rows = merged.to_list()
+        except DatasetMergeError as exc:
+            assert "right" in str(exc)
+            assert "duplicate key: 1" in str(exc)
+        else:
+            assert len(rows) == 2
+            assert Counter(r[0] for r in rows) == {1: 1, 2: 1}
+            assert sorted(rows) in (
+                [(1, "l1", 1, "a"), (2, "l2", 2, "c")],
+                [(1, "l1", 1, "b"), (2, "l2", 2, "c")],
+            )
+        assert set(wh.get_temp_table_names()) == before_tmp
+        assert merged._query.temp_table_names == []
+
+    # Same guarantee on the left side (1:m) and with non-deterministic mutate(rand()).
+    for _ in range(25):
+        merged_1m = right.sample(2).merge(left, on="k", validate="1:m")
+        try:
+            rows = merged_1m.to_list()
+        except DatasetMergeError as exc:
+            assert "left" in str(exc)
+            assert "duplicate key: 1" in str(exc)
+        else:
+            assert Counter(r[0] for r in rows) == {1: 1, 2: 1}
+        assert set(wh.get_temp_table_names()) == before_tmp
+
+    left_rand = dc.read_values(k=[0, 1], session=test_session)
+    right_rand = dc.read_values(id=[1, 2], session=test_session).mutate(
+        rk=func.ifelse(func.rand() % 2 == 0, 0, 1)
+    )
+    for _ in range(25):
+        merged_rand = left_rand.merge(right_rand, on="k", right_on="rk", validate="m:1")
+        try:
+            rows = merged_rand.to_list()
+        except DatasetMergeError as exc:
+            assert "right" in str(exc)
+        else:
+            rks = [r[2] for r in rows if r[2] is not None]
+            assert sorted(rks) == [0, 1]
+        assert set(wh.get_temp_table_names()) == before_tmp
+
+    # Static saved side has zero extra copies; validated sampled side snapshots once;
+    # sys.id is preserved across the materialized snapshot.
+    dc.read_values(k=[10, 20, 30], session=test_session).save(
+        "test_merge_validate_sample_sys_id"
+    )
+    base = dc.read_dataset("test_merge_validate_sample_sys_id", session=test_session)
+
+    orig_insert = wh.insert_into
+    inserts: list[str] = []
+
+    def spy_insert(table, query, **kw):
+        inserts.append(table.name)
+        return orig_insert(table, query, **kw)
+
+    monkeypatch.setattr(wh, "insert_into", spy_insert)
+
+    sys_rows = (
+        base.sample(2).merge(base, on="sys.id", inner=True, validate="1:1").to_list()
+    )
+    assert len(inserts) == 1
+    assert len(sys_rows) == 2
+    assert all(left_val == right_val for left_val, right_val in sys_rows)
+    assert set(wh.get_temp_table_names()) == before_tmp
+
+    # Fail-fast UDF ordering and zero leaked temp tables on duplicate sample.
+    left_calls: list[int] = []
+
+    def enrich_left(k: int) -> str:
+        left_calls.append(k)
+        return f"l_{k}"
+
+    left_udf = dc.read_values(k=[1, 2], session=test_session).map(
+        lval=enrich_left, output=str
+    )
+    dup_sample = dc.read_values(k=[1, 1], rv=["a", "b"], session=test_session).sample(2)
+    failing = left_udf.merge(dup_sample, on="k", validate="m:1")
+    with pytest.raises(DatasetMergeError, match="right"):
+        failing.to_list()
+    assert left_calls == []
+    assert set(wh.get_temp_table_names()) == before_tmp
+    assert failing._query.temp_table_names == []

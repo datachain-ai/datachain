@@ -104,7 +104,9 @@ class MergeValidation:
             sides.reverse()
         prepared: dict[str, sa.Subquery] = {}
         for side, dq, tags, check in sides:
-            q = join.get_query(dq, temp_tables, tags)
+            # Snapshot validated non-static sides once so uniqueness check and
+            # join read identical rows even when steps are non-deterministic.
+            q = join.get_query(dq, temp_tables, tags, materialize=check)
             if check:
                 self._check_unique(join, q, side)
             prepared[side] = q

@@ -2299,6 +2299,7 @@ class SQLJoin(Step):
         dq: "DatasetQuery",
         temp_tables: list[str],
         tags: tuple[tuple[str, str], ...] = (),
+        materialize: bool = False,
     ) -> sa.Subquery:
         query = _apply_child_query(dq, temp_tables)
         if tags:
@@ -2310,19 +2311,28 @@ class SQLJoin(Step):
                 )
             )
 
-        if not any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps):
+        if not (
+            (materialize and dq.steps)
+            or any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps)
+        ):
             return query.subquery(dq.table.name)
 
         warehouse = self.catalog.warehouse
+        sys_cols = {c.name for c in warehouse.dataset_row_cls.sys_columns()}
         columns = [
             c if isinstance(c, Column) else Column(c.name, c.type)
             for c in query.subquery().columns
+            if c.name not in sys_cols
         ]
         table = warehouse.create_dataset_rows_table(
             warehouse.temp_table_name(), columns=columns
         )
         temp_tables.append(table.name)
-        warehouse.insert_into(table, query)
+        warehouse.insert_into(
+            table,
+            query,
+            preserve_sys_ids="sys__id" in query.selected_columns,
+        )
         return table.select().subquery(dq.table.name)
 
     def bind_and_validate_expression(
