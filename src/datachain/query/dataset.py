@@ -6,7 +6,9 @@ import secrets
 import string
 import subprocess
 import sys
+import threading
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import copy
 from functools import wraps
@@ -212,6 +214,36 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
     )
 
 
+@attrs.define
+class _JobUDFState:
+    materialized_inputs: set[str] = attrs.Factory(set)
+    edges: dict[str, set[str]] = attrs.Factory(lambda: defaultdict(set))
+
+
+_job_udf_states: dict[str, _JobUDFState] = defaultdict(_JobUDFState)
+_job_udf_states_lock = threading.Lock()
+
+
+def clear_job_udf_states() -> None:
+    with _job_udf_states_lock:
+        _job_udf_states.clear()
+
+
+def _record_job_edge(job_id: str, src_hash: str, dst_hash: str) -> None:
+    with _job_udf_states_lock:
+        _job_udf_states[job_id].edges[src_hash].add(dst_hash)
+
+
+def _is_input_materialized_in_job(job_id: str, hash_input: str) -> bool:
+    with _job_udf_states_lock:
+        return hash_input in _job_udf_states[job_id].materialized_inputs
+
+
+def _mark_input_materialized_in_job(job_id: str, hash_input: str) -> None:
+    with _job_udf_states_lock:
+        _job_udf_states[job_id].materialized_inputs.add(hash_input)
+
+
 class QueryState:
     """Tracks which terminal SQL clauses have been applied to the in-flight
     query during ``DatasetQuery.apply_steps``.
@@ -223,8 +255,17 @@ class QueryState:
     underlying rows instead of the materialized state output.
     """
 
-    def __init__(self, warehouse: "AbstractWarehouse") -> None:
+    def __init__(
+        self,
+        warehouse: "AbstractWarehouse",
+        in_flight_tables: set[str] | None = None,
+    ) -> None:
         self.warehouse = warehouse
+        self.in_flight_tables: set[str] = (
+            in_flight_tables if in_flight_tables is not None else set()
+        )
+        self.has_upstream_udf = False
+        self.isolated_udfs = False
         self.reset()
 
     def reset(self) -> None:
@@ -500,8 +541,12 @@ class Subtract(Step):
     ) -> "StepResult":
         source_query = query_generator.select()
         right_before = len(self.dq.temp_table_names)
-        target_full = self.dq.apply_steps().select()
+        target_full = self.dq.apply_steps(
+            in_flight_tables=state.in_flight_tables
+        ).select()
         temp_tables.extend(self.dq.temp_table_names[right_before:])
+        if _has_udf(self.dq.steps):
+            state.has_upstream_udf = True
         # Exclude sys columns from target - only key columns are used for matching
         target_query = target_full.with_only_columns(
             *(c for c in target_full.selected_columns if not c.name.startswith("sys__"))
@@ -1111,8 +1156,75 @@ class UDFStep(Step, ABC):
     def warehouse(self):
         return self.session.catalog.warehouse
 
+    def _needs_input_refresh(
+        self, _hash: str, job: "Job", *, has_upstream_udf: bool = False
+    ) -> bool:
+        if not env2bool("DATACHAIN_IGNORE_CHECKPOINTS", undefined=False):
+            return False
+        return has_upstream_udf or not _is_input_materialized_in_job(job.id, _hash)
+
+    def _invalidate_job_dependents(
+        self,
+        job: Job,
+        group_id: str,
+        root_hash: str,
+        in_flight_tables: set[str] | None = None,
+        *,
+        drop_root_input: bool = False,
+    ) -> None:
+        in_flight = in_flight_tables or set()
+        with _job_udf_states_lock:
+            state = _job_udf_states.get(job.id)
+            edges = (
+                {src: set(dsts) for src, dsts in state.edges.items()} if state else {}
+            )
+
+        descendants: set[str] = set()
+        queue = [root_hash]
+        while queue:
+            new = (edges.get(queue.pop(), set()) - descendants) - {root_hash}
+            descendants.update(new)
+            queue.extend(new)
+
+        droppable_hashes = {
+            h
+            for h in (descendants | ({root_hash} if drop_root_input else set()))
+            if Checkpoint.input_table_name(group_id, h) not in in_flight
+        }
+        tables_to_drop = [
+            name
+            for h in droppable_hashes
+            if self.warehouse.db.has_table(
+                name := Checkpoint.input_table_name(group_id, h)
+            )
+        ]
+        if tables_to_drop:
+            self.warehouse.cleanup_tables(tables_to_drop)
+
+        with _job_udf_states_lock:
+            _job_udf_states[job.id].materialized_inputs -= droppable_hashes
+
+        if descendants:
+            to_delete = [
+                cp.id
+                for cp in self.metastore.list_checkpoints(
+                    [job.id], status=CheckpointStatus.ACTIVE
+                )
+                if cp.hash in descendants
+            ]
+            if to_delete:
+                self.metastore.update_checkpoints(
+                    to_delete, status=CheckpointStatus.DELETED
+                )
+
     def get_or_create_input_table(
-        self, query: Select, _hash: str, job: "Job | None"
+        self,
+        query: Select,
+        _hash: str,
+        job: "Job | None",
+        *,
+        in_flight_tables: set[str] | None = None,
+        has_upstream_udf: bool = False,
     ) -> "Table":
         """
         Get or create input table for the given hash.
@@ -1122,15 +1234,22 @@ class UDFStep(Step, ABC):
 
         Returns the input table.
         """
-        group_id = (job.run_group_id or job.id) if job else str(uuid4())
+        if job is None:
+            input_table_name = Checkpoint.input_table_name(str(uuid4()), _hash)
+            return self.warehouse.create_pre_udf_table(query, input_table_name)
+
+        group_id = job.run_group_id or job.id
         input_table_name = Checkpoint.input_table_name(group_id, _hash)
 
-        # Check if input table already exists (created by ancestor job)
-        if self.warehouse.db.has_table(input_table_name):
+        if self._needs_input_refresh(_hash, job, has_upstream_udf=has_upstream_udf):
+            self._invalidate_job_dependents(job, group_id, _hash, in_flight_tables)
+            self.warehouse.cleanup_tables([input_table_name])
+        elif self.warehouse.db.has_table(input_table_name):
             return self.warehouse.get_table(input_table_name)
 
-        # Create input table from original query
-        return self.warehouse.create_pre_udf_table(query, input_table_name)
+        table = self.warehouse.create_pre_udf_table(query, input_table_name)
+        _mark_input_materialized_in_job(job.id, _hash)
+        return table
 
     def _get_partition_table_for_continue(
         self, checkpoint: Checkpoint, _hash: str, job: Job
@@ -1166,14 +1285,23 @@ class UDFStep(Step, ABC):
         job: "Job | None" = None,
         ch_partial: "Checkpoint | None" = None,
         _continue: bool = False,
-    ) -> tuple[Select, bool]:
+        *,
+        in_flight_tables: set[str] | None = None,
+        has_upstream_udf: bool = False,
+    ) -> tuple[Select, "Table", bool]:
         """Create input and partition tables for partition_by.
 
-        Returns (updated_query, continue_flag). The continue flag may be set
-        to False if the parent partition table is missing and we fall back
-        to creating a fresh one.
+        Returns (updated_query, input_table, continue_flag). The continue flag
+        may be set to False if the parent partition table is missing and we
+        fall back to creating a fresh one.
         """
-        input_table = self.get_or_create_input_table(query, hash_input, job)
+        input_table = self.get_or_create_input_table(
+            query,
+            hash_input,
+            job,
+            in_flight_tables=in_flight_tables,
+            has_upstream_udf=has_upstream_udf,
+        )
         query = self.get_input_query(input_table.name, query)
 
         if _continue:
@@ -1203,6 +1331,9 @@ class UDFStep(Step, ABC):
             partition_tbl = self.create_partitions_table(query)
             temp_tables.append(partition_tbl.name)
 
+        if job and in_flight_tables is not None:
+            in_flight_tables.add(partition_tbl.name)
+
         # On SQLite, the partition table's index on (sys__partition_id, rowid)
         # lets each input page seek to its first row instead of sorting. The
         # alias is required on ClickHouse when continuing from a reflected
@@ -1218,7 +1349,35 @@ class UDFStep(Step, ABC):
             ),
             part.c[PARTITION_COLUMN_ID],
         )
-        return result_query, _continue
+        return result_query, input_table, _continue
+
+    def _conflicts_with_in_flight(
+        self,
+        job: Job,
+        hash_input: str,
+        hash_output: str,
+        partial_hash: str,
+        state: "QueryState",
+    ) -> bool:
+        in_flight = state.in_flight_tables
+        if not in_flight:
+            return False
+        group_id = job.run_group_id or job.id
+        input_name = Checkpoint.input_table_name(group_id, hash_input)
+        return (
+            (
+                input_name in in_flight
+                and self._needs_input_refresh(
+                    hash_input, job, has_upstream_udf=state.has_upstream_udf
+                )
+            )
+            or Checkpoint.output_table_name(job.id, hash_output) in in_flight
+            or Checkpoint.partial_output_table_name(job.id, partial_hash) in in_flight
+            or (
+                self.partition_by is not None
+                and Checkpoint.partition_table_name(job.id, hash_input) in in_flight
+            )
+        )
 
     def apply(
         self,
@@ -1252,25 +1411,12 @@ class UDFStep(Step, ABC):
             + UDF_OUTPUT_FORMAT
         ).hexdigest()
 
-        if not checkpoints_enabled:
-            if self.partition_by is not None:
-                query, _ = self._prepare_partition_query(
-                    query,
-                    hash_input,
-                    temp_tables,
-                )
-            output_table, input_table = self._run_from_scratch(
-                partial_hash,
-                hash_output,
-                hash_input,
-                query,
-                None,
-                checkpoints_enabled=False,
-            )
-            # No checkpoints — tables won't be reused, register for cleanup
-            temp_tables.append(output_table.name)
-            temp_tables.append(input_table.name)
-        else:
+        job = None
+        ch = None
+        ch_partial = None
+        _skip = False
+        _continue = False
+        if checkpoints_enabled and not state.isolated_udfs:
             job = self.session.get_or_create_job()
 
             ch = self._find_udf_checkpoint(job, hash_output)
@@ -1282,15 +1428,47 @@ class UDFStep(Step, ABC):
             _continue = bool(
                 not _skip and ch_partial and not self.is_single_partition_aggregator
             )
+            if (
+                not _skip
+                and not _continue
+                and self._conflicts_with_in_flight(
+                    job, hash_input, hash_output, partial_hash, state
+                )
+            ):
+                state.isolated_udfs = True
 
+        input_table = None
+        if not checkpoints_enabled or state.isolated_udfs:
+            if self.partition_by is not None:
+                query, input_table, _ = self._prepare_partition_query(
+                    query,
+                    hash_input,
+                    temp_tables,
+                )
+            output_table, input_table = self._run_from_scratch(
+                partial_hash,
+                hash_output,
+                hash_input,
+                query,
+                None,
+                checkpoints_enabled=False,
+                input_table=input_table,
+            )
+            # No checkpoints — tables won't be reused, register for cleanup
+            temp_tables.append(output_table.name)
+            temp_tables.append(input_table.name)
+        else:
+            assert job is not None
             if self.partition_by is not None and not _skip:
-                query, _continue = self._prepare_partition_query(
+                query, input_table, _continue = self._prepare_partition_query(
                     query,
                     hash_input,
                     temp_tables,
                     job=job,
                     ch_partial=ch_partial,
                     _continue=_continue,
+                    in_flight_tables=state.in_flight_tables,
+                    has_upstream_udf=state.has_upstream_udf,
                 )
 
             if _skip:
@@ -1309,18 +1487,39 @@ class UDFStep(Step, ABC):
                         ch,
                     )
                     output_table, input_table = self._run_from_scratch(
-                        partial_hash, ch.hash, hash_input, query, job
+                        partial_hash,
+                        ch.hash,
+                        hash_input,
+                        query,
+                        job,
+                        in_flight_tables=state.in_flight_tables,
+                        has_upstream_udf=state.has_upstream_udf,
                     )
             elif _continue:
                 assert ch_partial
                 output_table, input_table = self._continue_udf(
-                    ch_partial, hash_output, hash_input, query, job
+                    ch_partial,
+                    hash_output,
+                    hash_input,
+                    query,
+                    job,
+                    input_table=input_table,
                 )
             else:
                 output_table, input_table = self._run_from_scratch(
-                    partial_hash, hash_output, hash_input, query, job
+                    partial_hash,
+                    hash_output,
+                    hash_input,
+                    query,
+                    job,
+                    input_table=input_table,
+                    in_flight_tables=state.in_flight_tables,
+                    has_upstream_udf=state.has_upstream_udf,
                 )
+            state.in_flight_tables.add(input_table.name)
+            state.in_flight_tables.add(output_table.name)
 
+        state.has_upstream_udf = True
         # Create result query from output table
         input_query = self.get_input_query(input_table.name, query)
         q, cols = self.create_result_query(output_table, input_query)
@@ -1421,6 +1620,10 @@ class UDFStep(Step, ABC):
         query,
         job: "Job | None",
         checkpoints_enabled: bool = True,
+        input_table: "Table | None" = None,
+        *,
+        in_flight_tables: set[str] | None = None,
+        has_upstream_udf: bool = False,
     ) -> tuple["Table", "Table"]:
         """Execute UDF from scratch. Returns (output_table, input_table)."""
         run_id = job.id if job else str(uuid4())  # unique ID for table naming
@@ -1432,11 +1635,21 @@ class UDFStep(Step, ABC):
             self._run_group_id_short(job),
         )
 
+        if input_table is None:
+            input_table = self.get_or_create_input_table(
+                query,
+                hash_input,
+                job,
+                in_flight_tables=in_flight_tables,
+                has_upstream_udf=has_upstream_udf,
+            )
+
         partial_checkpoint = None
         if checkpoints_enabled and job:
             partial_checkpoint = self.metastore.get_or_create_checkpoint(
                 job.id, partial_hash, partial=True
             )
+            _record_job_edge(job.id, hash_input, partial_hash)
             logger.debug(
                 "UDF(%s) [job=%s run_group=%s]: Created partial checkpoint hash=%s",
                 self._udf_name,
@@ -1444,8 +1657,6 @@ class UDFStep(Step, ABC):
                 self._run_group_id_short(job),
                 partial_hash[:8],
             )
-
-        input_table = self.get_or_create_input_table(query, hash_input, job)
 
         partial_table_name = Checkpoint.partial_output_table_name(run_id, partial_hash)
         parts_name = parts_table_name(partial_table_name)
@@ -1472,6 +1683,7 @@ class UDFStep(Step, ABC):
 
         if checkpoints_enabled and job:
             rows_input = self.warehouse.table_rows_count(input_table)
+            _record_job_edge(job.id, hash_input, hash_output)
             self._finish_checkpoint(
                 job,
                 partial_checkpoint,
@@ -1484,11 +1696,24 @@ class UDFStep(Step, ABC):
                 rows_input_reused=0,
                 rows_output_reused=0,
             )
+            self._invalidate_job_dependents(
+                job,
+                job.run_group_id or job.id,
+                hash_output,
+                in_flight_tables,
+                drop_root_input=True,
+            )
 
         return output_table, input_table
 
     def _continue_udf(
-        self, checkpoint: Checkpoint, hash_output: str, hash_input: str, query, job: Job
+        self,
+        checkpoint: Checkpoint,
+        hash_output: str,
+        hash_input: str,
+        query,
+        job: Job,
+        input_table: "Table | None" = None,
     ) -> tuple["Table", "Table"]:
         """
         Continue UDF from partial checkpoint. The checkpoint may be from the
@@ -1522,8 +1747,10 @@ class UDFStep(Step, ABC):
             partial_checkpoint = self.metastore.get_or_create_checkpoint(
                 job.id, checkpoint.hash, partial=True
             )
+        _record_job_edge(job.id, hash_input, checkpoint.hash)
 
-        input_table = self.get_or_create_input_table(query, hash_input, job)
+        if input_table is None:
+            input_table = self.get_or_create_input_table(query, hash_input, job)
 
         # Locate the source partial table using the checkpoint's job_id
         source_name = Checkpoint.partial_output_table_name(
@@ -1584,7 +1811,12 @@ class UDFStep(Step, ABC):
                 checkpoint,
             )
             return self._run_from_scratch(
-                checkpoint.hash, hash_output, hash_input, query, job
+                checkpoint.hash,
+                hash_output,
+                hash_input,
+                query,
+                job,
+                input_table=input_table,
             )
 
         if parts is not None:
@@ -2185,11 +2417,21 @@ class SQLUnion(Step):
         **kwargs,
     ) -> StepResult:
         left_before = len(self.query1.temp_table_names)
-        q1 = self.query1.apply_steps().select().subquery()
+        q1 = (
+            self.query1.apply_steps(in_flight_tables=state.in_flight_tables)
+            .select()
+            .subquery()
+        )
         temp_tables.extend(self.query1.temp_table_names[left_before:])
         right_before = len(self.query2.temp_table_names)
-        q2 = self.query2.apply_steps().select().subquery()
+        q2 = (
+            self.query2.apply_steps(in_flight_tables=state.in_flight_tables)
+            .select()
+            .subquery()
+        )
         temp_tables.extend(self.query2.temp_table_names[right_before:])
+        if _has_udf(self.query1.steps) or _has_udf(self.query2.steps):
+            state.has_upstream_udf = True
 
         columns1 = _drop_system_columns(q1.columns)
         columns2 = _drop_system_columns(q2.columns)
@@ -2290,9 +2532,10 @@ class SQLJoin(Step):
         dq: "DatasetQuery",
         temp_tables: list[str],
         tags: tuple[tuple[str, str], ...] = (),
+        in_flight_tables: set[str] | None = None,
     ) -> sa.Subquery:
         temp_tables_before = len(dq.temp_table_names)
-        query = dq.apply_steps().select()
+        query = dq.apply_steps(in_flight_tables=in_flight_tables).select()
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2393,8 +2636,14 @@ class SQLJoin(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1 = self.get_query(self.query1, temp_tables, self.left_tags)
-        q2 = self.get_query(self.query2, temp_tables, self.right_tags)
+        q1 = self.get_query(
+            self.query1, temp_tables, self.left_tags, state.in_flight_tables
+        )
+        q2 = self.get_query(
+            self.query2, temp_tables, self.right_tags, state.in_flight_tables
+        )
+        if _has_udf(self.query1.steps) or _has_udf(self.query2.steps):
+            state.has_upstream_udf = True
 
         q1_columns = _drop_system_columns(q1.c)
         right_columns = _drop_system_columns(q2.c)
@@ -2603,6 +2852,13 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
                 # Window partition_by / order_by specs wrap the column name in .element.
                 names.add(name)
     return names
+
+
+def _has_udf(steps: Sequence[Step]) -> bool:
+    return any(
+        isinstance(s, UDFStep) or any(_has_udf(sub.steps) for sub in s.sub_queries)
+        for s in steps
+    )
 
 
 def _used_columns(steps: Sequence[Step]) -> set[str] | None:
@@ -2873,7 +3129,7 @@ class DatasetQuery:
             for sub_query in step.sub_queries:
                 sub_query.resolve_all_listings()
 
-    def apply_steps(self) -> QueryGenerator:
+    def apply_steps(self, in_flight_tables: set[str] | None = None) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
         sqlalchemy.SelectBase.
@@ -2918,7 +3174,7 @@ class DatasetQuery:
         _hash = hasher.hexdigest()
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
-        state = QueryState(self.catalog.warehouse)
+        state = QueryState(self.catalog.warehouse, in_flight_tables=in_flight_tables)
         for i, step in enumerate(query.steps):
             hash_input = _hash
             step = _project_step(step, query.steps[i + 1 :])
@@ -2934,6 +3190,10 @@ class DatasetQuery:
                 hash_output=hash_output,
                 checkpoints_enabled=self.checkpoints_enabled,
             )  # a chain of steps linked by results
+            if job := self.session.get_job():
+                _record_job_edge(job.id, hash_input, hash_output)
+                for sub in step.sub_queries:
+                    _record_job_edge(job.id, sub.hash(), hash_output)
             self.dependencies.update(result.dependencies)
             # Most non-SQLClause steps materialize a fresh relation, so any
             # prior query-state flags no longer apply. Steps that preserve the
