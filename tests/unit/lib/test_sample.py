@@ -9,12 +9,16 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 
 import datachain as dc
-from datachain import C
+from datachain import C, File
 from datachain.lib.dc.sample import _parse_sample_args
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainColumnError
+from datachain.query.sample import SQLSample
+from datachain.sql import types as sql_types
 
 
 class _Episode(dc.DataModel):
@@ -614,6 +618,8 @@ def test_sample_query_hash_stability_and_canonicalization(test_session):
     assert _h({None: 1, "a": 2}, strata="grp", seed=5) == _h(
         {"a": 2, None: 1}, strata="grp", seed=5
     )
+    assert _h(3) != _h(3)
+    assert _h(3, seed=42) == _h(3, seed=42)
     assert _h(frac=0.5) != _h(frac=0.5)
 
 
@@ -727,3 +733,105 @@ def test_sample_datetime_literal_nul_bytes_and_dup_sys_id(test_session, monkeypa
         and all(s == 1 for s, _ in recs)
         and len({g for _, g in recs}) == 1
     )
+
+
+def test_sample_simple_n_routes_through_sql_sample(test_session):
+    ordered = dc.read_values(k=list(range(30)), session=test_session).order_by("k")
+    order_draws = {tuple(ordered.sample(3).to_values("k")) for _ in range(10)}
+    assert len(order_draws) > 1 and order_draws != {(0, 1, 2)}
+
+    chain = dc.read_values(id=list(range(100)), session=test_session)
+    assert chain.sample(3)._query.hash() != chain.sample(3)._query.hash()
+
+    saved1 = chain.sample(3).save("sample_fresh_save_ds")
+    saved2 = chain.sample(3).save("sample_fresh_save_ds")
+    saved3 = chain.sample(3).save("sample_fresh_save_ds")
+    assert (
+        saved1.version == "1.0.0"
+        and saved2.version == "1.0.1"
+        and saved3.version == "1.0.2"
+    )
+    assert len({tuple(sorted(s.to_values("id"))) for s in (saved1, saved2, saved3)}) > 1
+
+    no_prob = sorted(chain.sample(3, seed=42).to_values("id"))
+    with_prob = sorted(chain.sample(3, seed=42, prob_col="p").to_values("id"))
+    assert len(no_prob) == 3 and no_prob == with_prob
+
+    ord_no_prob = sorted(chain.order_by("id").sample(3, seed=42).to_list("id"))
+    ord_with_prob = sorted(
+        chain.order_by("id").sample(3, seed=42, prob_col="p").to_list("id")
+    )
+    assert len(ord_no_prob) == 3 and ord_no_prob == ord_with_prob
+
+
+def test_sample_no_sys_id_skips_non_orderable_columns(test_session):
+    ch = dc.read_values(
+        id=[1, 2, 3, 4],
+        file=[File(path=f"f{i}.txt") for i in range(4)],
+        tags=[[f"t{i}"] for i in range(4)],
+        meta=[{"k": i} for i in range(4)],
+        session=test_session,
+    )
+    unioned = ch.union(ch)
+    assert "sys" not in unioned.signals_schema.values
+
+    sampled = unioned.sample(3, seed=42)
+    recs = sampled.to_records()
+    assert len(recs) == 3
+    assert all(isinstance(f, File) for f in sampled.to_values("file"))
+    assert sorted(r["id"] for r in recs) == sorted(
+        unioned.sample(3, seed=42).to_values("id")
+    )
+
+    sql_text = str(
+        sampled._query.apply_steps()
+        .select()
+        .compile(dialect=test_session.catalog.warehouse.db.dialect)
+    )
+    win_order = sql_text.rsplit("ORDER BY ", 1)[1].split(")", 1)[0]
+    assert "file__path" in win_order
+    assert "file__location" not in win_order
+    assert "tags" not in win_order
+    assert "meta" not in win_order
+
+    unioned_sub, _ = SQLSample._ensure_row_keys(
+        unioned._query.apply_steps().select().subquery(), ()
+    )
+    pg_win_sql = str(sa.select(unioned_sub).compile(dialect=postgresql.dialect()))
+    pg_win_order = pg_win_sql.split("ORDER BY ", 1)[1].split(")", 1)[0]
+    assert "file__path" in pg_win_order
+    assert "file__location" not in pg_win_order
+    assert "tags" not in pg_win_order
+    assert "meta" not in pg_win_order
+
+    non_orderable = dc.read_values(
+        tags=[["a"], ["b"], ["c"]],
+        meta=[{"k": 1}, {"k": 2}, {"k": 3}],
+        session=test_session,
+    ).union(
+        dc.read_values(
+            tags=[["d"], ["e"], ["f"]],
+            meta=[{"k": 4}, {"k": 5}, {"k": 6}],
+            session=test_session,
+        )
+    )
+    no_ord_sample = non_orderable.sample(2, seed=42)
+    assert len(no_ord_sample.to_records()) == 2
+    no_ord_sub, _ = SQLSample._ensure_row_keys(
+        non_orderable._query.apply_steps().select().subquery(), ()
+    )
+    no_ord_sql = str(sa.select(no_ord_sub).compile(dialect=postgresql.dialect()))
+    assert "row_number() OVER ()" in no_ord_sql
+
+    tbl = sa.table(
+        "non_orderable_src",
+        sa.column("j1", sql_types.JSON()),
+        sa.column("j2", sa.types.JSON()),
+        sa.column("a1", sql_types.Array(sql_types.String())),
+        sa.column("a2", sa.types.ARRAY(sa.String())),
+        sa.column("n1", sa.types.NullType()),
+    )
+    sub, key_names = SQLSample._ensure_row_keys(sa.select(tbl).subquery(), ())
+    assert len(key_names) == 1
+    sub_sql = str(sa.select(sub).compile(dialect=postgresql.dialect()))
+    assert "row_number() OVER ()" in sub_sql

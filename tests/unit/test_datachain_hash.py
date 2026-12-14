@@ -331,7 +331,7 @@ def test_all_possible_steps(test_session, project):
             )
             .merge(players_chain, "persons.name", "player.name")
             .distinct("persons.name")
-            .sample(10)
+            .sample(10, seed=42)
             .offset(2)
             .limit(5)
             .group_by(age_avg=func.avg("persons.ages"), partition_by="persons.name")
@@ -380,3 +380,11 @@ def test_diff(test_session, project):
     h2 = _build_chain()._query.hash()
     assert h1 == h2
     assert is_sha256_hex(h1)
+
+
+def test_sample_without_seed_hash_differs(test_session):
+    chain = dc.read_values(num=list(range(10)), session=test_session)
+    assert chain.sample(3)._query.hash() != chain.sample(3)._query.hash()
+    assert (
+        chain.sample(3, seed=42)._query.hash() == chain.sample(3, seed=42)._query.hash()
+    )

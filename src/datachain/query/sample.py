@@ -77,6 +77,25 @@ def _unique_label(prefix: str, existing_names: set[str]) -> str:
     return candidate
 
 
+def _is_orderable_leaf(col: ColumnElement) -> bool:
+    t = col.type() if isinstance(col.type, type) else col.type
+    if isinstance(
+        t,
+        (
+            sql_types.JSON,
+            sql_types.Array,
+            sa.types.JSON,
+            sa.types.ARRAY,
+            sa.types.NullType,
+        ),
+    ):
+        return False
+    try:
+        return t.python_type not in (dict, list, object)
+    except (AttributeError, NotImplementedError):
+        return False
+
+
 def _check_stratum_group_integrity(
     warehouse: "AbstractWarehouse",
     src: Any,
@@ -186,7 +205,9 @@ class SQLSample(Step):
         if "sys__id" in base_sub.c:
             return base_sub, ("sys__id",)
         rid_label = _unique_label("__dc_sample_rid", set(base_sub.c.keys()))
-        order_cols = [sa.nulls_last(c) for c in base_sub.c] or None
+        order_cols = [
+            sa.nulls_last(c) for c in base_sub.c if _is_orderable_leaf(c)
+        ] or None
         row_id = sa.cast(
             f.row_number().over(order_by=order_cols), sql_types.Int64()
         ).label(rid_label)

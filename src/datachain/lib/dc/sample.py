@@ -330,21 +330,6 @@ def sample_chain(
     """
     if (n is None) == (frac is None):
         raise ValueError("Specify exactly one of 'n' or 'frac'.")
-    if (
-        n is not None
-        and not isinstance(n, dict)
-        and by is None
-        and strata is None
-        and seed is None
-        and prob_col is None
-    ):
-        n_int = _parse_nonneg_int(
-            n,
-            err_msg=f"n must be an int or dict, got {type(n).__name__}",
-            type_err=TypeError,
-            label="n",
-        )
-        return chain._evolve(query=chain._query.sample(n_int))
 
     is_frac, target, effective_seed, by_db_cols, strata_db_cols = _parse_sample_args(
         chain.signals_schema, n, frac, by, strata, seed, prob_col
