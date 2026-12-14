@@ -6,6 +6,7 @@ from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
+from datachain.sql.types import Boolean, Float, Int64, SQLType, String
 from datachain.sql.utils import compiler_not_implemented
 
 _PATH_STEP = re.compile(
@@ -19,6 +20,12 @@ _CH_NULL_TYPES = {
     int: "Nullable(Int64)",
     float: "Nullable(Float64)",
     bool: "Nullable(Bool)",
+}
+_SQL_TYPES: dict[type, type[SQLType]] = {
+    str: String,
+    int: Int64,
+    float: Float,
+    bool: Boolean,
 }
 
 
@@ -53,6 +60,8 @@ class json_extract(FunctionElement):  # noqa: N801
         normalized, self.path_parts = path
         super().__init__(col, normalized)
         self.result_type = result_type
+        if (sql_type := _SQL_TYPES.get(result_type)) is not None:
+            self.type = sql_type()
 
 
 compiler_not_implemented(json_extract)

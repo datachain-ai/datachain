@@ -6,7 +6,9 @@ from sqlalchemy.exc import CompileError
 
 import datachain as dc
 from datachain import func
+from datachain.hash_utils import hash_column_elements, serialize_column_element
 from datachain.lib.utils import DataChainParamsError
+from datachain.query.dataset import SQLMutate, SQLOrderBy
 from datachain.sql.functions.json import json_extract, parse_path
 from tests.utils import clickhouse_dialect
 
@@ -453,3 +455,61 @@ def test_clickhouse_sql_compilation():
         sa.select(json_extract(sa.column("doc"), parse_path("v"), dict)).compile(
             dialect=d
         )
+
+
+def test_json_extract_hashing_includes_result_type(test_session):
+    types = (str, int, float, bool)
+    raw_col = sa.column("doc")
+    path = parse_path("$.x")
+
+    serialized = [
+        serialize_column_element(json_extract(raw_col, path, rt)) for rt in types
+    ]
+    assert [item["result_type"] for item in serialized] == [rt.__name__ for rt in types]
+    assert len({json.dumps(item, sort_keys=True) for item in serialized}) == len(types)
+    assert len(
+        {hash_column_elements([json_extract(raw_col, path, rt)]) for rt in types}
+    ) == len(types)
+    assert len(
+        {SQLOrderBy((json_extract(raw_col, path, rt),)).hash() for rt in types}
+    ) == len(types)
+    assert len(
+        {
+            SQLMutate(
+                (json_extract(raw_col, path, rt).label("x"),), new_schema=None
+            ).hash()
+            for rt in types
+        }
+    ) == len(types)
+
+    chain = dc.read_values(doc=['{"x": 1}'], session=test_session)
+    assert len(
+        {
+            chain.mutate(
+                x=func.json_extract("doc", "$.x", result_type=rt)
+            )._query.hash()
+            for rt in types
+        }
+    ) == len(types)
+    assert len(
+        {
+            chain.mutate(
+                x=func.isnone(func.json_extract("doc", "$.x", result_type=rt))
+            )._query.hash()
+            for rt in types
+        }
+    ) == len(types)
+    assert len(
+        {
+            chain.order_by(
+                func.json_extract("doc", "$.x", result_type=rt)
+            )._query.hash()
+            for rt in types
+        }
+    ) == len(types)
+    assert len(
+        {
+            chain.order_by(json_extract(dc.C("doc"), path, rt))._query.hash()
+            for rt in types
+        }
+    ) == len(types)

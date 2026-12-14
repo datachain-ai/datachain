@@ -42,7 +42,7 @@ from datachain.func import literal
 from datachain.func.array import cosine_distance, euclidean_distance
 from datachain.func.base import Function
 from datachain.func.func import Func
-from datachain.func.window import validate_window_placement
+from datachain.func.window import contains_window, validate_window_placement
 from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
@@ -2137,10 +2137,23 @@ class DataChain:
                 if not unchanged:
                     raise delta_key_changed_error(name, method)
 
+    def _check_delta_window_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
+        if (
+            self.delta
+            and not self.delta_unsafe
+            and any(contains_window(expr) for expr in kwargs.values())
+        ):
+            raise NotImplementedError(
+                f"Cannot use window functions in {method} with delta datasets - may"
+                " cause inconsistency. Compute after save(), or set delta_unsafe=True"
+                " on every participating delta source to allow this operation."
+            )
+
     def _mutate(self, method: str, **kwargs) -> "Self":
         from sqlalchemy.sql.sqltypes import NullType
 
         self._check_delta_key_mutation(method, kwargs)
+        self._check_delta_window_mutation(method, kwargs)
 
         primitives = (bool, str, int, float)
 

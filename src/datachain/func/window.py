@@ -263,7 +263,9 @@ def contains_window(obj: Any) -> bool:
             obj.value
         )
     children = (
-        obj
+        obj.values()
+        if isinstance(obj, dict)
+        else obj
         if isinstance(obj, (tuple, list))
         else obj.get_children()
         if isinstance(obj, ClauseElement)
