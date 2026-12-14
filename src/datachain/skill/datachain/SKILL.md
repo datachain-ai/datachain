@@ -409,7 +409,7 @@ durability or a fixed checkpoint interval. Do not rewrite the pipeline into a ma
 
 ### Evaluate outputs with checks and LLM judges
 
-Run zero-token `dc.checks.*` (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`) before spending tokens, use `dc.evals.judge()` for rubric grading (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`), and use `dc.llm.*` for general extraction or generation. Always `.save()` judge outputs before filtering.
+Run zero-token `dc.checks.*` (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`) before spending tokens (use `.settings(prefetch=0)` for per-file error isolation; filter failures with `dc.C("x.passed") == False` and errors with `dc.C("x.error").isnot(None)` because `~dc.C("x.passed")` skips `None` rows). Use `dc.evals.judge()` for rubric grading (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"`, `Windowed(agg="min"|"max")`, and fails fast on 401/403/404), and use `dc.llm.*` for general extraction or generation. Always `.save()` judge outputs before filtering.
 
 ### Export
 

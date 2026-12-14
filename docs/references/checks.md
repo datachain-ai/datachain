@@ -10,7 +10,16 @@ for rows that actually need judgment in [`datachain.evals`](evals.md) or
 [`datachain.llm`](llm.md).
 
 Pass any check to `.map()` to get a `Check` column (`passed`, `rules`,
-`details`, `error`).
+`details`, `error`). Every `Check` follows a strict three-state contract:
+`passed=True` (clean, empty `rules`/`details`, `error=None`), `passed=False`
+(non-empty unique `rules`, capped `details` with no matched values stored), or
+`passed=None` (check could not run, `error` set).
+
+When scanning storage files, pass `.settings(prefetch=0)` so storage read
+errors are isolated per row as `error="read_error: ..."` instead of aborting
+prefetch. Note that `~C("leak.passed")` excludes rows where `passed` is `None`
+(unread/error rows)—filter failed rows with `C("leak.passed") == False` and
+errors with `C("leak.error").isnot(None)`.
 
 ```python
 import datachain as dc
@@ -26,10 +35,12 @@ checked = (
     .save("checked")
 )
 # leak: [Check(passed=True, rules=[], details=[], error=None),
-#        Check(passed=False, rules=["openai"], details=["offset 6 [redacted]"], error=None)]
+#        Check(passed=False, rules=["openai"], details=["openai@offset 6"], error=None)]
 
 # Filter by status or matched rule at database speed, then grade clean rows:
 openai_leaks = checked.filter(func.array.contains("leak.rules", "openai"))
+failed = checked.filter(C("leak.passed") == False)
+errors = checked.filter(C("leak.error").isnot(None))
 scored = (
     checked.filter(C("leak.passed") & C("pii.passed"))
     .settings(llm="openai/gpt-4o-mini")
@@ -38,6 +49,8 @@ scored = (
 ```
 
 ::: datachain.checks.Check
+
+::: datachain.checks.CheckSpec
 
 ::: datachain.checks.secrets
 

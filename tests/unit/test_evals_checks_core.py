@@ -64,9 +64,10 @@ def _run_judge(
 def test_exports_and_builtin_models(test_session):
     assert hasattr(dc, "evals")
     assert hasattr(dc, "checks")
-    assert sorted(evals.__all__) == ["Score", "Windowed", "judge"]
+    assert sorted(evals.__all__) == ["JudgeSpec", "Score", "Windowed", "judge"]
     assert sorted(checks.__all__) == [
         "Check",
+        "CheckSpec",
         "canary",
         "media",
         "patterns",
@@ -74,13 +75,15 @@ def test_exports_and_builtin_models(test_session):
         "schema",
         "secrets",
     ]
+    assert isinstance(checks.secrets("text"), checks.CheckSpec)
+    assert isinstance(evals.judge("text", "ok?"), evals.JudgeSpec)
 
     for name in ("Score", "Check"):
         assert name in BUILTIN_MODELS
         assert ModelStore.get(name) is not None
 
     score = Score(value=1.0, status="ok", reason="clean run")
-    chk = Check(passed=False, rules=["openai"], details=["offset 7 [redacted]"])
+    chk = Check(passed=False, rules=["openai"], details=["openai@offset 7"])
     row = next(
         iter(
             dc.read_values(score=[score], chk=[chk], session=test_session).to_list(
@@ -91,13 +94,61 @@ def test_exports_and_builtin_models(test_session):
     assert row == (score, chk)
 
 
+def test_check_state_validation_and_roundtrip(test_session):
+    clean = Check(passed=True)
+    failed = Check(passed=False, rules=["openai"], details=["openai@offset 0"])
+    partial = Check(
+        passed=False,
+        rules=["openai"],
+        details=["openai@offset 0"],
+        error="read_error: OSError",
+    )
+    errored = Check(passed=None, error="missing_input: No text to scan")
+
+    with pytest.raises(ValidationError):
+        Check()  # type: ignore[call-arg]
+    for bad_kwargs in (
+        {"passed": True, "rules": ["r"]},
+        {"passed": True, "details": ["d"]},
+        {"passed": True, "error": "err"},
+        {"passed": False},
+        {"passed": False, "details": ["d"]},
+        {"passed": None},
+        {"passed": None, "rules": ["r"], "error": "err"},
+        {"passed": None, "details": ["d"], "error": "err"},
+    ):
+        with pytest.raises(ValidationError):
+            Check(**bad_kwargs)  # type: ignore[arg-type]
+
+    assert dc.read_values(
+        c=[clean, failed, partial, errored], session=test_session
+    ).to_values("c") == [clean, failed, partial, errored]
+
+    assert dc.read_values(c=[clean, None], session=test_session).to_values("c") == [
+        clean,
+        None,
+    ]
+
+    left = dc.read_values(k=[1, 2], session=test_session)
+    right = dc.read_values(k=[1], chk=[clean], session=test_session)
+    left.merge(right, on="k", inner=False).save("check_left_merge")
+    reloaded = dc.read_dataset("check_left_merge", session=test_session)
+    assert sorted(reloaded.to_list("k", "chk"), key=lambda r: r[0]) == [
+        (1, clean),
+        (2, None),
+    ]
+    assert reloaded.select_except("chk.error").count() == 2
+
+
 def test_judge_llm_resolution_and_validation(fake_llm, test_session):
     spec = evals.judge("text", "Is it good?")
     assert spec.llm is None
-    assert spec.retries == 2
+    assert spec.retries == 1
 
     with pytest.raises(ValueError, match="non-empty 'provider/model'"):
         evals.judge("text", "Is it good?", llm="   ")
+    with pytest.raises(ValueError, match="type must be"):
+        evals.judge("text", "Is it good?", type="audio")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="on_error"):
         evals.judge("text", "ok?", llm="openai/gpt-4o-mini", on_error="null")
     with pytest.raises(LLMConfigError, match="no model configured"):
@@ -162,6 +213,7 @@ def test_judge_identity_determinism_and_secret_stripping():
         {"frames": 4},
         {"strategy": "tail"},
         {"allow_abstain": True},
+        {"type": "image"},
     ):
         assert base.identity() != _j(**overrides).identity()
     assert (
@@ -246,31 +298,48 @@ def test_judge_pass_fail_score_none_and_error_isolation(fake_llm, test_session):
 
 
 def test_judge_truncation_and_unified_budget(fake_llm, test_session):
+    fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
+        {"passed": True, "rationale": "looks fine"}
+    )
     long_text = "HEAD_MARKER_" + ("a" * 500) + "_TAIL_MARKER"
 
-    _run_judge(
+    s_short = _run_judge(
+        test_session,
+        ["short"],
+        llm="openai/gpt-4o-mini",
+        max_input_tokens=20,
+        strategy="head_tail",
+    )[0]
+    assert s_short == Score(value=1.0, status="ok", reason="looks fine")
+
+    s_ht = _run_judge(
         test_session,
         [long_text],
         llm="openai/gpt-4o-mini",
         max_input_tokens=20,
         strategy="head_tail",
-    )
+    )[0]
     msg_ht = fake_llm.calls[-1]["messages"][0]["content"]
     assert "HEAD_MARKER" in msg_ht and "TAIL_MARKER" in msg_ht
     assert "...[truncated]..." in msg_ht
+    assert s_ht == Score(value=1.0, status="ok", reason="looks fine [truncated]")
 
-    _run_judge(
+    s_tail = _run_judge(
         test_session,
         [long_text],
         llm="openai/gpt-4o-mini",
         max_input_tokens=20,
         strategy="tail",
-    )
+    )[0]
     msg_tail = fake_llm.calls[-1]["messages"][0]["content"]
     assert "HEAD_MARKER" not in msg_tail and "TAIL_MARKER" in msg_tail
     assert "...[truncated]..." in msg_tail
+    assert s_tail == Score(value=1.0, status="ok", reason="looks fine [truncated]")
 
-    _run_judge(
+    fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
+        {"passed": True, "rationale": ""}
+    )
+    s_empty_reason = _run_judge(
         test_session,
         ["X" * 400],
         context_values=["Y" * 400],
@@ -278,9 +347,69 @@ def test_judge_truncation_and_unified_budget(fake_llm, test_session):
         llm="openai/gpt-4o-mini",
         context="ctx",
         max_input_tokens=25,
-    )
+    )[0]
     body = fake_llm.calls[-1]["messages"][0]["content"].split("\n\n", 2)[2]
     assert len(body) <= 105
+    assert s_empty_reason == Score(value=1.0, status="ok", reason="[truncated]")
+
+
+def test_judge_type_override_and_fail_fast_fatal_errors(fake_llm, test_session):
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(
+        {"passed": True, "rationale": "valid image"}
+    )
+    img_score = _run_judge(
+        test_session,
+        [png_bytes],
+        col="raw",
+        prompt="Is this image clear?",
+        llm="openai/gpt-4o-mini",
+        type="image",
+    )[0]
+    assert img_score == Score(value=1.0, status="ok", reason="valid image")
+    parts = fake_llm.calls[-1]["messages"][0]["content"]
+    assert isinstance(parts, list)
+    assert any(p["type"] == "image_url" for p in parts)
+
+    # Fatal HTTP 401/403/404 errors fail fast instead of recording Score error.
+    for status in (401, 403, 404):
+        fake_llm.fatal_status = status
+        with pytest.raises(RuntimeError, match=f"http {status}"):
+            _run_judge(test_session, ["hi"], prompt="ok?", llm="openai/gpt-4o-mini")
+
+    # Transient HTTP 429/503 still isolate into Score(status="error").
+    for status in (429, 503):
+        fake_llm.fatal_status = status
+        res = _run_judge(test_session, ["hi"], prompt="ok?", llm="openai/gpt-4o-mini")[
+            0
+        ]
+        assert res.status == "error" and str(status) in res.reason
+    fake_llm.fatal_status = None
+
+    # Named auth/permission/not-found exception classes also fail fast.
+    for cls_name in ("AuthenticationError", "PermissionDeniedError", "NotFoundError"):
+        exc_cls = type(cls_name, (Exception,), {})
+        fake_llm.completion = lambda *_a, _c=exc_cls, **_kw: (_ for _ in ()).throw(
+            _c("fatal")
+        )  # type: ignore[method-assign]
+        with pytest.raises(exc_cls, match="fatal"):
+            _run_judge(test_session, ["hi"], prompt="ok?", llm="openai/gpt-4o-mini")
+
+    # Invalid llm_params callable return value propagates TypeError.
+    fn = evals.judge("text", "ok?").bind(
+        BindContext(
+            Settings(llm="openai/gpt-4o-mini", llm_params=lambda: "not-a-dict"), None
+        )
+    )
+    with pytest.raises(TypeError, match="llm_params must resolve to a dict"):
+        fn("hello")
 
 
 def test_judge_and_checks_reject_batch_map(test_session):
@@ -541,14 +670,14 @@ def test_checks_adapter_pickle_immutability_and_validation():
     assert pickle.loads(pickle.dumps(can)).identity() == can.identity()  # noqa: S301
     assert isinstance(sec.config, tuple) and isinstance(sec.salt, tuple)
 
-    # Canary identity ignores marker order/duplicates while keeping [] != None.
+    # Canary identity ignores marker order/duplicates while tracking from_metadata.
     assert (
         checks.canary("text", strings=["b", "a", "a"]).identity()
         == checks.canary("text", strings=["a", "b"]).identity()
     )
     assert (
         checks.canary("text", strings=[]).identity()
-        != checks.canary("text", strings=None).identity()
+        != checks.canary("text", from_metadata=True).identity()
     )
 
     fn_sec = sec.bind(BindContext(Settings(), None))

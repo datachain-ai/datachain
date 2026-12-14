@@ -13,13 +13,14 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 
-from datachain.checks.spec import _RowCheck
+from datachain.checks.security import _MAX_CHECK_DETAILS
+from datachain.checks.spec import CheckSpec
 from datachain.checks.types import Check
 from datachain.hash_utils import hash_callable
 from datachain.lib.file import AudioFile, File, ImageFile, VideoFile
 
-_SCHEMA_FP_VERSION = 2
-_MEDIA_FP_VERSION = 2
+_SCHEMA_FP_VERSION = 3
+_MEDIA_FP_VERSION = 3
 _HEADER_SNIFF_BYTES = 4096
 _STREAM_CHUNK_BYTES = 64 * 1024
 _SPOOL_MAX_BYTES = 16 * 1024 * 1024
@@ -55,7 +56,43 @@ _EXT_EXPECTED_FORMAT: dict[str, tuple[str, frozenset[str]]] = {
     ".mp3": ("mp3", frozenset({"mp3", "id3"})),
 }
 
-_SAFE_ERROR_MESSAGES: dict[str, str] = {
+_SAFE_PYDANTIC_MSG_TYPES: frozenset[str] = frozenset(
+    {
+        "missing",
+        "extra_forbidden",
+        "int_parsing",
+        "int_type",
+        "float_parsing",
+        "float_type",
+        "bool_parsing",
+        "bool_type",
+        "string_type",
+        "bytes_type",
+        "list_type",
+        "dict_type",
+        "set_type",
+        "tuple_type",
+        "model_type",
+        "none_required",
+        "greater_than",
+        "greater_than_equal",
+        "less_than",
+        "less_than_equal",
+        "multiple_of",
+        "string_too_short",
+        "string_too_long",
+        "string_pattern_mismatch",
+        "too_short",
+        "too_long",
+        "finite_number",
+        "date_parsing",
+        "datetime_parsing",
+        "uuid_parsing",
+        "url_parsing",
+    }
+)
+
+_SAFE_ERROR_OVERRIDES: dict[str, str] = {
     "json_invalid": "Invalid JSON",
     "union_tag_invalid": "Invalid union tag",
     "value_error": "Invalid value",
@@ -187,18 +224,30 @@ def _sanitize_loc(
     return ".".join(parts)
 
 
+def _safe_pydantic_message(err_type: str, msg: str) -> str:
+    if (override := _SAFE_ERROR_OVERRIDES.get(err_type)) is not None:
+        return override
+    if err_type in _SAFE_PYDANTIC_MSG_TYPES:
+        return msg
+    return "Validation failed"
+
+
 def _format_validation_error(exc: ValidationError, model: type[BaseModel]) -> Check:
     raw_rules: list[str] = []
     details: list[str] = []
-    for err in exc.errors(include_input=False, include_url=False):
+    errors = exc.errors(include_input=False, include_url=False)
+    for err in errors:
         err_type = err["type"]
         raw_rules.append("invalid_json" if err_type == "json_invalid" else err_type)
-        loc = _sanitize_loc(err["loc"], model, err_type)
-        msg = _SAFE_ERROR_MESSAGES.get(err_type, err["msg"])
-        details.append(f"{loc}: {msg}" if loc else msg)
+        if len(details) < _MAX_CHECK_DETAILS:
+            loc = _sanitize_loc(err["loc"], model, err_type)
+            msg = _safe_pydantic_message(err_type, err["msg"])
+            details.append(f"{loc}: {msg}" if loc else msg)
+    if len(errors) > _MAX_CHECK_DETAILS:
+        details.append(f"... (+{len(errors) - _MAX_CHECK_DETAILS} more)")
     return Check(
         passed=False,
-        rules=raw_rules,
+        rules=list(dict.fromkeys(raw_rules)),
         details=details,
     )
 
@@ -282,12 +331,12 @@ def _schema_fingerprint(model: type[BaseModel]) -> tuple[Any, ...]:
     )
 
 
-def schema(col: str, model: type[BaseModel]) -> _RowCheck:
+def schema(col: str, model: type[BaseModel]) -> CheckSpec:
     """Validate a column against a Pydantic `BaseModel` locally without an LLM.
 
     Accepts JSON strings, UTF-8 bytes, `File`s, dicts, or `BaseModel` values
     inside `.map()`. Validation failure `details` include field paths and
-    messages without ever echoing raw input values.
+    safe error messages without ever echoing raw input values.
 
     Args:
         col: Column to validate (JSON string/bytes, `File`, dict, or model).
@@ -309,7 +358,7 @@ def schema(col: str, model: type[BaseModel]) -> _RowCheck:
     def _run_schema(value: Any) -> Check:
         return _validate_schema(value, model=model)
 
-    return _RowCheck(
+    return CheckSpec(
         name="checks.schema",
         col=col,
         fn=_run_schema,
@@ -323,16 +372,11 @@ class _TrackedStream:
 
     def __init__(self, raw: Any) -> None:
         self._raw = raw
-        self._closed = False
         self.io_error: str | None = None
 
     def _record(self, exc: Exception) -> None:
         if self.io_error is None:
             self.io_error = f"read_error: {type(exc).__name__}"
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
 
     def read(self, size: int | None = -1) -> bytes:
         try:
@@ -341,59 +385,12 @@ class _TrackedStream:
             self._record(exc)
             raise
 
-    def read1(self, size: int = -1) -> bytes:
-        try:
-            fn = getattr(self._raw, "read1", self._raw.read)
-            return fn(size)
-        except Exception as exc:
-            self._record(exc)
-            raise
-
-    def readinto(self, b: Any) -> int:
-        try:
-            if hasattr(self._raw, "readinto"):
-                return self._raw.readinto(b)
-            data = self._raw.read(len(b))
-            n = len(data)
-            b[:n] = data
-            return n
-        except Exception as exc:
-            self._record(exc)
-            raise
-
     def readline(self, size: int | None = -1) -> bytes:
-        limit = -1 if size is None else size
         try:
-            if hasattr(self._raw, "readline"):
-                return self._raw.readline(limit)
-            chunks: list[bytes] = []
-            remaining = limit
-            while remaining != 0:
-                ch = self._raw.read(1)
-                if not ch:
-                    break
-                chunks.append(ch)
-                if remaining > 0:
-                    remaining -= 1
-                if ch == b"\n":
-                    break
-            return b"".join(chunks)
+            return self._raw.readline(-1 if size is None else size)
         except Exception as exc:
             self._record(exc)
             raise
-
-    def readlines(self, hint: int = -1) -> list[bytes]:
-        lines: list[bytes] = []
-        total = 0
-        while True:
-            line = self.readline()
-            if not line:
-                break
-            lines.append(line)
-            total += len(line)
-            if hint is not None and hint > 0 and total >= hint:
-                break
-        return lines
 
     def seek(self, offset: int, whence: int = 0) -> int:
         try:
@@ -418,15 +415,6 @@ class _TrackedStream:
     def readable(self) -> bool:
         return True
 
-    def writable(self) -> bool:
-        return False
-
-    def flush(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self._closed = True
-
 
 class _PrefixStream:
     """Replay already-read header bytes before reading from a non-seekable stream."""
@@ -435,11 +423,6 @@ class _PrefixStream:
         self._prefix = prefix
         self._pos = 0
         self._tail = tail
-        self._closed = False
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
 
     def read(self, size: int | None = -1) -> bytes:
         rem = len(self._prefix) - self._pos
@@ -455,66 +438,8 @@ class _PrefixStream:
         self._pos = len(self._prefix)
         return head + self._tail.read(size - rem)
 
-    def read1(self, size: int = -1) -> bytes:
-        return self.read(size)
-
-    def readinto(self, b: Any) -> int:
-        data = self.read(len(b))
-        n = len(data)
-        b[:n] = data
-        return n
-
-    def readline(self, size: int | None = -1) -> bytes:
-        limit = -1 if size is None else size
-        if limit == 0:
-            return b""
-        rem = len(self._prefix) - self._pos
-        if rem > 0:
-            nl = self._prefix.find(b"\n", self._pos)
-            if nl != -1:
-                end = nl + 1
-                if limit > 0:
-                    end = min(end, self._pos + limit)
-                out = self._prefix[self._pos : end]
-                self._pos = end
-                return out
-            if limit > 0 and rem >= limit:
-                out = self._prefix[self._pos : self._pos + limit]
-                self._pos += limit
-                return out
-            head = self._prefix[self._pos :]
-            self._pos = len(self._prefix)
-            rest_limit = -1 if limit < 0 else limit - len(head)
-            return head + self._tail.readline(rest_limit)
-        return self._tail.readline(limit)
-
-    def readlines(self, hint: int = -1) -> list[bytes]:
-        lines: list[bytes] = []
-        total = 0
-        while True:
-            line = self.readline()
-            if not line:
-                break
-            lines.append(line)
-            total += len(line)
-            if hint is not None and hint > 0 and total >= hint:
-                break
-        return lines
-
     def seekable(self) -> bool:
         return False
-
-    def readable(self) -> bool:
-        return True
-
-    def writable(self) -> bool:
-        return False
-
-    def flush(self) -> None:
-        return None
-
-    def close(self) -> None:
-        self._closed = True
 
 
 @contextmanager
@@ -678,7 +603,7 @@ def _probe_image(
         return Check(passed=None, error="missing_dependency: Pillow")
     failure: str | None = None
     try:
-        with Image.open(stream) as img:
+        with _ensure_seekable_stream(stream) as seekable, Image.open(seekable) as img:
             width, height = img.size
             if width <= 0 or height <= 0:
                 failure = "invalid image dimensions"
@@ -1057,7 +982,7 @@ def _dispatch_media_probe(
         return _probe_audio(stream, tracked, ext=ext, detected=detected, mode=mode)
     if kind == "text":
         return _probe_text(stream, tracked, head=head, eof=eof, ext=ext, mode=mode)
-    return Check(passed=True)
+    return Check(passed=None, error=f"unsupported_format: {ext or 'unknown'}")
 
 
 def _evaluate_open_media(
@@ -1177,13 +1102,15 @@ def media(
     *,
     mode: Literal["header", "decode"] = "header",
     min_size: int = 1,
-) -> _RowCheck:
+) -> CheckSpec:
     """Validate media and file integrity locally without an LLM.
 
     Checks non-empty size, magic-byte vs file-extension agreement, and format
     headers or full decoding for images, videos, audio, UTF-8 text, JSON, and
-    JSONL files inside `.map()`. Storage I/O failures are isolated as
-    `Check(passed=None, error="read_error: ...")` rather than corrupt media.
+    JSONL files inside `.map()`. Unrecognized extensions return
+    `Check(passed=None, error="unsupported_format: ...")`, and storage I/O
+    failures are isolated as `Check(passed=None, error="read_error: ...")`
+    rather than corrupt media.
 
     Args:
         col: `File` column to inspect (defaults to `"file"`).
@@ -1210,7 +1137,7 @@ def media(
         raise TypeError(f"min_size must be an int, got {type(min_size).__name__}")
     if min_size < 0:
         raise ValueError(f"min_size must be >= 0, got {min_size}")
-    return _RowCheck(
+    return CheckSpec(
         name="checks.media",
         col=col,
         fn=_check_media,

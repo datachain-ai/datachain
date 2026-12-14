@@ -14,6 +14,8 @@ from datachain.llm import engine
 from datachain.llm.content import (
     DEFAULT_FRAMES,
     DEFAULT_MAX_EDGE,
+    MEDIA_VALUES,
+    Media,
     Text,
     _format_messages,
     resolve_parts,
@@ -35,7 +37,7 @@ logger = logging.getLogger("datachain")
 
 JudgeKind = Literal["pass_fail", "score"]
 TruncateMode = Literal["head_tail", "tail"]
-WindowAgg = Literal["any_fail", "all_pass", "min", "max"]
+WindowAgg = Literal["min", "max"]
 JUDGE_KINDS = get_args(JudgeKind)
 TRUNCATE_MODES = get_args(TruncateMode)
 WINDOW_AGGS = get_args(WindowAgg)
@@ -49,23 +51,21 @@ class Windowed:
         overlap_tokens: Token overlap between adjacent windows (`>= 0`,
             `< max_input_tokens`).
         max_windows: Max windows per row (`>= 1`). Excess inputs return
-            `status="abstain"` when `allow_abstain=True`, else `status="error"`,
-            with no LLM calls.
-        agg: Window aggregation mode (defaults: `"any_fail"` for `pass_fail`,
-            `"min"` for `score`):
-            - `"any_fail"`: stops early only on fail (`0.0`); keeps scanning
-              past errors or `"abstain"` so a later fail wins (else returns
-              first error, then `"abstain"`).
-            - `"all_pass"`: stops early on the first non-pass window
-              (`0.0`, `"abstain"`, or `"error"`).
-            - `"min"` / `"max"`: takes the min/max score across windows,
-              stopping early on the first `"error"` (scanning past `"abstain"`
-              so a later error still takes precedence).
+            `status="error"` with no LLM calls.
+        agg: Window aggregation mode (`"min"` by default):
+            - `"min"`: for `kind="pass_fail"`, every window must pass
+              (short-circuits on fail `0.0` or `"error"`); for `kind="score"`,
+              takes the minimum score across windows (short-circuits on
+              `"error"`).
+            - `"max"`: for `kind="pass_fail"`, passes if any window passes
+              (short-circuits on pass `1.0`; if none pass, `"error"` takes
+              precedence over `"abstain"` over `0.0`); for `kind="score"`, takes
+              the maximum score across windows (short-circuits on `"error"`).
     """
 
     overlap_tokens: int = 512
     max_windows: int = 8
-    agg: WindowAgg | None = None
+    agg: WindowAgg = "min"
 
     def __post_init__(self) -> None:
         for name, val, minimum in (
@@ -74,10 +74,8 @@ class Windowed:
         ):
             if not isinstance(val, int) or isinstance(val, bool) or val < minimum:
                 raise ValueError(f"{name} must be an int >= {minimum}, got {val!r}")
-        if self.agg is not None and self.agg not in WINDOW_AGGS:
-            raise ValueError(
-                f"agg must be 'any_fail', 'all_pass', 'min', or 'max', got {self.agg!r}"
-            )
+        if self.agg not in WINDOW_AGGS:
+            raise ValueError(f"agg must be 'min' or 'max', got {self.agg!r}")
 
 
 JudgeStrategy = Literal["head_tail", "tail", "windowed"] | Windowed
@@ -85,6 +83,10 @@ JudgeStrategy = Literal["head_tail", "tail", "windowed"] | Windowed
 _CHARS_PER_TOKEN = 4
 _CTX_PREFIX_LEN = len("Context:\n")
 _TRUNCATE_MARKER = "\n...[truncated]...\n"
+_FATAL_HTTP_STATUSES = frozenset({401, 403, 404})
+_FATAL_ERROR_NAMES = frozenset(
+    {"AuthenticationError", "PermissionDeniedError", "NotFoundError"}
+)
 _JUDGE_RESERVED_PARAMS = engine.RESERVED_PARAMS | {
     "on_error",
     "include_usage",
@@ -171,7 +173,7 @@ def _apply_text_budget(
     ctx_text: str | None,
     max_input_tokens: int,
     strategy: TruncateMode,
-) -> tuple[list[Any] | None, str | None]:
+) -> tuple[list[Any] | None, str | None, bool]:
     budget = max_input_tokens * _CHARS_PER_TOKEN
     ctx_len = (_CTX_PREFIX_LEN + len(ctx_text)) if ctx_text else 0
     is_single_text = len(input_parts) == 1 and isinstance(input_parts[0], Text)
@@ -179,18 +181,20 @@ def _apply_text_budget(
     if not is_single_text:
         media_text_chars = sum(len(p.text) for p in input_parts if isinstance(p, Text))
         if media_text_chars >= budget:
-            return None, None
+            return None, None, False
         avail = budget - media_text_chars
+        was_truncated = False
         if ctx_text and ctx_len > avail:
             body_cap = avail - _CTX_PREFIX_LEN
             if body_cap <= 0:
-                return None, None
+                return None, None, False
             ctx_text = _truncate_chars(ctx_text, body_cap, strategy)
-        return input_parts, ctx_text
+            was_truncated = True
+        return input_parts, ctx_text, was_truncated
 
     text = input_parts[0].text
     if len(text) + ctx_len <= budget:
-        return input_parts, ctx_text
+        return input_parts, ctx_text, False
 
     # Preserve short context intact (capped at half of budget when input needs space).
     if ctx_text:
@@ -203,7 +207,7 @@ def _apply_text_budget(
             ctx_len = (_CTX_PREFIX_LEN + len(ctx_text)) if ctx_text else 0
 
     truncated = _truncate_chars(text, max(0, budget - ctx_len), strategy)
-    return ([Text(truncated)] if truncated else []), ctx_text
+    return ([Text(truncated)] if truncated else []), ctx_text, True
 
 
 def _verdict_field_desc(kind: JudgeKind, *, allow_abstain: bool) -> str:
@@ -232,7 +236,20 @@ def _judge_messages(
     return _format_messages(instruction, parts, ctx_text)
 
 
-def _error_result(exc: Exception) -> Score:
+def _is_fatal_judge_error(exc: Exception) -> bool:
+    if isinstance(exc, ImportError):
+        return True
+    if any(cls.__name__ in _FATAL_ERROR_NAMES for cls in type(exc).__mro__):
+        return True
+    if getattr(exc, "status_code", None) in _FATAL_HTTP_STATUSES:
+        return True
+    resp = getattr(exc, "response", None)
+    return (
+        resp is not None and getattr(resp, "status_code", None) in _FATAL_HTTP_STATUSES
+    )
+
+
+def _row_error_result(exc: Exception) -> Score:
     if isinstance(exc, ImportError):
         raise exc
     safe_err = _sanitize_error(exc)
@@ -242,6 +259,19 @@ def _error_result(exc: Exception) -> Score:
     return Score(status="error", reason=safe_err)
 
 
+def _error_result(exc: Exception) -> Score:
+    if _is_fatal_judge_error(exc):
+        raise exc
+    return _row_error_result(exc)
+
+
+def _mark_truncated(score: Score, *, truncated: bool) -> Score:
+    if not truncated or score.status == "error":
+        return score
+    reason = f"{score.reason} [truncated]" if score.reason else "[truncated]"
+    return score.model_copy(update={"reason": reason})
+
+
 def _window_result(idx: int, win: Score, n_windows: int) -> Score:
     tag = f"[window {idx}/{n_windows}]"
     reason = f"{tag} {win.reason}" if win.reason else tag
@@ -249,7 +279,7 @@ def _window_result(idx: int, win: Score, n_windows: int) -> Score:
 
 
 def _normalize_strategy(
-    strategy: Any, kind: JudgeKind, max_input_tokens: int
+    strategy: Any, max_input_tokens: int
 ) -> TruncateMode | Windowed:
     if strategy == "windowed":
         strategy = Windowed()
@@ -268,14 +298,6 @@ def _normalize_strategy(
             f"Windowed.overlap_tokens ({strategy.overlap_tokens}) must be "
             f"< max_input_tokens ({max_input_tokens})"
         )
-    allowed = ("min", "max") if kind == "score" else ("any_fail", "all_pass")
-    if strategy.agg is None:
-        return replace(strategy, agg=allowed[0])
-    if strategy.agg not in allowed:
-        raise ValueError(
-            f"Windowed.agg must be {' or '.join(map(repr, allowed))} "
-            f"for kind={kind!r}, got {strategy.agg!r}"
-        )
     return strategy
 
 
@@ -287,13 +309,14 @@ class JudgeSpec(BoundSpec):
     prompt: str
     kind: JudgeKind = "pass_fail"
     context_col: str | None = None
+    type: Media | None = None
     allow_abstain: bool = False
     strategy: JudgeStrategy = "head_tail"
     max_input_tokens: int = 32_000
     frames: int = DEFAULT_FRAMES
     max_edge: int = DEFAULT_MAX_EDGE
     llm: str | None = None
-    retries: int = 2
+    retries: int = 1
     fallback: str | list[str] | None = None
     params: dict[str, Any] = field(default_factory=dict)
 
@@ -308,6 +331,10 @@ class JudgeSpec(BoundSpec):
             raise ValueError("llm must be a non-empty 'provider/model' string or None")
         if self.kind not in JUDGE_KINDS:
             raise ValueError(f"kind must be 'pass_fail' or 'score', got {self.kind!r}")
+        if self.type is not None and self.type not in MEDIA_VALUES:
+            raise ValueError(
+                f"type must be 'text', 'image', or 'document', got {self.type!r}"
+            )
         if not isinstance(self.allow_abstain, bool):
             raise ValueError(  # noqa: TRY004
                 f"allow_abstain must be a bool, got {self.allow_abstain!r}"
@@ -320,9 +347,7 @@ class JudgeSpec(BoundSpec):
             raise ValueError(
                 f"max_input_tokens must be an int >= 1, got {self.max_input_tokens!r}"
             )
-        self.strategy = _normalize_strategy(
-            self.strategy, self.kind, self.max_input_tokens
-        )
+        self.strategy = _normalize_strategy(self.strategy, self.max_input_tokens)
         _validate_call_args(
             col=self.col,
             context_col=self.context_col,
@@ -342,6 +367,7 @@ class JudgeSpec(BoundSpec):
         worker startup for credentials/tokens).
         """
         payload: dict[str, Any] = {
+            "version": 2,
             "llm": self.llm if model is None else model,
             "col": self.col,
             "context_col": self.context_col,
@@ -354,6 +380,8 @@ class JudgeSpec(BoundSpec):
             "max_input_tokens": self.max_input_tokens,
             "params": repr(_merged_public_params(self.params, llm_params)),
         }
+        if self.type is not None:
+            payload["type"] = self.type
         if isinstance(self.strategy, Windowed):
             payload["strategy"] = {
                 "mode": "windowed",
@@ -420,11 +448,14 @@ class JudgeSpec(BoundSpec):
         )
         return _window_result(best_i, best_s, n_windows)
 
-    def _refuse(self, msg: str) -> Score:
-        status: Literal["abstain", "error"] = (
-            "abstain" if self.allow_abstain else "error"
-        )
-        return Score(status=status, reason=msg)
+    def _should_short_circuit(self, strategy: Windowed, win: Score) -> bool:
+        if self.kind == "pass_fail":
+            if strategy.agg == "min":
+                return win.status == "error" or (
+                    win.status == "ok" and win.value == 0.0
+                )
+            return win.status == "ok" and win.value == 1.0
+        return win.status == "error"
 
     def _run_windowed(
         self,
@@ -438,6 +469,7 @@ class JudgeSpec(BoundSpec):
         # Account for "Context:\n..." plus the "\n\n" separator added in messages.
         ctx_chars = (_CTX_PREFIX_LEN + len(ctx_text) + 2) if ctx_text else 0
         min_window = max(1, budget // 2)
+        ctx_truncated = False
         if (
             ctx_text
             and (budget - ctx_chars) < min_window
@@ -447,20 +479,29 @@ class JudgeSpec(BoundSpec):
             # falls back to head_tail truncation instead of hard-failing every row.
             body_budget = (budget // 2) - 2 - _CTX_PREFIX_LEN
             if body_budget <= 0:
-                return self._refuse("context exceeds max_input_tokens budget")
+                return Score(
+                    status="error", reason="context exceeds max_input_tokens budget"
+                )
             ctx_text = _truncate_chars(ctx_text, body_budget, "head_tail")
             ctx_chars = _CTX_PREFIX_LEN + len(ctx_text) + 2
+            ctx_truncated = True
         remaining = budget - ctx_chars
         if len(text_str) <= remaining:
-            return self._call_window(model, params, [Text(text_str)], ctx_text)
+            return _mark_truncated(
+                self._call_window(model, params, [Text(text_str)], ctx_text),
+                truncated=ctx_truncated,
+            )
 
         overlap = min(strategy.overlap_tokens * _CHARS_PER_TOKEN, remaining // 2)
         stride = remaining - overlap
         n_windows = 1 + (len(text_str) - remaining + stride - 1) // stride
         if n_windows > strategy.max_windows:
-            return self._refuse(
-                f"input requires {n_windows} windows > max_windows="
-                f"{strategy.max_windows}"
+            return Score(
+                status="error",
+                reason=(
+                    f"input requires {n_windows} windows > max_windows="
+                    f"{strategy.max_windows}"
+                ),
             )
 
         results: list[Score] = []
@@ -474,25 +515,29 @@ class JudgeSpec(BoundSpec):
                 ctx_text,
             )
             results.append(win)
-            if (
-                (strategy.agg == "any_fail" and win.status == "ok" and win.value == 0.0)
-                or (
-                    strategy.agg == "all_pass"
-                    and (win.status != "ok" or win.value != 1.0)
+            if self._should_short_circuit(strategy, win):
+                return _mark_truncated(
+                    _window_result(idx, win, n_windows),
+                    truncated=ctx_truncated,
                 )
-                or (strategy.agg in ("min", "max") and win.status == "error")
-            ):
-                return _window_result(idx, win, n_windows)
-        return self._aggregate_windows(strategy, results, n_windows)
+        return _mark_truncated(
+            self._aggregate_windows(strategy, results, n_windows),
+            truncated=ctx_truncated,
+        )
 
     def _run_strategy(
         self, model: str, params: dict[str, Any], value: Any, context: Any
     ) -> Score:
-        input_parts: list[Any] = list(
-            resolve_parts(value, frames=self.frames, max_edge=self.max_edge)
-        )
-        ctx_text = to_text(context) if context is not None else None
-        ctx_text = ctx_text or None
+        try:
+            input_parts: list[Any] = list(
+                resolve_parts(
+                    value, self.type, frames=self.frames, max_edge=self.max_edge
+                )
+            )
+            ctx_text = to_text(context) if context is not None else None
+            ctx_text = ctx_text or None
+        except Exception as exc:  # noqa: BLE001 - isolate per-row input errors
+            return _row_error_result(exc)
         if isinstance(self.strategy, Windowed) and (
             len(input_parts) == 1 and isinstance(input_parts[0], Text)
         ):
@@ -504,12 +549,17 @@ class JudgeSpec(BoundSpec):
             if isinstance(self.strategy, Windowed)
             else cast("TruncateMode", self.strategy)
         )
-        parts, budgeted_ctx = _apply_text_budget(
+        parts, budgeted_ctx, was_truncated = _apply_text_budget(
             input_parts, ctx_text, self.max_input_tokens, mode
         )
         if parts is None:
-            return self._refuse("media labels exceed max_input_tokens budget")
-        return self._call_window(model, params, parts, budgeted_ctx)
+            return Score(
+                status="error", reason="media labels exceed max_input_tokens budget"
+            )
+        return _mark_truncated(
+            self._call_window(model, params, parts, budgeted_ctx),
+            truncated=was_truncated,
+        )
 
     def _run(
         self,
@@ -518,12 +568,17 @@ class JudgeSpec(BoundSpec):
         value: Any,
         context: Any = None,
     ) -> Score:
+        if value is None:
+            return Score(status="error", reason="missing_input")
         try:
-            if value is None:
-                return Score(status="error", reason="missing_input")
             resolved_params = params() if callable(params) else params
+        except (TypeError, ValueError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate runtime param errors
+            return _error_result(exc)
+        try:
             return self._run_strategy(model, resolved_params, value, context)
-        except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score
+        except Exception as exc:  # noqa: BLE001 - isolate non-fatal row errors
             return _error_result(exc)
 
     def bind(self, ctx: BindContext) -> Callable:
@@ -565,27 +620,34 @@ def judge(
     *,
     kind: JudgeKind = "pass_fail",
     context: str | None = None,
+    type: Media | None = None,
     allow_abstain: bool = False,
     strategy: JudgeStrategy = "head_tail",
     max_input_tokens: int = 32_000,
     frames: int = DEFAULT_FRAMES,
     max_edge: int = DEFAULT_MAX_EDGE,
     llm: str | None = None,
-    retries: int = 2,
+    retries: int = 1,
     fallback: str | list[str] | None = None,
     **params: Any,
 ) -> JudgeSpec:
     """Score each row with an LLM judge inside `.map()`.
 
     Uses per-call `llm=` or inherits `.settings(llm="openai/gpt-4o-mini")` at
-    bind time (raising `LLMConfigError` if neither is set). Errors set
-    `status="error"` (`value=None`) and never become `0.0`.
+    bind time (raising `LLMConfigError` if neither is set). Transient and
+    row-level errors set `status="error"` (`value=None`) and never become
+    `0.0`, while fatal configuration/authentication/unknown-model errors
+    (HTTP 401/403/404, missing dependencies, or invalid `llm_params`) propagate
+    immediately. When input text or context is truncated to fit
+    `max_input_tokens`, `Score.reason` includes a `"[truncated]"` marker.
 
     Args:
-        col: Input column to judge (text, image, video, or model).
+        col: Input column to judge (text, image, document, video, or model).
         prompt: Grading instructions.
         kind: `"pass_fail"` (`value` is `1.0`/`0.0`) or `"score"` (numeric).
         context: Optional extra column sent as context.
+        type: Optional modality override (`"text"`, `"image"`, or `"document"`)
+            for untyped `File` or raw `bytes` columns.
         allow_abstain: If `True`, allow the judge to return `status="abstain"`
             (`value=None`) when evidence is insufficient, distinct from
             `status="error"`.
@@ -600,7 +662,7 @@ def judge(
         max_edge: Longest side in pixels for sampled video frames.
         llm: Per-call model override (e.g. `"anthropic/claude-haiku-4-5"`) over
             `.settings(llm=...)`.
-        retries: Transient provider error retry budget.
+        retries: Transient provider error retry budget (default `1`).
         fallback: Model string(s) tried if the primary model fails.
         **params: Extra arguments forwarded to the underlying model call.
 
@@ -626,6 +688,7 @@ def judge(
         prompt=prompt,
         kind=kind,
         context_col=context,
+        type=type,
         allow_abstain=allow_abstain,
         strategy=strategy,
         max_input_tokens=max_input_tokens,

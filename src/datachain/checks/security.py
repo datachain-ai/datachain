@@ -8,14 +8,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from datachain.checks.spec import _RowCheck
+from datachain.checks.spec import CheckSpec
 from datachain.checks.types import Check
 from datachain.lib.file import File
 
 _SCAN_CHUNK_CHARS = 256 * 1024
 _SCAN_OVERLAP_CHARS = 4096
 _SCAN_LOOKBEHIND_CHARS = 256
-_SECRET_FP_VERSION = 5
+_MAX_CHECK_DETAILS = 100
+_SECRET_FP_VERSION = 6
 _RULE_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 DEFAULT_BENCHMARK_CANARIES: tuple[str, ...] = (
@@ -535,14 +536,14 @@ def _iter_secret_matches(
 
 def _iter_canary_matches(
     chunks: Iterator[tuple[int, str, int, int]],
-    patterns: Sequence[re.Pattern[str]],
-) -> Iterator[tuple[int, int]]:
+    patterns: Sequence[tuple[str, re.Pattern[str]]],
+) -> Iterator[tuple[int, int, str]]:
     for base_offset, text, skip_before, emit_end in chunks:
-        for pat in patterns:
+        for rule, pat in patterns:
             for m in pat.finditer(text):
                 if m.start() < skip_before or m.start() >= emit_end:
                     continue
-                yield base_offset + m.start(), base_offset + m.end()
+                yield base_offset + m.start(), base_offset + m.end(), rule
 
 
 class _FileReadError(Exception):
@@ -691,51 +692,60 @@ def _iter_canary_chunks(
     return _walk()
 
 
+def _cap_details(details: list[str], total: int | None = None) -> list[str]:
+    n = len(details) if total is None else total
+    if n <= _MAX_CHECK_DETAILS:
+        return details
+    return [
+        *details[:_MAX_CHECK_DETAILS],
+        f"... (+{n - _MAX_CHECK_DETAILS} more)",
+    ]
+
+
 def _dedup_spans(
     matches: list[tuple[int, int, str]],
     *,
     broad_rules: frozenset[str] = _BROAD_RULES,
-    priority_rules: frozenset[str] = frozenset(),
-    per_rule: bool = False,
 ) -> list[tuple[int, int, str]]:
-    if per_rule:
-        by_rule: dict[str, list[tuple[int, int]]] = {}
-        for start, stop, rule in matches:
+    by_rule: dict[str, list[tuple[int, int]]] = {}
+    broad: list[tuple[int, int, str]] = []
+    for start, stop, rule in matches:
+        if rule in broad_rules:
+            broad.append((start, stop, rule))
+        else:
             by_rule.setdefault(rule, []).append((start, stop))
-        merged: list[tuple[int, int, str]] = []
-        for rule, rule_matches in by_rule.items():
-            rule_matches.sort()
-            deduped: list[tuple[int, int]] = []
-            for start, stop in rule_matches:
-                if not deduped or start >= deduped[-1][1]:
-                    deduped.append((start, stop))
-                else:
-                    prev_s, prev_e = deduped[-1]
-                    deduped[-1] = (prev_s, max(prev_e, stop))
-            merged.extend((s, e, rule) for s, e in deduped)
-        return sorted(merged, key=lambda item: (item[0], item[2]))
-    specific = sorted(
-        (m for m in matches if m[2] not in broad_rules),
-        key=lambda m: (m[0], 0 if m[2] in priority_rules else 1, m[1], m[2]),
-    )
-    broad = sorted(m for m in matches if m[2] in broad_rules)
 
     spec_spans: list[tuple[int, int, str]] = []
-    for start, stop, rule in specific:
-        if not spec_spans or start >= spec_spans[-1][1]:
-            spec_spans.append((start, stop, rule))
-        else:
-            prev_s, prev_e, prev_r = spec_spans[-1]
-            spec_spans[-1] = (prev_s, max(prev_e, stop), prev_r)
+    for rule, rule_matches in by_rule.items():
+        rule_matches.sort()
+        deduped: list[tuple[int, int]] = []
+        for start, stop in rule_matches:
+            if not deduped or start >= deduped[-1][1]:
+                deduped.append((start, stop))
+            else:
+                prev_s, prev_e = deduped[-1]
+                deduped[-1] = (prev_s, max(prev_e, stop))
+        spec_spans.extend((s, e, rule) for s, e in deduped)
 
-    spec_starts = [s for s, _, _ in spec_spans]
+    if not broad:
+        return sorted(spec_spans, key=lambda item: (item[0], item[2]))
+
+    merged_spec: list[tuple[int, int]] = []
+    for start, stop in sorted((s, e) for s, e, _ in spec_spans):
+        if not merged_spec or start >= merged_spec[-1][1]:
+            merged_spec.append((start, stop))
+        else:
+            prev_s, prev_e = merged_spec[-1]
+            merged_spec[-1] = (prev_s, max(prev_e, stop))
+
+    merged_starts = [s for s, _ in merged_spec]
     accepted_broad: list[tuple[int, int, str]] = []
     broad_end = -1
-    for start, stop, rule in broad:
+    for start, stop, rule in sorted(broad):
         if start < broad_end:
             continue
-        idx = bisect.bisect_left(spec_starts, stop)
-        if idx > 0 and spec_spans[idx - 1][1] > start:
+        idx = bisect.bisect_left(merged_starts, stop)
+        if idx > 0 and merged_spec[idx - 1][1] > start:
             continue
         accepted_broad.append((start, stop, rule))
         broad_end = stop
@@ -966,10 +976,7 @@ def _overlap_for(items: Sequence[str], pad: int) -> int:
 def _collect_check(
     spans_iter: Iterator[tuple[int, int, str]],
     *,
-    redact: bool,
     broad_rules: frozenset[str] = _BROAD_RULES,
-    priority_rules: frozenset[str] = frozenset(),
-    per_rule: bool = False,
 ) -> Check:
     matches: list[tuple[int, int, str]] = []
     read_error: str | None = None
@@ -977,18 +984,17 @@ def _collect_check(
         matches.extend(spans_iter)
     except _FileReadError as exc:
         read_error = f"read_error: {exc.exc_type}"
-    spans = _dedup_spans(
-        matches,
-        broad_rules=broad_rules,
-        priority_rules=priority_rules,
-        per_rule=per_rule,
-    )
+    spans = _dedup_spans(matches, broad_rules=broad_rules)
     if spans:
-        suffix = " [redacted]" if redact else ""
+        rules = list(dict.fromkeys(r for _, _, r in spans))
+        details = _cap_details(
+            [f"{r}@offset {s}" for s, _, r in spans[:_MAX_CHECK_DETAILS]],
+            total=len(spans),
+        )
         return Check(
             passed=False,
-            rules=[r for _, _, r in spans],
-            details=[f"offset {s}{suffix}" for s, _, _ in spans],
+            rules=rules,
+            details=details,
             error=read_error,
         )
     if read_error is not None:
@@ -1011,7 +1017,6 @@ def _scan_secrets(
     custom_pats = [
         (name, _get_compiled_pattern(pat, flags)) for name, pat, flags in patterns
     ]
-    priority = frozenset(name for name, _, _ in patterns)
     spans = (
         (base_offset + start, base_offset + m.end(), rule)
         for base_offset, rule, start, text, m, is_custom in _iter_secret_matches(
@@ -1026,7 +1031,7 @@ def _scan_secrets(
             )
         )
     )
-    return _collect_check(spans, redact=True, priority_rules=priority)
+    return _collect_check(spans)
 
 
 def secrets(
@@ -1035,13 +1040,13 @@ def secrets(
     rules: Literal["default"] | Sequence[str] | None = "default",
     patterns: Mapping[str, str | re.Pattern[str]] | None = None,
     allow: Sequence[str] = (),
-) -> _RowCheck:
+) -> CheckSpec:
     """Scan a column for leaked credentials locally without an LLM.
 
     Runs compiled regex rules (plus placeholder, identifier, and path
     false-positive filtering) over strings, streamed `File`s, models, or JSON
     values inside `.map()`. Matched values are never stored—each entry in
-    `details` records only the character offset and `"[redacted]"`.
+    `details` records only the rule-tagged character offset (`"<rule>@offset N"`).
 
     Args:
         col: Column to scan (string, `File`, `BaseModel`, or JSON value).
@@ -1095,7 +1100,7 @@ def secrets(
     config: list[tuple[str, Any]] = [("allow", sorted_allow), ("rules", sorted_rules)]
     if compiled_patterns:
         config.insert(1, ("patterns", compiled_patterns))
-    return _RowCheck(
+    return CheckSpec(
         name="checks.secrets",
         col=col,
         fn=_scan_secrets,
@@ -1111,9 +1116,7 @@ def _shallow_model_dict(model: BaseModel) -> dict[str, Any]:
     }
 
 
-def _extract_canary_metadata(
-    value: Any, *, collect: bool
-) -> tuple[Any, tuple[str, ...]]:
+def _extract_canary_metadata(value: Any) -> tuple[Any, tuple[str, ...]]:
     if isinstance(value, File):
         return value, ()
     raw: Any = _shallow_model_dict(value) if isinstance(value, BaseModel) else value
@@ -1132,53 +1135,76 @@ def _extract_canary_metadata(
         for k in ("canaries", "canary"):
             if k in src:
                 v = src.pop(k)
-                if collect and v is not None:
+                if v is not None:
                     extracted.extend(_strings(v))
     return cleaned, tuple(extracted)
 
 
 def _scan_canary(
-    value: Any, *, strings: tuple[str, ...] | None, include_defaults: bool
+    value: Any,
+    *,
+    strings: tuple[str, ...],
+    include_defaults: bool,
+    from_metadata: bool,
 ) -> Check:
     if value is None:
         return Check(passed=None, error="missing_input: No text to scan")
-    try:
-        value, extracted = _extract_canary_metadata(value, collect=strings is None)
-    except (TypeError, ValueError):
-        return Check(passed=None, error="invalid_canaries: Expected non-empty strings")
-    resolved = extracted if strings is None else strings
-    markers = list(dict.fromkeys(resolved or ()))
-    if include_defaults:
-        markers = list(dict.fromkeys([*DEFAULT_BENCHMARK_CANARIES, *markers]))
-    if not markers and not include_defaults:
+    extracted: tuple[str, ...] = ()
+    if from_metadata:
+        try:
+            value, extracted = _extract_canary_metadata(value)
+        except (TypeError, ValueError):
+            return Check(
+                passed=None, error="invalid_canaries: Expected non-empty strings"
+            )
+    meta_markers = tuple(dict.fromkeys(extracted))
+    if not include_defaults and not strings and not meta_markers:
         return Check(
             passed=None, error="missing_canaries: No canaries in input metadata"
         )
-    patterns = [_canary_pattern(marker) for marker in markers]
+    tagged_patterns: list[tuple[str, re.Pattern[str]]] = []
+    overlap_markers: list[str] = []
     if include_defaults:
-        patterns.append(_CANARY_GUID_RE)
-    chunks = _iter_canary_chunks(value, overlap_chars=_overlap_for(markers, 16))
-    spans = ((s, e, "canary") for s, e in _iter_canary_matches(chunks, patterns))
-    return _collect_check(spans, redact=False)
+        for marker in DEFAULT_BENCHMARK_CANARIES:
+            tagged_patterns.append(("canary_default", _canary_pattern(marker)))
+            overlap_markers.append(marker)
+        tagged_patterns.append(("canary_guid", _CANARY_GUID_RE))
+    for marker in strings:
+        tagged_patterns.append(("canary", _canary_pattern(marker)))
+        overlap_markers.append(marker)
+    for marker in meta_markers:
+        tagged_patterns.append(("canary_metadata", _canary_pattern(marker)))
+        overlap_markers.append(marker)
+    chunks = _iter_canary_chunks(value, overlap_chars=_overlap_for(overlap_markers, 16))
+    spans = _iter_canary_matches(chunks, tagged_patterns)
+    return _collect_check(spans, broad_rules=frozenset())
 
 
 def canary(
     col: str,
     *,
-    strings: Sequence[str] | None = None,
+    strings: Sequence[str] = (),
     include_defaults: bool = True,
-) -> _RowCheck:
+    from_metadata: bool = False,
+) -> CheckSpec:
     """Scan a column for benchmark canary strings locally without an LLM.
 
-    Runs case-insensitive substring and GUID matching inside `.map()`. When
-    `strings` is omitted, reads `canaries`/`canary` fields from input dicts or
-    models (or their `metadata` field). When `include_defaults=True`, also
-    scans for `DEFAULT_BENCHMARK_CANARIES` and `canary GUID <uuid>`.
+    Runs case-insensitive substring and GUID matching inside `.map()`. All three
+    sources (`include_defaults`, `strings`, and `from_metadata`) are additive
+    and independent. Matched values are never stored—`details` records only
+    rule-tagged offsets (`"<rule>@offset N"`).
 
     Args:
         col: Column to scan (string, `File`, `BaseModel`, or JSON value).
-        strings: Optional explicit canary string(s) to scan for.
-        include_defaults: Whether to also scan for built-in benchmark canaries.
+        strings: Explicit canary string(s) to scan for (rule `"canary"`).
+        include_defaults: Whether to scan for `DEFAULT_BENCHMARK_CANARIES`
+            (rule `"canary_default"`) and `canary GUID <uuid>` (rule
+            `"canary_guid"`).
+        from_metadata: When `True`, extract `canary`/`canaries` fields from
+            input dicts or models (or their `metadata` field), strip those
+            metadata keys before scanning, and scan for them (rule
+            `"canary_metadata"`). When `False` (default), metadata keys are
+            left untouched.
 
     Returns:
         A `Check` column with `passed`, `rules`, `details`, and `error`.
@@ -1192,20 +1218,29 @@ def canary(
         raise ValueError(  # noqa: TRY004
             f"include_defaults must be a bool, got {include_defaults!r}"
         )
-    parsed = None if strings is None else tuple(sorted(set(_strings(strings))))
-    if not include_defaults and parsed is not None and not parsed:
+    if not isinstance(from_metadata, bool):
+        raise ValueError(  # noqa: TRY004
+            f"from_metadata must be a bool, got {from_metadata!r}"
+        )
+    parsed = tuple(sorted(set(_strings(strings))))
+    if not include_defaults and not parsed and not from_metadata:
         raise ValueError(
-            "At least one canary string is required when include_defaults=False"
+            "At least one canary source is required "
+            "(strings, include_defaults=True, or from_metadata=True)"
         )
     salt = (
         (DEFAULT_BENCHMARK_CANARIES, _CANARY_GUID_RE.pattern)
         if include_defaults
         else None
     )
-    return _RowCheck(
+    return CheckSpec(
         name="checks.canary",
         col=col,
         fn=_scan_canary,
-        config=(("include_defaults", include_defaults), ("strings", parsed)),
+        config=(
+            ("from_metadata", from_metadata),
+            ("include_defaults", include_defaults),
+            ("strings", parsed),
+        ),
         salt=salt,
     )

@@ -4,6 +4,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Literal
 
 from datachain.checks.security import (
+    _cap_details,
     _collect_check,
     _compile_user_patterns,
     _FileReadError,
@@ -15,10 +16,10 @@ from datachain.checks.security import (
     _overlap_for,
     _strings,
 )
-from datachain.checks.spec import _RowCheck
+from datachain.checks.spec import CheckSpec
 from datachain.checks.types import Check
 
-_PII_FP_VERSION = 2
+_PII_FP_VERSION = 3
 
 _ALNUM_UNDERSCORE = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
@@ -72,95 +73,98 @@ _PHONE_DATE_PREFIX_RE = re.compile(r"\+(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}(?![0-
 
 # ISO 13616 official per-country IBAN lengths.
 _IBAN_LENGTHS: dict[str, int] = {
-    "AD": 24,
-    "AE": 23,
-    "AL": 28,
-    "AT": 20,
-    "AZ": 28,
-    "BA": 20,
-    "BE": 16,
-    "BG": 22,
-    "BH": 22,
-    "BI": 27,
-    "BR": 29,
-    "BY": 28,
-    "CH": 21,
-    "CR": 22,
-    "CY": 28,
-    "CZ": 24,
-    "DE": 22,
-    "DJ": 27,
-    "DK": 18,
-    "DO": 28,
-    "EE": 20,
-    "EG": 29,
-    "ES": 24,
-    "FI": 18,
-    "FK": 18,
-    "FO": 18,
-    "FR": 27,
-    "GB": 22,
-    "GE": 22,
-    "GI": 23,
-    "GL": 18,
-    "GR": 27,
-    "GT": 28,
-    "HN": 28,
-    "HR": 21,
-    "HU": 28,
-    "IE": 22,
-    "IL": 23,
-    "IQ": 23,
-    "IS": 26,
-    "IT": 27,
-    "JO": 30,
-    "KW": 30,
-    "KZ": 20,
-    "LB": 28,
-    "LC": 32,
-    "LI": 21,
-    "LT": 20,
-    "LU": 20,
-    "LV": 21,
-    "LY": 25,
-    "MC": 27,
-    "MD": 24,
-    "ME": 22,
-    "MK": 19,
-    "MN": 20,
-    "MR": 27,
-    "MT": 31,
-    "MU": 30,
-    "NI": 28,
-    "NL": 18,
-    "NO": 15,
-    "OM": 23,
-    "PK": 24,
-    "PL": 28,
-    "PS": 29,
-    "PT": 25,
-    "QA": 29,
-    "RO": 24,
-    "RS": 22,
-    "RU": 33,
-    "SA": 24,
-    "SC": 31,
-    "SD": 18,
-    "SE": 24,
-    "SI": 19,
-    "SK": 24,
-    "SM": 27,
-    "SO": 23,
-    "ST": 25,
-    "SV": 28,
-    "TL": 23,
-    "TN": 24,
-    "TR": 26,
-    "UA": 29,
-    "VA": 22,
-    "VG": 24,
-    "XK": 20,
-    "YE": 30,
+    item[:2]: int(item[2:])
+    for item in (
+        "AD24",
+        "AE23",
+        "AL28",
+        "AT20",
+        "AZ28",
+        "BA20",
+        "BE16",
+        "BG22",
+        "BH22",
+        "BI27",
+        "BR29",
+        "BY28",
+        "CH21",
+        "CR22",
+        "CY28",
+        "CZ24",
+        "DE22",
+        "DJ27",
+        "DK18",
+        "DO28",
+        "EE20",
+        "EG29",
+        "ES24",
+        "FI18",
+        "FK18",
+        "FO18",
+        "FR27",
+        "GB22",
+        "GE22",
+        "GI23",
+        "GL18",
+        "GR27",
+        "GT28",
+        "HN28",
+        "HR21",
+        "HU28",
+        "IE22",
+        "IL23",
+        "IQ23",
+        "IS26",
+        "IT27",
+        "JO30",
+        "KW30",
+        "KZ20",
+        "LB28",
+        "LC32",
+        "LI21",
+        "LT20",
+        "LU20",
+        "LV21",
+        "LY25",
+        "MC27",
+        "MD24",
+        "ME22",
+        "MK19",
+        "MN20",
+        "MR27",
+        "MT31",
+        "MU30",
+        "NI28",
+        "NL18",
+        "NO15",
+        "OM23",
+        "PK24",
+        "PL28",
+        "PS29",
+        "PT25",
+        "QA29",
+        "RO24",
+        "RS22",
+        "RU33",
+        "SA24",
+        "SC31",
+        "SD18",
+        "SE24",
+        "SI19",
+        "SK24",
+        "SM27",
+        "SO23",
+        "ST25",
+        "SV28",
+        "TL23",
+        "TN24",
+        "TR26",
+        "UA29",
+        "VA22",
+        "VG24",
+        "XK20",
+        "YE30",
+    )
 }
 
 _PII_RULES: dict[str, re.Pattern[str]] = {
@@ -473,7 +477,7 @@ def _scan_patterns_require(
         return Check(
             passed=False,
             rules=missing,
-            details=["missing"] * len(missing),
+            details=_cap_details([f"{r}: missing" for r in missing]),
         )
     return Check(passed=True)
 
@@ -484,7 +488,6 @@ def _scan_patterns(
     patterns: tuple[tuple[str, str, int], ...],
     mode: Literal["forbid", "require"],
     allow: tuple[str, ...],
-    redact: bool,
 ) -> Check:
     if value is None:
         return Check(passed=None, error="missing_input: No text to scan")
@@ -496,7 +499,7 @@ def _scan_patterns(
     if mode == "require":
         return _scan_patterns_require(chunks, compiled_pats, allowed)
     spans = _iter_pattern_spans(chunks, compiled_pats, allowed)
-    return _collect_check(spans, redact=redact, broad_rules=frozenset(), per_rule=True)
+    return _collect_check(spans, broad_rules=frozenset())
 
 
 def patterns(
@@ -505,13 +508,13 @@ def patterns(
     *,
     mode: Literal["forbid", "require"] = "forbid",
     allow: Sequence[str] = (),
-    redact: bool = False,
-) -> _RowCheck:
+) -> CheckSpec:
     r"""Scan a column against named regex patterns locally without an LLM.
 
     Streams strings, `File`s, models, or JSON values inside `.map()`. Use
     `mode="forbid"` to flag matches or `mode="require"` to verify every named
-    pattern appears at least once.
+    pattern appears at least once. Matched values are never stored—`details`
+    records only rule-tagged offsets (`"<rule>@offset N"`) or missing rules.
 
     Args:
         col: Column to scan (string, `File`, `BaseModel`, or JSON value).
@@ -520,8 +523,6 @@ def patterns(
         mode: `"forbid"` fails when any pattern matches; `"require"` fails when
             any named pattern is absent.
         allow: Exact matched strings or capture-group values to ignore.
-        redact: When `True` in `"forbid"` mode, append `"[redacted]"` to offset
-            details.
 
     Returns:
         A `Check` column with `passed`, `rules`, `details`, and `error`.
@@ -540,10 +541,8 @@ def patterns(
         raise ValueError("At least one pattern is required")
     if mode not in ("forbid", "require"):
         raise ValueError(f"mode must be 'forbid' or 'require', got {mode!r}")
-    if not isinstance(redact, bool):
-        raise TypeError(f"redact must be a bool, got {type(redact).__name__}")
     sorted_allow = tuple(sorted(set(_strings(allow))))
-    return _RowCheck(
+    return CheckSpec(
         name="checks.patterns",
         col=col,
         fn=_scan_patterns,
@@ -551,7 +550,6 @@ def patterns(
             ("allow", sorted_allow),
             ("mode", mode),
             ("patterns", compiled),
-            ("redact", redact),
         ),
     )
 
@@ -730,11 +728,8 @@ def _scan_pii(
     custom_rules = [
         (name, _get_compiled_pattern(pat, flags)) for name, pat, flags in patterns
     ]
-    priority = frozenset(name for name, _, _ in patterns)
     spans = _iter_pii_spans(chunks, builtin_rules, custom_rules, allowed, allowed_iban)
-    return _collect_check(
-        spans, redact=True, broad_rules=frozenset(), priority_rules=priority
-    )
+    return _collect_check(spans, broad_rules=frozenset())
 
 
 def pii(
@@ -743,13 +738,14 @@ def pii(
     rules: Literal["default"] | Sequence[str] | None = "default",
     patterns: Mapping[str, str | re.Pattern[str]] | None = None,
     allow: Sequence[str] = (),
-) -> _RowCheck:
+) -> CheckSpec:
     """Scan a column for structured PII locally without an LLM.
 
     Runs high-precision deterministic rules (`email`, `credit_card`, `iban`,
     `ssn`, `ip`, `phone`) with checksum and format validation over strings,
     streamed `File`s, models, or JSON values inside `.map()`. Matched values
-    are never stored—`details` records only offsets and `"[redacted]"`.
+    are never stored—`details` records only rule-tagged offsets
+    (`"<rule>@offset N"`).
 
     Args:
         col: Column to scan (string, `File`, `BaseModel`, or JSON value).
@@ -790,7 +786,7 @@ def pii(
     config: list[tuple[str, Any]] = [("allow", sorted_allow), ("rules", sorted_rules)]
     if compiled_patterns:
         config.insert(1, ("patterns", compiled_patterns))
-    return _RowCheck(
+    return CheckSpec(
         name="checks.pii",
         col=col,
         fn=_scan_pii,

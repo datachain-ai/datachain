@@ -6,7 +6,13 @@ broke policy, or a video finished its task takes judgment—that is what
 `evals.judge()` is for.
 
 Pass `evals.judge()` to `.map()` to get a `Score` column (`value`, `status`,
-`reason`).
+`reason`). For long text inputs, `strategy="head_tail"` (default) and
+`strategy="tail"` append `"[truncated]"` to `reason` when truncation occurs;
+use `strategy="windowed"` or `Windowed(agg="min" | "max")` to scan overlapping
+windows. Pass `type="image"` or `type="document"` to override modality for
+untyped `File` or raw `bytes` columns (`retries=1` by default). Fatal auth,
+permission, or unknown-model errors (HTTP 401/403/404) fail fast instead of
+silently recording row errors.
 
 ```python
 import datachain as dc
@@ -34,5 +40,7 @@ scored = (
 ::: datachain.evals.Score
 
 ::: datachain.evals.Windowed
+
+::: datachain.evals.JudgeSpec
 
 ::: datachain.evals.judge

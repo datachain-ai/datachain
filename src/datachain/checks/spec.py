@@ -10,8 +10,8 @@ from datachain.lib.utils import DataChainParamsError
 
 
 @dataclass(frozen=True)
-class _RowCheck(BoundSpec):
-    """Single-column deterministic check adapter for `.map()`."""
+class CheckSpec(BoundSpec):
+    """A configured deterministic check (`dc.checks.*`) for `.map()`."""
 
     name: str
     col: str
@@ -64,3 +64,6 @@ class _RowCheck(BoundSpec):
 
         run.__name__ = run.__qualname__ = self.name.replace(".", "_")
         return run
+
+
+_RowCheck = CheckSpec
