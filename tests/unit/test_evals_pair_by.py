@@ -705,6 +705,35 @@ def test_pair_by_rejects_aggregates_and_windows(test_session, param):
             dc.evals.pair_by(ch, "g", **kw)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("fn_name", ["pass_at_k", "pass_hat_k"])
+def test_pair_by_allows_scalar_pass_k_and_rejects_aggregate_children(
+    test_session, fn_name
+):
+    def _pass_fn(n_arg: Any, c_arg: Any, k_val: int) -> Func:
+        return Func(
+            fn_name,
+            inner=lambda n, c, kv: sa.cast(c, sa.Float) / (n + 0 * kv),
+            cols=[n_arg, c_arg],
+            args=[k_val],
+            result_type=float,
+        )
+
+    ch = _read(test_session, g=["g1", "g1"], n=[4, 4], c=[3, 1], a=["hi", "lo"])
+    for n_col, c_col in [("n", "c"), (C("n"), C("c"))]:
+        paired = dc.evals.pair_by(ch, "g", score=_pass_fn(n_col, c_col, 2), value="a")
+        assert paired.to_list("high", "low", "high_score", "low_score") == [
+            ("hi", "lo", 0.75, 0.25)
+        ]
+
+    for bad_score in (
+        _pass_fn("n", func.sum("c"), 2),
+        _pass_fn(func.count(), func.sum("c"), 5),
+        _pass_fn(C("n"), sa.func.sum(C("c")), 2),
+    ):
+        with pytest.raises(ValueError, match="cannot contain aggregate functions"):
+            dc.evals.pair_by(ch, "g", score=bad_score, value="a")
+
+
 def test_pair_by_output_collisions(test_session):
     def _chk(bc, val="v", index=None, **kw):
         with pytest.raises(DataChainParamsError, match="collides"):

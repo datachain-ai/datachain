@@ -67,7 +67,7 @@ _AGG_FUNC_NAMES = (
     | {"avgif", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "collect"}
     | {"count", "count_distinct", "countif", "every", "group_concat", "grouparray"}
     | {"json_agg", "json_group_array", "json_object_agg", "max", "median", "min"}
-    | {"mode", "pass_at_k", "pass_hat_k", "percentile_cont", "percentile_disc"}
+    | {"mode", "percentile_cont", "percentile_disc"}
     | {"stddev", "stddev_pop", "stddev_samp", "string_agg", "sum", "sumif"}
     | {"total", "uniq", "uniqexact", "var_pop", "var_samp", "variance", "xor_agg"}
 )
