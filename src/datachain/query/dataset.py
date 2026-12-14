@@ -31,7 +31,6 @@ from sqlalchemy.sql.selectable import (
     SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
 from datachain.catalog import catalog as _catalog
@@ -63,6 +62,7 @@ from datachain.job import Job
 from datachain.lib.data_model import NULLABLE_SCALARS
 from datachain.lib.file import File
 from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
+from datachain.lib.schema.expr import map_sa_expr
 from datachain.lib.schema.graph import KeyPresence, merge_root_mapping
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import _get_cache, _Progress
@@ -201,9 +201,7 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
         return None
 
     return tuple(
-        names.get(C(c).name, c)
-        if isinstance(c, str)
-        else replacement_traverse(c, {}, bind)
+        names.get(C(c).name, c) if isinstance(c, str) else map_sa_expr(c, bind)
         for c in cols
     )
 
@@ -2309,7 +2307,7 @@ class SQLJoin(Step):
                 f"Column {element.name} was not found in left or right part of the join"
             )
 
-        bound = replacement_traverse(exp, {}, replace)
+        bound = map_sa_expr(exp, replace)
         assert isinstance(bound, ColumnElement)
         return bound
 

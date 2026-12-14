@@ -27,7 +27,6 @@ import sqlalchemy
 from pydantic import BaseModel
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.sqltypes import NullType
-from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain import json, semver
 from datachain.checkpoint import CheckpointStatus
@@ -61,7 +60,7 @@ from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileEx
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.errors import SignalResolvingError, SignalResolvingTypeError
-from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.expr import bind_expr, map_sa_expr
 from datachain.lib.schema.graph import KeyPresence, is_file_owner, validate_signal_names
 from datachain.lib.schema.resolver import (
     common_keys,
@@ -1897,10 +1896,16 @@ class DataChain:
                 add_partition_col(column)
                 signal_columns.append(column)
             elif isinstance(col, ColumnExpr):
-                col_label = f"gr_{partition_counter}"
+                bound_expr = bind_expr(col, self.signals_schema._graph)
+                labeled = cast(
+                    "Column", bound_expr.sa_expr.label(f"gr_{partition_counter}")
+                )
                 partition_counter += 1
-                enriched = bind_expr(col, self.signals_schema._graph).sa_expr
-                labeled = cast("Column", enriched.label(col_label))
+                labeled.type = (
+                    SQLType.as_nullable(python_to_sql(bound_expr.py_type))
+                    if bound_expr.nullable and bound_expr.py_type is not Any
+                    else labeled.type
+                )
                 add_partition_col(labeled)
                 signal_columns.append(labeled)
             else:
@@ -2439,9 +2444,7 @@ class DataChain:
                 return None
 
             right_keys = [
-                replacement_traverse(key, {}, rebind_right)
-                if isinstance(key, ColumnExpr)
-                else key
+                map_sa_expr(key, rebind_right) if isinstance(key, ColumnExpr) else key
                 for key in right_keys
             ]
 
@@ -2500,6 +2503,23 @@ class DataChain:
         )
         return self._evolve(query=query, signal_schema=merged), renames
 
+    @staticmethod
+    def _widened_union_type(l_val: Any, r_val: Any) -> Any | None:
+        l_inner, l_opt = unwrap_optional(l_val)
+        r_inner, r_opt = unwrap_optional(r_val)
+        if l_inner == r_inner and l_opt != r_opt:
+            return l_inner | None
+        if get_origin(l_inner) is list and get_origin(r_inner) is list:
+            la, ra = get_args(l_inner), get_args(r_inner)
+            if len(la) == 1 and len(ra) == 1:
+                le, le_opt = unwrap_optional(la[0])
+                re, re_opt = unwrap_optional(ra[0])
+                if le == re:
+                    elem_t: Any = (le | None) if (le_opt or re_opt) else le
+                    list_t: Any = list[elem_t]  # type: ignore[valid-type]
+                    return (list_t | None) if (l_opt or r_opt) else list_t
+        return None
+
     def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
         """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
         ``Optional[T]`` side, so the result schema doesn't claim ``T`` while the
@@ -2533,25 +2553,28 @@ class DataChain:
                 if not n.is_type_tag
             }
 
-        def _promote(
-            name: str, inner: Any, prom: dict[str, Any], add: dict[str, Any]
+        def _apply_widened(
+            name: str, val: Any, target: Any, prom: dict[str, Any], add: dict[str, Any]
         ) -> None:
-            prom[name] = inner | None
+            if val == target:
+                return
+            prom[name] = target
             add.update(_nullable_leaf_casts(name, prom))
+            inner = unwrap_optional(target)[0]
             if ModelStore.is_pydantic(inner):
                 add[f"{name}{DEFAULT_DELIMITER}{sentinel_field}"] = _present_sentinel(
                     inner
                 )
 
         for name in names:
-            l_inner, l_opt = unwrap_optional(lvals[name])
-            r_inner, r_opt = unwrap_optional(rvals[name])
-            if l_inner != r_inner or l_opt == r_opt:
+            l_val, r_val = lvals[name], rvals[name]
+            if (
+                l_val == r_val
+                or (target := self._widened_union_type(l_val, r_val)) is None
+            ):
                 continue
-            if not l_opt:
-                _promote(name, l_inner, lprom, left_add)
-            if not r_opt:
-                _promote(name, r_inner, rprom, right_add)
+            _apply_widened(name, l_val, target, lprom, left_add)
+            _apply_widened(name, r_val, target, rprom, right_add)
 
         left, right = self, other
         if left_add:

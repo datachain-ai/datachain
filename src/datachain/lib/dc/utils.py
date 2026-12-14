@@ -4,16 +4,15 @@ from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
 import sqlalchemy
 from sqlalchemy.sql.elements import BindParameter
-from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain.error import DataChainSkipException
 
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
 from datachain.func import base
 from datachain.lib.data_model import DataModel, DataType
-from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.expr import bind_expr, map_sa_expr
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr, iter_expr_nodes
+from datachain.query.schema import DEFAULT_DELIMITER, ColumnExpr
 from datachain.utils import getenv_bool
 
 if TYPE_CHECKING:
@@ -72,29 +71,14 @@ def resolve_columns(
         resolved_args: list[object] = []
 
         def resolve_expr(expr: ColumnExpr) -> ColumnExpr:
-            plain_bind_params: list[BindParameter] = []
-            func_bind_replacements: dict[int, ColumnExpr] = {}
-
-            for element in iter_expr_nodes(expr):
-                if not isinstance(element, BindParameter):
-                    continue
-                if isinstance(element.value, Function):
-                    func_bind_replacements[id(element)] = element.value.get_column(
-                        self.signals_schema
-                    )
-                else:
-                    plain_bind_params.append(element)
-
-            if func_bind_replacements:
-                # replacement_traverse clones visited bind params by default.
-                # Preserve ordinary binds and only replace the Function-valued ones
-                # we collected from the original expression tree.
-                expr = replacement_traverse(
-                    expr,
-                    {"stop_on": plain_bind_params},
-                    lambda element, **_kwargs: func_bind_replacements.get(id(element)),
-                )
-
+            expr = map_sa_expr(
+                expr,
+                lambda el: (
+                    el.value.get_column(self.signals_schema)
+                    if isinstance(el, BindParameter) and isinstance(el.value, Function)
+                    else None
+                ),
+            )
             return bind_expr(expr, self.signals_schema._graph).sa_expr
 
         for arg in args:

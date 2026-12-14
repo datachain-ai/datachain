@@ -9,7 +9,10 @@ from datachain.query.schema import ColumnExpr
 def sql_to_python(sql_exp: ColumnExpr) -> Any:
     type_ = _python_type(sql_exp.type)
     if type_ is list and hasattr(sql_exp.type, "item_type"):
-        return list[_python_type(sql_exp.type.item_type)]  # type: ignore[misc]
+        item_t = _python_type(sql_exp.type.item_type)
+        if getattr(sql_exp.type.item_type, "dc_nullable", False):
+            item_t = item_t | None
+        return list[item_t]  # type: ignore[valid-type]
     return type_
 
 

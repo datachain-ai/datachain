@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import Any
 
-from datachain.query.schema import Column
+from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import array
 
 from .func import Func
@@ -43,7 +43,7 @@ def cosine_distance(*args: str | Column | Func | Sequence) -> Func:
     """
     cols, func_args = [], []
     for arg in args:
-        if isinstance(arg, (str, Column, Func)):
+        if isinstance(arg, (str, ColumnExpr, Func)):
             cols.append(arg)
         else:
             func_args.append(list(arg))
@@ -96,7 +96,7 @@ def euclidean_distance(*args: str | Column | Func | Sequence) -> Func:
     """
     cols, func_args = [], []
     for arg in args:
-        if isinstance(arg, (str, Column, Func)):
+        if isinstance(arg, (str, ColumnExpr, Func)):
             cols.append(arg)
         else:
             func_args.append(list(arg))
@@ -141,7 +141,7 @@ def length(arg: str | Column | Func | Sequence) -> Func:
     Notes:
         - The result column will always be of type int.
     """
-    if isinstance(arg, (str, Column, Func)):
+    if isinstance(arg, (str, ColumnExpr, Func)):
         cols = [arg]
         args = None
     else:
@@ -185,7 +185,7 @@ def contains(arr: str | Column | Func | Sequence, elem: Any) -> Func:
         is_json = type(elem) in [list, dict]
         return array.contains(arg, elem, is_json)
 
-    if isinstance(arr, (str, Column, Func)):
+    if isinstance(arr, (str, ColumnExpr, Func)):
         cols = [arr]
         args = None
     else:
@@ -253,7 +253,7 @@ def slice(
         # if not an array or array is empty, return list[str] as default type
         return list[str]
 
-    if isinstance(arr, (str, Column, Func)):
+    if isinstance(arr, (str, ColumnExpr, Func)):
         cols = [arr]
         args = None
     else:
@@ -305,7 +305,7 @@ def join(
     def inner(arg):
         return array.join(arg, sep)
 
-    if isinstance(arr, (str, Column, Func)):
+    if isinstance(arr, (str, ColumnExpr, Func)):
         cols = [arr]
         args = None
     else:
@@ -372,7 +372,7 @@ def get_element(arg: str | Column | Func | Sequence, index: int) -> Func:
     cols: str | Column | Func | Sequence | None
     args: str | Column | Func | Sequence | int
 
-    if isinstance(arg, (str, Column, Func)):
+    if isinstance(arg, (str, ColumnExpr, Func)):
         cols = [arg]
         args = [index]
     else:
@@ -416,7 +416,7 @@ def sip_hash_64(arg: str | Column | Func | Sequence) -> Func:
         - This function is only available for the ClickHouse warehouse.
         - The result column will always be of type int.
     """
-    if isinstance(arg, (str, Column, Func)):
+    if isinstance(arg, (str, ColumnExpr, Func)):
         cols = [arg]
         args = None
     else:

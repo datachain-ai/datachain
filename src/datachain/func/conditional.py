@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_ as sql_and
 from sqlalchemy import case as sql_case
@@ -12,7 +12,14 @@ from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import conditional
 
-from .func import Func, _source_is_nullable, _TagAwareFunc
+from .func import (
+    Func,
+    _memo_get,
+    _source_is_nullable,
+    _TagAwareFunc,
+    _unify_types,
+    infer_col_type,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
@@ -32,7 +39,6 @@ class _IsNoneFunc(_TagAwareFunc):
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
     ) -> bool:
-        # isnone is always True/False, never NULL.
         return False
 
     def _tag_column(
@@ -47,28 +53,77 @@ class _IsNoneFunc(_TagAwareFunc):
         return self._finalize_column(func_col, python_to_sql(bool), label)
 
 
+def _case_val_type(
+    val: object,
+    signals_schema: "SignalSchema | None",
+    *,
+    allow_missing_schema: bool = False,
+) -> Any:
+    from enum import Enum
+
+    if isinstance(val, (ColumnExpr, Func)):
+        if signals_schema is None:
+            return (
+                val.get_result_type(None)
+                if allow_missing_schema and isinstance(val, Func)
+                else None
+            )
+        t = infer_col_type(signals_schema, val)
+        return None if t is Any else t  # type: ignore[comparison-overlap]
+    return type(val.value) if isinstance(val, Enum) else type(val)
+
+
 class _CaseFunc(Func):
     """``case`` preserves nullable return values and unmatched rows."""
+
+    def get_result_type(
+        self, signals_schema: "SignalSchema | None" = None
+    ) -> "DataType":
+        def _calc() -> "DataType":
+            vals = [b[1] for b in self.cols if isinstance(b, tuple)]
+            if (else_val := self.kwargs.get("else_")) is not None:
+                vals.append(else_val)
+            types = [
+                t
+                for v in vals
+                if (t := _case_val_type(v, signals_schema, allow_missing_schema=True))
+                is not None
+            ]
+            if not types:
+                if self.result_type is not None:
+                    return self.result_type
+                raise DataChainParamsError("Cannot infer type of case() expression")
+            return _unify_types(
+                types,
+                on_mismatch=lambda a, b: DataChainParamsError(
+                    f"Statement values must be of the same type, got {a} and {b}"
+                ),
+            )
+
+        return _memo_get(signals_schema, "type", id(self), _calc)
 
     def is_nullable_result(
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
     ) -> bool:
-        if self.kwargs.get("else_") is None:
-            return True
-        if signals_schema is None:
-            return False
-        inner, _ = unwrap_optional(col_type or self.get_result_type(signals_schema))
-        values = [
-            self.kwargs["else_"],
-            *(b[1] for b in self.cols if isinstance(b, tuple)),
-        ]
-        return inner in NULLABLE_SCALARS and any(
-            isinstance(value, (ColumnExpr, Func))
-            and _source_is_nullable(value, signals_schema)
-            for value in values
-        )
+        def _calc() -> bool:
+            if self.kwargs.get("else_") is None:
+                return True
+            if signals_schema is None:
+                return False
+            inner, _ = unwrap_optional(col_type or self.get_result_type(signals_schema))
+            vals = [
+                self.kwargs["else_"],
+                *(b[1] for b in self.cols if isinstance(b, tuple)),
+            ]
+            return inner in NULLABLE_SCALARS and any(
+                isinstance(v, (ColumnExpr, Func))
+                and _source_is_nullable(v, signals_schema)
+                for v in vals
+            )
+
+        return _memo_get(signals_schema, "null", id(self), _calc)
 
 
 class _LogicalFunc(Func):
@@ -80,9 +135,7 @@ class _LogicalFunc(Func):
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
     ) -> bool:
-        if signals_schema is None:
-            return False
-        return any(
+        return signals_schema is not None and any(
             _source_is_nullable(op, signals_schema) for op in (*self.cols, *self.args)
         )
 
@@ -94,11 +147,26 @@ class _GreatestLeastFunc(Func):
     def get_result_type(
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
-        if signals_schema is not None and self._db_cols:
-            inferred = self._result_type_from_db_cols(signals_schema)
-            if inferred is not None:
-                return inferred
-        return super().get_result_type(signals_schema)
+        def _calc() -> "DataType":
+            types: list[DataType] = [type(a) for a in self.args]
+            if signals_schema is not None and self.cols:
+                types.extend(
+                    t
+                    for col in self.cols
+                    if (t := infer_col_type(signals_schema, col)) is not Any
+                )
+            elif not self.cols and types:
+                pass
+            else:
+                return super(_GreatestLeastFunc, self).get_result_type(signals_schema)
+            return _unify_types(
+                types,
+                on_mismatch=lambda _a, _b: DataChainParamsError(
+                    f"{self}: Columns must have the same type to infer result type"
+                ),
+            )
+
+        return _memo_get(signals_schema, "type", id(self), _calc)
 
 
 def greatest(*args: str | Column | Func | float) -> Func:
@@ -128,7 +196,7 @@ def greatest(*args: str | Column | Func | float) -> Func:
     cols, func_args = [], []
 
     for arg in args:
-        if isinstance(arg, (str, Column, Func)):
+        if isinstance(arg, (str, ColumnExpr, Func)):
             cols.append(arg)
         else:
             func_args.append(arg)
@@ -169,7 +237,7 @@ def least(*args: str | Column | Func | float) -> Func:
     cols, func_args = [], []
 
     for arg in args:
-        if isinstance(arg, (str, Column, Func)):
+        if isinstance(arg, (str, ColumnExpr, Func)):
             cols.append(arg)
         else:
             func_args.append(arg)
@@ -214,39 +282,29 @@ def case(
     """
     supported_types = [int, float, complex, str, bool]
 
-    def _get_type(val):
-        from enum import Enum
-
-        if isinstance(val, Func):
-            # nested functions
-            return val.result_type
-        if isinstance(val, Column):
-            # at this point we cannot know what is the type of a column
-            return None
-        if isinstance(val, Enum):
-            return type(val.value)
-        return type(val)
-
     if not args:
         raise DataChainParamsError("Missing statements")
 
-    type_ = _get_type(else_) if else_ is not None else None
-
-    for arg in args:
-        arg_type = _get_type(arg[1])
-        if arg_type is None:
-            # we couldn't figure out the type of case value
-            continue
-        if type_ and arg_type != type_:
+    lit_types = [
+        t
+        for v in (*(a[1] for a in args), else_)
+        if v is not None and (t := _case_val_type(v, None)) is not None
+    ]
+    for t in lit_types:
+        if t not in supported_types:
             raise DataChainParamsError(
-                f"Statement values must be of the same type, got {type_} and {arg_type}"
+                f"Only python literals ({supported_types}) are supported for values"
             )
-        type_ = arg_type
-
-    if type_ is not None and type_ not in supported_types:
-        raise DataChainParamsError(
-            f"Only python literals ({supported_types}) are supported for values"
+    type_ = (
+        _unify_types(
+            lit_types,
+            on_mismatch=lambda a, b: DataChainParamsError(
+                f"Statement values must be of the same type, got {a} and {b}"
+            ),
         )
+        if lit_types
+        else None
+    )
 
     kwargs = {"else_": else_}
 
@@ -313,6 +371,14 @@ def isnone(col: str | ColumnExpr) -> Func:
     )
 
 
+def _split_bool_args(*args: object) -> tuple[list[Any], list[Any]]:
+    cols: list[Any] = []
+    func_args: list[Any] = []
+    for arg in args:
+        (cols if isinstance(arg, (str, ColumnExpr, Func)) else func_args).append(arg)
+    return cols, func_args
+
+
 def or_(*args: ColumnExpr | Func) -> Func:
     """
     Returns the function that produces conjunction of expressions joined by OR
@@ -337,14 +403,7 @@ def or_(*args: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
-
+    cols, func_args = _split_bool_args(*args)
     return _LogicalFunc("or", inner=sql_or, cols=cols, args=func_args, result_type=bool)
 
 
@@ -372,14 +431,7 @@ def and_(*args: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
-
+    cols, func_args = _split_bool_args(*args)
     return _LogicalFunc(
         "and", inner=sql_and, cols=cols, args=func_args, result_type=bool
     )
@@ -408,13 +460,7 @@ def not_(arg: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    if isinstance(arg, (str, Column, Func)):
-        cols.append(arg)
-    else:
-        func_args.append(arg)
-
+    cols, func_args = _split_bool_args(arg)
     return _LogicalFunc(
         "not", inner=sql_not, cols=cols, args=func_args, result_type=bool
     )

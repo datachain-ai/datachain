@@ -101,6 +101,7 @@ if TYPE_CHECKING:
 
     from datachain.catalog import Catalog
     from datachain.lib.data_model import UnionLayout
+    from datachain.lib.schema.graph import ArmGuard
 
 
 logger = logging.getLogger(__name__)
@@ -1416,13 +1417,20 @@ class SignalSchema:
         new_values = self.values.copy()
         primitives = (bool, str, int, float)
 
+        from datachain.func.func import _eval_scope
+
         for name, value in args_map.items():
             current_type = None
+            assumed: frozenset[ArmGuard] = frozenset()
             is_nested = name not in self.values and C.is_nested(name)
 
             if is_nested:
                 try:
-                    current_type = self.get_column_type(name)
+                    target_node = resolve_db_column(
+                        self._graph, name, with_subtree=True
+                    )
+                    current_type = target_node.typ
+                    assumed = frozenset(target_node.guards)
                 except SignalResolvingError as err:
                     msg = f"Creating new nested columns directly is not allowed: {name}"
                     raise ValueError(msg) from err
@@ -1443,10 +1451,11 @@ class SignalSchema:
                 )
             elif isinstance(value, Func):
                 # adding new signal with function
-                result_type = value.get_result_type(self)
-                new_values[name] = self._optionalize(
-                    result_type, value.is_nullable_result(self, result_type)
-                )
+                with _eval_scope(self, assumed_present=assumed):
+                    result_type = value.get_result_type(self)
+                    new_values[name] = self._optionalize(
+                        result_type, value.is_nullable_result(self, result_type)
+                    )
             elif isinstance(value, primitives):
                 # For primitives, store the type, not the value
                 val = literal(value)
@@ -1454,16 +1463,22 @@ class SignalSchema:
                 new_values[name] = sql_to_python(val)
             elif isinstance(value, ColumnExpr):
                 # adding new signal
-                bound = bind_expr(value, self._graph)
+                bound = bind_expr(value, self._graph, assumed_present=assumed)
                 new_values[name] = self._optionalize(bound.py_type, bound.nullable)
             else:
                 new_values[name] = value
 
             if is_nested:
+                cur_inner, cur_opt = unwrap_optional(current_type)
                 widened = self.multiarm_union_root(
                     name, allow_dunder=True
                 ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
-                if current_type != new_values[name] and not widened:
+                fits_optional = cur_opt and new_values[name] == cur_inner
+                if (
+                    current_type != new_values[name]
+                    and not widened
+                    and not fits_optional
+                ):
                     msg = (
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"

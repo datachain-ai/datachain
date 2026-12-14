@@ -1,7 +1,9 @@
 import copy
 import inspect
 import operator
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 from typing import cast as typing_cast
@@ -15,13 +17,13 @@ from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.expr import bind_expr
-from datachain.lib.schema.graph import SchemaNode
+from datachain.lib.schema.graph import ArmGuard, SchemaNode
 from datachain.lib.schema.resolver import (
     resolve_db_column,
     resolve_user_path,
 )
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.query.schema import Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import Column, ColumnExpr, ColumnMeta, _wrap_dag
 from datachain.sql.functions import numeric
 from datachain.sql.functions.conversion import datetime_to_string
 from datachain.sql.types import SQLType
@@ -39,6 +41,89 @@ if TYPE_CHECKING:
 
 ColT = Union[str, tuple, Column, ColumnExpr, "Func"]
 
+_EVAL_SCOPE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_func_eval_scope", default=None
+)
+
+
+@contextmanager
+def _eval_scope(
+    signals_schema: "SignalSchema | None",
+    *,
+    assumed_present: frozenset[ArmGuard] | None = None,
+) -> Iterator[dict[str, Any] | None]:
+    if signals_schema is None:
+        yield None
+        return
+    cur = _EVAL_SCOPE.get()
+    if (
+        cur is not None
+        and cur["schema"] is signals_schema
+        and (assumed_present is None or cur["assumed"] == assumed_present)
+    ):
+        yield cur
+        return
+    scope: dict[str, Any] = {
+        "schema": signals_schema,
+        "assumed": (
+            assumed_present
+            if assumed_present is not None
+            else (cur["assumed"] if cur is not None else frozenset())
+        ),
+        **{k: {} for k in ("type", "null", "col", "sa")},
+    }
+    token = _EVAL_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _EVAL_SCOPE.reset(token)
+
+
+def _memo_get(
+    signals_schema: "SignalSchema | None",
+    bucket: str,
+    key: Any,
+    compute: Callable[[], Any],
+) -> Any:
+    with _eval_scope(signals_schema) as scope:
+        if scope is None:
+            return compute()
+        if key not in scope[bucket]:
+            scope[bucket][key] = compute()
+        return scope[bucket][key]
+
+
+def _bind_in_scope(
+    expr: Any, signals_schema: "SignalSchema", *, table: Any = None
+) -> Any:
+    scope = _EVAL_SCOPE.get()
+    return bind_expr(
+        expr,
+        signals_schema._graph,
+        table=table,
+        assumed_present=scope["assumed"] if scope else frozenset(),
+        memo=scope["sa"].setdefault(id(table) if table is not None else 0, {})
+        if scope
+        else None,
+    )
+
+
+def _unify_types(
+    types: Sequence["DataType"],
+    *,
+    on_mismatch: Callable[["DataType", "DataType"], Exception],
+) -> "DataType":
+    cur = unwrap_optional(types[0])[0]
+    for raw in types[1:]:
+        nxt = unwrap_optional(raw)[0]
+        if nxt == cur:
+            continue
+        if {cur, nxt} == {int, float}:
+            cur = float
+        else:
+            raise on_mismatch(cur, nxt)
+    return cur
+
 
 def _col_node(
     schema: "SignalSchema", col: str | Column, *, with_subtree: bool = False
@@ -54,12 +139,26 @@ def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> boo
     operand, or a ``ColumnExpr`` referencing a nullable column."""
     if signals_schema is None:
         return False
+    scope = _EVAL_SCOPE.get()
+    assumed = scope["assumed"] if scope is not None else frozenset()
     if isinstance(col, Func):
-        return col.is_nullable_result(signals_schema)
-    if isinstance(col, str):
+        if col.is_nullable_result(signals_schema):
+            return True
+        return bool(
+            col.name != "collect"
+            and (
+                col.is_window
+                or unwrap_optional(col.get_result_type(signals_schema))[0]
+                not in NULLABLE_SCALARS
+            )
+            and any(_source_is_nullable(c, signals_schema) for c in col.cols)
+        )
+    if isinstance(col, (str, Column)):
         node = _col_node(signals_schema, col, with_subtree=True)
-        return bool(node.enclosing_tag_col is not None or unwrap_optional(node.typ)[1])
-    return bind_expr(col, signals_schema._graph).nullable
+        return bool(
+            unwrap_optional(node.typ)[1] or any(g not in assumed for g in node.guards)
+        )
+    return _bind_in_scope(col, signals_schema).nullable
 
 
 class Func(Function):  # noqa: PLW1641
@@ -155,13 +254,13 @@ class Func(Function):  # noqa: PLW1641
         if not self.cols:
             return None
 
-        col_type = infer_col_type(signals_schema, self.cols[0])
-        for col in self.cols[1:]:
-            if infer_col_type(signals_schema, col) != col_type:
-                raise DataChainColumnError(
-                    str(self),
-                    "Columns must have the same type to infer result type",
-                )
+        col_type = _unify_types(
+            [infer_col_type(signals_schema, c) for c in self.cols],
+            on_mismatch=lambda _a, _b: DataChainColumnError(
+                str(self),
+                "Columns must have the same type to infer result type",
+            ),
+        )
 
         if self.from_array:
             # an Optional[list] column is still an array source
@@ -181,7 +280,16 @@ class Func(Function):  # noqa: PLW1641
                 )
             return col_args[0]
 
-        return list[col_type] if self.is_array else col_type  # type: ignore[valid-type]
+        if self.is_array:
+            # collect(): keep NULLable scalar elements inside list[T | None]
+            inner, is_opt = unwrap_optional(col_type)
+            if inner in NULLABLE_SCALARS and (
+                is_opt or _source_is_nullable(self.cols[0], signals_schema)
+            ):
+                col_type = inner | None
+            return list[col_type]  # type: ignore[valid-type]
+
+        return col_type
 
     def _binop(
         self,
@@ -329,43 +437,52 @@ class Func(Function):  # noqa: PLW1641
     ) -> bool:
         """Whether this func's result column may hold NULL: a result type in
         NULLABLE_SCALARS over a nullable source."""
-        if signals_schema is None:
-            return False
-        if col_type is None:
-            col_type = self.get_result_type(signals_schema)
-        inner, _ = unwrap_optional(col_type)
-        return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self.cols
-        )
+
+        def _calc() -> bool:
+            if signals_schema is None:
+                return False
+            ct = self.get_result_type(signals_schema) if col_type is None else col_type
+            inner, is_opt = unwrap_optional(ct)
+            if inner not in NULLABLE_SCALARS:
+                return False
+            if is_opt:
+                return True
+            if self.is_window or (self.from_array and not self.is_array):
+                with _eval_scope(signals_schema, assumed_present=frozenset()):
+                    return any(
+                        _source_is_nullable(c, signals_schema) for c in self.cols
+                    )
+            return any(_source_is_nullable(c, signals_schema) for c in self.cols)
+
+        return _memo_get(signals_schema, "null", id(self), _calc)
 
     def get_result_type(
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
-        if self.result_type:
-            return self.result_type
-
-        if (
-            signals_schema is not None
-            and (result_type := self._result_type_from_db_cols(signals_schema))
-            is not None
-        ):
-            return result_type
-
-        if self._db_cols:
+        def _calc() -> "DataType":
+            if self.result_type:
+                return self.result_type
+            if (
+                signals_schema is not None
+                and (rt := self._result_type_from_db_cols(signals_schema)) is not None
+            ):
+                return rt
+            if self._db_cols:
+                raise DataChainColumnError(
+                    str(self), "A dataset context is required to infer result type"
+                )
+            if (
+                self.type_from_args
+                and not self.cols
+                and self.args
+                and (inferred := self.type_from_args(*self.args)) is not None
+            ):
+                return inferred
             raise DataChainColumnError(
-                str(self),
-                "A dataset context is required to infer result type",
+                str(self), "Column name is required to infer result type"
             )
 
-        if self.type_from_args and not self.cols and self.args:
-            inferred_result_type = self.type_from_args(*self.args)
-            if inferred_result_type is not None:
-                return inferred_result_type
-
-        raise DataChainColumnError(
-            str(self),
-            "Column name is required to infer result type",
-        )
+        return _memo_get(signals_schema, "type", id(self), _calc)
 
     def _validate_sql_func_columns(
         self,
@@ -373,7 +490,6 @@ class Func(Function):  # noqa: PLW1641
     ) -> None:
         if not signals_schema:
             return
-
         for arg in self.cols:
             if not isinstance(arg, (str, Column)):
                 continue
@@ -428,7 +544,7 @@ class Func(Function):  # noqa: PLW1641
 
         if isinstance(col, ColumnElement) and signals_schema is not None:
             # resolve arm paths inside an expression operand (e.g. case/ifelse)
-            return bind_expr(col, signals_schema._graph, table=table).sa_expr
+            return _bind_in_scope(col, signals_schema, table=table).sa_expr
 
         return col
 
@@ -440,7 +556,7 @@ class Func(Function):  # noqa: PLW1641
                 signals_schema._graph, key, allow_subtree=False
             ).db_name
         if isinstance(key, ColumnExpr) and signals_schema is not None:
-            return bind_expr(key, signals_schema._graph).sa_expr
+            return _bind_in_scope(key, signals_schema).sa_expr
         return key
 
     def _finalize_column(
@@ -473,7 +589,7 @@ class Func(Function):  # noqa: PLW1641
         if col_name := self.get_col_name(label):
             result = result.label(col_name)
 
-        return result
+        return _wrap_dag(result)
 
     def get_column(
         self,
@@ -481,36 +597,33 @@ class Func(Function):  # noqa: PLW1641
         label: str | None = None,
         table: "TableClause | None" = None,
     ) -> Column:
-        self._validate_sql_func_columns(signals_schema)
-
-        col_type = self.get_result_type(signals_schema)
-        sql_type = python_to_sql(col_type)
-
-        if self.is_nullable_result(signals_schema, col_type):
-            sql_type = SQLType.as_nullable(sql_type)
-
-        cols = [
-            self._resolve_col(col, sql_type, signals_schema, table) for col in self.cols
-        ]
-
-        kwargs = {
-            k: self._resolve_col(
-                v,
-                sql_type,
-                signals_schema,
-                table,
-                string_as_literal=True,
+        def _calc() -> Column:
+            self._validate_sql_func_columns(signals_schema)
+            col_type = self.get_result_type(signals_schema)
+            sql_type = python_to_sql(col_type)
+            if self.is_nullable_result(signals_schema, col_type):
+                sql_type = SQLType.as_nullable(sql_type)
+            cols = [
+                self._resolve_col(c, sql_type, signals_schema, table) for c in self.cols
+            ]
+            kwargs = {
+                k: self._resolve_col(
+                    v, sql_type, signals_schema, table, string_as_literal=True
+                )
+                for k, v in self.kwargs.items()
+            }
+            args = [
+                _bind_in_scope(a, signals_schema, table=table).sa_expr
+                if signals_schema is not None and isinstance(a, ColumnElement)
+                else a
+                for a in self.args
+            ]
+            return self._finalize_column(
+                self.inner(*cols, *args, **kwargs), sql_type, label, signals_schema
             )
-            for k, v in self.kwargs.items()
-        }
-        args = [
-            bind_expr(a, signals_schema._graph, table=table).sa_expr
-            if signals_schema is not None and isinstance(a, ColumnElement)
-            else a
-            for a in self.args
-        ]
-        func_col = self.inner(*cols, *args, **kwargs)
-        return self._finalize_column(func_col, sql_type, label, signals_schema)
+
+        key = (id(self), id(table) if table is not None else 0, label)
+        return _memo_get(signals_schema, "col", key, _calc)
 
 
 class _TagAwareFunc(Func):
@@ -561,31 +674,23 @@ class CastFunc(Func):
         label: str | None = None,
         table: "TableClause | None" = None,
     ) -> Column:
-        self._validate_sql_func_columns(signals_schema)
+        def _calc() -> Column:
+            self._validate_sql_func_columns(signals_schema)
+            sql_type, source_col = self.args[0], self.cols[0]
+            value = self._resolve_col(source_col, sql_type, signals_schema, table)
+            source_type = infer_col_type(signals_schema, source_col)
+            target = sql_type()
+            if self.is_nullable_result(signals_schema):
+                target = SQLType.as_nullable(target)
+            func_col: ColumnElement[Any] = (
+                datetime_to_string(value)
+                if self.result_type is str and source_type is datetime
+                else sa_cast(value, target)
+            )
+            return self._finalize_column(func_col, target, label)
 
-        sql_type = self.args[0]
-        source_col = self.cols[0]
-        value = self._resolve_col(
-            source_col,
-            sql_type,
-            signals_schema,
-            table,
-        )
-        source_type = infer_col_type(signals_schema, source_col)
-
-        # Cast to the Nullable variant when the source can be NULL, otherwise
-        # ClickHouse fails casting a NULL to a non-Nullable target.
-        target = sql_type()
-        if self.is_nullable_result(signals_schema):
-            target = SQLType.as_nullable(target)
-
-        func_col: ColumnElement[Any]
-        if self.result_type is str and source_type is datetime:
-            func_col = datetime_to_string(value)
-        else:
-            func_col = sa_cast(value, target)
-
-        return self._finalize_column(func_col, target, label)
+        key = (id(self), id(table) if table is not None else 0, label)
+        return _memo_get(signals_schema, "col", key, _calc)
 
 
 def infer_col_type(
@@ -607,7 +712,7 @@ def infer_col_type(
     elif isinstance(col, (str, Column)):
         result_type = _col_node(signals_schema, col).typ
     elif isinstance(col, ColumnElement):
-        result_type = bind_expr(col, signals_schema._graph).py_type
+        result_type = _bind_in_scope(col, signals_schema).py_type
     else:
         raise DataChainColumnError(
             str(col),

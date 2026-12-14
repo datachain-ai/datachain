@@ -24,7 +24,6 @@ from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
 from sqlalchemy.sql import func
 from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Select
-from sqlalchemy.sql.visitors import replacement_traverse
 
 import datachain.sql.sqlite
 from datachain import json
@@ -46,6 +45,7 @@ from datachain.error import (
     OutdatedDatabaseSchemaError,
     TableMissingError,
 )
+from datachain.lib.schema.expr import map_sa_expr
 from datachain.lib.utils import unique_name
 from datachain.namespace import Namespace
 from datachain.progress import tqdm
@@ -1043,7 +1043,7 @@ class SQLiteWarehouse(AbstractWarehouse):
         }
 
         def rebind(expr):
-            return replacement_traverse(expr, {}, replacements.get)
+            return map_sa_expr(expr, replacements.get)
 
         right_only = (
             sqlalchemy.select(*(rebind(c) for c in columns))
