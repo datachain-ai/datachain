@@ -64,7 +64,13 @@ def _run_judge(
 def test_exports_and_builtin_models(test_session):
     assert hasattr(dc, "evals")
     assert hasattr(dc, "checks")
-    assert sorted(evals.__all__) == ["JudgeSpec", "Score", "Windowed", "judge"]
+    assert sorted(evals.__all__) == [
+        "JudgeSpec",
+        "Score",
+        "Windowed",
+        "judge",
+        "pair_by",
+    ]
     assert sorted(checks.__all__) == [
         "Check",
         "CheckSpec",
