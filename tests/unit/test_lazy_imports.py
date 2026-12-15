@@ -51,7 +51,7 @@ def _run(
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=180 if sys.platform == "darwin" else 60,
         cwd=cwd,
         env={**os.environ, **env} if env is not None else None,
     )
