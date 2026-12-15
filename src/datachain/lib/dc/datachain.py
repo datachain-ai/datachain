@@ -1409,6 +1409,18 @@ class DataChain:
             )
         for fn in (func, *signal_map.values()):
             if (
+                batch is None
+                and (not isinstance(fn, UDFBase) or isinstance(fn, Mapper))
+                and inspect.isgeneratorfunction(
+                    fn.process if isinstance(fn, Mapper) else fn
+                )
+            ):
+                raise DataChainParamsError(
+                    "map() expects one result per input row (1:1), not a generator "
+                    "function. Use .flat_map() to emit multiple rows while keeping "
+                    "parent columns, or .gen() to replace columns."
+                )
+            if (
                 isinstance(fn, Mapper) and fn.is_input_batched != (batch is not None)
             ) or (
                 batch is not None
@@ -1533,6 +1545,44 @@ class DataChain:
                 self._setup,
                 is_batch=True,
             )
+
+    def flat_map(
+        self,
+        func: Callable | Generator | BoundSpec | None = None,
+        params: str | Sequence[str] | None = None,
+        output: OutputType = None,
+        *,
+        keep_empty: bool = False,
+        index: str | None = None,
+        **signal_map,
+    ) -> "Self":
+        """Expand each row into 0 or more rows while keeping all parent columns.
+
+        Input-output relationship: 1:N. The function may yield items or return a
+        `list[T]`. Use `keep_empty=True` to retain parent rows that produce 0
+        items (output columns become `None`, or `[]`/`{}` for collections), and
+        `index="col"` to add a 0-based per-parent item index. For schema-replacing
+        1:N expansion, use `gen()`.
+
+        Example:
+            ```py
+            def tokenize(text: str) -> list[str]:
+                return text.split()
+
+            chain = chain.flat_map(token=tokenize, index="pos")
+            ```
+        """
+        from .flat_map import apply_flat_map
+
+        return apply_flat_map(
+            self,
+            func=func,
+            params=params,
+            output=output,
+            keep_empty=keep_empty,
+            index=index,
+            signal_map=signal_map,
+        )
 
     def gen(
         self,
@@ -1759,6 +1809,8 @@ class DataChain:
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: Mapping[str, Callable | BoundSpec | UDFBase],
+        *,
+        allow_list_return: bool = False,
     ) -> UDFObjT:
         is_batch = target_class.is_input_batched
         is_generator = target_class.is_output_batched
@@ -1787,6 +1839,7 @@ class DataChain:
             output,
             is_generator,
             is_batch_map=issubclass(target_class, BatchMapper),
+            allow_list_return=allow_list_return,
         )
         for spec in bound_specs:
             spec.validate_output(sign.output_schema, is_generator=is_generator)
