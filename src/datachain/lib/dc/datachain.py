@@ -1313,6 +1313,73 @@ class DataChain:
             raise DataChainParamsError("batch_map() batch must be a positive integer")
         return self._map(func, params, output, signal_map, batch=batch)
 
+    def _add_udf(
+        self,
+        udf_obj: Mapper,
+        batch: int | None = None,
+        mask_col: str | None = None,
+        base_schema: SignalSchema | None = None,
+    ) -> "Self":
+        sys_schema = SignalSchema({"sys": Sys})
+        input_schema = (
+            SignalSchema(
+                {k: v for k, v in self.signals_schema.values.items() if k != mask_col}
+            )
+            if mask_col is not None
+            else self.signals_schema
+        )
+        return self._evolve(
+            query=self._query.add_signals(
+                udf_obj.to_udf_wrapper(
+                    self._settings.batch_size, batch=batch, settings=self._settings
+                ),
+                input_schema=input_schema,
+                mask_col=mask_col,
+                **self._settings.to_dict(),
+            ),
+            signal_schema=sys_schema
+            | (base_schema if base_schema is not None else input_schema)
+            | udf_obj.output,
+        )
+
+    def fill_map(
+        self,
+        *,
+        where: ColumnExpr | Func | None = None,
+        **signal_map: Any,
+    ) -> "Self":
+        """Python counterpart to `fillna()` — compute signals only where needed.
+
+        Runs functions only on matching rows and keeps existing values untouched,
+        avoiding redundant compute/LLM calls. For constant scalar defaults, use
+        the vectorized `fillna()` instead.
+
+        - `where=None`: fills `None` (and `NaN` for `float`) in one existing
+          column, or runs on all rows for new columns.
+        - `where=<expr>`: runs where `True`; else keeps value (or `None` / empty
+          collection if new). In multi-signal calls, functions can read earlier
+          outputs from the same call, but cannot read their own target column.
+
+        Example:
+            ```py
+            chain = dc.read_values(
+                query=["hi",     "hello", "hey"],
+                label=["cached", None,    "old"],
+                score=[0.9,      None,    0.2],
+            )
+            chain = chain.fill_map(label=lambda query: f"new:{query}")
+            # label: ["cached", "new:hello", "old"]
+
+            chain = chain.fill_map(
+                where=C("score") < 0.5, label=lambda query: f"retry:{query}"
+            )
+            # label: ["cached", "new:hello", "retry:hey"]
+            ```
+        """
+        from .fill_map import fill_map_chain
+
+        return fill_map_chain(self, where=where, **signal_map)
+
     def _map(
         self,
         func: Callable | BoundSpec | None,
@@ -1358,18 +1425,7 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
-
-        sys_schema = SignalSchema({"sys": Sys})
-        return self._evolve(
-            query=self._query.add_signals(
-                udf_obj.to_udf_wrapper(
-                    self._settings.batch_size, batch=batch, settings=self._settings
-                ),
-                input_schema=self.signals_schema,
-                **self._settings.to_dict(),
-            ),
-            signal_schema=sys_schema | self.signals_schema | udf_obj.output,
-        )
+        return self._add_udf(udf_obj, batch=batch)
 
     def _build_multi_signal_mapper(
         self,
@@ -2149,6 +2205,34 @@ class DataChain:
             raise self._named_expression_error("mutate()", args[0])
         return self._mutate("mutate()", **kwargs)
 
+    def fillna(self, value: Any = None, /, **col_defaults: Any) -> "Self":
+        """Replace missing values (`None`, or `NaN` for `float`) with constant defaults.
+
+        Vectorized over `bool`, `int`, `float`, and `str` columns. Pass
+        per-column defaults, a positional default for all matching columns, or
+        both. For computed defaults or complex types, use `fill_map()`.
+
+        Example:
+            ```py
+            chain = dc.read_values(
+                count=[1,    None],
+                limit=[None, 2],
+                label=["ok", None],
+            )
+            chain.fillna(label="unknown")
+            # label: ["ok", "unknown"]
+
+            chain.fillna(0)
+            # count: [1, 0], limit: [0, 2], label: ["ok", None]
+
+            chain.fillna(0, limit=-1, label="n/a")
+            # count: [1, 0], limit: [-1, 2], label: ["ok", "n/a"]
+            ```
+        """
+        from .fill_map import fillna_chain
+
+        return fillna_chain(self, value, **col_defaults)
+
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
         resolved_kwargs = dict(kwargs)
@@ -2161,15 +2245,27 @@ class DataChain:
                 resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
         return resolved_kwargs
 
+    def _has_delta_key(self, key: str) -> bool:
+        try:
+            self.signals_schema.get_column_type(key, with_subtree=True)
+        except SignalResolvingError:
+            return False
+        return True
+
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        protected: dict[str, set[str]] = {}
+        db_kwargs = [
+            (name, ColumnMeta.to_db_name(name), value) for name, value in kwargs.items()
+        ]
+        protected: list[tuple[str, set[str]]] = []
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
                 path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
-        for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
+                source_path = ColumnMeta.to_db_name(key)
+                protected.append((path, {path, source_path}))
+                if source_path != path and not self._has_delta_key(result_key):
+                    protected.append((source_path, {source_path}))
+        for name, target, value in db_kwargs:
+            for key, sources in protected:
                 if key == target or key.startswith(target + DEFAULT_DELIMITER):
                     suffix = key[len(target) :]
                     unchanged = (

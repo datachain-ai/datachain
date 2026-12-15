@@ -30,6 +30,24 @@ def analyze(file: dc.File, client) -> Analysis:
 
 Runs a function on a batch of records per call, such as a model that encodes many images at once, and adds one result to each record. See [Batched Inference](batch-inference.md).
 
+### Conditional mapper: fill_map()
+
+Python counterpart to [`fillna()`](operations.md#fill-missing-values-fillna). Runs functions only on rows where the target column is missing (`None`, or `NaN` for `float`) or where `where=<expr>` is `True`, keeping existing values untouched to avoid redundant compute or LLM calls. For multiple existing columns without `where`, chain `.fill_map(...)` calls.
+
+```python
+chain = dc.read_values(
+    query=["hi", "hello", "hey"],
+    label=["cached", None, "old"],
+    score=[0.9, None, 0.2],
+)
+
+chain = chain.fill_map(label=lambda query: f"new:{query}")
+# label: ["cached", "new:hello", "old"]
+
+chain = chain.fill_map(where=dc.C("score") < 0.5, label=lambda query: f"retry:{query}")
+# label: ["cached", "new:hello", "retry:hey"]
+```
+
 ### Generator: gen()
 
 Expands one record into multiple records. One video produces thousands of frames, one PDF yields many chunks.

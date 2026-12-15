@@ -39,8 +39,10 @@ Never use: `from datachain import File, C, func`
 ### Transform data
 - `.filter(dc.C("col") > value)` -- filter saved rows in the database
 - `.mutate(new_col=dc.func.path.file_ext("file.path"))` -- database-compiled column derivation
+- `.fillna(0, label="unknown")` -- vectorized replacement of `None` (and `NaN` for `float`) with constant scalar defaults
 - `.batch_map(result=my_batch_function, batch=32)` -- lists of inputs with one output per input; subclass `dc.BatchMapper` for model setup ([guide](https://docs.datachain.ai/guide/batch-inference/))
 - `.map(result=my_function)` -- Python operation per record (needs `settings(parallel=N)` for perf)
+- `.fill_map(where=dc.C("score") < 0.5, label=classify)` -- Python counterpart to `fillna()`; runs only on `None` or `where`-matching rows
 - `.map(leak=dc.checks.secrets("col"))`, `dc.checks.canary("col")`, `dc.checks.pii("col")`, `dc.checks.patterns("col", {...})`, `dc.checks.schema("col", Model)`, `dc.checks.media("file")` -- deterministic zero-token checks returning `Check(status, rules, details, error)` where `status` is `"pass"`, `"fail"`, or `"error"` (use `.settings(prefetch=0)` for file error isolation; filter with `dc.C("x.status") == "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`)
 - `.settings(llm="openai/gpt-4o-mini").map(grade=dc.evals.judge("col", prompt))` -- LLM judge returning `Score(value, status, reason)` (supports `type="image"|"document"`, `retries=1`, `Windowed(agg="min"|"max")`)
 - `.gen(chunks=split_function)` -- expand one record to many
