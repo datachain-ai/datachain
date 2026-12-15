@@ -30,7 +30,12 @@ from datachain import json, semver
 from datachain.checkpoint import CheckpointStatus
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
 from datachain.dataset import DatasetRecord, create_dataset_full_name
-from datachain.delta import delta_disabled, delta_key_changed_error
+from datachain.delta import (
+    checkpoint_version_matches,
+    delta_disabled,
+    delta_key_changed_error,
+    delta_params_hash,
+)
 from datachain.error import (
     JobAncestryDepthExceededError,
     ProjectCreateNotAllowedError,
@@ -825,6 +830,7 @@ class DataChain:
 
         # Schema preparation
         schema = self.signals_schema.clone_without_sys_signals().serialize()
+        params_hash = delta_params_hash(self._query.delta_sources())
 
         # Handle retry and delta functionality
         if not result:
@@ -843,6 +849,8 @@ class DataChain:
                 retry_salt=retry_attempt.created_at.isoformat()
                 if retry_attempt
                 else "",
+                chain_hash=_hash,
+                params_hash=params_hash,
             )
 
         if not result:
@@ -865,6 +873,9 @@ class DataChain:
             full_dataset_name = create_dataset_full_name(
                 namespace_name, project_name, name, result.version
             )
+            details = (
+                {"delta_params_hash": params_hash} if params_hash is not None else None
+            )
             catalog.metastore.log_checkpoint_event(
                 job_id=self.job.id,
                 event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
@@ -872,6 +883,7 @@ class DataChain:
                 run_group_id=self.job.run_group_id,
                 dataset_name=full_dataset_name,
                 checkpoint_hash=_hash,
+                details=details,
             )
 
         if self._checkpoints_enabled:
@@ -1002,6 +1014,18 @@ class DataChain:
                 # checkpoint and recreate
                 return None
 
+            if not checkpoint_version_matches(
+                metastore,
+                dataset_version.job_id,
+                project.namespace.name,
+                project.name,
+                name,
+                dataset_version.version,
+                chain_hash,
+                delta_params_hash(self._query.delta_sources()),
+            ):
+                return None
+
             logger.debug(
                 "Reusing dataset version '%s' v%s from job ancestry "
                 "(job_id=%s, dataset_version_id=%s)",
@@ -1080,6 +1104,8 @@ class DataChain:
         update_version: str | None,
         kwargs: dict,
         retry_salt: str = "",
+        chain_hash: str | None = None,
+        params_hash: str | None = None,
     ) -> "DataChain | None":
         """Try to save as a delta dataset.
 
@@ -1104,7 +1130,7 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
-            return self._evolve(
+            saved = self._evolve(
                 query=result_ds._query.save(
                     name=name,
                     version=version,
@@ -1117,6 +1143,21 @@ class DataChain:
                     **kwargs,
                 )
             )
+            if params_hash is not None:
+                assert saved.version is not None
+                full_dataset_name = create_dataset_full_name(
+                    project.namespace.name, project.name, name, saved.version
+                )
+                self.session.catalog.metastore.log_checkpoint_event(
+                    job_id=self.job.id,
+                    event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
+                    step_type=CheckpointStepType.DATASET_SAVE,
+                    run_group_id=self.job.run_group_id,
+                    dataset_name=full_dataset_name,
+                    checkpoint_hash=chain_hash,
+                    details={"delta_params_hash": params_hash},
+                )
+            return saved
 
         # Case 2: no changes → reuse last version
         if not has_changes:

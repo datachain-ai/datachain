@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
+from datachain import json
+
 
 class CheckpointEventType(StrEnum):
     """Types of checkpoint events."""
@@ -76,8 +78,9 @@ class CheckpointEvent:
         rows_input_reused: int | None,
         rows_output_reused: int | None,
         rerun_from_job_id: str | None,
-        details: dict | None,
+        details: dict | str | None,
     ) -> "CheckpointEvent":
+        parsed_details = json.loads(details) if isinstance(details, str) else details
         return cls(
             id=str(id),
             job_id=str(job_id),
@@ -97,5 +100,5 @@ class CheckpointEvent:
             rows_input_reused=rows_input_reused,
             rows_output_reused=rows_output_reused,
             rerun_from_job_id=rerun_from_job_id,
-            details=details,
+            details=parsed_details,
         )

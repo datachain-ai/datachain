@@ -1,4 +1,5 @@
 import io
+import os
 
 import pytest
 from mcap.exceptions import McapError
@@ -524,3 +525,591 @@ def test_summary_over_http_without_range_support_needs_complete_summary_section(
 
     with pytest.raises(FileError, match="no complete summary"):
         mcap.summary()
+
+
+def test_read_mcap_missing_modes_and_full_scan(tmp_dir, test_session, caplog):
+    import logging
+
+    logs = tmp_dir / "mixed"
+    logs.mkdir()
+    (logs / "ok.mcap").write_bytes(mcap_bytes())
+    buf = io.BytesIO()
+    w = McapWriter(buf, use_chunking=False)
+    w.start()
+    ch = w.register_channel("/a", "raw", 0)
+    w.add_message(ch, log_time=T0, data=b"x", publish_time=T0)
+    (logs / "crashed.mcap").write_bytes(buf.getvalue())
+    uri = logs.as_uri()
+
+    # Default missing="raise" fails on unfinalized files in both file and window modes.
+    with pytest.raises(FileError, match="no complete summary"):
+        dc.read_mcap(uri, session=test_session).to_list("mcap")
+    with pytest.raises(FileError, match="no complete summary"):
+        dc.read_mcap(uri, duration=3, session=test_session).to_list("mcap")
+
+    # missing="keep" preserves unfinalized files with summary=None in file mode.
+    dc.read_mcap(uri, missing="keep", session=test_session).save("mcap_mixed")
+    chain = dc.read_dataset("mcap_mixed", session=test_session)
+    rows = dict(chain.to_list("mcap.path", "summary"))
+    assert rows["ok.mcap"] is not None and rows["ok.mcap"].messages == 14
+    assert rows["crashed.mcap"] is None
+
+    # Broken files are filterable in SQL and recoverable with allow_full_scan=True.
+    broken = chain.filter(dc.C("summary.messages").is_(None)).to_values("mcap.path")
+    assert broken == ["crashed.mcap"]
+
+    scanned = dict(
+        dc.read_mcap(uri, allow_full_scan=True, session=test_session).to_list(
+            "mcap.path", "summary.messages"
+        )
+    )
+    assert scanned == {"ok.mcap": 14, "crashed.mcap": 1}
+
+    # missing="skip" drops unfinalized files with a warning in both modes.
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        kept_files = dc.read_mcap(uri, missing="skip", session=test_session).to_values(
+            "mcap.path"
+        )
+        kept_slices = dc.read_mcap(
+            uri, duration=5, missing="skip", session=test_session
+        ).to_values("mcap.mcap.path")
+    assert kept_files == ["ok.mcap"]
+    assert set(kept_slices) == {"ok.mcap"}
+    assert caplog.text.count("crashed.mcap") == 2
+
+
+def test_read_mcap_episode_composition_delta_and_validation(
+    tmp_dir, test_session, mocker
+):
+    from datachain.lib.mcap import _MAX_INT64
+
+    logs = tmp_dir / "ep_logs"
+    logs.mkdir()
+
+    def _ep_bytes(n_msgs: int) -> bytes:
+        buf = io.BytesIO()
+        w = McapWriter(buf, compression=CompressionType.NONE)
+        w.start()
+        ch = w.register_channel("/a", "raw", 0)
+        for i in range(n_msgs):
+            w.add_message(
+                ch, log_time=T0 + i * SEC, data=b"x", publish_time=T0 + i * SEC
+            )
+        w.add_metadata(
+            "episode",
+            {"task": "pick", "start_ns": str(T0), "end_ns": str(T0 + 3 * SEC)},
+        )
+        w.add_metadata(
+            "episode",
+            {"start_ns": str(T0 + 3 * SEC), "end_ns": str(T0 + 6 * SEC)},
+        )
+        w.finish()
+        return buf.getvalue()
+
+    (logs / "run.mcap").write_bytes(_ep_bytes(6))
+
+    def episode_windows(mcap: McapFile):
+        for rec in mcap.metadata("episode"):
+            ep = McapSlice(
+                mcap=mcap,
+                start=int(rec.metadata["start_ns"]),
+                end=int(rec.metadata["end_ns"]),
+                topics=["/a"],
+            )
+            for win in ep.windows(2):
+                yield rec.metadata.get("task"), win
+
+    windows = (
+        dc.read_mcap(logs.as_uri(), session=test_session)
+        .settings(prefetch=0)
+        .gen(
+            episode_windows,
+            params=["mcap"],
+            output={"task": str | None, "mcap": McapSlice},
+        )
+    )
+    rows = windows.order_by("mcap.start").to_list("task", "mcap")
+    assert [(t, s.start - T0, s.end - T0) for t, s in rows] == [
+        ("pick", 0, 2 * SEC),
+        ("pick", 2 * SEC, 3 * SEC),
+        (None, 3 * SEC, 5 * SEC),
+        (None, 5 * SEC, 6 * SEC),
+    ]
+    assert [len(list(s.messages())) for _, s in rows] == [2, 1, 2, 1]
+
+    # Native delta=True skips unchanged files, replays overwrites, removes deletes.
+    dc.read_mcap(logs.as_uri(), session=test_session, delta=True).save("mcap_inv_delta")
+    dc.read_mcap(logs.as_uri(), duration=3, session=test_session, delta=True).save(
+        "mcap_win_delta"
+    )
+    (logs / "run2.mcap").write_bytes(_ep_bytes(6))
+    spy = mocker.spy(McapFile, "summary")
+    inv2 = dc.read_mcap(
+        logs.as_uri(), session=test_session, delta=True, update=True
+    ).save("mcap_inv_delta")
+    assert spy.call_count == 1  # only run2.mcap summarized; run.mcap skipped
+    assert dict(inv2.to_list("mcap.path", "summary.messages")) == {
+        "run.mcap": 6,
+        "run2.mcap": 6,
+    }
+
+    # Overwrite run.mcap and delete run2.mcap in both inventory and window modes.
+    (logs / "run.mcap").write_bytes(_ep_bytes(2))
+    (logs / "run2.mcap").unlink()
+    inv3 = dc.read_mcap(
+        logs.as_uri(), session=test_session, delta=True, update=True
+    ).save("mcap_inv_delta")
+    win3 = dc.read_mcap(
+        logs.as_uri(), duration=3, session=test_session, delta=True, update=True
+    ).save("mcap_win_delta")
+    assert dict(inv3.to_list("mcap.path", "summary.messages")) == {"run.mcap": 2}
+    assert win3.count() == 1
+
+    # Custom list-form delta_on, str delta_on (including whole-model "file"),
+    # and explicit delta_result_on=None.
+    for extra_delta in (
+        {"delta_on": ["file.source", "file.path"]},
+        {"delta_on": "file.path"},
+        {"delta_on": "file"},
+        {"delta_result_on": None},
+    ):
+        assert (
+            dc.read_mcap(logs.as_uri(), session=test_session, delta=True, **extra_delta)
+            .save("mcap_custom_delta")
+            .count()
+            == 1
+        )
+    assert (
+        dc.read_mcap(
+            logs.as_uri(),
+            duration=3,
+            session=test_session,
+            delta=True,
+            delta_on="file",
+        )
+        .save("mcap_custom_win_delta")
+        .count()
+        == 1
+    )
+
+    # Custom PathLike, sequence of paths, bytes rejection, INT64_MAX rejection.
+    class _PathWrapper:
+        def __init__(self, target: str) -> None:
+            self._target = target
+
+        def __fspath__(self) -> str:
+            return self._target
+
+    assert (
+        dc.read_mcap(_PathWrapper(str(logs / "run.mcap")), session=test_session).count()
+        == 1
+    )
+    assert dc.read_mcap((logs / "run.mcap",), session=test_session).count() == 1
+    with pytest.raises(TypeError, match="path must be a string"):
+        dc.read_mcap(b"logs/", session=test_session)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="At least one MCAP path"):
+        dc.read_mcap([], session=test_session)
+    with pytest.raises(ValueError, match="versions='all'"):
+        dc.read_mcap(logs.as_uri(), versions="all", session=test_session)
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        dc.read_mcap(logs.as_uri(), duration=True, session=test_session)  # type: ignore[arg-type]
+
+    # Timestamp at INT64_MAX cannot form an exclusive [start, end) slice.
+    max_dir = tmp_dir / "max_ts"
+    max_dir.mkdir()
+    buf = io.BytesIO()
+    w = McapWriter(buf, compression=CompressionType.NONE)
+    w.start()
+    ch = w.register_channel("/a", "raw", 0)
+    w.add_message(ch, log_time=_MAX_INT64, data=b"x", publish_time=_MAX_INT64)
+    w.finish()
+    (max_dir / "max.mcap").write_bytes(buf.getvalue())
+    with pytest.raises(ValueError, match="INT64_MAX"):
+        dc.read_mcap(max_dir.as_uri(), duration=1, session=test_session).to_list("mcap")
+
+
+def test_read_mcap_delta_param_changes_recompute_without_mixing(
+    tmp_dir, test_session, mocker
+):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "delta_params"
+    logs.mkdir()
+    (logs / "ep1.mcap").write_bytes(mcap_bytes())
+    uri = logs.as_uri()
+
+    # 1) Separate jobs: changing duration (10 -> 5), adding a file, switching
+    #    topics ("/a" -> "/b"), and switching window <-> file mode never mix rows.
+    reset_session_job_state()
+    w1 = dc.read_mcap(
+        uri, topics="/a", duration=10, session=test_session, delta=True, update=True
+    ).save("mcap_delta_win")
+    assert [(s.mcap.path, s.end - s.start, s.topics) for s in w1.to_values("mcap")] == [
+        ("ep1.mcap", 10 * SEC, ["/a"])
+    ]
+
+    # Add ep2.mcap AND change duration=5: must recompute ep1 + ep2 cleanly (all 5s).
+    (logs / "ep2.mcap").write_bytes(mcap_bytes())
+    reset_session_job_state()
+    w2 = dc.read_mcap(
+        uri, topics="/a", duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_win")
+    assert [
+        (s.mcap.path, s.start - T0, s.end - T0, s.topics)
+        for s in w2.order_by("mcap.mcap.path", "mcap.start").to_values("mcap")
+    ] == [
+        ("ep1.mcap", 0, 5 * SEC, ["/a"]),
+        ("ep1.mcap", 5 * SEC, 10 * SEC, ["/a"]),
+        ("ep2.mcap", 0, 5 * SEC, ["/a"]),
+        ("ep2.mcap", 5 * SEC, 10 * SEC, ["/a"]),
+    ]
+
+    # Same params + new ep3.mcap: incremental delta summarizes only ep3.mcap!
+    (logs / "ep3.mcap").write_bytes(mcap_bytes())
+    spy = mocker.spy(McapFile, "summary")
+    reset_session_job_state()
+    w3 = dc.read_mcap(
+        uri, topics="/a", duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_win")
+    assert spy.call_count == 1
+    assert w3.count() == 6
+
+    # Change topics without storage changes: must recompute all 3 files.
+    spy.reset_mock()
+    reset_session_job_state()
+    w4 = dc.read_mcap(
+        uri, topics="/b", duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_win")
+    assert spy.call_count == 3
+    assert w4.count() == 6
+    assert all(s.topics == ["/b"] for s in w4.to_values("mcap"))
+
+    # Switch window mode -> file mode -> window mode cleanly on same dataset name.
+    reset_session_job_state()
+    f1 = dc.read_mcap(
+        uri, topics="/b", session=test_session, delta=True, update=True
+    ).save("mcap_delta_win")
+    assert set(f1.schema) == {"mcap", "summary"}
+    assert f1.to_values("summary.messages") == [4, 4, 4]
+
+    reset_session_job_state()
+    w5 = dc.read_mcap(
+        uri, topics="/a", duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_win")
+    assert set(w5.schema) == {"mcap"}
+    assert w5.count() == 6
+
+    # Within the same job (no reset_session_job_state): switching 5 -> 10 -> 5
+    # must not return stale 10s version from _resolve_checkpoint!
+    w_10 = dc.read_mcap(
+        uri, topics="/a", duration=10, session=test_session, delta=True, update=True
+    ).save("mcap_delta_same_job")
+    assert w_10.count() == 3
+    w_5 = dc.read_mcap(
+        uri, topics="/a", duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_same_job")
+    assert w_5.count() == 6
+    w_10_again = dc.read_mcap(
+        uri, topics="/a", duration=10, session=test_session, delta=True, update=True
+    ).save("mcap_delta_same_job")
+    assert w_10_again.count() == 3
+    assert all(s.end - s.start == 10 * SEC for s in w_10_again.to_values("mcap"))
+
+    # 2) Changing missing and allow_full_scan with an unfinalized file recomputes.
+    buf = io.BytesIO()
+    w = McapWriter(buf, use_chunking=False)
+    w.start()
+    ch = w.register_channel("/a", "raw", 0)
+    w.add_message(ch, log_time=T0, data=b"x", publish_time=T0)
+    (logs / "crashed.mcap").write_bytes(buf.getvalue())
+
+    reset_session_job_state()
+    m_keep = dc.read_mcap(
+        uri, missing="keep", session=test_session, delta=True, update=True
+    ).save("mcap_delta_missing")
+    assert dict(m_keep.to_list("mcap.path", "summary"))["crashed.mcap"] is None
+
+    reset_session_job_state()
+    m_scan = dc.read_mcap(
+        uri,
+        missing="keep",
+        allow_full_scan=True,
+        session=test_session,
+        delta=True,
+        update=True,
+    ).save("mcap_delta_missing")
+    assert dict(m_scan.to_list("mcap.path", "summary.messages"))["crashed.mcap"] == 1
+
+    reset_session_job_state()
+    m_skip = dc.read_mcap(
+        uri, missing="skip", session=test_session, delta=True, update=True
+    ).save("mcap_delta_missing")
+    assert "crashed.mcap" not in m_skip.to_values("mcap.path")
+
+    reset_session_job_state()
+    with pytest.raises(FileError, match="no complete summary"):
+        dc.read_mcap(
+            uri, missing="raise", session=test_session, delta=True, update=True
+        ).save("mcap_delta_missing")
+
+
+def test_read_mcap_delta_canonical_topics_and_empty(tmp_dir, test_session, mocker):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "delta_topics"
+    logs.mkdir()
+    (logs / "ep1.mcap").write_bytes(mcap_bytes())
+    uri = logs.as_uri()
+
+    # Reordered/duplicated topics share params_hash and must NOT recompute under delta.
+    reset_session_job_state()
+    w_ab = dc.read_mcap(
+        uri,
+        topics=["/a", "/b"],
+        duration=5,
+        session=test_session,
+        delta=True,
+        update=True,
+    ).save("mcap_delta_canon")
+    assert all(s.topics == ["/a", "/b"] for s in w_ab.to_values("mcap"))
+
+    spy = mocker.spy(McapFile, "summary")
+    reset_session_job_state()
+    w_ba = dc.read_mcap(
+        uri,
+        topics=["/b", "/a", "/a"],
+        duration=5,
+        session=test_session,
+        delta=True,
+        update=True,
+    ).save("mcap_delta_canon")
+    assert spy.call_count == 0
+    assert w_ba.count() == 2
+    assert all(s.topics == ["/a", "/b"] for s in w_ba.to_values("mcap"))
+
+    # topics=None selects all topics; topics=[] selects 0 topics and recomputes.
+    reset_session_job_state()
+    w_all = dc.read_mcap(
+        uri, topics=None, duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_canon")
+    assert w_all.count() == 2
+    assert all(s.topics == [] for s in w_all.to_values("mcap"))
+
+    spy.reset_mock()
+    reset_session_job_state()
+    w_empty = dc.read_mcap(
+        uri, topics=[], duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_canon")
+    assert spy.call_count == 1
+    assert w_empty.count() == 0
+
+    # Equivalent empty sequences [] and () share params_hash (no recompute).
+    spy.reset_mock()
+    reset_session_job_state()
+    w_empty_tuple = dc.read_mcap(
+        uri, topics=(), duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_canon")
+    assert spy.call_count == 0
+    assert w_empty_tuple.count() == 0
+
+    # File mode: topics=[] yields 0 messages and 0 topics, while topics=None yields all.
+    [(empty_sum,)] = dc.read_mcap(uri, topics=[], session=test_session).to_list(
+        "summary"
+    )
+    assert empty_sum.messages == 0 and empty_sum.topics == []
+    [(all_sum,)] = dc.read_mcap(uri, topics=None, session=test_session).to_list(
+        "summary"
+    )
+    assert all_sum.messages == 14 and len(all_sum.topics) == 2
+
+
+def test_read_mcap_delta_glob_and_single_file_changes(tmp_dir, test_session, mocker):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "delta_selection"
+    logs.mkdir()
+    sub = logs / "nested"
+    sub.mkdir()
+    (logs / "a1.mcap").write_bytes(mcap_bytes())
+    (logs / "b1.mcap").write_bytes(mcap_bytes())
+    (sub / "c1.mcap").write_bytes(mcap_bytes())
+    uri = logs.as_uri()
+
+    # 1) Glob change (a*.mcap -> b*.mcap) in separate jobs must recompute cleanly.
+    reset_session_job_state()
+    g1 = dc.read_mcap(
+        f"{uri}/a*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob")
+    assert g1.order_by("mcap.path").to_values("mcap.path") == ["a1.mcap"]
+
+    reset_session_job_state()
+    g2 = dc.read_mcap(
+        f"{uri}/b*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob")
+    assert g2.order_by("mcap.path").to_values("mcap.path") == ["b1.mcap"]
+
+    # Adding b2.mcap under the same glob b*.mcap stays incremental.
+    (logs / "b2.mcap").write_bytes(mcap_bytes())
+    spy = mocker.spy(McapFile, "summary")
+    reset_session_job_state()
+    g3 = dc.read_mcap(
+        f"{uri}/b*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob")
+    assert spy.call_count == 1
+    assert g3.order_by("mcap.path").to_values("mcap.path") == ["b1.mcap", "b2.mcap"]
+
+    # Same-job glob switch a*.mcap -> b*.mcap -> a*.mcap must not return stale b*.
+    reset_session_job_state()
+    sj1 = dc.read_mcap(
+        f"{uri}/a*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob_same_job")
+    assert sj1.order_by("mcap.path").to_values("mcap.path") == ["a1.mcap"]
+    sj2 = dc.read_mcap(
+        f"{uri}/b*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob_same_job")
+    assert sj2.order_by("mcap.path").to_values("mcap.path") == ["b1.mcap", "b2.mcap"]
+    sj3 = dc.read_mcap(
+        f"{uri}/a*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob_same_job")
+    assert sj3.order_by("mcap.path").to_values("mcap.path") == ["a1.mcap"]
+
+    # Changing recursive=True -> recursive=False must recompute cleanly.
+    reset_session_job_state()
+    rec_all = dc.read_mcap(
+        uri, recursive=True, session=test_session, delta=True, update=True
+    ).save("mcap_delta_rec")
+    assert rec_all.order_by("mcap.path").to_values("mcap.path") == [
+        "a1.mcap",
+        "b1.mcap",
+        "b2.mcap",
+        "nested/c1.mcap",
+    ]
+    reset_session_job_state()
+    rec_top = dc.read_mcap(
+        uri, recursive=False, session=test_session, delta=True, update=True
+    ).save("mcap_delta_rec")
+    assert rec_top.order_by("mcap.path").to_values("mcap.path") == [
+        "a1.mcap",
+        "b1.mcap",
+        "b2.mcap",
+    ]
+
+    # 2) Single-file read_mcap(delta=True): switching options, files, or dir<->file
+    #    within the same job must never return stale versions.
+    ep1 = (logs / "a1.mcap").as_uri()
+    ep2 = (logs / "b1.mcap").as_uri()
+    reset_session_job_state()
+    sf1 = dc.read_mcap(
+        ep1, topics="/a", duration=10, session=test_session, delta=True
+    ).save("mcap_delta_single")
+    assert sf1.count() == 1
+    sf2 = dc.read_mcap(
+        ep1, topics="/a", duration=5, session=test_session, delta=True
+    ).save("mcap_delta_single")
+    assert sf2.count() == 2
+    sf3 = dc.read_mcap(
+        ep1, topics="/a", duration=10, session=test_session, delta=True
+    ).save("mcap_delta_single")
+    assert sf3.count() == 1
+    assert all(s.end - s.start == 10 * SEC for s in sf3.to_values("mcap"))
+
+    # Switching single file ep1 -> ep2 -> ep1 and ep1 -> dir -> ep1 in same job.
+    reset_session_job_state()
+    f_ep1 = dc.read_mcap(ep1, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep1.to_values("mcap.path") == ["a1.mcap"]
+    f_ep2 = dc.read_mcap(ep2, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep2.to_values("mcap.path") == ["b1.mcap"]
+    f_ep1_again = dc.read_mcap(ep1, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep1_again.to_values("mcap.path") == ["a1.mcap"]
+
+    f_dir = dc.read_mcap(uri, session=test_session, delta=True, update=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_dir.count() == 4
+    f_ep1_after_dir = dc.read_mcap(ep1, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep1_after_dir.to_values("mcap.path") == ["a1.mcap"]
+
+
+def test_read_mcap_delta_single_file_aba_and_union_same_job(tmp_dir, test_session):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "delta_single_aba"
+    logs.mkdir()
+    ep1 = (logs / "a1.mcap").as_uri()
+    ep2 = (logs / "b1.mcap").as_uri()
+    (logs / "a1.mcap").write_bytes(mcap_bytes())
+    (logs / "b1.mcap").write_bytes(mcap_bytes())
+
+    # 1) Same single-file URI with contents A -> B -> A in one job must return
+    #    14 -> 9 -> 14 messages (not stale B on the third save).
+    def _small_mcap_bytes() -> bytes:
+        buf = io.BytesIO()
+        w = McapWriter(buf, chunk_size=64)
+        w.start()
+        schema = w.register_schema("A", "jsonschema", b"{}")
+        a = w.register_channel("/a", "json", schema)
+        b = w.register_channel("/b", "raw", 0)
+        msgs = [(t, a, b"a%d" % i) for i, t in enumerate(A_TIMES[:5])]
+        msgs += [(t, b, b"b%d" % i) for i, t in enumerate(B_TIMES)]
+        for t, ch, data in sorted(msgs):
+            w.add_message(ch, log_time=t, data=data, publish_time=t + 1)
+        w.finish()
+        return buf.getvalue()
+
+    mut_path = logs / "mutable.mcap"
+    payload_a = mcap_bytes()
+    payload_b = _small_mcap_bytes()
+    mut_path.write_bytes(payload_a)
+    stat_a = mut_path.stat()
+    mut_uri = mut_path.as_uri()
+
+    reset_session_job_state()
+    c1 = dc.read_mcap(mut_uri, session=test_session, delta=True).save(
+        "mcap_delta_single_aba"
+    )
+    assert c1.to_values("summary.messages") == [14]
+
+    mut_path.write_bytes(payload_b)
+    c2 = dc.read_mcap(mut_uri, session=test_session, delta=True).save(
+        "mcap_delta_single_aba"
+    )
+    assert c2.to_values("summary.messages") == [9]
+
+    mut_path.write_bytes(payload_a)
+    os.utime(mut_path, ns=(stat_a.st_atime_ns, stat_a.st_mtime_ns))
+    c3 = dc.read_mcap(mut_uri, session=test_session, delta=True).save(
+        "mcap_delta_single_aba"
+    )
+    assert c3.to_values("summary.messages") == [14]
+
+    # 2) Union of two single-file read_mcap(..., delta=True) readers switching
+    #    topics /a -> /b -> /a in one job must return /a rows on the third save.
+    reset_session_job_state()
+    u1 = (
+        dc.read_mcap(ep1, topics="/a", session=test_session, delta=True)
+        .union(dc.read_mcap(ep2, topics="/a", session=test_session, delta=True))
+        .save("mcap_delta_single_union")
+    )
+    assert u1.order_by("mcap.path").to_values("summary.messages") == [10, 10]
+
+    u2 = (
+        dc.read_mcap(ep1, topics="/b", session=test_session, delta=True)
+        .union(dc.read_mcap(ep2, topics="/b", session=test_session, delta=True))
+        .save("mcap_delta_single_union")
+    )
+    assert u2.order_by("mcap.path").to_values("summary.messages") == [4, 4]
+
+    u3 = (
+        dc.read_mcap(ep1, topics="/a", session=test_session, delta=True)
+        .union(dc.read_mcap(ep2, topics="/a", session=test_session, delta=True))
+        .save("mcap_delta_single_union")
+    )
+    assert u3.order_by("mcap.path").to_values("summary.messages") == [10, 10]

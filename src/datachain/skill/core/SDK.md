@@ -455,7 +455,7 @@ dc.read_csv("s3://bucket/data.csv")
 dc.read_json("s3://bucket/ann.json", jmespath="images")
 dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
-# a row per MCAP file; duration=10: 10 s windows; allow_full_scan=True for no-summary files
+# a row per MCAP file; duration=10: 10 s windows; missing='raise'|'keep'|'skip'; allow_full_scan=True for no-summary files
 dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
 # LeRobot v3: a row per episode (`source`, `frames`, `videos`, `issues`); missing="raise" (default) | "keep" | "skip"
 dc.read_lerobot("s3://bucket/dataset/")
