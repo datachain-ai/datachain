@@ -2923,7 +2923,7 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     used: set[str] = set()
     bounded = False
     for step in steps:
-        if not bounded and isinstance(step, UDFSignal):
+        if not bounded and isinstance(step, UDFStep) and not step.bounds_columns:
             return None
         if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
             break  # later steps sit behind a subquery boundary
@@ -2961,6 +2961,7 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
 def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
+        and step.bounds_columns
         and step.udf.inner.projectable
         and (
             projected := step.udf.inner.project(
@@ -3740,11 +3741,12 @@ class DatasetQuery:
         namespace: str | None = None,
         project: str | None = None,
         input_schema: SignalSchema | None = None,
+        step_cls: type[RowGenerator] = RowGenerator,
     ) -> "Self":
         query = self.clone()
         steps = query.steps
         steps.append(
-            RowGenerator(
+            step_cls(
                 udf,
                 self.session,
                 partition_by=partition_by,

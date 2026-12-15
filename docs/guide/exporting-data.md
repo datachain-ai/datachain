@@ -102,7 +102,7 @@ scores = chain.to_values("score")  # -> [0.9, 0.7, 0.3]
 rows = chain.to_list("file", "label")  # -> [(File, "cat"), (File, "dog")]
 ```
 
-For processing chain results, prefer `map()`/`gen()` over extracting and looping; they preserve parallelism and lineage.
+For processing chain results, prefer `map()`/`flat_map()` over extracting and looping; they preserve parallelism and lineage.
 
 ## Writing to Databases
 
