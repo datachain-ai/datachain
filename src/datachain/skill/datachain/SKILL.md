@@ -407,6 +407,10 @@ Re-run the same script unchanged (or with the bug fixed in the UDF) to reuse che
 to storage. Completed work still buffered in memory may repeat after a kill. Do not promise per-row
 durability or a fixed checkpoint interval. Do not rewrite the pipeline into a manual checkpointing loop.
 
+### Evaluate outputs with checks and LLM judges
+
+Run zero-token `dc.checks.*` (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`) before spending tokens (returns `Check(status, rules, details, error)` with `status` in `("pass", "fail", "error")`; use `.settings(prefetch=0)` for per-file error isolation and filter with `dc.C("x.status") == "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`). Use `dc.evals.judge()` for rubric grading (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"`, `Windowed(agg="min"|"max")`, and fails fast on 400-404), and use `dc.llm.*` for general extraction or generation. Always `.save()` judge outputs before filtering.
+
 ### Export
 
 `chain.to_parquet("out.parquet")`, `chain.to_list("col1", "col2")`, `chain.to_iter("col")`.

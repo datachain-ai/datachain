@@ -1176,7 +1176,7 @@ class DataChain:
 
     def map(
         self,
-        func: Callable | None = None,
+        func: Callable | BoundSpec | None = None,
         params: str | Sequence[str] | None = None,
         output: OutputType = None,
         **signal_map: Any,
@@ -1277,7 +1277,7 @@ class DataChain:
 
     def _map(
         self,
-        func: Callable | None,
+        func: Callable | BoundSpec | None,
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Any],
@@ -1335,7 +1335,7 @@ class DataChain:
 
     def _build_multi_signal_mapper(
         self,
-        func: Callable | None,
+        func: Callable | BoundSpec | None,
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Callable | BoundSpec | UDFBase],

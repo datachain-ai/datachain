@@ -199,6 +199,163 @@ def _without_secrets(value: Any) -> Any:
     return value
 
 
+_MAX_ERROR_LEN = 240
+_MAX_SANITIZE_INPUT_LEN = 4096
+_URL_USERINFO_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,15}://)[^/\s?#]+@"
+)
+_URL_QUERY_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,15}://[^\s?#]+)\?[^\s\"']+"
+)
+_QUOTED_VALUE = (
+    r"(?:\"(?:[^\"\\]|\\.)*(?:\"|$)"
+    r"|'(?:[^'\\]|\\.)*(?:'|$)"
+    r"|\\?\"(?:[^\"\\]|\\(?!\"))*(?:\\?\"|$)"
+    r"|\\?'(?:[^'\\]|\\(?!'))*(?:\\?'|$))"
+)
+_QUOTED_OR_BARE = r"(?:" + _QUOTED_VALUE + r"|[^\s,;\"']+)"
+_AUTH_SECRET_RE = re.compile(
+    r"(?i)(?:"
+    r"\\?[\"']?\bauthorization\b\\?[\"']?\s*[:=]\s*"
+    r"(?:" + _QUOTED_VALUE + r"|(?:[A-Za-z0-9._-]+\s+)?[^\s,;\"'\\]+)"
+    r"|\bbearer\s+(?!of\b|auth(?:entication|orization)?\b|token\b)[^\s,;\"']{4,}"
+    r"|\\?[\"']?\b(?:[A-Za-z0-9]+[_-]+){0,4}(?:api[_-]?key|secret|password)(?:[_-]+[A-Za-z0-9]+){0,4}\b"
+    r"\\?[\"']?\s*[=:]\s*"
+    + _QUOTED_OR_BARE
+    + r"|\\?[\"']?\b(?:[A-Za-z0-9]+[_-]+){0,4}token\b"
+    r"\\?[\"']?\s*[=:]\s*(?!\d+(?:[\s,;)\]}]|$))"
+    + _QUOTED_OR_BARE
+    + r"|\b(?:sk-[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,}"
+    r"|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{12,}|xox[abpr]-[A-Za-z0-9-]{10,}"
+    r"|hf_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b"
+    r")"
+)
+
+
+def _sanitize_error(exc: Exception) -> str:
+    msg = str(exc)[:_MAX_SANITIZE_INPUT_LEN]
+    msg = _URL_USERINFO_RE.sub(r"\1", msg)
+    msg = _URL_QUERY_RE.sub(r"\1?[redacted]", msg)
+    msg = _AUTH_SECRET_RE.sub("[redacted]", msg)
+    full = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return full[: _MAX_ERROR_LEN - 3] + "..." if len(full) > _MAX_ERROR_LEN else full
+
+
+def _validate_call_args(
+    *,
+    col: ColInput | None,
+    context_col: str | None,
+    retries: int,
+    fallback: str | list[str] | None,
+    frames: int,
+    max_edge: int,
+    params: dict[str, Any],
+    reserved: frozenset[str] = engine.RESERVED_PARAMS,
+    owner: str = "datachain.llm",
+) -> None:
+    if context_col is not None:
+        if not isinstance(context_col, str) or not context_col:
+            raise ValueError("context must be a non-empty column name")
+        cols = (
+            [col]
+            if isinstance(col, str)
+            else list(col.values())
+            if isinstance(col, Mapping)
+            else list(col or ())
+        )
+        if context_col in cols:
+            raise ValueError("col and context must be different columns")
+    if not isinstance(retries, int) or isinstance(retries, bool):
+        raise ValueError(  # noqa: TRY004 - a config value error, not a type guard
+            f"retries must be an int, got {retries!r}"
+        )
+    if retries < 0:
+        raise ValueError(f"retries must be >= 0, got {retries}")
+    validate_sampling(frames, max_edge)
+    if fallback is not None and not (
+        isinstance(fallback, str)
+        or (isinstance(fallback, list) and all(isinstance(m, str) for m in fallback))
+    ):
+        raise ValueError(
+            "fallback must be a model string or a list of model strings, "
+            f"got {fallback!r}"
+        )
+    bad = reserved & set(params)
+    if bad:
+        raise ValueError(
+            f"these are managed by {owner} and cannot be passed as params: "
+            f"{sorted(bad)}"
+        )
+
+
+def _resolve_model(llm: str | None, settings: "Settings", *, op: str) -> str:
+    model = llm or settings.llm
+    if not model or (isinstance(model, str) and not model.strip()):
+        raise LLMConfigError(
+            f"no model configured for {op}; set one with "
+            '.settings(llm="provider/model") or a per-call llm="provider/model".'
+        )
+    return model
+
+
+def _merged_public_params(params: dict[str, Any], llm_params: Any) -> Any:
+    merged = {**llm_params, **params} if isinstance(llm_params, dict) else params
+    return _canonical(_without_secrets(merged))
+
+
+def _snapshot_llm_params(llm_params: Any) -> Any:
+    return _snapshot(llm_params) if isinstance(llm_params, dict) else llm_params
+
+
+def _snapshot_fallback(fallback: str | list[str] | None) -> str | list[str] | None:
+    return list(fallback) if isinstance(fallback, list) else fallback
+
+
+def _bind_single_runner(
+    has_context: bool,
+    _id: Any,
+    invoke: Callable[[Any, Any], Any],
+    *,
+    return_type: Any,
+    name: str,
+) -> Callable:
+    if has_context:
+
+        def run_with_context(value, context, _id=_id):
+            return invoke(value, context)
+
+        fn: Callable = run_with_context
+    else:
+
+        def run(value, _id=_id):
+            return invoke(value, None)
+
+        fn = run
+
+    fn.__annotations__["return"] = return_type
+    fn.__name__ = fn.__qualname__ = name
+    return fn
+
+
+def _lazy_params(
+    llm_params: Any, extra: dict[str, Any]
+) -> Callable[[], dict[str, Any]]:
+    resolved: list[dict[str, Any]] = []
+
+    def params() -> dict[str, Any]:
+        # Resolve credentials once per worker, then overlay per-call params.
+        if not resolved:
+            base = llm_params() if callable(llm_params) else llm_params
+            if base is not None and not isinstance(base, dict):
+                raise TypeError(
+                    f"llm_params must resolve to a dict, got {type(base).__name__}"
+                )
+            resolved.append({**(base or {}), **extra})
+        return resolved[0]
+
+    return params
+
+
 @dataclass
 class LLMSpec(BoundSpec):
     """A configured `datachain.llm` operation, used inside `.map()` / `.gen()`.
@@ -228,25 +385,19 @@ class LLMSpec(BoundSpec):
 
     def _validate_col(self) -> None:
         if isinstance(self.col, str):
-            input_cols = [self.col]
-        else:
-            if self.kind == "embed":
-                raise ValueError("llm.embed() expects a single column name")
-            self._multi_cols = _normalize_multi_col(self.col)
-            self.col = dict(self._multi_cols)
-            input_cols = [c for _, c in self._multi_cols]
-            if len(set(input_cols)) != len(input_cols):
-                raise ValueError("col must not contain duplicate column names")
-            if self.type is not None:
-                raise ValueError(
-                    "type= can only be used with a single column name; "
-                    "multi-column inputs rely on typed columns"
-                )
-        if self.context_col is not None:
-            if not isinstance(self.context_col, str) or not self.context_col:
-                raise ValueError("context must be a non-empty column name")
-            if self.context_col in input_cols:
-                raise ValueError("col and context must be different columns")
+            return
+        if self.kind == "embed":
+            raise ValueError("llm.embed() expects a single column name")
+        self._multi_cols = _normalize_multi_col(self.col)
+        self.col = dict(self._multi_cols)
+        input_cols = [c for _, c in self._multi_cols]
+        if len(set(input_cols)) != len(input_cols):
+            raise ValueError("col must not contain duplicate column names")
+        if self.type is not None:
+            raise ValueError(
+                "type= can only be used with a single column name; "
+                "multi-column inputs rely on typed columns"
+            )
 
     def __post_init__(self) -> None:
         self._validate_col()
@@ -268,34 +419,19 @@ class LLMSpec(BoundSpec):
             raise ValueError(
                 f"type must be 'text', 'image', or 'document', got {self.type!r}"
             )
-        if not isinstance(self.retries, int) or isinstance(self.retries, bool):
-            raise ValueError(  # noqa: TRY004 - a config value error, not a type guard
-                f"retries must be an int, got {self.retries!r}"
-            )
-        if self.retries < 0:
-            raise ValueError(f"retries must be >= 0, got {self.retries}")
-        validate_sampling(self.frames, self.max_edge)
         if self.on_error not in ON_ERROR_VALUES:
             raise ValueError(
                 f"on_error must be 'raise' or 'null', got {self.on_error!r}"
             )
-        if self.fallback is not None and not (
-            isinstance(self.fallback, str)
-            or (
-                isinstance(self.fallback, list)
-                and all(isinstance(m, str) for m in self.fallback)
-            )
-        ):
-            raise ValueError(
-                "fallback must be a model string or a list of model strings, "
-                f"got {self.fallback!r}"
-            )
-        reserved = engine.RESERVED_PARAMS & set(self.params)
-        if reserved:
-            raise ValueError(
-                "these are managed by datachain.llm and cannot be passed as params: "
-                f"{sorted(reserved)}"
-            )
+        _validate_call_args(
+            col=self.col,
+            context_col=self.context_col,
+            retries=self.retries,
+            fallback=self.fallback,
+            frames=self.frames,
+            max_edge=self.max_edge,
+            params=self.params,
+        )
 
     def _can_fan_out(self) -> bool:
         """`complete(schema=list[...])` can produce many items from one input."""
@@ -351,10 +487,6 @@ class LLMSpec(BoundSpec):
                 schema_repr = (_canonical(elem.model_json_schema()), is_list)
             else:
                 schema_repr = str(self.schema)
-        params = self.params
-        if isinstance(llm_params, dict):
-            params = {**llm_params, **self.params}
-        params = _without_secrets(params)
         col_key: Any = self._multi_cols if self._multi_cols is not None else self.col
         key: tuple = (
             self.kind,
@@ -366,7 +498,7 @@ class LLMSpec(BoundSpec):
             self.context_col,
             self.type,
             self.include_usage,
-            _canonical(params),
+            _merged_public_params(self.params, llm_params),
         )
         if (self.frames, self.max_edge) != (DEFAULT_FRAMES, DEFAULT_MAX_EDGE):
             key += (("frames", self.frames), ("max_edge", self.max_edge))
@@ -384,13 +516,7 @@ class LLMSpec(BoundSpec):
         return key
 
     def _resolve_model(self, settings: "Settings") -> str:
-        model = self.llm or settings.llm
-        if not model:
-            raise LLMConfigError(
-                f"no model configured for llm.{self.kind}(); set one with "
-                '.settings(llm="provider/model") or a per-call llm="provider/model".'
-            )
-        return model
+        return _resolve_model(self.llm, settings, op=f"llm.{self.kind}()")
 
     def _build_prompt(self) -> str | None:
         if self.kind == "classify":
@@ -440,10 +566,9 @@ class LLMSpec(BoundSpec):
 
     def _handle_row_error(self, exc: Exception, to_many: bool) -> Any:
         logger.warning(
-            "llm.%s failed for a row, storing None (on_error='null'): %s: %s",
+            "llm.%s failed for a row, storing None (on_error='null'): %s",
             self.kind,
-            type(exc).__name__,
-            exc,
+            _sanitize_error(exc),
         )
         return self._empty(to_many)
 
@@ -547,33 +672,14 @@ class LLMSpec(BoundSpec):
             self,
             col=self.col if self._multi_cols is None else dict(self._multi_cols),
             into=list(self.into) if self.into is not None else None,
-            fallback=(
-                list(self.fallback)
-                if isinstance(self.fallback, list)
-                else self.fallback
-            ),
+            fallback=_snapshot_fallback(self.fallback),
             params=_snapshot(self.params),
         )
         # .gen() fans a list schema into rows; .map() keeps the whole value.
         to_many = getattr(ctx.target, "is_output_batched", False)
         model = spec._resolve_model(ctx.settings)
-        llm_params = (
-            _snapshot(ctx.settings.llm_params)
-            if isinstance(ctx.settings.llm_params, dict)
-            else ctx.settings.llm_params
-        )
-        resolved: list[dict[str, Any]] = []
-
-        def params() -> dict[str, Any]:
-            # Resolve credentials once per worker, then overlay per-call params.
-            if not resolved:
-                base = llm_params() if callable(llm_params) else llm_params
-                if base is not None and not isinstance(base, dict):
-                    raise TypeError(
-                        f"llm_params must resolve to a dict, got {type(base).__name__}"
-                    )
-                resolved.append({**(base or {}), **spec.params})
-            return resolved[0]
+        llm_params = _snapshot_llm_params(ctx.settings.llm_params)
+        params = _lazy_params(llm_params, spec.params)
 
         # `_id` default arg bakes the cache key into the UDF hash (via __defaults__).
         _id = spec.identity(model, llm_params)

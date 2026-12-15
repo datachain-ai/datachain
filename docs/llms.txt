@@ -30,16 +30,18 @@ Never use: `from datachain import File, C, func`
 - `dc.read_storage("s3://bucket/path/", type="image")` -- files from cloud storage
 - `dc.read_csv()`, `dc.read_json()`, `dc.read_parquet()`, `dc.read_lance()` -- structured formats
 - `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v3 robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
-- `dc.read_database(query, connection_string)` -- SQL databases
+- `dc.read_database(query, connection_string)` -- relational databases
 - `dc.read_dataset("name", version="1.0.0")` -- an explicit saved version
 - `datachain dataset describe NAME --json` -- recorded schema, versions, lineage and code; metadata only
 - `dc.read_pandas(df)`, `dc.read_hf("dataset")` -- in-memory sources
 
 ### Transform data
-- `.filter(dc.C("col") > value)` -- filter saved rows in SQL
-- `.mutate(new_col=dc.func.path.file_ext("file.path"))` -- SQL-compiled column derivation
+- `.filter(dc.C("col") > value)` -- filter saved rows in the database
+- `.mutate(new_col=dc.func.path.file_ext("file.path"))` -- database-compiled column derivation
 - `.batch_map(result=my_batch_function, batch=32)` -- lists of inputs with one output per input; subclass `dc.BatchMapper` for model setup ([guide](https://docs.datachain.ai/guide/batch-inference/))
 - `.map(result=my_function)` -- Python operation per record (needs `settings(parallel=N)` for perf)
+- `.map(leak=dc.checks.secrets("col"))`, `dc.checks.canary("col")`, `dc.checks.pii("col")`, `dc.checks.patterns("col", {...})`, `dc.checks.schema("col", Model)`, `dc.checks.media("file")` -- deterministic zero-token checks returning `Check(status, rules, details, error)` where `status` is `"pass"`, `"fail"`, or `"error"` (use `.settings(prefetch=0)` for file error isolation; filter with `dc.C("x.status") == "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`)
+- `.settings(llm="openai/gpt-4o-mini").map(grade=dc.evals.judge("col", prompt))` -- LLM judge returning `Score(value, status, reason)` (supports `type="image"|"document"`, `retries=1`, `Windowed(agg="min"|"max")`)
 - `.gen(chunks=split_function)` -- expand one record to many
 - `.agg(summary=aggregate_fn, partition_by="group_col")` -- group and reduce
 - `.merge(other, on="key")` -- join two chains
@@ -51,7 +53,7 @@ Never use: `from datachain import File, C, func`
 - `.to_pandas()`, `.to_parquet()`, `.to_lance()`, `.to_csv()`, `.to_json()` -- export formats
 - `.to_pytorch(transform=..., tokenizer=...)` -- iterable PyTorch Dataset for a DataLoader
 - `.to_storage("s3://output/")` -- write files to storage
-- `.to_database("table", "connection_string")` -- write to SQL database
+- `.to_database("table", "connection_string")` -- write to a relational database
 
 ## Critical Rules
 

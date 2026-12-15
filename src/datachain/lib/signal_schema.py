@@ -71,6 +71,7 @@ from datachain.lib.data_model import (
     arm_selector,
     compute_model_fingerprint,
     is_mapping_annotation,
+    is_nullable_scalar,
     is_sequence_annotation,
     is_tuple_annotation,
     key_needs_json_decode,
@@ -425,21 +426,90 @@ class SignalSchema:
         return bases
 
     @staticmethod
-    def _serialize_custom_model(
-        version_name: str, fr: type[BaseModel], custom_types: dict[str, Any]
-    ) -> str:
-        """This serializes any custom type information to the provided custom_types
-        dict, and returns the name of the type serialized."""
-        if version_name in custom_types:
-            # This type is already stored in custom_types.
-            return version_name
-        fields = {}
-
+    def _serialize_model_fields(
+        fr: type[BaseModel],
+        custom_types: dict[str, Any],
+        seen_models: dict[str, type[BaseModel]] | None = None,
+    ) -> dict[str, str]:
+        fields: dict[str, str] = {}
         for field_name, info in fr.model_fields.items():
             field_type = info.annotation
             # All fields should be typed.
             assert field_type
-            fields[field_name] = SignalSchema._serialize_type(field_type, custom_types)
+            fields[field_name] = SignalSchema._serialize_type(
+                field_type, custom_types, seen_models
+            )
+        return fields
+
+    @staticmethod
+    def _serialize_custom_model(
+        version_name: str,
+        fr: type[BaseModel],
+        custom_types: dict[str, Any],
+        seen_models: dict[str, type[BaseModel]] | None = None,
+    ) -> str:
+        """This serializes any custom type information to the provided custom_types
+        dict, and returns the name of the type serialized."""
+        if seen_models is not None and seen_models.get(version_name) is fr:
+            return version_name
+
+        if version_name in custom_types:
+            existing = custom_types[version_name]
+            existing_fields = (
+                existing["fields"]
+                if isinstance(existing, dict) and "fields" in existing
+                else existing
+            )
+            first = seen_models.get(version_name) if seen_models is not None else None
+            existing_module = (
+                existing["bases"][0][1]
+                if isinstance(existing, dict) and existing.get("bases")
+                else None
+            )
+            first_module = (
+                ModelStore.get_module(first) if first is not None else existing_module
+            )
+            model_name, _ = ModelStore.parse_name_version(version_name)
+            builtin_module = BUILTIN_MODELS.get(model_name)
+            builtin_collision = (
+                builtin_module is not None
+                and first_module is not None
+                and (first_module == builtin_module)
+                != (ModelStore.get_module(fr) == builtin_module)
+            )
+            if not builtin_collision:
+                candidate_custom_types = dict(custom_types)
+                candidate_seen = dict(seen_models) if seen_models is not None else {}
+                candidate_seen[version_name] = fr
+                fields = SignalSchema._serialize_model_fields(
+                    fr, candidate_custom_types, candidate_seen
+                )
+                if fields == existing_fields:
+                    custom_types.update(candidate_custom_types)
+                    if seen_models is not None:
+                        for key, model in candidate_seen.items():
+                            seen_models.setdefault(key, model)
+                    return version_name
+            first_desc = (
+                f"{ModelStore.get_module(first)}.{first.__qualname__}"
+                if first is not None
+                else version_name
+            )
+            second_desc = f"{ModelStore.get_module(fr)}.{fr.__qualname__}"
+            reason = (
+                "conflict between built-in and user models"
+                if builtin_collision
+                else "have incompatible schemas"
+            )
+            raise SignalSchemaError(
+                f"Model name collision for '{version_name}': "
+                f"'{first_desc}' and '{second_desc}' {reason}. "
+                "Rename one of the conflicting models."
+            )
+
+        if seen_models is not None:
+            seen_models[version_name] = fr
+        fields = SignalSchema._serialize_model_fields(fr, custom_types, seen_models)
 
         bases = SignalSchema._get_bases(fr)
 
@@ -459,9 +529,16 @@ class SignalSchema:
         return version_name
 
     @staticmethod
-    def _serialize_type(fr: Any, custom_types: dict[str, Any]) -> str:
+    def _serialize_type(
+        fr: Any,
+        custom_types: dict[str, Any],
+        seen_models: dict[str, type[BaseModel]] | None = None,
+    ) -> str:
         """Serialize a given type to a string, including automatic ModelStore
         registration, and save this type and subtypes to custom_types as well."""
+        inner, is_opt = unwrap_optional(fr)
+        if is_nullable_scalar(inner) and inner not in NULLABLE_SCALARS:
+            return "Optional[str]" if is_opt else "str"
         subtypes: list[Any] = []
         type_name = SignalSchema._type_to_str(fr, subtypes)
         # Iterate over all subtypes (includes the input type).
@@ -474,14 +551,17 @@ class SignalSchema:
                 # If the main type is Pydantic, then use the ModelStore version name.
                 type_name = st_version_name
             # Save this type to custom_types.
-            SignalSchema._serialize_custom_model(st_version_name, st, custom_types)
+            SignalSchema._serialize_custom_model(
+                st_version_name, st, custom_types, seen_models
+            )
         return type_name
 
     def serialize(self) -> dict[str, Any]:
         signals: dict[str, Any] = {}
         custom_types: dict[str, Any] = {}
+        seen_models: dict[str, type[BaseModel]] = {}
         for name, fr_type in self.values.items():
-            signals[name] = self._serialize_type(fr_type, custom_types)
+            signals[name] = self._serialize_type(fr_type, custom_types, seen_models)
         if custom_types:
             signals["_custom_types"] = custom_types
         return signals
@@ -1238,10 +1318,11 @@ class SignalSchema:
 
     def is_nullable_column(self, db_col: str, anno: DataType) -> bool:
         """Whether a scalar leaf stores real NULL (``dc_nullable``) instead of the
-        type default: its base type is in ``NULLABLE_SCALARS`` and it is either an
-        ``Optional[scalar]`` or sits under an ``Optional[DataModel]`` ancestor."""
+        type default: its base type is in ``NULLABLE_SCALARS`` (or a string
+        ``Literal``) and it is either an ``Optional[scalar]`` or sits under an
+        ``Optional[DataModel]`` ancestor."""
         inner, is_optional = unwrap_optional(anno)
-        if inner not in NULLABLE_SCALARS:
+        if not is_nullable_scalar(inner):
             return False
         return is_optional or self.enclosing_type_tag(db_col) is not None
 
@@ -1936,7 +2017,16 @@ class SignalSchema:
                 new_values[name] = self.values[value.name]
             elif isinstance(value, Column):
                 # adding new signal from existing signal field
-                new_values[name] = self.get_column_type(value.name, with_subtree=True)
+                col_type = self.get_column_type(value.name, with_subtree=True)
+                inner, is_opt = unwrap_optional(col_type)
+                db_col = self.to_db_col(value.name)
+                if (
+                    not is_opt
+                    and is_nullable_scalar(inner)
+                    and self.enclosing_type_tag(db_col) is not None
+                ):
+                    col_type = col_type | None  # type: ignore[assignment]
+                new_values[name] = col_type
             elif isinstance(value, Func):
                 # adding new signal with function
                 result_type = value.get_result_type(self)
@@ -2004,7 +2094,7 @@ class SignalSchema:
             if not nullable or is_optional:
                 return type_
             if (
-                inner in NULLABLE_SCALARS
+                is_nullable_scalar(inner)
                 or ModelStore.is_pydantic(inner)
                 or union_layout(inner) is not None
             ):

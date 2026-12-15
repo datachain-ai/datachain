@@ -11,7 +11,11 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
+from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
+    is_nullable_scalar,
+    unwrap_optional,
+)
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
@@ -459,7 +463,7 @@ class Func(Function):  # noqa: PLW1641
             else:
                 return False
         inner, _ = unwrap_optional(col_type)
-        if inner not in NULLABLE_SCALARS:
+        if not is_nullable_scalar(inner):
             return False
         if self._nullable is True:
             return True
@@ -808,8 +812,7 @@ def cast(col: str | ColumnExpr | Func, type_: Any) -> Func:
             "it with func.literal(...)."
         )
 
-    supported_scalar_types = {int, float, str, bool, bytes, datetime}
-    if type_ not in supported_scalar_types:
+    if type_ not in NULLABLE_SCALARS:
         raise TypeError(
             "func.cast() supports target types int, float, str, bool, bytes, "
             "and datetime."
