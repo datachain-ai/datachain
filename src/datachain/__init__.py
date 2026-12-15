@@ -63,6 +63,7 @@ if TYPE_CHECKING:
         VideoFile,
         VideoFragment,
         VideoFrame,
+        ZipVFile,
     )
     from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
     from datachain.lib.mcap import McapFile, McapSlice
@@ -119,6 +120,7 @@ _LAZY = {
     "VideoFile": "datachain.lib.file:VideoFile",
     "VideoFragment": "datachain.lib.file:VideoFragment",
     "VideoFrame": "datachain.lib.file:VideoFrame",
+    "ZipVFile": "datachain.lib.file:ZipVFile",
     "bucket_status": "datachain.client:bucket_status",
     "checks": "datachain.checks",
     "create_project": "datachain.lib.projects:create",
@@ -197,6 +199,7 @@ __all__ = [
     "VideoFile",
     "VideoFragment",
     "VideoFrame",
+    "ZipVFile",
     "bucket_status",
     "checks",
     "create_project",

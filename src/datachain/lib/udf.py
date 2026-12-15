@@ -669,7 +669,7 @@ def _row_prefetch_targets(
     to_fetch: list[File] = []
     targets: list[tuple[File, bool]] = []
     for obj in _row_files(row, batch_columns):
-        if not obj.path or obj._is_deleted_object():
+        if not obj.path or obj._is_deleted_object() or obj._supports_partial_read():
             continue
         try:
             target = obj._prefetch_target()
@@ -1226,7 +1226,7 @@ class Generator(UDFBase):
     async def _prefetch_file(
         self, file: File, download_cb: Callback | None = None
     ) -> bool:
-        if file._is_deleted_object():
+        if file._is_deleted_object() or file._supports_partial_read():
             return False
         target = file._prefetch_target()
         if (
