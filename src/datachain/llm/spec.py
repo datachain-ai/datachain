@@ -202,16 +202,22 @@ def _without_secrets(value: Any) -> Any:
 _MAX_ERROR_LEN = 240
 _MAX_SANITIZE_INPUT_LEN = 4096
 _URL_USERINFO_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,15}://)[^/\s@]+@"
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,15}://)[^/\s?#]+@"
 )
-_URL_QUERY_RE = re.compile(r"(?<![A-Za-z])(https?://[^\s?#]+)\?[^\s\"']+")
-_QUOTED_OR_BARE = (
-    r"(?:\\?\"(?:[^\"\\]|\\.)*(?:\\?\"|$)|\\?'(?:[^'\\]|\\.)*(?:\\?'|$)|[^\s,;\"']+)"
+_URL_QUERY_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,15}://[^\s?#]+)\?[^\s\"']+"
 )
+_QUOTED_VALUE = (
+    r"(?:\"(?:[^\"\\]|\\.)*(?:\"|$)"
+    r"|'(?:[^'\\]|\\.)*(?:'|$)"
+    r"|\\?\"(?:[^\"\\]|\\(?!\"))*(?:\\?\"|$)"
+    r"|\\?'(?:[^'\\]|\\(?!'))*(?:\\?'|$))"
+)
+_QUOTED_OR_BARE = r"(?:" + _QUOTED_VALUE + r"|[^\s,;\"']+)"
 _AUTH_SECRET_RE = re.compile(
     r"(?i)(?:"
     r"\\?[\"']?\bauthorization\b\\?[\"']?\s*[:=]\s*"
-    r"\\?[\"']?(?:bearer|basic|token)\s+[^\s,;\"'\\]+\\?[\"']?"
+    r"(?:" + _QUOTED_VALUE + r"|(?:[A-Za-z0-9._-]+\s+)?[^\s,;\"'\\]+)"
     r"|\bbearer\s+(?!of\b|auth(?:entication|orization)?\b|token\b)[^\s,;\"']{4,}"
     r"|\\?[\"']?\b(?:[A-Za-z0-9]+[_-]+){0,4}(?:api[_-]?key|secret|password)(?:[_-]+[A-Za-z0-9]+){0,4}\b"
     r"\\?[\"']?\s*[=:]\s*"

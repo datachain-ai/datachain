@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 from datachain.checks.security import (
     _cap_details,
+    _ChunkCursor,
     _collect_check,
     _compile_user_patterns,
     _FileReadError,
@@ -498,8 +499,9 @@ def _scan_patterns(
     chunks = _iter_chunks(value, overlap_chars=_overlap_for(allow, 64))
     if mode == "require":
         return _scan_patterns_require(chunks, compiled_pats, allowed)
-    spans = _iter_pattern_spans(chunks, compiled_pats, allowed)
-    return _collect_check(spans, broad_rules=frozenset())
+    cursor = _ChunkCursor(chunks)
+    spans = _iter_pattern_spans(iter(cursor), compiled_pats, allowed)
+    return _collect_check(spans, broad_rules=frozenset(), cursor=cursor)
 
 
 def patterns(
@@ -724,13 +726,15 @@ def _scan_pii(
         return Check(status="error", error="missing_input: No text to scan")
     allowed = {_normalize_newlines(a) for a in allow}
     allowed_iban = allowed | {a.replace(" ", "") for a in allowed}
-    chunks = _iter_chunks(value, overlap_chars=_overlap_for(allow, 64))
+    chunks = _ChunkCursor(_iter_chunks(value, overlap_chars=_overlap_for(allow, 64)))
     builtin_rules = [(rule, _PII_RULES[rule]) for rule in rules]
     custom_rules = [
         (name, _get_compiled_pattern(pat, flags)) for name, pat, flags in patterns
     ]
-    spans = _iter_pii_spans(chunks, builtin_rules, custom_rules, allowed, allowed_iban)
-    return _collect_check(spans, broad_rules=frozenset())
+    spans = _iter_pii_spans(
+        iter(chunks), builtin_rules, custom_rules, allowed, allowed_iban
+    )
+    return _collect_check(spans, broad_rules=frozenset(), cursor=chunks)
 
 
 def pii(

@@ -973,28 +973,85 @@ def _overlap_for(items: Sequence[str], pad: int) -> int:
     )
 
 
+class _ChunkCursor:
+    __slots__ = ("_chunks", "safe_offset")
+
+    def __init__(self, chunks: Iterator[tuple[int, str, int, int]]) -> None:
+        self._chunks = chunks
+        self.safe_offset = 0
+
+    def __iter__(self) -> Iterator[tuple[int, str, int, int]]:
+        prev_end = 0
+        for item in self._chunks:
+            self.safe_offset = prev_end
+            prev_end = item[0] + item[3]
+            yield item
+        self.safe_offset = prev_end
+
+
 def _collect_check(
     spans_iter: Iterator[tuple[int, int, str]],
     *,
     broad_rules: frozenset[str] = _BROAD_RULES,
+    cursor: _ChunkCursor | None = None,
 ) -> Check:
-    matches: list[tuple[int, int, str]] = []
+    active: list[tuple[int, int, str]] = []
+    seen_rules: dict[str, None] = {}
+    details: list[str] = []
+    total_spans = 0
+    last_safe = 0
     read_error: str | None = None
+
+    def _flush(safe_offset: int | None) -> None:
+        nonlocal active, total_spans
+        if not active:
+            return
+        deduped = _dedup_spans(active, broad_rules=broad_rules)
+        cutoff: int | None = None
+        if safe_offset is not None:
+            cutoff = min(
+                (s for s, e, r in active if e > safe_offset and r in broad_rules),
+                default=safe_offset,
+            )
+        retire_idx = 0
+        for s, e, r in deduped:
+            if cutoff is not None and e > cutoff:
+                break
+            retire_idx += 1
+            seen_rules[r] = None
+            if len(details) < _MAX_CHECK_DETAILS:
+                details.append(f"{r}@offset {s}")
+            total_spans += 1
+        if retire_idx == len(deduped):
+            active = []
+            return
+        pivot = (deduped[retire_idx][0], deduped[retire_idx][2])
+        next_active = [
+            item for item in deduped[retire_idx:] if item[2] not in broad_rules
+        ]
+        if broad_rules:
+            next_active.extend(
+                (s, e, r)
+                for s, e, r in active
+                if r in broad_rules
+                and ((s, r) >= pivot or (cutoff is not None and e > cutoff))
+            )
+        active = next_active
+
     try:
-        matches.extend(spans_iter)
+        for span in spans_iter:
+            if cursor is not None and cursor.safe_offset > last_safe:
+                last_safe = cursor.safe_offset
+                _flush(last_safe)
+            active.append(span)
     except _FileReadError as exc:
         read_error = f"read_error: {exc.exc_type}"
-    spans = _dedup_spans(matches, broad_rules=broad_rules)
-    if spans:
-        rules = list(dict.fromkeys(r for _, _, r in spans))
-        details = _cap_details(
-            [f"{r}@offset {s}" for s, _, r in spans[:_MAX_CHECK_DETAILS]],
-            total=len(spans),
-        )
+    _flush(None)
+    if total_spans:
         return Check(
             status="fail",
-            rules=rules,
-            details=details,
+            rules=list(seen_rules),
+            details=_cap_details(details, total=total_spans),
             error=read_error,
         )
     if read_error is not None:
@@ -1012,7 +1069,7 @@ def _scan_secrets(
     if value is None:
         return Check(status="error", error="missing_input: No text to scan")
     allowed = {_normalize_newlines(a) for a in allow}
-    chunks = _iter_chunks(value, overlap_chars=_overlap_for(allow, 64))
+    chunks = _ChunkCursor(_iter_chunks(value, overlap_chars=_overlap_for(allow, 64)))
     rule_pats = [(rule, _RULES[rule]) for rule in rules]
     custom_pats = [
         (name, _get_compiled_pattern(pat, flags)) for name, pat, flags in patterns
@@ -1020,7 +1077,7 @@ def _scan_secrets(
     spans = (
         (base_offset + start, base_offset + m.end(), rule)
         for base_offset, rule, start, text, m, is_custom in _iter_secret_matches(
-            chunks, rule_pats, custom_pats
+            iter(chunks), rule_pats, custom_pats
         )
         if (
             not _is_custom_allowed(m, allowed)
@@ -1031,7 +1088,7 @@ def _scan_secrets(
             )
         )
     )
-    return _collect_check(spans)
+    return _collect_check(spans, cursor=chunks)
 
 
 def secrets(
@@ -1176,9 +1233,11 @@ def _scan_canary(
     for marker in meta_markers:
         tagged_patterns.append(("canary_metadata", _canary_pattern(marker)))
         overlap_markers.append(marker)
-    chunks = _iter_canary_chunks(value, overlap_chars=_overlap_for(overlap_markers, 16))
-    spans = _iter_canary_matches(chunks, tagged_patterns)
-    return _collect_check(spans, broad_rules=frozenset())
+    chunks = _ChunkCursor(
+        _iter_canary_chunks(value, overlap_chars=_overlap_for(overlap_markers, 16))
+    )
+    spans = _iter_canary_matches(iter(chunks), tagged_patterns)
+    return _collect_check(spans, broad_rules=frozenset(), cursor=chunks)
 
 
 def canary(

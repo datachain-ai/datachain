@@ -1118,3 +1118,40 @@ def test_secrets_custom_patterns_checkpoint_and_validation() -> None:
         checks.secrets(
             "x", rules=None, patterns={"bad_cond": r"(P)?(?(1)ok|(?<=a{300})foo)"}
         )
+
+
+def test_collect_check_streams_bounded_memory_with_exact_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tracemalloc
+
+    monkeypatch.setattr(security, "_SCAN_CHUNK_CHARS", 1024)
+    monkeypatch.setattr(security, "_SCAN_OVERLAP_CHARS", 128)
+
+    line = "a" * 32 + "\n"
+    dense_text = line * 2500
+    dense_file = _file(tmp_path, "dense.txt", dense_text)
+
+    tracemalloc.start()
+    try:
+        res = checks.patterns("x", {"hit": "a"}).evaluate(dense_file)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    expected_count = dense_text.count("a")
+    assert res.status == "fail"
+    assert res.rules == ["hit"]
+    assert len(res.details) == 101
+    assert res.details[0] == "hit@offset 0"
+    assert res.details[-1] == f"... (+{expected_count - 100} more)"
+    assert peak < 2 * 1024 * 1024
+
+    prefix = " " * 1010
+    tok = "sk-" + "z" * 24
+    boundary_body = f"{prefix}password={tok} " + ("x" * 300)
+    boundary_file = _file(tmp_path, "boundary.txt", boundary_body)
+    str_res = checks.secrets("x", rules=["openai", "generic"]).evaluate(boundary_body)
+    file_res = checks.secrets("x", rules=["openai", "generic"]).evaluate(boundary_file)
+    assert file_res == str_res
+    assert file_res.rules == ["openai"]

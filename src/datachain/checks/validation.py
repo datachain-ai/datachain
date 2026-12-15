@@ -1,4 +1,6 @@
 import codecs
+import functools
+import hashlib
 import inspect
 import json
 import math
@@ -301,7 +303,11 @@ def _validate_schema(value: Any, *, model: type[BaseModel]) -> Check:
 
 
 def _stable_repr(val: Any) -> str:
-    return _HEX_ADDR_RE.sub("<addr>", _OBJ_ADDR_RE.sub("<obj>", repr(val)))
+    try:
+        text = repr(val)
+    except Exception:  # noqa: BLE001
+        return f"<opaque:{type(val).__qualname__}>"
+    return _HEX_ADDR_RE.sub("<addr>", _OBJ_ADDR_RE.sub("<obj>", text))
 
 
 def _json_safe_config_value(val: Any) -> Any:
@@ -312,17 +318,98 @@ def _json_safe_config_value(val: Any) -> Any:
     return _stable_repr(val)
 
 
-def _fingerprint_callable(func: Any) -> str:
-    if isinstance(func, (classmethod, staticmethod)):
+def _hash_fingerprint(payload: Any) -> str:
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _opaque(val: Any) -> tuple[str, str]:
+    return ("opaque", getattr(type(val), "__qualname__", type(val).__name__))
+
+
+def _safe_scalar(val: Any, *, allow_dict: bool = True) -> Any:
+    if val is None or isinstance(val, (bool, int, str)):
+        return (type(val).__name__, val)
+    if isinstance(val, bytes):
+        return ("bytes", val.hex())
+    if isinstance(val, float):
+        return ("float", val if math.isfinite(val) else repr(val))
+    if inspect.isclass(val):
+        return (
+            "type",
+            getattr(val, "__module__", ""),
+            getattr(val, "__qualname__", val.__name__),
+        )
+    if allow_dict and isinstance(val, dict):
+        return ("dict", _safe_dict(val, allow_nested=False))
+    return _opaque(val)
+
+
+def _safe_dict(d: Any, *, allow_nested: bool = True) -> Any:
+    if isinstance(d, dict) and len(d) <= 32 and all(isinstance(k, str) for k in d):
+        return tuple(
+            (k, _safe_scalar(v, allow_dict=allow_nested)) for k, v in d.items()
+        )
+    return _opaque(d)
+
+
+def _instance_vars(obj: Any) -> Any:
+    try:
+        return _safe_dict(vars(obj))
+    except TypeError:
+        return _opaque(obj)
+
+
+def _fingerprint_function(func: Any) -> str:
+    parts: list[Any] = [hash_callable(func)]
+    if (code := getattr(func, "__code__", None)) is not None:
+        parts.append((tuple(_safe_scalar(c) for c in code.co_consts), code.co_names))
+    if defaults := getattr(func, "__defaults__", None):
+        parts.append(("defaults", tuple(_safe_scalar(d) for d in defaults)))
+    if kwdefaults := getattr(func, "__kwdefaults__", None):
+        parts.append(("kwdefaults", _safe_dict(kwdefaults)))
+    if closure := getattr(func, "__closure__", None):
+        freevars = code.co_freevars if code is not None else ()
+        cells = []
+        for idx, cell in enumerate(closure):
+            name = freevars[idx] if idx < len(freevars) else f"cell_{idx}"
+            try:
+                cval = _safe_scalar(cell.cell_contents)
+            except ValueError:
+                cval = "<empty>"
+            cells.append((name, cval))
+        parts.append(("closure", tuple(cells)))
+    return _hash_fingerprint(parts)
+
+
+def _fingerprint_callable(func: Any, _depth: int = 0) -> str:
+    if _depth >= 8:
+        return "opaque:depth"
+    while isinstance(func, (classmethod, staticmethod)):
         func = func.__func__
-    if inspect.isfunction(func) or inspect.ismethod(func):
-        digest = hash_callable(func)
-        if getattr(func, "__name__", None) == "<lambda>" and hasattr(func, "__code__"):
-            code = func.__code__
-            return (
-                f"{digest}:{_stable_repr(code.co_consts)}:{_stable_repr(code.co_names)}"
+    if isinstance(func, functools.partial):
+        return _hash_fingerprint(
+            (
+                "partial",
+                _fingerprint_callable(func.func, _depth + 1),
+                tuple(_safe_scalar(a) for a in func.args),
+                _safe_dict(func.keywords) if func.keywords else (),
             )
-        return digest
+        )
+    if inspect.ismethod(func):
+        self_obj = func.__self__
+        self_fp: Any = (
+            ("cls", self_obj.__module__, self_obj.__qualname__)
+            if inspect.isclass(self_obj)
+            else ("self", _instance_vars(self_obj))
+        )
+        return _hash_fingerprint(
+            ("method", _fingerprint_callable(func.__func__, _depth + 1), self_fp)
+        )
+    if inspect.isfunction(func):
+        return _fingerprint_function(func)
     if inspect.isclass(func) or isinstance(
         func,
         (
@@ -336,9 +423,26 @@ def _fingerprint_callable(func: Any) -> str:
         qual = getattr(func, "__qualname__", None) or getattr(func, "__name__", "")
         return f"builtin:{mod}.{qual}"
     call_attr = inspect.getattr_static(type(func), "__call__", None)
-    if inspect.isfunction(call_attr) or inspect.ismethod(call_attr):
-        return hash_callable(func)
-    return f"callable:{_stable_repr(func)}"
+    mod = getattr(type(func), "__module__", "")
+    qual = getattr(type(func), "__qualname__", type(func).__name__)
+    is_py_call = (
+        isinstance(call_attr, (classmethod, staticmethod))
+        or inspect.isfunction(call_attr)
+        or inspect.ismethod(call_attr)
+    )
+    return (
+        _hash_fingerprint(
+            (
+                "instance",
+                mod,
+                qual,
+                _fingerprint_callable(call_attr, _depth + 1),
+                _instance_vars(func),
+            )
+        )
+        if is_py_call
+        else f"opaque:{mod}.{qual}"
+    )
 
 
 def _fingerprint_field_default(finfo: FieldInfo) -> tuple[str, str | None]:
@@ -358,6 +462,8 @@ def _fingerprint_metadata(meta: Any) -> Any:
             _fingerprint_field_default(meta),
             tuple(_fingerprint_metadata(m) for m in meta.metadata),
         )
+    if callable(meta):
+        return (type(meta).__qualname__, _fingerprint_callable(meta))
     func = getattr(meta, "func", None)
     if callable(func):
         return (
@@ -365,8 +471,6 @@ def _fingerprint_metadata(meta: Any) -> Any:
             _fingerprint_callable(func),
             _stable_repr(meta),
         )
-    if callable(meta):
-        return (type(meta).__qualname__, _fingerprint_callable(meta))
     return _stable_repr(meta)
 
 
@@ -998,11 +1102,16 @@ def _ignore_json_int(_raw: str) -> int:
 
 
 def _parse_json_strict(text: str) -> Any:
-    return json.loads(
-        text,
-        parse_constant=_reject_json_constant,
-        parse_int=_ignore_json_int,
-    )
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_int=_ignore_json_int,
+        )
+    except RecursionError as exc:
+        raise json.JSONDecodeError(
+            "Maximum JSON nesting depth exceeded", "", 0
+        ) from exc
 
 
 def _probe_jsonl(stream: Any, tracked: _TrackedStream) -> Check:

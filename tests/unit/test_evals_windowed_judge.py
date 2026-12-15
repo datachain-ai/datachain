@@ -305,7 +305,7 @@ def test_windowed_overflow_cap_zero_llm_calls(fake_llm):
             False,
             [{"error": "rate limit"}],
             1,
-            Score(status="error", reason="[window 1/3] RuntimeError: rate limit"),
+            Score(status="error", reason="[window 1/3] RuntimeError"),
         ),
         (
             "pass_fail",
@@ -702,7 +702,11 @@ def test_judge_isolates_input_read_404_and_marks_truncated_abstain(
             .map(s=evals.judge("x", "ok?"))
             .to_values("s")[0]
         )
-    assert err.status == "error" and "missing obj" in err.reason
+    assert (
+        err.status == "error"
+        and "_InputNotFoundError" in err.reason
+        and "404" in err.reason
+    )
     assert fake_llm.calls == []
 
     fake_llm.queue_outcomes([{"verdict": "abstain", "rationale": "unsure"}])

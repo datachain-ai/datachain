@@ -475,7 +475,12 @@ def test_judge_type_override_and_fail_fast_fatal_errors(fake_llm, test_session):
     ctx_err = _run_judge(test_session, ["hi"], prompt="ok?", llm="openai/gpt-4o-mini")[
         0
     ]
-    assert ctx_err.status == "error" and "too long" in ctx_err.reason
+    assert (
+        ctx_err.status == "error"
+        and "ContextWindowExceededError" in ctx_err.reason
+        and "400" in ctx_err.reason
+        and "too long" not in ctx_err.reason
+    )
 
     # Invalid llm_params callable return value propagates TypeError.
     fn = evals.judge("text", "ok?").bind(
@@ -577,6 +582,20 @@ def test_evals_and_checks_lazy_import_isolated():
             (),
             ("Basic auth failed; use basic authentication; bearer of bad news",),
         ),
+        (
+            (
+                '{"Authorization":"ApiKey DEMO_VALUE", '
+                '"url": "https://user:p@ss@api.example.com/v1", '
+                '"ws": "wss://rt.example.com/v1?key=WS_SECRET"}'
+            ),
+            ("DEMO_VALUE", "p@ss", "WS_SECRET"),
+            ("https://api.example.com/v1", "wss://rt.example.com/v1?[redacted]"),
+        ),
+        (
+            '{\\"api_key\\": \\"esc_secret\\", \\"error\\": \\"rate limit exceeded\\"}',
+            ("esc_secret",),
+            ("rate limit exceeded",),
+        ),
     ],
 )
 def test_error_sanitization_patterns(raw, forbidden, kept):
@@ -593,13 +612,21 @@ def test_error_sanitization_in_judge_and_llm_on_error_null(
     def _boom(**kwargs):
         raise RuntimeError(
             "failed GET https://user:pw@s3.example/obj?X-Amz-Signature=SECRET123 "
-            'Bearer tok_secret_xyz {"api_key": "RAW_KEY_789"}'
+            'Bearer tok_secret_xyz {"Authorization":"ApiKey DEMO_VALUE"} '
+            '{"api_key": "RAW_KEY_789", "prompt": "SECRET_PROMPT_SNIPPET"}'
         )
 
     fake_llm.completion = _boom  # type: ignore[method-assign]
     san = _run_judge(test_session, ["x"], prompt="ok?", llm="openai/gpt-4o-mini")[0]
-    assert san.status == "error"
-    for secret in ("SECRET123", "tok_secret_xyz", "user:pw", "RAW_KEY_789"):
+    assert san == Score(status="error", reason="RuntimeError")
+    for secret in (
+        "SECRET123",
+        "tok_secret_xyz",
+        "user:pw",
+        "RAW_KEY_789",
+        "DEMO_VALUE",
+        "SECRET_PROMPT_SNIPPET",
+    ):
         assert secret not in san.reason
 
     with caplog.at_level(logging.WARNING, logger="datachain"):
@@ -616,7 +643,13 @@ def test_error_sanitization_in_judge_and_llm_on_error_null(
             .to_values("out")
         )
     assert vals == [None]
-    for secret in ("RAW_KEY_789", "user:pw", "SECRET123", "tok_secret_xyz"):
+    for secret in (
+        "RAW_KEY_789",
+        "user:pw",
+        "SECRET123",
+        "tok_secret_xyz",
+        "DEMO_VALUE",
+    ):
         assert secret not in caplog.text
 
 
@@ -779,9 +812,7 @@ def test_judge_bind_params_isolation():
     assert fn.__name__ == "evals_judge"
     assert fn(None) == Score(value=None, status="error", reason="missing_input")
     assert calls == 0
-    assert fn("hello") == Score(
-        value=None, status="error", reason="RuntimeError: sts expired"
-    )
+    assert fn("hello") == Score(value=None, status="error", reason="RuntimeError")
     assert calls == 1
 
     with pytest.raises(ValueError, match="context"):
@@ -898,7 +929,10 @@ def test_signal_schema_model_name_collision_and_repeated_builtins(
         with pytest.raises(SignalSchemaError, match="Score@v1"):
             SignalSchema(schema_dict).serialize()
 
-    # Distinct classes sharing a name with identical serialized fields still serialize.
+    # Distinct classes sharing a name with identical serialized fields (even across
+    # different non-builtin modules) still serialize cleanly.
+    from pydantic import create_model
+
     class IdenticalUserScore(DataModel):
         points: int
 
@@ -907,12 +941,68 @@ def test_signal_schema_model_name_collision_and_repeated_builtins(
     ser_same = SignalSchema({"a": UserScore, "b": IdenticalUserScore}).serialize()
     assert ser_same["a"] == "Score@v1" and ser_same["b"] == "Score@v1"
 
+    user_mod_a = create_model(
+        "SharedReport", __base__=DataModel, __module__="user_mod_a", score=(int, ...)
+    )
+    user_mod_b = create_model(
+        "SharedReport", __base__=DataModel, __module__="user_mod_b", score=(int, ...)
+    )
+    ser_cross_mod = SignalSchema({"a": user_mod_a, "b": user_mod_b}).serialize()
+    assert ser_cross_mod["a"] == "SharedReport@v1"
+    assert ser_cross_mod["b"] == "SharedReport@v1"
+
+    user_score_a = create_model(
+        "Score", __base__=DataModel, __module__="user_mod_a", points=(int, ...)
+    )
+    user_score_b = create_model(
+        "Score", __base__=DataModel, __module__="user_mod_b", points=(int, ...)
+    )
+    ser_user_scores = SignalSchema({"a": user_score_a, "b": user_score_b}).serialize()
+    assert ser_user_scores["a"] == "Score@v1"
+    assert ser_user_scores["b"] == "Score@v1"
+
     for schema_dict in (
         {"u": UserCheck, "c": Check},
         {"c": Check, "u": UserCheck},
     ):
         with pytest.raises(SignalSchemaError, match="Check@v1"):
             SignalSchema(schema_dict).serialize()
+
+    from datachain.llm.types import Usage
+
+    class SameShapeScore(DataModel):
+        value: float | None = None
+        status: str = "ok"
+        reason: str = ""
+
+    SameShapeScore.__name__ = "Score"
+    SameShapeScore._modelstore_base_name = "Score"  # type: ignore[attr-defined]
+
+    class SameShapeCheck(DataModel):
+        status: str = "pass"
+        rules: list[str] = []  # noqa: RUF012
+        details: list[str] = []  # noqa: RUF012
+        error: str | None = None
+
+    SameShapeCheck.__name__ = "Check"
+    SameShapeCheck._modelstore_base_name = "Check"  # type: ignore[attr-defined]
+
+    class SameShapeUsage(DataModel):
+        input_tokens: int = 0
+        output_tokens: int = 0
+        model: str = ""
+
+    SameShapeUsage.__name__ = "Usage"
+    SameShapeUsage._modelstore_base_name = "Usage"  # type: ignore[attr-defined]
+
+    for target, builtin, label in (
+        (SameShapeScore, Score, "Score@v1"),
+        (SameShapeCheck, Check, "Check@v1"),
+        (SameShapeUsage, Usage, "Usage@v1"),
+    ):
+        for schema_dict in ({"u": target, "b": builtin}, {"b": builtin, "u": target}):
+            with pytest.raises(SignalSchemaError, match=label):
+                SignalSchema(schema_dict).serialize()
 
     # Chain save with colliding user model + evals.judge fails loudly.
     fake_llm.structured_overrides["_PassFailVerdict"] = json.dumps(

@@ -460,28 +460,50 @@ class SignalSchema:
                 if isinstance(existing, dict) and "fields" in existing
                 else existing
             )
-            candidate_custom_types = dict(custom_types)
-            candidate_seen = dict(seen_models) if seen_models is not None else {}
-            candidate_seen[version_name] = fr
-            fields = SignalSchema._serialize_model_fields(
-                fr, candidate_custom_types, candidate_seen
-            )
-            if fields == existing_fields:
-                custom_types.update(candidate_custom_types)
-                if seen_models is not None:
-                    for key, model in candidate_seen.items():
-                        seen_models.setdefault(key, model)
-                return version_name
             first = seen_models.get(version_name) if seen_models is not None else None
+            existing_module = (
+                existing["bases"][0][1]
+                if isinstance(existing, dict) and existing.get("bases")
+                else None
+            )
+            first_module = (
+                ModelStore.get_module(first) if first is not None else existing_module
+            )
+            model_name, _ = ModelStore.parse_name_version(version_name)
+            builtin_module = BUILTIN_MODELS.get(model_name)
+            builtin_collision = (
+                builtin_module is not None
+                and first_module is not None
+                and (first_module == builtin_module)
+                != (ModelStore.get_module(fr) == builtin_module)
+            )
+            if not builtin_collision:
+                candidate_custom_types = dict(custom_types)
+                candidate_seen = dict(seen_models) if seen_models is not None else {}
+                candidate_seen[version_name] = fr
+                fields = SignalSchema._serialize_model_fields(
+                    fr, candidate_custom_types, candidate_seen
+                )
+                if fields == existing_fields:
+                    custom_types.update(candidate_custom_types)
+                    if seen_models is not None:
+                        for key, model in candidate_seen.items():
+                            seen_models.setdefault(key, model)
+                    return version_name
             first_desc = (
                 f"{ModelStore.get_module(first)}.{first.__qualname__}"
                 if first is not None
                 else version_name
             )
             second_desc = f"{ModelStore.get_module(fr)}.{fr.__qualname__}"
+            reason = (
+                "conflict between built-in and user models"
+                if builtin_collision
+                else "have incompatible schemas"
+            )
             raise SignalSchemaError(
                 f"Model name collision for '{version_name}': "
-                f"'{first_desc}' and '{second_desc}' have incompatible schemas. "
+                f"'{first_desc}' and '{second_desc}' {reason}. "
                 "Rename one of the conflicting models."
             )
 

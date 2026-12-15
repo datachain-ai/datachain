@@ -8,7 +8,7 @@ import types
 import wave
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, Optional, Self, Union, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Optional, Self, Union, cast
 
 import pytest
 from PIL import Image
@@ -1886,3 +1886,244 @@ def test_media_audio_missing_deps_and_base_exception_cleanup(
         with pytest.raises(KeyboardInterrupt):
             checks.media().evaluate(img_f)
     assert closed_flag is True
+
+
+def test_media_deeply_nested_json_returns_invalid_json_without_crash(
+    tmp_path: Path, test_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as stdlib_json
+
+    deep = ("[" * 12000) + ("]" * 12000)
+    deep_json = _file(tmp_path, "deep.json", deep)
+    deep_jsonl = _file(tmp_path, "deep.jsonl", '{"ok": 1}\n' + deep + "\n")
+    good_json = _file(tmp_path, "good.json", '{"ok": true}')
+
+    # Deeply nested JSON never crashes with RecursionError on any Python version
+    # (Python 3.14's non-recursive parser parses 12,000 levels cleanly).
+    assert checks.media(mode="decode").evaluate(deep_json).status in {"pass", "fail"}
+    assert checks.media(mode="decode").evaluate(deep_jsonl).status in {"pass", "fail"}
+
+    real_loads = stdlib_json.loads
+
+    def _recursion_on_deep(s: str, *args: Any, **kwargs: Any) -> Any:
+        if s.strip() == deep:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(stdlib_json, "loads", _recursion_on_deep)
+
+    res_json = checks.media(mode="decode").evaluate(deep_json)
+    assert res_json.status == "fail" and res_json.rules == ["invalid_json"]
+
+    res_jsonl = checks.media(mode="decode").evaluate(deep_jsonl)
+    assert res_jsonl.status == "fail" and res_jsonl.rules == ["invalid_json"]
+    assert res_jsonl.details[0].startswith("line 2:")
+
+    statuses = (
+        dc.read_values(
+            id=[1, 2, 3],
+            file=[deep_json, deep_jsonl, good_json],
+            session=test_session,
+        )
+        .map(ok=checks.media("file", mode="decode"))
+        .order_by("id")
+        .to_values("ok.status")
+    )
+    assert statuses == ["fail", "fail", "pass"]
+
+
+class _CallableMinCheck:
+    def __init__(self, lo: int) -> None:
+        self.lo = lo
+
+    def __call__(self, v: int) -> int:
+        if v < self.lo:
+            raise ValueError("too low")
+        return v
+
+    def validate(self, v: int) -> int:
+        return self(v)
+
+
+def _make_after_model(fn: Any) -> type[BaseModel]:
+    class _Model(BaseModel):
+        x: Annotated[int, AfterValidator(fn)]
+
+    return _Model
+
+
+def test_schema_fingerprint_tracks_stateful_callables_and_closures() -> None:
+    import functools
+    import re
+
+    class _SlotMinCheck:
+        __slots__ = ("__lo",)
+
+        def __init__(self, lo: int) -> None:
+            self.__lo = lo
+
+        def __call__(self, v: int) -> int:
+            if v < self.__lo:
+                raise ValueError("too low")
+            return v
+
+    def _clamp(lo: int, v: int) -> int:
+        return max(lo, v)
+
+    def _with_tag(tag: Any, v: int, *, cfg: dict[str, int] | None = None) -> int:
+        return v
+
+    def _make_closure_model(min_v: int) -> type[BaseModel]:
+        def _after(v: int) -> int:
+            if v < min_v:
+                raise ValueError("too low")
+            return v
+
+        class _Model(BaseModel):
+            x: Annotated[int, AfterValidator(_after)]
+
+            @field_validator("x")
+            @classmethod
+            def _chk(cls, v: int) -> int:
+                if v < min_v:
+                    raise ValueError("too small")
+                return v
+
+        return _Model
+
+    def _make_recursive_closure(limit: int) -> type[BaseModel]:
+        def _chk(v: Any) -> Any:
+            if isinstance(v, list):
+                return [_chk(item) for item in v]
+            if v > limit:
+                raise ValueError("too big")
+            return v
+
+        class _Model(BaseModel):
+            x: Annotated[Any, AfterValidator(_chk)]
+
+        return _Model
+
+    assert (
+        checks.schema("p", _make_after_model(_CallableMinCheck(1))).identity()
+        == checks.schema("p", _make_after_model(_CallableMinCheck(1))).identity()
+    )
+    assert (
+        checks.schema("p", _make_after_model(_CallableMinCheck(1))).identity()
+        != checks.schema("p", _make_after_model(_CallableMinCheck(9))).identity()
+    )
+    assert (
+        checks.schema("p", _make_after_model(_CallableMinCheck(1).validate)).identity()
+        != checks.schema(
+            "p", _make_after_model(_CallableMinCheck(9).validate)
+        ).identity()
+    )
+    assert (
+        checks.schema("p", _make_after_model(functools.partial(_clamp, 1))).identity()
+        != checks.schema(
+            "p", _make_after_model(functools.partial(_clamp, 9))
+        ).identity()
+    )
+    assert (
+        checks.schema(
+            "p", _make_after_model(functools.partial(_with_tag, b"ab"))
+        ).identity()
+        != checks.schema(
+            "p", _make_after_model(functools.partial(_with_tag, b"cd"))
+        ).identity()
+    )
+
+    # Builtin methods (including bytes re.Pattern) and slotted callables succeed
+    # deterministically without TypeError or uuid4() cache-busting.
+    bytes_pat = re.compile(b"ab")
+    assert (
+        checks.schema("p", _make_after_model(bytes_pat.fullmatch)).identity()
+        == checks.schema("p", _make_after_model(bytes_pat.fullmatch)).identity()
+    )
+    assert (
+        checks.schema(
+            "p", _make_after_model(re.compile(r"[a-z]+").fullmatch)
+        ).identity()
+        == checks.schema(
+            "p", _make_after_model(re.compile(r"[a-z]+").fullmatch)
+        ).identity()
+    )
+    assert (
+        checks.schema("p", _make_after_model(lambda v, _p=bytes_pat: v)).identity()
+        == checks.schema("p", _make_after_model(lambda v, _p=bytes_pat: v)).identity()
+    )
+    slot_a = _SlotMinCheck(1)
+    assert (
+        checks.schema("p", _make_after_model(slot_a)).identity()
+        == checks.schema("p", _make_after_model(_SlotMinCheck(1))).identity()
+    )
+
+    assert (
+        checks.schema("p", _make_closure_model(0)).identity()
+        == checks.schema("p", _make_closure_model(0)).identity()
+    )
+    assert (
+        checks.schema("p", _make_closure_model(0)).identity()
+        != checks.schema("p", _make_closure_model(10)).identity()
+    )
+    assert (
+        checks.schema("p", _make_recursive_closure(5)).identity()
+        == checks.schema("p", _make_recursive_closure(5)).identity()
+    )
+    assert (
+        checks.schema("p", _make_recursive_closure(5)).identity()
+        != checks.schema("p", _make_recursive_closure(10)).identity()
+    )
+
+    # Small scalar dicts preserve insertion order; opaque objects stay deterministic.
+    assert (
+        checks.schema(
+            "p",
+            _make_after_model(functools.partial(_with_tag, 1, cfg={"a": 1, "b": 2})),
+        ).identity()
+        != checks.schema(
+            "p",
+            _make_after_model(functools.partial(_with_tag, 1, cfg={"b": 2, "a": 1})),
+        ).identity()
+    )
+    opaque = object()
+    opaque_default_model = _make_after_model(lambda v, _ref=opaque: v)
+    assert (
+        checks.schema("p", opaque_default_model).identity()
+        == checks.schema("p", opaque_default_model).identity()
+    )
+    opaque_closure_model = _make_after_model(
+        lambda v: v if opaque is not None else v + 1
+    )
+    assert (
+        checks.schema("p", opaque_closure_model).identity()
+        == checks.schema("p", opaque_closure_model).identity()
+    )
+
+
+def test_schema_stateful_callable_invalidates_checkpoint(
+    test_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
+    monkeypatch.delenv("DATACHAIN_IGNORE_CHECKPOINTS", raising=False)
+    dc.read_values(payload=['{"x": 5}'], session=test_session).save("mincheck_src")
+
+    reset_session_job_state()
+    dc.read_dataset("mincheck_src", session=test_session).map(
+        ok=checks.schema("payload", _make_after_model(_CallableMinCheck(1)))
+    ).save("mincheck_cache")
+    first = cast(
+        "Check",
+        dc.read_dataset("mincheck_cache", session=test_session).to_values("ok")[0],
+    )
+    assert first.status == "pass"
+
+    reset_session_job_state()
+    dc.read_dataset("mincheck_src", session=test_session).map(
+        ok=checks.schema("payload", _make_after_model(_CallableMinCheck(9)))
+    ).save("mincheck_cache")
+    second = cast(
+        "Check",
+        dc.read_dataset("mincheck_cache", session=test_session).to_values("ok")[0],
+    )
+    assert second.status == "fail"

@@ -277,14 +277,27 @@ def _judge_messages(
     ]
 
 
+def _score_error_reason(exc: Exception) -> str:
+    if isinstance(exc, engine.LLMError):
+        return _sanitize_error(exc)
+    exc_type = type(exc).__name__
+    resp = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None)
+    if status is None and resp is not None:
+        status = getattr(resp, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return f"{exc_type}: http {status}"
+    return exc_type
+
+
 def _row_error_result(exc: Exception) -> Score:
     if _is_fatal_input_error(exc):
         raise exc
-    safe_err = _sanitize_error(exc)
     logger.warning(
-        "evals.judge failed for a row, recording status='error': %s", safe_err
+        "evals.judge failed for a row, recording status='error': %s",
+        _sanitize_error(exc),
     )
-    return Score(status="error", reason=safe_err)
+    return Score(status="error", reason=_score_error_reason(exc))
 
 
 def _error_result(exc: Exception) -> Score:
@@ -395,7 +408,7 @@ class JudgeSpec(BoundSpec):
         worker startup for credentials/tokens).
         """
         payload: dict[str, Any] = {
-            "version": 3,
+            "version": 4,
             "llm": self.llm if model is None else model,
             "col": self.col,
             "context_col": self.context_col,
