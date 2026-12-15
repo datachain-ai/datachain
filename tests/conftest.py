@@ -14,7 +14,6 @@ from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path, PosixPath
 from time import sleep
-from typing import NamedTuple
 
 import attrs
 import pytest
@@ -108,29 +107,6 @@ def system_config_dir(monkeypatch, tmp_path_factory):
     system_dir = str(tmp_path_factory.mktemp("studio-login-system"))
     monkeypatch.setenv(ENV_DATACHAIN_SYSTEM_CONFIG_DIR, system_dir)
     yield system_dir
-
-
-@pytest.fixture(autouse=True)
-def virtual_memory(mocker):
-    class VirtualMemory(NamedTuple):
-        total: int
-        available: int
-        percent: int
-        used: int
-        free: int
-
-    return mocker.patch(
-        "psutil.virtual_memory",
-        return_value=VirtualMemory(
-            total=1073741824,
-            available=5368709120,
-            # prevent dumping of smaller batches to db in process_udf_outputs
-            # we want to avoid this due to tests running concurrently (xdist)
-            percent=50,
-            used=5368709120,
-            free=5368709120,
-        ),
-    )
 
 
 @pytest.fixture(autouse=True)

@@ -49,7 +49,6 @@ dependencies = [
   "datamodel-code-generator[genson]>=0.96.0",
   "Pillow>=13.0.0,<14",
   "msgpack>=1.0.4,<2",
-  "psutil",
   "huggingface_hub>=1.16",
   "iterative-telemetry>=0.0.10",
   "platformdirs",
@@ -68,8 +67,7 @@ docs = [
   "mkdocstrings-python>=1.6.3",
   "mkdocs-literate-nav>=0.6.1",
   "mkdocs-section-index>=0.3.10",
-  "mkdocs-redirects>=1.2.1",
-  "eval-type-backport"
+  "mkdocs-redirects>=1.2.1"
 ]
 torch = [
   "torch>=2.1.0",
