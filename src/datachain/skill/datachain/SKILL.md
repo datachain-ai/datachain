@@ -244,7 +244,7 @@ Files need a complete summary section. Windows seek only when the file has chunk
 
 ### LeRobot datasets
 
-`dc.read_lerobot()` reads a LeRobot v3 dataset root as one row per episode. It lists the whole root but downloads only `meta/`; videos are not downloaded.
+`dc.read_lerobot()` reads LeRobot v3 datasets as one row per episode. It lists each root and reads only `meta/`; videos and frame data are loaded lazily.
 
 ```python
 import json
@@ -261,17 +261,16 @@ def brightness(cam: dc.VideoFragment) -> float:
 
 
 scored = (
-    dc.read_lerobot(root)
+    dc.read_lerobot(root, missing="skip")
     .settings(parallel=True)
     .map(brightness=brightness, params=["videos.observation_images_wrist"])
     .save("episode_scores")
 )
 ```
 
-Columns: those of `meta/episodes/` (`episode_index`, `length`, `tasks`, ...) and one `dc.VideoFragment` per camera under `videos` (`video`, `start`, `end` in seconds).
+Columns: `uid`, `source` (`dc.LeRobotSource` with `uri`, `fps`, `robot_type`, ...), `task`, `frames` (`dc.LeRobotFrames` with `.to_pandas(columns=...)` / `.to_arrow(columns=...)`), `videos` (one `dc.VideoFragment | None` per camera), `issues` (`list[str]`), plus `meta/episodes/` columns (`episode_index`, `length`, `tasks`, ...).
 Names are normalized: camera `observation.images.wrist` is `videos.observation_images_wrist`, column `data/file_index` is `data_file_index`.
-Episode questions (`length`, `tasks`) are SQL filters that touch no video. `cam.video.get_frames(start, end, step)` takes frame numbers.
-Episodes with a camera file missing from storage are skipped with a warning, and `stats/` columns are dropped: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats. Per-frame data: `dc.read_parquet(f"{root}/data/")`, merged on `episode_index`.
+By default (`missing="raise"`), missing data or video files raise immediately; pass `missing="keep"` to keep those rows with `None` in the missing field and details in `issues`, or `missing="skip"` to drop them with a warning. `stats/` columns are dropped: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats.
 
 ### Search saved embeddings (follow-up questions)
 

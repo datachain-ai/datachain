@@ -62,6 +62,7 @@ if TYPE_CHECKING:
         VideoFragment,
         VideoFrame,
     )
+    from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
     from datachain.lib.mcap import McapFile, McapSlice
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
@@ -99,6 +100,8 @@ _LAZY = {
     "Generator": "datachain.lib.udf:Generator",
     "Image": "datachain.lib.file:Image",
     "ImageFile": "datachain.lib.file:ImageFile",
+    "LeRobotFrames": "datachain.lib.lerobot:LeRobotFrames",
+    "LeRobotSource": "datachain.lib.lerobot:LeRobotSource",
     "Listing": "datachain.lib.dc:Listing",
     "Mapper": "datachain.lib.udf:Mapper",
     "McapFile": "datachain.lib.mcap:McapFile",
@@ -171,6 +174,8 @@ __all__ = [
     "Generator",
     "Image",
     "ImageFile",
+    "LeRobotFrames",
+    "LeRobotSource",
     "Listing",
     "Mapper",
     "McapFile",

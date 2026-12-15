@@ -457,7 +457,7 @@ dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
 # a row per MCAP file; duration=10: a row per 10 s window
 dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
-# LeRobot v3: a row per episode, a VideoFragment per camera
+# LeRobot v3: a row per episode (`source`, `frames`, `videos`, `issues`); missing="raise" (default) | "keep" | "skip"
 dc.read_lerobot("s3://bucket/dataset/")
 dc.read_pandas(df)
 dc.read_values(scores=[1.2, 3.4])
