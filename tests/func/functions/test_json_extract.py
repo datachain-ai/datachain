@@ -191,9 +191,18 @@ def test_large_integers(test_session):
         )
         .order_by("pos")
     )
-    assert res.to_list("i", "s") == [
-        (n if -(2**63) <= n < 2**63 else None, None) for n in numbers
+    rows = res.to_list("i", "s")
+    assert [i for i, _ in rows] == [
+        n if -(2**63) <= n < 2**63 else None for n in numbers
     ]
+    is_ch = test_session.catalog.warehouse.db.dialect.name == "clickhouse"
+    for n, (_, s) in zip(numbers, rows, strict=True):
+        if is_ch and not (-(2**63) <= n < 2**64):
+            # ClickHouse 26.10's SimdJSONParser promotes >64-bit JSON integers
+            # to String before JSONType/JSONExtract* see them.
+            assert s in (None, str(n))
+        else:
+            assert s is None
 
 
 def test_sqlite_nested_extract_evaluates_input_once(sqlite_db):

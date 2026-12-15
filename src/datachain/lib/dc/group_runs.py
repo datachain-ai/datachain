@@ -412,7 +412,17 @@ def _resolve_partition_by(
     for col in raw_partition:
         col_name = _resolve_col_name(signals_schema, col, "partition_by")
         signals_schema.get_column_type(col_name, with_subtree=True)
-        col_name = signals_schema.multiarm_union_root(col_name) or col_name
+        union_root = signals_schema.multiarm_union_root(col_name)
+        if union_root is not None and signals_schema.to_db_col(
+            union_root
+        ) != signals_schema.to_db_col(col_name):
+            raise DataChainColumnError(
+                col_name,
+                f"group_runs() cannot partition by union field '{col_name}' directly "
+                f"(union '{union_root}' is atomic). Project it first with "
+                f".mutate(key=C('{col_name}')).group_runs(..., partition_by='key'), "
+                f"or pass partition_by='{union_root}' to partition by the whole union.",
+            )
         top_name = col_name.split(".")[0].split(DEFAULT_DELIMITER)[0]
         if top_name in fixed_names:
             raise DataChainColumnError(

@@ -58,7 +58,16 @@ from datachain.sql.sqlite.base import (
     load_usearch_extension,
 )
 from datachain.sql.sqlite.types import adapt_array
-from datachain.sql.types import Array, Binary, DateTime, String
+from datachain.sql.types import (
+    JSON,
+    Array,
+    Binary,
+    Boolean,
+    DateTime,
+    Float,
+    Int,
+    String,
+)
 from datachain.utils import DataChainDir
 
 if TYPE_CHECKING:
@@ -1063,6 +1072,41 @@ class SQLiteWarehouse(AbstractWarehouse):
     def _system_random_expr(self):
         return self._system_row_number_expr() * 1103515245 + 12345
 
+    @staticmethod
+    def _decode_json_array_elem(je: Any, spec_sql_type: Any) -> Any:
+        is_json_text = sqlalchemy.and_(
+            je.c.type == "text", func.json_valid(je.c.value) == 1
+        )
+        if isinstance(spec_sql_type, (Int, Float, Boolean, DateTime)):
+            return sqlalchemy.case(
+                (is_json_text, func.json_extract(je.c.value, "$")),
+                else_=je.c.value,
+            )
+        if isinstance(spec_sql_type, String):
+            inner_cases: list[tuple[Any, Any]] = [
+                (
+                    func.json_type(je.c.value) == "text",
+                    func.json_extract(je.c.value, "$"),
+                ),
+            ]
+            if getattr(spec_sql_type, "dc_nullable", False):
+                inner_cases.append(
+                    (func.json_type(je.c.value) == "null", sqlalchemy.null())
+                )
+            return sqlalchemy.case(
+                (is_json_text, sqlalchemy.case(*inner_cases, else_=je.c.value)),
+                else_=je.c.value,
+            )
+        if isinstance(spec_sql_type, (Array, JSON)):
+            return sqlalchemy.case(
+                (
+                    sqlalchemy.and_(je.c.type == "text", je.c.value == "null"),
+                    sqlalchemy.null(),
+                ),
+                else_=je.c.value,
+            )
+        return je.c.value
+
     def unnest_query(
         self,
         query: "Select",
@@ -1074,9 +1118,11 @@ class SQLiteWarehouse(AbstractWarehouse):
         keep_empty: bool = False,
     ) -> "Select":
         src = query.subquery()
+        src_col = src.c[source_col]
+        is_json_array_elem = isinstance(getattr(src_col.type, "item_type", None), JSON)
         je = (
-            func.json_each(src.c[source_col])
-            .table_valued("key", "value")
+            func.json_each(src_col)
+            .table_valued("key", "value", "type")
             .alias("__dc_unnest")
         )
         joined = src.join(je, sqlalchemy.true(), isouter=keep_empty)
@@ -1094,6 +1140,10 @@ class SQLiteWarehouse(AbstractWarehouse):
         ]
 
         for spec in output_columns:
+            spec_sql_type = String() if spec.sql_type is str else spec.sql_type
+            if isinstance(spec_sql_type, type):
+                spec_sql_type = spec_sql_type()
+
             json_path = "$." + ".".join(spec.field_path) if spec.field_path else None
             if spec.type_tag is not None:
                 check_expr = (
@@ -1107,6 +1157,8 @@ class SQLiteWarehouse(AbstractWarehouse):
                 )
             elif json_path is not None:
                 raw_expr = func.json_extract(je.c.value, json_path)
+            elif is_json_array_elem:
+                raw_expr = self._decode_json_array_elem(je, spec_sql_type)
             else:
                 raw_expr = je.c.value
 
@@ -1114,14 +1166,13 @@ class SQLiteWarehouse(AbstractWarehouse):
             # to SQLite's native storage format ("YYYY-MM-DD HH:MM:SS[.ffffff]")
             # so SQL comparisons, ORDER BY, and group_runs() match native columns.
             if spec.type_tag is None:
-                if isinstance(spec.sql_type, DateTime) or spec.sql_type is DateTime:
+                if isinstance(spec_sql_type, DateTime):
                     raw_expr = func.dt_cast(raw_expr)
-                elif isinstance(spec.sql_type, Binary) or spec.sql_type is Binary:
+                elif isinstance(spec_sql_type, Binary):
                     # json_extract returns UTF-8 TEXT for Pydantic-dumped bytes;
                     # cast to LargeBinary (SQLite BLOB) so SQL ops match native columns.
                     raw_expr = sqlalchemy.cast(raw_expr, sqlalchemy.LargeBinary)
 
-            spec_sql_type = String() if spec.sql_type is str else spec.sql_type
             select_cols.append(
                 sqlalchemy.type_coerce(raw_expr, spec_sql_type).label(spec.name)
             )

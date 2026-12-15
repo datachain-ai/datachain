@@ -1,4 +1,5 @@
-from typing import TYPE_CHECKING, Any, TypeVar, get_args, get_origin
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, Union, get_args, get_origin
 
 from datachain.data_storage.warehouse import UnnestColumnSpec
 from datachain.lib.convert.python_to_sql import python_to_sql
@@ -23,14 +24,28 @@ if TYPE_CHECKING:
     _ChainT = TypeVar("_ChainT", bound=DataChain)
 
 
+def _normalize_literal_union(elem_inner: Any) -> Any:
+    if get_origin(elem_inner) not in (Union, UnionType):
+        return elem_inner
+    arms = get_args(elem_inner)
+    if not all(a is str or get_origin(a) is Literal for a in arms):
+        return elem_inner
+    if any(a is str for a in arms):
+        return str
+    vals = tuple(v for a in arms for v in get_args(a))
+    return Literal[vals]
+
+
 def _unnest_leaf_sql_type(
     elem_schema: SignalSchema, path: list[str], field_type: Any
 ) -> Any:
-    sql_type = python_to_sql(field_type)
+    inner_type, is_optional = unwrap_optional(field_type)
+    sql_type = python_to_sql(inner_type)
     if sql_type is str:
         sql_type = String()
+    elif isinstance(sql_type, type):
+        sql_type = sql_type()
     db_col = DEFAULT_DELIMITER.join(path)
-    _, is_optional = unwrap_optional(field_type)
     py_type = getattr(sql_type, "python_type", None)
     if elem_schema.is_nullable_column(db_col, field_type) or (
         py_type in NULLABLE_SCALARS
@@ -238,6 +253,7 @@ def unnest_chain(
 
     elem_type = _extract_unnest_element_type(col, col_type)
     elem_inner, elem_is_optional = unwrap_optional(elem_type)
+    elem_inner = _normalize_literal_union(elem_inner)
     drop_source = not is_nested
 
     _validate_unnest_name_conflicts(col, output_name, index, base_values, drop_source)

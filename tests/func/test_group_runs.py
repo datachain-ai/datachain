@@ -437,11 +437,12 @@ def test_group_runs_unions_nested_optional_and_exprs(test_session):
         block=[
             _TextBlock(name="a", score=1.5),
             _TextBlock(name="a", score=1.5),
+            _TextBlock(name="a", score=2.5),
             _ImageBlock(w=3),
         ],
-        t=[0, 1, 0],
-        s=["xx", "yy", "zz"],
-        flag=[False, False, True],
+        t=[0, 1, 2, 0],
+        s=["xx", "yy", "zz", "ww"],
+        flag=[False, False, False, True],
         output={"block": _TextBlock | _ImageBlock, "t": int, "s": str, "flag": bool},
         session=test_session,
     )
@@ -451,17 +452,31 @@ def test_group_runs_unions_nested_optional_and_exprs(test_session):
             ~(C("flag") == True),  # noqa: E712
         ),
         time="t",
-        partition_by="block.name",
+        partition_by="block",
     )
-    assert by_union.to_list() == [(_TextBlock(name="a", score=1.5), 0, 1, 1, 2)]
+    assert sorted(by_union.to_list(), key=lambda r: (r[1], r[2])) == [
+        (_TextBlock(name="a", score=1.5), 0, 1, 1, 2),
+        (_TextBlock(name="a", score=2.5), 2, 2, 0, 1),
+    ]
 
     by_col_and_c = union_c.group_runs(
         union_c.c("t") >= 0,
         time=C("t"),
-        partition_by=C("block.name"),
+        partition_by=C("block"),
         order_by=union_c.c("block.score"),
     )
-    assert by_col_and_c.count() == 2
+    assert by_col_and_c.count() == 3
+
+    for bad_part in ("block.name", C("block.name"), union_c.c("block.name")):
+        with pytest.raises(DataChainColumnError, match="union field"):
+            union_c.group_runs("flag", time="t", partition_by=bad_part)
+
+    projected = union_c.mutate(block_name=C("block.name")).group_runs(
+        ~(C("flag") == True),  # noqa: E712
+        time="t",
+        partition_by="block_name",
+    )
+    assert projected.to_list() == [("a", 0, 2, 2, 3)]
 
 
 def test_group_runs_after_unnest(unnest_session):
@@ -488,6 +503,40 @@ def test_group_runs_after_unnest(unnest_session):
         ("r1", 1, 3, 3, 0, 1, 0.95),
         ("r2", 0, 1, 2, 1, 2, 0.9),
     ]
+
+
+def test_group_runs_after_unnest_keep_empty_nullable_index(unnest_session):
+    chain = dc.read_values(
+        rollout_id=["r1", "empty", "r2"],
+        scores=[[0.9, 0.8, 0.1, 0.95], [], [0.2, 0.85, 0.9]],
+        session=unnest_session,
+    )
+    unnested = chain.unnest("scores", output="score", index="idx", keep_empty=True)
+    assert unnested.schema["idx"] == (int | None)
+
+    expected = [
+        ("r1", 0, 0, 1, 1, 2, 0.9),
+        ("r1", 1, 3, 3, 0, 1, 0.95),
+        ("r2", 0, 1, 2, 1, 2, 0.9),
+    ]
+    runs = unnested.group_runs(
+        C("score") >= 0.8,
+        time="idx",
+        partition_by="rollout_id",
+        index="run_idx",
+        peak=func.max("score"),
+    )
+    assert runs.order_by("rollout_id", "run_idx").to_list() == expected
+
+    runs_gap = unnested.group_runs(
+        C("score") >= 0.8,
+        time="idx",
+        partition_by="rollout_id",
+        max_gap=1,
+        index="run_idx",
+        peak=func.max("score"),
+    )
+    assert runs_gap.order_by("rollout_id", "run_idx").to_list() == expected
 
 
 def test_group_runs_sql_paths_and_hashing(test_session):
