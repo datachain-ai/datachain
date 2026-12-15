@@ -86,7 +86,8 @@ jobs:
         # Split each combination across two runners (pytest-split)
         shard: [1, 2]
         exclude:
-          # macOS and Windows test only the oldest and newest Python
+          # macOS tests Python 3.14; Windows tests oldest and newest Python
+          - {os: macos-latest, pyv: '3.11'}
           - {os: macos-latest, pyv: '3.12'}
           - {os: macos-latest, pyv: '3.13'}
           - {os: windows-latest, pyv: '3.12'}
