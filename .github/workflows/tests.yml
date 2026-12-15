@@ -102,6 +102,10 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.ref }}
 
+      - name: Remove flaky Microsoft apt repo
+        if: runner.os == 'Linux'
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod*.list /etc/apt/sources.list.d/microsoft-prod*.sources
+
       - name: Setup PostgreSQL
         if: runner.os != 'Windows'
         uses: ikalnytskyi/action-setup-postgres@v9
@@ -138,10 +142,16 @@ jobs:
         # CPU-only runners (missing libnppicc from nvidia-npp).
         run: echo "UV_TORCH_BACKEND=cpu" >> "$GITHUB_ENV"
 
+      - name: Expand ephemeral TCP port range on Windows
+        if: runner.os == 'Windows'
+        run: netsh int ipv4 set dynamicport tcp start=10000 num=55535
+
       - name: Install FFmpeg on Windows
         if: runner.os == 'Windows'
         timeout-minutes: 10
-        run: choco install ffmpeg --version 7.0.2
+        run: |
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+          winget install --id Gyan.FFmpeg.Essentials --version 7.0.2 --exact --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
 
       - name: Install FFmpeg on macOS
         if: runner.os == 'macOS'
@@ -185,11 +195,11 @@ jobs:
           flags: datachain
 
       - name: Build package
-        if: matrix.shard == 1
+        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.14' && matrix.shard == 1
         run: nox -s build
 
       - name: Build docs
-        if: matrix.shard == 1
+        if: matrix.os == 'ubuntu-latest' && matrix.pyv == '3.14' && matrix.shard == 1
         run: nox -s docs
 
   examples:
