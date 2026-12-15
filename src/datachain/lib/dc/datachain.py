@@ -1409,6 +1409,17 @@ class DataChain:
             )
         for fn in (func, *signal_map.values()):
             if (
+                isinstance(fn, Mapper) and fn.is_input_batched != (batch is not None)
+            ) or (
+                batch is not None
+                and isinstance(fn, UDFBase)
+                and not isinstance(fn, BatchMapper)
+            ):
+                raise DataChainParamsError(
+                    f"{method}() requires a {target_class.__name__} instance; "
+                    "use map() with Mapper or batch_map() with BatchMapper"
+                )
+            if (
                 batch is None
                 and (not isinstance(fn, UDFBase) or isinstance(fn, Mapper))
                 and inspect.isgeneratorfunction(
@@ -1419,17 +1430,6 @@ class DataChain:
                     "map() expects one result per input row (1:1), not a generator "
                     "function. Use .flat_map() to emit multiple rows while keeping "
                     "parent columns, or .gen() to replace columns."
-                )
-            if (
-                isinstance(fn, Mapper) and fn.is_input_batched != (batch is not None)
-            ) or (
-                batch is not None
-                and isinstance(fn, UDFBase)
-                and not isinstance(fn, BatchMapper)
-            ):
-                raise DataChainParamsError(
-                    f"{method}() requires a {target_class.__name__} instance; "
-                    "use map() with Mapper or batch_map() with BatchMapper"
                 )
         if len(signal_map) > 1:
             udf_obj = self._build_multi_signal_mapper(

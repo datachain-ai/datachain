@@ -643,6 +643,22 @@ def test_flat_map_delta_nested_result_key(test_session):
             a=lambda value: [DeltaOuter(b=DeltaInner(c=value))], output=DeltaOuter
         )
 
+    ds_nested_on_renamed = dc.read_dataset(
+        "nested_key_src",
+        delta=True,
+        delta_on="a.b.c",
+        delta_result_on="out_c",
+        session=s,
+    )
+    with pytest.raises(PE, match="can't change delta key"):
+        ds_nested_on_renamed.select("value").flat_map(
+            a=lambda value: [DeltaOuter(b=DeltaInner(c=value))], output=DeltaOuter
+        )
+    with pytest.raises(PE, match="can't change delta key"):
+        ds_nested_on_renamed.select("value").flat_map(
+            tag=lambda value: [value], output=int, index="a"
+        )
+
     # Unrelated flat_map output is still permitted when delta_result_on is nested.
     unrelated = ds_nested.flat_map(tag=lambda value: [value], output=int).to_list(
         "uid", "tag"
@@ -1164,12 +1180,29 @@ def test_flat_map_output_arity_and_duplicates(test_session):
         ("ab", Box(a="ab", b=1), "ok")
     ]
 
-    # map() rejects generator functions with a hint toward flat_map() / gen()
+    # map() rejects generator functions and yielding Mappers with a hint toward
+    # flat_map() / gen(), but keeps BatchMapper on the Mapper/BatchMapper error.
     def gen_words(text: str) -> Iterator[str]:
         yield from text.split()
 
+    class YieldingMapper(dc.Mapper):
+        def process(self, text: str) -> Iterator[str]:
+            yield from text.split()
+
+    class YieldingBatchMapper(BatchMapper):
+        def process(self, text: list[str]) -> Iterator[str]:
+            for item in text:
+                yield item.upper()
+
     with pytest.raises(PE, match=r"flat_map\(\).*gen\(\)"):
         base.map(word=gen_words)
+    with pytest.raises(PE, match=r"flat_map\(\).*gen\(\)"):
+        base.map(word=YieldingMapper())
+    with pytest.raises(PE, match="requires a Mapper instance"):
+        base.map(word=YieldingBatchMapper())
+    assert base.batch_map(word=YieldingBatchMapper(), batch=2).to_values("word") == [
+        "AB"
+    ]
 
 
 def test_flat_map_runtime_shape_guard_and_edge_annotations(test_session):
