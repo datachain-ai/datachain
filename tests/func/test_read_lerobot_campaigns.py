@@ -202,8 +202,9 @@ def test_read_lerobot_persists_video_fields_for_cold_reload(tmp_dir, test_sessio
     rows = reloaded.order_by("uid").to_list("source", "videos")
     assert len(rows) == 2
     for src, vids in rows:
-        assert src.video_fields is not None
-        for cam_key, field_name in src.video_fields.items():
+        video_fields = json.loads(src.video_fields_json)
+        assert video_fields
+        for cam_key, field_name in video_fields.items():
             assert getattr(vids, field_name) is not None, cam_key
 
 
@@ -268,6 +269,67 @@ def test_read_lerobot_missing_policies_and_malformed_spans(
         dc.read_lerobot(bad, session=test_session)
     with pytest.raises(ValueError, match="invalid frame range"):
         dc.read_lerobot(bad, session=test_session, missing="raise")
+
+
+def test_read_lerobot_validates_length_and_zero_frame_episodes(tmp_dir, test_session):
+    truncated = _make_campaign(
+        tmp_dir / "truncated",
+        cameras=[TOP],
+        lengths=[4],
+        extra_cols={"dataset_to_index": [2]},
+    )
+    with pytest.raises(ValueError, match="does not match length"):
+        dc.read_lerobot(truncated, session=test_session)
+
+    kept_trunc = dc.read_lerobot(truncated, session=test_session, missing="keep")
+    frames, ep_len, issues = kept_trunc.to_list("frames", "length", "issues")[0]
+    assert frames is None
+    assert ep_len == 4
+    assert any("does not match length" in i for i in issues)
+    assert dc.read_lerobot(truncated, session=test_session, missing="skip").count() == 0
+
+    zero_frame = _make_campaign(tmp_dir / "zero_frame", cameras=[TOP], lengths=[0, 2])
+    with pytest.raises(ValueError, match="invalid frame range"):
+        dc.read_lerobot(zero_frame, session=test_session)
+
+    kept_zero = dc.read_lerobot(zero_frame, session=test_session, missing="keep")
+    zero_rows = kept_zero.order_by("episode_index").to_list(
+        "episode_index", "frames", "issues"
+    )
+    assert zero_rows[0][0] == 0
+    assert zero_rows[0][1] is None
+    assert any("invalid frame range" in i for i in zero_rows[0][2])
+    assert zero_rows[1][0] == 1
+    assert zero_rows[1][1] is not None
+    assert zero_rows[1][2] == []
+    assert dc.read_lerobot(zero_frame, session=test_session, missing="skip").to_values(
+        "episode_index"
+    ) == [1]
+
+    no_len = _make_campaign(tmp_dir / "no_len", cameras=[], lengths=[2])
+    shard = no_len / "meta/episodes/chunk-000/file-000.parquet"
+    tbl = pq.read_table(shard)
+    pq.write_table(tbl.drop(["length"]), shard)
+    ok_chain = dc.read_lerobot(no_len, session=test_session, update=True)
+    ok_frames, ok_issues = ok_chain.to_list("frames", "issues")[0]
+    assert ok_frames is not None
+    assert len(ok_frames.to_arrow()) == 2
+    assert ok_issues == []
+
+    no_len_zero = _make_campaign(
+        tmp_dir / "no_len_zero",
+        cameras=[],
+        lengths=[2],
+        extra_cols={"dataset_to_index": [0]},
+    )
+    zshard = no_len_zero / "meta/episodes/chunk-000/file-000.parquet"
+    pq.write_table(pq.read_table(zshard).drop(["length"]), zshard)
+    with pytest.raises(ValueError, match="invalid frame range"):
+        dc.read_lerobot(no_len_zero, session=test_session, update=True)
+    kept_nlz = dc.read_lerobot(no_len_zero, session=test_session, missing="keep")
+    nlz_frames, nlz_issues = kept_nlz.to_list("frames", "issues")[0]
+    assert nlz_frames is None
+    assert any("invalid frame range" in i for i in nlz_issues)
 
 
 def test_read_lerobot_null_and_duplicate_episode_index_and_float_coords(
@@ -524,6 +586,7 @@ def test_read_lerobot_merges_different_cameras_and_supports_zero_cameras(
     camp_a = _make_campaign(tmp_dir / "cam_a", cameras=[TOP], lengths=[2])
     camp_b = _make_campaign(tmp_dir / "cam_b", cameras=[WRIST], lengths=[2])
     camp_none = _make_campaign(tmp_dir / "cam_none", cameras=[], lengths=[2])
+    camp_none_2 = _make_campaign(tmp_dir / "cam_none_2", cameras=[], lengths=[3])
 
     a = dc.read_lerobot(camp_a, session=test_session)
     b = dc.read_lerobot(camp_b, session=test_session)
@@ -532,7 +595,42 @@ def test_read_lerobot_merges_different_cameras_and_supports_zero_cameras(
 
     no_cam = dc.read_lerobot(camp_none, session=test_session)
     assert no_cam.count() == 1
-    assert no_cam.schema["videos"].__name__ == "LeRobotVideos"
+    assert "videos" not in no_cam.schema
+    assert no_cam.to_values("source.video_fields_json") == ["{}"]
+    assert len(no_cam.to_pandas()) == 1
+    no_cam.show()
+    assert "uid" not in no_cam.select_except("uid").schema
+
+    no_cam_pq = str(tmp_dir / "no_cam.parquet")
+    no_cam.to_parquet(no_cam_pq)
+    reloaded_no_cam = dc.read_parquet(no_cam_pq, source=False, session=test_session)
+    assert reloaded_no_cam.count() == 1
+    assert "videos" not in reloaded_no_cam.schema
+    assert reloaded_no_cam.to_values("source.video_fields_json") == ["{}"]
+    assert reloaded_no_cam.to_values("episode_index") == [0]
+
+    multi_no_cam = dc.read_lerobot([camp_none, camp_none_2], session=test_session)
+    assert "videos" not in multi_no_cam.schema
+    assert len(multi_no_cam.to_pandas()) == 2
+
+    disjoint = dc.read_lerobot([camp_a, camp_b, camp_none], session=test_session)
+    assert len(disjoint.to_pandas()) == 3
+    disjoint_pq = str(tmp_dir / "disjoint.parquet")
+    disjoint.to_parquet(disjoint_pq)
+    reloaded = dc.read_parquet(disjoint_pq, source=False, session=test_session)
+    rows = reloaded.order_by("uid").to_list("source", "videos")
+    assert len(rows) == 3
+    assert json.loads(rows[0][0].video_fields_json) == {TOP: "observation_images_top"}
+    assert rows[0][1].observation_images_top is not None
+    assert rows[0][1].observation_images_wrist is None
+    assert json.loads(rows[1][0].video_fields_json) == {
+        WRIST: "observation_images_wrist"
+    }
+    assert rows[1][1].observation_images_top is None
+    assert rows[1][1].observation_images_wrist is not None
+    assert json.loads(rows[2][0].video_fields_json) == {}
+    assert rows[2][1].observation_images_top is None
+    assert rows[2][1].observation_images_wrist is None
 
     from datachain.lib.dc.lerobot import _videos_model
 

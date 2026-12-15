@@ -144,13 +144,12 @@ def _has_brace_pattern(pattern: str) -> bool:
 
 
 def _videos_model(keys: list[str]):
-    if keys:
-        digest = hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:8]
-        model_name = f"LeRobotVideos_{digest}"
-    else:
-        model_name = "LeRobotVideos"
+    if not keys:
+        return None
+    digest = hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:8]
     return dict_to_data_model(
-        model_name, dict.fromkeys(keys, cast("Any", VideoFragment | None))
+        f"LeRobotVideos_{digest}",
+        dict.fromkeys(keys, cast("Any", VideoFragment | None)),
     )
 
 
@@ -521,28 +520,36 @@ def _resolve_episode_frames(
         return None
     from_idx = _as_int(raw.get("dataset_from_index"))
     to_idx = _as_int(raw.get("dataset_to_index"))
+    raw_len = raw.get("length")
+    ep_len = _as_int(raw_len)
     if (
         from_idx is None
         or to_idx is None
         or from_idx < 0
-        or to_idx < from_idx
+        or to_idx <= from_idx
         or dc not in campaign.offsets
     ):
-        record_missing(
+        err = (
             "missing_data: invalid frame range "
             f"[{raw.get('dataset_from_index')}, "
-            f"{raw.get('dataset_to_index')}) for {dpath}",
-            exc_cls=ValueError,
+            f"{raw.get('dataset_to_index')}) for {dpath}"
         )
-        return None
-    off = campaign.offsets[dc]
-    return LeRobotFrames(
-        file=data,
-        start=from_idx - off,
-        end=to_idx - off,
-        dataset_from_index=from_idx,
-        episode_index=ep_idx,
-    )
+    elif raw_len is not None and (ep_len is None or to_idx - from_idx != ep_len):
+        err = (
+            "missing_data: frame range "
+            f"[{from_idx}, {to_idx}) does not match length={raw_len!r} for {dpath}"
+        )
+    else:
+        off = campaign.offsets[dc]
+        return LeRobotFrames(
+            file=data,
+            start=from_idx - off,
+            end=to_idx - off,
+            dataset_from_index=from_idx,
+            episode_index=ep_idx,
+        )
+    record_missing(err, exc_cls=ValueError)
+    return None
 
 
 def _resolve_episode_videos(
@@ -598,6 +605,7 @@ def _campaign_records(
         if c
         in (
             "episode_index",
+            "length",
             "tasks",
             "task",
             "task_index",
@@ -661,9 +669,10 @@ def _campaign_records(
             "source": campaign.source,
             "task": _parse_task(raw, campaign.tasks),
             "frames": frames,
-            "videos": videos_model(**cameras),
             "issues": issues,
         }
+        if videos_model is not None:
+            record["videos"] = videos_model(**cameras)
         for col, orig in col_map:
             val = meta[orig]
             if val is not None and (validate := validators.get(orig)) is not None:
@@ -694,9 +703,10 @@ def read_lerobot(
     Each row holds a unique `uid`, campaign metadata (`source`: `LeRobotSource`),
     resolved `task` (first entry of `tasks`, else `task`, else `task_index` from
     `meta/tasks.parquet`), lazy per-frame data (`frames`: `LeRobotFrames`),
-    per-camera `VideoFragment` signals under `videos`, any missing-asset diagnostics
-    in `issues`, and episode metadata from `meta/episodes/` (excluding `stats/*` and
-    `videos/*`).
+    per-camera `VideoFragment` signals under `videos` (omitted when the dataset has
+    no cameras; `source.video_fields_json` maps camera keys to field names), any
+    missing-asset diagnostics in `issues`, and episode metadata from
+    `meta/episodes/` (excluding `stats/*` and `videos/*`).
 
     Only `meta/` files (`meta/info.json`, `meta/tasks.parquet`, and
     `meta/episodes/*.parquet`) are read upfront; video and per-frame data parquet
@@ -782,20 +792,23 @@ def read_lerobot(
     meta_out, meta_names = schema_to_output(meta_schema)
     keys = sorted({k for c in campaigns.values() for k in c.video_keys})
     videos_model = _videos_model(keys)
-    aliases = videos_model._model_fields_by_aliases()
-    for campaign in campaigns.values():
-        campaign.source = campaign.source.model_copy(
-            update={"video_fields": {k: aliases[k][0] for k in campaign.video_keys}}
-        )
+    if videos_model is not None:
+        aliases = videos_model._model_fields_by_aliases()
+        for campaign in campaigns.values():
+            mapping = {k: aliases[k][0] for k in campaign.video_keys}
+            campaign.source = campaign.source.model_copy(
+                update={"video_fields_json": json.dumps(mapping, sort_keys=True)}
+            )
 
     output: dict[str, Any] = {
         "uid": str,
         "source": LeRobotSource,
         "task": str | None,
         "frames": LeRobotFrames | None,
-        "videos": videos_model,
-        "issues": list[str],
     }
+    if videos_model is not None:
+        output["videos"] = videos_model
+    output["issues"] = list[str]
     reserved = set(output) | {"sys"}
     col_map: list[tuple[str, str]] = []
     normalized_anns: list[Any] = []

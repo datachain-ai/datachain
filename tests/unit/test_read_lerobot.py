@@ -50,8 +50,10 @@ def test_read_lerobot_delta_false_is_accepted_and_delta_options_rejected(
 
     chain = dc.read_lerobot(camp, session=test_session, delta=False)
     assert chain.count() == 1
+    assert "videos" not in chain.schema
     (source,) = chain.to_values("source")
     assert isinstance(source, dc.LeRobotSource)
+    assert source.video_fields_json == "{}"
     assert source.stats_file is not None
     assert source.stats_file.path == "meta/stats.json"
     assert not hasattr(source, "stats")

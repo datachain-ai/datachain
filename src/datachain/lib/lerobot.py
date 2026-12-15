@@ -21,7 +21,7 @@ class LeRobotSource(DataModel):
     features_json: str
     tasks_file: File | None = None
     stats_file: File | None = None
-    video_fields: dict[str, str] | None = None
+    video_fields_json: str = "{}"
 
 
 class LeRobotFrames(DataModel):
