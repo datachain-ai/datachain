@@ -594,6 +594,9 @@ chain.to_pandas()
 chain.to_parquet("out.parquet")
 chain.to_csv("out.csv")
 chain.to_pytorch(transform=..., tokenizer=...)
+chain.to_pytorch_lerobot(
+    delta_timestamps=...
+)  # lazy map-style Dataset for read_lerobot() chains; missing="raise" (default) | "skip"
 chain.to_storage("s3://output/", signal="file", placement="filepath")
 chain.count()
 chain.sum("column")
