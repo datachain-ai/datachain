@@ -169,6 +169,12 @@ class VFile(ABC):
 
     @classmethod
     def parent(cls, file: "File", location: list[dict]) -> "File":
+        if not isinstance(location, list) or not location:
+            raise VFileError(
+                "'location' must be a non-empty list of JSONs",
+                file.source,
+                file.path,
+            )
         if len(location) > 1:
             raise VFileError(
                 "multiple 'location's are not supported yet", file.source, file.path
@@ -176,7 +182,9 @@ class VFile(ABC):
 
         loc = location[0]
 
-        if not isinstance(parent := loc.get("parent"), dict):
+        if not isinstance(loc, dict) or not isinstance(
+            parent := loc.get("parent"), dict
+        ):
             raise VFileError("'parent' is not specified", file.source, file.path)
 
         try:
@@ -266,12 +274,19 @@ class VFileRegistry:
 
     @classmethod
     def _get_reader(cls, file: "File", location: list[dict]):
-        if len(location) == 0:
+        if (
+            not isinstance(location, list)
+            or len(location) == 0
+            or not isinstance(location[0], dict)
+        ):
             raise VFileError(
-                "'location' must not be list of JSONs", file.source, file.path
+                "'location' must be a non-empty list of JSONs",
+                file.source,
+                file.path,
             )
 
-        if not (vtype := location[0].get("vtype", "")):
+        vtype = location[0].get("vtype", "")
+        if not isinstance(vtype, str) or not vtype:
             raise VFileError("vtype is not specified", file.source, file.path)
 
         reader = cls._vtype_readers.get(vtype, None)
@@ -1190,11 +1205,12 @@ class File(DataModel):
         client.download(self, callback=self._download_cb)
 
     def _supports_partial_read(self) -> bool:
-        return (
-            isinstance(self.location, list)
-            and bool(self.location)
-            and VFileRegistry._get_reader(self, self.location).supports_partial_read
-        )
+        if not isinstance(self.location, list) or not self.location:
+            return False
+        try:
+            return VFileRegistry._get_reader(self, self.location).supports_partial_read
+        except VFileError:
+            return False
 
     def _prefetch_target(self) -> "File":
         if self.location:
@@ -1368,13 +1384,16 @@ class File(DataModel):
             if parent is not None:
                 parent._raise_if_deleted()
                 current = client.get_file_info(parent.path, parent.version)
-                if (
-                    not current._is_deleted_object()
-                    and (current.version, current.size) == (parent.version, parent.size)
-                    and (client._is_pinned(parent) or current.etag == parent.etag)
-                    and (not parent._has_inherited_md5() or current.md5 == parent.md5)
-                ):
-                    res = self.model_copy()
+                if not current._is_deleted_object():
+                    client.check_unchanged(parent, current=current)
+                    size_ok = parent.size <= 0 or current.size == parent.size
+                    version_ok = (
+                        not parent.version
+                        or not current.version
+                        or current.version == parent.version
+                    )
+                    if size_ok and version_ok:
+                        res = self.model_copy()
             else:
                 converted_info = client.get_file_info(self.path)
                 # get_file_info always returns a base File; re-wrap as type(self)

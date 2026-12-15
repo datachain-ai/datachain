@@ -1,5 +1,9 @@
 import asyncio
+import base64
+import hashlib
+import importlib
 import io
+import os
 import random
 import stat
 import sys
@@ -31,11 +35,19 @@ from datachain.lib.zip import _directory_stream, process_zip
 def range_archive(catalog, monkeypatch):
     """Count bytes at gcsfs's range transport, below its buffering layer."""
 
-    def setup(raw):
+    def setup(raw, *, version="123"):
         client = GCSClient(
-            "bucket", {"token": "anon", "version_aware": True}, catalog.cache
+            "bucket", {"token": "anon", "version_aware": bool(version)}, catalog.cache
         )
-        monkeypatch.setattr(client.fs, "info", lambda *a, **kw: {"size": len(raw)})
+        etag = str(zlib.crc32(raw))
+        md5_hex = hashlib.md5(raw, usedforsecurity=False).hexdigest()
+        info = {
+            "size": len(raw),
+            "etag": etag,
+            "md5Hash": base64.b64encode(bytes.fromhex(md5_hex)).decode(),
+            "updated": "2024-01-02T00:00:00Z",
+        }
+        monkeypatch.setattr(client.fs, "info", lambda *a, **kw: dict(info))
         original = type(catalog).get_client
 
         def get_client(self, source, *args, **kwargs):
@@ -47,7 +59,7 @@ def range_archive(catalog, monkeypatch):
         requests = []
 
         def fetch(file, start, end):
-            assert file.generation == "123"
+            assert file.generation == (version or None)
             data = raw[start:end]
             requests.append((start, start + len(data)))
             return data
@@ -57,9 +69,9 @@ def range_archive(catalog, monkeypatch):
         parent = File(
             source="gs://bucket",
             path="logs.eval",
-            version="123",
+            version=version,
             size=len(raw),
-            etag=str(zlib.crc32(raw)),
+            etag=etag,
         )
         parent._set_stream(catalog, caching_enabled=True)
         return parent, requests
@@ -686,13 +698,14 @@ def test_resolve_checks_parent_md5(range_archive, catalog, monkeypatch, md5_matc
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
         archive.writestr("member", b"data")
-    parent, _ = range_archive(buf.getvalue())
-    parent.md5 = "d41d8cd98f00b204e9800998ecf8427e"
+    raw = buf.getvalue()
+    parent, _ = range_archive(raw, version="")
+    parent.md5 = hashlib.md5(raw, usedforsecurity=False).hexdigest()
     (member,) = process_zip(parent)
     assert member.md5 == ""
     assert member.location[0]["parent"]["md5"] == parent.md5
 
-    current = parent.model_copy()
+    current = parent.model_copy(update={"version": "999", "etag": "acl-updated-etag"})
     if not md5_match:
         current.md5 = "098f6bcd4621d373cade4e832627b4f6"
     monkeypatch.setattr(
@@ -993,3 +1006,199 @@ def test_zip_module_all_and_backslash_path_normalization_regression(range_archiv
     (member,) = process_zip(parent)
     assert member.path == "logs.eval/dir/sub/win.txt"
     assert member.read_bytes() == b"nested-win"
+
+
+def test_malformed_vfile_location_in_parent_and_partial_read(test_session, tmp_path):
+    base = File(source=tmp_path.as_uri(), path="archive.zip/member.txt", size=10)
+    base._set_stream(test_session.catalog)
+
+    for bad_loc, pattern in [
+        ([], "non-empty list"),
+        ({"vtype": "zip", "parent": {"path": "a.zip"}}, "non-empty list"),
+        (["not-a-dict"], "'parent' is not specified"),
+        ([{"vtype": "zip", "parent": "not-a-dict"}], "'parent' is not specified"),
+        ([{"vtype": "zip", "parent": {"size": "bad-int"}}], "invalid 'parent'"),
+    ]:
+        with pytest.raises(VFileError, match=pattern):
+            ZipVFile.parent(base, bad_loc)  # type: ignore[arg-type]
+
+    for bad_loc in [
+        {"vtype": "zip"},
+        ["not-a-dict"],
+        [{"vtype": 123}],
+        [{}],
+        [{"vtype": "unknown"}],
+    ]:
+        with pytest.raises(VFileError):
+            VFileRegistry._get_reader(base, bad_loc)  # type: ignore[arg-type]
+
+    malformed = [
+        File(
+            source=tmp_path.as_uri(),
+            path="bad1.zip/member.txt",
+            size=10,
+            location={"vtype": "zip"},
+        ),
+        File(
+            source=tmp_path.as_uri(),
+            path="bad2.zip/member.txt",
+            size=10,
+            location=[{}],
+        ),
+        File(
+            source=tmp_path.as_uri(),
+            path="bad3.zip/member.txt",
+            size=10,
+            location=[{"vtype": "unknown"}],
+        ),
+        File(
+            source=tmp_path.as_uri(),
+            path="bad4.zip/member.txt",
+            size=10,
+            location=[{"vtype": 123}],
+        ),
+    ]
+    for f in malformed:
+        assert f._supports_partial_read() is False
+        assert _row_prefetch_targets([f], None) == ([], [])
+
+    names = (
+        dc.read_values(file=malformed, session=test_session)
+        .settings(prefetch=2)
+        .map(name=lambda file: file.name, output=str)
+        .order_by("file.path")
+        .to_values("name")
+    )
+    assert names == ["member.txt"] * len(malformed)
+
+
+@pytest.mark.parametrize(
+    ("client_cls_path", "uri", "live_version"),
+    [
+        ("datachain.client.s3.ClientS3", "s3://bucket", "v42"),
+        ("datachain.client.azure.AzureClient", "az://bucket", "2026-01-01T00:00:00Z"),
+    ],
+)
+@pytest.mark.parametrize("etag_match", [True, False])
+def test_resolve_unversioned_cloud_delegates_to_check_unchanged(
+    catalog, monkeypatch, client_cls_path, uri, live_version, etag_match
+):
+    mod_name, cls_name = client_cls_path.rsplit(".", 1)
+    client_cls = getattr(importlib.import_module(mod_name), cls_name)
+    client = client_cls("bucket", {"anon": True}, catalog.cache)
+
+    original = type(catalog).get_client
+    monkeypatch.setattr(
+        type(catalog),
+        "get_client",
+        lambda self, src, *a, **kw: (
+            client if src == uri else original(self, src, *a, **kw)
+        ),
+    )
+
+    parent = File(
+        source=uri,
+        path="logs.zip",
+        version="",
+        size=128,
+        etag="abc123",
+    )
+    member = File(
+        source=uri,
+        path="logs.zip/member.txt",
+        version="",
+        size=4,
+        etag="abc123-0-12345678",
+        location=[
+            {
+                "vtype": ZipVFile.get_vtype(),
+                "parent": parent.model_dump_custom(),
+                "header_offset": 0,
+                "end_offset": 64,
+                "compress_size": 4,
+                "size": 4,
+                "method": zipfile.ZIP_STORED,
+                "flags": 0,
+                "crc": 0,
+                "name": "member.txt",
+            }
+        ],
+    )
+    member._set_stream(catalog)
+
+    current = parent.model_copy(
+        update={
+            "version": live_version,
+            "etag": "abc123" if etag_match else "different-etag",
+        }
+    )
+    monkeypatch.setattr(client, "get_file_info", Mock(return_value=current))
+
+    resolved = member.resolve()
+    if etag_match:
+        assert resolved == member
+    else:
+        assert resolved.size == 0
+        assert resolved.location is None
+
+
+def test_resolve_local_changed_and_unlisted_parent(tmp_path, catalog):
+    archive_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("member.txt", b"v1")
+
+    parent = catalog.get_client(tmp_path.as_uri()).get_file_info(archive_path.name)
+    parent._set_stream(catalog)
+    (member,) = process_zip(parent)
+    assert member.resolve() == member
+
+    st = archive_path.stat()
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("member.txt", b"v2-changed")
+    os.utime(archive_path, (st.st_atime, st.st_mtime + 2))
+    changed = member.resolve()
+    assert changed.size == 0
+    assert changed.location is None
+
+    unlisted_parent = File(source=tmp_path.as_uri(), path=archive_path.name)
+    unlisted_parent._set_stream(catalog)
+    (unlisted_member,) = process_zip(unlisted_parent)
+    assert unlisted_member.resolve() == unlisted_member
+    assert unlisted_member.resolve().read_bytes() == b"v2-changed"
+
+    archive_path.unlink()
+    missing = unlisted_member.resolve()
+    assert missing.size == 0
+    assert missing.location is None
+
+
+def test_resolve_unpinned_no_etag_parent_size_change(catalog, monkeypatch):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("member.txt", b"payload")
+    raw = buf.getvalue()
+
+    parent = File(
+        source="https://example.test",
+        path="archive.zip",
+        size=len(raw),
+        etag="",
+        version="",
+    )
+    parent._set_stream(catalog)
+    client = catalog.get_client(parent.source)
+    monkeypatch.setattr(catalog, "get_client", lambda *a, **kw: client)
+    monkeypatch.setattr(client.fs, "open", lambda *a, **kw: io.BytesIO(raw))
+    (member,) = process_zip(parent)
+
+    monkeypatch.setattr(client, "get_file_info", Mock(return_value=parent.model_copy()))
+    assert member.resolve() == member
+
+    monkeypatch.setattr(
+        client,
+        "get_file_info",
+        Mock(return_value=parent.model_copy(update={"size": len(raw) + 10})),
+    )
+    changed = member.resolve()
+    assert changed.size == 0
+    assert changed.location is None

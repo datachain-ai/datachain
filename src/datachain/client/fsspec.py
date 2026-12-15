@@ -879,38 +879,57 @@ class Client(ABC):
         await self.cache.download(file, self, callback=callback)
 
     def check_unchanged(
-        self, file: "File", *, info: dict[str, Any] | None = None
+        self,
+        file: "File",
+        *,
+        info: dict[str, Any] | None = None,
+        current: "File | None" = None,
     ) -> None:
         """Fail if the file changed on the source since the catalog listed it."""
-        sync(get_loop(), self._check_unchanged, file, info=info)
+        sync(get_loop(), self._check_unchanged, file, info=info, current=current)
 
     async def _check_unchanged(
-        self, file: "File", *, info: dict[str, Any] | None = None
+        self,
+        file: "File",
+        *,
+        info: dict[str, Any] | None = None,
+        current: "File | None" = None,
     ) -> None:
         # Metadata updates can change a pinned file's etag without changing its
         # bytes, so compare its size instead, which still catches appends. A negative
         # size means it's unknown, so nothing is compared.
-        pinned = self._is_pinned(file)
-
         change = ""
-        if pinned and file.size >= 0:
-            size = int(info["size"]) if info is not None else await self.get_size(file)
-            if size != file.size:
-                change = f"size was {file.size}, now {size}"
-        elif not pinned and self.SUPPORTS_MD5 and file._has_inherited_md5():
-            md5 = (
-                self.info_to_file(info, file.path).md5
-                if info is not None
-                else (await self._get_current_file(file)).md5
+        if self._is_pinned(file):
+            if file.size >= 0:
+                if current is not None:
+                    size = current.size
+                else:
+                    size = (
+                        int(info["size"])
+                        if info is not None
+                        else await self.get_size(file)
+                    )
+                if size != file.size:
+                    change = f"size was {file.size}, now {size}"
+        elif self.SUPPORTS_MD5 and file._has_inherited_md5():
+            cur = (
+                current
+                if current is not None
+                else (
+                    self.info_to_file(info, file.path)
+                    if info is not None
+                    else await self._get_current_file(file)
+                )
             )
-            if md5 != file.md5:
-                change = f"md5 was {file.md5}, now {md5}"
-        elif not pinned and file.etag:
-            etag = (
-                self.info_to_file(info, file.path).etag
-                if info is not None
-                else await self.get_current_etag(file)
-            )
+            if cur.md5 != file.md5:
+                change = f"md5 was {file.md5}, now {cur.md5}"
+        elif file.etag:
+            if current is not None:
+                etag = current.etag
+            elif info is not None:
+                etag = self.info_to_file(info, file.path).etag
+            else:
+                etag = await self.get_current_etag(file)
             if etag != file.etag:
                 change = (
                     f"etag was {self.format_etag(file.etag)}, "
