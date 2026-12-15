@@ -51,7 +51,7 @@ class Usage(DataModel):
     multiple distinct models.
     """
 
-    _version: ClassVar[int] = 2
+    _version: ClassVar[int] = 1
     _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     input_tokens: int = 0
@@ -60,25 +60,6 @@ class Usage(DataModel):
     cache_read_tokens: int | None = None
     reasoning_tokens: int | None = None
     cost_usd: float | None = None
-
-
-class _UsageV1(DataModel):
-    """Legacy `Usage@v1` without cache/reasoning/cost fields (for saved v1 datasets)."""
-
-    _version: ClassVar[int] = 1
-    _modelstore_base_name: ClassVar[str] = "Usage"
-    _compat_target: ClassVar[type[DataModel]] = Usage
-
-    input_tokens: int = 0
-    output_tokens: int = 0
-    model: str = ""
-
-    def _to_compat(self) -> Usage:
-        return Usage(
-            input_tokens=self.input_tokens,
-            output_tokens=self.output_tokens,
-            model=self.model,
-        )
 
 
 class _UsageV0(DataModel):
@@ -98,7 +79,7 @@ class _UsageV0(DataModel):
         )
 
 
-Usage._compat_versions = (_UsageV1, _UsageV0)
+Usage._compat_versions = (_UsageV0,)
 
 
 def sum_usage(usages: Sequence[Usage | None]) -> Usage:

@@ -188,18 +188,16 @@ class UdfSignature:  # noqa: PLW1641
 
         for signal, anno in udf_output_map.items():
             UdfSignature._validate_type(chain, signal, anno)
+        output_schema = SignalSchema(udf_output_map).resolve_compat_types()
         assert_unique_export_columns(
-            [
-                c.split(DEFAULT_DELIMITER)
-                for c in SignalSchema(udf_output_map).db_signals()
-            ],
+            [c.split(DEFAULT_DELIMITER) for c in output_schema.db_signals()],
             DEFAULT_DELIMITER,
         )
 
         return cls(
             func=udf_func,
             params=udf_params,
-            output_schema=SignalSchema(udf_output_map),
+            output_schema=output_schema,
         )
 
     @staticmethod

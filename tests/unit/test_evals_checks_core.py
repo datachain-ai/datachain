@@ -1025,6 +1025,9 @@ def test_signal_schema_model_name_collision_and_repeated_builtins(
         input_tokens: int = 0
         output_tokens: int = 0
         model: str = ""
+        cache_read_tokens: int | None = None
+        reasoning_tokens: int | None = None
+        cost_usd: float | None = None
 
     SameShapeUsage.__name__ = "Usage"
     SameShapeUsage._modelstore_base_name = "Usage"  # type: ignore[attr-defined]

@@ -1429,72 +1429,43 @@ def test_include_usage_gen_reports_model_on_every_row(fake_llm):
     assert (u1.input_tokens, u1.output_tokens, u1.model) == (0, 0, "m-1")
 
 
-def test_usage_v2_preserves_old_v0_and_v1_signal_schema_deserialization():
+@pytest.mark.parametrize("v1_preregistered", [False, True])
+def test_usage_v1_preserves_old_v0_signal_schema_deserialization(
+    empty_model_store, v1_preregistered
+):
     from datachain.lib.model_store import ModelStore
     from datachain.lib.signal_schema import SignalSchema
 
-    old_usage = create_model("Usage", input_tokens=(int, 0), output_tokens=(int, 0))
-    saved_v0 = ModelStore.store.get("Usage", {}).pop(0, None)
-    saved_v1 = ModelStore.store.get("Usage", {}).pop(1, None)
-    try:
-        old_v0_schema = SignalSchema({"tok": old_usage}).serialize()
-        assert old_v0_schema["tok"] == "Usage"
-        ModelStore.store.get("Usage", {}).pop(0, None)
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    old_v0_schema = SignalSchema({"tok": old_usage}).serialize()
+    assert old_v0_schema["tok"] == "Usage"
 
+    v1_schema = SignalSchema({"tok": Usage}).serialize()
+    assert v1_schema["tok"] == "Usage@v1"
+
+    ModelStore.store.clear()
+    if v1_preregistered:
         ModelStore.register(Usage)
-        assert ModelStore.get_name(Usage) == "Usage@v2"
-        v2_schema = SignalSchema({"tok": Usage}).serialize()
-        assert v2_schema["tok"] == "Usage@v2"
-        assert list(SignalSchema.deserialize(v2_schema).values["tok"].model_fields) == [
-            "input_tokens",
-            "output_tokens",
-            "model",
-            "cache_read_tokens",
-            "reasoning_tokens",
-            "cost_usd",
-        ]
 
-        restored_v0 = SignalSchema.deserialize(old_v0_schema)
-        assert list(restored_v0.values["tok"].model_fields) == [
-            "input_tokens",
-            "output_tokens",
-        ]
+    restored_v0 = SignalSchema.deserialize(old_v0_schema).values["tok"]
+    assert list(restored_v0.model_fields) == ["input_tokens", "output_tokens"]
+    assert ModelStore.get("Usage", 1, module="datachain.llm.types") is Usage
 
-        # Stored 3-field Usage@v1 (with bases pointing to datachain.llm.types.Usage)
-        # must still deserialize with its 3 original fields instead of v2's 6 fields.
-        old_v1_schema = {
-            "tok": "Usage@v1",
-            "_custom_types": {
-                "Usage@v1": {
-                    "schema_version": 2,
-                    "name": "Usage@v1",
-                    "fields": {
-                        "input_tokens": "int",
-                        "output_tokens": "int",
-                        "model": "str",
-                    },
-                    "bases": [
-                        ["Usage", "datachain.llm.types", None],
-                        ["BaseModel", "pydantic.main", None],
-                        ["object", "builtins", None],
-                    ],
-                    "hidden_fields": [],
-                }
-            },
-        }
-        restored_v1 = SignalSchema.deserialize(old_v1_schema)
-        assert list(restored_v1.values["tok"].model_fields) == [
-            "input_tokens",
-            "output_tokens",
-            "model",
-        ]
-    finally:
-        ModelStore.store.get("Usage", {}).pop(0, None)
-        ModelStore.store.get("Usage", {}).pop(1, None)
-        if saved_v0 is not None:
-            ModelStore.store.setdefault("Usage", {})[0] = saved_v0
-        if saved_v1 is not None:
-            ModelStore.store.setdefault("Usage", {})[1] = saved_v1
+    restored_v1 = SignalSchema.deserialize(v1_schema).values["tok"]
+    assert restored_v1 is Usage
+    assert list(restored_v1.model_fields) == [
+        "input_tokens",
+        "output_tokens",
+        "model",
+        "cache_read_tokens",
+        "reasoning_tokens",
+        "cost_usd",
+    ]
 
 
 def test_include_usage_emits_deprecation_warning():
@@ -1799,27 +1770,19 @@ def test_engine_usage_edge_cases_and_gen_rest_cost(fake_llm, monkeypatch):
     assert s1.identity("m") != s2.identity("m")
 
 
-def test_usage_compat_v1_and_v0_model_store_resolution():
+def test_usage_compat_v0_model_store_resolution(empty_model_store):
     from datachain.lib.data_model import DataModel
     from datachain.lib.model_store import ModelStore
     from datachain.lib.signal_schema import SignalSchema
-    from datachain.llm.types import _UsageV0, _UsageV1
+    from datachain.llm.types import _UsageV0
 
+    ModelStore.register(Usage)
     assert issubclass(Usage, DataModel)
-    assert ModelStore.get_name(Usage) == "Usage@v2"
-    assert ModelStore.get_name(_UsageV1) == "Usage@v1"
+    assert ModelStore.get_name(Usage) == "Usage@v1"
     assert ModelStore.get_name(_UsageV0) == "Usage"
-    assert Usage._compat_versions == (_UsageV1, _UsageV0)
-    assert "_UsageV1" not in ModelStore.store
+    assert Usage._compat_versions == (_UsageV0,)
     assert "_UsageV0" not in ModelStore.store
 
-    v1_schema = SignalSchema({"tok": _UsageV1}).serialize()
-    assert v1_schema["tok"] == "Usage@v1"
-    assert list(v1_schema["_custom_types"]["Usage@v1"]["fields"]) == [
-        "input_tokens",
-        "output_tokens",
-        "model",
-    ]
     v0_schema = SignalSchema({"tok": _UsageV0}).serialize()
     assert v0_schema["tok"] == "Usage"
     assert list(v0_schema["_custom_types"]["Usage"]["fields"]) == [
@@ -1827,116 +1790,327 @@ def test_usage_compat_v1_and_v0_model_store_resolution():
         "output_tokens",
     ]
 
-    saved = dict(ModelStore.store.get("Usage", {}))
-    ModelStore.store.pop("Usage", None)
-    ModelStore.store.pop("_UsageV1", None)
-    ModelStore.store.pop("_UsageV0", None)
-    try:
-        assert ModelStore.get("Usage", 1) is _UsageV1
-        assert ModelStore.get("Usage", 0) is _UsageV0
-        assert ModelStore.get("Usage", 2) is Usage
-        assert ModelStore.get("Usage", 999) is None
-        assert "_UsageV1" not in ModelStore.store
-        assert "_UsageV0" not in ModelStore.store
+    ModelStore.store.clear()
+    assert ModelStore.get("Usage", 0) is _UsageV0
+    assert ModelStore.get("Usage", 1) is Usage
+    assert ModelStore.get("Usage", 999) is None
+    assert "_UsageV0" not in ModelStore.store
 
-        # Clearing ModelStore.store and registering Usage restores compat versions too.
-        ModelStore.store.pop("Usage", None)
-        ModelStore.register(Usage)
-        assert ModelStore.get("Usage", 1, autoload=False) is _UsageV1
-        assert ModelStore.get("Usage", 0, autoload=False) is _UsageV0
-        assert ModelStore.get("Usage", 1, module="user_models") is not _UsageV1
-    finally:
-        ModelStore.store["Usage"] = saved
-        ModelStore.register(Usage)
+    # Clearing ModelStore.store and registering Usage restores compat versions too.
+    ModelStore.store.clear()
+    ModelStore.register(Usage)
+    assert ModelStore.get("Usage", 0, autoload=False) is _UsageV0
+    assert ModelStore.get("Usage", 1, autoload=False) is Usage
+    assert ModelStore.get("Usage", 0, module="user_models") is not _UsageV0
 
 
-def test_usage_compat_v0_and_v1_datasets_deserialize_into_usage_v2(test_session):
+def test_usage_compat_v0_dataset_deserializes_into_usage_v1(
+    test_session, empty_model_store
+):
     import datachain as dc
     from datachain.lib.model_store import ModelStore
-    from datachain.llm.types import _UsageV0, _UsageV1
+    from datachain.llm.types import _UsageV0
 
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
     dc.read_values(
         id=[1, 2],
         tok=[
-            _UsageV1(input_tokens=11, output_tokens=7, model="m-v1"),
-            _UsageV1(input_tokens=4, output_tokens=2, model=""),
+            old_usage(input_tokens=11, output_tokens=7),
+            old_usage(input_tokens=4, output_tokens=2),
         ],
-        opt_tok=[_UsageV1(input_tokens=3, output_tokens=1, model="opt-m"), None],
-        toks=[[_UsageV1(input_tokens=6, output_tokens=5, model="list-m")], []],
+        opt_tok=[old_usage(input_tokens=3, output_tokens=1), None],
+        toks=[[old_usage(input_tokens=6, output_tokens=5)], []],
         output={
             "id": int,
-            "tok": _UsageV1,
-            "opt_tok": _UsageV1 | None,
-            "toks": list[_UsageV1],
+            "tok": old_usage,
+            "opt_tok": old_usage | None,
+            "toks": list[old_usage],
         },
-        session=test_session,
-    ).save("legacy_usage_v1")
-    dc.read_values(
-        tok=[_UsageV0(input_tokens=5, output_tokens=3)],
-        output={"tok": _UsageV0},
         session=test_session,
     ).save("legacy_usage_v0")
 
-    # Also test a dataset whose stored feature_schema has legacy BaseModel bases.
-    catalog = test_session.catalog
-    ds_v1 = catalog.get_dataset("legacy_usage_v1", versions=None)
-    legacy_feature_schema = dict(ds_v1.get_version(ds_v1.latest_version).feature_schema)
-    legacy_custom = dict(legacy_feature_schema["_custom_types"])
-    legacy_custom["Usage@v1"] = {
-        "schema_version": 2,
-        "name": "Usage@v1",
-        "fields": {"input_tokens": "int", "output_tokens": "int", "model": "str"},
-        "bases": [
-            ["Usage", "datachain.llm.types", None],
-            ["BaseModel", "pydantic.main", None],
-            ["object", "builtins", None],
+    ModelStore.store.clear()
+    reloaded = dc.read_dataset("legacy_usage_v0", session=test_session)
+    assert reloaded.schema["tok"] is _UsageV0
+    rows = sorted(reloaded.to_list("id", "tok", "opt_tok", "toks"), key=lambda r: r[0])
+    (_, u1, opt1, list1), (_, u2, opt2, list2) = rows
+    for u in (u1, u2, opt1, *list1):
+        assert isinstance(u, dc.llm.Usage)
+        assert type(u) is dc.llm.Usage
+        assert u.model == ""
+        assert u.cache_read_tokens is None
+        assert u.reasoning_tokens is None
+        assert u.cost_usd is None
+    assert u1 == Usage(input_tokens=11, output_tokens=7)
+    assert u2 == Usage(input_tokens=4, output_tokens=2)
+    assert opt1 == Usage(input_tokens=3, output_tokens=1)
+    assert opt2 is None
+    assert list1 == [Usage(input_tokens=6, output_tokens=5)]
+    assert list2 == []
+
+    def get_in(tok: Usage) -> int:
+        return tok.input_tokens
+
+    assert sorted(reloaded.map(t=get_in).to_values("t")) == [4, 11]
+    assert reloaded.sum("tok.input_tokens") == 15
+
+
+def test_compat_hook_ignores_user_model_with_to_compat_method(test_session):
+    import datachain as dc
+    from datachain.lib.data_model import DataModel
+
+    calls: list[int] = []
+
+    class UserModelWithToCompat(DataModel):
+        value: int = 0
+
+        def _to_compat(self):
+            calls.append(self.value)
+            raise AssertionError("user _to_compat must not be invoked")
+
+    chain = dc.read_values(
+        id=[1, 2],
+        item=[UserModelWithToCompat(value=10), UserModelWithToCompat(value=20)],
+        opt_item=[UserModelWithToCompat(value=30), None],
+        items=[[UserModelWithToCompat(value=40)], []],
+        output={
+            "id": int,
+            "item": UserModelWithToCompat,
+            "opt_item": UserModelWithToCompat | None,
+            "items": list[UserModelWithToCompat],
+        },
+        session=test_session,
+    ).save("user_model_to_compat")
+
+    rows = sorted(chain.to_list("id", "item", "opt_item", "items"), key=lambda r: r[0])
+    assert calls == []
+    assert rows == [
+        (
+            1,
+            UserModelWithToCompat(value=10),
+            UserModelWithToCompat(value=30),
+            [UserModelWithToCompat(value=40)],
+        ),
+        (2, UserModelWithToCompat(value=20), None, []),
+    ]
+
+
+def test_legacy_usage_v0_passthrough_udf_preserves_neighbor_columns(
+    test_session, empty_model_store
+):
+    import datachain as dc
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    dc.read_values(
+        id=[1, 2],
+        tok=[
+            old_usage(input_tokens=3, output_tokens=2),
+            old_usage(input_tokens=8, output_tokens=5),
         ],
-        "hidden_fields": [],
-    }
-    legacy_feature_schema["_custom_types"] = legacy_custom
-    catalog.metastore.update_dataset_version(
-        ds_v1, ds_v1.latest_version, feature_schema=legacy_feature_schema
+        opt_tok=[old_usage(input_tokens=1, output_tokens=4), None],
+        toks=[[old_usage(input_tokens=7, output_tokens=6)], []],
+        output={
+            "id": int,
+            "tok": old_usage,
+            "opt_tok": old_usage | None,
+            "toks": list[old_usage],
+        },
+        session=test_session,
+    ).save("legacy_v0_passthrough_src")
+
+    ModelStore.store.clear()
+    legacy = dc.read_dataset("legacy_v0_passthrough_src", session=test_session)
+    assert legacy.schema["tok"] is _UsageV0
+
+    # Passing legacy _UsageV0 + neighbor column through .map() upgrades output
+    # schema to Usage without shifting/truncating neighbor columns.
+    mapped = legacy.map(
+        lambda id, tok: (tok, f"kept-{id}"),
+        params=["id", "tok"],
+        output={"copy": legacy.schema["tok"], "label": str},
+    ).save("legacy_v0_passthrough_out")
+    assert mapped.schema["copy"] is Usage
+    rows = sorted(mapped.to_list("id", "copy", "label"), key=lambda r: r[0])
+    assert rows == [
+        (1, Usage(input_tokens=3, output_tokens=2), "kept-1"),
+        (2, Usage(input_tokens=8, output_tokens=5), "kept-2"),
+    ]
+    assert all(type(u) is Usage for _, u, _ in rows)
+
+    # Optional and list legacy compat annotations also upgrade cleanly with neighbors.
+    opt_mapped = legacy.map(
+        lambda id, opt_tok, toks: (opt_tok, toks, f"side-{id}"),
+        params=["id", "opt_tok", "toks"],
+        output={
+            "opt_copy": legacy.schema["opt_tok"],
+            "list_copy": legacy.schema["toks"],
+            "label": str,
+        },
+    ).save("legacy_v0_passthrough_opt_list")
+    assert opt_mapped.schema["opt_copy"] == (Usage | None)
+    assert opt_mapped.schema["list_copy"] == list[Usage]
+    opt_rows = sorted(
+        opt_mapped.to_list("id", "opt_copy", "list_copy", "label"), key=lambda r: r[0]
+    )
+    assert opt_rows == [
+        (
+            1,
+            Usage(input_tokens=1, output_tokens=4),
+            [Usage(input_tokens=7, output_tokens=6)],
+            "side-1",
+        ),
+        (2, None, [], "side-2"),
+    ]
+
+    # Generator passthrough outputting the legacy schema also preserves neighbors.
+    def gen_pass(id, tok):
+        yield id, tok, f"gen-{id}"
+
+    generated = legacy.gen(
+        gen_pass,
+        params=["id", "tok"],
+        output={"id": int, "tok": legacy.schema["tok"], "label": str},
+    )
+    assert generated.schema["tok"] is Usage
+    assert sorted(generated.to_list("id", "tok", "label"), key=lambda r: r[0]) == [
+        (1, Usage(input_tokens=3, output_tokens=2), "gen-1"),
+        (2, Usage(input_tokens=8, output_tokens=5), "gen-2"),
+    ]
+
+
+def test_emitting_real_usage_v0_preserves_neighbor_columns(
+    test_session, empty_model_store
+):
+    import datachain as dc
+    from datachain.lib.convert.flatten import flatten
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0
+
+    assert flatten(_UsageV0(input_tokens=5, output_tokens=3)) == (
+        5,
+        3,
+        "",
+        None,
+        None,
+        None,
     )
 
-    saved = dict(ModelStore.store.get("Usage", {}))
-    ModelStore.store.pop("Usage", None)
-    try:
-        reloaded_v1 = dc.read_dataset("legacy_usage_v1", session=test_session)
-        rows = sorted(
-            reloaded_v1.to_list("id", "tok", "opt_tok", "toks"), key=lambda r: r[0]
-        )
-        (_, u1, opt1, list1), (_, u2, opt2, list2) = rows
-        for u in (u1, u2, opt1, *list1):
-            assert isinstance(u, dc.llm.Usage)
-            assert type(u) is dc.llm.Usage
-            assert u.cache_read_tokens is None
-            assert u.reasoning_tokens is None
-            assert u.cost_usd is None
-        assert u1 == Usage(input_tokens=11, output_tokens=7, model="m-v1")
-        assert u2 == Usage(input_tokens=4, output_tokens=2, model="")
-        assert opt1 == Usage(input_tokens=3, output_tokens=1, model="opt-m")
-        assert opt2 is None
-        assert list1 == [Usage(input_tokens=6, output_tokens=5, model="list-m")]
-        assert list2 == []
+    # Direct read_values emitting a real _UsageV0 instance keeps neighbor columns.
+    direct = dc.read_values(
+        id=[1],
+        tok=[_UsageV0(input_tokens=5, output_tokens=3)],
+        lbl=["a"],
+        output={"id": int, "tok": _UsageV0, "lbl": str},
+        session=test_session,
+    ).save("real_v0_direct")
+    assert direct.schema["tok"] is Usage
+    assert direct.to_list("id", "tok", "lbl") == [
+        (1, Usage(input_tokens=5, output_tokens=3), "a")
+    ]
 
-        def get_in(tok: Usage) -> int:
-            return tok.input_tokens
+    # Nested model holding legacy Usage keeps _UsageV0 inside Wrap; extracting
+    # box.tok into a compat output column must upgrade before flattening.
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    wrap = create_model("Wrap", tok=(old_usage, ...))
+    dc.read_values(
+        id=[1],
+        box=[wrap(tok=old_usage(input_tokens=5, output_tokens=3))],
+        output={"id": int, "box": wrap},
+        session=test_session,
+    ).save("legacy_v0_nested_wrap")
 
-        assert sorted(reloaded_v1.map(t=get_in).to_values("t")) == [4, 11]
-        assert reloaded_v1.sum("tok.input_tokens") == 15
+    ModelStore.store.clear()
+    legacy = dc.read_dataset("legacy_v0_nested_wrap", session=test_session)
+    legacy_tok_type = legacy.schema["box"].model_fields["tok"].annotation
+    assert legacy_tok_type is _UsageV0
 
-        ModelStore.store.pop("Usage", None)
-        reloaded_v0 = dc.read_dataset("legacy_usage_v0", session=test_session)
-        (u0,) = reloaded_v0.to_values("tok")
-        assert isinstance(u0, dc.llm.Usage)
-        assert type(u0) is dc.llm.Usage
-        assert u0 == Usage(input_tokens=5, output_tokens=3, model="")
-        assert u0.cache_read_tokens is None
-        assert u0.reasoning_tokens is None
-        assert u0.cost_usd is None
-    finally:
-        ModelStore.store["Usage"] = saved
-        ModelStore.register(Usage)
+    mapped = legacy.map(
+        lambda box: (box.tok, "neighbor"),
+        params=["box"],
+        output={"copy": legacy_tok_type, "label": str},
+    ).save("legacy_v0_nested_out")
+    assert mapped.schema["copy"] is Usage
+    rows = mapped.to_list("copy", "label")
+    assert len(rows) == 1
+    copy, label = rows[0]
+    assert type(copy) is Usage
+    assert copy == Usage(input_tokens=5, output_tokens=3)
+    assert copy.model == ""
+    assert label == "neighbor"
+
+
+def test_legacy_usage_v0_typed_collection_and_union_udf_params(
+    test_session, empty_model_store
+):
+    import datachain as dc
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    dc.read_values(
+        id=[1, 2],
+        toks=[[old_usage(input_tokens=6, output_tokens=5)], []],
+        tok_map=[{"a": old_usage(input_tokens=9, output_tokens=1)}, {}],
+        tok_or_int=[old_usage(input_tokens=2, output_tokens=3), 42],
+        output={
+            "id": int,
+            "toks": list[old_usage],
+            "tok_map": dict[str, old_usage],
+            "tok_or_int": old_usage | int,
+        },
+        session=test_session,
+    ).save("legacy_v0_typed_params")
+
+    ModelStore.store.clear()
+    reloaded = dc.read_dataset("legacy_v0_typed_params", session=test_session)
+    assert reloaded.schema["toks"] == list[_UsageV0]
+    assert reloaded.schema["tok_map"] == dict[str, _UsageV0]
+    assert reloaded.schema["tok_or_int"] == (_UsageV0 | int)
+
+    def sum_list(toks: list[Usage]) -> int:
+        assert all(type(u) is Usage for u in toks)
+        return sum(u.input_tokens for u in toks)
+
+    def sum_map(tok_map: dict[str, Usage]) -> int:
+        assert all(type(u) is Usage for u in tok_map.values())
+        return sum(u.input_tokens for u in tok_map.values())
+
+    def extract_union(tok_or_int: Usage | int) -> int:
+        if isinstance(tok_or_int, int):
+            return tok_or_int
+        assert type(tok_or_int) is Usage
+        return tok_or_int.input_tokens
+
+    out = reloaded.map(
+        list_in=sum_list,
+        map_in=sum_map,
+        union_in=extract_union,
+    )
+    assert sorted(
+        out.to_list("id", "list_in", "map_in", "union_in"), key=lambda r: r[0]
+    ) == [(1, 6, 9, 2), (2, 0, 0, 42)]
 
 
 def test_usage_spec_fill_map_bind_context_and_edge_cases():

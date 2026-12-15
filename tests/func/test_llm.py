@@ -521,10 +521,11 @@ def test_usage_v0_reload_does_not_poison_v1(fake_llm, test_session, empty_model_
     ).save("usage_v0")
 
     fake_llm.response_model = "backup/m"
-    base(test_session).map(
-        llm.complete("text", schema=Scene, include_usage=True),
-        output=["res", "tok"],
-    ).save("usage_v1")
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        base(test_session).map(
+            llm.complete("text", schema=Scene, include_usage=True),
+            output=["res", "tok"],
+        ).save("usage_v1")
 
     ModelStore.store.clear()
     reloaded_v0 = dc.read_dataset("usage_v0", session=test_session)
