@@ -1,7 +1,6 @@
 import random
 
 from datachain import C, DataChain
-from datachain.lib.signal_schema import SignalResolvingError
 from datachain.query.dataset import (
     SQLFilter,
     SQLLimit,
@@ -126,8 +125,6 @@ def train_test_split(
 
 
 def _reads_stored_sys(dc: DataChain) -> bool:
-    try:
-        dc.signals_schema.resolve("sys.rand")
-    except SignalResolvingError:
+    if "sys.rand" not in dc.signals_schema.graph.by_dotted:
         return False
     return all(isinstance(step, _KEEP_SYS) for step in dc._query.steps)

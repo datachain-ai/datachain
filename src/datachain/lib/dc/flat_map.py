@@ -17,13 +17,14 @@ from sqlalchemy.sql.selectable import Select
 from datachain.data_storage.schema import partition_col_names
 from datachain.delta import delta_key_changed_error
 from datachain.lib.data_model import (
-    TYPE_TAG_FIELD,
-    arm_selector,
+    as_optional,
     is_mapping_annotation,
     is_sequence_annotation,
-    union_layout,
     unwrap_optional,
+    widen_nullable,
 )
+from datachain.lib.schema.codec import make_row_flattener
+from datachain.lib.schema.resolver import lookup_node, pair_keys
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.udf import (
     BoundSpec,
@@ -52,7 +53,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from datachain.catalog import Catalog
-    from datachain.lib.udf import KeyPresence
+    from datachain.lib.schema.graph import KeyPresence
     from datachain.query.batch import RowsOutput
 
     from .datachain import DataChain
@@ -161,7 +162,7 @@ class FlatMapAdapter(UDFAdapter):
         if self.keep_empty:
             schema = self.promoted_output or self.inner.output
             empty_vals = [_empty_signal_value(tp) for tp in schema.values.values()]
-            flat_empty = schema.row_flattener()(
+            flat_empty = make_row_flattener(schema.graph)(
                 empty_vals[0] if len(empty_vals) == 1 else tuple(empty_vals)
             )
             spec = schema.to_udf_spec()
@@ -305,7 +306,7 @@ def _validate_flat_map_columns(
     existing_roots = {
         r.casefold(): r for r in ("sys", *(_root(k) for k in existing_schema.values))
     }
-    existing_phys = {str(c).casefold(): str(c) for c in existing_schema.db_signals()}
+    existing_phys = {c.casefold(): c for c in existing_schema.db_signals()}
 
     def _check_names(
         names: Sequence[str], existing: dict[str, str], *, by_root: bool = False
@@ -335,7 +336,7 @@ def _validate_flat_map_columns(
         return set(seen)
 
     new_roots = _check_names(list(output_schema.values), existing_roots, by_root=True)
-    new_phys = _check_names([str(c) for c in output_schema.db_signals()], existing_phys)
+    new_phys = _check_names(output_schema.db_signals(), existing_phys)
 
     if index is None:
         return
@@ -365,33 +366,17 @@ def _validate_flat_map_columns(
 def _promote_keep_empty_schema(
     output_schema: SignalSchema,
 ) -> tuple[SignalSchema, tuple[tuple[int, str], ...]]:
-    promoted: dict[str, Any] = {}
-    new_tags: dict[str, str] = {}
-    for k, v in output_schema.values.items():
-        inner, _ = unwrap_optional(v)
-        if (
-            inner in (list, dict)
-            or is_sequence_annotation(inner)
-            or is_mapping_annotation(inner)
-        ):
-            promoted[k] = v
-        else:
-            promoted_type = SignalSchema._optionalize(v, True)
-            if (
-                union_layout(v) is None
-                and (layout := union_layout(promoted_type)) is not None
-            ):
-                col_prefix = k.replace(".", DEFAULT_DELIMITER)
-                new_tags[f"{col_prefix}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"] = (
-                    arm_selector(layout.arms[0])
-                )
-            promoted[k] = promoted_type
+    promoted = {
+        k: widen_nullable(root.typ) for k, root in output_schema.graph.roots.items()
+    }
+    new_tags = {tc: sel for _, tc, sel in output_schema.graph.promoted_model_tags()}
     promoted_schema = SignalSchema(promoted)
     if not new_tags:
         return promoted_schema, ()
-    prom_cols = list(promoted_schema.to_udf_spec())
     insertions = tuple(
-        (idx, new_tags[col]) for idx, col in enumerate(prom_cols) if col in new_tags
+        (idx, new_tags[leaf.db_name])
+        for idx, leaf in enumerate(promoted_schema.graph.all_leaves)
+        if leaf.db_name in new_tags
     )
     return promoted_schema, insertions
 
@@ -399,13 +384,11 @@ def _promote_keep_empty_schema(
 def _output_touches_key(output: SignalSchema, key: str) -> bool:
     """Whether `output` creates `key` or overlaps with it at any nesting depth."""
     targets = {ColumnMeta.to_db_name(key)}
-    try:
-        targets.add(output.to_db_col(key))
-    except SignalResolvingError:
-        pass
-    candidates = {ColumnMeta.to_db_name(name) for name in output.values} | {
-        str(col) for col in output.db_signals()
-    }
+    if (node := lookup_node(output.graph, key, allow_dunder=True)) is not None:
+        targets.add(node.db_name)
+    candidates = {ColumnMeta.to_db_name(name) for name in output.values} | set(
+        output.db_signals()
+    )
     return any(
         col == target
         or col.startswith(target + DEFAULT_DELIMITER)
@@ -419,8 +402,6 @@ def _flat_map_delta_keys(
     chain: "DataChain", output: SignalSchema
 ) -> tuple[list[tuple[str, str]], list[tuple["KeyPresence", "KeyPresence"]]]:
     """Pair each composite delta key component individually (parent keys remain)."""
-    from .datachain import _paired_key_columns
-
     pairs: list[tuple[str, str]] = []
     presence: list[tuple[KeyPresence, KeyPresence]] = []
     for on, result_on in chain._delta_key_specs():
@@ -428,8 +409,8 @@ def _flat_map_delta_keys(
             matched = False
             for key in ([on_i], [res_i]):
                 try:
-                    columns, present = _paired_key_columns(
-                        chain.signals_schema, key, output, [res_i]
+                    columns, present = pair_keys(
+                        chain.signals_schema.graph, key, output.graph, [res_i]
                     )
                     pairs.extend(columns)
                     presence.extend(present)
@@ -527,7 +508,7 @@ def apply_flat_map(
         tag_insertions=tag_insertions,
     )
     extra = (
-        SignalSchema({index: SignalSchema._optionalize(int, keep_empty)})
+        SignalSchema({index: as_optional(int, keep_empty)})
         if index is not None
         else SignalSchema({})
     )

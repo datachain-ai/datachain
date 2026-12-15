@@ -13,11 +13,10 @@ from sqlalchemy.sql.selectable import SelectBase
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.hash_utils import hash_column_elements
-from datachain.lib.data_model import TYPE_TAG_FIELD
+from datachain.lib.schema.graph import PromotedTag
 from datachain.query.dataset import Step, step_result
-from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.sql import types as sql_types
-from datachain.sql.types import Boolean, Int64, SQLType, String
+from datachain.sql.types import Boolean, Int64, SQLType
 
 if TYPE_CHECKING:
     from datachain.query.dataset import QueryGenerator, QueryState, StepResult
@@ -152,7 +151,7 @@ class SQLPairBy(Step):
     k: int | None = 1
     min_margin: float = 0.0
     tie_break: tuple[tuple[ColumnElement, bool, bool], ...] = ()
-    value_tag_expr: tuple[str, str, str | None] | None = None
+    value_tag_expr: PromotedTag | None = None
     names: tuple[str, str] = ("high", "low")
     index: str | None = None
 
@@ -168,7 +167,13 @@ class SQLPairBy(Step):
                 [hash_column_elements((e,)), d, nf] for e, d, nf in self.tie_break
             ],
             "value_tag_expr": (
-                list(self.value_tag_expr) if self.value_tag_expr is not None else None
+                [
+                    self.value_tag_expr.source_col,
+                    self.value_tag_expr.arm_tag,
+                    self.value_tag_expr.match_arm,
+                ]
+                if self.value_tag_expr is not None
+                else None
             ),
             "names": list(self.names),
             "index": self.index,
@@ -198,7 +203,7 @@ class SQLPairBy(Step):
             for el in iterate(expr)
             if isinstance(el, ColumnClause) and el.table is None and el.name
         ]
-        tag_src = [self.value_tag_expr[0]] if self.value_tag_expr else []
+        tag_src = [self.value_tag_expr.source_col] if self.value_tag_expr else []
         sys_src = ["sys__id"] if has_sys_id else []
         src = query_generator.select(
             list(dict.fromkeys([*win_cols, *tag_src, *expr_cols, *sys_src]))
@@ -212,16 +217,8 @@ class SQLPairBy(Step):
 
         vtag_label: str | None = None
         if self.value_tag_expr is not None:
-            enc_tag, arm_name, match_arm = self.value_tag_expr
             vtag_label = _unique_label("__dc_pair_vtag", used)
-            cond = (
-                src.c[enc_tag].is_not(None)
-                if match_arm is None
-                else src.c[enc_tag] == match_arm
-            )
-            vtag_expr = sa.case((cond, sa.literal(arm_name)), else_=sa.null())
-            vtag_expr.type = SQLType.as_nullable(String())
-            proj_cols.append(vtag_expr.label(vtag_label))
+            proj_cols.append(self.value_tag_expr.expr(src.c).label(vtag_label))
 
         s_label = _unique_label("__dc_pair_s", used)
         bound_score = _bind_to_subquery(self.score_expr, src)
@@ -348,7 +345,9 @@ class SQLPairBy(Step):
             (low_name, (2 * rn_w) > (n_w + 1)),
         )
         side_cols = (
-            [(vtag_label, f"{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}")] if vtag_label else []
+            [(vtag_label, self.value_tag_expr.col_suffix)]
+            if vtag_label and self.value_tag_expr
+            else []
         ) + [(v_label, suf) for v_label, _, suf in val_specs]
 
         by_w = [win.c[c] for c in self.by_cols]

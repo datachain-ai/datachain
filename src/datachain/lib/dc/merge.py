@@ -7,6 +7,7 @@ from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain.func import base
+from datachain.lib.schema.resolver import extract_col_ref
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.merge_validate import MergeValidation, flatten_keys
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
@@ -169,6 +170,8 @@ def _get_merge_error_str(col: MergeColType) -> str:
         return col
     if isinstance(col, Function):
         return f"{col.name}()"
+    if isinstance(col, Column):
+        return extract_col_ref(col)[0]
     if isinstance(col, sqlalchemy.Column):
         return col.name.replace(DEFAULT_DELIMITER, ".")
     if isinstance(col, ColumnExpr) and hasattr(col, "name"):
@@ -214,7 +217,9 @@ def _rebind_merge_keys(
     def rebind(element, **_kwargs):
         if isinstance(element, ColumnClause) and element.table is old_table:
             try:
-                return new_ds.c(element.name)
+                return new_ds.c(
+                    element if isinstance(element, Column) else element.name
+                )
             except ValueError:
                 if errors is not None:
                     errors.append(f"{_get_merge_error_str(element)} in right")

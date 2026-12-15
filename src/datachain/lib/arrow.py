@@ -44,8 +44,6 @@ from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.unflatten import ABSENT, unflatten_to_json_pos
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
-    TYPE_TAG_FIELD,
-    arm_for_tag,
     arm_selector,
     dict_to_data_model,
     union_layout,
@@ -53,6 +51,8 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.file import ArrowRow, File
 from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.graph import dotted_tag_col
+from datachain.lib.schema.resolver import resolve_node
 from datachain.lib.signal_schema import SignalSchema, SignalSchemaError
 from datachain.lib.udf import Generator
 from datachain.lib.utils import normalize_col_names, unique_name
@@ -70,9 +70,7 @@ if TYPE_CHECKING:
     from datachain.client import Client
     from datachain.lib.data_model import DataType, UnionLayout
     from datachain.lib.dc import DataChain
-
-    # A parent's tag column, its layout, and the arm holding the path read.
-    ParentTag = tuple[str, UnionLayout, Any]
+    from datachain.lib.schema.graph import ArmGuard, SchemaNode
 
 
 DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY = b"DataChain SignalSchema"
@@ -719,12 +717,11 @@ def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
         # a table changed since DataChain wrote it keeps the old metadata
         written = export_schema(signal_schema)
         present = {f.name for f in flat}
-        custom_types = _serialized_custom_types(schema)
         added = {
-            ".".join(info.path)
-            for info in signal_schema.added_file_columns()
-            if _writer_lacked_field(custom_types, info.owner, info.field)
-            and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
+            n.dotted
+            for n in _missing_added_file_columns(
+                signal_schema, schema, present, writer_lacked=True
+            )
         }
         expected = [
             (f.name, f.type)
@@ -1483,7 +1480,8 @@ class ArrowGenerator(Generator):
             for name, anno in self.output.values.items()
             if used is None
             or not used.isdisjoint(
-                c.lower() for c in SignalSchema({name: anno}).db_signals()
+                leaf.db_name.lower()
+                for leaf in self.output.graph.roots[name].iter_leaves()
             )
         }
         data = {k: v for k, v in kept.items() if k in self.output_schema.model_fields}
@@ -1839,7 +1837,7 @@ class ArrowGenerator(Generator):
         leaves its field out, so the field takes its default."""
         model, schema = self.output_schema, ds.schema
         paths = self.columns or list(model.model_fields)
-        parents: dict[str, ParentTag] = {}
+        parents: dict[str, ArmGuard] = {}
         signal_schema = _get_datachain_schema(schema)
         if self.columns is not None and signal_schema:
             parents = _parent_tags(signal_schema, schema.names, paths)
@@ -1848,29 +1846,23 @@ class ArrowGenerator(Generator):
             for info, path in zip(model.model_fields.values(), paths, strict=True)
             for column in iter_field_columns(info.annotation, (path,))
         ]
-        added_defaults: dict[str, tuple[Any, ParentTag | None]] = {}
+        added_defaults: dict[str, tuple[Any, ArmGuard | None]] = {}
         if signal_schema:
             present = set(schema.names)
             wanted_names = set(names)
-            custom_types = _serialized_custom_types(schema)
-            for info in signal_schema.added_file_columns():
-                col = ".".join(info.path)
-                if col in present or col not in wanted_names:
+            for node in _missing_added_file_columns(
+                signal_schema, schema, present, writer_lacked=True
+            ):
+                if node.dotted not in wanted_names:
                     continue
-                if not _writer_lacked_field(custom_types, info.owner, info.field):
-                    continue
-                parent_prefix = ".".join(info.path[:-1]) + "."
-                if not any(c.startswith(parent_prefix) for c in present):
-                    continue
-                parent_tag: ParentTag | None = None
-                if info.tagged_parent is not None:
-                    p_parts, layout, arm = info.tagged_parent
-                    parent_tag = (f"{'.'.join(p_parts)}.{TYPE_TAG_FIELD}", layout, arm)
-                added_defaults[col] = (File._ADDED_COLUMNS[info.field], parent_tag)
+                added_defaults[node.dotted] = (
+                    File._ADDED_COLUMNS[node.raw_name],
+                    node.innermost_guard,
+                )
         wanted = {
             *names,
-            *(tag for tag, _, _ in parents.values()),
-            *(tag[0] for _, tag in added_defaults.values() if tag is not None),
+            *(guard.tag_dotted for guard in parents.values()),
+            *(guard.tag_dotted for _, guard in added_defaults.values() if guard),
         }
         kw["columns"] = [c for c in schema.names if c in wanted]
         json_cols = json_columns(schema) or json_columns(self.input_schema)
@@ -1879,20 +1871,20 @@ class ArrowGenerator(Generator):
                 name: column_values(column, name in json_cols)
                 for name, column in zip(batch.schema.names, batch.columns, strict=True)
             }
-            for path, (tag, layout, arm) in parents.items():
+            for path, guard in parents.items():
                 # The parent's tag stands in for the path's own, set where it
                 # selects the arm holding the path.
-                values[f"{path}.{TYPE_TAG_FIELD}"] = [
-                    t if arm_for_tag(layout, t) is arm else None for t in values[tag]
+                values[dotted_tag_col(path)] = [
+                    t if guard.matches_tag(t) else None
+                    for t in values[guard.tag_dotted]
                 ]
-            for col, (default, parent_tag) in added_defaults.items():
-                if parent_tag is None:
+            for col, (default, col_guard) in added_defaults.items():
+                if col_guard is None:
                     values[col] = [default] * batch.num_rows
                 else:
-                    tag, layout, arm = parent_tag
                     values[col] = [
-                        default if arm_for_tag(layout, t) is arm else None
-                        for t in values[tag]
+                        default if col_guard.matches_tag(t) else None
+                        for t in values[col_guard.tag_dotted]
                     ]
             absent = [ABSENT] * batch.num_rows
             # An output with no fields still takes one object per row.
@@ -2243,8 +2235,9 @@ def _signal_paths(
         ]
     else:
         paths = list(columns)
+    graph = signal_schema.graph
     try:
-        signals = signal_schema.resolve(*paths).values
+        signals = {n.dotted: n for p in paths for n in (resolve_node(graph, p),)}
     except SignalSchemaError as e:
         available = list(signal_schema.values)
         raise ValueError(f"{e}. Available signals: {available}") from e
@@ -2252,8 +2245,8 @@ def _signal_paths(
     if len(signals) < len(paths):
         raise ValueError(f"Columns {list(paths)} name a column more than once")
     return {
-        path: anno | None if signal_schema.tagged_parent(path) else anno  # type: ignore[misc]
-        for path, anno in signals.items()
+        path: node.typ | None if node.enclosing_guard() is not None else node.typ  # type: ignore[misc]
+        for path, node in signals.items()
     }
 
 
@@ -2345,25 +2338,44 @@ def _unify_datachain_schemas(schemas: list[pa.Schema]) -> pa.Schema:
     )
 
 
+def _missing_added_file_columns(
+    signal_schema: SignalSchema,
+    schema: pa.Schema,
+    present: set[str],
+    *,
+    writer_lacked: bool,
+) -> "list[SchemaNode]":
+    custom_types = _serialized_custom_types(schema)
+    return [
+        node
+        for node in signal_schema.graph.added_file_nodes
+        if node.dotted not in present
+        and node.added_file_owner is not None
+        and _writer_lacked_field(custom_types, node.added_file_owner, node.raw_name)
+        is writer_lacked
+        and any(c.startswith(".".join(node.path[:-1]) + ".") for c in present)
+    ]
+
+
 def _parent_tags(
     signal_schema: SignalSchema, columns: Sequence[str], paths: Sequence[str]
-) -> dict[str, "ParentTag"]:
-    """Map each path of the file that only its parent's ``_type_tag`` tells is
-    present to that tag column, the parent's layout and the arm holding the path.
+) -> dict[str, "ArmGuard"]:
+    """Map each path of the file that only its parent's discriminator tells is
+    present to that enclosing guard.
 
     A column, or a model with its own tag, is null where its parent is absent.
     """
     names = set(columns)
-    parents = {}
+    parents: dict[str, ArmGuard] = {}
     for path in paths:
-        if path in names or f"{path}.{TYPE_TAG_FIELD}" in names:
+        if path in names or dotted_tag_col(path) in names:
             continue
         # A path the file lacks is left out of the row, so no tag decides it.
         if not any(c.startswith(f"{path}.") for c in names):
             continue
-        if (found := signal_schema.tagged_parent(path)) is not None:
-            parent, layout, arm = found
-            parents[path] = (f"{parent}.{TYPE_TAG_FIELD}", layout, arm)
+        node = signal_schema.graph.by_dotted.get(path)
+        if node is not None and (guard := node.enclosing_guard()) is not None:
+            parents[path] = guard
     return parents
 
 
@@ -2481,16 +2493,12 @@ def _arrow_type(sql_type: Any) -> pa.DataType:
 def export_schema(signal_schema: SignalSchema) -> pa.Schema:
     """The Arrow schema of the signals' exported columns."""
     fields = []
-    for path, anno, has_subtree, _ in signal_schema.get_flat_tree(
-        include_sentinels=True
-    ):
-        if has_subtree:
-            continue
+    for node in signal_schema.graph.all_leaves:
         try:
-            sql_type = python_to_sql(anno)
+            sql_type = python_to_sql(node.typ)
         except TypeError:
             sql_type = None
-        fields.append(pa.field(".".join(path), _arrow_type(sql_type)))
+        fields.append(pa.field(node.dotted, _arrow_type(sql_type)))
     return pa.schema(fields)
 
 
@@ -2613,11 +2621,11 @@ def _check_type_tags(file: File, schema: pa.Schema) -> None:
     optional models or unions, but the file has no ``_type_tag`` for them."""
     if not (signal_schema := _get_datachain_schema(schema)):
         return
-    names = set(schema.names)
-    for path, *_ in signal_schema.get_flat_tree(include_sentinels=True):
-        if path[-1] == TYPE_TAG_FIELD and (tag := ".".join(path)) not in names:
+    present = set(schema.names)
+    for node in signal_schema.graph.tag_leaves:
+        if node.dotted not in present:
             raise ValueError(
-                f"'{file.path}' has no {tag}, as it was written before union "
+                f"'{file.path}' has no {node.dotted}, as it was written before union "
                 "types. Export it again to read it."
             )
 
@@ -2627,14 +2635,11 @@ def _check_dropped_writer_fields(file: File, schema: pa.Schema) -> None:
     that is missing from the file's physical columns."""
     if (signal_schema := _get_datachain_schema(schema)) is None:
         return
-    present = set(schema.names)
-    custom_types = _serialized_custom_types(schema)
     dropped = [
-        col
-        for info in signal_schema.added_file_columns()
-        if (col := ".".join(info.path)) not in present
-        and not _writer_lacked_field(custom_types, info.owner, info.field)
-        and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
+        node.dotted
+        for node in _missing_added_file_columns(
+            signal_schema, schema, set(schema.names), writer_lacked=False
+        )
     ]
     if dropped:
         cols = ", ".join(dropped)

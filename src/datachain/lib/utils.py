@@ -32,7 +32,12 @@ class DataChainParamsError(DataChainError):
 
 class DataChainColumnError(DataChainParamsError):
     def __init__(self, col_name: str, msg: str):
+        self.col_name = col_name
+        self.msg = msg
         super().__init__(f"Error for column {col_name}: {msg}")
+
+    def __reduce__(self):
+        return (type(self), (self.col_name, self.msg))
 
 
 def assert_unique_export_columns(paths: "Sequence[Sequence[str]]", delimiter: str):

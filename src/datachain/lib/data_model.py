@@ -109,6 +109,32 @@ class DataModel(BaseModel):
             ModelStore.register(val)
 
 
+def fingerprint_field_entry(
+    finfo: Any,
+    children: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Build one field entry for ``compute_model_fingerprint``."""
+    required = finfo.is_required()
+    entry: dict[str, object] = {
+        "type": type_to_str(finfo.annotation, register_pydantic=False),
+        "required": bool(required),
+        "default": None if required else repr(finfo.default),
+    }
+    if children is not None:
+        entry["children"] = children
+    return entry
+
+
+def hash_model_fingerprint(model: type[BaseModel], tree: dict[str, object]) -> str:
+    """Hash a selection tree identically to ``compute_model_fingerprint``."""
+    payload = {
+        "model": ModelStore.get_name(model),
+        "selection": tree,
+    }
+    json_str = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(json_str.encode("utf-8")).hexdigest()
+
+
 def compute_model_fingerprint(
     model: type[BaseModel], selection: dict[str, "dict[str, object] | None"]
 ) -> str:
@@ -131,36 +157,25 @@ def compute_model_fingerprint(
 
             finfo = model_type.model_fields[field_name]
             field_type = finfo.annotation
-            required = finfo.is_required()
-            entry: dict[str, object] = {
-                "type": type_to_str(field_type, register_pydantic=False),
-                "required": bool(required),
-                "default": None if required else repr(finfo.default),
-            }
-
             inner_type, _ = unwrap_optional(field_type)
             child_model = ModelStore.to_pydantic(inner_type)
             layout = union_layout(field_type)
             atomic_union = layout is not None and layout.use_slots
+            children: dict[str, object] | None = None
             if sub_sel is not None and not atomic_union:
                 if child_model is None:
                     raise ValueError(
                         f"Field {field_name} in {model_type.__name__} is not a model"
                     )
-                entry["children"] = _fingerprint_tree(
+                children = _fingerprint_tree(
                     child_model,
                     sub_sel,  # type: ignore[arg-type]
                 )
-            tree[field_name] = entry
+            tree[field_name] = fingerprint_field_entry(finfo, children)
 
         return tree
 
-    payload = {
-        "model": ModelStore.get_name(model),
-        "selection": _fingerprint_tree(model, selection),
-    }
-    json_str = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(json_str.encode("utf-8")).hexdigest()
+    return hash_model_fingerprint(model, _fingerprint_tree(model, selection))
 
 
 def _origin_accepts(container: type, t: Any) -> bool:
@@ -254,6 +269,23 @@ def unwrap_optional(t: Any) -> tuple[Any, bool]:
             return non_none[0], True
         return Union[non_none], True  # type: ignore[return-value]  # noqa: UP007
     return t, False
+
+
+def as_optional(t: DataType, nullable: bool = True) -> DataType:
+    """Wrap ``t`` with ``| None`` when ``nullable`` is True."""
+    return (t | None) if nullable else t  # type: ignore[return-value]
+
+
+def widen_nullable(t: DataType) -> DataType:
+    """Widen scalars, models, and unions to ``| None``; leave containers untouched."""
+    inner, is_opt = unwrap_optional(t)
+    if is_opt or not (
+        is_nullable_scalar(inner)
+        or ModelStore.is_pydantic(inner)
+        or union_layout(t) is not None
+    ):
+        return t
+    return t | None  # type: ignore[return-value]
 
 
 # Scalars whose Optional form maps to a nullable column, so None round-trips as a

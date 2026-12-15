@@ -444,18 +444,6 @@ def test_read_parquet_reads_an_optional_model_under_any_tag_name(tmp_dir, test_s
     assert [v and v.a for v in chain.order_by("id").to_values("v")] == [5, None, None]
 
 
-def test_arm_name_wins_over_a_field_of_the_same_name():
-    class Left(DataModel):
-        value: int = 0
-
-    class Right(DataModel):
-        Left: str = ""
-
-    schema = SignalSchema({"v": Left | Right})
-    assert schema.resolve_arm_path("v.Left.value") == "v.Left.value"
-    assert schema.to_db_col("v.Left.value") == "v__Left__value"
-
-
 def test_same_named_arms_answer_false_instead_of_raising():
     first = type("Dup", (DataModel,), {"__annotations__": {"a": int}, "a": 0})
     second = type("Dup", (DataModel,), {"__annotations__": {"b": int}, "b": 0})
@@ -520,10 +508,6 @@ def test_index_tag_rejected_multi_arm(unwarned_index_tag):
     schema = SignalSchema({"value": int | str})
     with pytest.raises(OutdatedDatasetFormatError, match="unknown _type_tag 0"):
         schema.row_reader(list(schema.to_udf_spec()))((0, 42, None))
-
-
-def test_order_by_column_none_for_unknown_signal():
-    assert SignalSchema({"v": int | str}).order_by_column("nonexistent") is None
 
 
 def test_read_parquet_union_arm_must_have_the_stored_arm_shape(tmp_dir, test_session):

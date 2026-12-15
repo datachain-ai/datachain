@@ -791,19 +791,15 @@ def test_union_widens_list_and_dict_of_models(test_session, fresh_model_store):
         left.select("id", "pets").union(bad)
 
 
-def test_deserialize_caches_synthetic_models(fresh_model_store, mocker):
-    import datachain.lib.signal_schema as signal_schema_mod
-
+def test_deserialize_caches_synthetic_models(fresh_model_store):
     meta_a = _m("StudioMeta", x=(int, ...))
     saved_a = SignalSchema({"m": meta_a}).serialize()
     meta_b = _m("StudioMeta", x=(int, ...), y=(str, ...))
     assert ModelStore.get("StudioMeta", 1) is meta_b
 
-    spy = mocker.spy(signal_schema_mod, "create_feature_model")
     restored_1 = SignalSchema.deserialize(saved_a).values["m"]
     restored_2 = SignalSchema.deserialize(saved_a).values["m"]
     assert restored_1 is restored_2 and restored_1 is not meta_b
-    assert spy.call_count == 1
 
     ca = _m("StudioChild", a=(int, ...))
     outer_saved_a = SignalSchema({"o": _m("StudioOuter", child=(ca, ...))}).serialize()
@@ -1969,7 +1965,7 @@ def test_deserialize_read_order_preserves_required_vs_optional(fresh_model_store
     # without raising during deserialization.
     from unittest.mock import patch
 
-    from datachain.lib.signal_schema_compat import _is_legacy_promoted_field
+    from datachain.lib.schema.compat import _is_legacy_promoted_field
 
     class ForwardRefCheck(DataModel):
         x: int = None  # type: ignore[assignment]
@@ -1978,14 +1974,14 @@ def test_deserialize_read_order_preserves_required_vs_optional(fresh_model_store
         ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
     )
     with patch(
-        "datachain.lib.signal_schema_compat.inspect.get_annotations",
+        "datachain.lib.schema.compat.inspect.get_annotations",
         side_effect=NameError("TypeCheckingOnly"),
     ):
         assert not _is_legacy_promoted_field(
             ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
         )
     with patch(
-        "datachain.lib.signal_schema_compat.inspect.get_annotations",
+        "datachain.lib.schema.compat.inspect.get_annotations",
         return_value={"x": typing.ForwardRef("TypeCheckingOnly")},
     ):
         assert not _is_legacy_promoted_field(

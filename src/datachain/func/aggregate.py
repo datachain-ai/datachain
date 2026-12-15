@@ -37,13 +37,12 @@ from .func import (
     ColT,
     Func,
     _source_is_nullable,
+    _TagAwareFunc,
     infer_col_type,
 )
 from .window import _ORDER_MODIFIERS
 
 if TYPE_CHECKING:
-    from sqlalchemy import TableClause
-
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
 
@@ -51,28 +50,19 @@ if TYPE_CHECKING:
 AggColT = str | Column | ColumnExpr | Func
 
 
-class _CountFunc(Func):
-    """``count`` of a tagged union counts present rows (``_type_tag`` not NULL)."""
+class _CountFunc(_TagAwareFunc):
+    """``count`` of a tagged union counts present rows."""
 
     _nullable = False
     is_agg = True
 
-    def get_column(
+    def _tag_column(
         self,
-        signals_schema: "SignalSchema | None" = None,
-        label: str | None = None,
-        table: "TableClause | None" = None,
+        tag: Column,
+        label: str | None,
+        signals_schema: "SignalSchema",
     ) -> Column:
-        col = self._db_cols[0] if self._db_cols else None
-        if signals_schema is not None and isinstance(col, str):
-            tag_path = signals_schema.type_tag_column(col)
-            if tag_path is not None:
-                tag = Column(tag_path)
-                tag.table = table
-                return self._finalize_column(
-                    sa_func.count(tag), Integer, label, signals_schema
-                )
-        return super().get_column(signals_schema, label, table)
+        return self._finalize_column(sa_func.count(tag), Integer, label, signals_schema)
 
 
 def count(col: AggColT | None = None) -> Func:

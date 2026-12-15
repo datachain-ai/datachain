@@ -43,15 +43,16 @@ class _Sample(BaseModel):
     ],
 )
 def test_is_nullable_column_scalar(anno, expected):
-    assert SignalSchema({"x": anno}).is_nullable_column("x", anno) is expected
+    col_type = SignalSchema({"x": anno}).to_udf_spec()["x"]
+    assert bool(getattr(col_type, "dc_nullable", False)) is expected
 
 
 def test_is_nullable_column_float_leaf_under_optional_model():
     class M(DataModel):
         x: float = 0.0
 
-    schema = SignalSchema({"m": Optional[M]})
-    assert schema.is_nullable_column("m__x", float) is True
+    col_type = SignalSchema({"m": Optional[M]}).to_udf_spec()["m__x"]
+    assert bool(getattr(col_type, "dc_nullable", False)) is True
 
 
 @pytest.mark.parametrize(
@@ -159,6 +160,21 @@ def test_default_none_promotes_only_the_none_field():
     _, count_opt = unwrap_optional(M.model_fields["count"].annotation)
     _, name_opt = unwrap_optional(M.model_fields["name"].annotation)
     assert count_opt is True and name_opt is False
+
+
+def test_create_feature_model_does_not_promote_non_optional_fields():
+    from datachain.lib.schema.serde import create_feature_model
+
+    class _Addr(DataModel):
+        city: str = ""
+
+    model = create_feature_model("ProbeNonPromoted", {"id": int, "addr": _Addr})
+    for fname, expected in (("id", int), ("addr", _Addr)):
+        inner, is_opt = unwrap_optional(model.model_fields[fname].annotation)
+        assert inner is expected and is_opt is False
+    assert not any(
+        s.endswith("_type_tag") for s in SignalSchema({"probe": model}).user_signals()
+    )
 
 
 def test_is_null_field_name_allowed():
@@ -306,18 +322,6 @@ def test_compare_signals_ignores_optional_sentinel():
     added, removed = b.compare_signals(a)
     assert added == {"extra"}
     assert all(not s.endswith("_type_tag") for s in added | removed)
-
-
-def test_create_model_does_not_promote_non_optional_fields():
-    """Replayed schemas keep `default=None` fields non-Optional (no promotion, no
-    _type_tag added)."""
-    schema = SignalSchema({"id": int, "addr": _Addr, "name": str})
-    model = schema.create_model("Probe")
-    annotations = {f: fi.annotation for f, fi in model.model_fields.items()}
-    assert annotations == {"id": int, "addr": _Addr, "name": str}
-    # the rebuilt schema must not have gained an Optional[DataModel] sentinel.
-    leaves = SignalSchema({"probe": model}).user_signals()
-    assert not any(s.endswith("_type_tag") for s in leaves), leaves
 
 
 def test_infer_optional_datamodel_from_nones():

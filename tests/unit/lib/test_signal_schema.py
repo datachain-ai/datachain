@@ -25,6 +25,8 @@ from datachain.lib.convert.flatten import flatten
 from datachain.lib.data_model import is_mapping_annotation
 from datachain.lib.file import File, TextFile
 from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.serde import resolve_serialized_type
 from datachain.lib.signal_schema import (
     SetupError,
     SignalRemoveError,
@@ -715,7 +717,7 @@ def test_merge():
     schema = SignalSchema({"name": str, "age": float})
     another_schema = SignalSchema({"age": int, "address": str, "f": MyType1})
 
-    new = schema.merge(another_schema, "s2_")
+    new, _, _, _ = schema.plan_merge(another_schema, "s2_")
     assert isinstance(new, SignalSchema)
 
     signals = new.values
@@ -732,7 +734,7 @@ def test_merge_nested_key_without_collision():
     left = SignalSchema({"item.score": float})
     right = SignalSchema({"metadata.score": float})
 
-    merged = left.merge(right, "right_")
+    merged, _, _, _ = left.plan_merge(right, "right_")
 
     assert merged.values["item.score"] is float
     assert merged.values["metadata.score"] is float
@@ -753,7 +755,7 @@ def test_merge_applies_suffix_when_prefixed_name_exists():
         }
     )
 
-    merged = left.merge(right, "right_")
+    merged, _, _, _ = left.plan_merge(right, "right_")
 
     assert merged.values["item.score"] is float
     assert merged.values["right_item.score"] is float
@@ -774,7 +776,7 @@ def test_merge_rename_collides_with_existing_column():
         }
     )
 
-    merged = left.merge(right, "right_")
+    merged, _, _, _ = left.plan_merge(right, "right_")
 
     assert merged.values["item.score"] is float
     assert merged.values["right_item.score"] is str
@@ -840,9 +842,14 @@ def test_select_except_signals():
 
     signals = new.values
     assert len(signals) == 2
-    assert {"age", "f"} == signals.keys()
+    assert list(signals) == ["age", "f"]
     assert signals["age"] is float
     assert signals["f"] is MyType1
+
+    reordered = SignalSchema({"z": int, "m": str, "a": float}).select_except_signals(
+        "m"
+    )
+    assert list(reordered.values) == ["z", "a"]
 
 
 def test_select_except_signals_nested_exclusion_creates_partial_model():
@@ -1550,7 +1557,7 @@ def test_resolve_types():
     }
 
     for s, t in mapping.items():
-        assert SignalSchema._resolve_type(s, {}) == t
+        assert resolve_serialized_type(s, {}) == t
 
     # Test that unknown types are ignored, but raise a warning.
     mapping_warnings = {
@@ -1561,7 +1568,7 @@ def test_resolve_types():
     }
     for s, t in mapping_warnings.items():
         with pytest.warns(SignalSchemaWarning):
-            assert SignalSchema._resolve_type(s, {}) == t
+            assert resolve_serialized_type(s, {}) == t
 
 
 def test_resolve_types_errors():
@@ -1577,7 +1584,7 @@ def test_resolve_types_errors():
 
     for t, m in bogus_types_messages.items():
         with pytest.raises(ValueError, match=m):
-            SignalSchema._resolve_type(t, {})
+            resolve_serialized_type(t, {})
 
 
 def test_db_signals():
@@ -1759,11 +1766,13 @@ def test_setup_error():
         SignalResolvingError(None, "empty path"),
         SignalResolvingTypeError("order_by", 123),
         SignalRemoveError(["file", "size"], "cannot remove"),
+        DataChainColumnError("col", "invalid column"),
     ],
 )
 def test_signal_schema_errors_are_picklable(err):
     restored = pickle.loads(pickle.dumps(err))  # noqa: S301
     assert str(restored) == str(err)
+    assert restored.args == err.args
     assert type(restored) is type(err)
 
 
@@ -1776,30 +1785,6 @@ def test_signal_resolving_type_error_with_unpicklable_field():
     restored = pickle.loads(pickle.dumps(err))  # noqa: S301
     assert str(restored) == str(err)
     assert type(restored) is SignalResolvingTypeError
-
-
-@pytest.mark.parametrize(
-    "schema,hidden_fields",
-    [
-        ({"name": str, "value": int}, []),
-        (
-            {"file": File},
-            [
-                "file__source",
-                "file__version",
-                "file__etag",
-                "file__is_latest",
-                "file__last_modified",
-                "file__location",
-                "file__md5",
-                "file__is_deleted",
-            ],
-        ),
-    ],
-)
-def test_get_flatten_hidden_fields(schema, hidden_fields):
-    schema_serialized = SignalSchema(schema).serialize()
-    assert SignalSchema.get_flatten_hidden_fields(schema_serialized) == hidden_fields
 
 
 def test_slice():
@@ -2000,7 +1985,7 @@ def test_enrich_expr_types(expr_fn, expected_type):
     from datachain.lib.convert.sql_to_python import sql_to_python
 
     schema = SignalSchema({"a": int, "b": float})
-    result = schema.enrich_expr_types(expr_fn())
+    result = bind_expr(expr_fn(), schema.graph).sa_expr
     assert sql_to_python(result) is expected_type
 
 
@@ -2008,5 +1993,5 @@ def test_enrich_expr_types_unknown_column():
     from sqlalchemy.sql.sqltypes import NullType
 
     schema = SignalSchema({"a": int})
-    result = schema.enrich_expr_types(Column("nope"))
+    result = bind_expr(Column("nope"), schema.graph).sa_expr
     assert isinstance(result.type, NullType)
