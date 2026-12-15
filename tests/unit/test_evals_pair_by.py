@@ -14,8 +14,8 @@ from datachain.checks import Check
 from datachain.evals import Score, pair_by
 from datachain.func.func import Func
 from datachain.lib.signal_schema import SignalResolvingError
-from datachain.lib.utils import DataChainParamsError
-from datachain.query.pair_by import _int_margin_sql
+from datachain.lib.utils import DataChainColumnError, DataChainParamsError
+from datachain.query.pair_by import _int_margin_sql, _is_integer_score_type
 from datachain.sql import types as sql_types
 from datachain.sql.sqlite.base import sqlite_dialect
 from tests.utils import is_sha256_hex
@@ -105,9 +105,17 @@ def _by_g(chain: dc.DataChain, col: str = "g") -> dict[Any, list[tuple]]:
 
 
 def test_pair_by_exports_and_api_surface(test_session):
+    from datachain.evals.pairing import pair_by as pairing_pair_by
+
     assert not hasattr(dc.DataChain, "pair_by")
     assert "pair_by" in dc.evals.__all__
     assert dc.evals.pair_by is pair_by
+    assert dc.evals.pair_by is pairing_pair_by
+    assert callable(dc.evals.pair_by)
+    ch = _read(test_session, g=["g", "g"], r=[2.0, 1.0], a=["w", "l"])
+    assert dc.evals.pair_by(ch, "g", score="r", value="a").to_list("high", "low") == [
+        ("w", "l")
+    ]
     with pytest.raises(TypeError, match="expects a DataChain"):
         dc.evals.pair_by("not_a_chain", "g", score="r", value="a")  # type: ignore[arg-type]
 
@@ -412,10 +420,15 @@ def test_pair_by_score_expressions_and_int_scores(test_session):
         (func.case((C("ir") > 2, C("flt")), else_=0), 2.5),
         (sa.case((C("ir") > 2, C("ir")), else_=C("flt")) + 1, 0.5),
         (as_bool, 0.5),
-        (func.least("ir", 2.5), 1.5),
+        (func.least(func.cast("ir", float), 2.5), 1.5),
         (func.string.length("a") * 0.1, 0.2),
     ):
         assert _p(expr, min_margin=mm).to_list("high", "low") == [("hello", "hi")]
+    # ClickHouse forbids mixed Int/Float least(); check type always, run on SQLite.
+    least_mixed = _p(func.least("ir", 2.5), min_margin=1.5)
+    assert not _is_integer_score_type(least_mixed._query.steps[-1].score_expr.type)
+    if test_session.catalog.warehouse.db.dialect.name == "sqlite":
+        assert least_mixed.to_list("high", "low") == [("hello", "hi")]
     dec = sa.case((C("ir") > 2, C("ir")), else_=sa.literal(Decimal("0.5")))
     dec_p = _p(dec)
     assert dec_p.schema["high_score"] is float
@@ -436,6 +449,65 @@ def test_pair_by_score_expressions_and_int_scores(test_session):
     ):
         case_sql = _sql(case_p, ch_d).rsplit("CASE ", 1)[1].split(" END", 1)[0]
         assert case_sql.count(f"AS {fsql}") == expected_casts
+
+    # Func(int) * float must be classified as float so min_margin in (0, 1] applies.
+    for frac_expr, keep_mm, drop_mm in (
+        (func.string.length("a") * 0.1, 0.2, 0.4),
+        (0.1 * func.string.length("a"), 0.2, 0.4),
+        ((func.string.length("a") * 0.1) + 1, 0.2, 0.4),
+        (C("ir") + func.string.length("a") * 0.1, 2.2, 2.4),
+        (func.case((C("ir") > 2, func.string.length("a") * 0.1), else_=0), 0.4, 0.6),
+    ):
+        kept = _p(frac_expr, min_margin=keep_mm)
+        assert kept.to_list("high", "low") == [("hello", "hi")]
+        assert not _is_integer_score_type(kept._query.steps[-1].score_expr.type)
+        assert _p(frac_expr, min_margin=drop_mm).to_list() == []
+    lit_sql = str(
+        _p(func.string.length("a") * 0.1)
+        ._query.apply_steps()
+        .select()
+        .compile(dialect=sqlite_dialect, compile_kwargs={"literal_binds": True})
+    )
+    assert "0.1" in lit_sql
+
+    # Pure int Func / int Cast / float-condition int CASE stay integer.
+    for int_expr in (
+        func.string.length("a") * 2,
+        func.cast(func.string.length("a") * 0.1, int),
+        sa.case((C("flt") > 0.5, C("ir")), else_=0),
+    ):
+        assert _is_integer_score_type(_p(int_expr)._query.steps[-1].score_expr.type)
+
+    # Mixed numeric/non-numeric CASE expressions must be rejected, not silently flip.
+    for bad_case in (
+        sa.case((C("ir") > 2, 1.0), else_="0.5"),
+        func.case((C("ir") > 2, 1.0), else_=C("a")),
+        func.case((C("ir") > 2, 1.0), else_=C("a")) + 1,
+        sa.case((C("ir") > 2, 1), else_=True),
+    ):
+        with pytest.raises(ValueError, match="incompatible branch types"):
+            _p(bad_case)
+
+    # Nullable func.cast score end-to-end.
+    c_cast = _read(
+        test_session,
+        g=["g1"] * 3,
+        opt_s=[None, "1.5", "3.0"],
+        a=["missing", "lo", "hi"],
+        output={"g": str, "opt_s": str | None, "a": str},
+    )
+    p_cast = dc.evals.pair_by(
+        c_cast, "g", score=func.cast("opt_s", float), value="a", min_margin=0.5
+    )
+    assert p_cast.to_list("high", "low", "high_score", "low_score", "margin") == [
+        ("hi", "lo", 3.0, 1.5, 1.5)
+    ]
+    assert (
+        dc.evals.pair_by(
+            c_cast, "g", score=func.cast("opt_s", float), value="a", min_margin=2.0
+        ).to_list()
+        == []
+    )
 
 
 def test_pair_by_int_score_precision_and_overflow_safety(test_session):
@@ -458,6 +530,14 @@ def test_pair_by_int_score_precision_and_overflow_safety(test_session):
         _by_g(dc.evals.pair_by(cp, "g", score="ir", value="a", min_margin=1.5))
     ) == {"p3"}
     assert "isFinite" not in _sql(p0, _clickhouse_dialect())
+    # Int-returning Func with a float arg must stay integer and keep 2**53 precision.
+    c_fn = _read(
+        test_session, g=["p2", "p2"], ir=[lo, hi], arr=[[0.1], [0.2]], a=["lo", "hi"]
+    )
+    fn_score = func.ifelse(C("ir") >= 0, C("ir"), func.array.contains("arr", 0.2))
+    p_fn = dc.evals.pair_by(c_fn, "g", score=fn_score, value="a")
+    assert _is_integer_score_type(p_fn._query.steps[-1].score_expr.type)
+    assert p_fn.to_list("high", "low", "margin") == [("hi", "lo", 1.0)]
     ce = _read(
         test_session,
         g=["ext", "ext"],
@@ -512,19 +592,37 @@ def test_pair_by_union_by_and_value_schemas(test_session):
     assert uv.schema["high"] == (_UnionInner | _UnionOther) and uv.to_list(
         "high", "low"
     ) == [(ui, u2)]
+    u_list_ch = _read(
+        test_session,
+        r=[2.0, 1.0],
+        a=["a", "b"],
+        u=[ui, _ListFieldKey(tags=["t"], tag="x")],
+        output={"r": float, "a": str, "u": _UnionInner | _ListFieldKey},
+    )
     with pytest.raises(ValueError, match="non-scalar collection"):
-        dc.evals.pair_by(
-            _read(
-                test_session,
-                r=[2.0, 1.0],
-                a=["a", "b"],
-                u=[ui, _ListFieldKey(tags=["t"], tag="x")],
-                output={"r": float, "a": str, "u": _UnionInner | _ListFieldKey},
-            ),
-            "u.x",
-            score="r",
-            value="a",
-        )
+        dc.evals.pair_by(u_list_ch, "u", score="r", value="a")
+    with pytest.raises(DataChainColumnError, match="union field"):
+        dc.evals.pair_by(u_list_ch, "u.x", score="r", value="a")
+
+    # Reject multi-arm union leaf paths in `by=` even when all arms are scalar.
+    u_by = _read(
+        test_session,
+        g=[_RunMeta(task_id="t1", rev="r1"), _RunMeta(task_id="t1", rev="r2")],
+        r=[2.0, 1.0],
+        a=["hi", "lo"],
+        output={"g": _RunMeta | _UnionOther, "r": float, "a": str},
+    )
+    for leaf in ("g.task_id", "g._RunMeta.task_id"):
+        with pytest.raises(DataChainColumnError, match=r"union field.*\.mutate"):
+            dc.evals.pair_by(u_by, leaf, score="r", value="a")
+    with pytest.raises(DataChainColumnError, match="union field") as exc_info:
+        dc.evals.pair_by(u_by, "g._RunMeta", score="r", value="a")
+    assert ".mutate(" not in str(exc_info.value)
+    # Whole-union grouping works when all arms are scalar, and projecting a leaf works.
+    assert dc.evals.pair_by(u_by, "g", score="r", value="a").to_list() == []
+    assert dc.evals.pair_by(
+        u_by.mutate(key=C("g.task_id")), "key", score="r", value="a"
+    ).to_list("key", "high", "low") == [("t1", "hi", "lo")]
 
 
 def test_pair_by_empty_chain_and_hash_stability(test_session):
@@ -712,7 +810,9 @@ def test_pair_by_allows_scalar_pass_k_and_rejects_aggregate_children(
     def _pass_fn(n_arg: Any, c_arg: Any, k_val: int) -> Func:
         return Func(
             fn_name,
-            inner=lambda n, c, kv: sa.cast(c, sa.Float) / (n + 0 * kv),
+            inner=lambda n, c, kv: (
+                sa.cast(c, sql_types.Float()) / sa.cast(n + 0 * kv, sql_types.Float())
+            ),
             cols=[n_arg, c_arg],
             args=[k_val],
             result_type=float,

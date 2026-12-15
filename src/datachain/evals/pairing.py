@@ -234,6 +234,75 @@ def _cast_case_branch_to_float(branch: Any, float_type: Any) -> Any:
     return branch
 
 
+_FLOAT_SQL_TYPES = (sql_types.Float, sa.Float, sa.Numeric, sa.DECIMAL)
+_ARITH_OPS = (sa_ops.add, sa_ops.sub, sa_ops.mul, sa_ops.truediv, sa_ops.mod)
+_OPERAND_TYPED_FUNCS = {"least", "greatest", "coalesce", "ifnull", "abs"}
+
+
+def _has_float_operand(node: Any) -> bool:
+    if isinstance(getattr(node, "type", None), _FLOAT_SQL_TYPES) or (
+        isinstance(node, BindParameter) and isinstance(node.value, (float, Decimal))
+    ):
+        return True
+    if isinstance(node, (sa_el.Cast, sa_el.TypeCoerce)):
+        return False
+    children: Sequence[Any]
+    if isinstance(node, (sa_el.Label, sa_el.Grouping)) or (
+        isinstance(node, sa_el.UnaryExpression) and node.operator is sa_ops.neg
+    ):
+        children = (node.element,)
+    elif isinstance(node, sa_el.BinaryExpression) and node.operator in _ARITH_OPS:
+        children = (node.left, node.right)
+    elif (
+        isinstance(node, FunctionElement)
+        and (getattr(node, "name", None) or "").lower() in _OPERAND_TYPED_FUNCS
+    ):
+        children = tuple(node.clauses)
+    elif isinstance(node, sa_el.Case):
+        children = [val for _, val in node.whens] + (
+            [node.else_] if node.else_ is not None else []
+        )
+    else:
+        return False
+    return any(_has_float_operand(c) for c in children)
+
+
+def _promote_fractional_type(
+    node: sa_el.ColumnElement, *, nullable: bool
+) -> sa_el.ColumnElement:
+    for el in iterate(node):
+        if (
+            isinstance(el, BindParameter)
+            and isinstance(el.value, (float, Decimal))
+            and isinstance(el.type, (sql_types.Int, sa.Integer))
+        ):
+            el.type = sql_types.Float()
+    if isinstance(node, sa_el.Label):
+        elem = _promote_fractional_type(node.element, nullable=nullable)
+        return elem.label(node.name) if elem.type is not node.type else node
+    if isinstance(node.type, (sql_types.Int, sa.Integer)) and _has_float_operand(node):
+        node.type = (
+            SQLType.as_nullable(sql_types.Float) if nullable else sql_types.Float()
+        )
+    return node
+
+
+def _resolve_func_col(
+    signals_schema: SignalSchema, fn: Function
+) -> sa_el.ColumnElement:
+    col: sa_el.ColumnElement = fn.get_column(signals_schema)
+    if isinstance(col, sa_el.Label):
+        col = col.element
+    if any(isinstance(el, sa_el.Case) for el in iterate(col)):
+        col = _enrich_pair_expr(signals_schema, col)
+    is_null = (
+        fn.is_nullable_result(signals_schema)
+        if isinstance(fn, Func)
+        else _is_nullable_branch(col)
+    )
+    return _promote_fractional_type(col, nullable=is_null)
+
+
 def _rebuild_pair_case(node: sa_el.Case, enrich: Callable[[Any], Any]) -> sa_el.Case:
     whens = [(enrich(cond), enrich(val)) for cond, val in node.whens]
     else_ = enrich(node.else_) if node.else_ is not None else None
@@ -247,6 +316,13 @@ def _rebuild_pair_case(node: sa_el.Case, enrich: Callable[[Any], Any]) -> sa_el.
             py_types.add(branch.type.python_type)
         except NotImplementedError:
             py_types.add(object)
+    if len(py_types) > 1 and not (py_types <= {int, float, Decimal}):
+        type_names = ", ".join(
+            sorted(getattr(t, "__name__", repr(t)) for t in py_types)
+        )
+        raise ValueError(
+            f"pair_by() CASE expression mixes incompatible branch types: {type_names}"
+        )
     if py_types <= {int, float, Decimal} and (
         Decimal in py_types or py_types == {int, float}
     ):
@@ -278,14 +354,16 @@ def _enrich_pair_expr(
         or (isinstance(el, BindParameter) and isinstance(el.value, Function))
         for el in iterate(node)
     ):
-        return signals_schema.enrich_expr_types(node)
+        enriched = signals_schema.enrich_expr_types(node)
+        return _promote_fractional_type(
+            enriched, nullable=_is_nullable_branch(enriched)
+        )
 
     def _enrich(n: Any) -> Any:
         return _enrich_pair_expr(signals_schema, n)
 
     if isinstance(node, BindParameter) and isinstance(node.value, Function):
-        col = node.value.get_column(signals_schema)
-        out: Any = col.element if isinstance(col, sa_el.Label) else col
+        out: Any = _resolve_func_col(signals_schema, node.value)
     elif isinstance(node, sa_el.Case):
         out = _rebuild_pair_case(node, _enrich)
     elif isinstance(node, sa_el.AsBoolean):
@@ -323,7 +401,7 @@ def _enrich_pair_expr(
             return None
 
         out = signals_schema.enrich_expr_types(replacement_traverse(node, {}, _replace))
-    return out
+    return _promote_fractional_type(out, nullable=_is_nullable_branch(out))
 
 
 def _resolve_pair_expr(
@@ -383,29 +461,8 @@ def _resolve_pair_score(
         )
     elif isinstance(score, Func):
         _validate_pair_scalar_node(score, "score")
-        py_type = score.get_result_type(signals_schema)
-        col = score.get_column(signals_schema)
-        if isinstance(col, sa_el.Label):
-            col = col.element
-        if isinstance(col, sa_el.Case):
-            col = _rebuild_pair_case(col, lambda n: n)
-            py_type = sql_to_python(col)
-        elif (
-            isinstance(col, FunctionElement)
-            and unwrap_optional(py_type)[0] is int
-            and any(
-                isinstance(
-                    getattr(c, "type", None),
-                    (sql_types.Float, sa.Float, sa.Numeric, sa.DECIMAL),
-                )
-                for c in col.clauses
-            )
-        ):
-            is_null = score.is_nullable_result(signals_schema, py_type)
-            col.type = (
-                SQLType.as_nullable(sql_types.Float) if is_null else sql_types.Float()
-            )
-            py_type = float | None if is_null else float  # type: ignore[assignment]
+        col = _resolve_func_col(signals_schema, score)
+        py_type = sql_to_python(col)
         is_bare = isinstance(col, sa_el.ColumnClause) and col.table is None
         nullable = (not is_bare) or score.is_nullable_result(signals_schema, py_type)
     elif isinstance(score, sa_el.ColumnElement):
@@ -507,8 +564,24 @@ def _resolve_pair_by_and_value(
         if not raw_col.strip():
             raise ValueError("by entries must be non-empty column names")
         signals_schema.get_column_type(raw_col, with_subtree=True)
-        # A multi-arm union is atomic in to_partial(), so normalize & validate its root.
-        col = signals_schema.multiarm_union_root(raw_col) or raw_col
+        raw_db_col = signals_schema.to_db_col(raw_col)
+        union_root = signals_schema.multiarm_union_root(raw_col)
+        if (
+            union_root is not None
+            and signals_schema.to_db_col(union_root) != raw_db_col
+        ):
+            hint = (
+                f"Project it first with .mutate(key=C('{raw_col}')) and pass "
+                f"by='key', or pass by='{union_root}' to group by the whole union."
+                if signals_schema.db_signals(name=raw_col) == [raw_db_col]
+                else f"Pass by='{union_root}' to group by the whole union."
+            )
+            raise DataChainColumnError(
+                raw_col,
+                f"pair_by() cannot group by union field '{raw_col}' directly "
+                f"(union '{union_root}' is atomic). {hint}",
+            )
+        col = union_root or raw_col
         if col in seen_names:
             raise ValueError(f"Duplicate column {col!r} in 'by'")
         seen_names.add(col)
@@ -701,30 +774,32 @@ def pair_by(
 ) -> D:
     """Build preference pairs within each group from high- and low-scoring rows.
 
-    Ranks non-``None``, finite ``score`` rows per ``by`` group and pairs top rows
+    Ranks non-`None`, finite `score` rows per `by` group and pairs top rows
     with bottom rows symmetrically (1st with Nth, 2nd with (N-1)th, ...),
-    dropping ties or pairs below ``min_margin``. Returns columns ``*by``,
-    ``high``, ``low``, ``high_score``, ``low_score``, ``margin``, and
-    (when ``index`` is set) the index column — or the custom names given by
-    ``names`` and ``index``.
+    dropping ties or pairs below `min_margin`. Returns columns `*by`,
+    `high`, `low`, `high_score`, `low_score`, `margin`, and
+    (when `index` is set) the index column — or the custom names given by
+    `names` and `index`.
 
     Parameters:
-        chain: Input ``DataChain`` containing grouped candidate rows to pair.
-        by: Column(s) defining groups to pair within (``None`` keys are
+        chain: Input `DataChain` containing grouped candidate rows to pair.
+        by: Column(s) defining groups to pair within (`None` keys are
             kept as valid groups).
         score: Numeric score column or expression used to rank descending
-            (for a ``Score`` column such as ``grade``, pass ``"grade.value"``).
-        value: Column copied into the paired output columns from ``names``.
-        k: Max disjoint pairs per group, or ``None`` for all ``N // 2``.
-        min_margin: Minimum positive ``high_score - low_score`` kept.
+            (for a `Score` column such as `grade`, pass `"grade.value"`).
+        value: Column copied into the paired output columns from `names`.
+        k: Max disjoint pairs per group, or `None` for all `N // 2`.
+        min_margin: Minimum positive `high_score - low_score` kept.
         tie_break: Optional column(s) or expression(s) ordered ascending
-            (with ``None`` values sorted last) to break score ties.
-        names: Two-tuple ``(high_name, low_name)`` naming the paired value
-            columns and their ``<name>_score`` columns. Defaults to
-            ``("high", "low")``.
+            (`None` last) to break score ties—smaller values win `high`, larger
+            values fall toward `low`. Pass `C("col").desc()` to reverse
+            (differs from `func.arg_max`'s descending default).
+        names: Two-tuple `(high_name, low_name)` naming the paired value
+            columns and their `<name>_score` columns. Defaults to
+            `("high", "low")`.
         index: Optional column name for the zero-based within-group pair
-            index (for example ``"pair_idx"``), or ``None`` to omit it.
-            Defaults to ``None``.
+            index (for example `"pair_idx"`), or `None` to omit it.
+            Defaults to `None`.
 
     Example:
         ```py
