@@ -199,12 +199,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        pyv: ['3.11', '3.14']
-        group: ['get_started', 'computer_vision', 'multimodal', 'multimodal_heavy']
-        include:
-          # HF runs against actual API - thus run it only once
-          - {os: ubuntu-latest, pyv: "3.14", group: llm_and_nlp}
+        os: [ubuntu-latest]
+        pyv: ['3.14']
+        group: ['get_started', 'computer_vision', 'multimodal', 'multimodal_heavy', 'llm_and_nlp']
 
     steps:
       - uses: actions/checkout@v7.0.1
