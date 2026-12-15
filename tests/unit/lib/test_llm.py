@@ -13,6 +13,7 @@ from datachain.lib.file import (
     ImageFile,
     TextFile,
     VideoFile,
+    VideoFragment,
     VideoFrame,
 )
 from datachain.lib.settings import Settings
@@ -23,6 +24,7 @@ from datachain.llm.content import (
     Image,
     Text,
     build_messages,
+    build_multi_messages,
     resolve,
     to_text,
 )
@@ -341,8 +343,11 @@ def test_audio_and_video_files_require_decoding():
         AudioFile(path="a.mp3", source="s3://x"),
         VideoFile(path="v.mp4", source="s3://x"),
     ):
-        with pytest.raises(engine.LLMError, match="decode it"):
+        with pytest.raises(LLMConfigError, match="decode it"):
             resolve(f)
+        for media_type in ("text", "image", "document"):
+            with pytest.raises(LLMConfigError, match="decode it"):
+                resolve(f, type_=media_type)  # type: ignore[arg-type]
 
 
 def test_binary_file_as_text_errors():
@@ -418,13 +423,36 @@ def test_type_document_on_non_pdf_errors():
 
 
 def test_type_image_on_unsupported_value_type():
-    with pytest.raises(engine.LLMError, match="cannot send int as an image"):
-        resolve(123, type_="image")
+    for bad in (
+        123,
+        TextFile(path="a.txt", source="s3://x"),
+        VideoFragment(
+            video=VideoFile(path="v.mp4", source="s3://x"), start=0.0, end=1.0
+        ),
+    ):
+        with pytest.raises(LLMConfigError, match="as an image"):
+            resolve(bad, type_="image")
 
 
 def test_type_document_on_unsupported_value_type():
-    with pytest.raises(engine.LLMError, match="cannot send str as a document"):
-        resolve("just text", type_="document")
+    for bad in (
+        "just text",
+        TextFile(path="a.txt", source="s3://x"),
+        ImageFile(path="a.png", source="s3://x"),
+        VideoFrame(
+            video=VideoFile(path="v.mp4", source="s3://x"), frame=0, timestamp=0.0
+        ),
+        VideoFragment(
+            video=VideoFile(path="v.mp4", source="s3://x"), start=0.0, end=1.0
+        ),
+    ):
+        with pytest.raises(LLMConfigError, match="as a document"):
+            resolve(bad, type_="document")
+
+
+def test_type_text_on_image_file_is_config_error():
+    with pytest.raises(LLMConfigError, match="as text"):
+        resolve(ImageFile(path="a.png", source="s3://x"), type_="text")
 
 
 def test_build_messages_rejects_empty_input():
@@ -466,10 +494,10 @@ def test_to_text_reads_text_file():
 
 
 def test_to_text_on_image_file_errors():
-    err = UnicodeDecodeError("utf-8", b"\x89", 0, 1, "bad")
-    with mock.patch.object(File, "read_text", side_effect=err):
-        with pytest.raises(engine.LLMError):
+    with mock.patch.object(File, "read_text") as read_text:
+        with pytest.raises(LLMConfigError, match="as text"):
             to_text(ImageFile(path="a.png", source="s3://x"))
+    read_text.assert_not_called()
 
 
 def test_document_passed_to_model(fake_llm):
@@ -854,3 +882,560 @@ def test_content_raises_on_no_message():
 
 def test_finish_reason_empty_on_no_choices():
     assert engine._finish_reason(types.SimpleNamespace(choices=[])) == ""
+
+
+def test_multi_col_sequence_and_mapping_build_labeled_messages(fake_llm):
+    spec = llm.complete(["q", "a"], "grade")
+    assert spec.input_columns() == ["q", "a"]
+    bind(spec, llm="m")("2+2", "4")
+    assert fake_llm.calls[-1]["messages"] == [
+        {"role": "user", "content": "grade\n\n[q]\n2+2\n\n[a]\n4"}
+    ]
+
+    png = b"\x89PNG\r\n\x1a\n"
+    img = ImageFile(path="a.png", source="s3://x")
+    with mock.patch.object(ImageFile, "read_bytes", return_value=png):
+        msgs = build_multi_messages(
+            "inspect",
+            [("frame", img), ("notes", "ok"), ("empty", ""), ("missing", None)],
+            context="meta",
+        )
+    content = msgs[0]["content"]
+    assert content[0] == {"type": "text", "text": "inspect"}
+    assert content[1] == {"type": "text", "text": "[frame]"}
+    assert content[2]["type"] == "image_url"
+    assert content[3] == {"type": "text", "text": "[notes]\nok"}
+    assert content[4] == {"type": "text", "text": "[empty]\n"}
+    assert content[5] == {"type": "text", "text": "Context:\nmeta"}
+    assert len(content) == 6
+
+    with pytest.raises(engine.LLMError, match="empty message"):
+        build_multi_messages(None, [("a", ""), ("b", None)])
+    with pytest.raises(engine.LLMError, match="empty message"):
+        build_multi_messages(None, [("a", "   "), ("b", None)])
+
+
+def test_multi_col_mapping_with_context_and_pickling(fake_llm):
+    spec = llm.classify(
+        {"question": "q", "answer": "a"}, into=["ok", "bad"], context="rubric"
+    )
+    assert spec.input_columns() == ["q", "a", "rubric"]
+    f = bind(spec, llm="m")
+    restored = cloudpickle.loads(cloudpickle.dumps(f))
+    assert restored("2+2", "4", "exact match") == "ok"
+    content = fake_llm.calls[-1]["messages"][0]["content"]
+    assert "[question]\n2+2" in content
+    assert "[answer]\n4" in content
+    assert "Context:\nexact match" in content
+
+
+def test_multi_col_partial_none_and_all_none(fake_llm):
+    spec = llm.complete({"a": "col_a", "b": "col_b"}, "merge")
+    f = bind(spec, llm="m")
+    assert f("only a", None) == "hello"
+    assert fake_llm.calls[-1]["messages"][0]["content"] == "merge\n\n[a]\nonly a"
+
+    fake_llm.calls.clear()
+    assert f(None, None) is None
+    assert fake_llm.calls == []
+
+    spec_usage = llm.complete(["a", "b"], include_usage=True)
+    assert bind(spec_usage, llm="m")(None, None) == (None, Usage())
+
+    spec_gen = llm.complete(["a", "b"], schema=list[Chunk])
+    assert bind(spec_gen, target=GEN, llm="m")(None, None) == []
+
+
+@pytest.mark.parametrize(
+    ("fn", "kwargs", "match"),
+    [
+        (llm.complete, {"col": []}, "col sequence must not be empty"),
+        (llm.complete, {"col": {}}, "col mapping must not be empty"),
+        (llm.complete, {"col": b"ab"}, "col must be a column name"),
+        (llm.complete, {"col": ["a", ""]}, "non-empty column names"),
+        (llm.complete, {"col": {"": "a"}}, "non-empty string labels"),
+        (llm.complete, {"col": {"x": ""}}, "non-empty string labels"),
+        (llm.complete, {"col": ["a", "a"]}, "duplicate column names"),
+        (llm.complete, {"col": {"x": "a", "y": "a"}}, "duplicate column names"),
+        (llm.complete, {"col": ["a", "b"], "type": "image"}, "single column name"),
+        (llm.complete, {"col": ["a", "b"], "context": "b"}, "different columns"),
+        (llm.complete, {"col": ["a"], "context": ""}, "non-empty column name"),
+        (llm.complete, {"col": "a", "context": ""}, "non-empty column name"),
+        (llm.embed, {"col": ["a", "b"]}, "single column name"),
+    ],
+)
+def test_multi_col_validation(fn, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        fn(**kwargs)
+
+
+def test_multi_col_identity_order_labels_and_udf_hash():
+    from datachain.lib.signal_schema import SignalSchema
+    from datachain.lib.udf import Mapper
+    from datachain.lib.udf_signature import UdfSignature
+
+    cols = ["a", "b"]
+    mapping = {"x": "a", "y": "b"}
+    s_ab = llm.complete(cols, "p")
+    s_ba = llm.complete(["b", "a"], "p")
+    s_xy = llm.complete(mapping, "p")
+    s_zy = llm.complete({"z": "a", "y": "b"}, "p")
+
+    # Mutating caller containers after spec creation does not affect the spec.
+    cols.append("c")
+    mapping["w"] = "c"
+    assert s_ab.input_columns() == ["a", "b"]
+    assert s_xy.input_columns() == ["a", "b"]
+
+    ids = {s.identity("m") for s in (s_ab, s_ba, s_xy, s_zy)}
+    assert len(ids) == 4
+
+    def udf_hash(spec):
+        f = bind(spec, llm="m")
+        sign = UdfSignature.parse(
+            "", {"out": f}, None, spec.input_columns(), None, False
+        )
+        return Mapper._create(sign, SignalSchema({"a": str, "b": str})).hash()
+
+    assert len({udf_hash(s) for s in (s_ab, s_ba, s_xy, s_zy)}) == 4
+
+
+def test_multi_col_on_error_null(fake_llm):
+    fake_llm.fail_models = {"m"}
+    f = bind(llm.score({"a": "a", "b": "b"}, on_error="null"), llm="m")
+    assert f("hello", "world") is None
+
+
+def test_multi_col_equality_arity_and_bind_snapshot(fake_llm):
+    import threading
+
+    assert (
+        llm.complete(["a", "b"])
+        == llm.complete(("a", "b"))
+        == llm.complete({"a": "a", "b": "b"})
+    )
+
+    class OpaqueClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+        def __repr__(self) -> str:
+            return "OpaqueClient()"
+
+    client = OpaqueClient()
+    llm_params = {"extra_body": {"mode": "A"}}
+    spec = llm.complete(
+        ["a", "b"], "prompt A", temperature=0.1, extra_body={"k": [1]}, client=client
+    )
+    assert isinstance(spec.col, dict)
+    spec.col["c"] = "extra"  # mutating live col dict must not break arity/identity
+    f = bind(spec, llm="m", llm_params=llm_params)
+    spec.prompt = "prompt B"
+    spec.params["temperature"] = 0.9
+    spec.params["extra_body"]["k"].append(2)
+    llm_params["extra_body"]["mode"] = "B"
+
+    with pytest.raises(TypeError, match="expected 2 positional arguments"):
+        f("only_one")
+
+    assert f("x", "y") == "hello"
+    call = fake_llm.calls[-1]
+    assert call["messages"][0]["content"].startswith("prompt A")
+    assert call["temperature"] == 0.1
+    assert call["extra_body"] == {"k": [1]}
+    assert call["client"] is client
+
+    # Nested llm_params dict is also snapshotted at bind time.
+    llm_params2 = {"extra_body": {"mode": "A"}}
+    f2 = bind(llm.complete("a"), llm="m", llm_params=llm_params2)
+    llm_params2["extra_body"]["mode"] = "B"
+    assert f2("x") == "hello"
+    assert fake_llm.calls[-1]["extra_body"] == {"mode": "A"}
+
+
+def test_multi_col_binary_bytes_error_does_not_suggest_type():
+    with pytest.raises(engine.LLMError, match="decode it to text first") as exc:
+        build_multi_messages(None, [("raw", b"\xff\xfe")])
+    assert "type=" not in str(exc.value)
+
+
+def test_on_error_null_identity_includes_retries_and_fallback():
+    base_null = llm.complete("t", "p", on_error="null").identity("m")
+    assert llm.complete("t", "p", on_error="null", retries=3).identity("m") != base_null
+    assert (
+        llm.complete("t", "p", on_error="null", fallback="backup").identity("m")
+        != base_null
+    )
+    assert llm.complete("t", "p", on_error="null", fallback=["b1", "b2"]).identity(
+        "m"
+    ) != llm.complete("t", "p", on_error="null", fallback=["b2", "b1"]).identity("m")
+
+
+def test_all_none_row_skips_llm_params_callback(fake_llm):
+    calls = 0
+
+    def get_creds():
+        nonlocal calls
+        calls += 1
+        return {"api_key": "secret"}
+
+    assert bind(llm.complete("t"), llm="m", llm_params=get_creds)(None) is None
+    assert (
+        bind(llm.complete(["a", "b"]), llm="m", llm_params=get_creds)(None, None)
+        is None
+    )
+    assert calls == 0
+
+
+def test_video_file_error_points_to_video_fragment():
+    with pytest.raises(LLMConfigError, match="VideoFragment"):
+        resolve(VideoFile(path="v.mp4", source="s3://x"))
+
+
+def test_on_error_null_reraises_static_modality_mismatch(fake_llm):
+    f_video = bind(llm.complete("v", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="VideoFragment"):
+        f_video(VideoFile(path="v.mp4", source="s3://x"))
+
+    f_audio = bind(llm.complete("a", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="decode it"):
+        f_audio(AudioFile(path="a.mp3", source="s3://x"))
+
+    f_img_type = bind(llm.complete("n", type="image", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="as an image"):
+        f_img_type(123)
+
+    f_doc_type = bind(llm.complete("s", type="document", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="as a document"):
+        f_doc_type("not-a-file")
+    assert fake_llm.calls == []
+
+
+def test_embed_on_error_null_reraises_typed_media_files(fake_llm):
+    f_embed = bind(llm.embed("c", on_error="null"), llm="m")
+    with (
+        mock.patch.object(File, "read_text") as read_text,
+        mock.patch.object(File, "read_bytes") as read_bytes,
+    ):
+        with pytest.raises(LLMConfigError, match="as text"):
+            f_embed(ImageFile(path="a.png", source="s3://x"))
+        with pytest.raises(LLMConfigError, match="VideoFragment"):
+            f_embed(VideoFile(path="v.mp4", source="s3://x"))
+        with pytest.raises(LLMConfigError, match="decode it"):
+            f_embed(AudioFile(path="a.mp3", source="s3://x"))
+    read_text.assert_not_called()
+    read_bytes.assert_not_called()
+    assert fake_llm.embedding_calls == []
+
+
+@pytest.mark.parametrize("field", ["frames", "max_edge"])
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "8"])
+def test_frames_and_max_edge_validated(field, bad):
+    with pytest.raises(ValueError, match=f"{field} must be a positive int"):
+        llm.complete("c", **{field: bad})
+
+
+def test_on_error_validated():
+    with pytest.raises(ValueError, match="on_error must be"):
+        llm.complete("c", on_error="skip")  # type: ignore[arg-type]
+
+
+def test_default_video_and_error_options_keep_identity_stable():
+    expected = ("complete", "m", "p", None, None, "t", None, None, False, ())
+    assert llm.complete("t", "p").identity("m") == expected
+    assert llm.complete("t", "p", frames=8, max_edge=768).identity("m") == expected
+    assert llm.complete("t", "p", on_error="raise").identity("m") == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"frames": 4}, {"max_edge": 512}, {"on_error": "null"}]
+)
+def test_non_default_video_and_error_options_change_identity(kwargs):
+    base = llm.complete("t", "p").identity("m")
+    assert llm.complete("t", "p", **kwargs).identity("m") != base
+
+
+def test_on_error_null_handles_row_failures_and_continues(fake_llm, caplog):
+    fake_llm.fail_models = {"m"}
+    with caplog.at_level("WARNING", logger="datachain"):
+        assert (
+            bind(llm.complete("c", schema=Scene, on_error="null"), llm="m")("x") is None
+        )
+    assert "llm.complete failed for a row" in caplog.text
+    assert "RuntimeError: model m failed" in caplog.text
+    assert bind(llm.complete("c", include_usage=True, on_error="null"), llm="m")(
+        "x"
+    ) == (None, Usage())
+    assert (
+        bind(
+            llm.complete("c", schema=list[Chunk], on_error="null"), target=GEN, llm="m"
+        )("x")
+        == []
+    )
+    fake_llm.fail_models.clear()
+
+    f = bind(llm.classify("c", into=["a", "b"], on_error="null"), llm="m")
+    fake_llm.fatal_status = 500
+    assert f("x") is None
+    fake_llm.fatal_status = None
+    assert f("y") == "a"
+
+    fake_llm.invalid_json_attempts = 1
+    assert bind(llm.score("c", on_error="null"), llm="m")("x") is None
+
+    fake_llm.calls.clear()
+    assert bind(llm.complete("c", on_error="null"), llm="m")(b"\xff\xfe binary") is None
+    assert fake_llm.calls == []
+    assert bind(llm.embed("c", on_error="null"), llm="m")(b"\xff") is None
+    with mock.patch.object(
+        File,
+        "read_text",
+        side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+    ):
+        assert (
+            bind(llm.embed("c", on_error="null"), llm="m")(
+                File(path="blob.bin", source="s3://x")
+            )
+            is None
+        )
+    assert fake_llm.embedding_calls == []
+
+
+def test_on_error_raises_default_and_config_or_import_errors(fake_llm, monkeypatch):
+    fake_llm.fail_models = {"m"}
+    with pytest.raises(RuntimeError, match="model m failed"):
+        bind(llm.complete("c"), llm="m")("x")
+
+    with pytest.raises(LLMConfigError, match="no model configured"):
+        bind(llm.complete("c", on_error="null"))
+
+    def missing_litellm():
+        raise ImportError("No module named 'litellm'")
+
+    monkeypatch.setattr(engine, "_litellm", missing_litellm)
+    with pytest.raises(ImportError, match="litellm"):
+        bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422])
+def test_on_error_null_reraises_fatal_http_statuses(fake_llm, status):
+    fake_llm.fatal_status = status
+    for spec in (
+        llm.complete("c", on_error="null"),
+        llm.complete("c", schema=Scene, on_error="null"),
+        llm.classify("c", into=["a", "b"], on_error="null"),
+        llm.score("c", on_error="null"),
+        llm.embed("c", on_error="null"),
+    ):
+        with pytest.raises(RuntimeError, match=f"http {status}"):
+            bind(spec, llm="m")("x")
+
+    with pytest.raises(RuntimeError, match=f"http {status}"):
+        bind(
+            llm.complete("c", schema=list[Chunk], on_error="null"),
+            target=GEN,
+            llm="m",
+        )("x")
+
+
+def test_on_error_null_reraises_response_status_and_named_fatal_errors(
+    fake_llm, monkeypatch
+):
+    from datachain.lib.utils import DataChainParamsError
+
+    class _RespError(Exception):
+        def __init__(self, code: int) -> None:
+            super().__init__(f"resp {code}")
+            self.response = types.SimpleNamespace(status_code=code)
+
+    fake_llm.completion = lambda **_kw: (_ for _ in ()).throw(_RespError(401))
+    with pytest.raises(_RespError, match="resp 401"):
+        bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    for cls_name in (
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "NotFoundError",
+        "BadRequestError",
+        "InvalidRequestError",
+        "UnprocessableEntityError",
+        "BudgetExceededError",
+        "UnsupportedParamsError",
+        "LiteLLMUnknownProvider",
+        "ModelNotMappedError",
+    ):
+        exc_cls = type(cls_name, (Exception,), {})
+        fake_llm.completion = lambda *_a, _c=exc_cls, **_kw: (_ for _ in ()).throw(
+            _c("fatal")
+        )
+        with pytest.raises(exc_cls, match="fatal"):
+            bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    for exc in (
+        TypeError("bad kwarg type"),
+        ValueError("invalid temperature"),
+        LLMConfigError("bad config"),
+        DataChainParamsError("bad param"),
+    ):
+        fake_llm.completion = lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e)
+        with pytest.raises(type(exc)):
+            bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    # Invalid llm_params callback raises immediately even with on_error="null".
+    fn = bind(
+        llm.complete("c", on_error="null"), llm="m", llm_params=lambda: "not-dict"
+    )
+    with pytest.raises(TypeError, match="llm_params must resolve to a dict"):
+        fn("x")
+
+    # Missing input dependency (ImportError) during input prep still raises.
+    monkeypatch.setattr(
+        "datachain.llm.spec.build_messages",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ImportError("missing av")),
+    )
+    with pytest.raises(ImportError, match="missing av"):
+        bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+
+def test_on_error_null_swallows_transient_provider_and_row_errors(
+    fake_llm, monkeypatch
+):
+    from datachain import json as dc_json
+
+    for status in (408, 429, 500, 502, 503, 504):
+        fake_llm.fatal_status = status
+        assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+        assert bind(llm.embed("c", on_error="null"), llm="m")("x") is None
+    fake_llm.fatal_status = None
+
+    # RateLimitError subclassing ValueError (like SyncRequestOverDeploymentTpmError)
+    # and per-row BadRequest subclasses (ContextWindowExceededError) stay row errors.
+    rate_limit_val_cls = type("RateLimitError", (ValueError,), {})
+    sync_tpm_cls = type("SyncRequestOverDeploymentTpmError", (rate_limit_val_cls,), {})
+    for cls_name, code in (
+        ("RateLimitError", 429),
+        ("Timeout", 408),
+        ("APITimeoutError", 408),
+        ("APIConnectionError", 503),
+        ("InternalServerError", 500),
+        ("ServiceUnavailableError", 503),
+        ("BadGatewayError", 502),
+        ("ContextWindowExceededError", 400),
+        ("ContentPolicyViolationError", 400),
+        ("ImageFetchError", 400),
+    ):
+        exc_cls = type(cls_name, (Exception,), {"status_code": code})
+        fake_llm.completion = lambda *_a, _c=exc_cls, **_kw: (_ for _ in ()).throw(
+            _c("transient/row")
+        )
+        assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+    fake_llm.completion = lambda **_kw: (_ for _ in ()).throw(
+        sync_tpm_cls("tpm exceeded")
+    )
+    assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+    fake_llm.completion = lambda **_kw: (_ for _ in ()).throw(
+        dc_json.JSONDecodeError[1]("bad", "x", 0)
+    )
+    assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+    # Per-row storage 404/403 during input reading returns None under on_error="null".
+    class _StorageNotFoundError(Exception):
+        status_code = 404
+
+    monkeypatch.setattr(
+        "datachain.llm.spec.build_messages",
+        lambda *_a, **_kw: (_ for _ in ()).throw(_StorageNotFoundError("missing file")),
+    )
+    assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+
+def test_on_error_null_reraises_real_litellm_fatal_exceptions(fake_llm):
+    httpx = pytest.importorskip("httpx")
+    litellm = pytest.importorskip("litellm")
+    le = litellm.exceptions
+
+    for exc in (
+        le.AuthenticationError("bad key", llm_provider="openai", model="m"),
+        le.NotFoundError("unknown model", model="m", llm_provider="openai"),
+        le.BadRequestError("bad request", model="m", llm_provider="openai"),
+        le.UnprocessableEntityError(
+            "invalid param",
+            model="m",
+            llm_provider="openai",
+            response=httpx.Response(422, request=httpx.Request("POST", "http://x")),
+        ),
+        le.BudgetExceededError(10.0, 5.0, "budget exceeded"),
+        le.UnsupportedParamsError("bad param", llm_provider="openai", model="m"),
+        le.LiteLLMUnknownProvider(model="bogus/m"),
+    ):
+        fake_llm.completion = lambda *_a, _e=exc, **_kw: (_ for _ in ()).throw(_e)
+        with pytest.raises(type(exc)):
+            bind(llm.complete("c", on_error="null"), llm="m")("x")
+
+    for row_exc in (
+        le.RateLimitError("429", llm_provider="openai", model="m"),
+        le.ContextWindowExceededError("too long", model="m", llm_provider="openai"),
+        le.ContentPolicyViolationError("blocked", model="m", llm_provider="openai"),
+        le.Timeout("timed out", model="m", llm_provider="openai"),
+    ):
+        fake_llm.completion = lambda *_a, _e=row_exc, **_kw: (_ for _ in ()).throw(_e)
+        assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
+
+
+def test_usage_reports_response_model(fake_llm):
+    _, usage_empty = bind(llm.complete("c", include_usage=True), llm="m")("x")
+    assert usage_empty.model == ""
+    assert (
+        engine._usage(types.SimpleNamespace(model=mock.Mock(), usage=None)).model == ""
+    )
+
+    fake_llm.response_model = "backup/m-2026"
+    _, usage = bind(llm.complete("c", include_usage=True), llm="m")("x")
+    assert usage == Usage(input_tokens=11, output_tokens=7, model="backup/m-2026")
+    _, emb_usage = bind(llm.embed("c", include_usage=True), llm="m")("x")
+    assert emb_usage.model == "backup/m-2026"
+
+
+def test_include_usage_gen_reports_model_on_every_row(fake_llm):
+    fake_llm.response_model = "m-1"
+    fake_llm.structured_overrides["LLMListOutput"] = (
+        '{"items": [{"objects": [], "risk": 0.1}, {"objects": [], "risk": 0.2}]}'
+    )
+    spec = llm.complete("c", schema=list[Scene], include_usage=True)
+    (_, u0), (_, u1) = bind(spec, target=GEN, llm="m")("x")
+    assert (u0.input_tokens, u0.model) == (11, "m-1")
+    assert (u1.input_tokens, u1.output_tokens, u1.model) == (0, 0, "m-1")
+
+
+@pytest.mark.parametrize("v1_preregistered", [False, True])
+def test_usage_v1_preserves_old_v0_signal_schema_deserialization(
+    empty_model_store, v1_preregistered
+):
+    from datachain.lib.model_store import ModelStore
+    from datachain.lib.signal_schema import SignalSchema
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    old_v0_schema = SignalSchema({"tok": old_usage}).serialize()
+    assert old_v0_schema["tok"] == "Usage"
+
+    v1_schema = SignalSchema({"tok": Usage}).serialize()
+    assert v1_schema["tok"] == "Usage@v1"
+
+    ModelStore.store.clear()
+    if v1_preregistered:
+        ModelStore.register(Usage)
+
+    restored_v0 = SignalSchema.deserialize(old_v0_schema).values["tok"]
+    assert list(restored_v0.model_fields) == ["input_tokens", "output_tokens"]
+    assert ModelStore.get("Usage", 1, module="datachain.llm.types") is Usage
+
+    restored_v1 = SignalSchema.deserialize(v1_schema).values["tok"]
+    assert restored_v1 is Usage
+    assert list(restored_v1.model_fields) == ["input_tokens", "output_tokens", "model"]

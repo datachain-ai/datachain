@@ -27,19 +27,27 @@ from datachain.utils import internal
 _skip_optional_promotion: ContextVar[bool] = ContextVar(
     "_skip_optional_promotion", default=False
 )
+_skip_model_registration: ContextVar[bool] = ContextVar(
+    "_skip_model_registration", default=False
+)
 
 
 @contextmanager
-def skip_optional_promotion() -> Iterator[None]:
+def skip_optional_promotion(*, register: bool = True) -> Iterator[None]:
     """Disable ``default=None`` -> ``Optional`` promotion while building a model
     DataChain reconstructs from a stored schema (e.g. reading a dataset whose
     original model code isn't importable). Such fields already carry the exact
     annotation from the schema, so promoting them would corrupt the replayed type.
+
+    Pass ``register=False`` when the caller assigns version/module metadata after
+    ``create_model`` and calls ``ModelStore.register`` itself.
     """
     token = _skip_optional_promotion.set(True)
+    reg_token = _skip_model_registration.set(not register)
     try:
         yield
     finally:
+        _skip_model_registration.reset(reg_token)
         _skip_optional_promotion.reset(token)
 
 
@@ -88,7 +96,8 @@ class DataModel(BaseModel):
     def __pydantic_init_subclass__(cls):
         """It automatically registers every declared DataModel child class."""
         promote_default_none(cls)
-        ModelStore.register(cls)
+        if not _skip_model_registration.get():
+            ModelStore.register(cls)
 
     @staticmethod
     def register(models: DataType | Sequence[DataType]):

@@ -324,3 +324,208 @@ def test_missing_model_raises_at_build_time(test_session):
         dc.read_values(text=["a"], session=test_session).map(
             x=llm.complete("text", "y")
         )
+
+
+def test_usage_v1_reloads_from_builtin_models_without_preregistration(
+    fake_llm, test_session
+):
+    from datachain.lib.model_store import ModelStore
+
+    base(test_session).map(
+        llm.complete("text", schema=Scene, include_usage=True),
+        output=["res", "tok"],
+    ).save("llm_usage_reload")
+
+    saved_v1 = ModelStore.store.get("Usage", {}).pop(1, None)
+    try:
+        reloaded = dc.read_dataset("llm_usage_reload", session=test_session)
+        assert reloaded.schema["tok"] is Usage
+        toks = reloaded.to_values("tok")
+        assert all(type(t) is Usage for t in toks)
+
+        def get_in(tok: Usage) -> int:
+            return tok.input_tokens
+
+        assert reloaded.map(t=get_in).to_values("t") == [11] * 3
+        assert reloaded.sum("tok.input_tokens") == 33
+    finally:
+        if saved_v1 is not None:
+            ModelStore.store.setdefault("Usage", {})[1] = saved_v1
+
+
+def test_on_error_null_requires_nullable_explicit_output_and_handles_models(
+    fake_llm, test_session
+):
+    fake_llm.invalid_json_attempts = 10
+    chain = dc.read_values(text=["a", "b"], session=test_session).settings(llm="m")
+    with pytest.raises(DataChainParamsError, match="nullable output type"):
+        chain.map(
+            llm.complete("text", schema=Scene, include_usage=True, on_error="null"),
+            output={"res": Scene, "tok": Usage},
+        )
+    with pytest.raises(DataChainParamsError, match="nullable output type"):
+        chain.map(
+            res=llm.complete("text", schema=Scene, on_error="null"),
+            output=Scene,
+        )
+    with pytest.raises(DataChainParamsError, match="nullable output type"):
+        chain.map(
+            res=llm.complete("text", schema=Scene, include_usage=True, on_error="null"),
+            output={"res": Scene, "tok": Usage},
+        )
+
+    out_kw = chain.map(
+        res=llm.complete("text", schema=Scene, on_error="null"),
+        output=Scene | None,
+    )
+    assert out_kw.schema["res"] == (Scene | None)
+    assert out_kw.to_values("res") == [None, None]
+
+    out = chain.map(
+        llm.complete("text", schema=Scene, include_usage=True, on_error="null"),
+        output=["res", "tok"],
+    )
+    assert out.schema["res"] == (Scene | None)
+    assert out.to_list("res", "tok") == [(None, Usage()), (None, Usage())]
+
+
+def test_on_error_change_invalidates_checkpoint(
+    fake_llm, test_session_tmpfile, monkeypatch
+):
+    from tests.utils import reset_session_job_state
+
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
+    fake_llm.fail_models = {"m"}
+
+    src = dc.read_values(text=["a", "b"], session=test_session_tmpfile).save(
+        "llm_on_error_src"
+    )
+    chain = dc.read_dataset("llm_on_error_src", session=test_session_tmpfile).settings(
+        llm="m"
+    )
+    assert src.count() == 2
+
+    reset_session_job_state()
+    out_null = chain.map(res=llm.complete("text", on_error="null")).save(
+        "llm_on_error_out"
+    )
+    assert out_null.to_values("res") == [None, None]
+    calls_after_null = len(fake_llm.calls)
+    assert calls_after_null == 2
+
+    reset_session_job_state()
+    out_null_cached = chain.map(res=llm.complete("text", on_error="null")).save(
+        "llm_on_error_out"
+    )
+    assert out_null_cached.to_values("res") == [None, None]
+    assert len(fake_llm.calls) == calls_after_null
+
+    reset_session_job_state()
+    with pytest.raises(RuntimeError, match="model m failed"):
+        chain.map(res=llm.complete("text", on_error="raise")).save("llm_on_error_out")
+    assert len(fake_llm.calls) > calls_after_null
+
+
+def test_params_rejected_with_llm_spec(fake_llm, test_session):
+    chain = dc.read_values(a=["x"], b=["y"], session=test_session).settings(llm="m")
+    with pytest.raises(DataChainParamsError, match="params= cannot be used"):
+        chain.map(res=llm.complete(["a", "b"]), params=["b", "a"])
+
+
+def test_plain_mapper_with_on_error_null_attribute_is_not_rejected(test_session):
+    class CustomMapper(dc.Mapper):
+        on_error = "null"
+
+        def process(self, text: str) -> int:
+            return len(text)
+
+    chain = dc.read_values(text=["hi", "there"], session=test_session).map(
+        n=CustomMapper()
+    )
+    assert chain.to_values("n") == [2, 5]
+
+
+def test_multi_signal_map_swapping_output_names_changes_hash(
+    fake_llm, test_session_tmpfile, monkeypatch
+):
+    from tests.utils import reset_session_job_state
+
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: True)
+
+    dc.read_values(a=["x"], b=["y"], session=test_session_tmpfile).save(
+        "llm_multi_swap_src"
+    )
+    chain = dc.read_dataset(
+        "llm_multi_swap_src", session=test_session_tmpfile
+    ).settings(llm="m")
+
+    p = llm.classify(["a", "b"], into=["P"])
+    q = llm.classify(["a", "b"], into=["Q"])
+
+    reset_session_job_state()
+    first = chain.map(u=p, v=q).save("llm_multi_swap_out")
+    assert first.to_list("u", "v") == [("P", "Q")]
+
+    reset_session_job_state()
+    second = chain.map(v=p, u=q).save("llm_multi_swap_out")
+    assert second.to_list("u", "v") == [("Q", "P")]
+
+
+def test_usage_v0_reload_does_not_poison_v1(fake_llm, test_session, empty_model_store):
+    from pydantic import create_model
+
+    from datachain.lib.model_store import ModelStore
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    dc.read_values(
+        tok=[old_usage(input_tokens=4, output_tokens=2)], session=test_session
+    ).save("usage_v0")
+
+    fake_llm.response_model = "backup/m"
+    base(test_session).map(
+        llm.complete("text", schema=Scene, include_usage=True),
+        output=["res", "tok"],
+    ).save("usage_v1")
+
+    ModelStore.store.clear()
+    reloaded_v0 = dc.read_dataset("usage_v0", session=test_session)
+    assert list(reloaded_v0.schema["tok"].model_fields) == [
+        "input_tokens",
+        "output_tokens",
+    ]
+    v0_vals = reloaded_v0.to_values("tok")
+    assert [(v.input_tokens, v.output_tokens) for v in v0_vals] == [(4, 2)]
+    assert ModelStore.get("Usage", 1, module="datachain.llm.types") is Usage
+
+    reloaded_v1 = dc.read_dataset("usage_v1", session=test_session)
+    assert reloaded_v1.schema["tok"] is Usage
+    v1_vals = reloaded_v1.to_values("tok")
+    assert all(type(v) is Usage and v.model == "backup/m" for v in v1_vals)
+
+
+def test_on_error_null_reraises_static_modality_mismatch_in_chain(
+    fake_llm, tmp_path, test_session
+):
+    from datachain.lib.file import VideoFile
+    from datachain.llm.spec import LLMConfigError
+
+    clip_path = tmp_path / "clip.mp4"
+    clip_path.write_bytes(b"fake")
+    chain = dc.read_values(
+        video=[VideoFile.at(str(clip_path), session=test_session)],
+        session=test_session,
+    ).settings(llm="m")
+    with pytest.raises(LLMConfigError, match="VideoFragment"):
+        chain.map(res=llm.complete("video", on_error="null")).to_values("res")
+
+    text_chain = dc.read_values(text=["hello"], session=test_session).settings(llm="m")
+    with pytest.raises(LLMConfigError, match="as a document"):
+        text_chain.map(
+            res=llm.complete("text", type="document", on_error="null")
+        ).to_values("res")
+    assert fake_llm.calls == []

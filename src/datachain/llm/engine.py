@@ -17,6 +17,10 @@ class LLMError(DataChainError):
     """Raised when a `datachain.llm` operation cannot produce a valid result."""
 
 
+class LLMConfigError(LLMError):
+    """Raised when a `datachain.llm` operation is misconfigured."""
+
+
 RESERVED_PARAMS = frozenset(
     {"model", "messages", "input", "num_retries", "fallbacks", "response_format"}
 )
@@ -85,7 +89,12 @@ def _tokens(response: Any) -> tuple[int, int]:
 
 def _usage(response: Any) -> Usage:
     input_tokens, output_tokens = _tokens(response)
-    return Usage(input_tokens=input_tokens, output_tokens=output_tokens)
+    model = getattr(response, "model", None)
+    return Usage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model=model if isinstance(model, str) else "",
+    )
 
 
 def _strip_fences(text: str) -> str:

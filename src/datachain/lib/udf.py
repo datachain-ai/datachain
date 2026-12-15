@@ -89,6 +89,11 @@ class BoundSpec(ABC):
     def output_count(self) -> int:
         """How many chain columns the bound callable produces per row."""
 
+    def validate_output(  # noqa: B027 - optional hook
+        self, output_schema: SignalSchema, *, is_generator: bool
+    ) -> None:
+        """Optional spec-level validation of resolved output column types."""
+
 
 def reject_var_params(
     udf_func: "Callable | UDFBase", label: str, *, columns_explicit: bool = False
@@ -1162,12 +1167,14 @@ class _MultiSignalMapper(Mapper):
         # cache key must vary with the wrapped functions; the base
         # implementation would hash this class's process method, which is
         # identical across instances.
-        parts = [
-            fn.hash(include_body=include_body)
-            if isinstance(fn, UDFBase)
-            else hash_callable(fn, include_body=include_body)
-            for fn in self._signal_map.values()
-        ]
+        parts = []
+        for name, fn in self._signal_map.items():
+            fn_hash = (
+                fn.hash(include_body=include_body)
+                if isinstance(fn, UDFBase)
+                else hash_callable(fn, include_body=include_body)
+            )
+            parts.append(hashlib.sha256(f"{name}:{fn_hash}".encode()).hexdigest())
         # _bound_columns carries the chain-column routing for BoundSpec entries;
         # the bound closures don't encode it in their bytecode, so we mix it in
         # here to keep different routings distinct.
