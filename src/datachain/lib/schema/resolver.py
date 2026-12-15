@@ -234,16 +234,11 @@ def reject_union_keys(
     keys: str | Sequence[str],
     op: str,
     *,
-    allow_dunder: bool = False,
     allow_missing: bool = False,
 ) -> None:
     """Reject multi-arm Union roots, arms, or enclosing models as diff/delta keys."""
     for key in (keys,) if isinstance(keys, str) else keys:
-        node = (
-            lookup_node(graph, key, allow_dunder=allow_dunder)
-            if allow_missing
-            else resolve_node(graph, key, allow_dunder=allow_dunder)
-        )
+        node = lookup_node(graph, key) if allow_missing else resolve_node(graph, key)
         if node is None:
             continue
         if (root := graph.multiarm_root_for(node)) is not None or any(

@@ -13,9 +13,11 @@ Invariants:
   containers, since warehouse backends like ClickHouse forbid ``Nullable(Array/Map)``).
 - ``SchemaNode`` and ``SchemaGraph`` are ``frozen=True, slots=True, eq=False``
   for identity hashing and O(1) equality.
+- ASCII case-insensitive leaf collisions are tracked in ``db_collisions`` and
+  enforced via ``validate_signal_names`` / ``SchemaGraph.validate_collisions``.
 """
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -35,11 +37,41 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
+from datachain.lib.utils import DataChainColumnError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, bind_column
 from datachain.sql.types import SQLType, String
 
 from .compat import resolve_file_origin
 from .errors import SignalSchemaError
+
+
+def validate_signal_names(names: Iterable[str], *, allow_sys: bool = True) -> None:
+    """Validate user-created top-level signal or column names."""
+    reserved_suffix = f"{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+    for name in names:
+        if not name or not name.strip():
+            raise DataChainColumnError(name, "signal name cannot be empty")
+        folded = ascii_lower(name)
+        if "." in name:
+            raise DataChainColumnError(
+                name,
+                "dotted signal names are not allowed; use nested DataModels instead",
+            )
+        if folded.endswith(reserved_suffix):
+            raise DataChainColumnError(
+                name,
+                f"signal names ending with reserved '{reserved_suffix}'"
+                " suffix are not allowed",
+            )
+        if folded == "_custom_types":
+            raise DataChainColumnError(
+                name, "reserved '_custom_types' signal cannot be defined by user"
+            )
+        if not allow_sys and folded == "sys":
+            raise DataChainColumnError(
+                name, "reserved 'sys' signal cannot be defined by user"
+            )
+
 
 ReadGuard = tuple[str, str | None]
 KeyPresence = ReadGuard | None
@@ -555,6 +587,29 @@ class SchemaGraph:
         """All ``_type_tag`` leaf nodes across tagged roots in schema order."""
         return tuple(node.children[0] for node in self.tagged_roots)
 
+    def validate_collisions(self, *, with_sys: bool = False) -> None:
+        """Raise DataChainColumnError if any two leaves share a physical DB column."""
+
+        def _label(node: SchemaNode) -> str:
+            return ".".join(node.logical_path)
+
+        for first, second in self.db_collisions:
+            raise DataChainColumnError(
+                _label(second),
+                f"maps to the same export column as '{_label(first)}'; "
+                "rename one of the columns",
+            )
+        if with_sys and "sys" not in self.roots:
+            for node in self.all_leaves:
+                cf = ascii_lower(node.db_name)
+                if cf in ("sys__id", "sys__rand"):
+                    sys_col = "sys.id" if cf == "sys__id" else "sys.rand"
+                    raise DataChainColumnError(
+                        node.dotted,
+                        f"maps to the same export column as '{sys_col}'; "
+                        "rename one of the columns",
+                    )
+
     def missing_file_fields(self, table_cols: Iterable[str]) -> list[SchemaNode]:
         added_set = set(self.added_file_nodes)
         for first, second in self.db_collisions:
@@ -577,20 +632,45 @@ class SchemaGraph:
 
 
 def merge_root_mapping(
-    left_roots: Iterable[str], right_roots: Iterable[str], prefix: str
+    left_roots: Iterable[str],
+    right_roots: Iterable[str],
+    prefix: str,
+    *,
+    left_cols_ci: Iterable[str] = (),
+    right_tails: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, str]:
-    used = set(left_roots)
-    roots = dict.fromkeys(right_roots)
-    mapping = {}
+    left_roots_ci = {ascii_lower(r) for r in left_roots}
+    left_db_ci = {ascii_lower(c) for c in left_cols_ci}
+    roots = list(dict.fromkeys(right_roots))
+    tails_map = right_tails or {}
+
+    def _cols_for(cand: str, tails: Sequence[str]) -> set[str]:
+        return {ascii_lower(cand + t) for t in tails}
+
+    used_roots_ci = left_roots_ci | {ascii_lower(r) for r in roots}
+    used_cols_ci = set(left_db_ci)
+    entries: list[tuple[str, Sequence[str], bool]] = []
     for root in roots:
+        tails = tails_map.get(root, ("",))
+        cols = _cols_for(root, tails)
+        collides = ascii_lower(root) in left_roots_ci or not cols.isdisjoint(left_db_ci)
+        if not collides:
+            used_cols_ci.update(cols)
+        entries.append((root, tails, collides))
+
+    mapping: dict[str, str] = {}
+    for root, tails, collides in entries:
         target = root
-        if root in used:
+        if collides:
             base = prefix if root in prefix else prefix + root
             target = base
             suffix = 0
-            while target in used or target in roots:
+            while ascii_lower(target) in used_roots_ci or not _cols_for(
+                target, tails
+            ).isdisjoint(used_cols_ci):
                 suffix += 1
                 target = f"{base}_{suffix}"
+            used_roots_ci.add(ascii_lower(target))
+            used_cols_ci.update(_cols_for(target, tails))
         mapping[root] = target
-        used.add(target)
     return mapping

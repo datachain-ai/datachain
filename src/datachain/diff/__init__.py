@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING
 import sqlalchemy as sa
 
 from datachain.func import ifelse
-from datachain.lib.schema.graph import paths_overlap
+from datachain.lib.schema.graph import (
+    ascii_lower,
+    paths_overlap,
+    validate_signal_names,
+)
 from datachain.lib.schema.resolver import (
     lookup_node,
     pair_subtrees,
@@ -46,11 +50,19 @@ def _md5_differs(left: Column, right: Column) -> sa.ColumnElement[bool]:
 
 
 def _check_status_col(name: str | None, schema: SignalSchema) -> None:
-    if name and (
-        "." in name
-        or DEFAULT_DELIMITER in name
-        or name == "sys"
+    if not name:
+        return
+    try:
+        validate_signal_names((name,), allow_sys=False)
+    except DataChainColumnError as exc:
+        raise DataChainColumnError(
+            name, "status_col must be a top-level str signal other than sys"
+        ) from exc
+    hit = schema.graph.by_db_lower.get(ascii_lower(name))
+    if (
+        DEFAULT_DELIMITER in name
         or schema.values.get(name, str) is not str
+        or (hit is not None and hit.db_name != name)
     ):
         raise DataChainColumnError(
             name, "status_col must be a top-level str signal other than sys"
@@ -174,9 +186,7 @@ def _compare(  # noqa: C901
         (left.signals_schema, on),
         (right.signals_schema, right_on or on),
     ):
-        reject_union_keys(
-            sch.graph, paths, "diff()", allow_dunder=True, allow_missing=True
-        )
+        reject_union_keys(sch.graph, paths, "diff()", allow_missing=True)
 
     default_compare = not compare
     if compare:

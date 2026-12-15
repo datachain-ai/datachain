@@ -24,6 +24,7 @@ from datachain.lib.data_model import (
     widen_nullable,
 )
 from datachain.lib.schema.codec import make_row_flattener
+from datachain.lib.schema.graph import ascii_lower, validate_signal_names
 from datachain.lib.schema.resolver import lookup_node, pair_keys
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.udf import (
@@ -295,18 +296,18 @@ def _validate_flat_map_columns(
     existing_schema: SignalSchema, output_schema: SignalSchema, index: str | None
 ) -> None:
     def _root(name: str) -> str:
-        return name.split(".", 1)[0].split(DEFAULT_DELIMITER, 1)[0]
+        return name.split(".", 1)[0]
 
     def _is_sys(name: str) -> bool:
-        cf = name.casefold()
+        cf = ascii_lower(name)
         return cf in ("sys", "_custom_types") or cf.startswith(
             ("sys.", f"sys{DEFAULT_DELIMITER}")
         )
 
     existing_roots = {
-        r.casefold(): r for r in ("sys", *(_root(k) for k in existing_schema.values))
+        ascii_lower(r): r for r in ("sys", *(_root(k) for k in existing_schema.values))
     }
-    existing_phys = {c.casefold(): c for c in existing_schema.db_signals()}
+    existing_phys = {ascii_lower(c): c for c in existing_schema.db_signals()}
 
     def _check_names(
         names: Sequence[str], existing: dict[str, str], *, by_root: bool = False
@@ -321,7 +322,7 @@ def _validate_flat_map_columns(
                     f"Output column name '{name}' is reserved for system columns",
                 )
             key = _root(name) if by_root else name
-            cf = key.casefold()
+            cf = ascii_lower(key)
             if cf in existing:
                 raise DataChainColumnError(
                     name,
@@ -336,6 +337,7 @@ def _validate_flat_map_columns(
         return set(seen)
 
     new_roots = _check_names(list(output_schema.values), existing_roots, by_root=True)
+    validate_signal_names(output_schema.values, allow_sys=False)
     new_phys = _check_names(output_schema.db_signals(), existing_phys)
 
     if index is None:
@@ -354,7 +356,8 @@ def _validate_flat_map_columns(
         raise DataChainParamsError(
             f"Invalid index column name for flat_map(): {index!r}"
         )
-    idx_cf = index.casefold()
+    validate_signal_names((index,), allow_sys=False)
+    idx_cf = ascii_lower(index)
     if idx_cf in existing_roots or idx_cf in existing_phys:
         raise DataChainColumnError(index, f"Index column '{index}' already exists")
     if idx_cf in new_roots or idx_cf in new_phys:

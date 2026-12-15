@@ -73,7 +73,12 @@ from datachain.lib.schema.errors import (
     SignalSchemaWarning,
 )
 from datachain.lib.schema.expr import bind_expr
-from datachain.lib.schema.graph import ReadGuard, SchemaGraph, SchemaNode
+from datachain.lib.schema.graph import (
+    ReadGuard,
+    SchemaGraph,
+    SchemaNode,
+    validate_signal_names,
+)
 from datachain.lib.schema.plan import plan_group_by as _plan_group_by
 from datachain.lib.schema.plan import plan_merge as _plan_merge
 from datachain.lib.schema.resolver import extract_col_ref, lookup_node, resolve_node
@@ -143,6 +148,11 @@ class SignalSchema:
     @cached_property
     def graph(self) -> SchemaGraph:
         return SchemaGraph.from_values(self.values)
+
+    def validate(self, *, allow_sys: bool = True, with_sys: bool = False) -> None:
+        """Validate signal names and physical column collision rules."""
+        validate_signal_names(self.values, allow_sys=allow_sys)
+        self.graph.validate_collisions(with_sys=with_sys)
 
     def _init_setup_values(self) -> dict[str, Any] | None:
         if self.setup_values is not None:
@@ -472,7 +482,8 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
-            if C.is_nested(name):
+            is_nested = name not in self.values and C.is_nested(name)
+            if is_nested:
                 try:
                     current_type = resolve_node(
                         self.graph, name, allow_dunder=True, allow_subtree=False
@@ -507,7 +518,7 @@ class SignalSchema:
             else:
                 new_values[name] = value
 
-            if C.is_nested(name):
+            if is_nested:
                 widened = self.graph.multiarm_root_for(
                     lookup_node(self.graph, name, allow_dunder=True)
                 ) is not None and (unwrap_optional(new_values[name])[0] == current_type)

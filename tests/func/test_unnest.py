@@ -307,7 +307,7 @@ def test_unnest_errors(test_session):
         with pytest.raises(exc, match=match):
             base.unnest(col, **kwargs)
 
-    with pytest.raises(c, match="conflicts with existing"):
+    with pytest.raises(c, match="maps to the same export column"):
         dc.read_values(
             tags=[[SubMeta(label="a")]], ev__label=["x"], session=test_session
         ).unnest("tags", output="ev")

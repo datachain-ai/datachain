@@ -32,6 +32,7 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.graph import validate_signal_names
 from datachain.lib.schema.resolver import (
     extract_col_ref,
     multiarm_root_error,
@@ -635,6 +636,7 @@ def _validate_pair_output_name(name: Any, param_name: str) -> str:
             f"pair_by() {param_name} column name {name!r} cannot contain "
             f"'.' or {DEFAULT_DELIMITER!r}"
         )
+    validate_signal_names((name,), allow_sys=False)
     return name
 
 
@@ -745,7 +747,9 @@ def _parse_pair_by_args(
 
     score_expr, score_nullable = _resolve_pair_score(signals_schema, score)
     tie_break_exprs = _resolve_pair_tie_break(signals_schema, tie_break)
-    return SignalSchema(base_schema.values | pair_fields), SQLPairBy(
+    out_schema = SignalSchema(base_schema.values | pair_fields)
+    out_schema.graph.validate_collisions(with_sys=True)
+    return out_schema, SQLPairBy(
         by_cols=by_db_cols,
         value_cols=value_cols,
         score_expr=score_expr,
