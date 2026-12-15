@@ -25,6 +25,8 @@ from datachain.lib.file import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from datachain.client.writeconfig import WriteConfig
 
 try:
@@ -222,6 +224,15 @@ def _video_duration(container, video_stream) -> float:
         return float(container.duration / VIDEO_TIME_BASE)
     if video_stream.duration is not None and video_stream.time_base is not None:
         return float(video_stream.duration * video_stream.time_base)
+    return -1.0
+
+
+def _stream_duration(container, video_stream) -> float:
+    """Selected video stream duration in seconds, falling back to container."""
+    if video_stream.duration is not None and video_stream.time_base is not None:
+        return float(video_stream.duration * video_stream.time_base)
+    if container.duration is not None:
+        return float(container.duration / VIDEO_TIME_BASE)
     return -1.0
 
 
@@ -652,13 +663,27 @@ def _seek_pick(
     return picked
 
 
+class _PastEOFError(Exception):
+    def __init__(self, duration: float) -> None:
+        self.duration = duration
+
+
 def _read_frames_at(
-    video: VideoFile, targets: list[float], video_stream_index: int, seek: bool
+    video: VideoFile,
+    targets: list[float],
+    video_stream_index: int,
+    seek: bool,
+    *,
+    not_after: float | None = None,
 ) -> list[tuple[float, ndarray]]:
     block_size = PARTIAL_READ_BLOCK_SIZE if seek else None
     with _open_video_stream(
         video, video_stream_index, block_size, "unable to read video frames"
     ) as (f, container, stream, fps):
+        if not_after is not None:
+            duration = _stream_duration(container, stream)
+            if duration > 0 and not_after >= duration:
+                raise _PastEOFError(duration)
         if seek:
             picked = _seek_pick(container, f, stream, targets, fps)
         else:
@@ -668,13 +693,13 @@ def _read_frames_at(
         return [(time, _frame_to_ndarray(frame)) for time, frame in picked]
 
 
-def video_frames_at(
-    video: VideoFile, timestamps: list[float], video_stream_index: int = 0
+def _video_frames_at(
+    video: VideoFile,
+    timestamps: "Sequence[float]",
+    video_stream_index: int = 0,
+    *,
+    not_after: float | None = None,
 ) -> list[tuple[float, ndarray]]:
-    """Decode the frame on screen at each timestamp (seconds from stream start).
-
-    Locates frames by presentation timestamp (PTS) and applies display rotation.
-    """
     _validate_video_stream_index(video_stream_index)
     if any(not isfinite(t) or t < 0 for t in timestamps):
         raise ValueError("timestamps must be finite and non-negative")
@@ -684,10 +709,14 @@ def video_frames_at(
     unique_targets = sorted(set(timestamps))
     try:
         try:
-            frames = _read_frames_at(video, unique_targets, video_stream_index, True)
+            frames = _read_frames_at(
+                video, unique_targets, video_stream_index, True, not_after=not_after
+            )
         except _SequentialDecodeError:
-            frames = _read_frames_at(video, unique_targets, video_stream_index, False)
-    except FileError:
+            frames = _read_frames_at(
+                video, unique_targets, video_stream_index, False, not_after=not_after
+            )
+    except (FileError, _PastEOFError):
         raise
     except Exception as exc:
         raise FileError(
@@ -698,6 +727,16 @@ def video_frames_at(
         raise FileError("video has no frames", video.source, video.path)
     by_target = dict(zip(unique_targets, frames, strict=True))
     return [by_target[t] for t in timestamps]
+
+
+def video_frames_at(
+    video: VideoFile, timestamps: list[float], video_stream_index: int = 0
+) -> list[tuple[float, ndarray]]:
+    """Decode the frame on screen at each timestamp (seconds from stream start).
+
+    Locates frames by presentation timestamp (PTS) and applies display rotation.
+    """
+    return _video_frames_at(video, timestamps, video_stream_index=video_stream_index)
 
 
 def _image_format(format: str) -> str:

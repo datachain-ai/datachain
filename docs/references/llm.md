@@ -44,7 +44,7 @@ matching `read_storage(type=...)` is usually all you need:
 | `str`, Pydantic model | text (a model → JSON) |
 | `TextFile` (`type="text"`) | text |
 | `ImageFile` (`type="image"`), video frame | image (needs a vision model) |
-| `VideoFragment` | `frames` sampled images, each after a `[path t=1.25s]` label |
+| `VideoFragment` | `frames` sampled images, each after a `[video t=1.25s]` label |
 | `File` (untyped) | text (`read_text`; errors if the bytes are binary) |
 | `bytes` | text (errors if not UTF-8) |
 | `AudioFile` / `VideoFile` | error; decode first (a fragment, frames, or a transcript) |

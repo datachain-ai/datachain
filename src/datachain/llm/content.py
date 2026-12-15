@@ -12,11 +12,12 @@ from datachain.lib.file import (
     AudioFile,
     File,
     ImageFile,
+    TextFile,
     VideoFile,
     VideoFragment,
     VideoFrame,
 )
-from datachain.llm.engine import LLMError
+from datachain.llm.engine import LLMConfigError, LLMError
 
 Media = Literal["text", "image", "document"]
 MEDIA_VALUES = get_args(Media)
@@ -110,7 +111,19 @@ def _decode(data: bytes, suggest_type: bool = True) -> str:
         raise _binary_error("the bytes", suggest_type) from e
 
 
+def _reject_direct_media(value: Any) -> None:
+    if isinstance(value, (AudioFile, VideoFile)):
+        raise LLMConfigError(
+            f"{type(value).__name__} cannot be sent to the model directly; decode it "
+            "first (e.g. a VideoFragment from video.get_fragment(start, end), video "
+            "frames, or an audio transcript) and pass that column"
+        )
+
+
 def _as_text(value: Any, suggest_type: bool = True) -> Text:
+    _reject_direct_media(value)
+    if isinstance(value, ImageFile):
+        raise LLMConfigError(f"cannot send {type(value).__name__} as text")
     if isinstance(value, File):
         return Text(_read_text(value, suggest_type))
     if isinstance(value, BaseModel):
@@ -123,12 +136,9 @@ def _as_text(value: Any, suggest_type: bool = True) -> Text:
 def _as_image(value: Any) -> Image:
     if isinstance(value, VideoFrame):
         return Image(value.read_bytes(format="jpg"), "image/jpeg")
-    if isinstance(value, File):
-        data = value.read_bytes()
-    elif isinstance(value, bytes):
-        data = value
-    else:
-        raise LLMError(f"cannot send {type(value).__name__} as an image")
+    if isinstance(value, TextFile) or not isinstance(value, (File, bytes)):
+        raise LLMConfigError(f"cannot send {type(value).__name__} as an image")
+    data = value.read_bytes() if isinstance(value, File) else value
     mime = _path_image_mime(value) if isinstance(value, File) else None
     mime = mime or _sniff_image_mime(data)
     if mime is None:
@@ -137,12 +147,9 @@ def _as_image(value: Any) -> Image:
 
 
 def _as_document(value: Any) -> Document:
-    if isinstance(value, File):
-        data = value.read_bytes()
-    elif isinstance(value, bytes):
-        data = value
-    else:
-        raise LLMError(f"cannot send {type(value).__name__} as a document")
+    if isinstance(value, (ImageFile, TextFile)) or not isinstance(value, (File, bytes)):
+        raise LLMConfigError(f"cannot send {type(value).__name__} as a document")
+    data = value.read_bytes() if isinstance(value, File) else value
     if not data.startswith(b"%PDF-"):
         raise LLMError(
             "type='document' expects a PDF, but the value is not a PDF "
@@ -160,6 +167,7 @@ def resolve(
     everything else becomes text. ``type_`` overrides the modality for raw
     ``bytes`` or an untyped ``File``.
     """
+    _reject_direct_media(value)
     if type_ == "image":
         return _as_image(value)
     if type_ == "document":
@@ -168,12 +176,6 @@ def resolve(
         return _as_text(value, suggest_type=suggest_type)
     if isinstance(value, (ImageFile, VideoFrame)):
         return _as_image(value)
-    if isinstance(value, (AudioFile, VideoFile)):
-        raise LLMError(
-            f"{type(value).__name__} cannot be sent to the model directly; decode it "
-            "first (e.g. a VideoFragment from video.get_fragment(start, end), video "
-            "frames, or an audio transcript) and pass that column"
-        )
     return _as_text(value, suggest_type=suggest_type)
 
 
@@ -199,10 +201,10 @@ def _video_content(
     Locates frames by presentation timestamp (handling variable frame rates
     and non-zero start times), resizes each to ``max_edge`` px JPEG, skips
     duplicate frames, and prefixes each with ``[label t=<seconds>s]``.
-    Raises ``LLMError`` when ``start`` is past the container duration (when
+    Raises ``LLMError`` when ``start`` is past the video stream duration (when
     duration metadata is present).
     """
-    from datachain.lib.video import video_frames_at
+    from datachain.lib.video import _PastEOFError, _video_frames_at
 
     validate_sampling(frames, max_edge)
     start, end = fragment.start, fragment.end
@@ -212,16 +214,15 @@ def _video_content(
         )
     step = (end - start) / frames
     stamps = [start + (i + 0.5) * step for i in range(frames)]
-    label = label or fragment.video.path
+    label = label or "video"
 
-    decoded = video_frames_at(fragment.video, stamps)
-    if all(time < start for time, _ in decoded):
-        info = fragment.video.get_info()
-        if info.duration > 0 and start >= info.duration:
-            raise LLMError(
-                f"video fragment range [{start}, {end}) is past the end of "
-                f"'{fragment.video.path}' (duration {info.duration:.2f}s)"
-            )
+    try:
+        decoded = _video_frames_at(fragment.video, stamps, not_after=start)
+    except _PastEOFError as exc:
+        raise LLMError(
+            f"video fragment range [{start}, {end}) is past the end of "
+            f"'{fragment.video.path}' (duration {exc.duration:.2f}s)"
+        ) from exc
 
     parts: list[Content] = []
     seen: set[float] = set()

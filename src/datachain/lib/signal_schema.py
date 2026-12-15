@@ -268,8 +268,9 @@ def create_feature_model(
     base_name, parsed_version = ModelStore.parse_name_version(name)
     class_name = f"{base_name}_v{parsed_version}" if parsed_version > 0 else base_name
     model_name = class_name.replace("@", "_")
-    # Generated models replay stored schemas; skip the strict-Optional validators.
-    with skip_optional_promotion():
+    # Generated models replay stored schemas; skip the strict-Optional validators
+    # and wait until _version / _modelstore_* are set before registering.
+    with skip_optional_promotion(register=False):
         model = create_model(
             model_name,
             __base__=base or DataModel,  # type: ignore[call-overload]

@@ -469,3 +469,63 @@ def test_multi_signal_map_swapping_output_names_changes_hash(
     reset_session_job_state()
     second = chain.map(v=p, u=q).save("llm_multi_swap_out")
     assert second.to_list("u", "v") == [("Q", "P")]
+
+
+def test_usage_v0_reload_does_not_poison_v1(fake_llm, test_session, empty_model_store):
+    from pydantic import create_model
+
+    from datachain.lib.model_store import ModelStore
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    dc.read_values(
+        tok=[old_usage(input_tokens=4, output_tokens=2)], session=test_session
+    ).save("usage_v0")
+
+    fake_llm.response_model = "backup/m"
+    base(test_session).map(
+        llm.complete("text", schema=Scene, include_usage=True),
+        output=["res", "tok"],
+    ).save("usage_v1")
+
+    ModelStore.store.clear()
+    reloaded_v0 = dc.read_dataset("usage_v0", session=test_session)
+    assert list(reloaded_v0.schema["tok"].model_fields) == [
+        "input_tokens",
+        "output_tokens",
+    ]
+    v0_vals = reloaded_v0.to_values("tok")
+    assert [(v.input_tokens, v.output_tokens) for v in v0_vals] == [(4, 2)]
+    assert ModelStore.get("Usage", 1, module="datachain.llm.types") is Usage
+
+    reloaded_v1 = dc.read_dataset("usage_v1", session=test_session)
+    assert reloaded_v1.schema["tok"] is Usage
+    v1_vals = reloaded_v1.to_values("tok")
+    assert all(type(v) is Usage and v.model == "backup/m" for v in v1_vals)
+
+
+def test_on_error_null_reraises_static_modality_mismatch_in_chain(
+    fake_llm, tmp_path, test_session
+):
+    from datachain.lib.file import VideoFile
+    from datachain.llm.spec import LLMConfigError
+
+    clip_path = tmp_path / "clip.mp4"
+    clip_path.write_bytes(b"fake")
+    chain = dc.read_values(
+        video=[VideoFile.at(str(clip_path), session=test_session)],
+        session=test_session,
+    ).settings(llm="m")
+    with pytest.raises(LLMConfigError, match="VideoFragment"):
+        chain.map(res=llm.complete("video", on_error="null")).to_values("res")
+
+    text_chain = dc.read_values(text=["hello"], session=test_session).settings(llm="m")
+    with pytest.raises(LLMConfigError, match="as a document"):
+        text_chain.map(
+            res=llm.complete("text", type="document", on_error="null")
+        ).to_values("res")
+    assert fake_llm.calls == []

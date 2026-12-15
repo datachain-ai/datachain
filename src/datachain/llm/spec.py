@@ -22,6 +22,7 @@ from datachain.llm.content import (
     to_text,
     validate_sampling,
 )
+from datachain.llm.engine import LLMConfigError
 from datachain.llm.types import Usage
 
 if TYPE_CHECKING:
@@ -34,7 +35,7 @@ OnError = Literal["raise", "null"]
 ON_ERROR_VALUES = get_args(OnError)
 ColInput = str | Sequence[str] | Mapping[str, str]
 
-_FATAL_HTTP_STATUSES = frozenset({400, 401, 402, 403, 404})
+_FATAL_HTTP_STATUSES = frozenset({400, 401, 402, 403, 404, 422})
 _FATAL_ERROR_NAMES = frozenset(
     {
         "AuthenticationError",
@@ -42,6 +43,8 @@ _FATAL_ERROR_NAMES = frozenset(
         "NotFoundError",
         "BadRequestError",
         "InvalidRequestError",
+        "UnprocessableEntityError",
+        "BudgetExceededError",
         "UnsupportedParamsError",
         "UnsupportedEndpointError",
         "EndpointNotSupportedByModelError",
@@ -129,10 +132,6 @@ def _make_multi_runner(
 
     run.__defaults__ = (_id,)  # hash_callable reads positional defaults only
     return run
-
-
-class LLMConfigError(engine.LLMError):
-    """Raised when no model can be resolved for a `datachain.llm` operation."""
 
 
 def _element_type(schema: Any) -> tuple[Any, bool]:

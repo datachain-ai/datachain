@@ -17,6 +17,10 @@ class LLMError(DataChainError):
     """Raised when a `datachain.llm` operation cannot produce a valid result."""
 
 
+class LLMConfigError(LLMError):
+    """Raised when a `datachain.llm` operation is misconfigured."""
+
+
 RESERVED_PARAMS = frozenset(
     {"model", "messages", "input", "num_retries", "fallbacks", "response_format"}
 )

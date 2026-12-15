@@ -13,6 +13,7 @@ from datachain.lib.file import (
     ImageFile,
     TextFile,
     VideoFile,
+    VideoFragment,
     VideoFrame,
 )
 from datachain.lib.settings import Settings
@@ -342,8 +343,11 @@ def test_audio_and_video_files_require_decoding():
         AudioFile(path="a.mp3", source="s3://x"),
         VideoFile(path="v.mp4", source="s3://x"),
     ):
-        with pytest.raises(engine.LLMError, match="decode it"):
+        with pytest.raises(LLMConfigError, match="decode it"):
             resolve(f)
+        for media_type in ("text", "image", "document"):
+            with pytest.raises(LLMConfigError, match="decode it"):
+                resolve(f, type_=media_type)  # type: ignore[arg-type]
 
 
 def test_binary_file_as_text_errors():
@@ -419,13 +423,36 @@ def test_type_document_on_non_pdf_errors():
 
 
 def test_type_image_on_unsupported_value_type():
-    with pytest.raises(engine.LLMError, match="cannot send int as an image"):
-        resolve(123, type_="image")
+    for bad in (
+        123,
+        TextFile(path="a.txt", source="s3://x"),
+        VideoFragment(
+            video=VideoFile(path="v.mp4", source="s3://x"), start=0.0, end=1.0
+        ),
+    ):
+        with pytest.raises(LLMConfigError, match="as an image"):
+            resolve(bad, type_="image")
 
 
 def test_type_document_on_unsupported_value_type():
-    with pytest.raises(engine.LLMError, match="cannot send str as a document"):
-        resolve("just text", type_="document")
+    for bad in (
+        "just text",
+        TextFile(path="a.txt", source="s3://x"),
+        ImageFile(path="a.png", source="s3://x"),
+        VideoFrame(
+            video=VideoFile(path="v.mp4", source="s3://x"), frame=0, timestamp=0.0
+        ),
+        VideoFragment(
+            video=VideoFile(path="v.mp4", source="s3://x"), start=0.0, end=1.0
+        ),
+    ):
+        with pytest.raises(LLMConfigError, match="as a document"):
+            resolve(bad, type_="document")
+
+
+def test_type_text_on_image_file_is_config_error():
+    with pytest.raises(LLMConfigError, match="as text"):
+        resolve(ImageFile(path="a.png", source="s3://x"), type_="text")
 
 
 def test_build_messages_rejects_empty_input():
@@ -467,10 +494,10 @@ def test_to_text_reads_text_file():
 
 
 def test_to_text_on_image_file_errors():
-    err = UnicodeDecodeError("utf-8", b"\x89", 0, 1, "bad")
-    with mock.patch.object(File, "read_text", side_effect=err):
-        with pytest.raises(engine.LLMError):
+    with mock.patch.object(File, "read_text") as read_text:
+        with pytest.raises(LLMConfigError, match="as text"):
             to_text(ImageFile(path="a.png", source="s3://x"))
+    read_text.assert_not_called()
 
 
 def test_document_passed_to_model(fake_llm):
@@ -1061,8 +1088,44 @@ def test_all_none_row_skips_llm_params_callback(fake_llm):
 
 
 def test_video_file_error_points_to_video_fragment():
-    with pytest.raises(engine.LLMError, match="VideoFragment"):
+    with pytest.raises(LLMConfigError, match="VideoFragment"):
         resolve(VideoFile(path="v.mp4", source="s3://x"))
+
+
+def test_on_error_null_reraises_static_modality_mismatch(fake_llm):
+    f_video = bind(llm.complete("v", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="VideoFragment"):
+        f_video(VideoFile(path="v.mp4", source="s3://x"))
+
+    f_audio = bind(llm.complete("a", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="decode it"):
+        f_audio(AudioFile(path="a.mp3", source="s3://x"))
+
+    f_img_type = bind(llm.complete("n", type="image", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="as an image"):
+        f_img_type(123)
+
+    f_doc_type = bind(llm.complete("s", type="document", on_error="null"), llm="m")
+    with pytest.raises(LLMConfigError, match="as a document"):
+        f_doc_type("not-a-file")
+    assert fake_llm.calls == []
+
+
+def test_embed_on_error_null_reraises_typed_media_files(fake_llm):
+    f_embed = bind(llm.embed("c", on_error="null"), llm="m")
+    with (
+        mock.patch.object(File, "read_text") as read_text,
+        mock.patch.object(File, "read_bytes") as read_bytes,
+    ):
+        with pytest.raises(LLMConfigError, match="as text"):
+            f_embed(ImageFile(path="a.png", source="s3://x"))
+        with pytest.raises(LLMConfigError, match="VideoFragment"):
+            f_embed(VideoFile(path="v.mp4", source="s3://x"))
+        with pytest.raises(LLMConfigError, match="decode it"):
+            f_embed(AudioFile(path="a.mp3", source="s3://x"))
+    read_text.assert_not_called()
+    read_bytes.assert_not_called()
+    assert fake_llm.embedding_calls == []
 
 
 @pytest.mark.parametrize("field", ["frames", "max_edge"])
@@ -1124,6 +1187,17 @@ def test_on_error_null_handles_row_failures_and_continues(fake_llm, caplog):
     assert bind(llm.complete("c", on_error="null"), llm="m")(b"\xff\xfe binary") is None
     assert fake_llm.calls == []
     assert bind(llm.embed("c", on_error="null"), llm="m")(b"\xff") is None
+    with mock.patch.object(
+        File,
+        "read_text",
+        side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+    ):
+        assert (
+            bind(llm.embed("c", on_error="null"), llm="m")(
+                File(path="blob.bin", source="s3://x")
+            )
+            is None
+        )
     assert fake_llm.embedding_calls == []
 
 
@@ -1143,7 +1217,7 @@ def test_on_error_raises_default_and_config_or_import_errors(fake_llm, monkeypat
         bind(llm.complete("c", on_error="null"), llm="m")("x")
 
 
-@pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422])
 def test_on_error_null_reraises_fatal_http_statuses(fake_llm, status):
     fake_llm.fatal_status = status
     for spec in (
@@ -1184,6 +1258,8 @@ def test_on_error_null_reraises_response_status_and_named_fatal_errors(
         "NotFoundError",
         "BadRequestError",
         "InvalidRequestError",
+        "UnprocessableEntityError",
+        "BudgetExceededError",
         "UnsupportedParamsError",
         "LiteLLMUnknownProvider",
         "ModelNotMappedError",
@@ -1276,6 +1352,7 @@ def test_on_error_null_swallows_transient_provider_and_row_errors(
 
 
 def test_on_error_null_reraises_real_litellm_fatal_exceptions(fake_llm):
+    httpx = pytest.importorskip("httpx")
     litellm = pytest.importorskip("litellm")
     le = litellm.exceptions
 
@@ -1283,6 +1360,13 @@ def test_on_error_null_reraises_real_litellm_fatal_exceptions(fake_llm):
         le.AuthenticationError("bad key", llm_provider="openai", model="m"),
         le.NotFoundError("unknown model", model="m", llm_provider="openai"),
         le.BadRequestError("bad request", model="m", llm_provider="openai"),
+        le.UnprocessableEntityError(
+            "invalid param",
+            model="m",
+            llm_provider="openai",
+            response=httpx.Response(422, request=httpx.Request("POST", "http://x")),
+        ),
+        le.BudgetExceededError(10.0, 5.0, "budget exceeded"),
         le.UnsupportedParamsError("bad param", llm_provider="openai", model="m"),
         le.LiteLLMUnknownProvider(model="bogus/m"),
     ):
@@ -1325,23 +1409,33 @@ def test_include_usage_gen_reports_model_on_every_row(fake_llm):
     assert (u1.input_tokens, u1.output_tokens, u1.model) == (0, 0, "m-1")
 
 
-def test_usage_v1_preserves_old_v0_signal_schema_deserialization():
+@pytest.mark.parametrize("v1_preregistered", [False, True])
+def test_usage_v1_preserves_old_v0_signal_schema_deserialization(
+    empty_model_store, v1_preregistered
+):
     from datachain.lib.model_store import ModelStore
     from datachain.lib.signal_schema import SignalSchema
 
-    old_usage = create_model("Usage", input_tokens=(int, 0), output_tokens=(int, 0))
-    saved_v0 = ModelStore.store.get("Usage", {}).pop(0, None)
-    try:
-        old_v0_schema = SignalSchema({"tok": old_usage}).serialize()
-        assert old_v0_schema["tok"] == "Usage"
-        ModelStore.store.get("Usage", {}).pop(0, None)
-        ModelStore.register(Usage)
-        assert ModelStore.get_name(Usage) == "Usage@v1"
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    old_v0_schema = SignalSchema({"tok": old_usage}).serialize()
+    assert old_v0_schema["tok"] == "Usage"
 
-        restored = SignalSchema.deserialize(old_v0_schema)
-        restored_usage = restored.values["tok"]
-        assert list(restored_usage.model_fields) == ["input_tokens", "output_tokens"]
-    finally:
-        ModelStore.store.get("Usage", {}).pop(0, None)
-        if saved_v0 is not None:
-            ModelStore.store.setdefault("Usage", {})[0] = saved_v0
+    v1_schema = SignalSchema({"tok": Usage}).serialize()
+    assert v1_schema["tok"] == "Usage@v1"
+
+    ModelStore.store.clear()
+    if v1_preregistered:
+        ModelStore.register(Usage)
+
+    restored_v0 = SignalSchema.deserialize(old_v0_schema).values["tok"]
+    assert list(restored_v0.model_fields) == ["input_tokens", "output_tokens"]
+    assert ModelStore.get("Usage", 1, module="datachain.llm.types") is Usage
+
+    restored_v1 = SignalSchema.deserialize(v1_schema).values["tok"]
+    assert restored_v1 is Usage
+    assert list(restored_v1.model_fields) == ["input_tokens", "output_tokens", "model"]

@@ -68,7 +68,7 @@ def test_video_content_interleaves_labels_and_resized_jpegs(clip):
     assert [type(p) for p in parts] == [Text, Image] * 4
     labels = [p.text for p in parts if isinstance(p, Text)]
     times = ["0.10", "0.30", "0.60", "0.80"]
-    assert labels == [f"[{clip.path} t={t}s]" for t in times]
+    assert labels == [f"[video t={t}s]" for t in times]
 
 
 def test_video_content_samples_within_fragment(clip):
@@ -119,7 +119,117 @@ def test_video_content_rejects_fragment_past_eof_but_allows_last_frame_slice(cli
     last_slice = VideoFragment(video=clip, start=0.92, end=1.0)
     parts = _video_content(last_slice, frames=2)
     assert len(parts) == 2
-    assert parts[0] == Text(f"[{clip.path} t=0.90s]")
+    assert parts[0] == Text("[video t=0.90s]")
+
+
+def test_video_content_uses_video_stream_duration_not_longer_audio(
+    tmp_path, test_session
+):
+    path = tmp_path / "short_video_long_audio.mp4"
+    container = av.open(str(path), "w")
+    audio_stream = container.add_stream("aac", rate=16000)
+    audio_stream.codec_context.layout = "mono"
+    video_stream = container.add_stream("mpeg4", rate=10)
+    video_stream.codec_context.width = 64
+    video_stream.codec_context.height = 32
+    video_stream.codec_context.pix_fmt = "yuv420p"
+    video_stream.time_base = Fraction(1, 10)
+    try:
+        for i in range(10):
+            pixels = np.full((32, 64, 3), i * 20, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+            frame.pts = i
+            frame.time_base = Fraction(1, 10)
+            for packet in video_stream.encode(frame):
+                container.mux(packet)
+        for packet in video_stream.encode():
+            container.mux(packet)
+
+        for sample_offset in range(0, 32000, 1024):
+            samples = min(1024, 32000 - sample_offset)
+            audio_frame = av.AudioFrame(format="s16", layout="mono", samples=samples)
+            audio_frame.sample_rate = 16000
+            audio_frame.pts = sample_offset
+            audio_frame.time_base = Fraction(1, 16000)
+            audio_frame.planes[0].update(b"\x00" * samples * 2)
+            for packet in audio_stream.encode(audio_frame):
+                container.mux(packet)
+        for packet in audio_stream.encode():
+            container.mux(packet)
+    finally:
+        container.close()
+
+    video = VideoFile.at(str(path), session=test_session)
+    with av.open(str(path)) as check:
+        assert check.duration is not None and check.duration / 1_000_000 >= 1.9
+        vs = check.streams.video[0]
+        assert vs.duration is not None and vs.time_base is not None
+        assert float(vs.duration * vs.time_base) < 1.1
+
+    with pytest.raises(engine.LLMError, match="past the end"):
+        _video_content(VideoFragment(video=video, start=1.25, end=1.75), frames=2)
+
+
+def test_video_content_does_not_reopen_or_decode_rotation_on_tail_or_eof(
+    clip, monkeypatch
+):
+    from datachain.lib import video as video_module
+
+    opens = 0
+    orig_open = VideoFile.open
+
+    def counting_open(self, *args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return orig_open(self, *args, **kwargs)
+
+    def forbid(*_a, **_kw):
+        raise AssertionError("should not be called")
+
+    monkeypatch.setattr(VideoFile, "open", counting_open)
+    monkeypatch.setattr(VideoFile, "get_info", forbid)
+    monkeypatch.setattr(video_module, "_video_stream_rotation", forbid)
+
+    tail = _video_content(VideoFragment(video=clip, start=0.92, end=1.0), frames=2)
+    assert tail[0] == Text("[video t=0.90s]")
+    assert opens == 1
+
+    opens = 0
+    monkeypatch.setattr(video_module, "_seek_pick", forbid)
+    monkeypatch.setattr(video_module, "_pick_frames", forbid)
+    with pytest.raises(engine.LLMError, match="past the end"):
+        _video_content(VideoFragment(video=clip, start=5.0, end=6.0), frames=2)
+    assert opens == 1
+
+
+def test_default_video_label_does_not_leak_filename(
+    fake_llm, clip, tmp_path, test_session
+):
+    import shutil
+
+    failed = tmp_path / "failed-grasp.mp4"
+    passed = tmp_path / "success-grasp.mp4"
+    shutil.copyfile(clip.get_fs_path(), failed)
+    shutil.copyfile(clip.get_fs_path(), passed)
+
+    f1 = VideoFragment(
+        video=VideoFile.at(str(failed), session=test_session), start=0.0, end=1.0
+    )
+    f2 = VideoFragment(
+        video=VideoFile.at(str(passed), session=test_session), start=0.0, end=1.0
+    )
+    fn = llm.complete("clip", "judge", frames=2).bind(
+        BindContext(settings=Settings(llm="m"), target=None)
+    )
+    fn(f1)
+    fn(f2)
+
+    msg1 = fake_llm.calls[-2]["messages"][0]["content"]
+    msg2 = fake_llm.calls[-1]["messages"][0]["content"]
+    assert msg1 == msg2
+    texts = [p["text"] for p in msg1 if p["type"] == "text"]
+    assert all("grasp" not in t for t in texts)
+    assert any(t.startswith("[video t=") for t in texts)
 
 
 def test_build_messages_resizes_video_frames_without_upscaling(clip):
