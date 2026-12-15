@@ -17,6 +17,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
         - 'astral-sh/setup-uv@v10.3.3'
+        - 're-actors/alls-green@v1.3.0'
     '.github/workflows/tests.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
@@ -25,9 +26,6 @@ workflows:
         - 'codecov/codecov-action@v7.1.1'
         - 'ikalnytskyi/action-setup-postgres@v9'
         - 're-actors/alls-green@v1.3.0'
-    '.github/workflows/update-template.yaml':
-        - 'actions/checkout@v7.0.1'
-        - 'iterative/py-template@main'
     '.github/workflows/update-website-docs.yml': []
 dependencies:
     'actions/cache@v6.1.0':
@@ -48,11 +46,6 @@ dependencies:
     'actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405':
         ref: 'v6.2.0'
         commit: 'sha1-a309ff8b426b58ec0e2a45f0f869d46889d02405'
-        owner_id: 44036562
-        repo_id: 192625525
-    'actions/setup-python@v5':
-        ref: 'v5'
-        commit: 'sha1-a26af69be951a213d495a4c3e4e4022e16d87065'
         owner_id: 44036562
         repo_id: 192625525
     'actions/setup-python@v7.1.0':
@@ -77,19 +70,6 @@ dependencies:
         commit: 'sha1-325155bfd7807b2a21ac9c2c7bb9b9a6eacc44df'
         owner_id: 166626
         repo_id: 430889572
-    'iterative/py-template@main':
-        ref: 'main'
-        commit: 'sha1-82f407a71eb94a03cb549d0e24854e823672a86d'
-        owner_id: 39572954
-        repo_id: 444370167
-        uses:
-            - 'actions/setup-python@v5'
-            - 'peter-evans/create-pull-request@v7'
-    'peter-evans/create-pull-request@v7':
-        ref: 'v7'
-        commit: 'sha1-22a9089034f40e5a961c8808d113e2c98fb63676'
-        owner_id: 18365890
-        repo_id: 197176365
     'pypa/gh-action-pypi-publish@v1.14.3':
         ref: 'v1.14.3'
         commit: 'sha1-7245906fb61fa33a13554f9d5fb856fe61758086'
