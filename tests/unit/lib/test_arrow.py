@@ -940,21 +940,30 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
         session=test_session,
     )
     http_requests.clear()
-    # a column chunk waits for both footers: the first file holds its bytes
-    # while the second reserves
-    footers: list[str] = []
-    seen = threading.Condition()
+    # Hold the first file's column-chunk fetch until the second file's reserve()
+    # has been rejected so the first file cannot release its budget early.
+    second_rejected = threading.Event()
+    read_parts = parquet_ranges.read_parquet_parts
+
+    def read_parts_synchronized(client, file, columns, *, reserve, **kwargs):
+        def wrapped_reserve(n: int) -> bool:
+            ok = reserve(n)
+            if not ok:
+                second_rejected.set()
+            return ok
+
+        return read_parts(client, file, columns, reserve=wrapped_reserve, **kwargs)
+
     fetch = HTTPFile._fetch_range
 
     def fetch_range(self, start, end):
-        with seen:
-            if end - start == 65536:
-                footers.append(self.url)
-                seen.notify_all()
-            else:
-                seen.wait_for(lambda: len(footers) >= 2, timeout=5)
+        if end - start != 65536:
+            assert second_rejected.wait(timeout=10), (
+                "Second reservation was not rejected"
+            )
         return fetch(self, start, end)
 
+    monkeypatch.setattr(parquet_ranges, "read_parquet_parts", read_parts_synchronized)
     monkeypatch.setattr(HTTPFile, "_fetch_range", fetch_range)
 
     rows = chain.order_by("a").to_values("a")

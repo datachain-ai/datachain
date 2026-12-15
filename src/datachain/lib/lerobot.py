@@ -1,6 +1,7 @@
+import math
 from collections.abc import Sequence
 from itertools import accumulate
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import File
@@ -8,6 +9,40 @@ from datachain.lib.file import File
 if TYPE_CHECKING:
     import pandas as pd
     import pyarrow as pa
+
+
+def _as_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return int(val)
+    return None
+
+
+def _load_tasks(raw: bytes) -> dict[int, str]:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    tasks: dict[int, str] = {}
+    for r in pq.read_table(pa.BufferReader(raw)).to_pylist():
+        t = r.get("task")
+        if t is None:
+            t = r.get("__index_level_0__")
+        if isinstance(t, str) and (idx := _as_int(r.get("task_index"))) is not None:
+            tasks[idx] = t
+    return tasks
+
+
+def _matches_frame_ids(table: "pa.Table", ids: dict[str, int]) -> bool:
+    if "index" in ids:
+        start = ids["index"]
+        if table["index"].to_pylist() != list(range(start, start + len(table))):
+            return False
+    return "episode_index" not in ids or all(
+        e == ids["episode_index"] for e in table["episode_index"].to_pylist()
+    )
 
 
 class LeRobotSource(DataModel):
@@ -108,19 +143,7 @@ class LeRobotFrames(DataModel):
                 )
                 table = target_schema.empty_table()
 
-            def matches(table: "pa.Table") -> bool:
-                if "index" in ids:
-                    start = ids["index"]
-                    if table["index"].to_pylist() != list(
-                        range(start, start + len(table))
-                    ):
-                        return False
-                return "episode_index" not in ids or all(
-                    e == ids["episode_index"]
-                    for e in table["episode_index"].to_pylist()
-                )
-
-            if ids and (len(table) != expected or not matches(table)):
+            if ids and (len(table) != expected or not _matches_frame_ids(table, ids)):
                 # A missing earlier metadata shard can shift the inferred bounds.
                 filters = []
                 if "index" in ids:
@@ -133,7 +156,7 @@ class LeRobotFrames(DataModel):
                 table = pq.read_table(
                     stream, columns=read_cols, filters=filters, pre_buffer=False
                 )
-                if not matches(table):
+                if not _matches_frame_ids(table, ids):
                     raise ValueError(
                         f"Frame identifiers do not match {ids} in {self.file.path}"
                     )

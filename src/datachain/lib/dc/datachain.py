@@ -25,14 +25,17 @@ from typing import (
 
 import sqlalchemy
 from pydantic import BaseModel
-from sqlalchemy.sql.elements import ColumnClause
-from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain import json, semver
 from datachain.checkpoint import CheckpointStatus
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
 from datachain.dataset import DatasetRecord, create_dataset_full_name
-from datachain.delta import delta_disabled, delta_key_changed_error
+from datachain.delta import (
+    checkpoint_version_matches,
+    delta_disabled,
+    delta_key_changed_error,
+    delta_params_hash,
+)
 from datachain.error import (
     JobAncestryDepthExceededError,
     ProjectCreateNotAllowedError,
@@ -54,8 +57,6 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
-    union_layout,
-    unwrap_optional,
 )
 from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
 from datachain.lib.file import ExportPlacement as FileExportPlacement
@@ -94,8 +95,6 @@ from datachain.query.dataset import (
     DatasetQuery,
     PartitionByType,
     RegenerateSystemColumns,
-    UnionSchemaMismatchError,
-    _added_file_column_expr,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import path as pathfunc
@@ -110,14 +109,11 @@ from datachain.utils import (
 )
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
+from .merge import MergeColType, MergeValidateType, _prepare_merge_keys
 from .utils import (
-    DatasetMergeError,
     DatasetPrepareError,
-    MergeColType,
     OutputType,
     Sys,
-    _get_merge_error_str,
-    _validate_merge_on,
     is_studio,
     resolve_columns,
 )
@@ -135,6 +131,7 @@ DEFAULT_PARQUET_CHUNK_SIZE = 100_000
 # across runs so chain hashes stay stable for checkpoint reuse).
 SIMILARITY_SCORE_COL_NAME = "sim_a4f74e9a"
 
+
 if TYPE_CHECKING:
     import sqlite3
     from typing import Self
@@ -144,6 +141,7 @@ if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
     from datachain.checkpoint import Checkpoint
+    from datachain.lib.lerobot_dataset import LeRobotDataset
     from datachain.lib.settings import LLMParams
 
     P = ParamSpec("P")
@@ -827,8 +825,7 @@ class DataChain:
                 file=sys.stderr,
             )
 
-        # Schema preparation
-        schema = self.signals_schema.clone_without_sys_signals().serialize()
+        params_hash = delta_params_hash(self._query.delta_sources())
 
         # Handle retry and delta functionality
         if not result:
@@ -839,7 +836,6 @@ class DataChain:
                 name=name,
                 version=version,
                 project=project,
-                schema=schema,
                 description=description,
                 attrs=attrs,
                 update_version=update_version,
@@ -847,10 +843,13 @@ class DataChain:
                 retry_salt=retry_attempt.created_at.isoformat()
                 if retry_attempt
                 else "",
+                chain_hash=_hash,
+                params_hash=params_hash,
             )
 
         if not result:
             # calculate chain if we already don't have result from checkpoint or delta
+            schema = self.signals_schema.clone_without_sys_signals().serialize()
             result = self._evolve(
                 query=self._query.save(
                     name=name,
@@ -869,6 +868,9 @@ class DataChain:
             full_dataset_name = create_dataset_full_name(
                 namespace_name, project_name, name, result.version
             )
+            details = (
+                {"delta_params_hash": params_hash} if params_hash is not None else None
+            )
             catalog.metastore.log_checkpoint_event(
                 job_id=self.job.id,
                 event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
@@ -876,6 +878,7 @@ class DataChain:
                 run_group_id=self.job.run_group_id,
                 dataset_name=full_dataset_name,
                 checkpoint_hash=_hash,
+                details=details,
             )
 
         if self._checkpoints_enabled:
@@ -1006,6 +1009,18 @@ class DataChain:
                 # checkpoint and recreate
                 return None
 
+            if not checkpoint_version_matches(
+                metastore,
+                dataset_version.job_id,
+                project.namespace.name,
+                project.name,
+                name,
+                dataset_version.version,
+                chain_hash,
+                delta_params_hash(self._query.delta_sources()),
+            ):
+                return None
+
             logger.debug(
                 "Reusing dataset version '%s' v%s from job ancestry "
                 "(job_id=%s, dataset_version_id=%s)",
@@ -1078,12 +1093,13 @@ class DataChain:
         name: str,
         version: str | None,
         project: Project,
-        schema: dict,
         description: str | None,
         attrs: list[str] | None,
         update_version: str | None,
         kwargs: dict,
         retry_salt: str = "",
+        chain_hash: str | None = None,
+        params_hash: str | None = None,
     ) -> "DataChain | None":
         """Try to save as a delta dataset.
 
@@ -1108,19 +1124,43 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
-            return self._evolve(
+            result_schema = result_ds.signals_schema.clone_without_sys_signals()
+            saved_schema = (
+                SignalSchema(
+                    {"sys": self.signals_schema.values["sys"]} | result_schema.values
+                )
+                if "sys" in self.signals_schema.values
+                else result_schema
+            )
+            saved = self._evolve(
                 query=result_ds._query.save(
                     name=name,
                     version=version,
                     project=project,
-                    feature_schema=schema,
+                    feature_schema=result_schema.serialize(),
                     dependencies=dependencies,
                     description=description,
                     attrs=attrs,
                     update_version=update_version,
                     **kwargs,
-                )
+                ),
+                signal_schema=saved_schema,
             )
+            if params_hash is not None:
+                assert saved.version is not None
+                full_dataset_name = create_dataset_full_name(
+                    project.namespace.name, project.name, name, saved.version
+                )
+                self.session.catalog.metastore.log_checkpoint_event(
+                    job_id=self.job.id,
+                    event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
+                    step_type=CheckpointStepType.DATASET_SAVE,
+                    run_group_id=self.job.run_group_id,
+                    dataset_name=full_dataset_name,
+                    checkpoint_hash=chain_hash,
+                    details={"delta_params_hash": params_hash},
+                )
+            return saved
 
         # Case 2: no changes → reuse last version
         if not has_changes:
@@ -1176,7 +1216,7 @@ class DataChain:
 
     def map(
         self,
-        func: Callable | None = None,
+        func: Callable | BoundSpec | None = None,
         params: str | Sequence[str] | None = None,
         output: OutputType = None,
         **signal_map: Any,
@@ -1275,9 +1315,76 @@ class DataChain:
             raise DataChainParamsError("batch_map() batch must be a positive integer")
         return self._map(func, params, output, signal_map, batch=batch)
 
+    def _add_udf(
+        self,
+        udf_obj: Mapper,
+        batch: int | None = None,
+        mask_col: str | None = None,
+        base_schema: SignalSchema | None = None,
+    ) -> "Self":
+        sys_schema = SignalSchema({"sys": Sys})
+        input_schema = (
+            SignalSchema(
+                {k: v for k, v in self.signals_schema.values.items() if k != mask_col}
+            )
+            if mask_col is not None
+            else self.signals_schema
+        )
+        return self._evolve(
+            query=self._query.add_signals(
+                udf_obj.to_udf_wrapper(
+                    self._settings.batch_size, batch=batch, settings=self._settings
+                ),
+                input_schema=input_schema,
+                mask_col=mask_col,
+                **self._settings.to_dict(),
+            ),
+            signal_schema=sys_schema
+            | (base_schema if base_schema is not None else input_schema)
+            | udf_obj.output,
+        )
+
+    def fill_map(
+        self,
+        *,
+        where: ColumnExpr | Func | None = None,
+        **signal_map: Any,
+    ) -> "Self":
+        """Python counterpart to `fillna()` — compute signals only where needed.
+
+        Runs functions only on matching rows and keeps existing values untouched,
+        avoiding redundant compute/LLM calls. For constant scalar defaults, use
+        the vectorized `fillna()` instead.
+
+        - `where=None`: fills `None` (and `NaN` for `float`) in one existing
+          column, or runs on all rows for new columns.
+        - `where=<expr>`: runs where `True`; else keeps value (or `None` / empty
+          collection if new). In multi-signal calls, functions can read earlier
+          outputs from the same call, but cannot read their own target column.
+
+        Example:
+            ```py
+            chain = dc.read_values(
+                query=["hi",     "hello", "hey"],
+                label=["cached", None,    "old"],
+                score=[0.9,      None,    0.2],
+            )
+            chain = chain.fill_map(label=lambda query: f"new:{query}")
+            # label: ["cached", "new:hello", "old"]
+
+            chain = chain.fill_map(
+                where=C("score") < 0.5, label=lambda query: f"retry:{query}"
+            )
+            # label: ["cached", "new:hello", "retry:hey"]
+            ```
+        """
+        from .fill_map import fill_map_chain
+
+        return fill_map_chain(self, where=where, **signal_map)
+
     def _map(
         self,
-        func: Callable | None,
+        func: Callable | BoundSpec | None,
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Any],
@@ -1320,22 +1427,11 @@ class DataChain:
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
-
-        sys_schema = SignalSchema({"sys": Sys})
-        return self._evolve(
-            query=self._query.add_signals(
-                udf_obj.to_udf_wrapper(
-                    self._settings.batch_size, batch=batch, settings=self._settings
-                ),
-                input_schema=self.signals_schema,
-                **self._settings.to_dict(),
-            ),
-            signal_schema=sys_schema | self.signals_schema | udf_obj.output,
-        )
+        return self._add_udf(udf_obj, batch=batch)
 
     def _build_multi_signal_mapper(
         self,
-        func: Callable | None,
+        func: Callable | BoundSpec | None,
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Callable | BoundSpec | UDFBase],
@@ -2111,6 +2207,34 @@ class DataChain:
             raise self._named_expression_error("mutate()", args[0])
         return self._mutate("mutate()", **kwargs)
 
+    def fillna(self, value: Any = None, /, **col_defaults: Any) -> "Self":
+        """Replace missing values (`None`, or `NaN` for `float`) with constant defaults.
+
+        Vectorized over `bool`, `int`, `float`, and `str` columns. Pass
+        per-column defaults, a positional default for all matching columns, or
+        both. For computed defaults or complex types, use `fill_map()`.
+
+        Example:
+            ```py
+            chain = dc.read_values(
+                count=[1,    None],
+                limit=[None, 2],
+                label=["ok", None],
+            )
+            chain.fillna(label="unknown")
+            # label: ["ok", "unknown"]
+
+            chain.fillna(0)
+            # count: [1, 0], limit: [0, 2], label: ["ok", None]
+
+            chain.fillna(0, limit=-1, label="n/a")
+            # count: [1, 0], limit: [-1, 2], label: ["ok", "n/a"]
+            ```
+        """
+        from .fill_map import fillna_chain
+
+        return fillna_chain(self, value, **col_defaults)
+
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
         resolved_kwargs = dict(kwargs)
@@ -2123,15 +2247,27 @@ class DataChain:
                 resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
         return resolved_kwargs
 
+    def _has_delta_key(self, key: str) -> bool:
+        try:
+            self.signals_schema.get_column_type(key, with_subtree=True)
+        except SignalResolvingError:
+            return False
+        return True
+
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        protected: dict[str, set[str]] = {}
+        db_kwargs = [
+            (name, ColumnMeta.to_db_name(name), value) for name, value in kwargs.items()
+        ]
+        protected: list[tuple[str, set[str]]] = []
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
                 path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
-        for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
+                source_path = ColumnMeta.to_db_name(key)
+                protected.append((path, {path, source_path}))
+                if source_path != path and not self._has_delta_key(result_key):
+                    protected.append((source_path, {source_path}))
+        for name, target, value in db_kwargs:
+            for key, sources in protected:
                 if key == target or key.startswith(target + DEFAULT_DELIMITER):
                     suffix = key[len(target) :]
                     unchanged = (
@@ -2383,6 +2519,44 @@ class DataChain:
                 signals_schema.set_file_streams(objs, catalog, cache)
                 yield tuple(objs)
 
+    def to_pytorch_lerobot(
+        self,
+        *,
+        delta_timestamps: dict[str, list[float]] | None = None,
+        tolerance_s: float = 1e-4,
+        transform: Callable | None = None,
+        missing: Literal["raise", "skip"] = "raise",
+    ) -> "LeRobotDataset":
+        """Return a lazy map-style PyTorch `LeRobotDataset` for LeRobot episodes.
+
+        Raises `ValueError` if campaigns have mismatched `fps`/features or (when
+        `missing="raise"`) if any selected episode has missing/empty `frames` or
+        is missing a declared camera video (filter with
+        `dc.func.array.length("issues") == 0`, or pass `missing="skip"` here or
+        to `read_lerobot()`). Each sample includes `dc_uid`
+        matching the source episode's `uid`; call `.order_by(...)` first for
+        deterministic global frame `index` ordering. Enable `.settings(cache=True)`
+        for shuffled remote `DataLoader` workloads.
+
+        Parameters:
+            delta_timestamps: Per-feature offsets in seconds. Clamps to episode
+                bounds and adds `<key>_is_pad` masks.
+            tolerance_s: Max timestamp alignment error in seconds.
+            transform: Callable applied to each sample dict.
+            missing: How to handle incomplete episodes (missing/empty `frames` or
+                missing `videos.<cam>`): `"raise"` (default) raises `ValueError`;
+                `"skip"` drops them with a warning.
+        """
+        from datachain.lib.lerobot_dataset import LeRobotDataset
+
+        return LeRobotDataset(
+            self,
+            delta_timestamps,
+            tolerance_s,
+            transform,
+            missing=missing,
+        )
+
     def to_pytorch(
         self,
         transform=None,
@@ -2438,6 +2612,8 @@ class DataChain:
         inner=False,
         full=False,
         rname="right_",
+        *,
+        validate: MergeValidateType | None = None,
     ) -> "Self":
         """Merge two chains based on the specified criteria.
 
@@ -2452,6 +2628,10 @@ class DataChain:
             inner (bool): Whether to run inner join or outer join.
             full (bool): Whether to run full outer join.
             rname (str): Name prefix for conflicting signal names.
+            validate: Optional key-uniqueness check: `"1:1"` / `"one_to_one"`
+                (both sides), `"1:m"` / `"one_to_many"` (left), `"m:1"` /
+                `"many_to_one"` (right), or `"m:m"` / `"many_to_many"` (no-op).
+                Raises `DatasetMergeError` on duplicate non-`None` keys.
 
         Examples:
             ```py
@@ -2466,7 +2646,9 @@ class DataChain:
             ```
         )
         """
-        merged, _ = self._merge_with_renames(right_ds, on, right_on, inner, full, rname)
+        merged, _ = self._merge_with_renames(
+            right_ds, on, right_on, inner, full, rname, validate
+        )
         return merged
 
     def _merge_with_renames(
@@ -2477,80 +2659,11 @@ class DataChain:
         inner: bool,
         full: bool,
         rname: str = "right_",
+        validate: MergeValidateType | None = None,
     ) -> "tuple[Self, dict[str, str]]":
-        if on is None:
-            raise DatasetMergeError(["None"], None, "'on' must be specified")
-
-        on = _validate_merge_on(on, self)
-        if not on:
-            raise DatasetMergeError(
-                on,
-                right_on,
-                (
-                    "'on' must be 'str', 'Func' or 'Sequence' object "
-                    f"but got type '{type(on)}'"
-                ),
-            )
-
-        if right_on is not None:
-            right_on = _validate_merge_on(right_on, right_ds)
-            if not right_on:
-                raise DatasetMergeError(
-                    on,
-                    right_on,
-                    "'right_on' must be 'str', 'Func' or 'Sequence' object"
-                    f" but got type '{type(right_on)}'",
-                )
-
-            if len(right_on) != len(on):
-                raise DatasetMergeError(
-                    on, right_on, "'on' and 'right_on' must have the same length'"
-                )
-
-        right_keys = right_on or on
-        right_table = right_ds._query.table
-        if self._query.table.name == right_table.name:
-            right_ds = right_ds.clone()
-
-            def rebind_right(element, **_kwargs):
-                if isinstance(element, ColumnClause) and element.table is right_table:
-                    column = sqlalchemy.column(element.name, element.type)
-                    column.table = right_ds._query.table
-                    return column
-                return None
-
-            right_keys = [
-                replacement_traverse(key, {}, rebind_right)
-                if isinstance(key, ColumnExpr)
-                else key
-                for key in right_keys
-            ]
-
-        errors = []
-
-        def _resolve(
-            ds: DataChain,
-            col: str | Function | ColumnExpr,
-            side: str | None,
-        ):
-            try:
-                if isinstance(col, Function):
-                    return ds.c(col.get_column())
-                return ds.c(col) if isinstance(col, (str, C)) else col
-            except ValueError:
-                if side:
-                    errors.append(f"{_get_merge_error_str(col)} in {side}")
-
-        ops = [
-            _resolve(self, left, "left")
-            == _resolve(right_ds, right, "right" if right_on else None)
-            for left, right in zip(on, right_keys, strict=False)
-        ]
-
-        if errors:
-            raise DatasetMergeError(
-                on, right_on, f"Could not resolve {', '.join(errors)}"
-            )
+        right_ds, ops, validation = _prepare_merge_keys(
+            self, right_ds, on, right_on, validate
+        )
 
         # Note: merge drops sys signals from both sides, make sure to not include it
         # in the resulting schema
@@ -2581,192 +2694,28 @@ class DataChain:
             left_tags=left_tags,
             right_tags=right_tags,
             right_renames=tuple(renames.items()),
+            validation=validation,
         )
         return self._evolve(query=query, signal_schema=merged), renames
 
-    def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
-        """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
-        ``Optional[T]`` side, so the result schema doesn't claim ``T`` while the
-        rows hold ``None``. The plain side gets nullable leaves and, for an
-        ``Optional[DataModel]``, a ``present`` ``_type_tag``.
-        """
-        from datachain.lib.signal_schema import SignalSchema
-
-        lvals = self.signals_schema.values
-        rvals = other.signals_schema.values
-        names = set(lvals) - {"sys"}  # a union's own result has no sys
-        if names != set(rvals) - {"sys"}:
-            return self, other  # genuinely different signals -> let union error
-
-        lprom, rprom = dict(lvals), dict(rvals)
-        left_add: dict[str, Any] = {}
-        right_add: dict[str, Any] = {}
-        sentinel_field = TYPE_TAG_FIELD
-
-        def _present_sentinel(arm: Any) -> Any:
-            # the active arm's selector name; nullable to match the _type_tag column
-            col = literal(arm_selector(arm))
-            col.type = SQLType.as_nullable(python_to_sql(str))
-            return col
-
-        def _nullable_leaf_casts(name: str, promoted: dict[str, Any]) -> dict[str, Any]:
-            # Re-cast leaves to nullable so the UNION keeps NULLs on CH (not 0/"").
-            casts: dict[str, Any] = {}
-            sub = SignalSchema({name: promoted[name]})
-            cols = cast(
-                "list[Column]",
-                sub.db_signals(as_columns=True, include_sentinels=False),
-            )
-            for col in cols:
-                ref = Column(col.name)
-                ref.type = col.type
-                casts[col.name] = ref
-            return casts
-
-        def _promote(
-            name: str, inner: Any, prom: dict[str, Any], add: dict[str, Any]
-        ) -> None:
-            prom[name] = inner | None
-            add.update(_nullable_leaf_casts(name, prom))
-            if ModelStore.is_pydantic(inner):
-                add[f"{name}{DEFAULT_DELIMITER}{sentinel_field}"] = _present_sentinel(
-                    inner
-                )
-
-        for name in names:
-            l_inner, l_opt = unwrap_optional(lvals[name])
-            r_inner, r_opt = unwrap_optional(rvals[name])
-            if l_inner != r_inner or l_opt == r_opt:
-                continue
-            if not l_opt:
-                _promote(name, l_inner, lprom, left_add)
-            if not r_opt:
-                _promote(name, r_inner, rprom, right_add)
-
-        left, right = self, other
-        if left_add:
-            schema = SignalSchema(lprom)
-            left = self._evolve(
-                query=self._query.mutate(new_schema=schema, **left_add),
-                signal_schema=schema,
-            )
-        if right_add:
-            schema = SignalSchema(rprom)
-            right = other._evolve(
-                query=other._query.mutate(new_schema=schema, **right_add),
-                signal_schema=schema,
-            )
-        return left, right
-
-    def _align_added_file_columns_for_union(
-        self, other: "Self"
-    ) -> tuple["Self", "Self"]:
-        """Synthesize missing ``File._ADDED_COLUMNS`` on a narrower ``FilePartial``."""
-
-        def _widen(narrow: "Self", wide: "Self") -> "Self":
-            n_schema = narrow.signals_schema.clone_without_sys_signals()
-            w_schema = wide.signals_schema.clone_without_sys_signals()
-            by_root: dict[str, list[Any]] = {}
-            for info in w_schema.added_file_columns():
-                by_root.setdefault(info.path[0], []).append(info)
-            if not by_root:
-                return narrow
-            n_db = set(cast("list[str]", n_schema.db_signals()))
-            to_add: dict[str, Any] = {}
-            new_values = dict(n_schema.values)
-            for root, infos in by_root.items():
-                if root not in n_schema.values or root not in w_schema.values:
-                    continue
-                w_inner, _ = unwrap_optional(w_schema.values[root])
-                _, n_opt = unwrap_optional(n_schema.values[root])
-                widened_type = (w_inner | None) if n_opt else w_inner
-                n_cols = set(
-                    cast(
-                        "list[str]",
-                        SignalSchema({root: n_schema.values[root]}).db_signals(),
-                    )
-                )
-                w_cols = set(
-                    cast("list[str]", SignalSchema({root: widened_type}).db_signals())
-                )
-                missing = w_cols - n_cols
-                if not missing or not (n_cols <= w_cols):
-                    continue
-                added_map = {DEFAULT_DELIMITER.join(i.path): i for i in infos}
-                if not (missing <= added_map.keys()):
-                    continue
-                root_add: dict[str, Any] = {}
-                valid = True
-                for db_name in missing:
-                    info = added_map[db_name]
-                    parent_path = info.path[:-1]
-                    parent_prefix = (
-                        DEFAULT_DELIMITER.join(parent_path) + DEFAULT_DELIMITER
-                    )
-                    owner = n_schema.file_owner(parent_path, info.field)
-                    if (
-                        owner is None
-                        or getattr(owner, "_partial_fingerprint", None) is None
-                        or info.field in getattr(owner, "_excluded_file_fields", ())
-                        or not any(c.startswith(parent_prefix) for c in n_db)
-                    ):
-                        valid = False
-                        break
-                    presence = n_schema.presence_for_path(parent_path)
-                    root_add[db_name] = _added_file_column_expr(info.field, presence)
-                if valid and root_add:
-                    to_add.update(root_add)
-                    new_values[root] = widened_type
-            if not to_add:
-                return narrow
-            schema = SignalSchema(new_values)
-            return narrow._evolve(
-                query=narrow._query.mutate(new_schema=schema, **to_add),
-                signal_schema=schema,
-            )
-
-        return _widen(self, other), _widen(other, self)
-
     @delta_disabled
-    def union(self, other: "Self") -> "Self":
+    def union(self, other: "Self", *, widen: bool = True) -> "Self":
         """Return the set union of the two datasets.
 
         Parameters:
             other: chain whose rows will be added to `self`.
-        """
-        left, right = self._align_added_file_columns_for_union(other)
-        left, right = left._align_optional_for_union(right)
-        self_schema = left.signals_schema
-        other_schema = right.signals_schema
-        # report a union-vs-other mismatch by signal name, not leaked arm columns
-        lv, rv = self_schema.values, other_schema.values
-        for name in set(lv) & set(rv):
-            if lv[name] != rv[name] and (
-                union_layout(lv[name]) is not None or union_layout(rv[name]) is not None
-            ):
-                raise DataChainColumnError(
-                    name,
-                    f"cannot union a '{SignalSchema._type_to_str(lv[name])}' signal "
-                    f"with a '{SignalSchema._type_to_str(rv[name])}' signal; align "
-                    "the column types before union()",
-                )
-        missing_left, missing_right = self_schema.compare_signals(other_schema)
-        # collapse a union's arm-slot leaves back to the signal name
-        missing_left = {self_schema.multiarm_union_root(c) or c for c in missing_left}
-        missing_right = {
-            other_schema.multiarm_union_root(c) or c for c in missing_right
-        }
-        if missing_left or missing_right:
-            raise UnionSchemaMismatchError.from_column_sets(
-                missing_left,
-                missing_right,
-            )
+            widen: Whether to widen compatible differing schemas automatically
+                (additive `Optional` fields are filled with `None`, and `T` with
+                `T | None` widens to `T | None`). When `False`, enforce strict
+                schema equality and raise `UnionSchemaMismatchError` on any
+                schema mismatch.
 
-        # Evolve, don't mutate `left` in place — it may be the caller's own chain.
-        return left._evolve(
-            query=left._query.union(right._query),
-            signal_schema=self_schema.clone_without_sys_signals(),
-        )
+        Note:
+            Incompatible schemas raise `UnionSchemaMismatchError`.
+        """
+        from .schema_widening import union_chains
+
+        return union_chains(self, other, widen=widen)
 
     @delta_disabled
     def subtract(  # type: ignore[override]

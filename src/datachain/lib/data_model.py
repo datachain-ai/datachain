@@ -262,6 +262,17 @@ def unwrap_optional(t: Any) -> tuple[Any, bool]:
 NULLABLE_SCALARS: "tuple[type, ...]" = (int, float, str, bool, bytes, datetime)
 
 
+def is_nullable_scalar(anno: Any) -> bool:
+    """Whether ``anno`` is a scalar in ``NULLABLE_SCALARS`` or a string ``Literal``
+    (which maps to SQL ``String``)."""
+    if anno in NULLABLE_SCALARS:
+        return True
+    if get_origin(anno) is Literal:
+        args = get_args(anno)
+        return bool(args) and all(isinstance(a, str) for a in args)
+    return False
+
+
 def union_arms(anno: Any) -> tuple[list[Any], bool]:
     """``(non_none_arms, has_none)``, arms sorted by type string for a deterministic,
     order-independent column layout (``Union[int, str]`` == ``Union[str, int]``)."""

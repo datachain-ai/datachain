@@ -16,7 +16,12 @@ from pydantic import AliasChoices
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.file import File, VideoFragment
-from datachain.lib.lerobot import LeRobotFrames, LeRobotSource
+from datachain.lib.lerobot import (
+    LeRobotFrames,
+    LeRobotSource,
+    _as_int,
+    _load_tasks,
+)
 from datachain.query import Session
 
 if TYPE_CHECKING:
@@ -36,20 +41,6 @@ _BRACE_RANGE = re.compile(r"(?:[0-9]+\.\.[0-9]+|[A-Za-z]\.\.[A-Za-z])")
 _ALLOWED_STORAGE_KWARGS = frozenset(
     {"anon", "client_config", "in_memory", "update", "versions"}
 )
-
-
-def _identity(file: File) -> tuple[str, str, str, int]:
-    return file.path, file.etag, file.version, file.size
-
-
-def _as_int(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, int):
-        return val
-    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
-        return int(val)
-    return None
 
 
 def _as_nonneg_float(val: Any) -> float | None:
@@ -87,20 +78,6 @@ def _parse_task(row: dict[str, Any], tasks: dict[int, str]) -> str | None:
     if (idx := _as_int(task)) is not None:
         return tasks.get(idx)
     return task if isinstance(task, str) else None
-
-
-def _load_tasks(raw: bytes) -> dict[int, str]:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    tasks: dict[int, str] = {}
-    for r in pq.read_table(pa.BufferReader(raw)).to_pylist():
-        t = r.get("task")
-        if t is None:
-            t = r.get("__index_level_0__")
-        if isinstance(t, str) and (idx := _as_int(r.get("task_index"))) is not None:
-            tasks[idx] = t
-    return tasks
 
 
 def _open(file: File):

@@ -1,8 +1,12 @@
 import json
 import types
-from typing import Any, Literal, get_args, get_origin
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 def _fill(annotation: Any) -> Any:  # noqa: PLR0911
@@ -53,9 +57,27 @@ class FakeLiteLLM:
         self.fail_models: set[str] = set()
         self.fatal_status: int | None = None
         self.response_model: str | None = None
+        self._outcomes: Iterator[dict[str, Any]] | None = None
+
+    def queue_outcomes(self, outcomes: Iterable[dict[str, Any]]) -> None:
+        self.calls.clear()
+        self._outcomes = iter(outcomes)
 
     def completion(self, **kwargs):
         self.calls.append(kwargs)
+        if self._outcomes is not None:
+            item = dict(next(self._outcomes))
+            if "http_status" in item:
+                exc = RuntimeError(f"http {item['http_status']}")
+                exc.status_code = item["http_status"]  # type: ignore[attr-defined]
+                raise exc
+            if "error" in item:
+                raise RuntimeError(item["error"])
+            return _response(
+                json.dumps(item),
+                self.finish_reason,
+                self.response_model,
+            )
         if self.fatal_status is not None:
             exc = RuntimeError(f"http {self.fatal_status}")
             exc.status_code = self.fatal_status  # type: ignore[attr-defined]

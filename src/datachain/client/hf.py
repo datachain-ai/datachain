@@ -214,11 +214,15 @@ class HfClient(Client):
             _raise_unavailable(e, file.get_fs_path(), file.version)
 
     async def _check_unchanged(
-        self, file: "File", *, info: dict[str, Any] | None = None
+        self,
+        file: "File",
+        *,
+        info: dict[str, Any] | None = None,
+        current: "File | None" = None,
     ) -> None:
         if file.version:
             return  # read at its revision; a bucket file has none
-        await super()._check_unchanged(file, info=info)
+        await super()._check_unchanged(file, info=info, current=current)
 
     def _is_bucket(self) -> bool:
         return self.name.partition("/")[0] == "buckets"

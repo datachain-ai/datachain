@@ -237,10 +237,10 @@ windows = dc.read_mcap("s3://bucket/logs/", topics="/joint_states", duration=10)
 windows.settings(parallel=True).map(n=message_count).save("joint_windows")
 ```
 
-Per-file columns: `mcap.*` (the file), `summary.messages`, `summary.duration` (seconds), `summary.start`, `summary.end`, `summary.topics`.
-Window columns: `mcap.mcap.*` (the file), `mcap.start`, `mcap.end`, `mcap.topics`. `topics` limits what the summary counts and what windows return.
+Per-file columns: `mcap.*` (the file), `summary` (`McapSummary`, or `McapSummary | None` with `missing="keep"`: `messages`, `duration` in seconds, `start`, `end`, `topics`).
+Window columns: `mcap.mcap.*` (the file), `mcap.start`, `mcap.end`, `mcap.topics`. `topics` limits what the summary counts and what windows return. Use `mcap.metadata("name")` + `slice.windows(duration)` on a `dc.McapSlice` to slice custom episodes.
 Messages carry `topic`, `log_time`, `publish_time` and `data` (bytes); starts, ends and message times are nanoseconds. `mcap.messages(decoder_factories=[DecoderFactory()])`, with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, fills `msg.decoded`.
-If a recording crashed before writing its summary (or was written without one), pass `allow_full_scan=True` to `dc.read_mcap()`, `mcap.messages(..., allow_full_scan=True)`, and `mcap.metadata(..., allow_full_scan=True)` to scan from the start instead. Windows seek only when the file has chunk indexes (MCAP writers' default); otherwise process each file in one pass with `mcap.messages(topics)` on `dc.read_mcap(path)`.
+By default (`missing="raise"`), files without a complete summary raise `FileError`; pass `allow_full_scan=True` to `dc.read_mcap()`, `mcap.messages(..., allow_full_scan=True)`, and `mcap.metadata(..., allow_full_scan=True)` to scan them from the start, `missing="skip"` to drop them with a warning, or `missing="keep"` (file mode only) to keep them with `summary=None`. Windows seek only when the file has chunk indexes (MCAP writers' default); otherwise process each file in one pass with `mcap.messages(topics)` on `dc.read_mcap(path)`.
 
 ### LeRobot datasets
 
@@ -271,6 +271,7 @@ scored = (
 Columns: `uid`, `source` (`dc.LeRobotSource` with `uri`, `fps`, `robot_type`, ...), `task`, `frames` (`dc.LeRobotFrames` with `.to_pandas(columns=...)` / `.to_arrow(columns=...)`), `videos` (one `dc.VideoFragment | None` per camera), `issues` (`list[str]`), plus `meta/episodes/` columns (`episode_index`, `length`, `tasks`, ...).
 Names are normalized: camera `observation.images.wrist` is `videos.observation_images_wrist`, column `data/file_index` is `data_file_index`.
 By default (`missing="raise"`), missing data or video files raise immediately; pass `missing="keep"` to keep those rows with `None` in the missing field and details in `issues`, or `missing="skip"` to drop them with a warning. `stats/` columns are dropped: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats.
+For PyTorch training, filter `dc.func.array.length("issues") == 0` (or pass `missing="skip"` to `read_lerobot()` or `to_pytorch_lerobot()`), `.order_by("uid")`, and call `.settings(cache=True).to_pytorch_lerobot(delta_timestamps=...)` for a lazy map-style `Dataset` (each sample carries `dc_uid`, plus `<key>_is_pad` masks for windowed keys).
 
 ### Search saved embeddings (follow-up questions)
 
@@ -406,6 +407,10 @@ File delta tracks source files, not model code, weights or preprocessing. For a 
 Re-run the same script unchanged (or with the bug fixed in the UDF) to reuse checkpoints already written
 to storage. Completed work still buffered in memory may repeat after a kill. Do not promise per-row
 durability or a fixed checkpoint interval. Do not rewrite the pipeline into a manual checkpointing loop.
+
+### Evaluate outputs with checks and LLM judges
+
+Run zero-token `dc.checks.*` (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`) before spending tokens (returns `Check(status, rules, details, error)` with `status` in `("pass", "fail", "error")`; use `.settings(prefetch=0)` for per-file error isolation and filter with `dc.C("x.status") == "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`). Use `dc.evals.judge()` for rubric grading (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"`, `Windowed(agg="min"|"max")`, and fails fast on 400-404), and use `dc.llm.*` for general extraction or generation. Always `.save()` judge outputs before filtering.
 
 ### Export
 

@@ -1389,6 +1389,86 @@ def test_delta_allows_changing_a_source_field_after_preserving_its_key(test_sess
     assert result.to_list("source_path", "file.path") == [("a", "out/a")]
 
 
+def test_delta_rejects_simultaneous_preserve_and_overwrite_in_mutate(test_session):
+    dc.read_values(file=[File(path="a"), File(path="b")], session=test_session).save(
+        "sim_source"
+    )
+    raw = dc.read_dataset(
+        "sim_source",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="out_path",
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        raw.mutate(out_path=C("file.path"), file__path="out/a")
+
+
+def test_delta_rejects_changing_source_key_before_preserving_result_key(test_session):
+    dc.read_values(uid=[1, 2], val=["a", "b"], session=test_session).save("uid_source")
+    raw_uid = dc.read_dataset(
+        "uid_source",
+        delta=True,
+        delta_on="uid",
+        delta_result_on="out_uid",
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        raw_uid.mutate(uid=C("uid") + 100)
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        raw_uid.fill_map(where=C("uid") > 0, uid=lambda uid: uid + 100)
+
+    def build():
+        return (
+            dc.read_dataset(
+                "file_key_source",
+                delta=True,
+                delta_on="file.path",
+                delta_result_on="out_path",
+                session=test_session,
+            )
+            .settings(prefetch=0)
+            .mutate(out_path=C("file.path"))
+            .fill_map(
+                where=C("file.size") >= 0,
+                file=lambda file: File(path=f"out/{file.path}", size=file.size),
+            )
+            .save("file_key_result")
+        )
+
+    dc.read_values(
+        file=[File(path="a", size=1), File(path="b", size=2)], session=test_session
+    ).save("file_key_source")
+    raw = dc.read_dataset(
+        "file_key_source",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="out_path",
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        raw.mutate(file__path="out/changed")
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        raw.fill_map(
+            where=C("file.size") >= 0,
+            file=lambda file: File(path=f"out/{file.path}", size=file.size),
+        )
+
+    first = build()
+    assert first.order_by("out_path").to_list("out_path", "file.path") == [
+        ("a", "out/a"),
+        ("b", "out/b"),
+    ]
+
+    dc.read_values(file=[File(path="a", size=1)], session=test_session).save(
+        "file_key_source"
+    )
+    second = build()
+    assert second.order_by("out_path").to_list("out_path", "file.path") == [
+        ("a", "out/a")
+    ]
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_delta_gen_keeps_keys_in_file_rows(test_session, changed):
     def generate(file):

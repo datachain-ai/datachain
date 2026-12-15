@@ -285,7 +285,11 @@ def test_metadata_full_scan_for_unfinalized_and_unindexed(tmp_dir, test_session)
         assert mcap.metadata("episode", allow_full_scan=True) == expected[:1]
 
 
-def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
+def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session, caplog):
+    import logging
+
+    from datachain.lib.mcap import McapSummary
+
     ep_dir, nosum_dir = tmp_dir / "ep", tmp_dir / "nosum"
     ep_dir.mkdir()
     nosum_dir.mkdir()
@@ -298,8 +302,37 @@ def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
 
     (nosum_dir / "nosum.mcap").write_bytes(build_mcap(**NO_SUMMARY_OPTS))
     uri = nosum_dir.as_uri()
+    assert dc.read_mcap(uri, session=test_session).schema["summary"] is McapSummary
+    assert (
+        dc.read_mcap(uri, missing="skip", session=test_session).schema["summary"]
+        is McapSummary
+    )
+    assert (
+        dc.read_mcap(uri, missing="keep", session=test_session).schema["summary"]
+        == McapSummary | None
+    )
+
     with pytest.raises(FileError, match="no complete summary"):
         dc.read_mcap(uri, session=test_session).to_list("summary")
+    with pytest.raises(FileError, match="no complete summary"):
+        dc.read_mcap(uri, duration=3, session=test_session).to_list("mcap")
+
+    assert dc.read_mcap(uri, missing="keep", session=test_session).to_values(
+        "summary"
+    ) == [None]
+    with pytest.raises(ValueError, match="missing='keep' is not supported"):
+        dc.read_mcap(uri, duration=3, missing="keep", session=test_session)
+    for bad_missing in ("ignore", "", None, True):
+        with pytest.raises(ValueError, match="missing must be"):
+            dc.read_mcap(uri, missing=bad_missing, session=test_session)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        assert dc.read_mcap(uri, missing="skip", session=test_session).count() == 0
+        assert (
+            dc.read_mcap(uri, duration=3, missing="skip", session=test_session).count()
+            == 0
+        )
+    assert caplog.text.count("nosum.mcap") == 2
 
     [(mcap, summary)] = dc.read_mcap(
         uri, session=test_session, allow_full_scan=True
@@ -1084,3 +1117,176 @@ def test_try_get_summary_handles_large_summary_and_overflow(tmp_dir, test_sessio
             return super().seek(offset, whence)
 
     assert _try_get_summary(_OverflowSeek(raw)) is None
+
+
+def test_mcap_slice_windows(tmp_dir, test_session):
+    import numpy as np
+
+    from datachain.lib.mcap import _duration_ns
+
+    mcap = make_mcap_file(tmp_dir, test_session, "win.mcap", build_mcap())
+    ep = McapSlice(
+        mcap=mcap,
+        start=T0,
+        end=T0 + 5 * SEC,
+        topics=["/a"],
+    )
+    it = ep.windows(2)
+    assert iter(it) is it  # lazy iterator
+    wins = list(it)
+    assert [(w.start - T0, w.end - T0) for w in wins] == [
+        (0, 2 * SEC),
+        (2 * SEC, 4 * SEC),
+        (4 * SEC, 5 * SEC),
+    ]
+    assert all(w.topics == ["/a"] for w in wins)
+    assert list(McapSlice(mcap=mcap, start=T0, end=T0).windows(2)) == []
+
+    # Exact integer arithmetic and NumPy real scalars.
+    assert _duration_ns(9_223_372_035) == 9_223_372_035_000_000_000
+    assert _duration_ns(np.int64(2)) == 2 * SEC
+    assert _duration_ns(np.float32(0.5)) == SEC // 2
+
+    # Validation runs eagerly on .windows() call, not on first next().
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        ep.windows(True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        ep.windows(np.bool_(True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duration must be positive"):
+        ep.windows(0)
+    with pytest.raises(ValueError, match="duration must be positive"):
+        ep.windows(-0.5)
+    with pytest.raises(ValueError, match="at least 1 nanosecond"):
+        ep.windows(1e-10)
+    with pytest.raises(ValueError, match="duration must be positive and finite"):
+        ep.windows(float("inf"))
+    with pytest.raises(ValueError, match="int64 nanosecond range"):
+        ep.windows(1e12)
+    with pytest.raises(ValueError, match="int64 nanosecond range"):
+        ep.windows(10**400)
+    with pytest.raises(ValueError, match="signed int64 range"):
+        McapSlice(mcap=mcap, start=(1 << 63) - 2, end=1 << 63).windows(1)
+    with pytest.raises(ValueError, match="signed int64 range"):
+        McapSlice(mcap=mcap, start=-(1 << 63) - 1, end=0).windows(1)
+
+
+def test_map_delta_result_on_keys():
+    from datachain.lib.dc.mcap import _map_delta_result_on
+
+    assert _map_delta_result_on("file", "mcap.") == "mcap"
+    assert _map_delta_result_on("file", "mcap.mcap.") == "mcap.mcap"
+    assert _map_delta_result_on(["file"], "mcap.") == ("mcap",)
+    assert _map_delta_result_on("file.path", "mcap.") == "mcap.path"
+    assert _map_delta_result_on("custom", "mcap.") == "custom"
+    # GCS versioned single-bucket and multi-bucket keys
+    assert _map_delta_result_on(("file.path", "file.version"), "mcap.") == (
+        "mcap.path",
+        "mcap.version",
+    )
+    assert _map_delta_result_on(
+        ("file.source", "file.path", "file.version"), "mcap.mcap."
+    ) == ("mcap.mcap.source", "mcap.mcap.path", "mcap.mcap.version")
+
+
+def test_delta_spec_params_hash():
+    import hashlib
+
+    from datachain.query.dataset import DeltaSpec
+
+    base = DeltaSpec(on="file.path", compare=("file.size", "file.etag"))
+    legacy = ("file.path", None, ("file.size", "file.etag"), None, False)
+    assert base.hash() == hashlib.sha256(repr(legacy).encode("utf-8")).hexdigest()
+
+    h1 = DeltaSpec(on="file.path", params_hash="opts_1").hash()
+    h2 = DeltaSpec(on="file.path", params_hash="opts_2").hash()
+    assert h1 != DeltaSpec(on="file.path").hash()
+    assert h1 != h2
+
+
+def test_read_mcap_topics_canonical_params_hash_and_empty_consistency(
+    tmp_dir, test_session
+):
+    (tmp_dir / "ep.mcap").write_bytes(build_mcap())
+    uri = tmp_dir.as_uri()
+
+    def _params_hashes(target=uri, **kwargs):
+        chain = dc.read_mcap(target, session=test_session, delta=True, **kwargs)
+        return [
+            src.delta_spec.params_hash
+            for src in chain._query.delta_sources()
+            if src.delta_spec is not None
+        ]
+
+    h_ab = _params_hashes(topics=["/a", "/b"])
+    assert len(h_ab) == 1 and h_ab[0] is not None
+    assert _params_hashes(topics=["/b", "/a", "/a"]) == h_ab
+    assert _params_hashes(topics=("/b", "/a")) == h_ab
+
+    h_all = _params_hashes(topics=None)
+    h_empty = _params_hashes(topics=[])
+    assert _params_hashes(topics=()) == h_empty
+    assert h_empty != h_all
+    assert _params_hashes(topics="/a") == _params_hashes(topics=["/a", "/a"])
+    assert _params_hashes(topics="/a") != h_ab
+    assert h_all != h_ab
+
+    # Glob and recursive selection participate in params_hash.
+    assert _params_hashes(f"{uri}/a*.mcap") != _params_hashes(f"{uri}/b*.mcap")
+    assert _params_hashes(recursive=True) != _params_hashes(recursive=False)
+
+    # topics=[] matches 0 topics while topics=None matches all topics.
+    [(empty_summary,)] = dc.read_mcap(uri, topics=[], session=test_session).to_list(
+        "summary"
+    )
+    assert empty_summary.messages == 0
+    assert empty_summary.topics == []
+    assert dc.read_mcap(uri, topics=None, session=test_session).to_values(
+        "summary.messages"
+    ) == [9]
+    assert dc.read_mcap(uri, topics=[], duration=10, session=test_session).count() == 0
+    slices_none = dc.read_mcap(
+        uri, topics=None, duration=10, session=test_session
+    ).to_values("mcap")
+    assert len(slices_none) == 1 and slices_none[0].topics == []
+    assert len(list(slices_none[0].messages())) == 9
+
+    # Canonicalized McapSlice.topics stores sorted unique names.
+    (canon_slice,) = dc.read_mcap(
+        uri, topics=["/b", "/a", "/a"], duration=10, session=test_session
+    ).to_values("mcap")
+    assert canon_slice.topics == ["/a", "/b"]
+
+
+def test_saved_delta_params_hash_handles_not_implemented_metastore(
+    tmp_dir, test_session, mocker
+):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "studio_delta"
+    logs.mkdir()
+    (logs / "ep1.mcap").write_bytes(build_mcap())
+    uri = logs.as_uri()
+
+    # Simulate Studio APIMetastore raising NotImplementedError on get_checkpoint_events.
+    mocker.patch.object(
+        test_session.catalog.metastore,
+        "get_checkpoint_events",
+        side_effect=NotImplementedError("not supported in API metastore"),
+    )
+    reset_session_job_state()
+    ds1 = dc.read_mcap(uri, topics="/a", session=test_session, delta=True).save(
+        "mcap_studio_delta"
+    )
+    assert ds1.to_values("summary.messages") == [6]
+
+    # Second save (same job and fresh job) must not crash; falls back to recompute.
+    ds2 = dc.read_mcap(uri, topics="/a", session=test_session, delta=True).save(
+        "mcap_studio_delta"
+    )
+    assert ds2.to_values("summary.messages") == [6]
+
+    reset_session_job_state()
+    ds3 = dc.read_mcap(
+        uri, topics="/b", session=test_session, delta=True, update=True
+    ).save("mcap_studio_delta")
+    assert ds3.to_values("summary.messages") == [3]

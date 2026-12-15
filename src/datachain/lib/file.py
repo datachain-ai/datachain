@@ -155,6 +155,8 @@ class FileChangedError(FileError, FileNotFoundError):
 
 
 class VFile(ABC):
+    supports_partial_read: ClassVar[bool] = False
+
     @classmethod
     @abstractmethod
     def get_vtype(cls) -> str:
@@ -164,6 +166,40 @@ class VFile(ABC):
     @abstractmethod
     def open(cls, file: "File", location: list[dict], block_size: int | None = None):
         pass
+
+    @classmethod
+    def parent(cls, file: "File", location: list[dict]) -> "File":
+        if not isinstance(location, list) or not location:
+            raise VFileError(
+                "'location' must be a non-empty list of JSONs",
+                file.source,
+                file.path,
+            )
+        if len(location) > 1:
+            raise VFileError(
+                "multiple 'location's are not supported yet", file.source, file.path
+            )
+
+        loc = location[0]
+
+        if not isinstance(loc, dict) or not isinstance(
+            parent := loc.get("parent"), dict
+        ):
+            raise VFileError("'parent' is not specified", file.source, file.path)
+
+        try:
+            parent_file = File(**parent)
+        except (TypeError, ValidationError) as exc:
+            raise VFileError(
+                "invalid 'parent' metadata", file.source, file.path
+            ) from exc
+        parent_file._set_stream(
+            file._catalog,
+            caching_enabled=file._caching_enabled,
+            download_cb=file._download_cb,
+        )
+
+        return parent_file
 
 
 class TarVFile(VFile):
@@ -199,35 +235,38 @@ class TarVFile(VFile):
         fd = client.open_object(tar_file, use_cache=True, block_size=block_size)
         return fileslice.FileSlice(fd, offset, size, file.name)
 
+
+class ZipVFile(VFile):
+    """Virtual file reader for members inside a ZIP archive.
+
+    Reads each member using byte ranges without downloading the whole archive
+    (skips full-archive prefetch). Supports STORE, DEFLATE, BZIP2, LZMA, and
+    ZSTD (requires `zstandard`). Encrypted, patched, and nested ZIP archives
+    are not supported.
+
+    Use `datachain.lib.zip.process_zip` with `.settings(prefetch=0)` in a
+    `gen()` step to create virtual `File` rows for members of a ZIP archive.
+    """
+
+    supports_partial_read: ClassVar[bool] = True
+
     @classmethod
-    def parent(cls, file: "File", location: list[dict]) -> "File":
-        if len(location) > 1:
-            raise VFileError(
-                "multiple 'location's are not supported yet", file.source, file.path
-            )
+    def get_vtype(cls) -> str:
+        return "zip"
 
-        loc = location[0]
+    @classmethod
+    def open(cls, file: "File", location: list[dict], block_size: int | None = None):
+        """Open a ZIP member by byte range without re-reading the central directory."""
+        from datachain.lib.zip import open_zip_member
 
-        if not isinstance(parent := loc.get("parent"), dict):
-            raise VFileError("'parent' is not specified", file.source, file.path)
-
-        try:
-            tar_file = File(**parent)
-        except (TypeError, ValidationError) as exc:
-            raise VFileError(
-                "invalid 'parent' metadata", file.source, file.path
-            ) from exc
-        tar_file._set_stream(
-            file._catalog,
-            caching_enabled=file._caching_enabled,
-            download_cb=file._download_cb,
-        )
-
-        return tar_file
+        return open_zip_member(cls.parent(file, location), location[0], block_size)
 
 
 class VFileRegistry:
-    _vtype_readers: ClassVar[dict[str, type["VFile"]]] = {"tar": TarVFile}
+    _vtype_readers: ClassVar[dict[str, type["VFile"]]] = {
+        "tar": TarVFile,
+        "zip": ZipVFile,
+    }
 
     @classmethod
     def register(cls, reader: type["VFile"]):
@@ -235,12 +274,19 @@ class VFileRegistry:
 
     @classmethod
     def _get_reader(cls, file: "File", location: list[dict]):
-        if len(location) == 0:
+        if (
+            not isinstance(location, list)
+            or len(location) == 0
+            or not isinstance(location[0], dict)
+        ):
             raise VFileError(
-                "'location' must not be list of JSONs", file.source, file.path
+                "'location' must be a non-empty list of JSONs",
+                file.source,
+                file.path,
             )
 
-        if not (vtype := location[0].get("vtype", "")):
+        vtype = location[0].get("vtype", "")
+        if not isinstance(vtype, str) or not vtype:
             raise VFileError("vtype is not specified", file.source, file.path)
 
         reader = cls._vtype_readers.get(vtype, None)
@@ -663,7 +709,7 @@ class File(DataModel):
 
         ``block_size`` sets the read-ahead block for uncached remote reads (0
         turns read-ahead off), and the upload part size for writes. HTTP(S)
-        reads ignore it.
+        reads honor zero for exact ranges and otherwise use backend defaults.
         """
         writing = any(ch in mode for ch in "wax+")
 
@@ -1158,6 +1204,14 @@ class File(DataModel):
         client = self._catalog.get_client(self.source)
         client.download(self, callback=self._download_cb)
 
+    def _supports_partial_read(self) -> bool:
+        if not isinstance(self.location, list) or not self.location:
+            return False
+        try:
+            return VFileRegistry._get_reader(self, self.location).supports_partial_read
+        except VFileError:
+            return False
+
     def _prefetch_target(self) -> "File":
         if self.location:
             return VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
@@ -1169,6 +1223,8 @@ class File(DataModel):
         if self._is_deleted_object():
             return False
 
+        if self._supports_partial_read():
+            return False
         file = self._prefetch_target()
         if file._is_deleted_object():
             return False
@@ -1305,7 +1361,10 @@ class File(DataModel):
             raise RuntimeError("Cannot resolve file: catalog is not set")
 
         self._raise_if_deleted()
-        if self.location:
+        parent = None
+        if self._supports_partial_read():
+            parent = VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
+        if self.location and parent is None:
             raise VFileError(
                 "Resolving a virtual file is not supported",
                 self.source,
@@ -1313,19 +1372,33 @@ class File(DataModel):
             )
 
         try:
-            client = self._catalog.get_client(self.source)
+            client = self._catalog.get_client(parent.source if parent else self.source)
         except NotImplementedError as e:
             raise RuntimeError(
-                f"Unsupported protocol for file source: {self.source}"
+                "Unsupported protocol for file source: "
+                f"{parent.source if parent else self.source}"
             ) from e
 
+        res: Self | None = None
         try:
-            converted_info = client.get_file_info(self.path)
-            # get_file_info always returns a base File; re-wrap as type(self)
-            # so resolve() preserves the subclass (TextFile, ImageFile, …).
-            res = type(self)(**converted_info.model_dump())
-            res._set_stream(self._catalog)
-            return res
+            if parent is not None:
+                parent._raise_if_deleted()
+                current = client.get_file_info(parent.path, parent.version)
+                if not current._is_deleted_object():
+                    client.check_unchanged(parent, current=current)
+                    size_ok = parent.size <= 0 or current.size == parent.size
+                    version_ok = (
+                        not parent.version
+                        or not current.version
+                        or current.version == parent.version
+                    )
+                    if size_ok and version_ok:
+                        res = self.model_copy()
+            else:
+                converted_info = client.get_file_info(self.path)
+                # get_file_info always returns a base File; re-wrap as type(self)
+                # so resolve() preserves the subclass (TextFile, ImageFile, …).
+                res = type(self)(**converted_info.model_dump())
         except (FileNotFoundError, PermissionError, OSError) as e:
             logger.warning(
                 "Error when resolving %s/%s: %s",
@@ -1334,17 +1407,22 @@ class File(DataModel):
                 str(e),
             )
 
-        res = type(self)(
-            path=self.path,
-            source=self.source,
-            size=0,
-            etag="",
-            version="",
-            is_latest=True,
-            last_modified=TIME_ZERO,
-            md5="",
+        if res is None:
+            res = type(self)(
+                path=self.path,
+                source=self.source,
+                size=0,
+                etag="",
+                version="",
+                is_latest=True,
+                last_modified=TIME_ZERO,
+                md5="",
+            )
+        res._set_stream(
+            self._catalog,
+            caching_enabled=self._caching_enabled,
+            download_cb=self._download_cb,
         )
-        res._set_stream(self._catalog)
         return res
 
     def rebase(

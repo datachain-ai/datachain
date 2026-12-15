@@ -19,14 +19,17 @@ def test_module_exports():
             DataChain,
             DataChainError,
             DataModel,
+            DatasetMergeError,
             File,
             FileError,
             Generator,
             ImageFile,
             Mapper,
+            SchemaDriftError,
             Session,
             TarVFile,
             TextFile,
+            UnionSchemaMismatchError,
         )
         from datachain.torch import (
             PytorchDataset,
@@ -73,14 +76,17 @@ def test_no_torch_deps(monkeypatch, dep):
                 DataChain,
                 DataChainError,
                 DataModel,
+                DatasetMergeError,
                 File,
                 FileError,
                 Generator,
                 ImageFile,
                 Mapper,
+                SchemaDriftError,
                 Session,
                 TarVFile,
                 TextFile,
+                UnionSchemaMismatchError,
             )
     except Exception as e:  # noqa: BLE001
         pytest.fail(f"Importing raised an exception: {e}")

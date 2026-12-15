@@ -455,7 +455,7 @@ dc.read_csv("s3://bucket/data.csv")
 dc.read_json("s3://bucket/ann.json", jmespath="images")
 dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
-# a row per MCAP file; duration=10: 10 s windows; allow_full_scan=True for no-summary files
+# a row per MCAP file; duration=10: 10 s windows; missing='raise'|'keep'|'skip'; allow_full_scan=True for no-summary files
 dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
 # LeRobot v3: a row per episode (`source`, `frames`, `videos`, `issues`); missing="raise" (default) | "keep" | "skip"
 dc.read_lerobot("s3://bucket/dataset/")
@@ -594,6 +594,9 @@ chain.to_pandas()
 chain.to_parquet("out.parquet")
 chain.to_csv("out.csv")
 chain.to_pytorch(transform=..., tokenizer=...)
+chain.to_pytorch_lerobot(
+    delta_timestamps=...
+)  # lazy map-style Dataset for read_lerobot() chains; missing="raise" (default) | "skip"
 chain.to_storage("s3://output/", signal="file", placement="filepath")
 chain.count()
 chain.sum("column")
@@ -855,6 +858,45 @@ def analyze(file: dc.File, client) -> Analysis:
    .settings(parallel=8)
    .map(result=analyze)
    .save("analyzed"))
+```
+
+**Deterministic checks and LLM judging (`dc.checks.*` vs `dc.evals.judge()` vs `dc.llm.*`):**
+
+Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(status, rules, details, error)` where `status` is `"pass"` / `"fail"` / `"error"`, `rules` holds unique fired rule IDs, and `details` is capped at 100 entries with no raw matched values), filter out non-passing rows, then run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"|"text"`, `retries=1`, `Windowed(agg="min"|"max")`, marks truncated inputs with `"[truncated]"` in `reason`, and fails fast on HTTP 400-404), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning), and `canary()` supports additive `include_defaults=True`, `strings=(...)`, and `from_metadata=False`.
+
+```python
+checked = dc.read_values(question=["2+2?"], answer=["4"]).map(
+    leak=dc.checks.secrets("answer")
+)
+scored = (
+    checked.filter(dc.C("leak.status") == "pass")
+    .settings(llm="openai/gpt-4o-mini")
+    .map(
+        grade=dc.evals.judge(
+            "answer",
+            "Is the answer correct?",
+            context="question",
+            allow_abstain=True,
+        ),
+    )
+    .save("eval_scores")
+)
+# Inspect errors/abstentions separately from failed verdicts:
+errors = scored.filter(dc.C("grade.status") == "error")
+```
+
+For storage files, pass `"file"` directly to `dc.checks.secrets("file")`, `dc.checks.pii("file")`, `dc.checks.canary("file")`, `dc.checks.patterns("file", ...)`, `dc.checks.schema("file", Model)`, or `dc.checks.media("file", mode="decode")` (`secrets`/`canary`/`patterns`/`pii` stream files, while `schema` reads the full file; matched text is never stored in `details`, and with `.settings(prefetch=0)` storage read errors are isolated in `error="read_error: ..."` with `status="error"`, or `status="fail"` when partial findings were already matched before the error), `.save(...)` the result, then filter by `dc.C("leak.status")` (`== "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`):
+
+```python
+scanned = (
+    dc.read_storage("s3://bucket/logs/")
+    .settings(prefetch=0)
+    .map(leak=dc.checks.secrets("file"))
+    .save("scanned_logs")
+)
+flagged = scanned.filter(dc.C("leak.status") == "fail")
+read_errors = scanned.filter(dc.C("leak.status") == "error")
+needs_review = scanned.filter(dc.C("leak.status") != "pass")
 ```
 
 **Metadata analytics (no Python needed):**
