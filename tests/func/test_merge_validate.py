@@ -1,11 +1,16 @@
 from collections import Counter
+from unittest.mock import patch
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.sql.functions import FunctionElement
 
 import datachain as dc
 from datachain import DataModel, func
 from datachain.lib.dc import DatasetMergeError
+from datachain.query.dataset import SQLJoin, _has_nondeterministic_query
+from datachain.sql.types import String
+from tests.utils import skip_if_not_sqlite
 
 
 @pytest.mark.parametrize("join_kind", ["inner", "left", "full"])
@@ -136,12 +141,6 @@ def test_merge_validate_expression_and_constant_keys(test_session):
         .order_by("k")
         .to_list()
     ) == [("aa1", 1, "xx1", 1), ("bb2", 2, "yy2", 2)]
-
-    one_l = dc.read_values(id=[1], session=test_session)
-    one_r = dc.read_values(id=[2], session=test_session)
-    assert one_l.merge(
-        one_r, on=sa.false(), right_on=sa.false(), inner=True, validate="m:1"
-    ).to_list() == [(1, 2)]
 
     assert (
         l_code.merge(
@@ -311,10 +310,6 @@ def test_merge_validate_null_keys_and_falsy_values(test_session):
         r_comp, on=["k1", "k2"], inner=True, validate="m:1"
     ).to_list() == [("a", "x", 1, "a", "x", 10)]
 
-    assert (
-        len(l_single.merge(r_single, on="k", right_on=sa.null(), inner=True).to_list())
-        == 6
-    )
     with pytest.raises(DatasetMergeError, match="literal NULL"):
         l_single.merge(r_single, on="k", right_on=sa.null(), validate="1:1")
 
@@ -576,3 +571,314 @@ def test_merge_validate_nondeterministic_inputs_use_single_snapshot(
     assert left_calls == []
     assert set(wh.get_temp_table_names()) == before_tmp
     assert failing._query.temp_table_names == []
+
+
+@skip_if_not_sqlite
+def test_merge_validate_constant_keys(test_session):
+    one_l = dc.read_values(id=[1], session=test_session)
+    one_r = dc.read_values(id=[2], session=test_session)
+    assert one_l.merge(
+        one_r, on=sa.false(), right_on=sa.false(), inner=True, validate="m:1"
+    ).to_list() == [(1, 2)]
+
+
+@skip_if_not_sqlite
+def test_merge_validate_unvalidated_null_right_on(test_session):
+    l_single = dc.read_values(k=[None, None, "a"], lv=[1, 2, 3], session=test_session)
+    r_single = dc.read_values(
+        k=[None, None, "a"], rv=[10, 20, 30], session=test_session
+    )
+    assert (
+        len(l_single.merge(r_single, on="k", right_on=sa.null(), inner=True).to_list())
+        == 6
+    )
+
+
+def test_merge_validate_zero_copy_on_deterministic_steps_and_snapshot_on_limit(
+    test_session,
+):
+    dc.read_values(k=[1, 2, 3], v=["a", "b", "c"], session=test_session).save(
+        "test_merge_validate_zero_copy_l"
+    )
+    dc.read_values(k=[1, 2, 3], w=["x", "y", "z"], session=test_session).save(
+        "test_merge_validate_zero_copy_r"
+    )
+    saved_l = (
+        dc.read_dataset("test_merge_validate_zero_copy_l", session=test_session)
+        .filter(dc.C("k") > 0)
+        .select("k", "v")
+        .mutate(k2=dc.C("k") * 10)
+    )
+    saved_r = (
+        dc.read_dataset("test_merge_validate_zero_copy_r", session=test_session)
+        .filter(dc.C("k") > 1)
+        .mutate(w2=dc.C("w"))
+        .select("k", "w2")
+    )
+
+    wh = test_session.catalog.warehouse
+    before_tmp = set(wh.get_temp_table_names())
+    with patch.object(wh, "insert_into", wraps=wh.insert_into) as spy_insert:
+        rows = (
+            saved_l.merge(saved_r, on="k", inner=True, validate="1:1")
+            .order_by("k")
+            .to_list()
+        )
+        assert spy_insert.call_count == 0
+    assert rows == [(2, "b", 20, 2, "y"), (3, "c", 30, 3, "z")]
+    assert set(wh.get_temp_table_names()) == before_tmp
+
+    def _rv_pair():
+        l_rv = (
+            dc.read_values(k=[1, 2, 3], v=["a", "b", "c"], session=test_session)
+            .filter(dc.C("k") > 0)
+            .select("k", "v")
+        )
+        r_rv = dc.read_values(
+            k=[1, 2, 3], w=["x", "y", "z"], session=test_session
+        ).mutate(w2=dc.C("w"))
+        return l_rv, r_rv
+
+    l_plain, r_plain = _rv_pair()
+    with patch.object(wh, "insert_into", wraps=wh.insert_into) as spy_plain:
+        l_plain.merge(r_plain, on="k", inner=True).to_list()
+        plain_inserts = spy_plain.call_count
+
+    l_val, r_val = _rv_pair()
+    with patch.object(wh, "insert_into", wraps=wh.insert_into) as spy_val:
+        val_rows = (
+            l_val.merge(r_val, on="k", inner=True, validate="1:1")
+            .order_by("k")
+            .to_list()
+        )
+        assert spy_val.call_count == plain_inserts
+    assert val_rows == [
+        (1, "a", 1, "x"),
+        (2, "b", 2, "y"),
+        (3, "c", 3, "z"),
+    ]
+
+    with patch.object(wh, "insert_into", wraps=wh.insert_into) as spy_lim:
+        lim_rows = (
+            saved_l.merge(saved_r.limit(2), on="k", inner=True, validate="m:1")
+            .order_by("k")
+            .to_list()
+        )
+        assert spy_lim.call_count == 1
+    assert len(lim_rows) == 2
+    assert set(wh.get_temp_table_names()) == before_tmp
+
+
+def test_merge_validate_snapshot_preserves_duplicate_sys_ids(test_session):
+    left = dc.read_values(k=[1, 2], session=test_session)
+    right = dc.read_values(k=[1, 2], session=test_session).mutate(sys__id=1).sample(2)
+    assert left.merge(right, on="k", inner=True, validate="m:1").order_by(
+        "k"
+    ).to_list() == [(1, 1), (2, 2)]
+    with pytest.raises(DatasetMergeError, match="duplicate key: 1"):
+        left.merge(right, on="sys.id", validate="m:1").to_list()
+
+    nested = left.merge(dc.read_values(k=[1, 2], session=test_session), on="k").map(
+        x=lambda k: k + 1, output=int
+    )
+    assert nested.merge(left, on="k", inner=True).order_by("k").to_list() == [
+        (1, 1, 2, 1),
+        (2, 2, 3, 2),
+    ]
+    join_step = nested.merge(left, on="k")._query.steps[-1]
+    assert isinstance(join_step, SQLJoin)
+    temps: list[str] = []
+    try:
+        subq = join_step.get_query(nested._query, temps, materialize=False)
+        assert (
+            "__dc_sys_id" not in test_session.catalog.warehouse.get_table(temps[-1]).c
+        )
+        assert "__dc_sys_id" not in str(subq)
+    finally:
+        test_session.catalog.warehouse.cleanup_tables(temps)
+
+
+def test_merge_validate_rejects_invalid_sequence_keys(test_session):
+    left = dc.read_values(k=["a"], session=test_session)
+    right = dc.read_values(k=["a"], session=test_session)
+
+    for kwargs in (
+        {"on": "k", "right_on": [None], "validate": "1:m"},
+        {"on": "k", "right_on": [None]},
+        {"on": [None], "validate": "m:1"},
+        {"on": [123], "validate": "1:1"},
+        {"on": b"k", "validate": "1:1"},
+        {"on": [], "validate": "1:1"},
+        {"on": "k", "right_on": [], "validate": "1:1"},
+        {"on": "k", "right_on": [sa.null()], "validate": "1:1"},
+        {"on": "k", "right_on": sa.null().label("n"), "validate": "1:1"},
+        {"on": sa.tuple_(), "right_on": sa.tuple_(), "validate": "1:1"},
+    ):
+        with pytest.raises(DatasetMergeError):
+            left.merge(right, **kwargs)  # type: ignore[arg-type]
+
+    for null_key in (
+        sa.literal(None),
+        sa.cast(sa.null(), sa.Integer),
+        sa.type_coerce(sa.null(), sa.Integer),
+        sa.cast(sa.literal(None), sa.Integer).label("n"),
+        func.cast(func.literal(None), int),
+    ):
+        with pytest.raises(DatasetMergeError, match="literal NULL"):
+            left.merge(right, on="k", right_on=null_key, validate="1:1")
+
+
+def test_merge_validate_rejects_incompatible_key_types_and_collations(test_session):
+    l_int = dc.read_values(k=[1], s=["a"], session=test_session)
+    r_str = dc.read_values(k=["1", "01"], s=["b", "c"], session=test_session)
+    r_float = dc.read_values(k=[1.0], session=test_session)
+    r_bool = dc.read_values(k=[True], session=test_session)
+    r_bytes = dc.read_values(k=[b"a"], session=test_session)
+    r_opt_int = dc.read_values(k=[1], output={"k": int | None}, session=test_session)
+
+    for mode in ("1:1", "m:1", "1:m"):
+        with pytest.raises(DatasetMergeError, match="Incompatible key types"):
+            l_int.merge(r_str, on="k", inner=True, validate=mode)
+
+    with pytest.raises(DatasetMergeError, match="Incompatible key types"):
+        r_float.merge(r_str, on="k", validate="1:1")
+    with pytest.raises(DatasetMergeError, match="Incompatible key types"):
+        l_int.merge(r_bool, on="k", validate="1:1")
+    with pytest.raises(DatasetMergeError, match="Incompatible key types"):
+        r_str.merge(r_bytes, on="k", validate="1:1")
+    with pytest.raises(DatasetMergeError, match="Incompatible key types"):
+        l_int.merge(
+            r_str,
+            on=sa.tuple_(l_int.c("k"), l_int.c("s")),
+            right_on=sa.tuple_(r_str.c("k"), r_str.c("s")),
+            validate="1:1",
+        )
+    with pytest.raises(DatasetMergeError, match="Incompatible key collations"):
+        l_int.merge(
+            r_str,
+            on=l_int.c("s").collate("NOCASE"),
+            right_on="k",
+            validate="1:1",
+        )
+
+    if test_session.catalog.warehouse.db.dialect.name == "sqlite":
+        assert l_int.merge(r_float, on="k", inner=True, validate="1:1").to_list() == [
+            (1, "a", 1.0)
+        ]
+    assert l_int.merge(r_opt_int, on="k", inner=True, validate="1:1").to_list() == [
+        (1, "a", 1)
+    ]
+
+
+@skip_if_not_sqlite
+def test_merge_validate_allows_binary_collation_with_plain_str(test_session):
+    left = dc.read_values(s=["a", "b"], lv=[1, 2], session=test_session)
+    right = dc.read_values(s=["a", "b"], rv=[10, 20], session=test_session)
+    for coll in ("BINARY", "binary"):
+        rows = (
+            left.merge(
+                right,
+                on=left.c("s").collate(coll),
+                right_on="s",
+                inner=True,
+                validate="1:1",
+            )
+            .order_by("lv")
+            .to_list()
+        )
+        assert rows == [("a", 1, "a", 10), ("b", 2, "b", 20)]
+
+
+def test_merge_validate_cast_and_type_coerce_keys(test_session):
+    l_int = dc.read_values(k=[1, 2], lv=["a", "b"], session=test_session)
+    r_str = dc.read_values(k=["1", "2"], rv=["x", "y"], session=test_session)
+    expected = [(1, "a", "1", "x"), (2, "b", "2", "y")]
+
+    assert (
+        l_int.merge(
+            r_str, on=func.cast("k", str), right_on="k", inner=True, validate="1:1"
+        )
+        .order_by("k")
+        .to_list()
+        == expected
+    )
+    assert (
+        l_int.merge(
+            r_str,
+            on=sa.cast(l_int.c("k"), String()),
+            right_on="k",
+            inner=True,
+            validate="1:1",
+        )
+        .order_by("k")
+        .to_list()
+        == expected
+    )
+    assert r_str.merge(
+        r_str,
+        on=sa.type_coerce(r_str.c("k"), String()),
+        right_on="k",
+        inner=True,
+        validate="1:1",
+    ).order_by("k").to_list() == [("1", "x", "1", "x"), ("2", "y", "2", "y")]
+
+    l_float = dc.read_values(k=[1.1, 1.2], session=test_session)
+    with pytest.raises(DatasetMergeError, match="duplicate key: 1"):
+        l_float.merge(
+            l_int,
+            on=func.cast("k", int),
+            right_on="k",
+            inner=True,
+            validate="1:1",
+        ).to_list()
+
+
+def test_merge_validate_pattern_read_storage_and_volatile_functions(
+    test_session, tmp_path
+):
+    class _NamelessFn(FunctionElement):
+        type = sa.Integer()
+
+    assert not _has_nondeterministic_query(sa.select(_NamelessFn()))
+    assert _has_nondeterministic_query(sa.select(sa.func.current_timestamp()))
+    assert _has_nondeterministic_query(sa.select(sa.func.now()))
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "x.txt").write_text("hi")
+    left = dc.read_storage(f"{tmp_path}/**/a/*.txt", session=test_session)
+    right = dc.read_values(path=["a/x.txt"], tag=[1], session=test_session).save(
+        "test_merge_validate_pattern_r"
+    )
+
+    wh = test_session.catalog.warehouse
+    before_tmp = set(wh.get_temp_table_names())
+    with patch.object(wh, "insert_into", wraps=wh.insert_into) as spy_insert:
+        rows = left.merge(
+            right, on="file.path", right_on="path", validate="1:1"
+        ).to_list("file.path", "tag")
+        assert spy_insert.call_count == 0
+    assert rows == [("a/x.txt", 1)]
+    assert set(wh.get_temp_table_names()) == before_tmp
+
+    l_ts = dc.read_values(k=[1, 2], session=test_session).save(
+        "test_merge_validate_vol_l"
+    )
+    r_ts_base = dc.read_values(k=[1, 2], session=test_session).save(
+        "test_merge_validate_vol_r"
+    )
+    volatile_fns = (
+        (sa.func.now(), sa.func.current_timestamp())
+        if wh.db.dialect.name == "sqlite"
+        else (sa.func.now(),)
+    )
+    for volatile_fn in volatile_fns:
+        r_ts = r_ts_base.mutate(ts=volatile_fn)
+        with patch.object(wh, "insert_into", wraps=wh.insert_into) as spy_vol:
+            ts_rows = (
+                l_ts.merge(r_ts, on="k", inner=True, validate="m:1")
+                .order_by("k")
+                .to_list("k", "right_k")
+            )
+            assert spy_vol.call_count == 1
+        assert ts_rows == [(1, 1), (2, 2)]
+        assert set(wh.get_temp_table_names()) == before_tmp

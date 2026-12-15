@@ -70,6 +70,7 @@ from datachain.lib.signal_schema import (
     merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
+from datachain.lib.utils import unique_name
 from datachain.progress import (
     CombinedDownloadCallback,
     TqdmCombinedDownloadCallback,
@@ -2218,6 +2219,27 @@ class SQLUnion(Step):
         )
 
 
+def _has_nondeterministic_query(query: Select) -> bool:
+    for elem in iterate(query):
+        if isinstance(elem, Select) and (
+            elem._limit_clause is not None or elem._offset_clause is not None
+        ):
+            return True
+        if isinstance(elem, sa.sql.functions.FunctionElement):
+            name = (getattr(elem, "name", None) or "").lower()
+            if name.startswith("rand") or name in {
+                "any_value",
+                "current_timestamp",
+                "generateuuidv4",
+                "now",
+                "uuid",
+            }:
+                return True
+        if isinstance(elem, TextClause):
+            return True
+    return False
+
+
 def _as_nullable_scalar(column: Any) -> Any:
     """Re-type a join column nullable so an outer-join NULL survives instead of
     coercing to the type default. This applies to a model's leaves too: an
@@ -2312,27 +2334,49 @@ class SQLJoin(Step):
             )
 
         if not (
-            (materialize and dq.steps)
+            (materialize and _has_nondeterministic_query(query))
             or any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps)
         ):
             return query.subquery(dq.table.name)
 
         warehouse = self.catalog.warehouse
-        sys_cols = {c.name for c in warehouse.dataset_row_cls.sys_columns()}
+        subq_cols = list(query.subquery().columns)
+        sys_cols = (
+            {c.name for c in warehouse.dataset_row_cls.sys_columns()}
+            if materialize
+            else set()
+        )
         columns = [
             c if isinstance(c, Column) else Column(c.name, c.type)
-            for c in query.subquery().columns
+            for c in subq_cols
             if c.name not in sys_cols
         ]
+        orig_sys_id_col: str | None = None
+        sys_id_col = (
+            next((c for c in subq_cols if c.name == "sys__id"), None)
+            if materialize
+            else None
+        )
+        if sys_id_col is not None:
+            orig_sys_id_col = unique_name(
+                "__dc_sys_id", {c.name.lower() for c in subq_cols}
+            )
+            columns.append(Column(orig_sys_id_col, sys_id_col.type))
+            query = query.add_columns(
+                query.selected_columns["sys__id"].label(orig_sys_id_col)
+            )
         table = warehouse.create_dataset_rows_table(
             warehouse.temp_table_name(), columns=columns
         )
         temp_tables.append(table.name)
-        warehouse.insert_into(
-            table,
-            query,
-            preserve_sys_ids="sys__id" in query.selected_columns,
-        )
+        warehouse.insert_into(table, query)
+        if orig_sys_id_col is not None:
+            projected = [
+                table.c[orig_sys_id_col].label("sys__id") if c.name == "sys__id" else c
+                for c in table.c
+                if c.name != orig_sys_id_col
+            ]
+            return sa.select(*projected).select_from(table).subquery(dq.table.name)
         return table.select().subquery(dq.table.name)
 
     def bind_and_validate_expression(

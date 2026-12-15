@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import sqlalchemy as sa
@@ -11,13 +12,17 @@ if TYPE_CHECKING:
     from datachain.query.dataset import DatasetQuery, SQLJoin
 
 
-def _flatten_keys(keys: list[ColumnElement]) -> list[ColumnElement]:
+def flatten_keys(keys: Sequence[ColumnElement]) -> list[ColumnElement]:
     scalar_keys: list[ColumnElement] = []
     for k in keys:
-        if isinstance(k, sa.sql.elements.Label):
-            scalar_keys.extend(_flatten_keys([k.element]))
+        if isinstance(k, (sa.sql.elements.Label, sa.sql.elements.Grouping)):
+            elem = k.element
+            if isinstance(elem, ColumnElement):
+                scalar_keys.extend(flatten_keys([elem]))
+            else:
+                scalar_keys.append(k)
         elif isinstance(k, sa.sql.elements.Tuple):
-            scalar_keys.extend(_flatten_keys(list(k.clauses)))
+            scalar_keys.extend(flatten_keys(list(k.clauses)))
         else:
             scalar_keys.append(k)
     return scalar_keys
@@ -61,7 +66,13 @@ class MergeValidation:
         keys = self.left_keys if side == "left" else self.right_keys
         q1, q2 = (source, None) if side == "left" else (None, source)
         bound_keys = [join.bind_and_validate_expression(k, q1, q2) for k in keys]
-        scalar_keys = _flatten_keys(bound_keys)
+        scalar_keys = flatten_keys(bound_keys)
+        if not scalar_keys:
+            from datachain.lib.dc.merge import DatasetMergeError
+
+            raise DatasetMergeError(
+                self.on, self.right_on, "Merge keys must not be empty"
+            )
         key_subq = (
             sa.select(*(k.label(f"_k{i}") for i, k in enumerate(scalar_keys)))
             .select_from(source)
