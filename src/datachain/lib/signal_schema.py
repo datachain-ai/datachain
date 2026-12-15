@@ -623,7 +623,7 @@ class SignalSchema:
                 pending.append(st)
         if staged and pending:
             for st in pending:
-                ModelStore.register(st, overwrite=not issubclass(st, DataModel))
+                ModelStore.register(st)
         return type_name
 
     def serialize(self) -> dict[str, Any]:
@@ -643,7 +643,7 @@ class SignalSchema:
                 _to_register=to_register,
             )
         for st in to_register:
-            ModelStore.register(st, overwrite=not issubclass(st, DataModel))
+            ModelStore.register(st)
         if custom_types:
             signals["_custom_types"] = custom_types
         return signals

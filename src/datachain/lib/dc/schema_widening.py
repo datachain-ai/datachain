@@ -1,3 +1,4 @@
+import keyword
 import types
 from collections import Counter
 from collections.abc import Mapping
@@ -16,11 +17,13 @@ from typing import (
 )
 
 import sqlalchemy
+from pydantic import BaseModel
 
 from datachain.func import literal
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import (
     TYPE_TAG_FIELD,
+    DataModel,
     arm_selector,
     union_layout,
     unwrap_optional,
@@ -30,6 +33,7 @@ from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema, SignalSchemaError
 from datachain.lib.signal_schema_compat import (
     _inherited_added_file_fields,
+    is_real_builtin_model,
     resolve_file_origin,
 )
 from datachain.lib.utils import DataChainColumnError
@@ -50,8 +54,6 @@ from datachain.query.schema import DEFAULT_DELIMITER, C, Column
 from datachain.sql.types import Array, SQLType
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
-
     from .datachain import DataChain
 
 T = TypeVar("T", bound="DataChain")
@@ -247,6 +249,63 @@ def _same_type(t1: Any, t2: Any, _seen: set[tuple[int, int]] | None = None) -> b
         seen.discard(pair)
 
 
+def _common_model_base(
+    l_model: type[BaseModel], r_model: type[BaseModel]
+) -> type[BaseModel] | None:
+    r_mro = set(r_model.__mro__)
+    for base in l_model.__mro__:
+        if (
+            base in r_mro
+            and base not in (DataModel, BaseModel)
+            and issubclass(base, BaseModel)
+        ):
+            return base
+    return None
+
+
+def _builtin_file_base(file_cls: type[File]) -> type[File]:
+    for base in file_cls.__mro__:
+        if (
+            isinstance(base, type)
+            and issubclass(base, File)
+            and is_real_builtin_model(base, ModelStore._base_name(base))
+        ):
+            return base
+    return File
+
+
+def _compatible_file_origins(src_file: type[File], dst_file: type[File]) -> bool:
+    if issubclass(src_file, dst_file) or issubclass(dst_file, src_file):
+        return True
+    if ModelStore._base_name(src_file) != ModelStore._base_name(dst_file):
+        return False
+    src_base = _builtin_file_base(src_file)
+    dst_base = _builtin_file_base(dst_file)
+    return issubclass(src_base, dst_base) or issubclass(dst_base, src_base)
+
+
+def _incompatible_type_error(
+    col_label: str, l_type: Any, r_type: Any
+) -> UnionSchemaMismatchError:
+    l_str = SignalSchema._type_to_str(l_type, register_pydantic=False)
+    r_str = SignalSchema._type_to_str(r_type, register_pydantic=False)
+    l_inner, _ = unwrap_optional(l_type)
+    r_inner, _ = unwrap_optional(r_type)
+    if {l_inner, r_inner} == {int, float}:
+        hint = (
+            f". Use .mutate({col_label}=func.cast('{col_label}', float)) "
+            "to cast explicitly before union()"
+            if col_label.isidentifier() and not keyword.iskeyword(col_label)
+            else ". Use func.cast(..., float) to cast explicitly before union()"
+        )
+    else:
+        hint = ""
+    return UnionSchemaMismatchError(
+        f"Cannot perform union. Incompatible column types for "
+        f"'{col_label}' ({l_str} vs {r_str}){hint}"
+    )
+
+
 class _UnionSchemaWidener:
     """Align compatible schemas for ``union()`` and ``delta`` by promoting ``T`` to
     ``Optional[T]`` and projecting typed SQL ``NULL``s for additive ``Optional``
@@ -358,14 +417,17 @@ class _UnionSchemaWidener:
             return False
         src_file = resolve_file_origin(src_model)
         dst_file = resolve_file_origin(dst_model)
-        if (
+        if (src_file is None) != (dst_file is None) or (
             src_file is not None
             and dst_file is not None
-            and any(
-                f in src_fields
-                and src_file._inherits_added_field(f)
-                != dst_file._inherits_added_field(f)
-                for f in File._ADDED_COLUMNS
+            and (
+                not _compatible_file_origins(src_file, dst_file)
+                or any(
+                    f in src_fields
+                    and src_file._inherits_added_field(f)
+                    != dst_file._inherits_added_field(f)
+                    for f in File._ADDED_COLUMNS
+                )
             )
         ):
             return False
@@ -403,9 +465,10 @@ class _UnionSchemaWidener:
         r_type: Any,
         *,
         in_collection: bool = False,
+        forward_only: bool = False,
     ) -> Any:
         if _same_type(l_type, r_type):
-            return l_type
+            return r_type if forward_only else l_type
 
         l_layout, r_layout = union_layout(l_type), union_layout(r_type)
         l_inner, l_opt = unwrap_optional(l_type)
@@ -414,48 +477,27 @@ class _UnionSchemaWidener:
             r_layout is not None and r_layout.use_slots
         )
 
-        if not multi_arm:
+        if not multi_arm and not (forward_only and l_opt and not r_opt):
             if _same_type(l_inner, r_inner):
-                return l_inner | None
+                return (r_inner | None) if forward_only else (l_inner | None)
 
             col_path = (*path, name)
             if ModelStore.is_pydantic(l_inner) and ModelStore.is_pydantic(r_inner):
-                r_to_l = self._can_widen_model_to(
-                    r_inner,
-                    l_inner,
-                    src_side=1,
-                    path=col_path,
-                    in_collection=in_collection,
-                )
-                l_to_r = self._can_widen_model_to(
+                chosen = self._pick_model_target(
+                    col_path,
                     l_inner,
                     r_inner,
-                    src_side=0,
-                    path=col_path,
                     in_collection=in_collection,
+                    forward_only=forward_only,
                 )
-                chosen: Any = None
-                if r_to_l and l_to_r:
-                    if issubclass(l_inner, r_inner):
-                        chosen = r_inner
-                    elif issubclass(r_inner, l_inner):
-                        chosen = l_inner
-                    else:
-                        chosen = min(
-                            (l_inner, r_inner),
-                            key=lambda m: (
-                                bool(vars(m).get("_is_synthetic", False)),
-                                ModelStore.get_name(m),
-                            ),
-                        )
-                elif r_to_l:
-                    chosen = l_inner
-                elif l_to_r:
-                    chosen = r_inner
                 if chosen is not None:
                     return (chosen | None) if (l_opt or r_opt) else chosen
                 self._raise_model_mismatch(
-                    col_path, l_inner, r_inner, in_collection=in_collection
+                    col_path,
+                    l_inner,
+                    r_inner,
+                    in_collection=in_collection,
+                    forward_only=forward_only,
                 )
 
             origin = get_origin(l_inner)
@@ -463,7 +505,12 @@ class _UnionSchemaWidener:
                 l_args, r_args = get_args(l_inner), get_args(r_inner)
                 if origin is list and len(l_args) == len(r_args) == 1:
                     w_elem = self._pick_target_type(
-                        path, name, l_args[0], r_args[0], in_collection=True
+                        path,
+                        name,
+                        l_args[0],
+                        r_args[0],
+                        in_collection=True,
+                        forward_only=forward_only,
                     )
                     merged: Any = origin[w_elem]
                     return (merged | None) if (l_opt or r_opt) else merged
@@ -473,36 +520,113 @@ class _UnionSchemaWidener:
                     and _same_type(l_args[0], r_args[0])
                 ):
                     w_val = self._pick_target_type(
-                        path, name, l_args[1], r_args[1], in_collection=True
+                        path,
+                        name,
+                        l_args[1],
+                        r_args[1],
+                        in_collection=True,
+                        forward_only=forward_only,
                     )
                     merged = origin[l_args[0], w_val]
                     return (merged | None) if (l_opt or r_opt) else merged
 
-        l_str = SignalSchema._type_to_str(l_type, register_pydantic=False)
-        r_str = SignalSchema._type_to_str(r_type, register_pydantic=False)
         if (
             not path
             and not in_collection
             and (l_layout is not None or r_layout is not None)
         ):
+            l_str = SignalSchema._type_to_str(l_type, register_pydantic=False)
+            r_str = SignalSchema._type_to_str(r_type, register_pydantic=False)
             raise DataChainColumnError(
                 name,
                 f"cannot union a '{l_str}' signal with a '{r_str}' signal; "
                 "align the column types before union()",
             )
-        col_label = ".".join((*path, name))
-        raise UnionSchemaMismatchError(
-            f"Cannot perform union. Incompatible column types for "
-            f"'{col_label}' ({l_str} vs {r_str})"
+        raise _incompatible_type_error(".".join((*path, name)), l_type, r_type)
+
+    def _pick_model_target(
+        self,
+        col_path: tuple[str, ...],
+        l_inner: type[BaseModel],
+        r_inner: type[BaseModel],
+        *,
+        in_collection: bool,
+        forward_only: bool,
+    ) -> type[BaseModel] | None:
+        l_to_r = self._can_widen_model_to(
+            l_inner,
+            r_inner,
+            src_side=0,
+            path=col_path,
+            in_collection=in_collection,
         )
+        r_to_l = self._can_widen_model_to(
+            r_inner,
+            l_inner,
+            src_side=1,
+            path=col_path,
+            in_collection=in_collection,
+        )
+        if forward_only:
+            # Delta allows only same-model evolution or widening to a broader
+            # base/superset; narrowing File -> ImageFile with identical fields
+            # is rejected so existing rows are not re-typed to a subclass.
+            if l_to_r and (
+                not r_to_l
+                or issubclass(l_inner, r_inner)
+                or ModelStore._base_name(l_inner) == ModelStore._base_name(r_inner)
+            ):
+                return r_inner
+            return None
+
+        chosen: type[BaseModel] | None = None
+        if r_to_l and l_to_r:
+            if issubclass(l_inner, r_inner):
+                chosen = r_inner
+            elif issubclass(r_inner, l_inner):
+                chosen = l_inner
+            elif ModelStore._base_name(l_inner) == ModelStore._base_name(r_inner):
+                chosen = min(
+                    (l_inner, r_inner),
+                    key=lambda m: (
+                        bool(vars(m).get("_is_synthetic", False)),
+                        -ModelStore.get_version(m),
+                    ),
+                )
+        elif r_to_l:
+            chosen = l_inner
+        elif l_to_r:
+            chosen = r_inner
+
+        if (
+            chosen is None
+            and (common := _common_model_base(l_inner, r_inner)) is not None
+            and self._can_widen_model_to(
+                l_inner,
+                common,
+                src_side=0,
+                path=col_path,
+                in_collection=in_collection,
+            )
+            and self._can_widen_model_to(
+                r_inner,
+                common,
+                src_side=1,
+                path=col_path,
+                in_collection=in_collection,
+            )
+        ):
+            chosen = common
+        return chosen
 
     def _raise_model_mismatch(
         self,
         path: tuple[str, ...],
-        l_model: "type[BaseModel]",
-        r_model: "type[BaseModel]",
+        l_model: type[BaseModel],
+        r_model: type[BaseModel],
         *,
         in_collection: bool,
+        forward_only: bool = False,
     ) -> None:
         l_fields, r_fields = l_model.model_fields, r_model.model_fields
         prefix = f"{'.'.join(path)}." if path else ""
@@ -511,28 +635,19 @@ class _UnionSchemaWidener:
         for k in l_fields.keys() & r_fields.keys():
             l_t: Any = l_fields[k].annotation
             r_t: Any = r_fields[k].annotation
-            if not (
-                self._can_widen_type_to(
-                    l_t, r_t, src_side=0, path=(*path, k), in_collection=in_collection
-                )
-                or self._can_widen_type_to(
+            ok = self._can_widen_type_to(
+                l_t, r_t, src_side=0, path=(*path, k), in_collection=in_collection
+            ) or (
+                not forward_only
+                and self._can_widen_type_to(
                     r_t, l_t, src_side=1, path=(*path, k), in_collection=in_collection
                 )
-            ):
-                l_str = SignalSchema._type_to_str(l_t, register_pydantic=False)
-                r_str = SignalSchema._type_to_str(r_t, register_pydantic=False)
-                raise UnionSchemaMismatchError(
-                    f"Cannot perform union. Incompatible column types for "
-                    f"'{prefix}{k}' ({l_str} vs {r_str})"
-                )
+            )
+            if not ok:
+                raise _incompatible_type_error(f"{prefix}{k}", l_t, r_t)
         if only_l or only_r:
             raise UnionSchemaMismatchError.from_column_sets(only_l, only_r)
-        l_str = SignalSchema._type_to_str(l_model, register_pydantic=False)
-        r_str = SignalSchema._type_to_str(r_model, register_pydantic=False)
-        raise UnionSchemaMismatchError(
-            f"Cannot perform union. Incompatible column types for "
-            f"'{'.'.join(path)}' ({l_str} vs {r_str})"
-        )
+        raise _incompatible_type_error(".".join(path), l_model, r_model)
 
     # ── Phase 2: Project each input side onto the chosen target schema ───────
 
@@ -727,15 +842,17 @@ class _UnionSchemaWidener:
         for name, l_type in l_map.items():
             r_type = r_map[name]
             if not _same_type(l_type, r_type):
-                l_str = SignalSchema._type_to_str(l_type, register_pydantic=False)
-                r_str = SignalSchema._type_to_str(r_type, register_pydantic=False)
-                raise UnionSchemaMismatchError(
-                    f"Cannot perform union. Incompatible column types for "
-                    f"'{name}' ({l_str} vs {r_str})"
-                )
+                raise _incompatible_type_error(name, l_type, r_type)
         _UnionSchemaWidener._check_duplicate_sql_columns(SignalSchema(l_map))
 
-    def align(self, left: "T", right: "T", *, widen: bool = True) -> "tuple[T, T]":
+    def align(
+        self,
+        left: "T",
+        right: "T",
+        *,
+        widen: bool = True,
+        forward_only: bool = False,
+    ) -> "tuple[T, T]":
         if not widen:
             self._validate_strict_union(left, right)
             return left, right
@@ -757,7 +874,9 @@ class _UnionSchemaWidener:
         r_map = {k: v for k, v in rvals.items() if k != "sys"}
 
         only_left = {
-            k for k, v in l_map.items() if k not in r_map and not unwrap_optional(v)[1]
+            k
+            for k, v in l_map.items()
+            if k not in r_map and (forward_only or not unwrap_optional(v)[1])
         }
         only_right = {
             k for k, v in r_map.items() if k not in l_map and not unwrap_optional(v)[1]
@@ -769,7 +888,7 @@ class _UnionSchemaWidener:
         for name in dict.fromkeys([*l_map, *r_map]):
             if name in l_map and name in r_map:
                 widened[name] = self._pick_target_type(
-                    (), name, l_map[name], r_map[name]
+                    (), name, l_map[name], r_map[name], forward_only=forward_only
                 )
             else:
                 widened[name] = l_map[name] if name in l_map else r_map[name]
@@ -811,3 +930,20 @@ class _UnionSchemaWidener:
                 )
             res.append(chain)
         return res[0], res[1]
+
+
+def union_chains(
+    left: "T",
+    right: "T",
+    *,
+    widen: bool = True,
+    forward_only: bool = False,
+) -> "T":
+    """Align schemas and union two chains (forward-only for delta updates)."""
+    aligned_left, aligned_right = _UnionSchemaWidener(
+        left.session.catalog.warehouse.db.dialect
+    ).align(left, right, widen=widen, forward_only=forward_only)
+    return aligned_left._evolve(
+        query=aligned_left._query.union(aligned_right._query),
+        signal_schema=aligned_left.signals_schema.clone_without_sys_signals(),
+    )

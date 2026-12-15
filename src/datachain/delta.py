@@ -122,10 +122,11 @@ def _safe_union(
     right: "DataChain",
     context: str,
 ) -> "DataChain":
+    from datachain.lib.dc.schema_widening import union_chains
     from datachain.lib.utils import DataChainColumnError
 
     try:
-        return left.union(right)
+        return union_chains(left, right, forward_only=True)
     except (UnionSchemaMismatchError, DataChainColumnError) as exc:
         message, has_drift = _format_schema_drift_message(
             context,
@@ -552,7 +553,9 @@ def delta_retry_update(  # noqa: PLR0911
         updated_versions[identity] = latest_source_version
         replacements[id(source)] = replay_rows._query
 
+    merge_context = "merging the delta output with the existing dataset version"
     if not changed_rows:
+        _safe_union(latest_dataset, dc, context=merge_context)
         return None, None, False
 
     retained_chain = latest_dataset
@@ -566,6 +569,7 @@ def delta_retry_update(  # noqa: PLR0911
         _persisted_empty(replayed_delta_chain)
         and retained_chain.count() == latest_dataset.count()
     ):
+        _safe_union(retained_chain, replayed_delta_chain, context=merge_context)
         return None, None, False
     normalized_dependencies = _normalize_dependencies(dependencies, updated_versions)
 
@@ -573,6 +577,6 @@ def delta_retry_update(  # noqa: PLR0911
     result_chain = _safe_union(
         retained_chain,
         replayed_delta_chain,
-        context="merging the delta output with the existing dataset version",
+        context=merge_context,
     )
     return result_chain, normalized_dependencies, True

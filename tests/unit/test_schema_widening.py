@@ -425,19 +425,29 @@ def test_serialize_and_deserialize_model_store_safety(fresh_model_store):
     assert slot_before is restored_rv1_schema.values["v"]
     SignalSchema.deserialize(rv1_saved)
     assert ModelStore.get("ReconstView_v1", 1) is slot_before
+    ModelStore.remove(restored_rv1_schema.values["v"])
+    assert ModelStore.get("ReconstView", 1) is rv2
 
     part_v1 = _m("NestedPart", a=(int, ...))
-    root_saved = SignalSchema({"r": _m("NestedRoot", part=(part_v1, ...))}).serialize()
+    root_v1 = _m("NestedRoot", part=(part_v1, ...))
+    root_saved = SignalSchema({"r": root_v1}).serialize()
+    ModelStore.remove(root_v1)
     part_v2 = _m("NestedPart", a=(int, ...), b=(int, ...))
     ModelStore.register(part_v2)
     restored_root_schema = SignalSchema.deserialize(root_saved)
     assert ModelStore.get("NestedPart", 1) is part_v2
-    # Serializing restored parent must not overwrite live child slot, and removing
-    # a reconstructed model must not delete the live slot.
+    # Serializing a synthetic restored parent must not overwrite live child slot.
     restored_root_schema.serialize()
     assert ModelStore.get("NestedPart", 1) is part_v2
-    ModelStore.remove(restored_rv1_schema.values["v"])
-    assert ModelStore.get("ReconstView", 1) is rv2
+
+    # Serializing a real DataModel registers it under its own slot even when
+    # another class with the same name was defined later, preserving direct identity.
+    item_first = _m("ItemIdentity", a=(int, ...), b=(str | None, None))
+    item_other = _m("ItemIdentity", x=(float, ...))
+    assert ModelStore.get("ItemIdentity", 1) is item_other
+    saved_first = SignalSchema({"m": item_first}).serialize()
+    assert ModelStore.get("ItemIdentity", 1) is item_first
+    assert SignalSchema.deserialize(saved_first).values["m"] is item_first
 
 
 def test_union_validates_literal_fields_and_containers(test_session, fresh_model_store):
@@ -637,7 +647,7 @@ def test_deserialize_preserves_user_class_across_legacy_type_formats(
 
     class LegacyNoteMeta(DataModel):
         note: str = None  # type: ignore[assignment]
-        tags: list[int] | None = None
+        tags: list[int] = None  # type: ignore[assignment]
         pet: LegacyDog | LegacyCat  # type: ignore[valid-type]
         kind_or_str: str | Literal["a"]  # noqa: PYI051
         file: File
@@ -667,9 +677,9 @@ def test_deserialize_preserves_user_class_across_legacy_type_formats(
 
     opt_holder = _m(
         "LegacyOptPetHolder",
-        pet=(LegacyDog | None, None),
-        tags=(list[int] | None, None),
-        choice=(int | str | None, None),
+        pet=(LegacyDog, None),
+        tags=(list[int], None),
+        choice=(int | str, None),
     )
     pet_saved = SignalSchema({"h": opt_holder}).serialize()
     pet_saved["_custom_types"][ModelStore.get_name(opt_holder)]["fields"]["pet"] = (
@@ -1206,7 +1216,9 @@ def test_delta_save_nullable_arrays_modelstore_and_legacy_empty_tag(
     import sqlalchemy as sa
     from pydantic import BaseModel
 
-    # 1. Delta save persists widened result_ds schema (keeps dropped Optional note).
+    # 1. Delta is strictly forward-only: dropping an Optional column raises
+    # SchemaDriftError instead of silently resurrecting it, while adding an
+    # Optional column widens forward and persists the widened schema.
     src, res = _uid("delta_wide_src"), _uid("delta_wide_res")
     dc.read_values(id=[1], session=test_session).save(src)
     dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
@@ -1215,32 +1227,37 @@ def test_delta_save_nullable_arrays_modelstore_and_legacy_empty_tag(
     ).save(res)
 
     dc.read_values(id=[1, 2], session=test_session).save(src)
+    with pytest.raises(SchemaDriftError, match="note"):
+        dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
+            a=lambda id: id * 10, output=int
+        ).save(res)
+
     saved_v2 = (
         dc.read_dataset(src, session=test_session, delta=True, delta_on="id")
-        .map(a=lambda id: id * 10, output=int)
+        .map(
+            lambda id: (id * 10, f"n-{id}", f"extra-{id}"),
+            output={"a": int | None, "note": str | None, "extra": str | None},
+        )
         .save(res)
     )
-    assert "note" in saved_v2.schema
-    assert saved_v2.order_by("id").to_list("id", "a", "note") == [
-        (1, 10, "kept"),
-        (2, 20, None),
+    assert saved_v2.schema["a"] == int | None
+    assert saved_v2.schema["extra"] == str | None
+    assert saved_v2.order_by("id").to_list("id", "a", "note", "extra") == [
+        (1, 10, "kept", None),
+        (2, 20, "n-2", "extra-2"),
     ]
     reloaded = dc.read_dataset(res, session=test_session)
-    assert reloaded.order_by("id").to_list("id", "a", "note") == [
-        (1, 10, "kept"),
-        (2, 20, None),
+    assert reloaded.order_by("id").to_list("id", "a", "note", "extra") == [
+        (1, 10, "kept", None),
+        (2, 20, "n-2", "extra-2"),
     ]
+    # Narrowing a: int | None back to int is also rejected in delta=True.
     dc.read_values(id=[1, 2, 3], session=test_session).save(src)
-    saved_v3 = (
-        dc.read_dataset(src, session=test_session, delta=True, delta_on="id")
-        .map(a=lambda id: id * 10, output=int)
-        .save(res)
-    )
-    assert saved_v3.order_by("id").to_list("id", "a", "note") == [
-        (1, 10, "kept"),
-        (2, 20, None),
-        (3, 30, None),
-    ]
+    with pytest.raises(SchemaDriftError, match=r"'a'"):
+        dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
+            lambda id: (id * 10, f"n-{id}", f"extra-{id}"),
+            output={"a": int, "note": str | None, "extra": str | None},
+        ).save(res)
 
     # 2. Reconstructed synthetic versioned models reject missing required fields.
     class GhostV1(DataModel):
@@ -1293,8 +1310,9 @@ def test_delta_save_nullable_arrays_modelstore_and_legacy_empty_tag(
 
     inner_v2 = _m("WrapChild", a=(int, ...), b=(str, ...))
     assert ModelStore.get("WrapChild", 1) is inner_v2
-    SignalSchema({"o": OuterPlain}).serialize()
-    assert ModelStore.get("WrapChild", 1) is inner_v2
+    outer_saved = SignalSchema({"o": OuterPlain}).serialize()
+    assert ModelStore.get("WrapChild", 1) is inner_v1
+    assert SignalSchema.deserialize(outer_saved).values["o"] is OuterPlain
 
     # 5. Legacy empty-string _type_tag stays None across Optional[A] U Optional[B].
     opt_a = _m("EmptyTagA", x=(str, ...))
@@ -1673,24 +1691,25 @@ def test_union_after_select_or_gen_dropping_column_does_not_leak_stale_sql_type(
             assert isinstance(rows[0][1], str) and rows[0][1] == "007"
 
 
-def test_delta_safe_union_preserves_nested_list_mismatch_with_dropped_optional(
+def test_delta_safe_union_forward_only_and_nested_list_mismatch(
     test_session, fresh_model_store
 ):
     from datachain.delta import _safe_union
 
     item_v1 = _m("DeltaListItem", a=(int, ...))
     item_v2 = _m("DeltaListItem", a=(int, ...), req=(str, ...))
+    # Additive Optional column combined with breaking nested list field reports both.
     left = dc.read_values(
         id=[1],
-        note=["hi"],
         items=[[item_v1(a=1)]],
-        output={"id": int, "note": str | None, "items": list[item_v1]},
+        output={"id": int, "items": list[item_v1]},
         session=test_session,
     )
     right = dc.read_values(
         id=[2],
+        note=["hi"],
         items=[[item_v2(a=2, req="x")]],
-        output={"id": int, "items": list[item_v2]},
+        output={"id": int, "note": str | None, "items": list[item_v2]},
         session=test_session,
     )
     with pytest.raises(SchemaDriftError) as excinfo:
@@ -1698,3 +1717,277 @@ def test_delta_safe_union_preserves_nested_list_mismatch_with_dropped_optional(
     msg = str(excinfo.value)
     assert "note" in msg
     assert "items.req" in msg
+
+    # Dropping a nested Optional field in delta=True also raises SchemaDriftError.
+    nested_wide = _m("DeltaNestedDrop", a=(int, ...), opt=(str | None, None))
+    nested_narrow = _m("DeltaNestedDrop", a=(int, ...))
+    src, res = _uid("delta_nested_drop_src"), _uid("delta_nested_drop_res")
+    dc.read_values(id=[1], session=test_session).save(src)
+    dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
+        item=lambda id: nested_wide(a=id, opt="ok"), output=nested_wide
+    ).save(res)
+    dc.read_values(id=[1, 2], session=test_session).save(src)
+    with pytest.raises(SchemaDriftError, match=r"item\.opt"):
+        dc.read_dataset(src, session=test_session, delta=True, delta_on="id").map(
+            item=lambda id: nested_narrow(a=id), output=nested_narrow
+        ).save(res)
+
+    # Dropping an Optional column must raise SchemaDriftError even on early reuse
+    # exits: (a) unchanged source and (b) newly added rows filtered out.
+    src_e, res_e = _uid("delta_early_src"), _uid("delta_early_res")
+    dc.read_values(id=[1], session=test_session).save(src_e)
+    dc.read_dataset(src_e, session=test_session, delta=True, delta_on="id").map(
+        lambda id: (id * 10, f"n-{id}"), output={"a": int, "note": str | None}
+    ).save(res_e)
+
+    # (a) Unchanged source (no changed rows).
+    with pytest.raises(SchemaDriftError, match="note"):
+        dc.read_dataset(src_e, session=test_session, delta=True, delta_on="id").map(
+            a=lambda id: id * 10, output=int
+        ).save(res_e)
+
+    # (b) Newly added row filtered out before union.
+    dc.read_values(id=[1, 2], session=test_session).save(src_e)
+    with pytest.raises(SchemaDriftError, match="note"):
+        (
+            dc.read_dataset(src_e, session=test_session, delta=True, delta_on="id")
+            .filter(dc.C("id") < 2)
+            .map(a=lambda id: id * 10, output=int)
+            .save(res_e)
+        )
+
+
+def test_union_model_selection_common_base_and_no_alphabetical_fallback(
+    test_session, fresh_model_store
+):
+    # 1. Sibling File subclasses (ImageFile U VideoFile) resolve to common base File
+    # in both orders rather than picking alphabetically.
+    c_img = _row(test_session, 1, "f", ImageFile(path="a.png"), ImageFile)
+    c_vid = _row(test_session, 2, "f", VideoFile(path="b.mp4"), VideoFile)
+    for swap, merged in ((False, c_img.union(c_vid)), (True, c_vid.union(c_img))):
+        assert merged.schema["f"] is File
+        ds_name = _uid(f"img_vid_union_{swap}")
+        merged.save(ds_name)
+        loaded = dc.read_dataset(ds_name, session=test_session).order_by("id")
+        assert loaded.schema["f"] is File
+        rows = loaded.to_list("id", "f")
+        assert [type(r[1]) for r in rows] == [File, File]
+        assert [r[1].path for r in rows] == ["a.png", "b.mp4"]
+
+    # Optional and list forms also resolve to File.
+    c_opt_img = _row(test_session, 1, "f", None, ImageFile | None)
+    assert c_opt_img.union(c_vid).schema["f"] == File | None
+    assert c_vid.union(c_opt_img).schema["f"] == File | None
+
+    c_l_img = _row(test_session, 1, "fs", [ImageFile(path="a.png")], list[ImageFile])
+    c_l_vid = _row(test_session, 2, "fs", [VideoFile(path="b.mp4")], list[VideoFile])
+    assert c_l_img.union(c_l_vid).schema["fs"] == list[File]
+    assert c_l_vid.union(c_l_img).schema["fs"] == list[File]
+
+    # 2. Sibling File subclass with extra optional field cannot coerce ImageFile
+    # into VideoWide.
+    VideoWide = _m("VideoWide", _base=VideoFile, fps=(float | None, None))  # noqa: N806
+    c_vw = _row(test_session, 3, "f", VideoWide(path="c.mp4", fps=30.0), VideoWide)
+    with pytest.raises(UnionSchemaMismatchError):
+        c_img.union(c_vw)
+    with pytest.raises(UnionSchemaMismatchError):
+        c_vw.union(c_img)
+
+    # 3. Sibling subclasses of a shared user DataModel base resolve to that base.
+    class CommonBase(DataModel):
+        x: int
+
+    class SubAlpha(CommonBase):
+        pass
+
+    class SubZeta(CommonBase):
+        pass
+
+    c_sa = _row(test_session, 1, "m", SubAlpha(x=1), SubAlpha)
+    c_sz = _row(test_session, 2, "m", SubZeta(x=2), SubZeta)
+    for merged_sub in (c_sa.union(c_sz), c_sz.union(c_sa)):
+        assert merged_sub.schema["m"] is CommonBase
+        assert merged_sub.order_by("id").to_list("id", "m") == [
+            (1, CommonBase(x=1)),
+            (2, CommonBase(x=2)),
+        ]
+
+    # 4. Unrelated same-shape DataModels are rejected instead of picked alphabetically.
+    alpha = _m("UnrelAlpha", x=(int, ...))
+    beta = _m("UnrelBeta", x=(int, ...))
+    c_a = _row(test_session, 1, "m", alpha(x=1), alpha)
+    c_b = _row(test_session, 2, "m", beta(x=2), beta)
+    with pytest.raises(UnionSchemaMismatchError, match="UnrelAlpha"):
+        c_a.union(c_b)
+    with pytest.raises(UnionSchemaMismatchError, match="UnrelBeta"):
+        c_b.union(c_a)
+
+    # 5. Redefining a custom File subclass to add an Optional field widens cleanly,
+    # both in-memory and after a cold reload (synthetic v1 U live/synthetic v2).
+    class CustomFile(File):
+        tag: str
+
+    c_cf1 = _row(test_session, 1, "f", CustomFile(path="a.bin", tag="v1"), CustomFile)
+    ds_cf1 = _uid("custom_file_v1")
+    c_cf1.save(ds_cf1)
+
+    class CustomFile(File):  # type: ignore[no-redef]
+        tag: str
+        note: str | None = None
+
+    c_cf2 = _row(
+        test_session, 2, "f", CustomFile(path="b.bin", tag="v2", note="hi"), CustomFile
+    )
+    ds_cf2 = _uid("custom_file_v2")
+    c_cf2.save(ds_cf2)
+
+    for merged_cf in (c_cf1.union(c_cf2), c_cf2.union(c_cf1)):
+        assert merged_cf.schema["f"] is CustomFile
+        assert merged_cf.order_by("id").to_list("id", "f.path", "f.tag", "f.note") == [
+            (1, "a.bin", "v1", None),
+            (2, "b.bin", "v2", "hi"),
+        ]
+
+    # Cold reload: synthetic CustomFile_v1 unions with live redefined CustomFile.
+    ModelStore.store = {}
+    ModelStore.register(CustomFile)
+    reloaded_cf1 = dc.read_dataset(ds_cf1, session=test_session)
+    assert reloaded_cf1.schema["f"] is not CustomFile
+    for merged_cold in (reloaded_cf1.union(c_cf2), c_cf2.union(reloaded_cf1)):
+        assert merged_cold.schema["f"] is CustomFile
+        assert merged_cold.order_by("id").to_list(
+            "id", "f.path", "f.tag", "f.note"
+        ) == [
+            (1, "a.bin", "v1", None),
+            (2, "b.bin", "v2", "hi"),
+        ]
+
+    # Cold reload with empty ModelStore: both sides synthetic still widen cleanly.
+    ModelStore.store = {}
+    synth_cf1 = dc.read_dataset(ds_cf1, session=test_session)
+    synth_cf2 = dc.read_dataset(ds_cf2, session=test_session)
+    for merged_synth in (synth_cf1.union(synth_cf2), synth_cf2.union(synth_cf1)):
+        assert merged_synth.order_by("id").to_list(
+            "id", "f.path", "f.tag", "f.note"
+        ) == [
+            (1, "a.bin", "v1", None),
+            (2, "b.bin", "v2", "hi"),
+        ]
+
+    # Same logical name across distinct builtin File families is still rejected.
+    media_img = _m("SameNameMedia", _base=ImageFile, tag=(str, ...))
+    media_vid = _m(
+        "SameNameMedia", _base=VideoFile, tag=(str, ...), note=(str | None, None)
+    )
+    with pytest.raises(UnionSchemaMismatchError):
+        _row(test_session, 1, "f", media_img(path="a.png", tag="i"), media_img).union(
+            _row(test_session, 2, "f", media_vid(path="b.mp4", tag="v"), media_vid)
+        )
+
+
+def test_union_int_float_error_includes_cast_hint(test_session, fresh_model_store):
+    c_int = dc.read_values(id=[1], score=[10], session=test_session)
+    c_flt = dc.read_values(id=[2], score=[2.5], session=test_session)
+
+    for left, right, widen in (
+        (c_int, c_flt, True),
+        (c_flt, c_int, True),
+        (c_int, c_flt, False),
+    ):
+        with pytest.raises(UnionSchemaMismatchError, match=r"func\.cast") as excinfo:
+            left.union(right, widen=widen)
+        assert ".mutate(score=func.cast('score', float))" in str(excinfo.value)
+
+    # Optional[int] vs float also suggests func.cast.
+    c_opt_int = _row(test_session, 1, "score", 10, int | None)
+    with pytest.raises(UnionSchemaMismatchError, match=r"func\.cast"):
+        c_opt_int.union(c_flt)
+
+    # Nested int vs float field also suggests func.cast.
+    m_int = _m("IntFloatM", score=(int, ...))
+    m_flt = _m("IntFloatM", score=(float, ...))
+    with pytest.raises(UnionSchemaMismatchError, match=r"m\.score.*func\.cast"):
+        _row(test_session, 1, "m", m_int(score=1), m_int).union(
+            _row(test_session, 2, "m", m_flt(score=1.5), m_flt)
+        )
+
+    # Keyword column names fall back to generic func.cast hint (valid Python).
+    c_kw_int = dc.read_values(id=[1], **{"class": [1]}, session=test_session)
+    c_kw_flt = dc.read_values(id=[2], **{"class": [1.5]}, session=test_session)
+    with pytest.raises(UnionSchemaMismatchError) as kw_exc:
+        c_kw_int.union(c_kw_flt)
+    assert "func.cast(..., float)" in str(kw_exc.value)
+    assert ".mutate(class=" not in str(kw_exc.value)
+
+    # Following the hint resolves the union cleanly.
+    merged = c_int.mutate(score=func.cast("score", float)).union(c_flt)
+    assert merged.order_by("id").to_list("id", "score") == [(1, 10.0), (2, 2.5)]
+
+
+def test_deserialize_read_order_preserves_required_vs_optional(fresh_model_store):
+    req_cls = _m("OrderCheck", x=(int, ...))
+    saved_req = SignalSchema({"m": req_cls}).serialize()
+
+    opt_cls = _m("OrderCheck", x=(int | None, None))
+    saved_opt = SignalSchema({"m": opt_cls}).serialize()
+
+    # 1. With an explicit modern live class `x: int | None = None`, stored `x: int`
+    # must NOT be falsely matched via legacy promotion.
+    restored_against_live = SignalSchema.deserialize(saved_req).values["m"]
+    assert restored_against_live is not opt_cls
+    assert restored_against_live.model_fields["x"].annotation is int
+
+    # 2. With an empty ModelStore (synthetic models), deserialization order must not
+    # flip `T` vs `T | None`.
+    ModelStore.store = {}
+    a_first = SignalSchema.deserialize(saved_opt).values["m"]
+    b_second = SignalSchema.deserialize(saved_req).values["m"]
+    assert a_first.model_fields["x"].annotation == int | None
+    assert b_second.model_fields["x"].annotation is int
+
+    ModelStore.store = {}
+    b_first = SignalSchema.deserialize(saved_req).values["m"]
+    a_second = SignalSchema.deserialize(saved_opt).values["m"]
+    assert b_first.model_fields["x"].annotation is int
+    assert a_second.model_fields["x"].annotation == int | None
+
+    # 3. Quoted optional type alias `MaybeInt = int | None; x: "MaybeInt" = None`
+    # must NOT falsely match a stored required `x: int` as legacy-promoted.
+    alias_req = _m("AliasOrderCheck", x=(int, ...))
+    saved_alias_req = SignalSchema({"m": alias_req}).serialize()
+
+    MaybeInt = int | None  # noqa: N806
+
+    class AliasOrderCheck(DataModel):
+        x: "MaybeInt" = None
+
+    restored_alias_req = SignalSchema.deserialize(saved_alias_req).values["m"]
+    assert restored_alias_req is not AliasOrderCheck
+    assert restored_alias_req.model_fields["x"].annotation is int
+
+    # 4. Unresolvable forward-ref / NameError from get_annotations fails closed
+    # without raising during deserialization.
+    from unittest.mock import patch
+
+    from datachain.lib.signal_schema_compat import _is_legacy_promoted_field
+
+    class ForwardRefCheck(DataModel):
+        x: int = None  # type: ignore[assignment]
+
+    assert _is_legacy_promoted_field(
+        ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
+    )
+    with patch(
+        "datachain.lib.signal_schema_compat.inspect.get_annotations",
+        side_effect=NameError("TypeCheckingOnly"),
+    ):
+        assert not _is_legacy_promoted_field(
+            ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
+        )
+    with patch(
+        "datachain.lib.signal_schema_compat.inspect.get_annotations",
+        return_value={"x": typing.ForwardRef("TypeCheckingOnly")},
+    ):
+        assert not _is_legacy_promoted_field(
+            ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
+        )

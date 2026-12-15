@@ -1,11 +1,13 @@
 """Compatibility helpers for matching stored `CustomType` schemas against live
 `ModelStore` classes and caching reconstructed synthetic models."""
 
+import inspect
 import sys
+import typing
 import weakref
 from collections.abc import Mapping
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, ForwardRef, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -111,22 +113,72 @@ def _canonical_union_str(type_str: str) -> str:
     return f"{head}[{', '.join(args)}]"
 
 
+_TYPE_ALIAS_TYPE: Any = getattr(typing, "TypeAliasType", None)
+
+
+def _raw_field_annotation(live_model: type[BaseModel], field_name: str) -> Any:
+    fmt = getattr(inspect, "Format", None)
+    get_annotations: Any = inspect.get_annotations
+    for cls in live_model.__mro__:
+        try:
+            annos = (
+                get_annotations(cls, format=fmt.FORWARDREF)
+                if fmt is not None
+                else get_annotations(cls)
+            )
+        except NameError:
+            return None
+        if field_name in annos:
+            return annos[field_name]
+    return None
+
+
+def _is_legacy_promoted_field(
+    live_model: type[BaseModel] | None,
+    field_name: str,
+    live_field_info: Any,
+) -> bool:
+    """Whether ``field_name`` on a real (non-synthetic) model was auto-promoted
+    from ``x: T = None`` to ``Optional[T] = None`` by ``promote_default_none``."""
+    if (
+        live_model is None
+        or live_field_info is None
+        or vars(live_model).get("_is_synthetic", False)
+        or live_field_info.is_required()
+        or live_field_info.default is not None
+    ):
+        return False
+    live_inner, is_opt = unwrap_optional(live_field_info.annotation)
+    if not is_opt or ModelStore.is_pydantic(live_inner):
+        return False
+    raw = _raw_field_annotation(live_model, field_name)
+    while get_origin(raw) is Annotated:
+        raw = get_args(raw)[0]
+    if (
+        raw is None
+        or raw is Any
+        or isinstance(raw, (str, ForwardRef))
+        or (_TYPE_ALIAS_TYPE is not None and isinstance(raw, _TYPE_ALIAS_TYPE))
+    ):
+        return False
+    return not unwrap_optional(raw)[1]
+
+
 def _field_str_matches(
     stored: str,
     live: str,
     custom_types: Mapping[str, Any],
-    live_field_info: Any = None,
+    *,
+    allow_legacy_promotion: bool = False,
 ) -> bool:
     canon_live = _canonical_union_str(live)
     if stored == live or _canonical_union_str(stored) == canon_live:
         return True
+    if not allow_legacy_promotion:
+        return False
     # Legacy pre-promotion schemas stored `x: T = None` as `T` instead of `Optional[T]`.
-    has_none_default = live_field_info is None or (
-        not live_field_info.is_required() and live_field_info.default is None
-    )
     return (
-        has_none_default
-        and stored not in custom_types
+        stored not in custom_types
         and _canonical_union_str(f"Optional[{stored}]") == canon_live
     )
 
@@ -171,7 +223,12 @@ def _entry_matches_stored(
         and sorted(excluded) == sorted(live_data.get("excluded_added_fields") or ())
         and all(
             _field_str_matches(
-                s, live_fields[k], custom_types, live_model_fields.get(k)
+                s,
+                live_fields[k],
+                custom_types,
+                allow_legacy_promotion=_is_legacy_promoted_field(
+                    live_model, k, live_model_fields.get(k)
+                ),
             )
             for k, s in target_ct.fields.items()
         )

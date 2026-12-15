@@ -2617,16 +2617,9 @@ class DataChain:
         Note:
             Incompatible schemas raise `UnionSchemaMismatchError`.
         """
-        from .schema_widening import _UnionSchemaWidener
+        from .schema_widening import union_chains
 
-        left, right = _UnionSchemaWidener(
-            self.session.catalog.warehouse.db.dialect
-        ).align(self, other, widen=widen)
-        # Evolve, don't mutate `left` in place — it may be the caller's own chain.
-        return left._evolve(
-            query=left._query.union(right._query),
-            signal_schema=left.signals_schema.clone_without_sys_signals(),
-        )
+        return union_chains(self, other, widen=widen)
 
     @delta_disabled
     def subtract(  # type: ignore[override]

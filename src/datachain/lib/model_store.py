@@ -107,14 +107,7 @@ class ModelStore:
         return base_name
 
     @classmethod
-    def _is_data_model(cls, model: type[BaseModel]) -> bool:
-        return any(
-            c.__name__ == "DataModel" and c.__module__ == "datachain.lib.data_model"
-            for c in model.__mro__
-        )
-
-    @classmethod
-    def register(cls, fr: type, *, overwrite: bool = True):
+    def register(cls, fr: type):
         """Register a class as a data model for deserialization."""
         if (model := ModelStore.to_pydantic(fr)) is None:
             return
@@ -124,7 +117,6 @@ class ModelStore:
         version = ModelStore.get_version(model)
         is_builtin = model.__module__ == BUILTIN_MODELS.get(base_name)
         is_synthetic = bool(vars(model).get("_is_synthetic", False))
-        allow_overwrite = overwrite and not is_synthetic
 
         # Register under both:
         # - `base_name` (logical/original name, from `_modelstore_base_name` when set)
@@ -135,15 +127,12 @@ class ModelStore:
         for name in (base_name, unique_name):
             versions = cls.store.setdefault(name, {})
             existing = versions.get(version)
+            if is_synthetic:
+                versions.setdefault(version, model)
+                continue
             existing_is_synthetic = existing is not None and bool(
                 vars(existing).get("_is_synthetic", False)
             )
-            can_replace = allow_overwrite or (
-                not is_synthetic and existing_is_synthetic
-            )
-            if not can_replace:
-                versions.setdefault(version, model)
-                continue
             if (
                 is_builtin
                 and existing is not None
@@ -157,10 +146,7 @@ class ModelStore:
 
         for f_info in model.model_fields.values():
             if (anno := ModelStore.to_pydantic(f_info.annotation)) is not None:
-                cls.register(
-                    anno,
-                    overwrite=allow_overwrite and not cls._is_data_model(anno),
-                )
+                cls.register(anno)
 
     @classmethod
     def get(
