@@ -62,11 +62,14 @@ from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
+    TYPE_TAG_FIELD,
+    arm_selector,
     is_sequence_annotation,
     unwrap_optional,
 )
 from datachain.lib.file import File
 from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
+from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import (
     KeyPresence,
     SignalSchema,
@@ -1812,17 +1815,34 @@ class UDFSignal(UDFStep):
         original_names = {c.name for c in original_cols}
         new_names = {c.name for c in cols}
 
-        if self.mask_col is not None:
-            return self._create_masked_result_query(
-                subq,
-                udf_table,
-                original_cols,
-                original_names,
-                signal_cols,
-                signal_name_cols,
-            )
+        allowed_overlap: set[str] = set()
+        allowed_new: set[str] = set()
+        if (
+            self.mask_col is not None
+            and self.input_schema is not None
+            and self.udf.inner.output is not None
+        ):
+            targets = set(self.input_schema.values) & set(self.udf.inner.output.values)
+            if targets:
+                allowed_orig = set(
+                    cast(
+                        "list[str]",
+                        SignalSchema(
+                            {k: self.input_schema.values[k] for k in targets}
+                        ).db_signals(),
+                    )
+                )
+                allowed_new = set(
+                    cast(
+                        "list[str]",
+                        SignalSchema(
+                            {k: self.udf.inner.output.values[k] for k in targets}
+                        ).db_signals(),
+                    )
+                )
+                allowed_overlap = allowed_orig & allowed_new
 
-        overlap = original_names & new_names
+        overlap = (original_names & new_names) - allowed_overlap
         if overlap:
             raise ValueError(
                 "Column already exists or added in the previous steps: "
@@ -1833,12 +1853,22 @@ class UDFSignal(UDFStep):
             return name.split(DEFAULT_DELIMITER, 1)[0]
 
         existing_roots = {_root(name) for name in original_names}
-        new_roots = {_root(name) for name in new_names}
+        new_roots = {_root(name) for name in new_names - allowed_new}
         root_conflicts = existing_roots & new_roots
         if root_conflicts:
             raise ValueError(
                 "Signals already exist in the previous steps: "
                 + ", ".join(sorted(root_conflicts))
+            )
+
+        if self.mask_col is not None:
+            return self._create_masked_result_query(
+                subq,
+                udf_table,
+                original_cols,
+                original_names,
+                signal_cols,
+                signal_name_cols,
             )
 
         def q(*columns):
@@ -1871,6 +1901,50 @@ class UDFSignal(UDFStep):
 
         return q, [*original_cols, *cols]
 
+    @staticmethod
+    def _collection_mask_info(
+        col: Any, leaf_types: dict[str, Any], dialect: Any
+    ) -> tuple[bool, Any] | None:
+        if not isinstance(col.type, (Array, JSON)) or getattr(
+            col.type, "dc_nullable", False
+        ):
+            return None
+        py_type = leaf_types.get(col.name)
+        py_inner, py_opt = (
+            unwrap_optional(py_type) if py_type is not None else (None, False)
+        )
+        if isinstance(col.type, JSON) and (
+            py_inner is list or is_sequence_annotation(py_inner)
+        ):
+            default_expr = sa.text("'[]'")
+        else:
+            default_expr = col.type.db_default_value(dialect)
+        return py_opt, default_expr
+
+    def _widened_model_tags(
+        self, signal_name_cols: dict[str, Any], original_names: set[str]
+    ) -> dict[str, str]:
+        if self.input_schema is None or self.udf.inner.output is None:
+            return {}
+        tags: dict[str, str] = {}
+        for root, typ in self.input_schema.values.items():
+            if ModelStore.is_pydantic(typ) and root in self.udf.inner.output.values:
+                tag_col = f"{root}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
+                if tag_col in signal_name_cols and tag_col not in original_names:
+                    tags[tag_col] = arm_selector(typ)
+        return tags
+
+    @staticmethod
+    def _normalize_masked_collection(col: Any, default_expr: Any) -> Any:
+        # ClickHouse stores None in non-nullable JSON (String) columns as '',
+        # whereas SQLite stores SQL NULL; coerce both to the empty collection.
+        if isinstance(col.type, JSON):
+            return sqlalchemy.case(
+                (sqlalchemy.or_(col.is_(None), col == sa.text("''")), default_expr),
+                else_=col,
+            )
+        return sa.func.coalesce(col, default_expr)
+
     def _create_masked_result_query(
         self,
         subq,
@@ -1886,43 +1960,62 @@ class UDFSignal(UDFStep):
         col_exprs: dict[str, Any] = {}
         result_cols: list[Any] = []
 
+        output = self.udf.inner.output
+        leaf_types = {
+            DEFAULT_DELIMITER.join(path): typ
+            for path, typ, has_subtree, _ in (
+                output.get_flat_tree() if output is not None else ()
+            )
+            if not has_subtree
+        }
+
         for c in original_cols:
             if c.name == self.mask_col:
                 continue
             if c.name in signal_name_cols:
+                out_col = signal_name_cols[c.name]
+                res_type = (
+                    SQLType.as_nullable(c.type)
+                    if isinstance(c.type, SQLType)
+                    and not getattr(c.type, "dc_nullable", False)
+                    and getattr(out_col.type, "dc_nullable", False)
+                    else c.type
+                )
+                coll = self._collection_mask_info(out_col, leaf_types, dialect)
+                matched = (
+                    self._normalize_masked_collection(out_col, coll[1])
+                    if coll is not None and not coll[0]
+                    else out_col
+                )
                 expr = sqlalchemy.type_coerce(
-                    sqlalchemy.case(
-                        (mask_cond, signal_name_cols[c.name]),
-                        else_=c,
-                    ),
-                    c.type,
+                    sqlalchemy.case((mask_cond, matched), else_=c),
+                    res_type,
                 ).label(c.name)
                 col_exprs[c.name] = expr
                 result_cols.append(expr)
             else:
                 result_cols.append(c)
 
-        leaf_types = {
-            DEFAULT_DELIMITER.join(path): typ
-            for path, typ, has_subtree, _ in self.udf.inner.output.get_flat_tree()
-            if not has_subtree
-        }
+        widened_tags = self._widened_model_tags(signal_name_cols, original_names)
         for c in signal_cols:
             if c.name in original_names:
                 continue
-            if isinstance(c.type, (Array, JSON)) and not getattr(
-                c.type, "dc_nullable", False
-            ):
-                py_type = leaf_types.get(c.name)
-                py_inner = unwrap_optional(py_type)[0] if py_type is not None else None
-                if isinstance(c.type, JSON) and (
-                    py_inner is list or is_sequence_annotation(py_inner)
-                ):
-                    default_expr = sa.text("'[]'")
-                else:
-                    default_expr = c.type.db_default_value(dialect)
+            if (coll := self._collection_mask_info(c, leaf_types, dialect)) is not None:
+                py_opt, default_expr = coll
+                matched = (
+                    c if py_opt else self._normalize_masked_collection(c, default_expr)
+                )
                 expr = sqlalchemy.type_coerce(
-                    sqlalchemy.case((mask_cond, c), else_=default_expr),
+                    sqlalchemy.case((mask_cond, matched), else_=default_expr),
+                    c.type,
+                ).label(c.name)
+            elif c.name in widened_tags:
+                present_tag = sqlalchemy.type_coerce(
+                    sa.literal(widened_tags[c.name]),
+                    SQLType.as_nullable(String()),
+                )
+                expr = sqlalchemy.type_coerce(
+                    sqlalchemy.case((mask_cond, c), else_=present_tag),
                     c.type,
                 ).label(c.name)
             else:

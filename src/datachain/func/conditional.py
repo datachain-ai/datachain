@@ -7,13 +7,16 @@ from sqlalchemy import not_ as sql_not
 from sqlalchemy import null as sql_null
 from sqlalchemy import or_ as sql_or
 from sqlalchemy import true as sql_true
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import func as sa_func
+from sqlalchemy.sql.expression import FunctionElement
 
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import is_nullable_scalar, unwrap_optional
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import conditional
+from datachain.sql.types import Float
 
 from .func import Func, _source_is_nullable, _TagAwareFunc
 
@@ -437,6 +440,27 @@ class _CoalesceFunc(Func):
         return False
 
 
+class _NanToNull(FunctionElement):
+    name = "nan_to_null"
+    type = Float()
+    inherit_cache = True
+
+
+@compiles(_NanToNull)
+def _compile_nan_to_null(element, compiler, **kwargs):
+    (col,) = element.clauses
+    return compiler.process(
+        sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124
+        **kwargs,
+    )
+
+
+@compiles(_NanToNull, "sqlite")
+def _compile_nan_to_null_sqlite(element, compiler, **kwargs):
+    (col,) = element.clauses
+    return compiler.process(col, **kwargs)
+
+
 def _coalesce_literal(
     col: str | Column,
     default: Any,
@@ -445,20 +469,14 @@ def _coalesce_literal(
     """SQL ``COALESCE`` (NaN-aware for float) with non-nullable ``result_type``."""
     lit = sql_literal(default)
     lit.type = python_to_sql(result_type)()
-    if result_type is float:
-        return _CoalesceFunc(
-            "coalesce",
-            inner=lambda c, val: sa_func.coalesce(
-                sql_case((c != c, sql_null()), else_=c),  # noqa: PLR0124
-                val,
-            ),
-            cols=[col],
-            args=[lit],
-            result_type=result_type,
-        )
+    inner = (
+        (lambda c, val: sa_func.coalesce(_NanToNull(c), val))
+        if result_type is float
+        else sa_func.coalesce
+    )
     return _CoalesceFunc(
         "coalesce",
-        inner=sa_func.coalesce,
+        inner=inner,
         cols=[col],
         args=[lit],
         result_type=result_type,
@@ -469,10 +487,7 @@ def _is_missing_float(col: str | Column) -> Func:
     """True when a float column is SQL NULL or IEEE 754 NaN."""
     return _CoalesceFunc(
         "is_missing_float",
-        inner=lambda c: sql_case(
-            (sql_or(c.is_(None), c != c), True),  # noqa: PLR0124
-            else_=False,
-        ),
+        inner=lambda c: sql_case((_NanToNull(c).is_(None), True), else_=False),
         cols=[col],
         result_type=bool,
     )

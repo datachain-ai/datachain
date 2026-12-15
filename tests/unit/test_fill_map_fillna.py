@@ -13,6 +13,7 @@ from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.llm import engine as llm_engine
 from datachain.query.dataset import UDFStep
 from tests.llm_fakes import FakeLiteLLM
+from tests.utils import skip_if_not_sqlite
 
 
 class Verdict(BaseModel):
@@ -626,9 +627,6 @@ def test_fill_map_validation_errors(test_session):
     def bad_param(x: str) -> int:
         return len(x)
 
-    def opt_ret(x: int) -> int | None:
-        return x
-
     class _Batched(BatchMapper):
         def process(self, x: list[int]) -> list[int]:
             return x
@@ -640,7 +638,6 @@ def test_fill_map_validation_errors(test_session):
         ({"y": 123}, DataChainParamsError, "is not callable"),
         ({"y": _Batched()}, DataChainParamsError, "only Mapper subclasses"),
         ({"y": bad_ret}, DataChainParamsError, "incompatible with callable return"),
-        ({"where": C("x") > 0, "x": opt_ret}, DataChainParamsError, "is non-optional"),
         (
             {"y": MultiOutputBoundSpec()},
             DataChainParamsError,
@@ -1032,3 +1029,274 @@ def test_fill_map_bind_columns_without_sibling_bind_context(test_session):
     ).fill_map(out=_BindColsSpec())
     assert sorted(res.to_list("id", "out")) == [(1, "cached"), (2, "bc:b")]
     assert used_bind_columns == [True]
+
+
+def test_fill_map_widens_non_optional_scalar_with_optional_return(
+    test_session, monkeypatch
+):
+    def opt_int(id: int) -> int | None:
+        return None if id == 2 else id * 100
+
+    res = dc.read_values(id=[1, 2, 3], x=[10, 20, 30], session=test_session).fill_map(
+        where=C("id") > 1, x=opt_int
+    )
+    assert res.signals_schema.values["x"] == (int | None)
+    assert res.order_by("id").to_list("id", "x") == [(1, 10), (2, None), (3, 300)]
+
+    res.save("widened_scalar_ds")
+    reloaded = dc.read_dataset("widened_scalar_ds", session=test_session)
+    assert reloaded.signals_schema.values["x"] == (int | None)
+    assert reloaded.order_by("id").to_list("id", "x") == [
+        (1, 10),
+        (2, None),
+        (3, 300),
+    ]
+
+    fake = FakeLiteLLM()
+    monkeypatch.setattr(llm_engine, "_litellm", lambda: fake)
+    scored = dc.read_values(
+        id=[1, 2],
+        text=["ok", "retry"],
+        score=[0.9, float("nan")],
+        session=test_session,
+    ).fill_map(score=llm.score("text", criteria="quality", llm="test/model"))
+    assert scored.signals_schema.values["score"] == (float | None)
+    assert scored.order_by("id").to_list("id", "score") == [(1, 0.9), (2, 0.5)]
+    assert len(fake.calls) == 1
+
+
+def test_fill_map_widens_non_optional_datamodel_with_optional_return(test_session):
+    v1 = Verdict(passed=True, note="keep")
+    v2 = Verdict(passed=False, note="drop")
+    v3 = Verdict(passed=False, note="old")
+    v3_new = Verdict(passed=True, note="updated")
+
+    def opt_verdict(id: int) -> Verdict | None:
+        return None if id == 2 else v3_new
+
+    res = dc.read_values(
+        id=[1, 2, 3], verdict=[v1, v2, v3], session=test_session
+    ).fill_map(where=C("id") > 1, verdict=opt_verdict)
+    assert res.signals_schema.values["verdict"] == (Verdict | None)
+    assert res.order_by("id").to_list("id", "verdict") == [
+        (1, v1),
+        (2, None),
+        (3, v3_new),
+    ]
+
+    res.save("widened_model_ds")
+    reloaded = dc.read_dataset("widened_model_ds", session=test_session)
+    assert reloaded.signals_schema.values["verdict"] == (Verdict | None)
+    assert reloaded.order_by("id").to_list("id", "verdict") == [
+        (1, v1),
+        (2, None),
+        (3, v3_new),
+    ]
+
+
+def test_fill_map_repeat_on_optional_and_llm_collections(test_session, monkeypatch):
+    def opt_list(id: int) -> list[int] | None:
+        return [id * 10]
+
+    def opt_dict(id: int) -> dict[str, int] | None:
+        return {"v": id}
+
+    first = dc.read_values(id=[1, 2], text=["a", "b"], session=test_session).fill_map(
+        where=C("id") == 1, items=opt_list, meta=opt_dict
+    )
+    second = first.fill_map(where=C("id") == 2, items=opt_list, meta=opt_dict)
+    assert second.signals_schema.values["items"] == list[int]
+    assert second.signals_schema.values["meta"] == dict[str, int]
+    assert second.order_by("id").to_list("id", "items", "meta") == [
+        (1, [10], {"v": 1}),
+        (2, [20], {"v": 2}),
+    ]
+
+    fake = FakeLiteLLM()
+    monkeypatch.setattr(llm_engine, "_litellm", lambda: fake)
+    emb1 = first.fill_map(
+        where=C("id") == 1, emb=llm.embed("text", llm="test/embed")
+    ).save("emb_step1")
+    fake.embedding_response = [0.4, 0.5, 0.6]
+    emb2 = emb1.fill_map(where=C("id") == 2, emb=llm.embed("text", llm="test/embed"))
+    assert emb2.signals_schema.values["emb"] == list[float]
+    assert emb2.order_by("id").to_list("id", "emb") == [
+        (1, [0.1, 0.2, 0.3]),
+        (2, [0.4, 0.5, 0.6]),
+    ]
+    assert len(fake.embedding_calls) == 2
+
+
+def test_fill_map_optional_collection_returning_none_normalizes_to_empty(test_session):
+    def opt_tags(id: int) -> list[str] | None:
+        return None if id == 1 else ["ok"]
+
+    def opt_meta(id: int) -> dict[str, int] | None:
+        return None if id == 1 else {"v": id}
+
+    def opt_mixed(id: int) -> list[int | str] | None:
+        return None if id == 1 else [id, "ok"]
+
+    res = dc.read_values(id=[1, 2], session=test_session).fill_map(
+        where=C("id") > 0, tags=opt_tags, meta=opt_meta, mixed=opt_mixed
+    )
+    assert res.signals_schema.values["tags"] == list[str]
+    assert res.signals_schema.values["meta"] == dict[str, int]
+    assert res.signals_schema.values["mixed"] == list[int | str]
+    assert res.order_by("id").to_list("id", "tags", "meta", "mixed") == [
+        (1, [], {}, []),
+        (2, ["ok"], {"v": 2}, [2, "ok"]),
+    ]
+
+    res.save("none_collection_new_ds")
+    reloaded = dc.read_dataset("none_collection_new_ds", session=test_session)
+    assert reloaded.signals_schema.values["tags"] == list[str]
+    assert reloaded.order_by("id").to_list("id", "tags", "meta", "mixed") == [
+        (1, [], {}, []),
+        (2, ["ok"], {"v": 2}, [2, "ok"]),
+    ]
+
+    updated = dc.read_values(
+        id=[1, 2],
+        tags=[["old1"], ["old2"]],
+        meta=[{"a": 1}, {"b": 2}],
+        mixed=[[1, "x"], [2, "y"]],
+        output={
+            "id": int,
+            "tags": list[str],
+            "meta": dict[str, int],
+            "mixed": list[int | str],
+        },
+        session=test_session,
+    ).fill_map(where=C("id") == 1, tags=opt_tags, meta=opt_meta, mixed=opt_mixed)
+    assert updated.order_by("id").to_list("id", "tags", "meta", "mixed") == [
+        (1, [], {}, []),
+        (2, ["old2"], {"b": 2}, [2, "y"]),
+    ]
+    updated.save("none_collection_existing_ds")
+    reloaded_updated = dc.read_dataset(
+        "none_collection_existing_ds", session=test_session
+    )
+    assert reloaded_updated.order_by("id").to_list("id", "tags", "meta", "mixed") == [
+        (1, [], {}, []),
+        (2, ["old2"], {"b": 2}, [2, "y"]),
+    ]
+
+
+def test_fill_map_rejects_flattened_column_and_root_conflicts(test_session):
+    class Box(DataModel):
+        x: int
+
+    class BoxY(DataModel):
+        y: int
+
+    def make_box(id: int) -> Box:
+        return Box(x=id * 100)
+
+    def make_box_y(id: int) -> BoxY:
+        return BoxY(y=id * 100)
+
+    base_flat = dc.read_values(id=[1, 2], box__x=[7, 8], session=test_session)
+    with pytest.raises(ValueError, match="Column already exists"):
+        base_flat.fill_map(where=C("id") == 1, box=make_box).to_list()
+    with pytest.raises(ValueError, match="Signals already exist"):
+        base_flat.fill_map(where=C("id") == 1, box=make_box_y).to_list()
+
+    base_trailing = dc.read_values(
+        id=[1, 2], a_=[Box(x=1), Box(x=2)], session=test_session
+    )
+    with pytest.raises(ValueError, match="Signals already exist"):
+        base_trailing.fill_map(where=C("id") == 1, a=make_box).to_list()
+
+    replaced = dc.read_values(
+        id=[1, 2], box=[Box(x=1), Box(x=2)], session=test_session
+    ).fill_map(where=C("id") == 1, box=make_box)
+    assert replaced.order_by("id").to_list("id", "box") == [
+        (1, Box(x=100)),
+        (2, Box(x=2)),
+    ]
+
+
+@skip_if_not_sqlite
+def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_session):
+    from datachain.sql.types import Float
+
+    calls = 0
+
+    def counted(val):
+        nonlocal calls
+        calls += 1
+        return val
+
+    test_session.catalog.warehouse.db.db.create_function("counted", 1, counted)
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        v=[1.0, None, 3.0],
+        output={"id": int, "v": float | None},
+        session=test_session,
+    ).mutate(v=sa.func.counted(C("v"), type_=Float()))
+    for _ in range(4):
+        chain = chain.fillna(0.0)
+
+    assert chain.order_by("id").to_list("id", "v") == [
+        (1, 1.0),
+        (2, 0.0),
+        (3, 3.0),
+    ]
+    assert calls == 3
+
+
+def test_fillna_float_compiles_nan_check_on_postgresql():
+    from sqlalchemy.dialects import postgresql
+
+    from datachain.func.conditional import _coalesce_literal
+
+    compiled_pg = str(
+        _coalesce_literal("v", 0.0, float)
+        .get_column()
+        .compile(dialect=postgresql.dialect())
+    )
+    assert "v != v" in compiled_pg
+
+
+def test_fill_map_protects_delta_on_source_before_result_key(test_session):
+    dc.read_values(uid=[1, 2], val=["a", "b"], session=test_session).save(
+        "delta_src_key"
+    )
+    ds = dc.read_dataset(
+        "delta_src_key",
+        delta=True,
+        delta_on="uid",
+        delta_result_on="out_uid",
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        ds.fill_map(where=C("uid") > 0, uid=lambda uid: uid + 100)
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        ds.mutate(uid=C("uid") + 100)
+
+    dc.read_values(file=[File(path="a"), File(path="b")], session=test_session).save(
+        "delta_src_file"
+    )
+    ds_file = dc.read_dataset(
+        "delta_src_file",
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="out_path",
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        ds_file.fill_map(where=C("file.size") >= 0, file=lambda file: file)
+
+    preserved = (
+        ds_file.settings(prefetch=0)
+        .mutate(out_path=C("file.path"))
+        .fill_map(
+            where=C("file.size") >= 0,
+            file=lambda file: File(path=f"out/{file.path}", size=file.size),
+        )
+    )
+    assert preserved.order_by("out_path").to_list("out_path", "file.path") == [
+        ("a", "out/a"),
+        ("b", "out/b"),
+    ]

@@ -20,7 +20,7 @@ from datachain.lib.data_model import (
     is_sequence_annotation,
     unwrap_optional,
 )
-from datachain.lib.signal_schema import SignalResolvingError
+from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.udf import (
     BindContext,
     BoundSpec,
@@ -113,6 +113,22 @@ def _validate_entries(signal_map: dict[str, Any]) -> None:
                 )
 
 
+def _widened_base_schema(
+    schema: SignalSchema, output: Mapping[str, Any]
+) -> SignalSchema:
+    return SignalSchema(
+        {
+            k: (
+                out
+                if (out := output.get(k)) is not None
+                and unwrap_optional(out) == (v, True)
+                else v
+            )
+            for k, v in schema.values.items()
+        }
+    )
+
+
 def _fill_output_type(chain: "DataChain", name: str, anno: Any) -> Any:
     existing = chain.signals_schema.values
     if name not in existing:
@@ -137,10 +153,9 @@ def _fill_output_type(chain: "DataChain", name: str, anno: Any) -> Any:
             f"incompatible with callable return type {anno}"
         )
     if udf_opt and not existing_opt:
-        raise DataChainParamsError(
-            f"fill_map() target {name!r} is non-optional ({existing_type}), "
-            f"incompatible with optional return type {anno}"
-        )
+        if _is_collection_type(existing_inner):
+            return existing_type
+        return existing_type | None
     return existing_type
 
 
@@ -352,7 +367,8 @@ def fill_map_chain(
             signal_map={},
         )
 
-    return masked._add_udf(udf_obj, mask_col=mask_col)
+    base_schema = _widened_base_schema(chain.signals_schema, output_dict)
+    return masked._add_udf(udf_obj, mask_col=mask_col, base_schema=base_schema)
 
 
 def fillna_chain(chain: "T", value: Any = None, /, **col_defaults: Any) -> "T":

@@ -1276,9 +1276,10 @@ class DataChain:
         udf_obj: Mapper,
         batch: int | None = None,
         mask_col: str | None = None,
+        base_schema: SignalSchema | None = None,
     ) -> "Self":
         sys_schema = SignalSchema({"sys": Sys})
-        base_schema = (
+        input_schema = (
             SignalSchema(
                 {k: v for k, v in self.signals_schema.values.items() if k != mask_col}
             )
@@ -1290,11 +1291,13 @@ class DataChain:
                 udf_obj.to_udf_wrapper(
                     self._settings.batch_size, batch=batch, settings=self._settings
                 ),
-                input_schema=base_schema,
+                input_schema=input_schema,
                 mask_col=mask_col,
                 **self._settings.to_dict(),
             ),
-            signal_schema=sys_schema | base_schema | udf_obj.output,
+            signal_schema=sys_schema
+            | (base_schema if base_schema is not None else input_schema)
+            | udf_obj.output,
         )
 
     def fill_map(
@@ -2200,15 +2203,27 @@ class DataChain:
                 resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
         return resolved_kwargs
 
+    def _has_delta_key(self, key: str) -> bool:
+        try:
+            self.signals_schema.get_column_type(key, with_subtree=True)
+        except SignalResolvingError:
+            return False
+        return True
+
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        protected: dict[str, set[str]] = {}
+        db_kwargs = [
+            (name, ColumnMeta.to_db_name(name), value) for name, value in kwargs.items()
+        ]
+        protected: list[tuple[str, set[str]]] = []
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
                 path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
-        for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
+                source_path = ColumnMeta.to_db_name(key)
+                protected.append((path, {path, source_path}))
+                if source_path != path and not self._has_delta_key(result_key):
+                    protected.append((source_path, {source_path}))
+        for name, target, value in db_kwargs:
+            for key, sources in protected:
                 if key == target or key.startswith(target + DEFAULT_DELIMITER):
                     suffix = key[len(target) :]
                     unchanged = (
