@@ -161,7 +161,7 @@ def test_export_over_source_uses_the_saved_file_contents(
         export()
         assert destination.read_bytes() == b"old"
     else:
-        with pytest.raises(FileNotFoundError, match="changed on the source"):
+        with pytest.raises(FileNotFoundError, match="changed in storage"):
             export()
         assert destination.read_bytes() == b"new"
 

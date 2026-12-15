@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from fsspec.utils import stringify_path
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 import datachain.sql  # noqa: F401
 from datachain import json
@@ -135,6 +135,25 @@ class FileError(DataChainError):
         return self.__class__, (self.message, self.source, self.path)
 
 
+class FileChangedError(FileError, FileNotFoundError):
+    """Raised when a file in storage changed since the dataset recorded it."""
+
+    def __init__(self, source: str, path: str, change: str):
+        self.change = change
+        msg = (
+            f"{source}/{path} changed in storage since it was recorded ({change}). "
+            "Re-run the original dc.read_storage(...) call "
+            "with update=True to refresh the listing."
+        )
+        self.message = msg
+        self.source = source
+        self.path = path
+        FileNotFoundError.__init__(self, msg)
+
+    def __reduce__(self):
+        return self.__class__, (self.source, self.path, self.change)
+
+
 class VFile(ABC):
     @classmethod
     @abstractmethod
@@ -189,11 +208,20 @@ class TarVFile(VFile):
 
         loc = location[0]
 
-        if (parent := loc.get("parent", None)) is None:
+        if not isinstance(parent := loc.get("parent"), dict):
             raise VFileError("'parent' is not specified", file.source, file.path)
 
-        tar_file = File(**parent)
-        tar_file._set_stream(file._catalog)
+        try:
+            tar_file = File(**parent)
+        except (TypeError, ValidationError) as exc:
+            raise VFileError(
+                "invalid 'parent' metadata", file.source, file.path
+            ) from exc
+        tar_file._set_stream(
+            file._catalog,
+            caching_enabled=file._caching_enabled,
+            download_cb=file._download_cb,
+        )
 
         return tar_file
 
@@ -1145,6 +1173,8 @@ class File(DataModel):
         if file._is_deleted_object():
             return False
         client = self._catalog.get_client(file.source)
+        if not client.NEEDS_PREFETCH and not self._caching_enabled:
+            return False
         await client._download(file, callback=download_cb or self._download_cb)
         file._set_stream(
             self._catalog, caching_enabled=True, download_cb=DEFAULT_CALLBACK

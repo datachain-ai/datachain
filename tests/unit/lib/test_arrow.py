@@ -60,7 +60,7 @@ def test_parse_tabular_rejects_a_file_changed_since_listing(
     mtime = path.stat().st_mtime + 1
     write(2)
     os.utime(path, (mtime, mtime))
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         files.parse_tabular(format=format).exec()
 
 

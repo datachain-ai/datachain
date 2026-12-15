@@ -456,14 +456,14 @@ def test_udf_entrypoint_restores_only_injected_safe_path(monkeypatch, mocker, in
     ids=["in-process", "dispatcher-single"],
 )
 def test_prefetch_downloads_to_a_temporary_cache(
-    test_session_tmpfile, tmp_path, monkeypatch, parallel
+    test_session_tmpfile, tmp_path, http_server, monkeypatch, parallel
 ):
     # One usable CPU sends parallel=True to UDFDispatcher.run_udf_single().
     monkeypatch.setenv("PYTHON_CPU_COUNT", "1")
     files = []
     for name in ("a", "b"):  # one row would run in process
         (tmp_path / name).write_bytes(b"data")
-        files.append(File(source=tmp_path.as_uri(), path=name, size=4))
+        files.append(File(source=http_server, path=name, size=4))
     cache = test_session_tmpfile.catalog.cache
 
     paths = (

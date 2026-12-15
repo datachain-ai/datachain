@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
     from datachain.client.writeconfig import WriteConfig
     from datachain.dataset import StorageURI
-    from datachain.lib.file import File
+    from datachain.lib.file import File, FileChangedError
 
 
 logger = logging.getLogger("datachain")
@@ -168,6 +168,7 @@ class Client(ABC):
     PINNED_VERSION_IS_IMMUTABLE: ClassVar[bool] = False
     SUPPORTS_MD5: ClassVar[bool] = False
     READS_CHECKED: ClassVar[bool] = False  # whether it has ``_checked_fetch``
+    NEEDS_PREFETCH: ClassVar[bool] = True
     # Set by a listing writer: what a listing child makes of a page's rows before
     # sending them, a picklable function. The parent's own pages stay rows.
     encode_page: Callable[[list], Any] | None = None
@@ -938,18 +939,16 @@ class Client(ABC):
             file.version and file.version != "null" and self.PINNED_VERSION_IS_IMMUTABLE
         )
 
-    def _past_the_end(self, file: "File", start: int) -> FileNotFoundError:
+    def _past_the_end(self, file: "File", start: int) -> "FileChangedError":
         """The error for a file that has no byte at ``start``."""
         now = start and f"at most {start}"
         return self._changed(file, f"size was {file.size}, now {now}")
 
     @staticmethod
-    def _changed(file: "File", change: str) -> FileNotFoundError:
-        return FileNotFoundError(
-            f"{file.source}/{file.path} changed on the source since it was listed "
-            f"({change}). Re-run the original dc.read_storage(...) call "
-            "with update=True to refresh the listing."
-        )
+    def _changed(file: "File", change: str) -> "FileChangedError":
+        from datachain.lib.file import FileChangedError
+
+        return FileChangedError(file.source, file.path, change)
 
 
 class RangeListedClient(Client):

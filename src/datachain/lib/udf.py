@@ -25,7 +25,7 @@ from datachain.cache import temporary_cache
 from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
 from datachain.lib.data_model import union_arms
-from datachain.lib.file import File, FileError
+from datachain.lib.file import File, VFileError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
@@ -671,7 +671,10 @@ def _row_prefetch_targets(
     for obj in _row_files(row, batch_columns):
         if not obj.path or obj._is_deleted_object():
             continue
-        target = obj._prefetch_target()
+        try:
+            target = obj._prefetch_target()
+        except VFileError:
+            continue
         if not target.path or target._is_deleted_object():
             continue
         member = target is not obj
@@ -785,8 +788,9 @@ async def _prefetch_input(
             )
             if prefetched:
                 after_prefetch()
-        except FileError as e:
-            logger.warning("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipping prefetch for %r: %s", obj.name, type(e).__name__)
+            logger.debug("Skipping prefetch for '%s/%s': %s", obj.source, obj.path, e)
 
 
 def _prefetch_inputs(

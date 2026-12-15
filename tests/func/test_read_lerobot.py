@@ -267,7 +267,7 @@ def test_read_lerobot_fails_on_metadata_changed_since_listing(
     shard = lerobot_dataset / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
     pq.write_table(pq.read_table(shard).slice(0, 1), shard)
 
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         dc.read_lerobot(
             lerobot_dataset.as_uri(), session=test_session, settings={"cache": cache}
         )

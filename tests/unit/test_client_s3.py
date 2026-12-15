@@ -1101,7 +1101,7 @@ def test_checked_read_runs_on_the_loop_of_its_filesystem(tmp_path, monkeypatch):
     assert ran_on == [loop]
 
 
-_UNEXPECTED, _INCOMPLETE, _CHANGED = "unexpected response", "incomplete", "changed on"
+_UNEXPECTED, _INCOMPLETE, _CHANGED = "unexpected response", "incomplete", "changed in"
 _SIZED = {"sized": True}
 _OTHER_UNSIZED = {"sized": False, "version": "v2"}
 
@@ -1294,7 +1294,7 @@ def test_checked_read_of_a_changed_file_is_the_changed_error_despite_checksums(
     s3_answers["answer"] = (status, headers | checksums, body)
     file = File(source="s3://bucket", path="cat", size=4, etag="e")
 
-    with pytest.raises(FileNotFoundError, match="bucket/cat changed on the source"):
+    with pytest.raises(FileNotFoundError, match="bucket/cat changed in storage"):
         s3_answers["client"].read_checked(file, length)
     assert "x-amz-checksum-mode" not in s3_answers["requests"][-1]
 
@@ -1402,7 +1402,7 @@ def test_checked_read_retried_by_s3fs_asks_for_no_checksum_again(s3_answers):
     s3_answers["answer"] = (412, checksums, _PRECONDITION_FAILED)
     file = File(source="s3://bucket", path="cat", size=4, etag="e")
 
-    with pytest.raises(FileNotFoundError, match="bucket/cat changed on the source"):
+    with pytest.raises(FileNotFoundError, match="bucket/cat changed in storage"):
         s3_answers["client"].read_checked(file)
     assert len(s3_answers["requests"]) == 2
     assert all("x-amz-checksum-mode" not in r for r in s3_answers["requests"])

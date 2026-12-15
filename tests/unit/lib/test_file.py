@@ -1400,7 +1400,7 @@ def test_file_subclass_overriding_is_deleted_is_not_treated_as_deleted(
 
     (tmp_path / "a.txt").write_bytes(b"hello")
     mine = Mine(source=tmp_path.as_uri(), path="a.txt", size=5, is_deleted="no")
-    mine._set_stream(test_session.catalog)
+    mine._set_stream(test_session.catalog, caching_enabled=True)
 
     assert mine._is_deleted_object() is False
     assert mine.read_bytes() == b"hello"
@@ -1430,3 +1430,58 @@ def test_file_subclass_overriding_is_deleted_is_not_treated_as_deleted(
 def test_read_text_of_a_file_without_a_catalog_is_the_catalog_error(file_type):
     with pytest.raises(RuntimeError, match="catalog is not set"):
         file_type(path="a").read_text(encoding="no-such-encoding")
+
+
+def test_file_prefetch_skips_local_when_caching_disabled_and_caches_when_enabled(
+    tmp_path, test_session
+):
+    from fsspec.asyn import sync
+
+    from datachain.asyn import get_loop
+
+    (tmp_path / "data.bin").write_bytes(b"hello")
+    file = File(source=tmp_path.as_uri(), path="data.bin", size=5)
+    file._set_stream(test_session.catalog, caching_enabled=False)
+
+    assert sync(get_loop(), file._prefetch) is False
+    assert file.get_local_path() is None
+    assert not test_session.catalog.cache.contains(file)
+
+    file._set_stream(test_session.catalog, caching_enabled=True)
+    assert sync(get_loop(), file._prefetch) is True
+    assert file.get_local_path() is not None
+    assert test_session.catalog.cache.contains(file)
+
+
+def test_tar_vfile_parent_forwards_stream_settings_and_validates_metadata(
+    tmp_path, test_session
+):
+    from fsspec import Callback
+
+    from datachain.lib.file import TarVFile
+
+    cb = Callback()
+    parent_meta = {"source": tmp_path.as_uri(), "path": "archive.tar", "size": 128}
+    member = File(
+        source=tmp_path.as_uri(),
+        path="archive.tar/item.txt",
+        size=10,
+        location=[{"vtype": "tar", "parent": parent_meta, "offset": 0, "size": 10}],
+    )
+
+    for caching_enabled in (False, True):
+        member._set_stream(
+            test_session.catalog, caching_enabled=caching_enabled, download_cb=cb
+        )
+        parent = TarVFile.parent(member, member.location)  # type: ignore[arg-type]
+        assert parent.source == tmp_path.as_uri()
+        assert parent.path == "archive.tar"
+        assert parent._catalog is test_session.catalog
+        assert parent._caching_enabled is caching_enabled
+        assert parent._download_cb is cb
+
+    member._set_stream(test_session.catalog, caching_enabled=False)
+    with pytest.raises(VFileError, match="'parent' is not specified"):
+        TarVFile.parent(member, [{"vtype": "tar", "parent": "not-a-dict"}])
+    with pytest.raises(VFileError, match="invalid 'parent' metadata"):
+        TarVFile.parent(member, [{"vtype": "tar", "parent": {"size": "bad-int"}}])

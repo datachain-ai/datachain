@@ -402,7 +402,7 @@ def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
         file.size = 7
     else:
         client.fs.pipe_file(file.get_fs_path(), b"MEOW")
-    with pytest.raises(FileNotFoundError, match="changed on the source"):
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
         lerobot._open(file).read()
 
 
