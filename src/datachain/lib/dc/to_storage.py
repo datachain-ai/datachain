@@ -95,7 +95,7 @@ def _preflight_to_storage(
     if placement == "relpath" and not may_contain_tree_file:
         raise ValueError("placement='relpath' requires TreeFile")
 
-    if may_contain_tree_file:
+    if may_contain_tree_file or placement == "etag":
         _preflight_rows(chain, signal, output, placement)
         return
 
@@ -299,21 +299,24 @@ def _check_preflight_dest_collision(
     suffix: str,
     row_placement: FileExportPlacement,
     mode_digest: tuple[int | None, str | None],
+    is_local_src: bool,
     dest_records: dict[
-        str, tuple[str, FileExportPlacement, tuple[int | None, str | None]]
+        str, tuple[str, FileExportPlacement, tuple[int | None, str | None], bool]
     ],
 ) -> bool:
     """Record destination key; return True if this is the first row at *dest_key*."""
     if dest_key not in dest_records:
-        dest_records[dest_key] = (suffix, row_placement, mode_digest)
+        dest_records[dest_key] = (suffix, row_placement, mode_digest, is_local_src)
         return True
-    prev_suffix, prev_placement, prev_md = dest_records[dest_key]
+    prev_suffix, prev_placement, prev_md, prev_is_local = dest_records[dest_key]
     if row_placement == "etag" and prev_placement == "etag" and prev_suffix == suffix:
-        if mode_digest != prev_md:
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{prev_suffix}'"
-            )
-        return False
+        if mode_digest == prev_md and (
+            mode_digest[1] is not None or not (is_local_src or prev_is_local)
+        ):
+            return False
+        raise ValueError(
+            f"Multiple files map to the same destination path: '{prev_suffix}'"
+        )
     if row_placement == "filename":
         raise ValueError("Files with the same name found")
     if row_placement == "relpath" or prev_placement == "relpath":
@@ -340,15 +343,15 @@ def _preflight_rows(
         output_abs = os.path.abspath(FileClient.FS_CLASS._strip_protocol(output_str))
         case_insensitive = _is_case_insensitive_dir(_realpath_local(output_abs))
 
-    seen_exact: set[tuple[Any, ...]] = set()
+    seen_exact: dict[tuple[Any, ...], frozenset[str]] = {}
     relpath_suffixes: list[str] = []
     dest_records: dict[
-        str, tuple[str, FileExportPlacement, tuple[int | None, str | None]]
+        str, tuple[str, FileExportPlacement, tuple[int | None, str | None], bool]
     ] = {}
     local_seen: dict[str, str] = {}
     local_dirs: set[str] = set()
     source_counts: Counter[str] = Counter()
-    writes: list[tuple[tuple[str, ...], tuple[str, ...], bool, str]] = []
+    writes: list[tuple[tuple[str, ...], frozenset[str], bool, str]] = []
 
     with closing(chain.to_iter(signal)) as preflight_iter:
         for (file,) in preflight_iter:
@@ -382,9 +385,9 @@ def _preflight_rows(
                 mode_digest,
             )
             exact_key = (row_placement, suffix, identity)
-            if exact_key in seen_exact:
+            if (prev_src_keys := seen_exact.get(exact_key)) is not None:
+                source_counts.update(prev_src_keys)
                 continue
-            seen_exact.add(exact_key)
 
             dst_key, dst_keys, src_keys = _preflight_write_keys(
                 file,
@@ -393,15 +396,23 @@ def _preflight_rows(
                 output_abs=output_abs,
                 case_insensitive=case_insensitive,
             )
+            unique_src_keys = frozenset(src_keys)
+            seen_exact[exact_key] = unique_src_keys
             if row_placement == "relpath":
                 relpath_suffixes.append(suffix)
+            is_local_src = not file.source or file.source.lower().startswith("file://")
             is_new_dest = _check_preflight_dest_collision(
-                dst_key, suffix, row_placement, mode_digest, dest_records
+                dst_key,
+                suffix,
+                row_placement,
+                mode_digest,
+                is_local_src,
+                dest_records,
             )
             if is_local and is_new_dest:
                 _record_relpath_key(dst_key, suffix, local_seen, local_dirs)
-            source_counts.update(set(src_keys))
-            writes.append((dst_keys, src_keys, bool(file.location), suffix))
+            source_counts.update(unique_src_keys)
+            writes.append((dst_keys, unique_src_keys, bool(file.location), suffix))
 
     if relpath_suffixes:
         validate_relpaths(relpath_suffixes, output=output)

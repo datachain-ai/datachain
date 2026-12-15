@@ -1581,22 +1581,23 @@ class TestTreeFilePreflightAndSymlinkSafety:
             ).to_storage(tar_dir)
         assert tar_path.read_bytes()[:5] != b"NOT_A"
 
-        # placement="etag" allows distinct objects with identical etag & same mode,
-        # and direct TreeFile.export(placement="etag") rejects empty etag.
+        # placement="etag" rejects distinct local files sharing an mtime-based etag
+        # without a matching verified digest, and direct TreeFile.export rejects empty.
+        for p in (src_a / "p.txt", src_b / "p.txt"):
+            os.utime(p, (1_700_000_000, 1_700_000_000))
         etag_a = File.at(src_a / "p.txt", session=test_session).resolve()
-        mtime = (src_a / "p.txt").stat().st_mtime
-        os.utime(src_b / "p.txt", (mtime, mtime))
         etag_b = File.at(src_b / "p.txt", session=test_session).resolve()
         assert etag_a.etag == etag_b.etag and etag_a.etag
         out_same_etag = tmp_path / "out_same_etag"
-        dc.read_values(
-            file=[
-                etag_a.as_tree_file("a.txt", mode=0o644),
-                etag_b.as_tree_file("b.txt", mode=0o644),
-            ],
-            session=test_session,
-        ).to_storage(out_same_etag, placement="etag")
-        assert (out_same_etag / f"{etag_a.etag}.txt").exists()
+        with pytest.raises(ValueError, match="same destination path"):
+            dc.read_values(
+                file=[
+                    etag_a.as_tree_file("a.txt", mode=0o644),
+                    etag_b.as_tree_file("b.txt", mode=0o644),
+                ],
+                session=test_session,
+            ).to_storage(out_same_etag, placement="etag")
+        assert not out_same_etag.exists()
 
         tf_no_etag = _tf(src_a, "p.txt", "a.txt", etag="")
         tf_no_etag._set_stream(test_session.catalog)
@@ -2257,3 +2258,133 @@ class TestTreeFilePreflightAndSymlinkSafety:
         ):
             virt_f.save("s3://bkt/extracted/member.txt")
         assert uploaded == ["extracted/member.txt"]
+
+    def test_preflight_duplicate_identical_cloud_rows_self_write_rejected(
+        self, test_session
+    ):
+        from datachain.lib.dc.to_storage import _preflight_to_storage
+
+        gcs_tf = TreeFile(
+            source="gs://bkt",
+            path="dir/a.txt",
+            version="1718000000000001",
+            relpath="a.txt",
+        )
+        gcs_dup = dc.read_values(file=[gcs_tf, gcs_tf], session=test_session).persist()
+        with pytest.raises(ValueError, match="overwrite unread source"):
+            _preflight_to_storage(gcs_dup, "file", "gs://bkt/dir", placement=None)
+        # Writing identical duplicate cloud rows to a distinct prefix stays allowed.
+        _preflight_to_storage(gcs_dup, "file", "gs://bkt/other", placement=None)
+
+        s3_unpinned = TreeFile(source="s3://bkt", path="dir/a.txt", relpath="a.txt")
+        s3_dup = dc.read_values(
+            file=[s3_unpinned, s3_unpinned], session=test_session
+        ).persist()
+        with pytest.raises(ValueError, match="overwrite unread source"):
+            _preflight_to_storage(s3_dup, "file", "s3://bkt/dir", placement=None)
+
+        s3_pinned = TreeFile(
+            source="s3://bkt", path="dir/a.txt", version="v1", relpath="a.txt"
+        )
+        s3_pinned_dup = dc.read_values(
+            file=[s3_pinned, s3_pinned], session=test_session
+        ).persist()
+        _preflight_to_storage(s3_pinned_dup, "file", "s3://bkt/dir", placement=None)
+
+    def test_preflight_etag_collision_requires_identical_source_or_verified_digest(
+        self, test_session, tmp_path
+    ):
+        src_a = tmp_path / "src_a"
+        src_b = tmp_path / "src_b"
+        src_c = tmp_path / "src_c"
+        _write(src_a, "p.txt", b"alpha")
+        _write(src_b, "p.txt", b"bravo")
+        _write(src_c, "p.txt", b"alpha")
+
+        for p in (src_a / "p.txt", src_b / "p.txt", src_c / "p.txt"):
+            os.utime(p, (1_700_000_000, 1_700_000_000))
+
+        fa = File.at(src_a / "p.txt", session=test_session).resolve()
+        fb = File.at(src_b / "p.txt", session=test_session).resolve()
+        fc = File.at(src_c / "p.txt", session=test_session).resolve()
+        assert fa.etag == fb.etag == fc.etag and fa.etag
+
+        # Distinct local files with equal mtime-based etag and no digest are rejected.
+        out_diff = tmp_path / "out_diff"
+        with pytest.raises(ValueError, match="same destination path"):
+            dc.read_values(
+                file=[fa.as_tree_file("a.txt"), fb.as_tree_file("b.txt")],
+                session=test_session,
+            ).to_storage(out_diff, placement="etag")
+        assert not out_diff.exists()
+
+        # Plain File local exports with equal mtime-based etag are also rejected.
+        out_plain_diff = tmp_path / "out_plain_diff"
+        with pytest.raises(ValueError, match="same destination path"):
+            dc.read_values(file=[fa, fb], session=test_session).to_storage(
+                out_plain_diff, placement="etag"
+            )
+        assert not out_plain_diff.exists()
+
+        # Distinct files with equal etag, mode, and matching verified digest succeed.
+        digest = _sha256(b"alpha")
+        out_verified = tmp_path / "out_verified"
+        dc.read_values(
+            file=[
+                fa.as_tree_file("a.txt", mode=0o644, digest=digest),
+                fc.as_tree_file("c.txt", mode=0o644, digest=digest),
+            ],
+            session=test_session,
+        ).to_storage(out_verified, placement="etag")
+        assert (out_verified / f"{fa.etag}.txt").read_bytes() == b"alpha"
+
+        # Same source object repeated with different relpath succeeds under etag.
+        out_same_src = tmp_path / "out_same_src"
+        dc.read_values(
+            file=[
+                fa.as_tree_file("a.txt", mode=0o644),
+                fa.as_tree_file("alias.txt", mode=0o644),
+            ],
+            session=test_session,
+        ).to_storage(out_same_src, placement="etag")
+        assert (out_same_src / f"{fa.etag}.txt").read_bytes() == b"alpha"
+
+        # Distinct cloud objects sharing a content-hash etag deduplicate without digest,
+        # while mixing a local and cloud source with the same etag is still rejected.
+        from datachain.lib.dc.to_storage import _preflight_to_storage
+
+        cloud_tf_dup = dc.read_values(
+            file=[
+                TreeFile(source="s3://b", path="x/a.bin", etag="md5hash", relpath="a"),
+                TreeFile(source="s3://b", path="y/a.bin", etag="md5hash", relpath="b"),
+            ],
+            session=test_session,
+        ).persist()
+        _preflight_to_storage(
+            cloud_tf_dup, "file", str(tmp_path / "out_cloud_tf"), placement="etag"
+        )
+
+        cloud_plain_dup = dc.read_values(
+            file=[
+                File(source="s3://b", path="x/a.bin", etag="md5hash"),
+                File(source="s3://b", path="y/a.bin", etag="md5hash"),
+            ],
+            session=test_session,
+        ).persist()
+        _preflight_to_storage(
+            cloud_plain_dup, "file", str(tmp_path / "out_cloud_plain"), placement="etag"
+        )
+
+        cloud_same_etag = TreeFile(
+            source="s3://b", path="p.txt", etag=fa.etag, relpath="c.txt"
+        )
+        local_no_digest = fa.as_tree_file("a.txt")
+        for pair in (
+            [cloud_same_etag, local_no_digest],
+            [local_no_digest, cloud_same_etag],
+        ):
+            mixed = dc.read_values(file=pair, session=test_session).persist()
+            with pytest.raises(ValueError, match="same destination path"):
+                _preflight_to_storage(
+                    mixed, "file", str(tmp_path / "out_mixed_etag"), placement="etag"
+                )
