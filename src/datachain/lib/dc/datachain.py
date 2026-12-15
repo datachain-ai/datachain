@@ -69,7 +69,7 @@ from datachain.lib.schema.errors import (
     SignalResolvingTypeError,
 )
 from datachain.lib.schema.expr import BoundExpr, bind_expr
-from datachain.lib.schema.graph import KeyPresence, SchemaGraph
+from datachain.lib.schema.graph import KeyPresence, SchemaGraph, validate_signal_names
 from datachain.lib.schema.resolver import (
     common_keys,
     extract_col_ref,
@@ -98,7 +98,6 @@ from datachain.lib.udf_signature import (
 from datachain.lib.utils import (
     DataChainColumnError,
     DataChainParamsError,
-    assert_unique_export_columns,
 )
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -435,14 +434,24 @@ class DataChain:
             f"e.g. `{example}`"
         )
 
-    @staticmethod
     def _signal_names(
-        names: Sequence[object], method: str, *, named_expressions: bool = False
+        self,
+        names: Sequence[object],
+        method: str,
+        *,
+        named_expressions: bool = False,
     ) -> tuple[str, ...]:
+        graph = self.signals_schema.graph
         signal_names: list[str] = []
         for name in names:
             if isinstance(name, Column):
-                signal_names.append(extract_col_ref(name)[0])
+                try:
+                    node = lookup_node(graph, name)
+                except AmbiguousSignalError:
+                    node = None
+                signal_names.append(
+                    node.dotted if node is not None else extract_col_ref(name)[0]
+                )
             elif isinstance(name, str):
                 signal_names.append(name)
             elif named_expressions and isinstance(name, (Func, ColumnExpr)):
@@ -1445,6 +1454,7 @@ class DataChain:
         base_schema: SignalSchema | None = None,
     ) -> "Self":
         sys_schema = SignalSchema({"sys": Sys})
+        validate_signal_names(udf_obj.output.values, allow_sys=False)
         input_schema = (
             SignalSchema(
                 {k: v for k, v in self.signals_schema.values.items() if k != mask_col}
@@ -1452,6 +1462,12 @@ class DataChain:
             if mask_col is not None
             else self.signals_schema
         )
+        signal_schema = (
+            sys_schema
+            | (base_schema if base_schema is not None else input_schema)
+            | udf_obj.output
+        )
+        signal_schema.graph.validate_collisions(with_sys=False)
         return self._evolve(
             query=self._query.add_signals(
                 udf_obj.to_udf_wrapper(
@@ -1461,9 +1477,7 @@ class DataChain:
                 mask_col=mask_col,
                 **self._settings.to_dict(),
             ),
-            signal_schema=sys_schema
-            | (base_schema if base_schema is not None else input_schema)
-            | udf_obj.output,
+            signal_schema=signal_schema,
         )
 
     def fill_map(
@@ -1736,6 +1750,7 @@ class DataChain:
             ```
         """
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
+        udf_obj.output.validate(allow_sys=False, with_sys=True)
         udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
             udf_obj.output
         )
@@ -1917,6 +1932,7 @@ class DataChain:
             processed_partition_by = []
 
         udf_obj = self._udf_to_obj(Aggregator, func, params, output, signal_map)
+        udf_obj.output.validate(allow_sys=False, with_sys=True)
         return self._evolve(
             query=self._query.generate(
                 udf_obj.to_udf_wrapper(self._settings.batch_size),
@@ -2376,6 +2392,7 @@ class DataChain:
             )
 
     def _mutate(self, method: str, **kwargs) -> "Self":
+        validate_signal_names(kwargs, allow_sys=False)
         self._check_delta_key_mutation(method, kwargs)
         self._check_delta_window_mutation(method, kwargs)
 
@@ -2408,9 +2425,17 @@ class DataChain:
             for name, value in kwargs.items():
                 if isinstance(value, Column):
                     # renaming existing column
-                    signals = schema.db_signals(name=value.name, as_columns=True)
+                    src_name = value._signal_name
+                    signals = schema.db_signals(name=src_name, as_columns=True)
+                    src_node = lookup_node(schema.graph, src_name, allow_dunder=True)
+                    src_db = (
+                        src_node.db_name
+                        if src_node is not None
+                        else ColumnMeta.to_db_name(src_name)
+                    )
+                    target_db = ColumnMeta.to_db_name(name)
                     for signal in signals:
-                        mutated_name = signal.name.replace(value.name, name, 1)
+                        mutated_name = signal.name.replace(src_db, target_db, 1)
                         mutated[mutated_name] = signal
                 elif isinstance(value, Func):
                     # adding new signal
@@ -2438,6 +2463,7 @@ class DataChain:
                     mutated[name] = value  # type: ignore[assignment]
 
             new_schema = schema.mutate(kwargs)
+            new_schema.graph.validate_collisions(with_sys=False)
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
@@ -2533,15 +2559,9 @@ class DataChain:
 
     def to_records(self) -> list[dict[str, Any]]:
         """Convert every row to a dictionary."""
-        leaves = [
-            node
-            for node in self._effective_signals_schema.graph.walk(
-                include_sentinels=False
-            )
-            if node.is_leaf
-        ]
-        assert_unique_export_columns([n.path for n in leaves], DEFAULT_DELIMITER)
-        column_names = [n.db_name for n in leaves]
+        schema = self._effective_signals_schema
+        schema.graph.validate_collisions()
+        column_names = schema.db_signals(include_sentinels=False)
         return [dict(zip(column_names, row, strict=False)) for row in self.results()]
 
     def to_iter(

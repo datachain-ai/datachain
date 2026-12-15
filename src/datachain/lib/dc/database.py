@@ -10,8 +10,7 @@ import sqlalchemy
 
 from datachain.lib.schema.graph import SchemaGraph
 from datachain.lib.schema.resolver import lookup_node
-from datachain.lib.utils import assert_unique_export_columns
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnMeta
+from datachain.query.schema import ColumnMeta
 from datachain.utils import batched
 
 DEFAULT_DATABASE_BATCH_SIZE = 10_000
@@ -114,11 +113,11 @@ def to_database(
         )
 
     signals_schema = chain.signals_schema.clone_without_sys_signals()
-    leaves = [
-        n for n in signals_schema.graph.walk(include_sentinels=False) if n.is_leaf
+    signals_schema.graph.validate_collisions()
+    all_columns = [
+        sqlalchemy.Column(c.name, c.type)
+        for c in signals_schema.db_signals(as_columns=True, include_sentinels=False)
     ]
-    assert_unique_export_columns([n.path for n in leaves], DEFAULT_DELIMITER)
-    all_columns = [sqlalchemy.Column(n.db_name, n.sql_type()) for n in leaves]
 
     column_mapping = column_mapping or {}
     normalized_column_mapping = _normalize_column_mapping(

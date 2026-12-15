@@ -6,6 +6,7 @@ from datachain.lib.convert.values_to_tuples import values_to_tuples
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.dc.records import create_records_dataset
 from datachain.lib.dc.utils import OutputType
+from datachain.lib.schema.graph import validate_signal_names
 from datachain.query import Session
 
 if TYPE_CHECKING:
@@ -90,6 +91,9 @@ def read_values(
         chain.to_values("row.fib")  # [1, 2, 3]
         ```
     """
+    validate_signal_names([column] if column else fr_map, allow_sys=False)
+    if isinstance(output, dict) and not column:
+        validate_signal_names(output, allow_sys=False)
     tuple_type, output, tuples = values_to_tuples(output, **fr_map)
     if column:
         rows = tuples if len(fr_map) > 1 else [(v,) for v in tuples]

@@ -10,12 +10,8 @@ from datachain.lib.data_model import DataType, is_chain_type, validate_chain_typ
 from datachain.lib.schema.codec import make_type_tag_inferrer
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import output_value_error
-from datachain.lib.utils import (
-    DataChainParamsError,
-    assert_unique_export_columns,
-)
+from datachain.lib.utils import DataChainParamsError
 from datachain.query import Session
-from datachain.query.schema import DEFAULT_DELIMITER
 
 if TYPE_CHECKING:
     from typing_extensions import ParamSpec
@@ -246,11 +242,10 @@ def read_records(
     elif not to_insert:
         to_insert = []
 
+    from .utils import Sys
+
     signal_schema = SignalSchema(schema)
-    assert_unique_export_columns(
-        [n.path for n in signal_schema.graph.all_leaves],
-        DEFAULT_DELIMITER,
-    )
+    signal_schema.validate(allow_sys=schema.get("sys") is Sys, with_sys=True)
     flat: Iterable[dict] = to_insert
     if plan := _flatten_plan(signal_schema):
         infer_tags = make_type_tag_inferrer(signal_schema.graph)

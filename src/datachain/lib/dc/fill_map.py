@@ -20,6 +20,7 @@ from datachain.lib.data_model import (
     is_sequence_annotation,
     unwrap_optional,
 )
+from datachain.lib.schema.graph import validate_signal_names
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.udf import (
     BindContext,
@@ -325,6 +326,7 @@ def fill_map_chain(
             raise DataChainParamsError(
                 f"Invalid target signal name for fill_map(): {name!r}"
             )
+    validate_signal_names(signal_map, allow_sys=False)
     chain._check_delta_key_mutation("fill_map()", dict.fromkeys(signal_map, None))
     _validate_entries(signal_map)
 

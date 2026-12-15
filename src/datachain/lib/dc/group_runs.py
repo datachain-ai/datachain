@@ -27,7 +27,7 @@ from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import as_optional, unwrap_optional
 from datachain.lib.schema.expr import bind_expr
-from datachain.lib.schema.graph import SchemaNode
+from datachain.lib.schema.graph import SchemaNode, validate_signal_names
 from datachain.lib.schema.resolver import extract_col_ref, resolve_node
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
@@ -106,6 +106,7 @@ def _validate_top_level_name(name: str, kind: str) -> None:
         raise DataChainParamsError(
             f"Invalid {kind} column name for group_runs(): {name!r}"
         )
+    validate_signal_names((name,), allow_sys=False)
 
 
 def _validate_scalar_column_element(node: ColumnElement, param_name: str) -> None:
@@ -685,6 +686,7 @@ def group_runs_chain(
     run_fields["count"] = int
     run_fields.update(agg_schema_types)
     signal_schema = SignalSchema(base_schema.values | run_fields)
+    signal_schema.graph.validate_collisions(with_sys=True)
 
     return chain._evolve(
         query=chain._query.group_runs(

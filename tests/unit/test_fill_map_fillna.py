@@ -1197,16 +1197,22 @@ def test_fill_map_rejects_flattened_column_and_root_conflicts(test_session):
         return BoxY(y=id * 100)
 
     base_flat = dc.read_values(id=[1, 2], box__x=[7, 8], session=test_session)
-    with pytest.raises(ValueError, match="Column already exists"):
+    with pytest.raises(DataChainColumnError, match="maps to the same export column"):
         base_flat.fill_map(where=C("id") == 1, box=make_box).to_list()
-    with pytest.raises(ValueError, match="Signals already exist"):
-        base_flat.fill_map(where=C("id") == 1, box=make_box_y).to_list()
+    coexist_flat = base_flat.fill_map(where=C("id") == 1, box=make_box_y)
+    assert coexist_flat.order_by("id").to_list("id", "box__x", "box") == [
+        (1, 7, BoxY(y=100)),
+        (2, 8, None),
+    ]
 
     base_trailing = dc.read_values(
         id=[1, 2], a_=[Box(x=1), Box(x=2)], session=test_session
     )
-    with pytest.raises(ValueError, match="Signals already exist"):
-        base_trailing.fill_map(where=C("id") == 1, a=make_box).to_list()
+    coexist_trailing = base_trailing.fill_map(where=C("id") == 1, a=make_box)
+    assert coexist_trailing.order_by("id").to_list("id", "a_", "a") == [
+        (1, Box(x=1), Box(x=100)),
+        (2, Box(x=2), None),
+    ]
 
     replaced = dc.read_values(
         id=[1, 2], box=[Box(x=1), Box(x=2)], session=test_session
