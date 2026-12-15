@@ -70,12 +70,14 @@ from datachain.lib.signal_schema import (
     merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
+from datachain.lib.utils import unique_name
 from datachain.progress import (
     CombinedDownloadCallback,
     TqdmCombinedDownloadCallback,
     tqdm,
 )
 from datachain.project import Project
+from datachain.query.merge_validate import MergeValidation
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
 from datachain.query.sql_filter import plain_column
@@ -110,6 +112,17 @@ Function = base.Function
 PartitionByType = str | Function | ColumnExpr | Sequence[str | Function | ColumnExpr]
 JoinPredicateType = str | ColumnExpr
 DatasetDependencyType = tuple["DatasetRecord", str]
+
+
+def _apply_child_query(dq: "DatasetQuery", temp_tables: list[str]) -> sa.Select:
+    before = len(dq.temp_table_names)
+    try:
+        return dq.apply_steps().select()
+    finally:
+        transferred = dq.temp_table_names[before:]
+        del dq.temp_table_names[before:]
+        temp_tables.extend(transferred)
+
 
 logger = logging.getLogger("datachain")
 
@@ -499,9 +512,7 @@ class Subtract(Step):
         self, query_generator, temp_tables: list[str], state: "QueryState", **kwargs
     ) -> "StepResult":
         source_query = query_generator.select()
-        right_before = len(self.dq.temp_table_names)
-        target_full = self.dq.apply_steps().select()
-        temp_tables.extend(self.dq.temp_table_names[right_before:])
+        target_full = _apply_child_query(self.dq, temp_tables)
         # Exclude sys columns from target - only key columns are used for matching
         target_query = target_full.with_only_columns(
             *(c for c in target_full.selected_columns if not c.name.startswith("sys__"))
@@ -2184,12 +2195,8 @@ class SQLUnion(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        left_before = len(self.query1.temp_table_names)
-        q1 = self.query1.apply_steps().select().subquery()
-        temp_tables.extend(self.query1.temp_table_names[left_before:])
-        right_before = len(self.query2.temp_table_names)
-        q2 = self.query2.apply_steps().select().subquery()
-        temp_tables.extend(self.query2.temp_table_names[right_before:])
+        q1 = _apply_child_query(self.query1, temp_tables).subquery()
+        q2 = _apply_child_query(self.query2, temp_tables).subquery()
 
         columns1 = _drop_system_columns(q1.columns)
         columns2 = _drop_system_columns(q2.columns)
@@ -2210,6 +2217,27 @@ class SQLUnion(Step):
             columns1,
             dependencies=self.query1.dependencies | self.query2.dependencies,
         )
+
+
+def _has_nondeterministic_query(query: Select) -> bool:
+    for elem in iterate(query):
+        if isinstance(elem, Select) and (
+            elem._limit_clause is not None or elem._offset_clause is not None
+        ):
+            return True
+        if isinstance(elem, sa.sql.functions.FunctionElement):
+            name = (getattr(elem, "name", None) or "").lower()
+            if name.startswith("rand") or name in {
+                "any_value",
+                "current_timestamp",
+                "generateuuidv4",
+                "now",
+                "uuid",
+            }:
+                return True
+        if isinstance(elem, TextClause):
+            return True
+    return False
 
 
 def _as_nullable_scalar(column: Any) -> Any:
@@ -2243,6 +2271,7 @@ class SQLJoin(Step):
     right_tags: tuple[tuple[str, str], ...] = ()
     # None selects the SQL naming convention for joins without a schema plan.
     right_renames: tuple[tuple[str, str], ...] | None = None
+    validation: MergeValidation | None = None
 
     def hash_inputs(self) -> str:
         predicates = (
@@ -2263,6 +2292,8 @@ class SQLJoin(Step):
             parts.append(repr(self.right_renames).encode())
         if self.full and (version := self.catalog.warehouse.FULL_JOIN_VERSION):
             parts.append(f"full_join_v{version}".encode())
+        if self.validation is not None:
+            parts.append(self.validation.mode.encode("utf-8"))
 
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
@@ -2290,9 +2321,9 @@ class SQLJoin(Step):
         dq: "DatasetQuery",
         temp_tables: list[str],
         tags: tuple[tuple[str, str], ...] = (),
+        materialize: bool = False,
     ) -> sa.Subquery:
-        temp_tables_before = len(dq.temp_table_names)
-        query = dq.apply_steps().select()
+        query = _apply_child_query(dq, temp_tables)
         if tags:
             tag_type = SQLType.as_nullable(String())
             query = query.add_columns(
@@ -2301,24 +2332,59 @@ class SQLJoin(Step):
                     for col, tag in tags
                 )
             )
-        temp_tables.extend(dq.temp_table_names[temp_tables_before:])
 
-        if not any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps):
+        if not (
+            (materialize and _has_nondeterministic_query(query))
+            or any(isinstance(step, (SQLJoin, SQLUnion)) for step in dq.steps)
+        ):
             return query.subquery(dq.table.name)
 
         warehouse = self.catalog.warehouse
+        subq_cols = list(query.subquery().columns)
+        sys_cols = (
+            {c.name for c in warehouse.dataset_row_cls.sys_columns()}
+            if materialize
+            else set()
+        )
         columns = [
             c if isinstance(c, Column) else Column(c.name, c.type)
-            for c in query.subquery().columns
+            for c in subq_cols
+            if c.name not in sys_cols
         ]
+        orig_sys_id_col: str | None = None
+        sys_id_col = (
+            next((c for c in subq_cols if c.name == "sys__id"), None)
+            if materialize
+            else None
+        )
+        if sys_id_col is not None:
+            orig_sys_id_col = unique_name(
+                "__dc_sys_id", {c.name.lower() for c in subq_cols}
+            )
+            columns.append(Column(orig_sys_id_col, sys_id_col.type))
+            query = query.add_columns(
+                query.selected_columns["sys__id"].label(orig_sys_id_col)
+            )
         table = warehouse.create_dataset_rows_table(
             warehouse.temp_table_name(), columns=columns
         )
         temp_tables.append(table.name)
         warehouse.insert_into(table, query)
+        if orig_sys_id_col is not None:
+            projected = [
+                table.c[orig_sys_id_col].label("sys__id") if c.name == "sys__id" else c
+                for c in table.c
+                if c.name != orig_sys_id_col
+            ]
+            return sa.select(*projected).select_from(table).subquery(dq.table.name)
         return table.select().subquery(dq.table.name)
 
-    def bind_and_validate_expression(self, exp: ColumnElement, q1, q2) -> ColumnElement:
+    def bind_and_validate_expression(
+        self,
+        exp: ColumnElement,
+        q1: sa.Subquery | None,
+        q2: sa.Subquery | None,
+    ) -> ColumnElement:
         left_name = self.query1.table.name
         right_name = self.query2.table.name
 
@@ -2335,7 +2401,7 @@ class SQLJoin(Step):
 
             table_name = table.name
 
-            if table_name == left_name:
+            if q1 is not None and table_name == left_name:
                 bound_col = q1.c.get(element.name)
                 if bound_col is None:
                     raise ValueError(
@@ -2343,7 +2409,7 @@ class SQLJoin(Step):
                     )
                 return bound_col
 
-            if table_name == right_name:
+            if q2 is not None and table_name == right_name:
                 bound_col = q2.c.get(element.name)
                 if bound_col is None:
                     raise ValueError(
@@ -2393,8 +2459,11 @@ class SQLJoin(Step):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        q1 = self.get_query(self.query1, temp_tables, self.left_tags)
-        q2 = self.get_query(self.query2, temp_tables, self.right_tags)
+        if self.validation is not None:
+            q1, q2 = self.validation.prepare_sides(self, temp_tables)
+        else:
+            q1 = self.get_query(self.query1, temp_tables, self.left_tags)
+            q2 = self.get_query(self.query2, temp_tables, self.right_tags)
 
         q1_columns = _drop_system_columns(q1.c)
         right_columns = _drop_system_columns(q2.c)
@@ -3290,6 +3359,7 @@ class DatasetQuery:
         left_tags: tuple[tuple[str, str], ...] = (),
         right_tags: tuple[tuple[str, str], ...] = (),
         right_renames: tuple[tuple[str, str], ...] | None = None,
+        validation: MergeValidation | None = None,
     ) -> "DatasetQuery":
         self._check_same_database(dataset_query)
         left = self.clone(new_table=False)
@@ -3318,6 +3388,7 @@ class DatasetQuery:
                     left_tags,
                     right_tags,
                     right_renames,
+                    validation=validation,
                 )
             ],
             checkpoints_enabled=self.checkpoints_enabled,
