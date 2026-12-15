@@ -87,9 +87,9 @@ def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
 
 
 def _canonical_topics(topics: str | Sequence[str] | None) -> list[str] | None:
-    """Normalize topics for `read_mcap`: empty -> `None` (all), else sorted unique."""
+    """Normalize topics for `read_mcap`: `None` -> all, else sorted unique."""
     names = _topic_list(topics)
-    return sorted(set(names)) if names else None
+    return None if names is None else sorted(set(names))
 
 
 def _duration_ns(duration: Any) -> int:

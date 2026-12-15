@@ -33,10 +33,10 @@ from datachain.checkpoint import CheckpointStatus
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
 from datachain.dataset import DatasetRecord, create_dataset_full_name
 from datachain.delta import (
+    checkpoint_version_matches,
     delta_disabled,
     delta_key_changed_error,
     delta_params_hash,
-    saved_delta_params_hash,
 )
 from datachain.error import (
     JobAncestryDepthExceededError,
@@ -1018,18 +1018,15 @@ class DataChain:
                 # checkpoint and recreate
                 return None
 
-            if (
-                params_hash := delta_params_hash(self._query.delta_sources())
-            ) is not None and (
-                saved_delta_params_hash(
-                    metastore,
-                    dataset_version.job_id,
-                    project.namespace.name,
-                    project.name,
-                    name,
-                    dataset_version.version,
-                )
-                != params_hash
+            if not checkpoint_version_matches(
+                metastore,
+                dataset_version.job_id,
+                project.namespace.name,
+                project.name,
+                name,
+                dataset_version.version,
+                chain_hash,
+                delta_params_hash(self._query.delta_sources()),
             ):
                 return None
 

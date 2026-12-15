@@ -396,7 +396,7 @@ def test_checkpoint_reuse_skips_missing_or_removed_dependencies(
 
 
 def test_checkpoint_reuse_without_starting_step_skips_access_recording(monkeypatch):
-    dataset_version = SimpleNamespace(version="1.0.0", id=1)
+    dataset_version = SimpleNamespace(version="1.0.0", id=1, job_id=None)
     reused = SimpleNamespace(_query=SimpleNamespace(starting_step=None))
     project = SimpleNamespace(
         namespace=SimpleNamespace(name="namespace"), name="project"

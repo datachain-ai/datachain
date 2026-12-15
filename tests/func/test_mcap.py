@@ -1,4 +1,5 @@
 import io
+import os
 
 import pytest
 from mcap.exceptions import McapError
@@ -886,18 +887,229 @@ def test_read_mcap_delta_canonical_topics_and_empty(tmp_dir, test_session, mocke
     assert w_ba.count() == 2
     assert all(s.topics == ["/a", "/b"] for s in w_ba.to_values("mcap"))
 
-    # Empty topics=[] matches topics=None (all topics) without recomputing under delta.
+    # topics=None selects all topics; topics=[] selects 0 topics and recomputes.
     reset_session_job_state()
     w_all = dc.read_mcap(
         uri, topics=None, duration=5, session=test_session, delta=True, update=True
     ).save("mcap_delta_canon")
     assert w_all.count() == 2
+    assert all(s.topics == [] for s in w_all.to_values("mcap"))
 
     spy.reset_mock()
     reset_session_job_state()
     w_empty = dc.read_mcap(
         uri, topics=[], duration=5, session=test_session, delta=True, update=True
     ).save("mcap_delta_canon")
+    assert spy.call_count == 1
+    assert w_empty.count() == 0
+
+    # Equivalent empty sequences [] and () share params_hash (no recompute).
+    spy.reset_mock()
+    reset_session_job_state()
+    w_empty_tuple = dc.read_mcap(
+        uri, topics=(), duration=5, session=test_session, delta=True, update=True
+    ).save("mcap_delta_canon")
     assert spy.call_count == 0
-    assert w_empty.count() == 2
-    assert all(s.topics == [] for s in w_empty.to_values("mcap"))
+    assert w_empty_tuple.count() == 0
+
+    # File mode: topics=[] yields 0 messages and 0 topics, while topics=None yields all.
+    [(empty_sum,)] = dc.read_mcap(uri, topics=[], session=test_session).to_list(
+        "summary"
+    )
+    assert empty_sum.messages == 0 and empty_sum.topics == []
+    [(all_sum,)] = dc.read_mcap(uri, topics=None, session=test_session).to_list(
+        "summary"
+    )
+    assert all_sum.messages == 14 and len(all_sum.topics) == 2
+
+
+def test_read_mcap_delta_glob_and_single_file_changes(tmp_dir, test_session, mocker):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "delta_selection"
+    logs.mkdir()
+    sub = logs / "nested"
+    sub.mkdir()
+    (logs / "a1.mcap").write_bytes(mcap_bytes())
+    (logs / "b1.mcap").write_bytes(mcap_bytes())
+    (sub / "c1.mcap").write_bytes(mcap_bytes())
+    uri = logs.as_uri()
+
+    # 1) Glob change (a*.mcap -> b*.mcap) in separate jobs must recompute cleanly.
+    reset_session_job_state()
+    g1 = dc.read_mcap(
+        f"{uri}/a*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob")
+    assert g1.order_by("mcap.path").to_values("mcap.path") == ["a1.mcap"]
+
+    reset_session_job_state()
+    g2 = dc.read_mcap(
+        f"{uri}/b*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob")
+    assert g2.order_by("mcap.path").to_values("mcap.path") == ["b1.mcap"]
+
+    # Adding b2.mcap under the same glob b*.mcap stays incremental.
+    (logs / "b2.mcap").write_bytes(mcap_bytes())
+    spy = mocker.spy(McapFile, "summary")
+    reset_session_job_state()
+    g3 = dc.read_mcap(
+        f"{uri}/b*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob")
+    assert spy.call_count == 1
+    assert g3.order_by("mcap.path").to_values("mcap.path") == ["b1.mcap", "b2.mcap"]
+
+    # Same-job glob switch a*.mcap -> b*.mcap -> a*.mcap must not return stale b*.
+    reset_session_job_state()
+    sj1 = dc.read_mcap(
+        f"{uri}/a*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob_same_job")
+    assert sj1.order_by("mcap.path").to_values("mcap.path") == ["a1.mcap"]
+    sj2 = dc.read_mcap(
+        f"{uri}/b*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob_same_job")
+    assert sj2.order_by("mcap.path").to_values("mcap.path") == ["b1.mcap", "b2.mcap"]
+    sj3 = dc.read_mcap(
+        f"{uri}/a*.mcap", session=test_session, delta=True, update=True
+    ).save("mcap_delta_glob_same_job")
+    assert sj3.order_by("mcap.path").to_values("mcap.path") == ["a1.mcap"]
+
+    # Changing recursive=True -> recursive=False must recompute cleanly.
+    reset_session_job_state()
+    rec_all = dc.read_mcap(
+        uri, recursive=True, session=test_session, delta=True, update=True
+    ).save("mcap_delta_rec")
+    assert rec_all.order_by("mcap.path").to_values("mcap.path") == [
+        "a1.mcap",
+        "b1.mcap",
+        "b2.mcap",
+        "nested/c1.mcap",
+    ]
+    reset_session_job_state()
+    rec_top = dc.read_mcap(
+        uri, recursive=False, session=test_session, delta=True, update=True
+    ).save("mcap_delta_rec")
+    assert rec_top.order_by("mcap.path").to_values("mcap.path") == [
+        "a1.mcap",
+        "b1.mcap",
+        "b2.mcap",
+    ]
+
+    # 2) Single-file read_mcap(delta=True): switching options, files, or dir<->file
+    #    within the same job must never return stale versions.
+    ep1 = (logs / "a1.mcap").as_uri()
+    ep2 = (logs / "b1.mcap").as_uri()
+    reset_session_job_state()
+    sf1 = dc.read_mcap(
+        ep1, topics="/a", duration=10, session=test_session, delta=True
+    ).save("mcap_delta_single")
+    assert sf1.count() == 1
+    sf2 = dc.read_mcap(
+        ep1, topics="/a", duration=5, session=test_session, delta=True
+    ).save("mcap_delta_single")
+    assert sf2.count() == 2
+    sf3 = dc.read_mcap(
+        ep1, topics="/a", duration=10, session=test_session, delta=True
+    ).save("mcap_delta_single")
+    assert sf3.count() == 1
+    assert all(s.end - s.start == 10 * SEC for s in sf3.to_values("mcap"))
+
+    # Switching single file ep1 -> ep2 -> ep1 and ep1 -> dir -> ep1 in same job.
+    reset_session_job_state()
+    f_ep1 = dc.read_mcap(ep1, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep1.to_values("mcap.path") == ["a1.mcap"]
+    f_ep2 = dc.read_mcap(ep2, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep2.to_values("mcap.path") == ["b1.mcap"]
+    f_ep1_again = dc.read_mcap(ep1, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep1_again.to_values("mcap.path") == ["a1.mcap"]
+
+    f_dir = dc.read_mcap(uri, session=test_session, delta=True, update=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_dir.count() == 4
+    f_ep1_after_dir = dc.read_mcap(ep1, session=test_session, delta=True).save(
+        "mcap_delta_single_file"
+    )
+    assert f_ep1_after_dir.to_values("mcap.path") == ["a1.mcap"]
+
+
+def test_read_mcap_delta_single_file_aba_and_union_same_job(tmp_dir, test_session):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "delta_single_aba"
+    logs.mkdir()
+    ep1 = (logs / "a1.mcap").as_uri()
+    ep2 = (logs / "b1.mcap").as_uri()
+    (logs / "a1.mcap").write_bytes(mcap_bytes())
+    (logs / "b1.mcap").write_bytes(mcap_bytes())
+
+    # 1) Same single-file URI with contents A -> B -> A in one job must return
+    #    14 -> 9 -> 14 messages (not stale B on the third save).
+    def _small_mcap_bytes() -> bytes:
+        buf = io.BytesIO()
+        w = McapWriter(buf, chunk_size=64)
+        w.start()
+        schema = w.register_schema("A", "jsonschema", b"{}")
+        a = w.register_channel("/a", "json", schema)
+        b = w.register_channel("/b", "raw", 0)
+        msgs = [(t, a, b"a%d" % i) for i, t in enumerate(A_TIMES[:5])]
+        msgs += [(t, b, b"b%d" % i) for i, t in enumerate(B_TIMES)]
+        for t, ch, data in sorted(msgs):
+            w.add_message(ch, log_time=t, data=data, publish_time=t + 1)
+        w.finish()
+        return buf.getvalue()
+
+    mut_path = logs / "mutable.mcap"
+    payload_a = mcap_bytes()
+    payload_b = _small_mcap_bytes()
+    mut_path.write_bytes(payload_a)
+    stat_a = mut_path.stat()
+    mut_uri = mut_path.as_uri()
+
+    reset_session_job_state()
+    c1 = dc.read_mcap(mut_uri, session=test_session, delta=True).save(
+        "mcap_delta_single_aba"
+    )
+    assert c1.to_values("summary.messages") == [14]
+
+    mut_path.write_bytes(payload_b)
+    c2 = dc.read_mcap(mut_uri, session=test_session, delta=True).save(
+        "mcap_delta_single_aba"
+    )
+    assert c2.to_values("summary.messages") == [9]
+
+    mut_path.write_bytes(payload_a)
+    os.utime(mut_path, ns=(stat_a.st_atime_ns, stat_a.st_mtime_ns))
+    c3 = dc.read_mcap(mut_uri, session=test_session, delta=True).save(
+        "mcap_delta_single_aba"
+    )
+    assert c3.to_values("summary.messages") == [14]
+
+    # 2) Union of two single-file read_mcap(..., delta=True) readers switching
+    #    topics /a -> /b -> /a in one job must return /a rows on the third save.
+    reset_session_job_state()
+    u1 = (
+        dc.read_mcap(ep1, topics="/a", session=test_session, delta=True)
+        .union(dc.read_mcap(ep2, topics="/a", session=test_session, delta=True))
+        .save("mcap_delta_single_union")
+    )
+    assert u1.order_by("mcap.path").to_values("summary.messages") == [10, 10]
+
+    u2 = (
+        dc.read_mcap(ep1, topics="/b", session=test_session, delta=True)
+        .union(dc.read_mcap(ep2, topics="/b", session=test_session, delta=True))
+        .save("mcap_delta_single_union")
+    )
+    assert u2.order_by("mcap.path").to_values("summary.messages") == [4, 4]
+
+    u3 = (
+        dc.read_mcap(ep1, topics="/a", session=test_session, delta=True)
+        .union(dc.read_mcap(ep2, topics="/a", session=test_session, delta=True))
+        .save("mcap_delta_single_union")
+    )
+    assert u3.order_by("mcap.path").to_values("summary.messages") == [10, 10]

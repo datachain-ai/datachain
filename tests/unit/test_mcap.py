@@ -1209,8 +1209,8 @@ def test_read_mcap_topics_canonical_params_hash_and_empty_consistency(
     (tmp_dir / "ep.mcap").write_bytes(build_mcap())
     uri = tmp_dir.as_uri()
 
-    def _params_hashes(**kwargs):
-        chain = dc.read_mcap(uri, session=test_session, delta=True, **kwargs)
+    def _params_hashes(target=uri, **kwargs):
+        chain = dc.read_mcap(target, session=test_session, delta=True, **kwargs)
         return [
             src.delta_spec.params_hash
             for src in chain._query.delta_sources()
@@ -1223,37 +1223,70 @@ def test_read_mcap_topics_canonical_params_hash_and_empty_consistency(
     assert _params_hashes(topics=("/b", "/a")) == h_ab
 
     h_all = _params_hashes(topics=None)
-    assert _params_hashes(topics=[]) == h_all
-    assert _params_hashes(topics=()) == h_all
+    h_empty = _params_hashes(topics=[])
+    assert _params_hashes(topics=()) == h_empty
+    assert h_empty != h_all
     assert _params_hashes(topics="/a") == _params_hashes(topics=["/a", "/a"])
     assert _params_hashes(topics="/a") != h_ab
     assert h_all != h_ab
 
-    # Empty topics=[] behaves identically to topics=None in read_mcap and McapSlice.
-    assert dc.read_mcap(uri, topics=[], session=test_session).to_values(
+    # Glob and recursive selection participate in params_hash.
+    assert _params_hashes(f"{uri}/a*.mcap") != _params_hashes(f"{uri}/b*.mcap")
+    assert _params_hashes(recursive=True) != _params_hashes(recursive=False)
+
+    # topics=[] matches 0 topics while topics=None matches all topics.
+    [(empty_summary,)] = dc.read_mcap(uri, topics=[], session=test_session).to_list(
+        "summary"
+    )
+    assert empty_summary.messages == 0
+    assert empty_summary.topics == []
+    assert dc.read_mcap(uri, topics=None, session=test_session).to_values(
         "summary.messages"
     ) == [9]
-    slices_empty = dc.read_mcap(
-        uri, topics=[], duration=10, session=test_session
-    ).to_values("mcap")
+    assert dc.read_mcap(uri, topics=[], duration=10, session=test_session).count() == 0
     slices_none = dc.read_mcap(
         uri, topics=None, duration=10, session=test_session
     ).to_values("mcap")
-    assert slices_empty == slices_none
-    assert len(slices_empty) == 1 and slices_empty[0].topics == []
-    direct = McapSlice(
-        mcap=slices_empty[0].mcap,
-        start=slices_empty[0].start,
-        end=slices_empty[0].end,
-        topics=[],
-    )
-    assert [m.data for m in slices_empty[0].messages()] == [
-        m.data for m in direct.messages()
-    ]
-    assert len(list(direct.messages())) == 9
+    assert len(slices_none) == 1 and slices_none[0].topics == []
+    assert len(list(slices_none[0].messages())) == 9
 
     # Canonicalized McapSlice.topics stores sorted unique names.
     (canon_slice,) = dc.read_mcap(
         uri, topics=["/b", "/a", "/a"], duration=10, session=test_session
     ).to_values("mcap")
     assert canon_slice.topics == ["/a", "/b"]
+
+
+def test_saved_delta_params_hash_handles_not_implemented_metastore(
+    tmp_dir, test_session, mocker
+):
+    from tests.utils import reset_session_job_state
+
+    logs = tmp_dir / "studio_delta"
+    logs.mkdir()
+    (logs / "ep1.mcap").write_bytes(build_mcap())
+    uri = logs.as_uri()
+
+    # Simulate Studio APIMetastore raising NotImplementedError on get_checkpoint_events.
+    mocker.patch.object(
+        test_session.catalog.metastore,
+        "get_checkpoint_events",
+        side_effect=NotImplementedError("not supported in API metastore"),
+    )
+    reset_session_job_state()
+    ds1 = dc.read_mcap(uri, topics="/a", session=test_session, delta=True).save(
+        "mcap_studio_delta"
+    )
+    assert ds1.to_values("summary.messages") == [6]
+
+    # Second save (same job and fresh job) must not crash; falls back to recompute.
+    ds2 = dc.read_mcap(uri, topics="/a", session=test_session, delta=True).save(
+        "mcap_studio_delta"
+    )
+    assert ds2.to_values("summary.messages") == [6]
+
+    reset_session_job_state()
+    ds3 = dc.read_mcap(
+        uri, topics="/b", session=test_session, delta=True, update=True
+    ).save("mcap_studio_delta")
+    assert ds3.to_values("summary.messages") == [3]

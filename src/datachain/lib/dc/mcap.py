@@ -148,15 +148,16 @@ def read_mcap(
       `ValueError` when `duration` is set).
     - `"skip"`: omit those files with a warning.
 
-    Under `delta=True`, unchanged files are skipped when `topics`, `duration`,
-    `allow_full_scan`, and `missing` stay the same; changing any of them
-    triggers a full recompute instead of mixing incompatible rows.
+    Under `delta=True`, unchanged files are skipped when the input selection,
+    `topics`, `duration`, `allow_full_scan`, and `missing` stay the same;
+    changing any of them triggers a full recompute instead of mixing
+    incompatible rows.
 
     Parameters:
         path: Storage path(s) or URI(s), e.g. `s3://bucket/logs/`. Supports globs.
         topics: Topics the summary counts and slice `messages()` return.
-            `None` or an empty sequence includes all topics (matching
-            `McapSlice`). Files with no messages on these topics give no slices.
+            `None` includes all topics; an empty sequence matches no topics.
+            Files with no messages on these topics give no slices.
         duration: Slice length in seconds. Slice `start` and `end` are log times
             in nanoseconds.
         session: Session to use for the chain.
@@ -189,6 +190,7 @@ def read_mcap(
 
     from .datachain import C
     from .storage import read_storage
+    from .storage_pattern import storage_sources
 
     if missing not in ("raise", "keep", "skip"):
         raise ValueError(f"missing must be 'raise', 'keep', or 'skip', got {missing!r}")
@@ -208,7 +210,12 @@ def read_mcap(
 
     options = (topics, step, bool(allow_full_scan), missing)
     if kwargs.get("delta"):
-        _configure_mcap_delta(chain, options, step, kwargs.get("delta_result_on"))
+        uris = storage_uri if isinstance(storage_uri, list) else [storage_uri]
+        recursive = kwargs.get("recursive", True)
+        selection = (tuple(storage_sources(uris, recursive)), bool(recursive))
+        _configure_mcap_delta(
+            chain, (*options, selection), step, kwargs.get("delta_result_on")
+        )
 
     output: dict[str, Any]
     if step is not None:

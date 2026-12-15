@@ -1,10 +1,11 @@
 import hashlib
+import logging
 from collections.abc import Sequence
 from copy import copy
 from functools import wraps
 from typing import TYPE_CHECKING, TypeVar
 
-from datachain.checkpoint_event import CheckpointEventType
+from datachain.checkpoint_event import CheckpointEvent, CheckpointEventType
 from datachain.dataset import (
     DatasetDependency,
     DatasetRecord,
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
 
 
 T = TypeVar("T", bound="DataChain")
+
+logger = logging.getLogger("datachain")
 
 
 def _dataset_identity(dataset: DatasetRecord) -> tuple[str, str, str]:
@@ -349,6 +352,36 @@ def delta_params_hash(delta_sources: Sequence["DatasetQuery"]) -> str | None:
     return hashlib.sha256("|".join(hashes).encode("utf-8")).hexdigest()
 
 
+def saved_dataset_event(
+    metastore,
+    job_id: str | None,
+    namespace_name: str,
+    project_name: str,
+    name: str,
+    version: str,
+) -> CheckpointEvent | None:
+    """Return the recorded `DATASET_SAVE_COMPLETED` event for a version, if any."""
+    if not job_id:
+        return None
+    full_name = create_dataset_full_name(namespace_name, project_name, name, version)
+    try:
+        events = list(metastore.get_checkpoint_events(job_id=job_id))
+    except NotImplementedError:
+        logger.debug(
+            "Metastore does not support get_checkpoint_events(); "
+            "skipping saved checkpoint metadata lookup for %s",
+            full_name,
+        )
+        return None
+    for event in reversed(events):
+        if (
+            event.event_type == CheckpointEventType.DATASET_SAVE_COMPLETED
+            and event.dataset_name == full_name
+        ):
+            return event
+    return None
+
+
 def saved_delta_params_hash(
     metastore,
     job_id: str | None,
@@ -358,18 +391,43 @@ def saved_delta_params_hash(
     version: str,
 ) -> str | None:
     """Return the recorded `delta_params_hash` for a saved dataset version, if any."""
-    if not job_id:
+    event = saved_dataset_event(
+        metastore, job_id, namespace_name, project_name, name, version
+    )
+    if event is None:
         return None
-    full_name = create_dataset_full_name(namespace_name, project_name, name, version)
-    for event in reversed(list(metastore.get_checkpoint_events(job_id=job_id))):
-        if (
-            event.event_type == CheckpointEventType.DATASET_SAVE_COMPLETED
-            and event.dataset_name == full_name
-        ):
-            details = event.details or {}
-            val = details.get("delta_params_hash")
-            return val if isinstance(val, str) else None
-    return None
+    val = (event.details or {}).get("delta_params_hash")
+    return val if isinstance(val, str) else None
+
+
+def checkpoint_version_matches(
+    metastore,
+    job_id: str | None,
+    namespace_name: str,
+    project_name: str,
+    name: str,
+    version: str,
+    chain_hash: str,
+    params_hash: str | None,
+) -> bool:
+    """Return False if a candidate checkpoint version disagrees with the request."""
+    event = saved_dataset_event(
+        metastore, job_id, namespace_name, project_name, name, version
+    )
+    if (
+        event is not None
+        and event.checkpoint_hash is not None
+        and event.checkpoint_hash != chain_hash
+    ):
+        return False
+    if params_hash is not None:
+        saved_params = (
+            (event.details or {}).get("delta_params_hash")
+            if event is not None
+            else None
+        )
+        return saved_params == params_hash
+    return True
 
 
 def _all_sources_in_dependencies(
