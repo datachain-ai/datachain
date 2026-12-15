@@ -100,9 +100,10 @@ def validate(
             `group`).
         errors: `"exclude"` (default, exclude error rows from confusion counts
             and metrics while reporting `n_error`) or `"as_failure"` (score
-            `pred` error rows as `0.0` so under `positive=True` they count as
-            negative predictions and under `positive=False` they count as
-            failures/`0.0`, while still reporting them in `n_error`).
+            `pred` error rows as a `0.0` prediction—not unconditionally
+            misclassified—so errors on `gold=False`/`0` count as `tn` under
+            `positive=True` or `tp` under `positive=False`, while still
+            reporting them in `n_error`).
         threshold: Cutoff (`value >= threshold`) required when `pred` is
             continuous numeric.
         positive: Which binary class is treated as positive for both `pred`

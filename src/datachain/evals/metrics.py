@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
+import sqlalchemy as sa
 from sqlalchemy import Boolean as sa_Boolean
 from sqlalchemy import func as sa_func
 from sqlalchemy import literal as sa_literal
 from sqlalchemy import null as sa_null
 from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.elements import BindParameter
-from sqlalchemy.sql.functions import GenericFunction
+from sqlalchemy.sql.elements import BindParameter, Label, Over
+from sqlalchemy.sql.functions import FunctionElement, GenericFunction
 
 from datachain.func.func import Func
 from datachain.sql.types import Boolean, Float
@@ -34,7 +35,7 @@ class _PassAtK(GenericFunction):
     name = "pass_at_k"
     identifier = "pass_at_k"
     package = "evals"
-    # Constant k values are inlined and unrolled into dialect-specific SQL.
+    # Constant k values are inlined into dialect-specific SQL.
     inherit_cache = False
 
 
@@ -45,7 +46,7 @@ class _PassHatK(GenericFunction):
     name = "pass_hat_k"
     identifier = "pass_hat_k"
     package = "evals"
-    # Constant k values are inlined and unrolled into dialect-specific SQL.
+    # Constant k values are inlined into dialect-specific SQL.
     inherit_cache = False
 
 
@@ -56,87 +57,6 @@ for _agg in (_PassAtK, _PassHatK):
 # ---------------------------------------------------------------------------
 # ClickHouse SQL compiler
 # ---------------------------------------------------------------------------
-
-
-def _ch_stirling(v: str) -> str:
-    return (
-        f"((1.0 / 12.0 - (1.0 / 360.0 - pow({v}, -2) / 1260.0) * pow({v}, -2)) / {v})"
-    )
-
-
-def _ch_neg_expm1(u: str) -> str:
-    return f"-({u}) * (1.0 + ({u}) * (0.5 + ({u}) * (1.0 / 6.0 + ({u}) / 24.0)))"
-
-
-def _ch_stirling_log_comb_ratio(
-    n_f: str, m_f: str, k_f: str, d_f: str, r_f: str, *, is_hat: bool
-) -> str:
-    n_1, m_1, k_1, d_1 = (f"greatest(1.0, {v})" for v in (n_f, m_f, k_f, d_f))
-    nk_1, r_1 = f"greatest(1.0, {n_f} - {k_f})", f"greatest(1.0, {r_f})"
-    r_c = f"least(64.0, greatest(0.0, {r_f}))"
-    x = f"(({k_1} / {n_1}) * ({d_1} / {r_1}))"
-    term1 = (
-        f"if({x} < 1e-8, "
-        f"({k_1} / {n_1}) * {d_1} * (1.0 + 0.5 / {r_1}) * (1.0 - 0.5 * {x}), "
-        f"({r_f} + 0.5) * log1p({x}))"
-    )
-
-    def _log_frac(num: str, diff: str) -> str:
-        return (
-            f"if({diff} <= {num}, log1p(-least(0.5, {diff} / {n_1})), "
-            f"log(greatest(1e-300, {num} / {n_1})))"
-        )
-
-    log_mn, log_nkn = _log_frac(m_1, d_1), _log_frac(nk_1, k_1)
-    s_base = f"{_ch_stirling(m_1)} + {_ch_stirling(nk_1)} - {_ch_stirling(n_1)}"
-    b_r_gt_64 = (
-        f"{term1} + {k_1} * {log_mn} + {d_1} * {log_nkn} "
-        f"+ {s_base} - {_ch_stirling(r_1)}"
-    )
-    b_r_small = (
-        f"({m_1} + 0.5) * {log_mn} + ({nk_1} + 0.5) * {log_nkn} "
-        f"+ ({r_c} + 0.5) * log({n_1}) - {r_c} + 0.9189385332046727 "
-        f"- lgamma({r_c} + 1.0) + {s_base}"
-    )
-    s_v = f"least({k_1}, {d_1})"
-    nk_v = f"greatest(1.0, {n_1} - {s_v})"
-    log_den = (
-        f"if({n_1} <= 256.0, "
-        f"lgamma(least(256.0, {n_1}) + 1.0) - lgamma(least(256.0, {nk_v}) + 1.0), "
-        f"{s_v} * log({n_1}) - (({nk_v} + 0.5) * log1p(-least(0.5, {s_v} / {n_1})) "
-        f"+ {s_v}) + {_ch_stirling(n_1)} - {_ch_stirling(nk_v)})"
-    )
-    b_s_small = (
-        f"lgamma(least(128.0, {r_c} + {s_v}) + 1.0) - lgamma({r_c} + 1.0) - ({log_den})"
-    )
-    lr = (
-        f"least(0.0, if({r_f} > 64.0, {b_r_gt_64}, "
-        f"if(least({k_1}, {d_1}) > 64.0, {b_r_small}, {b_s_small})))"
-    )
-    if is_hat:
-        return f"greatest(0.0, exp({lr}))"
-    u_tiny = f"greatest(-1.0, least(0.0, {b_r_gt_64}))"
-    return (
-        f"greatest(0.0, if(({k_1} / {n_1}) * {d_1} <= 1e-3, "
-        f"{_ch_neg_expm1(u_tiny)}, 1.0 - exp({lr})))"
-    )
-
-
-def _ch_small_k_body(n_f: str, c_f: str, m_f: str, k_val: int, *, is_hat: bool) -> str:
-    prod = " * ".join(
-        f"(greatest(0.0, {m_f} - {i}.0) / greatest(1.0, {n_f} - {i}.0))"
-        for i in range(k_val)
-    )
-    if is_hat:
-        return prod
-    log_fail = " + ".join(
-        f"log1p(-least(0.5, {c_f} / greatest(1.0, {n_f} - {i}.0)))"
-        for i in range(k_val)
-    )
-    return (
-        f"if(({c_f} / greatest(1.0, {n_f})) * {k_val}.0 > 1e-3, "
-        f"1.0 - ({prod}), {_ch_neg_expm1(f'({log_fail})')})"
-    )
 
 
 @compiles(_PassAtK, "clickhouse")
@@ -179,21 +99,23 @@ def compile_pass_k_clickhouse(element, compiler, **kwargs) -> str:
 
     is_hat = isinstance(element, _PassHatK)
     nc_diff = f"({n_s} - {c_s})"
-    nc_diff_f = (
-        f"if({nc_diff} >= 0, toFloat64({nc_diff}), greatest(0.0, {n_f} - {c_f}))"
-    )
-    m_s, m_f, d_f = (c_s, c_f, nc_diff_f) if is_hat else (nc_diff, nc_diff_f, c_f)
+    m_f = c_f if is_hat else f"({n_f} - {c_f})"
 
     if is_const_k and k.value == 1:
         body = f"{c_f} / greatest(1.0, {n_f})"
-    elif is_const_k and k.value <= 64:
-        body = _ch_small_k_body(n_f, c_f, m_f, k.value, is_hat=is_hat)
     else:
-        r_f = (
-            f"if({m_s} - {k_s} >= 0, toFloat64({m_s} - {k_s}), "
-            f"greatest(0.0, {m_f} - {k_f}))"
+        lr = (
+            f"((lgamma(greatest(1.0, {m_f} + 1.0))"
+            f" - lgamma(greatest(1.0, {n_f} + 1.0)))"
+            f" + (lgamma(greatest(1.0, {n_f} - {k_f} + 1.0))"
+            f" - lgamma(greatest(1.0, {m_f} - {k_f} + 1.0))))"
         )
-        general = _ch_stirling_log_comb_ratio(n_f, m_f, k_f, d_f, r_f, is_hat=is_hat)
+        ratio = f"exp(least(0.0, {lr}))"
+        general = (
+            f"least(1.0, greatest(0.0, {ratio}))"
+            if is_hat
+            else f"least(1.0, greatest(0.0, 1.0 - {ratio}))"
+        )
         body = (
             general
             if is_const_k
@@ -204,7 +126,7 @@ def compile_pass_k_clickhouse(element, compiler, **kwargs) -> str:
         (f"{c_raw} < {k_raw}", "0.0", f"{c_raw} = {n_raw}", "1.0")
         if is_hat
         else (
-            f"if({nc_diff} >= 0, {nc_diff} < {k_s}, {n_f} - {c_f} < {k_f})",
+            f"if({n_s} >= {c_s}, {nc_diff} < {k_s}, {n_f} - {c_f} < {k_f})",
             "1.0",
             f"{c_raw} = 0",
             "0.0",
@@ -342,6 +264,44 @@ class _PassKFunc(Func):
         return True
 
 
+def _unwrap_label(expr: Any) -> Any:
+    while isinstance(expr, Label):
+        expr = expr.element
+    return expr
+
+
+def _is_bool_expr(expr: Any) -> bool:
+    return isinstance(getattr(expr, "type", None), (Boolean, sa_Boolean))
+
+
+def _is_bool_sum(expr: Any) -> TypeGuard[FunctionElement[Any]]:
+    return (
+        isinstance(expr, FunctionElement)
+        and expr.name.lower() == "sum"
+        and len(expr.clauses.clauses) == 1
+        and (_is_bool_expr(expr) or _is_bool_expr(expr.clauses.clauses[0]))
+    )
+
+
+def _bool_sum_to_int(expr: FunctionElement[Any]) -> Any:
+    arg = _unwrap_label(expr.clauses.clauses[0])
+    return sa_func.sum(sa.case((arg, 1), (arg.is_not(None), 0)))
+
+
+def _coerce_pass_k_arg(expr: Any) -> Any:
+    unwrapped = _unwrap_label(expr)
+    if isinstance(unwrapped, Over) and _is_bool_sum(unwrapped.element):
+        cloned = unwrapped._clone()
+        cloned.element = _bool_sum_to_int(unwrapped.element)
+        cloned.type = cloned.element.type
+        return cloned
+    if _is_bool_sum(unwrapped):
+        return _bool_sum_to_int(unwrapped)
+    if _is_bool_expr(unwrapped):
+        return sa_null()
+    return expr
+
+
 def _pass_k(
     name: str,
     inner_fn: Any,
@@ -362,12 +322,8 @@ def _pass_k(
 
     def _inner(n_expr: Any, c_expr: Any, k_arg: Any) -> Any:
         return inner_fn(
-            *(
-                sa_null()
-                if isinstance(getattr(a, "type", None), (Boolean, sa_Boolean))
-                else a
-                for a in (n_expr, c_expr)
-            ),
+            _coerce_pass_k_arg(n_expr),
+            _coerce_pass_k_arg(c_expr),
             k_arg,
         )
 

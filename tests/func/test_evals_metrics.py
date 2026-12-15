@@ -180,3 +180,50 @@ def test_evals_pass_k_into_compare_and_diff(test_session):
         ("t1", "same", 0.0),
         ("t2", "improved", 1.0),
     ]
+
+
+def test_evals_pass_k_bool_sum_column_and_expr(test_session):
+    tasks = ["mixed"] * 5 + ["all_false"] * 4 + ["all_true"] * 4 + ["under"] * 2
+    passed = [True] * 2 + [False] * 3 + [False] * 4 + [True] * 4 + [True, False]
+    grouped = dc.read_values(
+        task=tasks,
+        passed=passed,
+        score=[1.0 if p else 0.0 for p in passed],
+        session=test_session,
+    ).group_by(
+        p1=evals.pass_at_k(func.count(), func.sum("passed"), 1),
+        p3=evals.pass_at_k(func.count(), func.sum("passed"), 3),
+        p3_expr=evals.pass_at_k(func.count(), func.sum(dc.C("score") >= 1.0), 3),
+        ph2=evals.pass_hat_k(func.count(), func.sum("passed"), 2),
+        ph2_expr=evals.pass_hat_k(func.count(), func.sum(dc.C("score") >= 1.0), 2),
+        partition_by="task",
+    )
+    rows = {r["task"]: r for r in grouped.to_records()}
+    assert rows["mixed"]["p1"] == pytest.approx(0.4)
+    assert rows["mixed"]["p3"] == pytest.approx(1.0 - math.comb(3, 3) / math.comb(5, 3))
+    assert rows["mixed"]["p3_expr"] == pytest.approx(rows["mixed"]["p3"])
+    assert rows["mixed"]["ph2"] == pytest.approx(math.comb(2, 2) / math.comb(5, 2))
+    assert rows["mixed"]["ph2_expr"] == pytest.approx(rows["mixed"]["ph2"])
+    assert rows["all_false"]["p1"] == 0.0 and rows["all_false"]["p3"] == 0.0
+    assert rows["all_false"]["ph2"] == 0.0
+    assert rows["all_true"]["p1"] == 1.0 and rows["all_true"]["p3"] == 1.0
+    assert rows["all_true"]["ph2"] == 1.0
+    assert rows["under"]["p3"] is None and rows["under"]["p3_expr"] is None
+    assert rows["under"]["ph2"] == 0.0
+
+    # Nullable bool column: None entries are skipped by sum; all-None yields None
+    # on SQLite (or 0 on ClickHouse; check mixed non-null task portably).
+    opt_grouped = dc.read_values(
+        task=["t1", "t1", "t1", "t2", "t2"],
+        passed=[True, False, None, True, True],
+        output={"task": str, "passed": bool | None},
+        session=test_session,
+    ).group_by(
+        p1=evals.pass_at_k(func.count("passed"), func.sum("passed"), 1),
+        ph2=evals.pass_hat_k(func.count("passed"), func.sum("passed"), 2),
+        partition_by="task",
+    )
+    opt_rows = {r["task"]: r for r in opt_grouped.to_records()}
+    assert opt_rows["t1"]["p1"] == pytest.approx(0.5)
+    assert opt_rows["t1"]["ph2"] == 0.0
+    assert opt_rows["t2"]["p1"] == 1.0 and opt_rows["t2"]["ph2"] == 1.0

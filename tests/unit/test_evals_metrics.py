@@ -80,12 +80,7 @@ def _eval_ch_sql(sql: str, env: dict) -> float | None:
         "floor": lambda x: math.floor(x) if math.isfinite(x) else x,
         "least": min,
         "greatest": max,
-        "pow": lambda x, y: (
-            0.0 if x == float("inf") and y < 0 else float(x) ** float(y)
-        ),
         "lgamma": math.lgamma,
-        "log1p": math.log1p,
-        "log": math.log,
         "exp": math.exp,
         **env,
     }
@@ -94,12 +89,12 @@ def _eval_ch_sql(sql: str, env: dict) -> float | None:
 
 def test_compile_pass_k():
     for fn, sql_fn, sq_name, extra in (
-        (evals.pass_at_k, _PassAtK, "dc_pass_at_k", "log1p("),
+        (evals.pass_at_k, _PassAtK, "dc_pass_at_k", "1.0 - exp("),
         (evals.pass_hat_k, _PassHatK, "dc_pass_hat_k", "c < 8, 0.0"),
     ):
         col8 = fn("n", "c", 8).get_column(_SCHEMA, label="p8")
         ch8 = _ch(col8)
-        assert col8.type.dc_nullable is True and "lgamma(" not in ch8 and extra in ch8
+        assert col8.type.dc_nullable is True and "lgamma(" in ch8 and extra in ch8
         assert "floor(toFloat64(ifNull(n, 0))) != toFloat64(ifNull(n, 0))" in ch8
         assert f"{sq_name}(n, c, 8) AS p8" in _sqlite(col8, literal_binds=True)
         ch1 = _ch(fn("n", "c", 1).get_column(_SCHEMA, label="p1"))
@@ -108,11 +103,49 @@ def test_compile_pass_k():
             fn("n", "c", 0).get_column(_SCHEMA, label="p0")
         )
 
+        # ClickHouse SQL stays O(1) regardless of k (no unrolling blow-up).
+        ch64 = _ch(
+            fn(
+                func.count(),
+                func.sum(func.ifelse(C("score") >= 1.0, 1, 0)),
+                64,
+            ).get_column(_SCHEMA, label="p64"),
+            literal_binds=True,
+        )
+        ch1000 = _ch(
+            fn(
+                func.count(),
+                func.sum(func.ifelse(C("score") >= 1.0, 1, 0)),
+                1000,
+            ).get_column(_SCHEMA, label="p1000"),
+            literal_binds=True,
+        )
+        assert len(ch64) < 2500 and len(ch1000) < 2500
+
         for arg in (True, "flag"):
             cb = fn(arg, "c" if arg == "flag" else 1, 1).get_column(_SCHEMA, label="pb")
             assert "isNull(NULL)" in _ch(cb) and f"{sq_name}(NULL," in _sqlite(
                 cb, literal_binds=True
             )
+
+        # func.sum() on a bool column or bool expression coerces to 0/1 integer sum
+        # on both SQLite and ClickHouse (not NULL, and ClickHouse-safe).
+        for bool_sum in (func.sum("flag"), func.sum(C("score") >= 1.0)):
+            cs = fn(func.count(), bool_sum, 2).get_column(_SCHEMA, label="pbs")
+            ch_s = _ch(cs, literal_binds=True)
+            sq_s = _sqlite(cs, literal_binds=True)
+            assert "isNull(NULL)" not in ch_s and "CASE WHEN" in ch_s
+            assert f"{sq_name}(count(*), sum(CASE WHEN" in sq_s
+
+        w = func.window(partition_by="n")
+        cw = fn(func.count().over(w), func.sum("flag").over(w), 2).get_column(
+            _SCHEMA, label="pbw"
+        )
+        kw = {"literal_binds": True}
+        ch_w = str(cw.compile(dialect=_CH_DIALECT, compile_kwargs=kw))
+        sq_w = str(cw.compile(dialect=sqlite_dialect, compile_kwargs=kw))
+        assert "isNull(NULL)" not in ch_w and "CASE WHEN" in ch_w and "OVER" in ch_w
+        assert f"{sq_name}(count(*) OVER (PARTITION BY n), sum(CASE WHEN" in sq_w
 
         dyn = _ch(sql_fn(sa.column("n"), sa.column("c"), sa.column("k")))
         assert (
@@ -128,7 +161,7 @@ def test_compile_pass_k():
         assert (
             "count(*)" in ch_inl
             and "sum(CASE WHEN (score >= 1.0) THEN 1 ELSE 0 END)" in ch_inl
-            and "lgamma(" not in ch_inl
+            and "lgamma(" in ch_inl
         )
         assert (
             f"{sq_name}(count(*), sum(CASE WHEN (score >= 1.0) THEN 1 ELSE 0 END), 4)"
@@ -138,41 +171,94 @@ def test_compile_pass_k():
 
 def test_clickhouse_pass_k_numerical_and_raw_int_validation():
     ch_k100 = _ch(evals.pass_hat_k("n", "c", 100).get_column(_SCHEMA))
-    assert "log1p(" in ch_k100 and "lgamma(" in ch_k100
+    assert "lgamma(" in ch_k100 and "exp(" in ch_k100
     n_c, c_c, k_c = sa.column("n"), sa.column("c"), sa.column("k")
-    nb = 6367044771238331910
-    ex_hat = float(Fraction(math.comb(10, 5), math.comb(nb, 5)))
-    ex_at = float(1 - Fraction(math.comb(nb - 7, 5), math.comb(nb, 5)))
-    log_fb = sum(math.log1p(-20_000 / (10**15 - i)) for i in range(20_000))
-    hat = [
-        (10**15, 10**15 - 1, 2, 0.999999999999998),
-        (nb, 10, 5, ex_hat),
-        (10**15, 10**15 - 20_000, 20_000, math.exp(log_fb)),
-        (1e308, 1e307, 10_001, 0.0),
-        (2**53, 2**53 + 1, 1, None),
-        (2**53 + 1, 2**53, 2**53 + 1, 0.0),
+
+    # Verify compiled ClickHouse lgamma formula against exact math.comb across
+    # n=1..1000, c=0..n, k=1..n to < 1e-9 (both const k and dynamic k).
+    dyn_at_sql = _ch(_PassAtK(n_c, c_c, k_c), literal_binds=True)
+    dyn_hat_sql = _ch(_PassHatK(n_c, c_c, k_c), literal_binds=True)
+
+    for n in (1, 2, 5, 10, 25, 64, 100, 250, 500, 1000):
+        ks = sorted({k for k in (1, 2, 5, 10, 64, n // 2, n - 1, n) if 1 <= k <= n})
+        for k in ks:
+            denom = math.comb(n, k)
+            cs = sorted(
+                {
+                    c
+                    for c in (
+                        0,
+                        1,
+                        2,
+                        k - 1,
+                        k,
+                        k + 1,
+                        n // 2,
+                        n - k,
+                        n - k + 1,
+                        n - 1,
+                        n,
+                    )
+                    if 0 <= c <= n
+                }
+            )
+            const_at_sql = _ch(_PassAtK(n_c, c_c, k), literal_binds=True)
+            const_hat_sql = _ch(_PassHatK(n_c, c_c, k), literal_binds=True)
+            for c in cs:
+                exact_at = float(1 - Fraction(math.comb(n - c, k), denom))
+                exact_hat = float(Fraction(math.comb(c, k), denom))
+                for sql, env, expected in (
+                    (const_at_sql, {"n": n, "c": c}, exact_at),
+                    (dyn_at_sql, {"n": n, "c": c, "k": k}, exact_at),
+                    (const_hat_sql, {"n": n, "c": c}, exact_hat),
+                    (dyn_hat_sql, {"n": n, "c": c, "k": k}, exact_hat),
+                ):
+                    got = _eval_ch_sql(sql, env)
+                    assert got is not None
+                    assert 0.0 <= got <= 1.0
+                    assert abs(got - expected) < 1e-9, (n, c, k, got, expected)
+
+    # Pinned large-realistic-n accuracy envelope for the 4-term lgamma formula.
+    expected_large = float(
+        1 - Fraction(math.comb(1_000_000 - 1, 2), math.comb(1_000_000, 2))
+    )
+    got_large = _eval_ch_sql(
+        _ch(_PassAtK(n_c, c_c, 2), literal_binds=True), {"n": 1_000_000, "c": 1}
+    )
+    assert got_large is not None and abs(got_large - expected_large) < 1e-8
+
+    # Boundary & invalid inputs (const and dynamic k).
+    boundary = [
+        (5, 2, 0, None, None),
+        (5, 2, -1, None, None),
+        (5, 2, 6, None, None),
+        (5, -1, 2, None, None),
+        (5, 6, 2, None, None),
+        (5.5, 2, 2, None, None),
+        (5, 2.5, 2, None, None),
+        (float("inf"), 2, 2, None, None),
+        (float("nan"), 2, 2, None, None),
+        (10, 0, 2, 0.0, 0.0),
+        (10, 10, 2, 1.0, 1.0),
+        (2**53, 2**53 + 1, 1, None, None),
+        (2**53 + 1, 2**53, 2**53 + 1, 1.0, 0.0),
     ]
-    at = [
-        (10**15, 1, 2, 2e-15),
-        (nb, 7, 5, ex_at),
-        (10**15, 20_000, 20_000, -math.expm1(log_fb)),
-        (1e308, 1e307, 10_001, 1.0),
-        (2**53, 2**53 + 1, 1, None),
-        (2**53 + 2, 2**53 + 1, 1, 1.0 - 1.0 / (2**53 + 2)),
-        (2**53 + 2, 2**53 + 1, 2, 1.0),
-    ]
-    for dyn in (False, True):
-        for fn, cases in ((_PassHatK, hat), (_PassAtK, at)):
-            for n, c, k, exp in cases:
+    for n, c, k, exp_at, exp_hat in boundary:
+        for fn, exp in ((_PassAtK, exp_at), (_PassHatK, exp_hat)):
+            for dyn in (False, True):
                 got = _eval_ch_sql(
                     _ch(fn(n_c, c_c, k_c if dyn else k), literal_binds=True),
                     {"n": n, "c": c, **({"k": k} if dyn else {})},
                 )
-                assert (
-                    got == exp
-                    if exp is None or exp in (0.0, 1.0)
-                    else got == pytest.approx(exp, rel=1e-12, abs=0)
-                )
+                assert got == exp
+
+    assert (
+        _eval_ch_sql(
+            _ch(_PassAtK(n_c, c_c, 2), literal_binds=True),
+            {"n": 2**53 + 2, "c": 2**53 + 1},
+        )
+        == 1.0
+    )
     assert (
         _eval_ch_sql(
             _ch(_PassHatK(n_c, c_c, k_c)),

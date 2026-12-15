@@ -1360,6 +1360,10 @@ def test_diff_arm_types_and_input_validation(test_session):
     with pytest.raises(ValueError, match="non-empty string"):
         evals.compare(c_bool, by="", metric="v")
     with pytest.raises(ValueError, match="must not be empty"):
+        evals.compare(c_bool, by="arm", metric="v", on=[])
+    with pytest.raises(ValueError, match="must not be empty"):
+        evals.compare(c_bool, by="arm", metric="v", on=())
+    with pytest.raises(ValueError, match="must not be empty"):
         evals.diff(c_bool, by="arm", baseline=True, candidate=False, metric="v", on=[])
     with pytest.raises(ValueError, match="non-empty string"):
         evals.diff(

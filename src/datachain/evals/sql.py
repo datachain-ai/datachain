@@ -162,7 +162,7 @@ def normalize_col_list(cols: Any, *, param: str, required: bool = False) -> list
         raw = list(cols)
     else:
         raise TypeError(f"{param} must be a column name or sequence of names")
-    if required and not raw:
+    if not raw:
         raise ValueError(f"{param} must not be empty")
     out: list[str] = []
     for c in raw:
