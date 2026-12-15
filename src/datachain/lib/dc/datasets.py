@@ -43,7 +43,7 @@ def _reject_legacy_tags(
     """Queries read the discriminator as an arm name, so a dataset holding the
     numeric one answers isnone()/count() wrongly instead of failing.
     """
-    legacy = schema.legacy_tag_columns(column_types)
+    legacy = schema.graph.non_string_tag_cols(column_types)
     if legacy:
         raise OutdatedDatasetFormatError(
             f"dataset {name!r} stores a numeric Optional[DataModel] discriminator "
@@ -58,13 +58,14 @@ def _read_query(
     from .datachain import DataChain
 
     assert query.name is not None
-    signals_schema = SignalSchema({"sys": Sys})
-    if query.feature_schema:
-        signals_schema |= SignalSchema.deserialize(query.feature_schema)
+    signals_schema = (
+        SignalSchema.deserialize(query.feature_schema)
+        if query.feature_schema
+        else SignalSchema.from_column_types(query.column_types or {})
+    )
+    if not delta:
+        signals_schema = SignalSchema({"sys": Sys}) | signals_schema
     else:
-        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
-
-    if delta:
         signals_schema = signals_schema.clone_without_sys_signals()
 
     _reject_legacy_tags(query.name, signals_schema, query.column_types or {})

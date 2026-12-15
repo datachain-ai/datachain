@@ -21,8 +21,6 @@ from datachain.sql.types import Float
 from .func import Func, _source_is_nullable, _TagAwareFunc
 
 if TYPE_CHECKING:
-    from sqlalchemy import TableClause
-
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
 
@@ -43,12 +41,10 @@ class _IsNoneFunc(_TagAwareFunc):
 
     def _tag_column(
         self,
-        tag_path: str,
+        tag: Column,
         label: str | None,
-        table: "TableClause | None",
+        signals_schema: "SignalSchema",
     ) -> Column:
-        tag = Column(tag_path)
-        tag.table = table
         func_col = sql_case((tag.is_(None), True), else_=False)
         return self._finalize_column(func_col, python_to_sql(bool), label)
 

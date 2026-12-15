@@ -1,11 +1,19 @@
 from collections.abc import Callable, Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 
 from datachain.func import ifelse
-from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.schema.graph import paths_overlap
+from datachain.lib.schema.resolver import (
+    lookup_node,
+    pair_subtrees,
+    reject_union_keys,
+    resolve_leaf_db_cols,
+    resolve_node,
+)
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainColumnError, unique_name
 from datachain.query.schema import DEFAULT_DELIMITER, Column
 from datachain.sql.types import String
@@ -56,20 +64,18 @@ def _default_compare(
     every matched row modified."""
 
     def nodes(schema: SignalSchema, keys: list[str]) -> list[tuple[str, bool]]:
-        paths = [schema.to_db_col(k) for k in keys]
-        tree = schema.get_flat_tree(include_sys=False)
-        names = [(DEFAULT_DELIMITER.join(p), sub) for p, _, sub, _ in tree]
+        key_paths = [
+            n.path
+            if (n := lookup_node(schema.graph, k, allow_dunder=True)) is not None
+            else tuple(k.split("."))
+            for k in keys
+        ]
         # Skip keys with their fields and parent models; the parents' other
         # fields stay.
         return [
-            (n, sub)
-            for n, sub in names
-            if not any(
-                k == n
-                or k.startswith(n + DEFAULT_DELIMITER)
-                or n.startswith(k + DEFAULT_DELIMITER)
-                for k in paths
-            )
+            (node.db_name, not node.is_leaf)
+            for node in schema.graph.walk(include_sys=False)
+            if not any(paths_overlap(node.logical_path, kp) for kp in key_paths)
         ]
 
     left_nodes = nodes(left, on)
@@ -78,35 +84,22 @@ def _default_compare(
     return [n for n, sub in left_nodes if not sub]
 
 
-def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool]]:
-    """Each node under ``name`` by its DB path relative to ``name``: its DB name
-    and whether it is a model node."""
-    prefix = schema.to_db_col(name)
-    nodes = (
-        (DEFAULT_DELIMITER.join(path), sub)
-        for path, _, sub, _ in schema.resolve(name).get_flat_tree(include_sys=False)
-    )
-    return {db.removeprefix(prefix): (db, sub) for db, sub in nodes}
-
-
 def _pair_leaves(
     left: SignalSchema, right: SignalSchema, names: list[str], right_names: list[str]
 ) -> tuple[list[str] | None, list[str] | None]:
-    """DB columns of each compared pair, matched by their path under it; None when
+    """DB columns of each compared pair, matched by logical path under it; None when
     the shapes differ."""
-    lpaths = [_paths(left, name) for name in names]
-    rpaths = [_paths(right, name) for name in right_names]
+    left_nodes = [resolve_node(left.graph, n) for n in names]
+    right_nodes = [resolve_node(right.graph, n) for n in right_names]
     lcols: list[str] = []
     rcols: list[str] = []
-    for lp, rp in zip(lpaths, rpaths, strict=True):
-        if {(k, sub) for k, (_, sub) in lp.items()} != {
-            (k, sub) for k, (_, sub) in rp.items()
-        }:
+    for ln, rn in zip(left_nodes, right_nodes, strict=True):
+        paired = pair_subtrees(ln, rn, exact_shape=True)
+        if paired is None:
             return None, None
-        for path, (col, sub) in lp.items():
-            if not sub:
-                lcols.append(col)
-                rcols.append(rp[path][0])
+        for l_leaf, r_leaf in paired.leaves:
+            lcols.append(l_leaf.db_name)
+            rcols.append(r_leaf.db_name)
     return lcols, rcols
 
 
@@ -115,8 +108,8 @@ def _pair_keys(
 ) -> tuple[list[str], list[str]]:
     lcols, rcols = _pair_leaves(left, right, on, right_on or on)
     if lcols is None or rcols is None:  # differently shaped keys pair positionally
-        lcols = cast("list[str]", left.resolve(*on).db_signals())
-        rcols = cast("list[str]", right.resolve(*(right_on or on)).db_signals())
+        lcols = resolve_leaf_db_cols(left.graph, *on)
+        rcols = resolve_leaf_db_cols(right.graph, *(right_on or on))
     return lcols, rcols
 
 
@@ -177,8 +170,13 @@ def _compare(  # noqa: C901
 
     right_schema = right.signals_schema.clone_without_sys_signals()
 
-    left.signals_schema.reject_union_keys("diff", *on)
-    right.signals_schema.reject_union_keys("diff", *(right_on or on))
+    for sch, paths in (
+        (left.signals_schema, on),
+        (right.signals_schema, right_on or on),
+    ):
+        reject_union_keys(
+            sch.graph, paths, "diff()", allow_dunder=True, allow_missing=True
+        )
 
     default_compare = not compare
     if compare:
@@ -207,10 +205,15 @@ def _compare(  # noqa: C901
         right_presence = unique_name(RIGHT_DIFF_COL_NAME, names)
         right = right.mutate(**{right_presence: 1})
         branches.append((C(right_presence).is_(None), CompareStatus.ADDED))
-    dc_diff, renames = left._merge_with_renames(right, on, right_on, inner, deleted)
+    dc_diff, renames = left._join_on_db_cols(right, on, right_on, inner, deleted)
+
+    diff_graph = dc_diff.signals_schema.graph
+
+    def left_column(name: str) -> Column:
+        return diff_graph.by_db[name].column()
 
     def right_column(name: str) -> Column:
-        return C(renames[name])
+        return diff_graph.by_db[renames[name]].column()
 
     synthesized_md5 = (
         left._query._synthesized_added_file_columns()
@@ -219,15 +222,11 @@ def _compare(  # noqa: C901
         else set()
     )
     default_md5_cols = (
-        {
-            DEFAULT_DELIMITER.join(info.path)
-            for info in schema.added_file_columns()
-            if info.field == "md5"
-        }
+        {n.db_name for n in schema.graph.added_file_nodes if n.raw_name == "md5"}
         & {
-            DEFAULT_DELIMITER.join(info.path)
-            for info in right_schema.added_file_columns()
-            if info.field == "md5"
+            n.db_name
+            for n in right_schema.graph.added_file_nodes
+            if n.raw_name == "md5"
         }
         & synthesized_md5
         if default_compare
@@ -238,9 +237,9 @@ def _compare(  # noqa: C901
         sa.or_(
             *_by_md5(
                 [
-                    _md5_differs(C(lc), right_column(rc))
+                    _md5_differs(left_column(lc), right_column(rc))
                     if lc == rc and lc in default_md5_cols
-                    else _differs(C(lc), right_column(rc))
+                    else _differs(left_column(lc), right_column(rc))
                     for lc, rc in zip(compare, right_compare or (), strict=False)
                 ],
                 schema,
@@ -267,7 +266,7 @@ def _compare(  # noqa: C901
     if deleted:
         # Restore deleted keys with their model field types.
         projection = {
-            lc: ifelse(C(left_presence).is_(None), right_column(rc), C(lc))
+            lc: ifelse(C(left_presence).is_(None), right_column(rc), left_column(lc))
             .get_column(dc_diff.signals_schema)
             .label(lc)
             for lc, rc in zip(on, right_on, strict=False)  # type: ignore[arg-type]
@@ -277,9 +276,7 @@ def _compare(  # noqa: C901
         projection[status_col] = sa.type_coerce(status, String()).label(status_col)
         schema = SignalSchema({status_col: str}) | schema
 
-    query = query.select(
-        *(projection.get(c, c) for c in cast("list[str]", schema.db_signals()))
-    )
+    query = query.select(*(projection.get(c, c) for c in schema.db_signals()))
     if projection:
         query = query.select()  # later clauses see the projection, not its sources
     return dc_diff._evolve(query=query, signal_schema=schema)
@@ -375,13 +372,6 @@ def compare_and_split(
     return chains
 
 
-def _is_file_md5_col(schema: SignalSchema, db_col: str) -> bool:
-    return any(
-        info.field == "md5" and DEFAULT_DELIMITER.join(info.path) == db_col
-        for info in schema.added_file_columns()
-    )
-
-
 def _by_md5(
     differs: list[sa.ColumnElement[bool]],
     left: SignalSchema,
@@ -393,14 +383,19 @@ def _by_md5(
     signals ``md5`` where both rows have one."""
     if not md5:
         return differs
-    try:
-        lm = cast("list[str]", left.resolve(md5[0]).db_signals())[0]
-        rm = cast("list[str]", right.resolve(md5[1]).db_signals())[0]
-    except SignalResolvingError:
+    ln = lookup_node(left.graph, md5[0])
+    rn = lookup_node(right.graph, md5[1])
+    if (
+        ln is None
+        or rn is None
+        or ln.added_file_owner is None
+        or rn.added_file_owner is None
+        or ln.raw_name != "md5"
+        or rn.raw_name != "md5"
+    ):
         return differs
-    if not (_is_file_md5_col(left, lm) and _is_file_md5_col(right, rm)):
-        return differs
-    left_md5, right_md5 = C(lm), right_column(rm)
+    left_md5 = ln.column()
+    right_md5 = right_column(rn.db_name)
     both = sa.func.coalesce(sa.and_(left_md5 != "", right_md5 != ""), sa.false())
     return [
         *differs[:-1],

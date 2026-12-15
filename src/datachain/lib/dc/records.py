@@ -1,12 +1,13 @@
 import hashlib
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy
 
 from datachain.error import RowEncodeError
-from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
+from datachain.lib.convert.flatten import flatten_value
 from datachain.lib.data_model import DataType, is_chain_type, validate_chain_type
+from datachain.lib.schema.codec import make_type_tag_inferrer
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import output_value_error
 from datachain.lib.utils import (
@@ -25,7 +26,9 @@ if TYPE_CHECKING:
 
 
 def _flatten_record(
-    record: dict, plan: dict[str, tuple[Any, list[str]]], signal_schema: SignalSchema
+    record: dict,
+    plan: dict[str, tuple[Any, list[str]]],
+    infer_tags: Callable[[dict[str, Any]], None],
 ) -> dict:
     """Flatten model and union field values into their DB columns, e.g.
     {"person": Person(...)} -> {"person__name": "Alice", ...}. Plain scalars and
@@ -40,16 +43,16 @@ def _flatten_record(
         else:
             flattened[key] = value
 
-    signal_schema.infer_type_tags(flattened)
+    infer_tags(flattened)
     return flattened
 
 
 def _flatten_plan(signal_schema: SignalSchema) -> dict[str, tuple[Any, list[str]]]:
     """Model and union signals with their DB columns."""
     return {
-        key: (anno, cast("list[str]", signal_schema.db_signals(name=key)))
-        for key, anno in signal_schema.values.items()
-        if union_layout(anno) is not None or classify_field(anno).is_model
+        name: (root.typ, [n.db_name for n in root.iter_leaves()])
+        for name, root in signal_schema.graph.roots.items()
+        if not root.is_leaf
     }
 
 
@@ -95,6 +98,7 @@ def create_records_dataset(
     session: Session | None = None,
     settings: dict | None = None,
     in_memory: bool = False,
+    signal_schema: SignalSchema | None = None,
 ) -> "DataChain":
     """Create a temp dataset from pre-flattened records with caller-supplied
     ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
@@ -114,7 +118,8 @@ def create_records_dataset(
             )
 
     name = session.generate_temp_dataset_name()
-    signal_schema = SignalSchema(schema)
+    if signal_schema is None:
+        signal_schema = SignalSchema(schema)
     columns = [
         sqlalchemy.Column(c.name, c.type)  # type: ignore[union-attr]
         for c in signal_schema.db_signals(as_columns=True)
@@ -124,7 +129,7 @@ def create_records_dataset(
         name,
         catalog.metastore.default_project,
         columns=columns,
-        feature_schema=signal_schema.clone_without_sys_signals().serialize(),
+        feature_schema=signal_schema.serialize(include_sys=False),
         content_hash=content_hash,
     )
 
@@ -169,6 +174,7 @@ def read_records(
     session: Session | None = None,
     settings: dict | None = None,
     in_memory: bool = False,
+    signal_schema: SignalSchema | None = None,
 ) -> "DataChain":
     """Create a DataChain from the provided records. This is a low-level function
     that directly inserts records into the database. Unlike convenience functions
@@ -242,12 +248,13 @@ def read_records(
 
     signal_schema = SignalSchema(schema)
     assert_unique_export_columns(
-        [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
+        [n.path for n in signal_schema.graph.all_leaves],
         DEFAULT_DELIMITER,
     )
     flat: Iterable[dict] = to_insert
     if plan := _flatten_plan(signal_schema):
-        flat = (_flatten_record(rec, plan, signal_schema) for rec in to_insert)
+        infer_tags = make_type_tag_inferrer(signal_schema.graph)
+        flat = (_flatten_record(rec, plan, infer_tags) for rec in to_insert)
     content_hash: str | None = None
     if isinstance(to_insert, (list, tuple)):
         flat = list(flat)
@@ -260,4 +267,5 @@ def read_records(
         session=session,
         settings=settings,
         in_memory=in_memory,
+        signal_schema=signal_schema,
     )

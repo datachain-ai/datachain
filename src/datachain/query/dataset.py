@@ -62,20 +62,17 @@ from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
-    TYPE_TAG_FIELD,
-    arm_selector,
     is_sequence_annotation,
     unwrap_optional,
 )
 from datachain.lib.file import File
 from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
-from datachain.lib.model_store import ModelStore
-from datachain.lib.signal_schema import (
+from datachain.lib.schema.graph import (
     KeyPresence,
-    SignalSchema,
-    SignalSchemaError,
     merge_root_mapping,
+    presence_predicate,
 )
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import _get_cache, _Progress
 from datachain.lib.utils import DataChainParamsError, unique_name
 from datachain.progress import (
@@ -379,47 +376,19 @@ def _added_file_column_expr(
     sql_type = File._datachain_column_types[field]()
     value: Any = sa.literal(File._ADDED_COLUMNS[field])
     if presence is not None:
-        value = sa.case((_key_present(columns, presence), value), else_=sa.null())
+        value = sa.case((presence_predicate(presence, columns), value), else_=sa.null())
         sql_type = SQLType.as_nullable(sql_type)
     return sa.type_coerce(value, sql_type)
 
 
-def _check_added_file_column_collisions(signals: SignalSchema) -> None:
-    added = signals.added_file_columns()
-    if not added:
-        return
-    leaf_paths_by_db: dict[str, list[list[str]]] = {}
-    for path, _, has_subtree, _ in signals.get_flat_tree(include_sentinels=True):
-        if not has_subtree:
-            leaf_paths_by_db.setdefault(
-                DEFAULT_DELIMITER.join(path).casefold(), []
-            ).append(path)
-    for info in added:
-        db_name = DEFAULT_DELIMITER.join(info.path)
-        for other in leaf_paths_by_db.get(db_name.casefold(), ()):
-            if other != info.path:
-                raise SignalSchemaError(
-                    f"Physical column name collision on '{db_name}': added File field "
-                    f"'{'.'.join(info.path)}' collides with existing signal "
-                    f"'{'.'.join(other)}'"
-                )
-
-
 def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
     """Defaults for new File fields, preserving optional/union presence."""
-    _check_added_file_column_collisions(signals)
-    cols = []
-    for info in signals.added_file_columns():
-        name = DEFAULT_DELIMITER.join(info.path)
-        if name in table.c:
-            continue
-        parent = DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
-        if not any(column.name.startswith(parent) for column in table.c):
-            continue
-        cols.append(
-            _added_file_column_expr(info.field, info.presence, table.c).label(name)
+    return [
+        _added_file_column_expr(node.raw_name, node.presence, table.c).label(
+            node.db_name
         )
-    return cols
+        for node in signals.graph.missing_file_fields(table.c.keys())
+    ]
 
 
 @frozen
@@ -429,6 +398,9 @@ class QueryStep:
     catalog: "Catalog"
     dataset: "DatasetRecord"
     dataset_version: str
+    _schema_cache: list[SignalSchema] = attrs.field(
+        init=False, factory=list, repr=False, eq=False, hash=False
+    )
 
     def _record_access(self) -> None:
         self.catalog.metastore.record_dataset_version_access(
@@ -436,15 +408,37 @@ class QueryStep:
             self.dataset_version,
         )
 
+    def _raw_feature_schema(self) -> dict[str, Any] | None:
+        return self.dataset.get_version(self.dataset_version).feature_schema
+
+    def signal_schema(self) -> SignalSchema:
+        if self._schema_cache:
+            return self._schema_cache[0]
+        schema = self._raw_feature_schema()
+        if schema:
+            res = SignalSchema.deserialize(schema)
+        elif is_listing_dataset(self.dataset.name):
+            res = SignalSchema({"file": File})
+        else:
+            res = SignalSchema({})
+        self._schema_cache.append(res)
+        return res
+
     def _added_file_columns(self, table: "Table") -> list:
         """Defaults of the ``File`` columns the stored table lacks, for the
         signals of this version's schema: NULL under a NULL ``Optional[File]``."""
-        schema = self.dataset.get_version(self.dataset_version).feature_schema
-        if not schema and is_listing_dataset(self.dataset.name):
-            schema = SignalSchema({"file": File}).serialize()
-        return _added_file_columns(
-            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
-        )
+        if not self._schema_cache:
+            raw = self._raw_feature_schema()
+            if (
+                raw
+                and "_custom_types" not in raw
+                and not any(
+                    isinstance(v, dict) or (isinstance(v, str) and "@v" in v)
+                    for v in raw.values()
+                )
+            ):
+                return []
+        return _added_file_columns(table, self.signal_schema())
 
     def _step_result(
         self, table: "Table", alias_name: str | None = None
@@ -489,16 +483,6 @@ class QueryStep:
         return hashlib.sha256(anchor.encode()).hexdigest()
 
 
-def _key_present(columns: Any, presence: KeyPresence) -> ColumnElement:
-    """Whether a key node holds a value, by ``SignalSchema.key_presence``."""
-    if presence is None:
-        return sa.true()
-    tag, arm = presence
-    col = C(tag) if columns is None else columns[tag]
-    is_set = sa.and_(col.is_not(None), col != "")
-    return is_set if arm is None else sa.and_(is_set, col == arm)
-
-
 @frozen
 class Subtract(Step):
     """Rows of the query whose keys ``on`` are not in ``dq``."""
@@ -527,9 +511,14 @@ class Subtract(Step):
     ) -> "StepResult":
         source_query = query_generator.select()
         target_full = _apply_child_query(self.dq, temp_tables)
-        # Exclude sys columns from target - only key columns are used for matching
+        right_keys = {right for _, right in self._normalize_on()}
+        # Exclude unused sys columns from target; only key columns are matched.
         target_query = target_full.with_only_columns(
-            *(c for c in target_full.selected_columns if not c.name.startswith("sys__"))
+            *(
+                c
+                for c in target_full.selected_columns
+                if not c.name.startswith("sys__") or c.name in right_keys
+            )
         )
 
         diff_q = cast("SelectBase", self.query(source_query, target_query)).subquery()
@@ -575,7 +564,9 @@ class Subtract(Step):
             columns = query.selected_columns
             return query.add_columns(
                 *(
-                    sa.case((_key_present(columns, pair[side]), 1), else_=0).label(name)
+                    sa.case(
+                        (presence_predicate(pair[side], columns), 1), else_=0
+                    ).label(name)
                     for name, pair in zip(names, self.presence, strict=True)
                 ),
             )
@@ -1831,22 +1822,16 @@ class UDFSignal(UDFStep):
         ):
             targets = set(self.input_schema.values) & set(self.udf.inner.output.values)
             if targets:
-                allowed_orig = set(
-                    cast(
-                        "list[str]",
-                        SignalSchema(
-                            {k: self.input_schema.values[k] for k in targets}
-                        ).db_signals(),
-                    )
-                )
-                allowed_new = set(
-                    cast(
-                        "list[str]",
-                        SignalSchema(
-                            {k: self.udf.inner.output.values[k] for k in targets}
-                        ).db_signals(),
-                    )
-                )
+                allowed_orig = {
+                    n.db_name
+                    for k in targets
+                    for n in self.input_schema.graph.roots[k].iter_leaves()
+                }
+                allowed_new = {
+                    n.db_name
+                    for k in targets
+                    for n in self.udf.inner.output.graph.roots[k].iter_leaves()
+                }
                 allowed_overlap = allowed_orig & allowed_new
 
         overlap = (original_names & new_names) - allowed_overlap
@@ -1933,13 +1918,13 @@ class UDFSignal(UDFStep):
     ) -> dict[str, str]:
         if self.input_schema is None or self.udf.inner.output is None:
             return {}
-        tags: dict[str, str] = {}
-        for root, typ in self.input_schema.values.items():
-            if ModelStore.is_pydantic(typ) and root in self.udf.inner.output.values:
-                tag_col = f"{root}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
-                if tag_col in signal_name_cols and tag_col not in original_names:
-                    tags[tag_col] = arm_selector(typ)
-        return tags
+        return {
+            tcol: tag
+            for _, tcol, tag in self.input_schema.graph.promoted_model_tags(
+                self.udf.inner.output.graph.roots
+            )
+            if tcol in signal_name_cols and tcol not in original_names
+        }
 
     @staticmethod
     def _normalize_masked_collection(col: Any, default_expr: Any) -> Any:
@@ -1968,13 +1953,11 @@ class UDFSignal(UDFStep):
         result_cols: list[Any] = []
 
         output = self.udf.inner.output
-        leaf_types = {
-            DEFAULT_DELIMITER.join(path): typ
-            for path, typ, has_subtree, _ in (
-                output.get_flat_tree() if output is not None else ()
-            )
-            if not has_subtree
-        }
+        leaf_types = (
+            {n.db_name: n.typ for n in output.graph.all_leaves}
+            if output is not None
+            else {}
+        )
 
         for c in original_cols:
             if c.name == self.mask_col:
@@ -2225,12 +2208,15 @@ class SQLMutate(SQLClause):
 
         # Drop the original versions to avoid name collisions, exclude renamed
         # columns. Always keep system columns (sys__*) if they exist in original query
-        new_schema_columns = set(self.new_schema.db_signals())
+        by_db = self.new_schema.graph.by_db
         base_cols = [
             c
             for c in original_subquery.c
             if c.name not in to_mutate
-            and (c.name in new_schema_columns or c.name.startswith("sys__"))
+            and (
+                ((n := by_db.get(c.name)) is not None and n.is_leaf)
+                or c.name.startswith("sys__")
+            )
         ]
 
         def bind(element, **_kwargs):
@@ -3591,25 +3577,15 @@ class DatasetQuery:
         stored table that physically lacked them."""
         cols: set[str] = set()
         if (step := self.starting_step) is not None:
-            version = step.dataset.get_version(step.dataset_version)
-            schema_dict = version.feature_schema
-            if not schema_dict and is_listing_dataset(step.dataset.name):
-                schema_dict = SignalSchema({"file": File}).serialize()
-            if schema_dict:
-                signals = SignalSchema.deserialize(schema_dict)
-                if added := signals.added_file_columns():
-                    dr = step.catalog.warehouse.dataset_rows(
-                        step.dataset, step.dataset_version
-                    )
-                    for info in added:
-                        name = DEFAULT_DELIMITER.join(info.path)
-                        parent = (
-                            DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
-                        )
-                        if name not in dr.table.c and any(
-                            c.name.startswith(parent) for c in dr.table.c
-                        ):
-                            cols.add(name)
+            signals = step.signal_schema()
+            if signals.graph.added_file_nodes:
+                dr = step.catalog.warehouse.dataset_rows(
+                    step.dataset, step.dataset_version
+                )
+                cols.update(
+                    node.db_name
+                    for node in signals.graph.missing_file_fields(dr.table.c.keys())
+                )
         for s in self.steps:
             for sub in s.sub_queries:
                 cols |= sub._synthesized_added_file_columns()
