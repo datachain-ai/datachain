@@ -8,7 +8,7 @@ import datachain as dc
 from datachain.cache import Cache
 from datachain.client.fsspec import Client
 from datachain.client.http import HTTPClient, HTTPSClient
-from datachain.lib.file import File, FileError
+from datachain.lib.file import File, FileChangedError
 
 
 def test_protocol_detection_https():
@@ -267,17 +267,14 @@ def test_http_reads_reject_overwritten_source(
     Image.new("RGB", (3, 3)).save(path)
     os.utime(path, (mtime, mtime))
 
-    error = FileError if operation == "metadata" else FileNotFoundError
-    with pytest.raises(error) as exc:
+    with pytest.raises(FileChangedError) as exc:
         if operation == "prefix":
             file.read_bytes(3)
         elif operation == "metadata":
             file.as_image_file().get_info()
         else:
             file.read_bytes()
-    cause = exc.value.__cause__ if operation == "metadata" else exc.value
-    assert isinstance(cause, FileNotFoundError)
-    assert "changed in storage" in str(cause)
+    assert "changed in storage" in str(exc.value)
     assert not catalog.cache.contains(file)
 
 

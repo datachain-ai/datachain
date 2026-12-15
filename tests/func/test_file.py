@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import datachain as dc
-from datachain.lib.file import File, FileError
+from datachain.lib.file import File, FileChangedError, FileError
 from datachain.lib.tar import process_tar
 from datachain.query import C
 from datachain.utils import TIME_ZERO
@@ -1018,8 +1018,6 @@ def test_read_bytes_prefix_after_local_overwrite_raises(changed_local_image):
 
 
 def test_image_info_after_local_overwrite_raises(changed_local_image):
-    with pytest.raises(FileError) as error:
+    with pytest.raises(FileChangedError, match="changed in storage"):
         changed_local_image.as_image_file().get_info()
-    assert isinstance(error.value.__cause__, FileNotFoundError)
-    assert "changed in storage" in str(error.value.__cause__)
     assert changed_local_image.get_local_path() is None

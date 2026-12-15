@@ -1,7 +1,12 @@
+import os
+
+import pytest
 from PIL import Image
 from torch import Tensor
 from torchvision.transforms import ToTensor
 
+import datachain as dc
+from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.file import ImageFile
 from datachain.lib.image import convert_image, convert_images
 
@@ -59,3 +64,31 @@ def test_convert_images(tmp_path):
     )
     assert isinstance(converted_img, Tensor)
     assert converted_img.size() == (2, 4, 32, 32)
+
+
+def test_image_file_changed_error_propagates_unwrapped(tmp_path, catalog):
+    file_path = tmp_path / "img.png"
+    Image.new(mode="RGB", size=(4, 4)).save(file_path)
+    st = file_path.stat()
+
+    file = ImageFile(
+        path=file_path.name,
+        source=path_to_fsspec_uri(str(tmp_path)),
+        size=st.st_size,
+        etag=st.st_mtime.hex(),
+    )
+    file._set_stream(catalog, caching_enabled=False)
+
+    assert file.get_info().width == 4
+
+    Image.new(mode="RGB", size=(8, 8)).save(file_path)
+    os.utime(file_path, (st.st_atime, st.st_mtime + 2))
+
+    with pytest.raises(dc.FileChangedError) as excinfo:
+        file.get_info()
+    assert excinfo.value.__cause__ is None
+
+    with pytest.raises(dc.FileChangedError):
+        file.read()
+    with pytest.raises(dc.FileChangedError):
+        file.save(str(tmp_path / "out.png"))
