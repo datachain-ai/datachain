@@ -1,4 +1,3 @@
-import copy
 import inspect
 import math
 import numbers
@@ -28,7 +27,7 @@ if TYPE_CHECKING:
 D = TypeVar("D", bound="DataChain")
 
 _MAX_INT64 = (1 << 63) - 1
-_SampleTarget = float | tuple[tuple[tuple[Any, ...], float], ...]
+_SampleTarget = int | float | tuple[tuple[tuple[Any, ...], int | float], ...]
 
 _STRATUM_SCALAR_TYPES: dict[type, tuple[type | tuple[type, ...], str]] = {
     bool: (bool, "a bool"),
@@ -62,8 +61,8 @@ def _resolve_sample_cols(
             )
         if not col.strip():
             raise ValueError(f"{param_name} elements cannot be empty")
-        signals_schema.resolve(col)
-        db_cols = tuple(cast("list[str]", signals_schema.db_signals(name=col)))
+        resolved = signals_schema.resolve(col)
+        db_cols = tuple(cast("list[str]", resolved.db_signals()))
         if not db_cols:
             raise SignalResolvingError([col], "is not found")
         specs.append((col, db_cols))
@@ -100,12 +99,28 @@ def _validate_sample_val(
     )
 
 
-def _matches_literal_type(k_val: Any, allowed_type: type) -> bool:
-    if allowed_type is bool:
-        return type(k_val) is bool
-    if allowed_type is int and isinstance(k_val, bool):
-        return False
-    return isinstance(k_val, allowed_type)
+def _match_allowed_value(k_val: Any, allowed_vals: Sequence[Any]) -> tuple[bool, Any]:
+    if not isinstance(k_val, bool) and isinstance(k_val, numbers.Integral):
+        norm: Any = operator.index(k_val)
+    elif not isinstance(k_val, bool) and isinstance(k_val, numbers.Real):
+        norm = float(k_val)
+        if math.isnan(norm):
+            return False, norm
+    else:
+        norm = k_val
+    for allowed in allowed_vals:
+        if isinstance(allowed, Enum) and isinstance(k_val, type(allowed)):
+            if k_val is allowed:
+                return True, allowed.value
+            continue
+        target = allowed.value if isinstance(allowed, Enum) else allowed
+        if isinstance(norm, bool) != isinstance(target, bool):
+            continue
+        if isinstance(norm, type(target)) and norm == target:
+            return True, target
+        if isinstance(target, float) and isinstance(norm, int) and norm == target:
+            return True, target
+    return False, norm
 
 
 def _normalize_scalar_stratum_val(k_val: Any, col_name: str, inner: Any) -> Any:
@@ -123,13 +138,17 @@ def _normalize_scalar_stratum_val(k_val: Any, col_name: str, inner: Any) -> Any:
         if math.isnan(fval):
             raise ValueError(f"Stratum key for float column {col_name!r} cannot be NaN")
         return fval
-    if (
-        inner is datetime
-        and isinstance(k_val, datetime)
-        and type(k_val) is not datetime
-    ):
-        base = k_val.astimezone(UTC) if k_val.tzinfo is not None else k_val
-        return datetime.combine(base.date(), base.timetz())
+    if inner is datetime and isinstance(k_val, datetime):
+        base = (
+            k_val.astimezone(UTC).replace(tzinfo=None)
+            if k_val.tzinfo is not None
+            else k_val
+        )
+        return (
+            base
+            if type(base) is datetime
+            else datetime.combine(base.date(), base.time())
+        )
     return k_val
 
 
@@ -139,37 +158,36 @@ def _normalize_stratum_val(k_val: Any, col_name: str, inner: Any) -> Any:
     if inner in _STRATUM_SCALAR_TYPES:
         return _normalize_scalar_stratum_val(k_val, col_name, inner)
     if get_origin(inner) is Literal:
-        allowed_types = tuple({type(a) for a in get_args(inner)})
-        if not any(_matches_literal_type(k_val, a_t) for a_t in allowed_types):
-            raise ValueError(
-                f"Stratum key {k_val!r} is incompatible with {inner!r} column "
-                f"{col_name!r}"
-            )
         if (
             not isinstance(k_val, bool)
             and isinstance(k_val, numbers.Real)
             and math.isnan(float(k_val))
         ):
             raise ValueError(f"Stratum key for {col_name!r} cannot be NaN")
-        return (
-            operator.index(k_val)
-            if not isinstance(k_val, bool) and isinstance(k_val, numbers.Integral)
-            else k_val
-        )
-    if inspect.isclass(inner) and issubclass(inner, Enum):
-        if isinstance(k_val, inner):
-            return k_val.value
-        val_types = tuple({type(m.value) for m in inner})
-        if not any(_matches_literal_type(k_val, vt) for vt in val_types):
+        matched, norm = _match_allowed_value(k_val, get_args(inner))
+        if not matched:
             raise ValueError(
-                f"Stratum key {k_val!r} for {inner.__name__} column {col_name!r} "
-                "is invalid"
+                f"Stratum key {k_val!r} is not a valid member of {inner!r} "
+                f"for column {col_name!r}"
             )
-        return (
-            operator.index(k_val)
-            if not isinstance(k_val, bool) and isinstance(k_val, numbers.Integral)
-            else k_val
-        )
+        return norm
+    if inspect.isclass(inner) and issubclass(inner, Enum):
+        val = k_val.value if isinstance(k_val, inner) else k_val
+        if (
+            not isinstance(val, bool)
+            and isinstance(val, numbers.Real)
+            and math.isnan(float(val))
+        ):
+            raise ValueError(f"Stratum key for {col_name!r} cannot be NaN")
+        if isinstance(k_val, inner):
+            return val
+        matched, norm = _match_allowed_value(k_val, tuple(inner))
+        if not matched:
+            raise ValueError(
+                f"Stratum key {k_val!r} is not a valid {inner.__name__} value "
+                f"for column {col_name!r}"
+            )
+        return norm
     raise ValueError(
         f"Stratum column {col_name!r} of type {inner!r} is not supported "
         "with dict targets"
@@ -183,7 +201,7 @@ def _parse_strata_dict(
     strata: Any,
     strata_db_cols: tuple[str, ...],
     strata_specs: list[tuple[str, tuple[str, ...]]],
-) -> tuple[tuple[tuple[Any, ...], float], ...]:
+) -> tuple[tuple[tuple[Any, ...], int | float], ...]:
     if strata is None:
         raise ValueError(
             f"'strata' must be provided when '{'frac' if is_frac else 'n'}' is a dict"
@@ -204,7 +222,7 @@ def _parse_strata_dict(
         for col_name, db in strata_specs
     ]
     val_kind = "Fraction" if is_frac else "Quota"
-    items: list[tuple[tuple[Any, ...], float]] = []
+    items: list[tuple[tuple[Any, ...], int | float]] = []
     seen_keys: dict[tuple[Any, ...], Any] = {}
     for raw_key, val in mapping.items():
         if single_str_strata and isinstance(raw_key, tuple):
@@ -230,13 +248,11 @@ def _parse_strata_dict(
                 f"{raw_key!r} conflicts with {seen_keys[dedup_key]!r}"
             )
         seen_keys[dedup_key] = raw_key
-        parsed_val = float(
-            _validate_sample_val(
-                val,
-                is_frac,
-                label=f"{val_kind} value for stratum {raw_key!r}",
-                type_err=ValueError,
-            )
+        parsed_val = _validate_sample_val(
+            val,
+            is_frac,
+            label=f"{val_kind} value for stratum {raw_key!r}",
+            type_err=ValueError,
         )
         items.append((norm_key, parsed_val))
     return tuple(items)
@@ -334,14 +350,21 @@ def sample_chain(
     is_frac, target, effective_seed, by_db_cols, strata_db_cols = _parse_sample_args(
         chain.signals_schema, n, frac, by, strata, seed, prob_col
     )
-    if prob_col is not None:
-        new_schema = SignalSchema(chain.signals_schema.values | {prob_col: float})
-        keep_db_cols: tuple[str, ...] | None = tuple(
-            cast("list[str]", new_schema.db_signals())
-        )
-    else:
-        new_schema = copy.deepcopy(chain.signals_schema)
-        keep_db_cols = None
+    if (
+        not is_frac
+        and not isinstance(target, tuple)
+        and seed is None
+        and not by_db_cols
+        and not strata_db_cols
+        and prob_col is None
+    ):
+        return chain._evolve(query=chain._query.sample(int(target)))
+
+    new_schema = (
+        SignalSchema(chain.signals_schema.values | {prob_col: float})
+        if prob_col is not None
+        else None
+    )
 
     return chain._evolve(
         query=chain._query.deterministic_sample(
@@ -351,7 +374,6 @@ def sample_chain(
             by_cols=by_db_cols,
             strata_cols=strata_db_cols,
             prob_col=prob_col,
-            keep_db_cols=keep_db_cols,
         ),
         signal_schema=new_schema,
     )

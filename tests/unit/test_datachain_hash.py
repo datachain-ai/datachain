@@ -331,7 +331,7 @@ def test_all_possible_steps(test_session, project):
             )
             .merge(players_chain, "persons.name", "player.name")
             .distinct("persons.name")
-            .sample(10, seed=42)
+            .sample(10)
             .offset(2)
             .limit(5)
             .group_by(age_avg=func.avg("persons.ages"), partition_by="persons.name")
@@ -382,9 +382,32 @@ def test_diff(test_session, project):
     assert is_sha256_hex(h1)
 
 
-def test_sample_without_seed_hash_differs(test_session):
+def test_sample_hash_stability(test_session):
+    from datachain.query.dataset import SQLOrderBy
+    from datachain.sql.functions.random import rand
+
     chain = dc.read_values(num=list(range(10)), session=test_session)
-    assert chain.sample(3)._query.hash() != chain.sample(3)._query.hash()
+    assert chain.sample(3)._query.hash() == chain.sample(3)._query.hash()
+    assert (
+        chain.sample(3)._query.hash() == chain._query.order_by(rand()).limit(3).hash()
+    )
+    assert not any(
+        isinstance(s, SQLOrderBy) and s.replace for s in chain.sample(3)._query.steps
+    )
+
+    ordered = chain.order_by("num")
+    assert (
+        ordered.sample(3)._query.hash()
+        != ordered._query.order_by(rand()).limit(3).hash()
+    )
+    assert any(
+        isinstance(s, SQLOrderBy) and s.replace for s in ordered.sample(3)._query.steps
+    )
+
     assert (
         chain.sample(3, seed=42)._query.hash() == chain.sample(3, seed=42)._query.hash()
     )
+    assert (
+        chain.sample(3, seed=42)._query.hash() != chain.sample(3, seed=99)._query.hash()
+    )
+    assert chain.sample(frac=0.5)._query.hash() != chain.sample(frac=0.5)._query.hash()

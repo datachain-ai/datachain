@@ -1,7 +1,9 @@
 import hashlib
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+import attrs
 import sqlalchemy as sa
 from attrs import frozen
 from sqlalchemy import Column
@@ -13,6 +15,7 @@ from datachain.sql import types as sql_types
 from datachain.sql.functions import numeric as sql_numeric
 from datachain.sql.functions import string as sql_string
 from datachain.sql.types import SQLType, String
+from datachain.utils import safe_closing
 
 from .dataset import Step, step_result
 
@@ -31,11 +34,7 @@ def _deterministic_u_expr(
     hash_args: list[ColumnElement] = [sa.literal(str(seed))]
     for col in key_cols:
         t = col.type
-        str_type = (
-            SQLType.as_nullable(String())
-            if getattr(t, "dc_nullable", False)
-            else String()
-        )
+        str_type = SQLType.as_nullable(String())
         try:
             is_bin = t.python_type is bytes
         except (AttributeError, NotImplementedError):
@@ -68,9 +67,10 @@ def _deterministic_u_expr(
 
 
 def _unique_label(prefix: str, existing_names: set[str]) -> str:
+    existing_folded = {name.casefold() for name in existing_names}
     candidate = prefix
     idx = 0
-    while candidate in existing_names:
+    while candidate.casefold() in existing_folded:
         idx += 1
         candidate = f"{prefix}_{idx}"
     existing_names.add(candidate)
@@ -107,7 +107,7 @@ def _check_stratum_group_integrity(
         sa.and_(
             sa.func.count(src.c[c]) > 0,
             sa.or_(
-                sa.func.min(src.c[c]) != sa.func.max(src.c[c]),
+                sa.func.count(sa.distinct(src.c[c])) > 1,
                 sa.func.count(src.c[c]) < total_cnt,
             ),
         )
@@ -120,13 +120,21 @@ def _check_stratum_group_integrity(
         .having(sa.or_(*split_preds))
         .limit(1)
     )
-    if next(iter(warehouse.dataset_rows_select(chk_q)), None) is not None:
-        raise ValueError("Stratum splits group: a 'by' group spans multiple strata.")
+    with safe_closing(warehouse.dataset_rows_select(chk_q)) as rows:
+        if next(iter(rows), None) is not None:
+            raise ValueError(
+                "Stratum splits group: a 'by' group spans multiple strata."
+            )
 
 
 def _stratum_eq(col: ColumnElement, val: Any) -> ColumnElement:
     if val is None:
         return col.is_(None)
+    if isinstance(val, datetime):
+        utc = (
+            val.astimezone(UTC).replace(tzinfo=None) if val.tzinfo is not None else val
+        )
+        return col == sa.cast(sa.literal(utc.isoformat(" ")), sql_types.DateTime())
     if isinstance(val, (bytes, bytearray)):
         # clickhouse-driver formats bytes binds as invalid b'...';
         # SQLite hex(NULL) returns '', so guard against None matching b''.
@@ -143,12 +151,18 @@ class SQLSample(Step):
 
     seed: int
     is_frac: bool
-    target: float | tuple[tuple[tuple[Any, ...], float], ...]
+    target: int | float | tuple[tuple[tuple[Any, ...], int | float], ...]
     by_cols: tuple[str, ...]
     strata_cols: tuple[str, ...]
     prob_col: str | None = None
-    keep_db_cols: tuple[str, ...] | None = None
     materialize: bool = False
+    chunk: tuple[int, int] | None = None
+
+    def used_columns(self) -> set[str]:
+        return set(self.by_cols) | set(self.strata_cols)
+
+    def with_chunk(self, index: int, total: int) -> "SQLSample":
+        return attrs.evolve(self, chunk=(index, total))
 
     def hash_inputs(self) -> str:
         target = (
@@ -171,8 +185,8 @@ class SQLSample(Step):
             self.by_cols,
             self.strata_cols,
             self.prob_col,
-            self.keep_db_cols,
             self.materialize,
+            self.chunk,
         )
         return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
 
@@ -180,7 +194,7 @@ class SQLSample(Step):
         col_type: SQLType = sql_types.Float() if self.is_frac else sql_types.Int64()
         if not isinstance(self.target, tuple):
             return sa.type_coerce(sa.literal(self.target), col_type)
-        zero: float = 0.0 if self.is_frac else 0
+        zero: int | float = 0.0 if self.is_frac else 0
         whens = [
             (
                 sa.and_(
@@ -223,14 +237,9 @@ class SQLSample(Step):
         u_expr = _deterministic_u_expr(
             self.seed, [base_sub.c[c] for c in key_names]
         ).label(u_label)
-        keep = set(self.keep_db_cols) if self.keep_db_cols is not None else None
 
         def _out_cols(src: sa.Subquery) -> list[ColumnElement]:
-            return [
-                src.c[name]
-                for name in orig_col_names
-                if (keep is None or name in keep) and name != self.prob_col
-            ]
+            return [src.c[name] for name in orig_col_names if name != self.prob_col]
 
         def _order_cols(src: sa.Subquery) -> list[ColumnElement]:
             return [
@@ -243,6 +252,7 @@ class SQLSample(Step):
             and not self.by_cols
             and not self.strata_cols
             and self.prob_col is None
+            and self.chunk is None
         ):
             assert not isinstance(self.target, tuple)
             src_sub = sa.select(*base_sub.c, u_expr).select_from(base_sub).subquery()
@@ -263,7 +273,7 @@ class SQLSample(Step):
             sa.select(*base_sub.c, u_expr, t_expr).select_from(base_sub).subquery()
         )
         prob_expr: ColumnElement | None = None
-        if self.is_frac:
+        if self.is_frac and (not self.strata_cols or isinstance(self.target, tuple)):
             prob_expr = src_sub.c[t_label]
             pred: ColumnElement = src_sub.c[u_label] < src_sub.c[t_label]
         else:
@@ -275,7 +285,9 @@ class SQLSample(Step):
                 sql_types.Int64(),
             ).label(rn_label)
             src_sub = sa.select(*src_sub.c, rn_expr).select_from(src_sub).subquery()
-            if self.prob_col is not None:
+            need_ns = self.prob_col is not None or self.is_frac
+            ns_label = ""
+            if need_ns:
                 ns_label = _unique_label("__dc_sample_ns", used)
                 ns_part = [src_sub.c[c] for c in self.strata_cols] or None
                 ns_expr = sa.cast(
@@ -283,24 +295,64 @@ class SQLSample(Step):
                     sql_types.Int64(),
                 ).label(ns_label)
                 src_sub = sa.select(*src_sub.c, ns_expr).select_from(src_sub).subquery()
-                q_col, ns_col = src_sub.c[t_label], src_sub.c[ns_label]
+            quota_expr: ColumnElement = (
+                sa.cast(
+                    src_sub.c[t_label] * sa.cast(src_sub.c[ns_label], sql_types.Float())
+                    + sa.literal(0.5),
+                    sql_types.Int64(),
+                )
+                if self.is_frac
+                else src_sub.c[t_label]
+            )
+            if self.prob_col is not None:
+                ns_col = src_sub.c[ns_label]
                 prob_expr = sa.case(
-                    (sa.or_(ns_col <= 0, q_col <= 0), sa.literal(0.0)),
-                    (q_col >= ns_col, sa.literal(1.0)),
+                    (sa.or_(ns_col <= 0, quota_expr <= 0), sa.literal(0.0)),
+                    (quota_expr >= ns_col, sa.literal(1.0)),
                     else_=sa.func.divide(
-                        sa.cast(q_col, sql_types.Float()),
+                        sa.cast(quota_expr, sql_types.Float()),
                         sa.cast(ns_col, sql_types.Float()),
                     ),
                 )
-            pred = src_sub.c[rn_label] <= src_sub.c[t_label]
+            pred = src_sub.c[rn_label] <= quota_expr
 
         out_cols = _out_cols(src_sub)
+        selected_names = [name for name in orig_col_names if name != self.prob_col]
         if self.prob_col is not None:
             assert prob_expr is not None
             out_cols.append(
                 sa.type_coerce(prob_expr, sql_types.Float()).label(self.prob_col)
             )
-        return sa.select(*out_cols).select_from(src_sub).where(pred)
+            selected_names.append(self.prob_col)
+
+        if self.chunk is None:
+            return sa.select(*out_cols).select_from(src_sub).where(pred)
+
+        extra_cols: list[ColumnElement] = []
+        seen_ck = set(selected_names)
+        for name in (u_label, *key_names):
+            if name not in seen_ck:
+                seen_ck.add(name)
+                extra_cols.append(src_sub.c[name])
+        ck_sub = (
+            sa.select(*out_cols, *extra_cols)
+            .select_from(src_sub)
+            .where(pred)
+            .subquery()
+        )
+        ck_label = _unique_label("__dc_sample_ck", used)
+        ck_rank_fn = f.dense_rank if self.by_cols else f.row_number
+        ck_expr = sa.cast(
+            ck_rank_fn().over(order_by=_order_cols(ck_sub)),
+            sql_types.Int64(),
+        ).label(ck_label)
+        ranked_sub = sa.select(*ck_sub.c, ck_expr).select_from(ck_sub).subquery()
+        chunk_idx, chunk_total = self.chunk
+        return (
+            sa.select(*(ranked_sub.c[name] for name in selected_names))
+            .select_from(ranked_sub)
+            .where((ranked_sub.c[ck_label] - 1) % chunk_total == chunk_idx)
+        )
 
     def apply(
         self,
@@ -388,3 +440,50 @@ class SQLSample(Step):
             return new_query.with_only_columns(*columns)
 
         return step_result(q, new_query.selected_columns)
+
+
+@frozen
+class SQLChunk(Step):
+    """Deterministically partition a finalized relation into ``total`` chunks."""
+
+    index: int
+    total: int
+
+    def used_columns(self) -> set[str]:
+        return set()
+
+    def hash_inputs(self) -> str:
+        return hashlib.sha256(f"{self.index}:{self.total}".encode()).hexdigest()
+
+    def apply(
+        self,
+        query_generator: "QueryGenerator",
+        temp_tables: list[str],
+        state: "QueryState",
+        **kwargs,
+    ) -> "StepResult":
+        base_query = cast(
+            "Select",
+            state.warehouse.normalize_limit_offset(query_generator.select()),
+        )
+        orig_cols = [c.name for c in base_query.selected_columns]
+        sub = base_query.subquery()
+        ck_label = _unique_label("__dc_chunk_rn", set(sub.c.keys()))
+        order_cols = (
+            [sub.c["sys__id"]]
+            if "sys__id" in sub.c
+            else [sa.nulls_last(c) for c in sub.c if _is_orderable_leaf(c)]
+        ) or None
+        rn = sa.cast(f.row_number().over(order_by=order_cols), sql_types.Int64()).label(
+            ck_label
+        )
+        ranked = sa.select(*sub.c, rn).select_from(sub).subquery()
+        out = (
+            sa.select(*(ranked.c[name] for name in orig_cols))
+            .select_from(ranked)
+            .where((ranked.c[ck_label] - 1) % self.total == self.index)
+            .subquery()
+        )
+        new_q = sa.select(*out.c).select_from(out)
+        state.reset()
+        return step_result(new_q.with_only_columns, new_q.selected_columns)

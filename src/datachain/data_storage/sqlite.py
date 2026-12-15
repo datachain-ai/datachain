@@ -4,7 +4,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime, time
 from functools import cached_property, partial, wraps
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
@@ -84,6 +84,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger("datachain")
 
 _SQLITE_ADAPTER_LOCK = threading.Lock()
+_PANDAS_SQLITE_ADAPTER_KEYS = (
+    (date, sqlite3.PrepareProtocol),
+    (datetime, sqlite3.PrepareProtocol),
+    (time, sqlite3.PrepareProtocol),
+)
 
 RETRY_START_SEC = 0.01
 RETRY_MAX_TIMES = 10
@@ -449,7 +454,11 @@ class SQLiteDatabaseEngine(DatabaseEngine):
         # timezone offsets and breaks comparisons against DataChain's naive UTC
         # strings. Restore sqlite3's adapter table after to_sql completes.
         with _SQLITE_ADAPTER_LOCK:
-            prev_adapters = sqlite3.adapters.copy()
+            prev_adapters = {
+                k: sqlite3.adapters[k]
+                for k in _PANDAS_SQLITE_ADAPTER_KEYS
+                if k in sqlite3.adapters
+            }
             try:
                 return df.to_sql(
                     table_name,
@@ -460,8 +469,11 @@ class SQLiteDatabaseEngine(DatabaseEngine):
                     chunksize=chunksize,
                 )
             finally:
-                sqlite3.adapters.clear()
-                sqlite3.adapters.update(prev_adapters)
+                for k in _PANDAS_SQLITE_ADAPTER_KEYS:
+                    if k in prev_adapters:
+                        sqlite3.adapters[k] = prev_adapters[k]
+                    else:
+                        sqlite3.adapters.pop(k, None)
 
     def cursor(self, factory=None):
         if factory is None:

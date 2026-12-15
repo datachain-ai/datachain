@@ -3897,43 +3897,43 @@ class DataChain:
         seed: int | None = None,
         prob_col: str | None = None,
     ) -> "Self":
-        """Return a sample from the chain.
+        """Return a sample of rows (or whole groups) from the chain.
 
-        By default (``seed=None``), sampling is random across calls in all
-        modes. Pass an explicit integer ``seed`` for deterministic, repeatable
-        sampling.
+        Pass `seed` for deterministic, repeatable sampling.
 
         Parameters:
-            n: Row or group quota (``int >= 0`` or ``dict`` mapping stratum keys
-                to non-negative ints; requires ``strata``). Unmentioned strata
-                get quota ``0``. Mutually exclusive with ``frac``.
-            frac: Sampling probability in ``[0.0, 1.0]`` (``float`` or ``dict``
-                mapping stratum keys; requires ``strata``). Mutually exclusive
-                with ``n``.
-            by: Column(s) defining groups sampled whole with a shared hash.
-            strata: Column(s) defining strata. With ``by``, enforces at runtime
-                that no group spans multiple strata.
-            seed: Optional integer hash seed for deterministic sampling. When
-                ``None`` (default), a fresh random sample is drawn on each call.
-            prob_col: Optional top-level output ``float`` column for inclusion
-                probability. Raises ``DataChainColumnError`` if it conflicts
-                with an existing column or ``"sys"``.
+            n: Number of rows (or groups with `by`) to keep. With `strata`,
+                pass an `int` to take that many per stratum, or a `dict` of
+                per-stratum counts (unlisted strata get `0`). Mutually
+                exclusive with `frac`.
+            frac: Fraction in `[0.0, 1.0]` to keep (`float`, or a per-stratum
+                `dict` when `strata` is set). Mutually exclusive with `n`.
+            by: Column(s) identifying groups kept or dropped as a whole.
+            strata: Column(s) to sample within independently.
+            seed: Integer seed for repeatable sampling (`None` draws randomly).
+            prob_col: Optional output `float` column recording each row's
+                inclusion probability.
 
-        Example:
+        Examples:
             ```py
-            sampled = chain.sample(
-                {"train": 100, "val": 20},
-                by="episode_id",
-                strata="split",
+            chain.sample(100)                                # 100 random rows
+            chain.sample(frac=0.1, seed=42)                  # repeatable 10% sample
+            chain.sample(50, strata="label", seed=42)        # up to 50 rows per label
+            chain.sample(
+                {"cat": 100, "dog": 20},                     # per-label quotas
+                strata="label",
                 seed=42,
                 prob_col="sample_prob",
             )
+
+            # Stratified 80/20 train/test split with no episode leakage:
+            test = chain.sample(frac=0.2, by="episode_id", strata="label", seed=42)
+            train = chain.subtract(test, on="episode_id")
             ```
 
         Note:
-            When ``seed`` is provided, sampling is deterministic within the
-            same execution environment (e.g. local vs. Studio); pass
-            ``by=<stable_id>`` when cross-run stability matters.
+            With `seed`, sampling is deterministic within the same environment;
+            pass `by=<stable_id>` for stability across runs and environments.
         """
         from .sample import sample_chain
 

@@ -137,6 +137,7 @@ def test_sample_seeded_determinism(test_session):
             {"n": 15, "by": "grp"},
             {"n": 15, "by": "grp", "prob_col": "p"},
             {"n": 30, "strata": "s"},
+            {"frac": 0.5, "strata": "s"},
             {"n": {"a": 15, "b": 15}, "strata": "s"},
             {"frac": {"a": 0.5, "b": 0.5}, "strata": "s", "prob_col": "p"},
         ):
@@ -622,9 +623,10 @@ def test_sample_query_hash_stability_and_canonicalization(test_session):
     assert _h({None: 1, "a": 2}, strata="grp", seed=5) == _h(
         {"a": 2, None: 1}, strata="grp", seed=5
     )
-    assert _h(3) != _h(3)
+    assert _h(3) == _h(3)
     assert _h(3, seed=42) == _h(3, seed=42)
     assert _h(frac=0.5) != _h(frac=0.5)
+    assert _h(3, by="grp") != _h(3, by="grp")
 
 
 def test_sample_numpy_types_and_huge_int64_clamp(test_session):
@@ -739,23 +741,26 @@ def test_sample_datetime_literal_nul_bytes_and_dup_sys_id(test_session, monkeypa
     )
 
 
-def test_sample_simple_n_routes_through_sql_sample(test_session):
+def test_sample_simple_unseeded_uses_native_rand_fast_path(test_session):
+    dialect = test_session.catalog.warehouse.db.dialect
     ordered = dc.read_values(k=list(range(30)), session=test_session).order_by("k")
     order_draws = {tuple(ordered.sample(3).to_values("k")) for _ in range(10)}
     assert len(order_draws) > 1 and order_draws != {(0, 1, 2)}
 
     chain = dc.read_values(id=list(range(100)), session=test_session)
-    assert chain.sample(3)._query.hash() != chain.sample(3)._query.hash()
+    unseeded = chain.sample(3)
+    assert unseeded._query.hash() == chain.sample(3)._query.hash()
+    assert not any(isinstance(s, SQLSample) for s in unseeded._query.steps)
+    sql_text = str(unseeded._query.apply_steps().select().compile(dialect=dialect))
+    assert "ORDER BY" in sql_text.upper() and "LIMIT" in sql_text.upper()
+    assert "string_hash" not in sql_text.lower()
+
+    draws = {tuple(sorted(chain.sample(3).to_values("id"))) for _ in range(5)}
+    assert len(draws) > 1
 
     saved1 = chain.sample(3).save("sample_fresh_save_ds")
     saved2 = chain.sample(3).save("sample_fresh_save_ds")
-    saved3 = chain.sample(3).save("sample_fresh_save_ds")
-    assert (
-        saved1.version == "1.0.0"
-        and saved2.version == "1.0.1"
-        and saved3.version == "1.0.2"
-    )
-    assert len({tuple(sorted(s.to_values("id"))) for s in (saved1, saved2, saved3)}) > 1
+    assert saved1.version == "1.0.0" and saved2.version == "1.0.0"
 
     no_prob = sorted(chain.sample(3, seed=42).to_values("id"))
     with_prob = sorted(chain.sample(3, seed=42, prob_col="p").to_values("id"))
@@ -875,6 +880,7 @@ def test_sample_simple_n_uses_top_n_limit_without_window_sort(test_session):
 def test_sample_chunk_splits_quota_disjointly(test_session):
     ds = dc.read_values(
         id=list(range(100)),
+        grp=[f"g{i // 4:02d}" for i in range(100)],
         s=["a" if i < 50 else "b" for i in range(100)],
         session=test_session,
     ).save("sample_chunk_unit_ds")
@@ -884,21 +890,23 @@ def test_sample_chunk_splits_quota_disjointly(test_session):
     assert [len(u0), len(u1)] == [2, 2]
     assert set(u0).isdisjoint(set(u1)) and len(set(u0) | set(u1)) == 4
 
+    expected_4 = set(ds.sample(4, seed=42).to_values("id"))
     d0 = ds.sample(4, seed=42).chunk(0, 2).to_values("id")
     d1 = ds.sample(4, seed=42).chunk(1, 2).to_values("id")
     assert [len(d0), len(d1)] == [2, 2]
-    assert set(d0).isdisjoint(set(d1)) and len(set(d0) | set(d1)) == 4
+    assert set(d0).isdisjoint(set(d1)) and set(d0) | set(d1) == expected_4
     assert ds.sample(4, seed=42).chunk(0, 2).to_values("id") == d0
     assert ds.sample(4, seed=42).chunk(1, 2).to_values("id") == d1
 
+    expected_5 = set(ds.sample(5, seed=42).to_values("id"))
     odd0 = ds.sample(5, seed=42).chunk(0, 2).to_values("id")
     odd1 = ds.sample(5, seed=42).chunk(1, 2).to_values("id")
     assert [len(odd0), len(odd1)] == [3, 2]
-    assert set(odd0).isdisjoint(set(odd1)) and len(set(odd0) | set(odd1)) == 5
+    assert set(odd0).isdisjoint(set(odd1)) and set(odd0) | set(odd1) == expected_5
 
     tri = [ds.sample(4, seed=42).chunk(i, 3).to_values("id") for i in range(3)]
     assert [len(c) for c in tri] == [2, 1, 1]
-    assert len(set().union(*tri)) == 4
+    assert set().union(*tri) == expected_4
 
     assert [
         len(ds.sample(1, seed=42).chunk(i, 2).to_values("id")) for i in range(2)
@@ -907,11 +915,12 @@ def test_sample_chunk_splits_quota_disjointly(test_session):
         len(ds.sample(0, seed=42).chunk(i, 2).to_values("id")) for i in range(2)
     ] == [0, 0]
 
+    expected_st = set(ds.sample({"a": 4, "b": 2}, strata="s", seed=42).to_values("id"))
     st0 = ds.sample({"a": 4, "b": 2}, strata="s", seed=42).chunk(0, 2).to_records()
     st1 = ds.sample({"a": 4, "b": 2}, strata="s", seed=42).chunk(1, 2).to_records()
     assert [len(st0), len(st1)] == [3, 3]
     all_st = st0 + st1
-    assert len({r["id"] for r in all_st}) == 6
+    assert {r["id"] for r in all_st} == expected_st
     assert sum(1 for r in all_st if r["s"] == "a") == 4
     assert sum(1 for r in all_st if r["s"] == "b") == 2
 
@@ -920,24 +929,341 @@ def test_sample_chunk_splits_quota_disjointly(test_session):
     assert set(f0).isdisjoint(set(f1))
     assert set(f0) | set(f1) == set(ds.sample(frac=0.5, seed=42).to_values("id"))
 
+    expected_sf = set(ds.sample(frac=0.2, strata="s", seed=42).to_values("id"))
+    sf0 = ds.sample(frac=0.2, strata="s", seed=42).chunk(0, 2).to_values("id")
+    sf1 = ds.sample(frac=0.2, strata="s", seed=42).chunk(1, 2).to_values("id")
+    assert set(sf0).isdisjoint(set(sf1)) and set(sf0) | set(sf1) == expected_sf
+
+
+def test_sample_chunk_preserves_by_prob_col_and_limits(test_session):
+    ds = dc.read_values(
+        id=list(range(100)),
+        grp=[f"g{i // 4:02d}" for i in range(100)],
+        s=["a" if i < 50 else "b" for i in range(100)],
+        session=test_session,
+    ).save("sample_chunk_advanced_ds")
+
+    # Grouped by= sampling preserves whole groups in each chunk and matches unchunked
+    expected_grp = set(ds.sample(4, by="grp", seed=42).to_values("id"))
+    g0 = ds.sample(4, by="grp", seed=42, prob_col="p").chunk(0, 2).to_records()
+    g1 = ds.sample(4, by="grp", seed=42, prob_col="p").chunk(1, 2).to_records()
+    g0_groups = Counter(r["grp"] for r in g0)
+    g1_groups = Counter(r["grp"] for r in g1)
+    assert len(g0_groups) == 2 and len(g1_groups) == 2
+    assert set(g0_groups).isdisjoint(set(g1_groups))
+    assert all(cnt == 4 for cnt in (*g0_groups.values(), *g1_groups.values()))
+    assert {r["id"] for r in g0 + g1} == expected_grp
+    assert all(math.isclose(r["p"], 4 / 25) for r in g0 + g1)
+
+    # prob_col computes full-population inclusion probabilities and preserves sys cols
+    expected_4 = set(ds.sample(4, seed=42).to_values("id"))
     pf0 = (
-        ds.sample(4, seed=42, prob_col="p")
-        .filter(C("p") > 0)
-        .chunk(0, 2)
-        .to_values("id")
+        ds.sample(4, seed=42, prob_col="p").filter(C("p") > 0).chunk(0, 2).to_records()
     )
     pf1 = (
-        ds.sample(4, seed=42, prob_col="p")
-        .filter(C("p") > 0)
-        .chunk(1, 2)
-        .to_values("id")
+        ds.sample(4, seed=42, prob_col="p").filter(C("p") > 0).chunk(1, 2).to_records()
     )
     assert [len(pf0), len(pf1)] == [2, 2]
-    assert set(pf0).isdisjoint(set(pf1))
+    assert {r["id"] for r in pf0}.isdisjoint({r["id"] for r in pf1})
+    assert {r["id"] for r in pf0 + pf1} == expected_4
+    assert all(math.isclose(r["p"], 4 / 100) for r in pf0 + pf1)
 
+    # Preceding limit() is preserved before SQLSample
+    expected_pre = set(ds.order_by("id").limit(20).sample(5, seed=42).to_values("id"))
+    pre0 = ds.order_by("id").limit(20).sample(5, seed=42).chunk(0, 2).to_values("id")
+    pre1 = ds.order_by("id").limit(20).sample(5, seed=42).chunk(1, 2).to_values("id")
+    assert [len(pre0), len(pre1)] == [3, 2]
+    assert set(pre0).isdisjoint(set(pre1)) and set(pre0) | set(pre1) == expected_pre
+    assert all(i < 20 for i in expected_pre)
+
+    # Trailing limit() is chunked after SQLSample
     assert [
         len(ds.sample(4).limit(2).chunk(i, 2).to_values("id")) for i in range(2)
     ] == [1, 1]
     assert [
         len(ds.sample(4).limit(0).chunk(i, 2).to_values("id")) for i in range(2)
     ] == [0, 0]
+    post_lim_expected = set(ds.sample(10, seed=42).limit(2).to_values("id"))
+    post_lim = [
+        ds.sample(10, seed=42).limit(2).chunk(i, 2).to_values("id") for i in range(2)
+    ]
+    assert [len(c) for c in post_lim] == [1, 1]
+    assert set(post_lim[0]).isdisjoint(set(post_lim[1]))
+    assert set(post_lim[0]) | set(post_lim[1]) == post_lim_expected
+    assert [
+        len(ds.sample(10, seed=42).limit(0).chunk(i, 2).to_values("id"))
+        for i in range(2)
+    ] == [0, 0]
+
+    # Leading limit() before native sample(n) is preserved across chunks
+    assert [ds.limit(0).sample(8).chunk(i, 2).to_values("id") for i in range(2)] == [
+        [],
+        [],
+    ]
+    ord_lim_native = [
+        ds.order_by("id").limit(2).sample(8).chunk(i, 2).to_values("id")
+        for i in range(2)
+    ]
+    assert set(ord_lim_native[0]).isdisjoint(set(ord_lim_native[1]))
+    assert set(ord_lim_native[0]) | set(ord_lim_native[1]) == {0, 1}
+
+    # Trailing order_by().limit() after SQLSample preserves exact unchunked membership
+    expected_ord_lim = set(
+        ds.sample(10, seed=42).order_by("id").limit(2).to_values("id")
+    )
+    ord_lim_chunks = [
+        ds.sample(10, seed=42).order_by("id").limit(2).chunk(i, 2).to_values("id")
+        for i in range(2)
+    ]
+    assert [len(c) for c in ord_lim_chunks] == [1, 1]
+    assert set(ord_lim_chunks[0]).isdisjoint(set(ord_lim_chunks[1]))
+    assert set(ord_lim_chunks[0]) | set(ord_lim_chunks[1]) == expected_ord_lim
+
+    assert [
+        ds.sample(10, seed=42)
+        .limit(0)
+        .order_by("id")
+        .limit(2)
+        .chunk(i, 2)
+        .to_values("id")
+        for i in range(2)
+    ] == [[], []]
+
+    expected_filt_lim = set(
+        ds.sample(10, seed=42)
+        .filter(C("id") > 20)
+        .order_by("id")
+        .limit(2)
+        .to_values("id")
+    )
+    filt_lim_chunks = [
+        ds.sample(10, seed=42)
+        .filter(C("id") > 20)
+        .order_by("id")
+        .limit(2)
+        .chunk(i, 2)
+        .to_values("id")
+        for i in range(2)
+    ]
+    assert set(filt_lim_chunks[0]).isdisjoint(set(filt_lim_chunks[1]))
+    assert set(filt_lim_chunks[0]) | set(filt_lim_chunks[1]) == expected_filt_lim
+
+    # Works even when sys__rand was stripped before sample() (select / merge)
+    sel_expected = set(ds.select("id").sample(4, seed=42).to_values("id"))
+    sel0 = ds.select("id").sample(4, seed=42).chunk(0, 2).to_values("id")
+    sel1 = ds.select("id").sample(4, seed=42).chunk(1, 2).to_values("id")
+    assert [len(sel0), len(sel1)] == [2, 2]
+    assert set(sel0).isdisjoint(set(sel1)) and set(sel0) | set(sel1) == sel_expected
+
+
+def test_sample_env_chunking_matches_explicit_chunk_on_union(test_session, monkeypatch):
+    left = dc.read_values(id=list(range(20)), session=test_session).save(
+        "sample_env_chunk_left"
+    )
+    right = dc.read_values(id=list(range(20, 40)), session=test_session).save(
+        "sample_env_chunk_right"
+    )
+    unioned = left.union(right).sample(10, seed=42)
+    expected = set(unioned.to_values("id"))
+    explicit = [unioned.chunk(i, 2).to_values("id") for i in range(2)]
+    assert set(explicit[0]).isdisjoint(set(explicit[1]))
+    assert set(explicit[0]) | set(explicit[1]) == expected
+
+    env_chunks = []
+    for i in range(2):
+        monkeypatch.setenv("DATACHAIN_QUERY_CHUNK_INDEX", str(i))
+        monkeypatch.setenv("DATACHAIN_QUERY_CHUNK_TOTAL", "2")
+        env_chunks.append(unioned.to_values("id"))
+    assert env_chunks == explicit
+
+
+def test_sample_scalar_frac_with_strata_exact_per_stratum(test_session):
+    # Stratum "a" has 10 rows, stratum "b" has 5 rows, stratum "c" has 3 rows.
+    # At frac=0.5 (rounded half up): 5.0 -> 5, 2.5 -> 3, 1.5 -> 2.
+    rows_s = ["a"] * 10 + ["b"] * 5 + ["c"] * 3
+    chain = dc.read_values(
+        id=list(range(len(rows_s))),
+        s=rows_s,
+        session=test_session,
+    )
+
+    recs = chain.sample(frac=0.5, strata="s", seed=42, prob_col="p").to_records()
+    counts = Counter(r["s"] for r in recs)
+    assert counts == {"a": 5, "b": 3, "c": 2}
+    probs = {r["s"]: r["p"] for r in recs}
+    assert math.isclose(probs["a"], 5 / 10)
+    assert math.isclose(probs["b"], 3 / 5)
+    assert math.isclose(probs["c"], 2 / 3)
+
+    # Deterministic for fixed seed, different across seeds
+    assert sorted(r["id"] for r in recs) == sorted(
+        chain.sample(frac=0.5, strata="s", seed=42).to_values("id")
+    )
+    assert sorted(r["id"] for r in recs) != sorted(
+        chain.sample(frac=0.5, strata="s", seed=99).to_values("id")
+    )
+
+    assert chain.sample(frac=0.0, strata="s", seed=42, prob_col="p").to_records() == []
+    all_recs = chain.sample(frac=1.0, strata="s", seed=42, prob_col="p").to_records()
+    assert len(all_recs) == len(rows_s) and all(r["p"] == 1.0 for r in all_recs)
+
+    # With by= grouped strata (variable group sizes): exact per-stratum group counts
+    # "a": 6 groups (sizes 1,2,3,1,2,3); "b": 5 groups (sizes 2,2,2,2,2)
+    grp_specs = [(f"a{i}", "a", (i % 3) + 1) for i in range(6)] + [
+        (f"b{i}", "b", 2) for i in range(5)
+    ]
+    g_rows = [(g, s) for g, s, sz in grp_specs for _ in range(sz)]
+    g_sizes = {g: sz for g, _, sz in grp_specs}
+    g_chain = dc.read_values(
+        id=list(range(len(g_rows))),
+        grp=[r[0] for r in g_rows],
+        s=[r[1] for r in g_rows],
+        session=test_session,
+    )
+    g_recs = g_chain.sample(
+        frac=0.5, by="grp", strata="s", seed=7, prob_col="p"
+    ).to_records()
+    a_grps = {r["grp"] for r in g_recs if r["s"] == "a"}
+    b_grps = {r["grp"] for r in g_recs if r["s"] == "b"}
+    assert len(a_grps) == 3 and len(b_grps) == 3
+    grp_row_counts = Counter(r["grp"] for r in g_recs)
+    assert all(cnt == g_sizes[g] for g, cnt in grp_row_counts.items())
+    assert all(math.isclose(r["p"], 3 / 6 if r["s"] == "a" else 3 / 5) for r in g_recs)
+
+
+def test_sample_exact_column_resolution_and_case_insensitive_labels(test_session):
+    c_prefix = dc.read_values(
+        id=[1, 2, 3, 4],
+        grp=["a", "a", "b", "b"],
+        grp__extra=[10, 20, 30, 40],
+        session=test_session,
+    )
+    pref_recs = c_prefix.sample({"a": 1, "b": 1}, strata="grp", seed=0).to_records()
+    assert len(pref_recs) == 2 and {r["grp"] for r in pref_recs} == {"a", "b"}
+    pref_by = c_prefix.sample(1, by="grp", seed=0).to_records()
+    assert len(pref_by) == 2 and len({r["grp"] for r in pref_by}) == 1
+
+    c_upper = dc.read_values(
+        id=[1, 2, 3, 4],
+        __DC_SAMPLE_U=["x", "x", "y", "y"],
+        __DC_SAMPLE_Q=["a", "a", "b", "b"],
+        __DC_SAMPLE_RN=[1, 2, 3, 4],
+        session=test_session,
+    )
+    up_recs = c_upper.sample(
+        1, by="__DC_SAMPLE_U", strata="__DC_SAMPLE_Q", seed=0, prob_col="p"
+    ).to_records()
+    assert len(up_recs) == 4 and all(r["p"] == 1.0 for r in up_recs)
+
+
+def test_sample_large_int_strata_quotas_stay_exact(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3, 4], grp=["a", "a", "b", "b"], session=test_session
+    )
+    big_q = (1 << 53) + 5
+    big_chain = chain.sample({"a": big_q}, strata="grp", seed=0)
+    sample_step = next(s for s in big_chain._query.steps if isinstance(s, SQLSample))
+    assert sample_step.target == ((("a",), big_q),)
+    assert isinstance(sample_step.target[0][1], int)
+    assert len(big_chain.to_records()) == 2
+
+
+def test_sample_literal_and_enum_membership_validation(test_session):
+    c_lit = dc.read_values(
+        id=[1, 2], item=[_LitItem(k="a"), _LitItem(k="b")], session=test_session
+    )
+    assert (
+        len(c_lit.sample({np.str_("a"): 1}, strata="item.k", seed=0).to_records()) == 1
+    )
+    with pytest.raises(ValueError, match="not a valid member"):
+        c_lit.sample({"c": 1}, strata="item.k")
+
+    s_ilit = SignalSchema({"k": Literal[1, 2]})
+    assert _parse_sample_args(s_ilit, {np.int64(1): 1}, None, None, "k", 0, None)[
+        1
+    ] == (((1,), 1),)
+    with pytest.raises(ValueError, match="not a valid member"):
+        _parse_sample_args(s_ilit, {3: 1}, None, None, "k", 0, None)
+    with pytest.raises(ValueError, match="not a valid member"):
+        _parse_sample_args(s_ilit, {True: 1}, None, None, "k", 0, None)
+
+    class _FloatEnum(Enum):
+        OK = 1.0
+        BIG = float(1 << 53)
+        NAN = float("nan")
+
+    s_enum = SignalSchema({"col": _Color})
+    with pytest.raises(ValueError, match="not a valid _Color value"):
+        _parse_sample_args(s_enum, {"green": 1}, None, None, "col", 0, None)
+    s_fenum = SignalSchema({"col": _FloatEnum})
+    with pytest.raises(ValueError, match="cannot be NaN"):
+        _parse_sample_args(s_fenum, {_FloatEnum.NAN: 1}, None, None, "col", 0, None)
+    assert _parse_sample_args(s_fenum, {1: 1}, None, None, "col", 0, None)[1] == (
+        ((1.0,), 1),
+    )
+    with pytest.raises(ValueError, match="not a valid _FloatEnum value"):
+        _parse_sample_args(s_fenum, {(1 << 53) + 1: 1}, None, None, "col", 0, None)
+
+
+def test_sample_datetime_strata_microseconds_and_canonicalization(test_session):
+    t_us = datetime(2025, 1, 1, 12, 0, 0, 123456, tzinfo=UTC)
+    t_s = datetime(2025, 1, 1, 12, 0, 0, 0, tzinfo=UTC)
+    c_us = dc.read_values(
+        id=[1, 2, 3, 4], ts=[t_us, t_us, t_s, t_s], session=test_session
+    )
+    us_ids = sorted(
+        c_us.sample(
+            {t_us.astimezone(timezone(timedelta(hours=-5))): 2}, strata="ts", seed=0
+        ).to_values("id")
+    )
+    assert us_ids == [1, 2]
+
+    t_naive = datetime(2025, 1, 1, 12, 0, 0)
+    t_utc = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
+    t_est = t_utc.astimezone(timezone(timedelta(hours=-5)))
+    with pytest.raises(ValueError, match="Duplicate normalized stratum key"):
+        c_us.sample({t_naive: 1, t_utc: 2}, strata="ts", seed=0)
+    with pytest.raises(ValueError, match="Duplicate normalized stratum key"):
+        c_us.sample({t_utc: 2, t_naive: 1}, strata="ts", seed=0)
+    assert (
+        c_us.sample({t_naive: 1}, strata="ts", seed=0)._query.hash()
+        == c_us.sample({t_utc: 1}, strata="ts", seed=0)._query.hash()
+        == c_us.sample({t_est: 1}, strata="ts", seed=0)._query.hash()
+    )
+
+
+def test_sample_outer_merge_nullable_columns(test_session):
+    left = dc.read_values(
+        id=[1, 2],
+        file=[File(path="a.txt"), File(path="b.txt")],
+        session=test_session,
+    )
+    right = dc.read_values(id=[1], extra=[10], session=test_session)
+    outer = left.merge(right, on="id", inner=False)
+    assert len(outer.sample(1, by="file", seed=0).to_records()) == 1
+
+
+def test_sample_parquet_projection_pushdown(test_session, tmp_path):
+    pq_path = tmp_path / "wide.parquet"
+    pd.DataFrame(
+        {
+            "id": list(range(20)),
+            "grp": [f"g{i // 2}" for i in range(20)],
+            "s": ["a" if i < 10 else "b" for i in range(20)],
+            "unused_col": ["payload"] * 20,
+        }
+    ).to_parquet(pq_path)
+    pq_chain = (
+        dc.read_parquet(pq_path.as_uri(), session=test_session)
+        .sample(2, by="grp", strata="s", seed=42)
+        .select("id")
+    )
+    sample_steps = [s for s in pq_chain._query.steps if isinstance(s, SQLSample)]
+    assert len(sample_steps) == 1
+    assert sample_steps[0].used_columns() == {"grp", "s"}
+    from datachain.query.dataset import _project_step
+
+    read_step = pq_chain._query.steps[0]
+    projected = _project_step(read_step, pq_chain._query.steps[1:])
+    assert "unused_col" not in projected.udf.output
+    assert len(pq_chain.to_values("id")) == 8

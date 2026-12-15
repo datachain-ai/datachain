@@ -2561,6 +2561,7 @@ def test_agg_sample(catalog_tmpfile, parallel, sample):
 def test_sample_chunk(catalog_tmpfile):
     ds = dc.read_values(
         id=list(range(100)),
+        grp=[f"g{i // 4:02d}" for i in range(100)],
         session=catalog_tmpfile.session,
     ).save("sample-chunk-func-ds")
 
@@ -2570,8 +2571,24 @@ def test_sample_chunk(catalog_tmpfile):
     assert set(c0).isdisjoint(set(c1))
     assert len(set(c0) | set(c1)) == 4
 
+    expected_s = set(ds.sample(4, seed=42).to_values("id"))
     s0 = ds.sample(4, seed=42).chunk(0, 2).to_values("id")
     s1 = ds.sample(4, seed=42).chunk(1, 2).to_values("id")
     assert [len(s0), len(s1)] == [2, 2]
     assert set(s0).isdisjoint(set(s1))
-    assert len(set(s0) | set(s1)) == 4
+    assert set(s0) | set(s1) == expected_s
+
+    expected_g = set(ds.sample(4, by="grp", seed=42).to_values("id"))
+    g0 = ds.sample(4, by="grp", seed=42, prob_col="p").chunk(0, 2).to_records()
+    g1 = ds.sample(4, by="grp", seed=42, prob_col="p").chunk(1, 2).to_records()
+    assert {r["grp"] for r in g0}.isdisjoint({r["grp"] for r in g1})
+    assert {r["id"] for r in g0 + g1} == expected_g
+    assert all(r["p"] == pytest.approx(4 / 25) for r in g0 + g1)
+
+    expected_lim = set(ds.order_by("id").limit(20).sample(5, seed=42).to_values("id"))
+    l0 = ds.order_by("id").limit(20).sample(5, seed=42).chunk(0, 2).to_values("id")
+    l1 = ds.order_by("id").limit(20).sample(5, seed=42).chunk(1, 2).to_values("id")
+    assert [len(l0), len(l1)] == [3, 2]
+    assert set(l0).isdisjoint(set(l1))
+    assert set(l0) | set(l1) == expected_lim
+    assert all(i < 20 for i in expected_lim)
