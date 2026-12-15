@@ -92,7 +92,7 @@ class _SqliteStddev:
     def _rescale(self, new_scale: float) -> None:
         ratio = self.scale / new_scale
         self.mean *= ratio
-        self.m2 *= ratio * ratio
+        self.m2 = (self.m2 * ratio) * ratio
         self.scale = new_scale
 
     def _drop_shift(self) -> None:

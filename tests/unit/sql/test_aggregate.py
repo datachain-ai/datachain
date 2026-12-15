@@ -1,4 +1,6 @@
+import math
 import re
+from collections.abc import Mapping
 
 import pytest
 import sqlalchemy as sa
@@ -8,6 +10,7 @@ from sqlalchemy.exc import CompileError
 from datachain import C, func
 from datachain.hash_utils import hash_column_elements
 from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.utils import DataChainParamsError
 from datachain.sql import select
 from datachain.sql.functions import aggregate as sql_agg
 from datachain.sql.sqlite.aggregate import (
@@ -18,6 +21,7 @@ from datachain.sql.sqlite.aggregate import (
 )
 from datachain.sql.sqlite.base import setup as sqlite_setup
 from datachain.sql.sqlite.base import sqlite_dialect
+from datachain.sql.types import JSON, Array, Binary
 from tests.utils import clickhouse_dialect
 
 _CH_DIALECT = clickhouse_dialect()
@@ -30,6 +34,10 @@ _SCHEMA = SignalSchema(
         "opt_col": int | None,  # type: ignore[dict-item]
         "tags": list[int],
         "meta": dict,
+        "mixed": list[int | str],
+        "dicts": list[dict],
+        "blobs": list[bytes],
+        "opt_blobs": list[bytes | None],
     }
 )
 
@@ -212,9 +220,31 @@ def test_sqlite_welford_and_arg_extremum_units():
     assert _agg(SqliteStddevPop, (2**60,), (2**60 + 1,)) == pytest.approx(0.5)
     assert _agg(SqliteStddevPop, (1e16,), (1e16 + 2,)) == pytest.approx(1.0)
     assert _agg(SqliteStddevPop, (1e16 + 2,), (1e16,)) == pytest.approx(1.0)
-    assert _agg(SqliteStddevPop, (-1e-200,), (1e-200,)) == pytest.approx(1e-200)
-    assert _agg(SqliteStddevPop, (0.0,), (1e-200,)) == pytest.approx(5e-201)
-    assert _agg(SqliteStddevPop, (1e-200,), (0.0,)) == pytest.approx(5e-201)
+    assert _agg(SqliteStddevPop, (-1e-200,), (1e-200,)) == pytest.approx(1e-200, abs=0)
+    assert _agg(SqliteStddevPop, (0.0,), (1e-200,)) == pytest.approx(5e-201, abs=0)
+    assert _agg(SqliteStddevPop, (1e-200,), (0.0,)) == pytest.approx(5e-201, abs=0)
+
+    big_seq = [1e150, -1e150, 1e151]
+    assert _agg(SqliteStddevPop, *[(x,) for x in big_seq]) == pytest.approx(
+        _agg(SqliteStddevPop, *[(x,) for x in reversed(big_seq)])
+    )
+    cross_big = [0.0, 1e150, -1e150] * 100 + [1.01e150]
+    assert _agg(SqliteStddevPop, *[(x,) for x in cross_big]) == pytest.approx(
+        8.172084e149, rel=1e-4
+    )
+    small_seq = [0.0, 9.9e-151, -9.9e-151, 9.9e-151, -9.9e-151, 1e-150]
+    small_scaled = [x * 1e150 for x in small_seq]
+    small_mean = sum(small_scaled) / len(small_scaled)
+    small_exp = (
+        math.sqrt(sum((x - small_mean) ** 2 for x in small_scaled) / len(small_scaled))
+        * 1e-150
+    )
+    assert _agg(SqliteStddevPop, *[(x,) for x in small_seq]) == pytest.approx(
+        small_exp, rel=1e-4, abs=0
+    )
+    assert _agg(SqliteStddevPop, *[(x,) for x in small_seq]) == pytest.approx(
+        _agg(SqliteStddevPop, *[(x,) for x in reversed(small_seq)]), rel=1e-4, abs=0
+    )
 
 
 def test_clickhouse_over_array_empty_frame_dict_default_and_sa20_tuple_frames():
@@ -239,3 +269,71 @@ def test_clickhouse_over_array_empty_frame_dict_default_and_sa20_tuple_frames():
     assert sql_agg._frame_can_be_empty((1, None)) is True
     assert sql_agg._frame_can_be_empty((-2, 0)) is False
     assert sql_agg._frame_can_be_empty(None) is False
+
+
+def test_clickhouse_lag_lead_offset0_and_collection_defaults():
+    w = func.window(partition_by="val", order_by="tie")
+
+    def ch_win(expr, lbl="out", *, lit=False):
+        kw = {"literal_binds": True} if lit else {}
+        col = expr.get_column(_SCHEMA, label=lbl)
+        return col, str(col.compile(dialect=_CH_DIALECT, compile_kwargs=kw))
+
+    z_col, z_sql = ch_win(func.lag("tie", 0, C("opt_col")).over(w), "z")
+    zn_col, zn_sql = ch_win(
+        func.lead("tie", 0, sa.cast(sa.null(), sa.Integer)).over(w), "zn"
+    )
+    assert z_col.type.dc_nullable is False and "lagInFrame(tie, 0) OVER" in z_sql
+    assert zn_col.type.dc_nullable is False and "leadInFrame(tie, 0) OVER" in zn_sql
+
+    _, mixed_sql = ch_win(func.lag("mixed", 1, ["hi", 4]).over(w), "m", lit=True)
+    assert "lagInFrame(mixed, 1, '[\"hi\",4]')" in mixed_sql
+
+    _, utf8_dict_sql = ch_win(func.lag("meta", 1, {"s": "café"}).over(w), "d", lit=True)
+    assert 'lagInFrame(meta, 1, \'{"s":"café"}\')' in utf8_dict_sql
+
+    _, dicts_sql = ch_win(
+        func.lag("dicts", 1, [{"k": 1}, {"s": "café"}]).over(w), "ds", lit=True
+    )
+    assert 'lagInFrame(dicts, 1, [\'{"k":1}\', \'{"s":"café"}\'])' in dicts_sql
+
+    _, blobs_sql = ch_win(
+        func.lag("blobs", 1, [b"a", b"\x00\xff"]).over(w), "bs", lit=True
+    )
+    assert "lagInFrame(blobs, 1, [unhex('61'), unhex('00ff')])" in blobs_sql
+
+    _, empty_blobs_sql = ch_win(func.lag("blobs", 1, []).over(w), "eb", lit=True)
+    assert "lagInFrame(blobs, 1, [])" in empty_blobs_sql
+
+    _, opt_blobs_sql = ch_win(
+        func.lag("opt_blobs", 1, [b"a", None]).over(w), "ob", lit=True
+    )
+    assert "lagInFrame(opt_blobs, 1, [unhex('61'), NULL])" in opt_blobs_sql
+
+    for col_name, bp_val, bp_type in (
+        ("meta", {"k": 1}, JSON()),
+        ("blobs", [b"a"], Array(Binary())),
+        ("dicts", [{"k": 1}], Array(JSON())),
+    ):
+        compiled_bp = (
+            func.lag(col_name, 1, sa.bindparam("boundary", value=bp_val, type_=bp_type))
+            .over(w)
+            .get_column(_SCHEMA)
+            .compile(dialect=_CH_DIALECT)
+        )
+        assert compiled_bp.params["boundary"] == bp_val and any(
+            tok in str(compiled_bp) for tok in (":boundary", "%(boundary)s")
+        )
+
+    compiled_off = (
+        sql_agg.lag(sa.column("val"), sa.bindparam("off", value=1))
+        .over()
+        .compile(dialect=_CH_DIALECT)
+    )
+    assert compiled_off.params["off"] == 1 and any(
+        tok in str(compiled_off) for tok in (":off", "%(off)s")
+    )
+
+    mapping_schema = SignalSchema({"id": int, "m": Mapping[str, int]})  # type: ignore[dict-item]
+    with pytest.raises(DataChainParamsError, match="scalar"):
+        func.arg_max("id", "m").get_column(mapping_schema)

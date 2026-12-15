@@ -8,7 +8,7 @@ import datachain as dc
 from datachain import C, func
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainParamsError
-from tests.utils import clickhouse_dialect
+from tests.utils import clickhouse_dialect, skip_if_not_sqlite
 
 _CH = clickhouse_dialect()
 
@@ -430,10 +430,39 @@ def test_window_column_expr_union_and_ordering(test_session):
     assert u.mutate(
         rn=func.row_number().over(func.window(partition_by=C("rec"), order_by="id"))
     ).order_by("id").to_values("rn") == [1, 2, 1]
-    with pytest.raises(DataChainParamsError, match="complex object"):
-        u.mutate(rn=func.row_number().over(func.window(order_by="rec")))
-    with pytest.raises(DataChainParamsError, match="complex object"):
-        u.mutate(rn=func.row_number().over(func.window(order_by=C("rec"))))
+    for bad_order in (
+        "rec",
+        C("rec"),
+        C("rec").desc(),
+        C("rec").asc(),
+        C("rec").nulls_first(),
+        C("rec").nulls_last(),
+        sa.desc(C("rec")),
+        C("block").desc(),
+    ):
+        with pytest.raises(DataChainParamsError):
+            u.mutate(rn=func.row_number().over(func.window(order_by=bad_order)))
+    for bad_partition in (
+        C("id").desc(),
+        C("id").asc(),
+        C("id").nulls_first(),
+        C("id").nulls_last(),
+        sa.desc(C("id")),
+        ["a", C("id").desc()],
+    ):
+        with pytest.raises(
+            DataChainParamsError, match="partition_by cannot use ordering modifiers"
+        ):
+            func.window(partition_by=bad_partition)
+    assert u.mutate(
+        rs=func.sum("id").over(func.window(order_by=C("a").desc(), range_=(-1, 0)))
+    ).order_by("id").to_values("rs") == [3, 2, 4]
+    with pytest.raises(DataChainParamsError, match="numeric"):
+        u.mutate(
+            rs=func.sum("id").over(
+                func.window(order_by=C("rec.grp").desc(), range_=(-1, 0))
+            )
+        )
 
 
 def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
@@ -536,3 +565,70 @@ def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
         .compile(dialect=sqlite.dialect(paramstyle="named"))
     )
     assert ":boundary" in str(compiled_bp) and compiled_bp.params["boundary"] == 1
+
+
+def test_lag_lead_reject_unwindowed_aggregates_and_offset0_nullable_default(
+    test_session,
+):
+    w = func.window(order_by="n")
+    ds = dc.read_values(
+        n=[1, 2, 3],
+        v=["a", "b", "c"],
+        on=[10, None, 30],
+        output={"n": int, "v": str, "on": int | None},
+        session=test_session,
+    )
+    for bad_call in (
+        lambda: func.lag(func.sum("n"), 1),
+        lambda: func.lead(func.avg("n"), 1),
+        lambda: func.lag(func.sum("n") + 1, 1),
+        lambda: func.lag("n", 1, func.max("n")),
+        lambda: func.lead("n", 1, func.min("n")),
+        lambda: func.lag("n", 1, func.max("n") + 1),
+        lambda: func.lag("n", 1, func.count()),
+        lambda: func.lag("n", 1, func.any_value("n")),
+        lambda: func.lag("n", 1, func.collect("n")),
+        lambda: func.lag("v", 1, func.concat("v")),
+        lambda: func.lag("n", 1, func.xor_agg("n")),
+        lambda: func.lag("n", 1, func.arg_max("n", "n")),
+        lambda: func.lag("n", 1, func.arg_min("n", "n")),
+        lambda: func.lag("n", 1, func.count_distinct("n")),
+        lambda: func.lag("n", 1, func.stddev("n")),
+        lambda: func.lag(func.case((C("n") > 0, func.sum("n")), else_=0), 1),
+    ):
+        with pytest.raises(DataChainParamsError, match="unwindowed aggregate"):
+            ds.mutate(x=bad_call().over(w))
+
+    with pytest.raises(DataChainParamsError, match="cannot be nested"):
+        func.lag("n", 1, func.sum("n").over(w)).over(w)
+
+    with pytest.raises(DataChainParamsError, match="incompatible"):
+        ds.mutate(x=func.lag("n", 0, "bad").over(w))
+
+    res = ds.mutate(
+        z_col=func.lag("n", 0, C("on")).over(w),
+        z_null=func.lead("n", 0, sa.cast(sa.null(), sa.Integer)).over(w),
+        sc_concat=func.lag(sa.func.concat(C("v"), "!")).over(w),
+    )
+    assert res.schema["z_col"] is int and res.schema["z_null"] is int
+    assert res.order_by("n").to_list("n", "z_col", "z_null", "sc_concat") == [
+        (1, 1, 1, None),
+        (2, 2, 2, "a!"),
+        (3, 3, 3, "b!"),
+    ]
+
+
+@skip_if_not_sqlite
+def test_lag_lead_allow_sqlite_scalar_min_max(test_session):
+    w = func.window(order_by="n")
+    ds = dc.read_values(n=[1, 2, 3], session=test_session)
+    res = ds.mutate(
+        sc_max=func.lag(sa.func.max(C("n"), 0)).over(w),
+        sc_min=func.lag(sa.func.min(C("n"), 3)).over(w),
+        sc_def=func.lag("n", 1, sa.func.max(C("n"), 10)).over(w),
+    )
+    assert res.order_by("n").to_list("n", "sc_max", "sc_min", "sc_def") == [
+        (1, None, None, 10),
+        (2, 1, 1, 1),
+        (3, 2, 2, 2),
+    ]

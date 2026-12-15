@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +53,15 @@ def _validate_window_cols(name: str, cols: Any) -> list[WindowColT]:
             )
         if contains_window(item):
             raise DataChainParamsError(f"Window {name} cannot contain window functions")
+        if (
+            name == "partition_by"
+            and isinstance(item, UnaryExpression)
+            and item.modifier in _ORDER_MODIFIERS
+        ):
+            raise DataChainParamsError(
+                "Window partition_by cannot use ordering modifiers "
+                "(.asc()/.desc()/nulls_first()/nulls_last())"
+            )
     return items
 
 
@@ -157,6 +166,27 @@ _ORDER_MODIFIERS = (
     operators.nulls_first_op,
     operators.nulls_last_op,
 )
+_ORDER_MODIFIER_WRAPPERS: dict[Any, Callable[[Any], ColumnElement[Any]]] = {
+    operators.asc_op: asc,
+    operators.desc_op: desc,
+    operators.nulls_first_op: nulls_first,
+    operators.nulls_last_op: nulls_last,
+}
+
+
+def _unwrap_order_modifiers(col: Any) -> tuple[Any, list[Any]]:
+    modifiers: list[Any] = []
+    node = col
+    while isinstance(node, UnaryExpression) and node.modifier in _ORDER_MODIFIERS:
+        modifiers.append(node.modifier)
+        node = node.element
+    return node, modifiers
+
+
+def _attach_order_modifiers(node: Any, modifiers: list[Any]) -> Any:
+    for mod in reversed(modifiers):
+        node = _ORDER_MODIFIER_WRAPPERS[mod](node)
+    return node
 
 
 def _resolve_window_col(
@@ -165,26 +195,34 @@ def _resolve_window_col(
     *,
     expand_model: bool = False,
 ) -> list[Any]:
+    key, modifiers = _unwrap_order_modifiers(key)
     if isinstance(key, Column) and key.name and signals_schema is not None:
         key = key.name
     if not isinstance(key, str):
-        if signals_schema is not None and isinstance(key, ColumnElement):
-            return [signals_schema.enrich_expr_types(key)]
-        return [key]
+        resolved_expr: Any = (
+            signals_schema.enrich_expr_types(key)
+            if signals_schema is not None and isinstance(key, ColumnElement)
+            else key
+        )
+        return [_attach_order_modifiers(resolved_expr, modifiers)]
     if signals_schema is None:
-        return [ColumnMeta.to_db_name(key)]
+        db_name = ColumnMeta.to_db_name(key)
+        node = Column(db_name) if modifiers else db_name
+        return [_attach_order_modifiers(node, modifiers)]
     if (err := signals_schema.multiarm_root_error(key)) is not None:
         raise err
     db_col = signals_schema.to_db_col(key)
     col_type = signals_schema.get_column_type(db_col, with_subtree=True)
     if ModelStore.is_pydantic(col_type):
-        if expand_model:
+        if expand_model and not modifiers:
             return list(signals_schema.db_signals(name=key))
         user_col = db_col.replace(DEFAULT_DELIMITER, ".")
         raise DataChainParamsError(
             f"Window specification cannot order by complex object "
             f"column '{user_col}'; use a scalar leaf field instead."
         )
+    if modifiers:
+        return [_attach_order_modifiers(Column(db_col), modifiers)]
     return [db_col]
 
 
@@ -203,16 +241,18 @@ def _resolve_window_cols(
 
 
 def _window_order_col(col: Any, default_desc: bool) -> Any:
-    direction_mod = None
-    nulls_mod = None
-    node = col
-    while isinstance(node, UnaryExpression) and node.modifier in _ORDER_MODIFIERS:
-        if node.modifier in (operators.asc_op, operators.desc_op):
-            if direction_mod is None:
-                direction_mod = node.modifier
-        elif nulls_mod is None:
-            nulls_mod = node.modifier
-        node = node.element
+    node, modifiers = _unwrap_order_modifiers(col)
+    direction_mod = next(
+        (m for m in modifiers if m in (operators.asc_op, operators.desc_op)), None
+    )
+    nulls_mod = next(
+        (
+            m
+            for m in modifiers
+            if m in (operators.nulls_first_op, operators.nulls_last_op)
+        ),
+        None,
+    )
 
     if direction_mod is None:
         ordering: ColumnElement[Any] = desc(node) if default_desc else asc(node)
@@ -231,9 +271,7 @@ def _validate_range_order_by(
 ) -> None:
     if signals_schema is None or not order_by_raw:
         return
-    key = order_by_raw[0]
-    while isinstance(key, UnaryExpression) and key.modifier in _ORDER_MODIFIERS:
-        key = key.element
+    key, _ = _unwrap_order_modifiers(order_by_raw[0])
     if isinstance(key, str):
         order_type = signals_schema.get_column_type(key)
     elif isinstance(key, Column):

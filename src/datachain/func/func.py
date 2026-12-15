@@ -93,6 +93,7 @@ class Func(Function):  # noqa: PLW1641
     args: Sequence[Any]
     _uses_window_frame: bool = True
     _nullable: bool | None = None
+    is_agg: bool = False
 
     def __init__(
         self,
@@ -110,6 +111,7 @@ class Func(Function):  # noqa: PLW1641
         label: str | None = None,
         supports_window: bool = False,
         nullable: bool | None = None,
+        is_agg: bool | None = None,
     ) -> None:
         self.name = name
         self.inner = inner
@@ -126,6 +128,8 @@ class Func(Function):  # noqa: PLW1641
         self.supports_window = supports_window
         if nullable is not None:
             self._nullable = nullable
+        if is_agg is not None:
+            self.is_agg = is_agg
 
     def __str__(self) -> str:
         return self.name + "()"

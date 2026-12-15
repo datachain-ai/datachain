@@ -21,7 +21,7 @@ from sqlalchemy.sql.functions import (
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain import json
-from datachain.sql.types import JSON, Array, Float, Int64, String
+from datachain.sql.types import JSON, Array, Binary, Float, Int64, String
 from datachain.sql.utils import compiler_not_implemented
 
 
@@ -208,26 +208,64 @@ def compile_stddev_clickhouse(element, compiler, **kwargs) -> str:
     )
 
 
+def _has_array_item_type(sql_type: Any, target: type) -> bool:
+    while isinstance(sql_type, Array):
+        sql_type = sql_type.item_type
+    return isinstance(sql_type, target)
+
+
+def _ch_json_array_type(sql_type: Any) -> Any:
+    if isinstance(sql_type, Array):
+        return Array(_ch_json_array_type(sql_type.item_type))
+    if isinstance(sql_type, JSON):
+        return String()
+    return sql_type
+
+
+def _serialize_ch_json(value: Any, sql_type: Any) -> Any:
+    if isinstance(sql_type, Array) and isinstance(value, list):
+        return [_serialize_ch_json(v, sql_type.item_type) for v in value]
+    if value is None:
+        return None
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _render_ch_binary_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, (bytes, bytearray)):
+        return f"unhex('{bytes(value).hex()}')"
+    if isinstance(value, list):
+        return f"[{', '.join(_render_ch_binary_literal(v) for v in value)}]"
+    raise CompileError(f"Unsupported binary array literal element: {value!r}")
+
+
+def _rewrite_ch_bindparam(el: Any) -> ColumnElement[Any] | None:
+    if not isinstance(el, BindParameter) or not el.unique or el.value is None:
+        return None
+    if isinstance(el.value, (bytes, bytearray)):
+        return literal_column(f"unhex('{bytes(el.value).hex()}')", type_=el.type)
+    if isinstance(el.type, JSON) or isinstance(el.value, dict):
+        return sa.literal(json.dumps(el.value, ensure_ascii=False), type_=String())
+    if isinstance(el.value, list) and isinstance(el.type, Array):
+        if _has_array_item_type(el.type, JSON):
+            return sa.literal(
+                _serialize_ch_json(el.value, el.type),
+                type_=_ch_json_array_type(el.type),
+            )
+        if _has_array_item_type(el.type, Binary):
+            return literal_column(_render_ch_binary_literal(el.value), type_=el.type)
+    return None
+
+
 def _rewrite_ch_params(expr: ColumnElement[Any]) -> ColumnElement[Any]:
     # clickhouse_driver's escape_param does not escape bytes parameters, and
     # JSON/dict columns are stored as JSON strings in ClickHouse.
-    if not any(
-        isinstance(el, BindParameter) and isinstance(el.value, (bytes, bytearray, dict))
-        for el in iterate(expr)
-    ):
+    if not any(_rewrite_ch_bindparam(el) is not None for el in iterate(expr)):
         return expr
-
-    def replace(element: Any, **kw: Any) -> Any:
-        if isinstance(element, BindParameter):
-            if isinstance(element.value, (bytes, bytearray)):
-                return literal_column(
-                    f"unhex('{bytes(element.value).hex()}')", type_=element.type
-                )
-            if isinstance(element.value, dict):
-                return sa.literal(json.dumps(element.value), type_=String())
-        return None
-
-    return replacement_traverse(expr, {}, replace)
+    return replacement_traverse(
+        expr, {}, lambda element, **kw: _rewrite_ch_bindparam(element)
+    )
 
 
 def _ch_cast_nullable(expr: ColumnElement[Any], target_type: Any) -> ColumnElement[Any]:
@@ -254,6 +292,7 @@ def compile_lag_lead_clickhouse(element, compiler, **kwargs) -> str:
         offset = clauses[1]
         if (
             isinstance(offset, BindParameter)
+            and offset.unique
             and isinstance(offset.value, int)
             and not isinstance(offset.value, bool)
         ):

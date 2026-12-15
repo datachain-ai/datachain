@@ -2,6 +2,7 @@ import math
 from datetime import UTC, datetime
 
 import pytest
+import sqlalchemy as sa
 
 import datachain as dc
 from datachain import func
@@ -346,17 +347,76 @@ def test_aggregate_arg_max_and_count_distinct_disallow_complex_object(test_sessi
     class Rec(dc.DataModel):
         i: int
 
-    ds = dc.read_values(id=(1, 2), rec=(Rec(i=1), Rec(i=2)), session=test_session)
+    ds = dc.read_values(
+        id=(1, 2),
+        rec=(Rec(i=1), Rec(i=2)),
+        opt_rec=(Rec(i=1), None),
+        tags=([10], [2]),
+        mixed=([1, "a"], [2, "b"]),
+        meta=({"a": 1}, {"a": 2}),
+        output={
+            "id": int,
+            "rec": Rec,
+            "opt_rec": Rec | None,
+            "tags": list[int],
+            "mixed": list[int | str],
+            "meta": dict,
+        },
+        session=test_session,
+    )
     for agg in (
         func.arg_max("rec", "id"),
         func.arg_min("id", "rec"),
         func.arg_max("id", "id", tie_break="rec"),
+        func.arg_min("id", "opt_rec"),
+        func.arg_max("id", "id", tie_break="opt_rec"),
         func.count_distinct("rec"),
     ):
-        with pytest.raises(
-            DataChainParamsError, match="doesn't support complex object"
-        ):
+        with pytest.raises(DataChainParamsError):
             ds.group_by(res=agg, partition_by="id")
+
+    for bad_col in (
+        "tags",
+        dc.C("tags"),
+        "mixed",
+        "meta",
+        dc.C("meta"),
+        func.collect("id"),
+    ):
+        for agg in (
+            func.arg_max("id", bad_col),
+            func.arg_min("id", bad_col),
+            func.arg_max("id", "id", tie_break=bad_col),
+            func.arg_min("id", "id", tie_break=bad_col),
+        ):
+            with pytest.raises(DataChainParamsError, match="scalar"):
+                ds.group_by(res=agg, partition_by="id")
+
+    for bad_expr in (
+        dc.C("id").asc(),
+        dc.C("id").desc(),
+        dc.C("id").nulls_first(),
+        dc.C("id").nulls_last(),
+        sa.desc(dc.C("id")),
+    ):
+        for fn in (
+            lambda e=bad_expr: func.arg_max("id", e),
+            lambda e=bad_expr: func.arg_min("id", e),
+            lambda e=bad_expr: func.arg_max("id", "id", tie_break=e),
+            lambda e=bad_expr: func.arg_min("id", "id", tie_break=e),
+        ):
+            with pytest.raises(DataChainParamsError, match="ordering modifiers"):
+                ds.group_by(res=fn(), partition_by="id")
+
+    subq = (
+        sa.select(sa.literal(1))
+        .order_by(sa.literal(1).desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    assert ds.group_by(res=func.arg_max("id", subq + dc.C("id"))).to_records() == [
+        {"res": 2}
+    ]
 
 
 def test_aggregate_count_distinct(test_session):
@@ -438,15 +498,44 @@ def test_aggregate_stddev_and_welford_stability(test_session):
 # SQLite rescales values >1e150; ClickHouse stddevSampStable overflows (x - mean)^2.
 @skip_if_not_sqlite
 def test_aggregate_stddev_extreme_magnitudes_sqlite(test_session):
-    ds = dc.read_values(
-        grp=["huge", "huge"], val=[1e308, -1e308], session=test_session
-    ).group_by(
+    pairs = [
+        ("huge", 1e308),
+        ("huge", -1e308),
+        ("cross_big", 0.0),
+        ("cross_big", 1e150),
+        ("cross_big", -1e150),
+        ("cross_big", 1e151),
+        ("cross_small", 0.0),
+        ("cross_small", 9.9e-151),
+        ("cross_small", -9.9e-151),
+        ("cross_small", 9.9e-151),
+        ("cross_small", -9.9e-151),
+        ("cross_small", 1e-150),
+    ]
+    grp, val = (list(x) for x in zip(*pairs, strict=True))
+    ds = dc.read_values(grp=grp, val=val, session=test_session).group_by(
         samp=func.stddev("val"), pop=func.stddev("val", pop=True), partition_by="grp"
     )
-    assert ds.to_records() == [
-        {
-            "grp": "huge",
-            "samp": pytest.approx(math.sqrt(2.0) * 1e308),
-            "pop": pytest.approx(1e308),
-        }
-    ]
+    rows = {r["grp"]: (r["samp"], r["pop"]) for r in ds.to_records()}
+    assert rows["huge"] == (
+        pytest.approx(math.sqrt(2.0) * 1e308),
+        pytest.approx(1e308),
+    )
+    big_mean = 1e151 / 4.0
+    big_var_sum = (
+        big_mean**2
+        + (1e150 - big_mean) ** 2
+        + (-1e150 - big_mean) ** 2
+        + (1e151 - big_mean) ** 2
+    )
+    assert rows["cross_big"] == (
+        pytest.approx(math.sqrt(big_var_sum / 3.0)),
+        pytest.approx(math.sqrt(big_var_sum / 4.0)),
+    )
+    small_vals = [0.0, 0.99, -0.99, 0.99, -0.99, 1.0]
+    small_mean = sum(small_vals) / len(small_vals)
+    small_var_sum = sum((x - small_mean) ** 2 for x in small_vals)
+    assert rows["cross_small"] == (
+        pytest.approx(math.sqrt(small_var_sum / 5.0) * 1e-150, rel=1e-4, abs=0),
+        pytest.approx(math.sqrt(small_var_sum / 6.0) * 1e-150, rel=1e-4, abs=0),
+    )

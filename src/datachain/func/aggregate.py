@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from datetime import UTC, datetime
 from types import UnionType
-from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin
 
 from sqlalchemy import Float as sa_Float
 from sqlalchemy import Integer
@@ -9,11 +9,23 @@ from sqlalchemy import cast as sa_cast
 from sqlalchemy import distinct as sa_distinct
 from sqlalchemy import func as sa_func
 from sqlalchemy import literal as sa_literal
-from sqlalchemy.sql.elements import BindParameter, ColumnElement, Null
+from sqlalchemy.sql.elements import (
+    BindParameter,
+    ColumnElement,
+    Null,
+    UnaryExpression,
+)
+from sqlalchemy.sql.selectable import ScalarSelect, SelectBase, Subquery
 from sqlalchemy.sql.sqltypes import NullType as sa_NullType
 from sqlalchemy.sql.visitors import iterate
 
-from datachain.lib.data_model import NULLABLE_SCALARS, unwrap_optional
+from datachain.lib.data_model import (
+    NULLABLE_SCALARS,
+    is_mapping_annotation,
+    is_sequence_annotation,
+    unwrap_optional,
+)
+from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import aggregate
@@ -27,6 +39,7 @@ from .func import (
     _source_is_nullable,
     infer_col_type,
 )
+from .window import _ORDER_MODIFIERS
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
@@ -42,6 +55,7 @@ class _CountFunc(Func):
     """``count`` of a tagged union counts present rows (``_type_tag`` not NULL)."""
 
     _nullable = False
+    is_agg = True
 
     def get_column(
         self,
@@ -140,7 +154,7 @@ def sum(col: AggColT) -> Func:
         - The result column type is inferred from the input expression.
         - Rows where the value is `None` are skipped.
     """
-    return Func("sum", inner=sa_func.sum, cols=[col], supports_window=True)
+    return Func("sum", inner=sa_func.sum, cols=[col], supports_window=True, is_agg=True)
 
 
 def avg(col: AggColT) -> Func:
@@ -175,7 +189,12 @@ def avg(col: AggColT) -> Func:
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
     return Func(
-        "avg", inner=aggregate.avg, cols=[col], result_type=float, supports_window=True
+        "avg",
+        inner=aggregate.avg,
+        cols=[col],
+        result_type=float,
+        supports_window=True,
+        is_agg=True,
     )
 
 
@@ -208,7 +227,7 @@ def min(col: AggColT) -> Func:
         - The result column will have the same type as the input expression.
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func("min", inner=sa_func.min, cols=[col], supports_window=True)
+    return Func("min", inner=sa_func.min, cols=[col], supports_window=True, is_agg=True)
 
 
 def max(col: AggColT) -> Func:
@@ -240,7 +259,7 @@ def max(col: AggColT) -> Func:
         - The result column will have the same type as the input expression.
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func("max", inner=sa_func.max, cols=[col], supports_window=True)
+    return Func("max", inner=sa_func.max, cols=[col], supports_window=True, is_agg=True)
 
 
 def any_value(col: AggColT) -> Func:
@@ -276,7 +295,7 @@ def any_value(col: AggColT) -> Func:
           meaning it may return different values for different executions.
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func("any_value", inner=aggregate.any_value, cols=[col])
+    return Func("any_value", inner=aggregate.any_value, cols=[col], is_agg=True)
 
 
 def collect(col: AggColT) -> Func:
@@ -310,7 +329,9 @@ def collect(col: AggColT) -> Func:
         - The result column will have an array type derived from the input
           expression type.
     """
-    return Func("collect", inner=aggregate.collect, cols=[col], is_array=True)
+    return Func(
+        "collect", inner=aggregate.collect, cols=[col], is_array=True, is_agg=True
+    )
 
 
 def concat(col: AggColT, separator="") -> Func:
@@ -350,7 +371,7 @@ def concat(col: AggColT, separator="") -> Func:
     def inner(arg):
         return aggregate.group_concat(arg, separator)
 
-    return Func("concat", inner=inner, cols=[col], result_type=str)
+    return Func("concat", inner=inner, cols=[col], result_type=str, is_agg=True)
 
 
 def xor_agg(col: str | Column | ColT) -> Func:
@@ -377,13 +398,16 @@ def xor_agg(col: str | Column | ColT) -> Func:
     Notes:
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func("xor_agg", inner=aggregate.xor_agg, cols=[col], result_type=int)
+    return Func(
+        "xor_agg", inner=aggregate.xor_agg, cols=[col], result_type=int, is_agg=True
+    )
 
 
 class _AggFunc(Func):
     """Aggregate ``Func`` with first-column typing and explicit nullability."""
 
     _nullable = True
+    is_agg = True
 
     def _result_type_from_db_cols(
         self, signals_schema: "SignalSchema"
@@ -391,6 +415,75 @@ class _AggFunc(Func):
         return (
             infer_col_type(signals_schema, self._db_cols[0]) if self._db_cols else None
         )
+
+
+def _has_order_modifier(expr: Any) -> bool:
+    if isinstance(expr, (SelectBase, ScalarSelect, Subquery)):
+        return False
+    if isinstance(expr, UnaryExpression) and expr.modifier in _ORDER_MODIFIERS:
+        return True
+    if isinstance(expr, Func):
+        return any(
+            _has_order_modifier(item)
+            for item in (*expr.cols, *expr.args, *expr.kwargs.values())
+        )
+    if isinstance(expr, (tuple, list)):
+        return any(_has_order_modifier(item) for item in expr)
+    return isinstance(expr, ColumnElement) and any(
+        _has_order_modifier(child) for child in expr.get_children()
+    )
+
+
+def _is_non_scalar_type(typ: Any) -> bool:
+    inner, _ = unwrap_optional(typ)
+    if get_origin(inner) is Annotated:
+        inner, _ = unwrap_optional(get_args(inner)[0])
+    if (
+        inner in (list, dict)
+        or is_sequence_annotation(inner)
+        or is_mapping_annotation(inner)
+        or ModelStore.is_pydantic(inner)
+    ):
+        return True
+    if get_origin(inner) in (Union, UnionType):
+        return any(
+            _is_non_scalar_type(arm) for arm in get_args(inner) if arm is not type(None)
+        )
+    return False
+
+
+class _ArgExtremumFunc(_AggFunc):
+    """``arg_max``/``arg_min`` validating scalar ordering and tie-break columns."""
+
+    def __init__(
+        self,
+        name: str,
+        inner: Callable,
+        cols: list[AggColT],
+    ) -> None:
+        for role, col in zip(("order", "tie_break"), cols[1:], strict=False):
+            if _has_order_modifier(col):
+                raise DataChainParamsError(
+                    f"{name}() '{role}' cannot use ordering modifiers "
+                    "(.asc()/.desc()/nulls_first()/nulls_last())"
+                )
+        super().__init__(name, inner=inner, cols=cols)
+
+    def _validate_sql_func_columns(
+        self,
+        signals_schema: "SignalSchema | None",
+    ) -> None:
+        super()._validate_sql_func_columns(signals_schema)
+        if not signals_schema:
+            return
+        for role, arg in zip(("order", "tie_break"), self._db_cols[1:], strict=False):
+            col_type = infer_col_type(signals_schema, arg)
+            if _is_non_scalar_type(col_type):
+                type_name = getattr(col_type, "__name__", str(col_type))
+                raise DataChainParamsError(
+                    f"{self.name}() '{role}' requires a scalar column or "
+                    f"expression, got {type_name}"
+                )
 
 
 def arg_max(
@@ -413,7 +506,7 @@ def arg_max(
         ```
     """
     cols = [val, order] if tie_break is None else [val, order, tie_break]
-    return _AggFunc("arg_max", inner=aggregate.arg_max, cols=cols)
+    return _ArgExtremumFunc("arg_max", inner=aggregate.arg_max, cols=cols)
 
 
 def arg_min(
@@ -436,7 +529,7 @@ def arg_min(
         ```
     """
     cols = [val, order] if tie_break is None else [val, order, tie_break]
-    return _AggFunc("arg_min", inner=aggregate.arg_min, cols=cols)
+    return _ArgExtremumFunc("arg_min", inner=aggregate.arg_min, cols=cols)
 
 
 def count_distinct(col: AggColT) -> Func:
@@ -668,6 +761,21 @@ def _expr_contains_null(expr: ColumnElement[Any]) -> bool:
     )
 
 
+def _contains_unwindowed_aggregate(obj: Any) -> bool:
+    if isinstance(obj, Func):
+        if obj.window is not None:
+            return False
+        return obj.is_agg or any(
+            _contains_unwindowed_aggregate(item)
+            for item in (*obj.cols, *obj.args, *obj.kwargs.values())
+        )
+    if isinstance(obj, (tuple, list)):
+        return any(_contains_unwindowed_aggregate(item) for item in obj)
+    if isinstance(obj, dict):
+        return any(_contains_unwindowed_aggregate(item) for item in obj.values())
+    return False
+
+
 class _LagLeadFunc(Func):
     """Window ``lag``/``lead`` function with nullability and default validation.
 
@@ -695,6 +803,13 @@ class _LagLeadFunc(Func):
             raise DataChainParamsError(
                 f"{name}() offset must be a non-negative integer within 64-bit range, "
                 f"got {offset!r}"
+            )
+        if _contains_unwindowed_aggregate(col) or (
+            default is not None and _contains_unwindowed_aggregate(default)
+        ):
+            raise DataChainParamsError(
+                f"{name}() cannot contain unwindowed aggregate functions; "
+                "compute the aggregate in a separate step first."
             )
         args: list[Any] = [offset] if default is None else [offset, default]
         super().__init__(
@@ -782,7 +897,7 @@ class _LagLeadFunc(Func):
         sql_type: Any,
     ) -> Any:
         sql_args: list[Any] = [args[0]]
-        if len(args) > 1:
+        if len(args) > 1 and self._offset != 0:
             sql_args.append(_lag_lead_default_expr(args[1], sql_type=sql_type))
         return self.inner(cols[0], *sql_args, type_=sql_type)
 

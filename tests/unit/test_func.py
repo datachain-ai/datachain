@@ -1281,6 +1281,7 @@ def test_func_positional_init_compatibility():
     assert fn.window is w
     assert fn.col_label == "rn"
     assert fn.supports_window is False
+    assert fn.is_agg is False
 
 
 def test_has_window_recurses_nested_operands():
