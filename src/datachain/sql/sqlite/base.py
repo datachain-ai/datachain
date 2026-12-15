@@ -28,6 +28,10 @@ from datachain.sql.functions import (
 )
 from datachain.sql.functions import path as sql_path
 from datachain.sql.selectable import Values, base_values_compiler
+from datachain.sql.sqlite.aggregate import (
+    register_sqlite_aggregates_and_json,
+    register_sqlite_compilers,
+)
 from datachain.sql.sqlite.types import (
     SQLiteTypeConverter,
     register_type_converters,
@@ -113,6 +117,7 @@ def setup():
     compiles(numeric.bit_hamming_distance, "sqlite")(compile_bit_hamming_distance)
     compiles(string.string_hash, "sqlite")(compile_string_hash)
     compiles(aggregate.xor_agg, "sqlite")(compile_xor_agg)
+    register_sqlite_compilers()
 
     with closing(sqlite3.connect(":memory:")) as _usearch_conn:
         usearch_available = load_usearch_extension(_usearch_conn)
@@ -429,6 +434,9 @@ def register_user_defined_sql_functions() -> None:
         conn.create_aggregate("xor_agg", 1, SqliteXorAggregate)
 
     _registered_function_creators["hash_functions"] = create_hash_functions
+    _registered_function_creators["aggregate_and_json_functions"] = (
+        register_sqlite_aggregates_and_json
+    )
 
     def create_array_functions(conn):
         _create_function(

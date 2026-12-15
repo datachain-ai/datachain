@@ -42,6 +42,7 @@ from datachain.func import literal
 from datachain.func.array import cosine_distance, euclidean_distance
 from datachain.func.base import Function
 from datachain.func.func import Func
+from datachain.func.window import contains_window, validate_window_placement
 from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
@@ -1872,7 +1873,9 @@ class DataChain:
         with aggregated values.
 
         The supported functions:
-           count(), sum(), avg(), min(), max(), any_value(), collect(), concat()
+           count(), count_distinct(), sum(), avg(), min(), max(),
+           arg_max(), arg_min(), stddev(), any_value(), collect(), concat(),
+           xor_agg()
 
         Example:
             ```py
@@ -1904,6 +1907,10 @@ class DataChain:
             partition_by = []
         elif isinstance(partition_by, (str, Func, ColumnExpr)):
             partition_by = [partition_by]
+        else:
+            partition_by = list(partition_by)
+
+        validate_window_placement("group_by", *partition_by, *kwargs.values())
 
         partition_by_columns: list[Column] = []
         seen_partition_cols: set[str] = set()
@@ -2140,10 +2147,23 @@ class DataChain:
                 if not unchanged:
                     raise delta_key_changed_error(name, method)
 
+    def _check_delta_window_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
+        if (
+            self.delta
+            and not self.delta_unsafe
+            and any(contains_window(expr) for expr in kwargs.values())
+        ):
+            raise NotImplementedError(
+                f"Cannot use window functions in {method} with delta datasets - may"
+                " cause inconsistency. Compute after save(), or set delta_unsafe=True"
+                " on every participating delta source to allow this operation."
+            )
+
     def _mutate(self, method: str, **kwargs) -> "Self":
         from sqlalchemy.sql.sqltypes import NullType
 
         self._check_delta_key_mutation(method, kwargs)
+        self._check_delta_window_mutation(method, kwargs)
 
         primitives = (bool, str, int, float)
 
@@ -3825,6 +3845,7 @@ class DataChain:
             | `regexp(pattern)` | regular expression     | yes (use `(?i)`) |
             | `in_(values)`     | exact values           | yes              |
         """
+        validate_window_placement("filter", *args)
         return self._evolve(query=self._query.filter(*args))
 
     def limit(self, n: int) -> "Self":

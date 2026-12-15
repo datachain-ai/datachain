@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
-from sqlalchemy import Integer, asc, desc, nulls_last
+from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql import func as sa_func
 from sqlalchemy.sql.elements import ColumnElement
@@ -20,14 +20,13 @@ from datachain.sql.functions.conversion import datetime_to_string
 from datachain.sql.types import SQLType
 
 from .base import Function
+from .window import Window, contains_window
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
 
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
-
-    from .window import Window
 
 
 ColT = Union[str, tuple, Column, ColumnExpr, "Func"]
@@ -92,6 +91,9 @@ class Func(Function):  # noqa: PLW1641
 
     cols: Sequence[ColT]
     args: Sequence[Any]
+    _uses_window_frame: bool = True
+    _nullable: bool | None = None
+    is_agg: bool = False
 
     def __init__(
         self,
@@ -107,6 +109,9 @@ class Func(Function):  # noqa: PLW1641
         is_window: bool = False,
         window: "Window | None" = None,
         label: str | None = None,
+        supports_window: bool = False,
+        nullable: bool | None = None,
+        is_agg: bool | None = None,
     ) -> None:
         self.name = name
         self.inner = inner
@@ -120,27 +125,38 @@ class Func(Function):  # noqa: PLW1641
         self.is_window = is_window
         self.window = window
         self.col_label = label
+        self.supports_window = supports_window
+        if nullable is not None:
+            self._nullable = nullable
+        if is_agg is not None:
+            self.is_agg = is_agg
 
     def __str__(self) -> str:
         return self.name + "()"
 
     def over(self, window: "Window") -> "Func":
-        if not self.is_window:
+        if not (self.is_window or self.supports_window):
             raise DataChainParamsError(f"{self} doesn't support window (over())")
+        if not isinstance(window, Window):
+            raise DataChainParamsError(
+                f"over() requires a Window specification, got {type(window).__name__}"
+            )
+        if self.has_window():
+            raise DataChainParamsError(
+                f"Window function {self} cannot be nested inside another window"
+            )
 
-        return Func(
-            "over",
-            self.inner,
-            self.cols,
-            self.args,
-            self.kwargs,
-            self.result_type,
-            self.type_from_args,
-            self.is_array,
-            self.from_array,
-            self.is_window,
-            window,
-            self.col_label,
+        new = copy.copy(self)
+        new.window = window
+        return new
+
+    def has_window(self) -> bool:
+        """Whether this expression or any nested operand uses a window clause."""
+        if self.window is not None:
+            return True
+        return any(
+            contains_window(item)
+            for item in (*self.cols, *self.args, *self.kwargs.values())
         )
 
     @property
@@ -429,14 +445,32 @@ class Func(Function):  # noqa: PLW1641
         col_type: "DataType | None" = None,
     ) -> bool:
         """Whether this func's result column may hold NULL: a result type in
-        NULLABLE_SCALARS over a nullable source."""
-        if signals_schema is None:
+        NULLABLE_SCALARS over a nullable source (or a window frame that can be
+        empty for boundary rows), unless overridden by ``_nullable``."""
+        if self._nullable is False or (
+            self._nullable is None and signals_schema is None
+        ):
             return False
         if col_type is None:
-            col_type = self.get_result_type(signals_schema)
+            if self._nullable is True and self.result_type is not None:
+                col_type = self.result_type
+            elif signals_schema is not None:
+                col_type = self.get_result_type(signals_schema)
+            else:
+                return False
         inner, _ = unwrap_optional(col_type)
-        return inner in NULLABLE_SCALARS and any(
-            _source_is_nullable(c, signals_schema) for c in self._db_cols
+        if inner not in NULLABLE_SCALARS:
+            return False
+        if self._nullable is True:
+            return True
+        return bool(
+            (
+                self.window is not None
+                and self._uses_window_frame
+                and self._db_cols
+                and self.window.can_frame_be_empty()
+            )
+            or any(_source_is_nullable(c, signals_schema) for c in self._db_cols)
         )
 
     def get_result_type(
@@ -538,13 +572,6 @@ class Func(Function):  # noqa: PLW1641
 
         return col
 
-    def _window_col(self, key, signals_schema):
-        if not isinstance(key, str):
-            return key
-        if signals_schema is None:
-            return ColumnMeta.to_db_name(key)
-        return signals_schema.to_db_col(key)
-
     def _finalize_column(
         self,
         func_col: Any,
@@ -554,20 +581,15 @@ class Func(Function):  # noqa: PLW1641
     ) -> Any:
         result: Any = func_col
 
-        if self.is_window:
+        if self.is_window or self.window is not None:
             if not self.window:
                 raise DataChainParamsError(
                     f"Window function {self} requires over() clause with a window spec",
                 )
-            order_by = self._window_col(self.window.order_by, signals_schema)
-            ordering: ColumnElement[Any] = (
-                desc(order_by) if self.window.desc else asc(order_by)
-            )
-            # NULLS LAST so window ordering matches across backends (SQLite
-            # orders NULLs first by default, ClickHouse last).
             result = result.over(
-                partition_by=self._window_col(self.window.partition_by, signals_schema),
-                order_by=nulls_last(ordering),
+                **self.window.to_over_kwargs(
+                    signals_schema, use_frame=self._uses_window_frame
+                )
             )
 
         result.type = sql_type() if inspect.isclass(sql_type) else sql_type
@@ -576,6 +598,16 @@ class Func(Function):  # noqa: PLW1641
             result = result.label(col_name)
 
         return result
+
+    def _build_func_col(
+        self,
+        cols: list[Any],
+        args: list[Any],
+        kwargs: dict[str, Any],
+        col_type: "DataType",
+        sql_type: Any,
+    ) -> Any:
+        return self.inner(*cols, *args, **kwargs)
 
     def get_column(
         self,
@@ -590,6 +622,8 @@ class Func(Function):  # noqa: PLW1641
 
         if self.is_nullable_result(signals_schema, col_type):
             sql_type = SQLType.as_nullable(sql_type)
+        elif inspect.isclass(sql_type):
+            sql_type = sql_type()
 
         cols = [
             self._resolve_col(col, sql_type, signals_schema, table)
@@ -607,12 +641,14 @@ class Func(Function):  # noqa: PLW1641
             for k, v in self.kwargs.items()
         }
         args = [
-            signals_schema.enrich_expr_types(a)
+            a.get_column(signals_schema, table=table)
+            if isinstance(a, Func)
+            else signals_schema.enrich_expr_types(a)
             if signals_schema is not None and isinstance(a, ColumnElement)
             else a
             for a in self.args
         ]
-        func_col = self.inner(*cols, *args, **kwargs)
+        func_col = self._build_func_col(cols, args, kwargs, col_type, sql_type)
         return self._finalize_column(func_col, sql_type, label, signals_schema)
 
 
