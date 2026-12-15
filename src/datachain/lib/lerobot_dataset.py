@@ -26,7 +26,7 @@ except ImportError as exc:
     ) from exc
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Sequence
 
     from datachain.lib.dc.datachain import DataChain
     from datachain.lib.file import File, VideoFragment
@@ -151,10 +151,11 @@ def _columns(table: pa.Table, features: Features) -> dict[str, np.ndarray]:
             raise ValueError(
                 f"Unexpected shape {shape} for feature {key!r}, expected {declared}"
             )
-        if not is_image and (
-            declared == [1] or (shape == [1] and key in _OPTIONAL_META_COLS)
-        ):
-            shape = []
+        if not is_image:
+            if key in _OPTIONAL_META_COLS and shape == [1]:
+                shape = []
+            elif key not in _OPTIONAL_META_COLS and not shape and declared == [1]:
+                shape = [1]
         columns[key] = values.reshape(len(table), *shape)
     return columns
 
@@ -173,22 +174,35 @@ def _compatible(first: "LeRobotSource", source: "LeRobotSource") -> None:
             raise ValueError(f"Incompatible features in {source.uri!r}")
 
 
+def _video_fields_map(source: "LeRobotSource") -> dict[str, str]:
+    raw = source.video_fields_json
+    if not raw:
+        return {}
+    mapping = json.loads(raw)
+    return mapping if isinstance(mapping, dict) else {}
+
+
+def _has_video_field(videos: Any, field_name: str) -> bool:
+    model = videos if isinstance(videos, type) else type(videos)
+    if hasattr(model, "model_fields"):
+        return field_name in model.model_fields
+    return hasattr(videos, field_name)
+
+
 def _resolve_video_fields(
     videos: Any, source: "LeRobotSource", keys: list[str]
 ) -> dict[str, str]:
-    if not keys:
-        return {}
-    if videos is None:
-        raise ValueError(f"Missing videos column for cameras {keys}")
     model = videos if isinstance(videos, type) else type(videos)
     if hasattr(model, "_model_fields_by_aliases"):
         aliases = model._model_fields_by_aliases()
         if missing_cams := [k for k in keys if k not in aliases]:
             raise ValueError(f"Missing camera columns in videos: {missing_cams}")
         return {k: aliases[k][0] for k in keys}
-    video_fields = getattr(source, "video_fields", None) or {}
+    video_fields = _video_fields_map(source)
     if missing_cams := [
-        k for k in keys if k not in video_fields or not hasattr(videos, video_fields[k])
+        k
+        for k in keys
+        if k not in video_fields or not _has_video_field(videos, video_fields[k])
     ]:
         raise ValueError(f"Missing camera field mapping for videos: {missing_cams}")
     return {k: video_fields[k] for k in keys}
@@ -199,7 +213,7 @@ def _schema_videos_type(chain: "DataChain") -> Any:
     if get_origin(schema_videos) in (Union, UnionType):
         non_none = [t for t in get_args(schema_videos) if t is not type(None)]
         return non_none[0] if len(non_none) == 1 else None
-    return schema_videos
+    return None if schema_videos is type(None) else schema_videos
 
 
 def _check_source_snapshot(
@@ -246,24 +260,36 @@ def _resolve_row_fields(
     schema_videos: Any,
     source: "LeRobotSource",
     keys: list[str],
-    fields_cache: dict[tuple[str, type[Any]], dict[str, str]],
+    fields_cache: dict[tuple[str, str, type[Any]], dict[str, str]],
 ) -> dict[str, str]:
-    video_target = (
-        videos
-        if videos is not None
-        else (
-            schema_videos
-            if hasattr(schema_videos, "_model_fields_by_aliases")
-            else None
-        )
-    )
+    video_target = videos if videos is not None else schema_videos
     model = video_target if isinstance(video_target, type) else type(video_target)
-    if hasattr(model, "_model_fields_by_aliases"):
-        cache_key = (source.features_json, model)
+    if hasattr(model, "model_fields"):
+        cache_key = (source.features_json, source.video_fields_json, model)
         if cache_key not in fields_cache:
             fields_cache[cache_key] = _resolve_video_fields(video_target, source, keys)
         return fields_cache[cache_key]
     return _resolve_video_fields(video_target, source, keys)
+
+
+def _row_cameras(
+    videos: Any,
+    schema_videos: Any,
+    has_videos: bool,
+    source: "LeRobotSource",
+    keys: list[str],
+    uid: str,
+    missing: Literal["raise", "skip"],
+    fields_cache: dict[tuple[str, str, type[Any]], dict[str, str]],
+) -> dict[str, "VideoFragment"] | None:
+    if not keys:
+        return {}
+    if not has_videos:
+        raise ValueError(f"Missing videos column for cameras {keys}")
+    if videos is None and schema_videos is None:
+        return _extract_cameras(None, dict.fromkeys(keys, ""), uid, missing)
+    fields = _resolve_row_fields(videos, schema_videos, source, keys, fields_cache)
+    return _extract_cameras(videos, fields, uid, missing)
 
 
 def _read_episodes(
@@ -272,30 +298,42 @@ def _read_episodes(
 ) -> tuple[list[_Episode], dict[str, "LeRobotSource"], float, Features]:
     if missing not in ("raise", "skip"):
         raise ValueError(f"Invalid missing policy: {missing!r}")
-    cols = ("uid", "episode_index", "task", "frames", "videos")
+    has_videos = "videos" in chain.schema
+    cols = (
+        ("uid", "episode_index", "task", "frames", "videos")
+        if has_videos
+        else ("uid", "episode_index", "task", "frames")
+    )
     if missing_cols := {*cols, "source"} - chain.schema.keys():
         raise ValueError(
             f"to_pytorch_lerobot requires LeRobot episode columns: "
             f"{sorted(missing_cols)}"
         )
 
-    schema_videos = _schema_videos_type(chain)
+    schema_videos = _schema_videos_type(chain) if has_videos else None
     sources: dict[str, LeRobotSource] = {}
     episodes: list[_Episode] = []
     skipped: Counter[str] = Counter()
     first: LeRobotSource | None = None
     first_features: Features = {}
     features_cache: dict[str, tuple[Features, list[str]]] = {}
-    fields_cache: dict[tuple[str, type[Any]], dict[str, str]] = {}
+    fields_cache: dict[tuple[str, str, type[Any]], dict[str, str]] = {}
 
     with closing(chain.to_iter(*cols, "source")) as raw_rows:
-        rows = cast(
-            "Iterator["
-            "tuple[str, Any, str | None, LeRobotFrames | None, Any, LeRobotSource]"
-            "]",
-            raw_rows,
-        )
-        for uid, index, task, frames, videos, source in rows:
+        for row in raw_rows:
+            if has_videos:
+                uid, index, task, frames, videos, source = cast(
+                    "tuple["
+                    "str, Any, str | None, LeRobotFrames | None, Any, LeRobotSource"
+                    "]",
+                    row,
+                )
+            else:
+                uid, index, task, frames, source = cast(
+                    "tuple[str, Any, str | None, LeRobotFrames | None, LeRobotSource]",
+                    row,
+                )
+                videos = None
             if frames is None or frames.start < 0 or frames.end <= frames.start:
                 if missing == "raise":
                     reason = (
@@ -321,10 +359,16 @@ def _read_episodes(
                 features_cache[source.features_json] = cached
             row_features, keys = cached
 
-            fields = _resolve_row_fields(
-                videos, schema_videos, source, keys, fields_cache
+            cameras = _row_cameras(
+                videos,
+                schema_videos,
+                has_videos,
+                source,
+                keys,
+                uid,
+                missing,
+                fields_cache,
             )
-            cameras = _extract_cameras(videos, fields, uid, missing)
             if cameras is None:
                 skipped["missing_video"] += 1
                 continue
@@ -425,6 +469,12 @@ def _image(value: Any, key: str) -> torch.Tensor:
         raise ValueError(f"Image feature {key!r} requires embedded bytes")
     with Image.open(io.BytesIO(value["bytes"])) as image:
         return _pixels(image.convert("RGB"))
+
+
+def _bound_eps(bound: float, min_eps: float) -> float:
+    f32 = np.float32(abs(bound))
+    ulp = float(np.spacing(f32)) if np.isfinite(f32) else min_eps
+    return max(min_eps, ulp)
 
 
 class LeRobotDataset(Dataset):
@@ -580,24 +630,27 @@ class LeRobotDataset(Dataset):
         self._stream_file(frag.video)
         times = frag.start + timestamps.astype(float)
         tol = self.tolerance_s + 1e-6
+        start_eps = _bound_eps(frag.start, FRAME_INDEX_EPSILON)
+        end_eps = _bound_eps(frag.end, FRAME_INDEX_EPSILON)
+        align_tol = tol + start_eps
         if np.any(
             (times < frag.start - tol)
             | (times >= frag.end if frag.end > frag.start else times > frag.end + tol)
         ):
             raise ValueError(f"Frame timestamp outside video fragment for {key!r}")
-        targets = np.maximum(0.0, times + min(tol, 0.5 / self.meta.fps))
+        targets = np.maximum(0.0, times + min(align_tol, 0.5 / self.meta.fps))
         if frag.end > frag.start:
             lo = max(0.0, float(frag.start))
-            hi = float(frag.end) - 2 * FRAME_INDEX_EPSILON
+            hi = float(frag.end) - end_eps - FRAME_INDEX_EPSILON
             if hi >= lo:
                 targets = np.clip(targets, lo, hi)
         frames = video_frames_at(frag.video, targets.tolist())
         pts = np.asarray([p for p, _ in frames], dtype=float)
         if frag.end > frag.start and np.any(
-            (pts < frag.start - FRAME_INDEX_EPSILON) | (pts >= frag.end)
+            (pts < frag.start - start_eps) | (pts >= frag.end - end_eps)
         ):
             raise ValueError(f"Video timestamp outside fragment for {key!r}")
-        if not (np.abs(times - pts) <= tol).all():
+        if not (np.abs(times - pts) <= align_tol).all():
             raise ValueError(f"Video timestamp for {key!r} exceeds tolerance_s")
         return torch.stack([_pixels(rgb) for _, rgb in frames])
 

@@ -147,11 +147,13 @@ def test_to_pytorch_lerobot_missing_frames_and_empty_frames(
     assert "'missing_frames': 1" in caplog.text
 
     # Empty frames (end == start) and negative bounds (start < 0) also trigger missing.
-    (uid, task, frames, videos, source) = (
-        dc.read_lerobot(_make_campaign(tmp_dir / "camp_empty"), session=test_session)
-        .filter(dc.C("episode_index") == 0)
-        .to_list("uid", "task", "frames", "videos", "source")[0]
+    camp_empty = dc.read_lerobot(
+        _make_campaign(tmp_dir / "camp_empty"), session=test_session
     )
+    assert "videos" not in camp_empty.schema
+    (uid, task, frames, source) = camp_empty.filter(dc.C("episode_index") == 0).to_list(
+        "uid", "task", "frames", "source"
+    )[0]
     empty_frames = frames.model_copy(update={"end": frames.start})
     neg_frames = frames.model_copy(update={"start": -1})
     synth = dc.read_values(
@@ -159,7 +161,6 @@ def test_to_pytorch_lerobot_missing_frames_and_empty_frames(
         episode_index=[0, 1, 2],
         task=[task, task, task],
         frames=[empty_frames, neg_frames, frames],
-        videos=[videos, videos, videos],
         source=[source, source, source],
         session=test_session,
     )

@@ -2397,8 +2397,8 @@ class DataChain:
         Raises `ValueError` if campaigns have mismatched `fps`/features or (when
         `missing="raise"`) if any selected episode has missing/empty `frames` or
         is missing a declared camera video (filter with
-        `dc.func.array.length("issues") == 0`, pass `missing="skip"`, or pass
-        `missing="skip"` to `read_lerobot()`). Each sample includes `dc_uid`
+        `dc.func.array.length("issues") == 0`, or pass `missing="skip"` here or
+        to `read_lerobot()`). Each sample includes `dc_uid`
         matching the source episode's `uid`; call `.order_by(...)` first for
         deterministic global frame `index` ordering. Enable `.settings(cache=True)`
         for shuffled remote `DataLoader` workloads.

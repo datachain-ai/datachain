@@ -153,6 +153,10 @@ def test_multicampaign_lazy_init_tasks_and_dataloader(tmp_path, test_session, mo
         _ = ds[len(ds)]
     batch = next(iter(torch.utils.data.DataLoader(ds, batch_size=8)))
     assert batch["action"].shape == (8, 2)
+    assert ds[0]["observation.state"].shape == (1,)
+    assert batch["observation.state"].shape == (8, 1)
+    assert ds[0]["reward"].shape == (1,)
+    assert batch["reward"].shape == (8, 1)
     assert batch["task_index"].tolist() == [0, 1, 0, 1, 0, 1, 1, 2]
 
     # Differing campaign stats leave meta.stats empty instead of crashing.
@@ -203,7 +207,7 @@ def test_temporal_windows_and_transform(tmp_path, test_session):
         assert item["action"][:, 0].tolist() == expected
         assert item["action_is_pad"].dtype == torch.bool
         assert item["action_is_pad"].tolist() == padded
-        assert item["reward"].tolist() == [3]
+        assert item["reward"].tolist() == [[3]]
         assert item["reward_is_pad"].tolist() == [padded[0]]
         assert item["label"] == item["task"].upper()
 
@@ -506,25 +510,32 @@ def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
     with pytest.raises(TypeError, match="Invalid stats entry"):
         dc.read_lerobot(snap, session=test_session, update=True).to_pytorch_lerobot()
 
-    # Mixed scalar () and list [1] for shape=[1] batches cleanly across shards.
+    # Mixed scalar () and list [1] batch cleanly across shards: optional metadata
+    # squeezes to (B,), while non-metadata [1] features normalize to (B, 1).
     mixed = _campaign(tmp_path / "mixed")
     s1 = mixed / DATA.format(chunk_index=0, file_index=1)
     t1 = pq.read_table(s1)
-    pq.write_table(
-        t1.set_column(
-            t1.schema.get_field_index("reward"),
-            "reward",
-            pa.array([[v] for v in t1["reward"].to_pylist()], pa.list_(pa.int64())),
-        ),
-        s1,
+    t1 = t1.set_column(
+        t1.schema.get_field_index("frame_index"),
+        "frame_index",
+        pa.array([[v] for v in t1["frame_index"].to_pylist()], pa.list_(pa.int64())),
+    ).set_column(
+        t1.schema.get_field_index("reward"),
+        "reward",
+        pa.array([[v] for v in t1["reward"].to_pylist()], pa.list_(pa.int64())),
     )
+    pq.write_table(t1, s1)
     ds_mix = (
         dc.read_lerobot(mixed, session=test_session)
         .order_by("episode_index")
         .to_pytorch_lerobot()
     )
     batch = next(iter(torch.utils.data.DataLoader(ds_mix, batch_size=6)))
-    assert batch["reward"].tolist() == list(range(6))
+    assert batch["frame_index"].shape == (6,)
+    assert batch["frame_index"].tolist() == [0, 1, 0, 1, 0, 1]
+    assert batch["observation.state"].shape == (6, 1)
+    assert batch["reward"].shape == (6, 1)
+    assert batch["reward"].tolist() == [[i] for i in range(6)]
 
 
 def test_columns_extension_array_casting_and_metadata():
@@ -546,14 +557,29 @@ def test_columns_extension_array_casting_and_metadata():
     )
     ext = pa.ExtensionArray.from_storage(_Array2DType(), storage)
     cols = _columns(
-        pa.table({"mat": ext, "flag": pa.array([0])}),
+        pa.table(
+            {
+                "mat": ext,
+                "flag": pa.array([0]),
+                "dof1_list": pa.array([[1.5]], pa.list_(pa.float32())),
+                "dof1_fixed": pa.array([[2.5]], pa.list_(pa.float32(), 1)),
+                "timestamp": pa.array([[0.0]], pa.list_(pa.float32())),
+            }
+        ),
         {
             "mat": {"dtype": "float32", "shape": [2, 2]},
             "flag": {"dtype": "bool", "shape": [1]},
+            "dof1_list": {"dtype": "float32", "shape": [1]},
+            "dof1_fixed": {"dtype": "float32", "shape": [1]},
+            "timestamp": {"dtype": "float32", "shape": [1]},
         },
     )
     assert cols["mat"].shape == (1, 2, 2)
-    assert cols["flag"].dtype == np.bool_ and cols["flag"].tolist() == [False]
+    assert cols["flag"].dtype == np.bool_ and cols["flag"].shape == (1, 1)
+    assert cols["flag"].tolist() == [[False]]
+    assert cols["dof1_list"].shape == (1, 1)
+    assert cols["dof1_fixed"].shape == (1, 1)
+    assert cols["timestamp"].shape == (1,)
 
     with pytest.raises(ValueError, match="Expected boolean"):
         _columns(pa.table({"f": [2]}), {"f": {"dtype": "bool", "shape": [1]}})
@@ -798,8 +824,6 @@ def test_episode_and_camera_metadata_validation(tmp_path, test_session):
         .limit(1)
         .to_list("videos", "source")[0]
     )
-    with pytest.raises(ValueError, match="Missing videos column"):
-        _resolve_video_fields(None, row_source, [TOP])
     with pytest.raises(ValueError, match="Missing camera columns"):
         _resolve_video_fields(row_videos, row_source, [TOP, "observation.images.wrist"])
     with pytest.raises(ValueError, match="Missing camera field mapping"):
@@ -885,8 +909,8 @@ def test_missing_policy_unified_across_frames_and_videos(
         kept_mixed.to_pytorch_lerobot(missing="raise")
     assert "missing='skip'" in str(frame_exc.value)
 
-    # Ep 1 alone has empty frames (end == start) -> raises under missing='raise'.
-    with pytest.raises(ValueError, match="Empty or invalid frames") as empty_exc:
+    # Ep 1 alone has zero-length range -> read_lerobot marks frames=None -> raises.
+    with pytest.raises(ValueError, match="Missing frames") as empty_exc:
         kept_mixed.filter(dc.C("episode_index") == 1).to_pytorch_lerobot()
     assert "missing='skip'" in str(empty_exc.value)
     assert "issues" in str(empty_exc.value)
@@ -912,11 +936,169 @@ def test_missing_policy_unified_across_frames_and_videos(
     assert len(warnings_emitted) == 1
     assert "Skipped 5 incomplete episodes" in warnings_emitted[0]
     assert "'missing_video': 3" in warnings_emitted[0]
-    assert "'missing_frames': 1" in warnings_emitted[0]
-    assert "'empty_frames': 1" in warnings_emitted[0]
+    assert "'missing_frames': 2" in warnings_emitted[0]
 
     assert ds.meta.tasks == {0: "pick", 1: "place"}
     np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [1, 2])
     assert [ep.index for ep in ds.episodes] == [2]
     assert len(ds) == 2
     assert ds[0][TOP].shape == (3, 16, 16)
+
+
+def test_cold_reload_videos_none_and_dropped_videos_column(
+    tmp_path, test_session, monkeypatch, caplog
+):
+    from datachain.lib.model_store import ModelStore
+
+    root = _campaign(tmp_path / "cold_vid", cameras=[TOP])
+    _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0), 4)
+    _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=1), 4)
+
+    chain = dc.read_lerobot(root, session=test_session).order_by("episode_index")
+    videos_type = chain.schema["videos"]
+
+    # Dropping the videos column on a camera dataset is always a schema error.
+    with pytest.raises(ValueError, match="Missing videos column"):
+        chain.select_except("videos").to_pytorch_lerobot(missing="skip")
+
+    # Save a dataset where episode 0 has videos=None, then evict the dynamic model
+    # from ModelStore to simulate cold reload in a fresh process.
+    rows = chain.to_list("uid", "episode_index", "task", "frames", "videos", "source")
+    dc.read_values(
+        uid=[r[0] for r in rows],
+        episode_index=[r[1] for r in rows],
+        task=[r[2] for r in rows],
+        frames=[r[3] for r in rows],
+        videos=[None if r[1] == 0 else r[4] for r in rows],
+        source=[r[5] for r in rows],
+        session=test_session,
+    ).save("cold_videos_none")
+    monkeypatch.delitem(ModelStore.store, videos_type.__name__, raising=False)
+
+    reloaded = dc.read_dataset("cold_videos_none", session=test_session).order_by(
+        "episode_index"
+    )
+    assert not hasattr(reloaded.schema["videos"], "_model_fields_by_aliases")
+    with pytest.raises(ValueError, match="Missing video"):
+        reloaded.to_pytorch_lerobot(missing="raise")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="datachain"):
+        ds = reloaded.to_pytorch_lerobot(missing="skip")
+    assert [ep.index for ep in ds.episodes] == [1, 2]
+    assert "'missing_video': 1" in caplog.text
+    assert ds[0][TOP].shape == (3, 16, 16)
+
+
+def test_float32_video_fragment_bounds(tmp_path, test_session):
+    root = _campaign(tmp_path / "f32_vid", cameras=[TOP])
+    _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0), 4)
+    _write_video(root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=1), 4)
+
+    shard = root / "meta/episodes/chunk-000/file-000.parquet"
+    tbl = pq.read_table(shard)
+    # float32(0.2) == 0.20000000298023224 (> 0.2 + 1e-9); frame 0 at pts=0.2 must load.
+    tbl = tbl.set_column(
+        tbl.schema.get_field_index(f"videos/{TOP}/from_timestamp"),
+        f"videos/{TOP}/from_timestamp",
+        pa.array([0.0, 0.0, 0.2], type=pa.float32()),
+    ).set_column(
+        tbl.schema.get_field_index(f"videos/{TOP}/to_timestamp"),
+        f"videos/{TOP}/to_timestamp",
+        pa.array([0.2, 0.2, 0.4], type=pa.float32()),
+    )
+    pq.write_table(tbl, shard)
+
+    chain = dc.read_lerobot(root, session=test_session).order_by("episode_index")
+    ds = chain.filter(dc.C("episode_index") == 2).to_pytorch_lerobot(tolerance_s=0)
+    assert ds[0][TOP].shape == (3, 16, 16)
+    np.testing.assert_allclose(ds[0][TOP].mean() * 255, 40, atol=4)
+    np.testing.assert_allclose(ds[1][TOP].mean() * 255, 60, atol=4)
+
+    # float32 to_timestamp=0.20000000298 must still block next-episode pts=0.2 leakage.
+    data0 = root / DATA.format(chunk_index=0, file_index=0)
+    tbl0 = pq.read_table(data0)
+    pq.write_table(
+        tbl0.set_column(
+            tbl0.schema.get_field_index("timestamp"),
+            "timestamp",
+            pa.array([0.09995, 0.19995], pa.float32()),
+        ),
+        data0,
+    )
+    ds0 = (
+        dc.read_lerobot(root, session=test_session, update=True)
+        .filter(dc.C("episode_index") == 0)
+        .to_pytorch_lerobot()
+    )
+    with pytest.raises(ValueError, match=r"outside fragment|tolerance_s"):
+        _ = ds0[1]
+
+    # Large timestamps where float32 ULP (~7.6e-6 at t=100.3) exceeds tol=1e-6:
+    # float32(100.3) == 100.30000305175781 (rounds up),
+    # float32(100.2) == 100.19999694824219 (rounds down).
+    av = pytest.importorskip("av")
+    long_root = _campaign(tmp_path / "f32_long", cameras=[TOP])
+    long_vid = long_root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=0)
+    with av.open(str(long_vid), "w") as container:
+        stream = container.add_stream("mpeg4", rate=FPS)
+        stream.codec_context.width = stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
+        for i in range(1006):
+            val = (i % 10) * 20
+            img = np.full((16, 16, 3), val, dtype=np.uint8)
+            container.mux(stream.encode(av.VideoFrame.from_ndarray(img, "rgb24")))
+        container.mux(stream.encode())
+    (long_root / VIDEO.format(video_key=TOP, chunk_index=0, file_index=1)).write_bytes(
+        long_vid.read_bytes()
+    )
+
+    long_shard = long_root / "meta/episodes/chunk-000/file-000.parquet"
+    ltbl = pq.read_table(long_shard)
+    ltbl = ltbl.set_column(
+        ltbl.schema.get_field_index(f"videos/{TOP}/from_timestamp"),
+        f"videos/{TOP}/from_timestamp",
+        pa.array([100.0, 100.2, 100.3], type=pa.float32()),
+    ).set_column(
+        ltbl.schema.get_field_index(f"videos/{TOP}/to_timestamp"),
+        f"videos/{TOP}/to_timestamp",
+        pa.array([100.3, 100.4, 100.5], type=pa.float32()),
+    )
+    pq.write_table(ltbl, long_shard)
+
+    long_chain = dc.read_lerobot(long_root, session=test_session).order_by(
+        "episode_index"
+    )
+    # Ep 2 starts at float32(100.3) (rounds up > 100.3): must accept pts=100.3 at tol=0.
+    ds_100_3 = long_chain.filter(dc.C("episode_index") == 2).to_pytorch_lerobot(
+        tolerance_s=0
+    )
+    np.testing.assert_allclose(ds_100_3[0][TOP].mean() * 255, 60, atol=4)
+    np.testing.assert_allclose(ds_100_3[1][TOP].mean() * 255, 80, atol=4)
+
+    # Ep 1 starts at float32(100.2) (rounds down): must accept pts=100.2 at tol=0.
+    ds_100_2 = long_chain.filter(dc.C("episode_index") == 1).to_pytorch_lerobot(
+        tolerance_s=0
+    )
+    np.testing.assert_allclose(ds_100_2[0][TOP].mean() * 255, 40, atol=4)
+    np.testing.assert_allclose(ds_100_2[1][TOP].mean() * 255, 60, atol=4)
+
+    # Ep 0 is [100.0, float32(100.3)): relative ts 0.2999995 must NOT leak pts=100.3
+    # at either tolerance_s=0 or default tolerance_s=1e-4.
+    long_data0 = long_root / DATA.format(chunk_index=0, file_index=0)
+    ltbl0 = pq.read_table(long_data0)
+    pq.write_table(
+        ltbl0.set_column(
+            ltbl0.schema.get_field_index("timestamp"),
+            "timestamp",
+            pa.array([0.1999995, 0.2999995], pa.float64()),
+        ),
+        long_data0,
+    )
+    ep0_chain = dc.read_lerobot(long_root, session=test_session, update=True).filter(
+        dc.C("episode_index") == 0
+    )
+    for tol in (0, 1e-4):
+        ds_leak = ep0_chain.to_pytorch_lerobot(tolerance_s=tol)
+        with pytest.raises(ValueError, match=r"outside fragment|tolerance_s"):
+            _ = ds_leak[1]
