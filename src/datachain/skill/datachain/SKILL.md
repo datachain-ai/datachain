@@ -240,7 +240,7 @@ windows.settings(parallel=True).map(n=message_count).save("joint_windows")
 Per-file columns: `mcap.*` (the file), `summary.messages`, `summary.duration` (seconds), `summary.start`, `summary.end`, `summary.topics`.
 Window columns: `mcap.mcap.*` (the file), `mcap.start`, `mcap.end`, `mcap.topics`. `topics` limits what the summary counts and what windows return.
 Messages carry `topic`, `log_time`, `publish_time` and `data` (bytes); starts, ends and message times are nanoseconds. `mcap.messages(decoder_factories=[DecoderFactory()])`, with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, fills `msg.decoded`.
-If a recording crashed before writing its summary (or was written without one), pass `allow_full_scan=True` to scan it from the start instead. Windows seek only when the file has chunk indexes (MCAP writers' default); otherwise process each file in one pass with `mcap.messages(topics)` on `dc.read_mcap(path)`.
+If a recording crashed before writing its summary (or was written without one), pass `allow_full_scan=True` to `dc.read_mcap()`, `mcap.messages(..., allow_full_scan=True)`, and `mcap.metadata(..., allow_full_scan=True)` to scan from the start instead. Windows seek only when the file has chunk indexes (MCAP writers' default); otherwise process each file in one pass with `mcap.messages(topics)` on `dc.read_mcap(path)`.
 
 ### LeRobot datasets
 

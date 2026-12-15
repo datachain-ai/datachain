@@ -1,7 +1,8 @@
+import contextlib
 import io
 import struct
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import Any, ClassVar, Literal, overload
+from typing import Any, Literal, overload
 
 from pydantic import Field, PrivateAttr
 
@@ -156,6 +157,8 @@ def _read_summary(stream):
         raise McapError(f"expected footer at end of MCAP file, found {type(footer)}")
     if footer.summary_start == 0:
         return None
+    if footer.summary_start < MAGIC_SIZE or footer.summary_start > footer_pos:
+        raise McapError(f"invalid MCAP summary_start offset: {footer.summary_start}")
     if footer_pos - footer.summary_start > PARTIAL_READ_BLOCK_SIZE:
         raise _LargeSummaryError
 
@@ -165,16 +168,17 @@ def _read_summary(stream):
 
 
 def _try_get_summary(stream):
-    from mcap.reader import FOOTER_SIZE, MAGIC_SIZE
-
     if not stream.seekable():
         return None
     try:
-        if stream.seek(0, io.SEEK_END) < MAGIC_SIZE + FOOTER_SIZE + MAGIC_SIZE:
-            return None
-        stream.seek(0, io.SEEK_SET)
-        return _reader(stream).get_summary()
-    except (*_decode_errors(), ValueError):
+        if stream.tell():
+            stream.seek(0, io.SEEK_SET)
+        try:
+            return _read_summary(stream)
+        except _LargeSummaryError:
+            stream.seek(0, io.SEEK_SET)
+            return _reader(stream).get_summary()
+    except (*_decode_errors(), _NoRangeSupportError, ValueError, OverflowError):
         return None
 
 
@@ -391,7 +395,11 @@ def _read_indexed_metadata(
 
     st = summary.statistics
     complete = st is not None and len(indexes) == st.metadata_count
-    decode_errs: tuple[type[BaseException], ...] = (*_decode_errors(), ValueError)
+    decode_errs: tuple[type[BaseException], ...] = (
+        *_decode_errors(),
+        ValueError,
+        OverflowError,
+    )
     records: list[McapMetadata] = []
     for idx in indexes:
         if name is not None and idx.name != name:
@@ -450,8 +458,16 @@ def _iter_matched_messages(
     topics: list[str] | None,
     start: int | None,
     end: int | None,
+    *,
+    source: str = "",
+    path: str = "",
 ) -> Iterator[tuple[Any, Any, Any]]:
-    for item in _scan(stream, {}, {}):
+    from mcap.records import Header
+
+    it = _scan(stream, {}, {})
+    if not isinstance(next(it, None), Header):
+        raise FileError("MCAP file has no valid header", source, path)
+    for item in it:
         if not isinstance(item, tuple):
             continue
         schema, ch, msg = item
@@ -472,6 +488,8 @@ def _scan_messages(
     decoder_factories: Sequence[Any],
     *,
     can_rewind: bool = False,
+    source: str = "",
+    path: str = "",
 ) -> Iterator[tuple[Any, Any, Any, Any]]:
     decoders: dict[int, Any] = {}
     pending: list[tuple[Any, Any, Any]] = []
@@ -480,7 +498,9 @@ def _scan_messages(
     dropped_buffer = False
     prev_time: int | None = None
 
-    for row in _iter_matched_messages(stream, topics, start, end):
+    for row in _iter_matched_messages(
+        stream, topics, start, end, source=source, path=path
+    ):
         log_time = row[2].log_time
         if prev_time is not None and log_time < prev_time:
             ordered = False
@@ -497,10 +517,14 @@ def _scan_messages(
     if dropped_buffer:
         stream.seek(0, io.SEEK_SET)
         if ordered:
-            for schema, ch, msg in _iter_matched_messages(stream, topics, start, end):
+            for schema, ch, msg in _iter_matched_messages(
+                stream, topics, start, end, source=source, path=path
+            ):
                 yield _decode_message_row(decoder_factories, decoders, schema, ch, msg)
             return
-        pending = list(_iter_matched_messages(stream, topics, start, end))
+        pending = list(
+            _iter_matched_messages(stream, topics, start, end, source=source, path=path)
+        )
 
     if not ordered:
         pending.sort(key=lambda r: r[2].log_time)
@@ -603,17 +627,24 @@ class McapFile(File):
         """Read native MCAP metadata records, optionally filtered by `name`.
 
         Uses the footer `MetadataIndex` without reading message chunks.
-        If the file has no valid metadata index, returns `[]` by default.
-        With `allow_full_scan=True`, scans the whole file (skipping message
-        chunks) to find metadata records.
+        Raises `FileError` if the file has no complete metadata index unless
+        `allow_full_scan=True`, which scans the whole file (skipping message
+        chunks).
         """
         with self._open_read(block_size=PARTIAL_READ_BLOCK_SIZE, cache=False) as f:
             if (s := _try_get_summary(f)) is not None:
                 records, complete = _read_indexed_metadata(f, s, name)
-                if records is not None and (complete or not allow_full_scan):
+                if records is not None and (
+                    complete or (s.statistics is None and not allow_full_scan)
+                ):
                     return records
         if not allow_full_scan:
-            return []
+            raise FileError(
+                "MCAP file has no complete metadata index; "
+                "pass allow_full_scan=True to scan the file for metadata",
+                self.source,
+                self.path,
+            )
         with self._open_read(block_size=None, cache=True) as f:
             return _scan_metadata(f, name)
 
@@ -643,7 +674,9 @@ class McapFile(File):
         """
         window = start is not None or end is not None
         names = _topic_list(topics)
-        with self.open(block_size=PARTIAL_READ_BLOCK_SIZE if window else None) as f:
+        block_size = PARTIAL_READ_BLOCK_SIZE if window else None
+        with contextlib.ExitStack() as stack:
+            f = stack.enter_context(self.open(block_size=block_size))
             use_scan = False
             seek_ok = False
             reader = None
@@ -659,7 +692,9 @@ class McapFile(File):
                         f.seek(0, io.SEEK_SET)
                         seek_ok = True
                     except ValueError:
-                        pass
+                        if f.tell():
+                            stack.close()
+                            f = stack.enter_context(self.open(block_size=block_size))
             else:
                 reader = _reader(f, decoder_factories)
                 if f.seekable():
@@ -683,6 +718,8 @@ class McapFile(File):
                     end,
                     decoder_factories,
                     can_rewind=seek_ok and self._is_local_or_cached(),
+                    source=self.source,
+                    path=self.path,
                 )
             else:
                 if reader is None:
@@ -721,25 +758,25 @@ class McapSlice(DataModel):
         start: Window start, inclusive.
         end: Window end, exclusive.
         topics: Topics `messages()` returns by default; empty means all.
-        allow_full_scan: If `True`, read the whole file when the MCAP has no
-            complete summary section.
     """
-
-    _version: ClassVar[int] = 2
-    _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     mcap: McapFile
     start: int
     end: int
     topics: list[str] = Field(default_factory=list)
-    allow_full_scan: bool = False
 
     def messages(
         self,
         topics: str | Sequence[str] | None = None,
         decoder_factories: Sequence[Any] = (),
+        *,
+        allow_full_scan: bool = False,
     ) -> Iterator[McapMessage]:
-        """Yield the window's messages, of `topics` or else of `self.topics`."""
+        """Yield the window's messages, of `topics` or else of `self.topics`.
+
+        With `allow_full_scan=True`, files without a complete summary fall
+        back to reading the whole file from the start.
+        """
         if topics is None:
             topics = self.topics or None
         return self.mcap.messages(
@@ -747,32 +784,5 @@ class McapSlice(DataModel):
             self.start,
             self.end,
             decoder_factories,
-            allow_full_scan=getattr(self, "allow_full_scan", False),
+            allow_full_scan=allow_full_scan,
         )
-
-
-class _McapSliceV1(DataModel):
-    """Legacy `McapSlice@v1` without `allow_full_scan` (for saved v1 datasets)."""
-
-    _version: ClassVar[int] = 1
-    _modelstore_base_name: ClassVar[str] = "McapSlice"
-    _compat_target: ClassVar[type[DataModel]] = McapSlice
-
-    mcap: McapFile
-    start: int
-    end: int
-    topics: list[str] = Field(default_factory=list)
-
-    messages = McapSlice.messages
-
-    def _to_compat(self) -> McapSlice:
-        return McapSlice(
-            mcap=self.mcap,
-            start=self.start,
-            end=self.end,
-            topics=self.topics,
-            allow_full_scan=False,
-        )
-
-
-McapSlice._compat_versions = (_McapSliceV1,)

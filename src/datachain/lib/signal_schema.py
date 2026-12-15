@@ -2,7 +2,6 @@ import copy
 import hashlib
 import logging
 import math
-import operator
 import types
 import warnings
 import weakref
@@ -15,7 +14,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property, reduce
+from functools import cached_property
 from inspect import isclass
 from operator import itemgetter
 from typing import (
@@ -308,30 +307,6 @@ class SignalReader(NamedTuple):
     layout: "UnionLayout | None"
     model: "type[BaseModel] | None"
     columns: list[str]
-
-
-def _resolve_compat_type(tp: Any) -> Any:
-    """Replace compat-version DataModels in `tp` with their `_compat_target`."""
-    if isclass(tp):
-        return getattr(tp, "_compat_target", tp)
-    origin = get_origin(tp)
-    args = get_args(tp)
-    if origin is None or not args:
-        return tp
-    if origin in (Union, types.UnionType):
-        resolved = tuple(_resolve_compat_type(arg) for arg in args)
-        return tp if resolved == args else reduce(operator.or_, resolved)
-    if is_mapping_annotation(tp) or is_sequence_annotation(tp):
-        resolved = tuple(
-            arg if arg is Ellipsis else _resolve_compat_type(arg) for arg in args
-        )
-        if resolved != args:
-            return (
-                tp.copy_with(resolved)
-                if hasattr(tp, "copy_with")
-                else types.GenericAlias(origin, resolved)
-            )
-    return tp
 
 
 def _tag_col(prefix: str) -> str:
@@ -790,11 +765,9 @@ class SignalSchema:
         ``Optional[Model]``) hydrates only its active arm; ``convert_scalar`` (if
         given) post-processes a plain scalar leaf."""
         if reader.layout is not None:
-            val, next_pos = read_union(reader.layout, row, pos, read_model)
-            return (val._to_compat() if hasattr(val, "_to_compat") else val), next_pos
+            return read_union(reader.layout, row, pos, read_model)
         if reader.model is not None:
-            val, next_pos = read_model(reader.model, row, pos)
-            return (val._to_compat() if hasattr(val, "_to_compat") else val), next_pos
+            return read_model(reader.model, row, pos)
         value = row[pos]
         if convert_scalar is not None:
             value = convert_scalar(reader.anno, value)
@@ -1098,8 +1071,7 @@ class SignalSchema:
                 if schema_opt:
                     param_type = unwrap_optional(param_type)[0]
 
-            resolved_schema = _resolve_compat_type(schema_inner)
-            if param_type in (schema_inner, resolved_schema) or (
+            if param_type == schema_inner or (
                 isclass(param_type)
                 and isclass(schema_inner)
                 and issubclass(param_type, File)
@@ -1142,7 +1114,7 @@ class SignalSchema:
                 obj = annotation(**value)
             else:
                 return result
-            result = obj._to_compat() if hasattr(obj, "_to_compat") else obj
+            result = obj
         elif is_sequence_annotation(annotation):
             parts = annotation_parts(annotation)
             if parts and isinstance(value, (list, tuple)):

@@ -118,10 +118,7 @@ class ModelStore:
         #   `ModelStore.get("Foo", 1)` after deserialization/restore.
         # - `unique_name` (Python class `__name__`, e.g. `Foo_v1`) so callers can also
         #   resolve by the runtime class name.
-        names = (
-            (base_name,) if unique_name.startswith("_") else (base_name, unique_name)
-        )
-        for name in names:
+        for name in (base_name, unique_name):
             versions = cls.store.setdefault(name, {})
             if (
                 is_builtin
@@ -138,9 +135,6 @@ class ModelStore:
         for f_info in model.model_fields.values():
             if (anno := ModelStore.to_pydantic(f_info.annotation)) is not None:
                 cls.register(anno)
-
-        for compat in vars(model).get("_compat_versions", ()):
-            cls.register(compat)
 
     @classmethod
     def get(
@@ -169,13 +163,7 @@ class ModelStore:
                     raise
                 return None
             cls.register(model)
-            if version in (None, cls.get_version(model)):
-                return model
-            for compat in getattr(model, "_compat_versions", ()):
-                if cls.get_version(compat) == version:
-                    cls.register(compat)
-                    return compat
-            return None
+            return model if version in (None, cls.get_version(model)) else None
         return None
 
     @classmethod
@@ -196,10 +184,7 @@ class ModelStore:
         base_name = cls._base_name(fr)
         unique_name = fr.__name__
 
-        names = (
-            (base_name,) if unique_name.startswith("_") else (base_name, unique_name)
-        )
-        for name in names:
+        for name in (base_name, unique_name):
             if name in cls.store and version in cls.store[name]:
                 del cls.store[name][version]
 

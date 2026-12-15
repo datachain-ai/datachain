@@ -201,11 +201,18 @@ def test_missing_or_corrupt_summary_behavior(tmp_dir, test_session, case, raw):
     mcap = make_mcap_file(tmp_dir, test_session, f"{case}.mcap", raw)
     with pytest.raises(FileError, match="no complete summary"):
         mcap.summary()
-    assert mcap.summary(allow_missing=True) is None and mcap.metadata() == []
+    assert mcap.summary(allow_missing=True) is None
+    if case in ("no_statistics", "no_channels"):
+        assert mcap.metadata() == []
+    else:
+        with pytest.raises(FileError, match="no complete metadata index"):
+            mcap.metadata()
     if case in ("empty", "garbage"):
         with pytest.raises(FileError, match="no complete summary"):
             mcap.summary(allow_full_scan=True)
         assert mcap.summary(allow_missing=True, allow_full_scan=True) is None
+        with pytest.raises(FileError, match="no valid header"):
+            list(mcap.messages(allow_full_scan=True))
 
 
 def test_missing_summary_does_not_read_message_payload(tmp_dir, test_session, mocker):
@@ -221,7 +228,8 @@ def test_missing_summary_does_not_read_message_payload(tmp_dir, test_session, mo
     _, totals = _track_bytes_read(mocker, test_session, mcap)
 
     assert mcap.summary(allow_missing=True) is None
-    assert mcap.metadata() == []
+    with pytest.raises(FileError, match="no complete metadata index"):
+        mcap.metadata()
     assert all(n < len(raw) // 2 for n in totals)
 
 
@@ -271,7 +279,8 @@ def test_metadata_full_scan_for_unfinalized_and_unindexed(tmp_dir, test_session)
         ("unidx.mcap", build_mcap(index_types=IndexType.CHUNK, metadata=meta_records)),
     ]:
         mcap = make_mcap_file(tmp_dir, test_session, name, raw)
-        assert mcap.metadata() == []
+        with pytest.raises(FileError, match="no complete metadata index"):
+            mcap.metadata()
         assert mcap.metadata(allow_full_scan=True) == expected
         assert mcap.metadata("episode", allow_full_scan=True) == expected[:1]
 
@@ -311,7 +320,7 @@ def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
         .to_values("mcap")
     )
     assert len(slices) == 2 and all(type(s) is McapSlice for s in slices)
-    assert sum(len(list(s.messages())) for s in slices) == 9
+    assert sum(len(list(s.messages(allow_full_scan=True))) for s in slices) == 9
 
 
 def test_empty_channel_message_counts_falls_back_to_full_scan(tmp_dir, test_session):
@@ -361,10 +370,10 @@ def test_fallback_slices_readable_after_save(tmp_dir, test_session, case, option
         .order_by("mcap.start")
         .to_values("mcap")
     )
-    assert len(slices) == 2 and all(s.allow_full_scan is True for s in slices)
-    msgs = [m for s in slices for m in s.messages()]
+    assert len(slices) == 2 and all(type(s) is McapSlice for s in slices)
+    msgs = [m for s in slices for m in s.messages(allow_full_scan=True)]
     assert msgs and [m.log_time for m in msgs] == sorted(m.log_time for m in msgs)
-    b_msgs = [m for s in slices for m in s.messages("/b")]
+    b_msgs = [m for s in slices for m in s.messages("/b", allow_full_scan=True)]
     assert b_msgs and all(m.topic == "/b" for m in b_msgs)
 
 
@@ -395,7 +404,9 @@ def test_non_seekable_stream_skips_footer_and_supports_full_scan(
     )
     with pytest.raises(FileError, match="no complete summary"):
         mcap.summary()
-    assert mcap.summary(allow_missing=True) is None and mcap.metadata() == []
+    assert mcap.summary(allow_missing=True) is None
+    with pytest.raises(FileError, match="no complete metadata index"):
+        mcap.metadata()
     assert all(n == 0 for n in reads)
     assert mcap.summary(allow_full_scan=True).messages == 9
     assert mcap.metadata(allow_full_scan=True) == [
@@ -491,6 +502,8 @@ def test_full_scan_data_section_invariants(tmp_dir, test_session, monkeypatch):
         summary = mcap.summary(allow_missing=True, allow_full_scan=True)
         if expected_topics is None:
             assert summary is None and mcap.metadata(allow_full_scan=True) == []
+            with pytest.raises(FileError, match="no valid header"):
+                list(mcap.messages(allow_full_scan=True))
         else:
             assert summary is not None and (summary.start, summary.end) == (T0, T0)
             assert [(t.topic, t.messages) for t in summary.topics] == expected_topics
@@ -599,6 +612,7 @@ def test_metadata_full_scan_preserves_prefix_before_bad_utf8(
         "wrong_name",
         "duplicate_offset",
         "partial_no_stats",
+        "partial_with_stats",
         "corrupt_target",
         "escaped_unknown_opcode",
         "bad_body_len",
@@ -646,6 +660,8 @@ def test_corrupt_or_incomplete_metadata_index_falls_back(tmp_dir, test_session, 
             MetadataIndex(offset=m1_off, length=len(m1) + 1, name="episode")
         )
         summary = _stats(metadata_count=1) + idx_bad_len
+    elif mode == "partial_with_stats":
+        summary = _stats(metadata_count=2) + idx1
     else:
         summary = (
             (_stats(metadata_count=2) + idx1 + idx1)
@@ -655,8 +671,15 @@ def test_corrupt_or_incomplete_metadata_index_falls_back(tmp_dir, test_session, 
     mcap = make_mcap_file(
         tmp_dir, test_session, f"{mode}.mcap", _with_footer(data, summary)
     )
-    if mode != "partial_no_stats":
-        assert mcap.metadata("episode") == []
+    if mode == "partial_no_stats":
+        assert mcap.metadata("episode") == [
+            McapMetadata(name="episode", metadata={"seq": "0"})
+        ]
+    else:
+        with pytest.raises(FileError, match="no complete metadata index"):
+            mcap.metadata("episode")
+        with pytest.raises(FileError, match="no complete metadata index"):
+            mcap.metadata()
     assert mcap.metadata(allow_full_scan=True) == [
         McapMetadata(name="episode", metadata={"seq": "0"}),
         McapMetadata(name="robot", metadata={"model": "so101"}),
@@ -819,7 +842,8 @@ def test_http_without_ranges_real_server_metadata_and_messages_fallback(
 
     mcap_big = McapFile(source=http_server_without_ranges, path="big.mcap")
     mcap_big._set_stream(test_session.catalog, caching_enabled=False)
-    assert mcap_big.metadata() == []
+    with pytest.raises(FileError, match="no complete metadata index"):
+        mcap_big.metadata()
 
     mcap_big._set_stream(test_session.catalog, caching_enabled=True)
     assert mcap_big.metadata(allow_full_scan=True) == [
@@ -853,7 +877,7 @@ def test_full_scan_caches_across_summary_and_slices(
     for s in slices:
         s.mcap._set_stream(test_session.catalog, caching_enabled=True)
     assert (
-        sum(len(list(s.messages())) for s in slices) == 9
+        sum(len(list(s.messages(allow_full_scan=True))) for s in slices) == 9
         and download_spy.call_count == 1
     )
 
@@ -908,178 +932,155 @@ def test_scan_messages_lazy_decode_and_bounded_streaming(
     assert [m.log_time for m in ooo.messages(allow_full_scan=True)] == sorted(times)
 
 
-def test_mcap_slice_v2_reads_saved_v1_schema_without_allow_full_scan(
+def test_mcap_slice_stays_v1_with_per_call_allow_full_scan(tmp_dir, test_session):
+    from datachain.lib.data_model import DataModel
+    from datachain.lib.model_store import ModelStore
+
+    assert ModelStore.get_version(McapSlice) == 1
+    assert ModelStore.get_name(McapSlice) == "McapSlice@v1"
+    assert "allow_full_scan" not in McapSlice.model_fields
+
+    class LabeledWindow(DataModel):
+        window: McapSlice
+        label: str
+
+    ds_dir = tmp_dir / "slices"
+    ds_dir.mkdir()
+    (ds_dir / "ep1.mcap").write_bytes(build_mcap())
+    base_uri = ds_dir.as_uri()
+    dc.read_mcap(base_uri, duration=3, session=test_session).save("mcap_v1_delta")
+    dc.read_mcap(base_uri, duration=3, session=test_session).map(
+        lw=lambda mcap: LabeledWindow(window=mcap, label="ok"), output=LabeledWindow
+    ).save("mcap_v1_labeled")
+
+    (ds_dir / "ep2.mcap").write_bytes(build_mcap(finish=False))
+    unioned = dc.read_dataset("mcap_v1_delta", session=test_session).union(
+        dc.read_mcap(
+            f"{base_uri}/ep2.mcap",
+            duration=3,
+            session=test_session,
+            allow_full_scan=True,
+        )
+    )
+    assert unioned.count() == 4
+    delta_ds = dc.read_mcap(
+        base_uri,
+        duration=3,
+        session=test_session,
+        allow_full_scan=True,
+        update=True,
+        delta=True,
+        delta_on="file.path",
+        delta_result_on="mcap.mcap.path",
+    ).save("mcap_v1_delta")
+    assert delta_ds.count() == 4
+    ep2_slices = [
+        s
+        for s in delta_ds.order_by("mcap.start").to_values("mcap")
+        if s.mcap.path == "ep2.mcap"
+    ]
+    assert sum(len(list(s.messages(allow_full_scan=True))) for s in ep2_slices) == 9
+    labeled = dc.read_dataset("mcap_v1_labeled", session=test_session).to_values("lw")
+    assert len(labeled) == 2 and all(isinstance(x.window, McapSlice) for x in labeled)
+
+
+@pytest.mark.parametrize("bad_offset", [4, "past_footer", "eof", 2**63 + 1])
+def test_read_summary_rejects_out_of_bounds_summary_start(
+    tmp_dir, test_session, bad_offset
+):
+    from mcap.exceptions import McapError
+    from mcap.reader import FOOTER_SIZE, MAGIC_SIZE
+
+    from datachain.lib.mcap import _read_summary, _try_get_summary
+
+    raw = bytearray(build_mcap(metadata=[("episode", {"seq": "0"})]))
+    footer_pos = len(raw) - FOOTER_SIZE - MAGIC_SIZE
+    if bad_offset == "past_footer":
+        offset = footer_pos + 10
+    elif bad_offset == "eof":
+        offset = len(raw)
+    else:
+        offset = bad_offset
+    struct.pack_into("<Q", raw, footer_pos + 9, offset)
+
+    with pytest.raises(McapError, match="invalid MCAP summary_start offset"):
+        _read_summary(io.BytesIO(bytes(raw)))
+    assert _try_get_summary(io.BytesIO(bytes(raw))) is None
+
+    mcap = make_mcap_file(
+        tmp_dir, test_session, f"bad_start_{bad_offset}.mcap", bytes(raw)
+    )
+    with pytest.raises(FileError, match="no complete summary"):
+        mcap.summary()
+    assert mcap.summary(allow_missing=True) is None
+    assert mcap.summary(allow_full_scan=True).messages == 9
+    with pytest.raises(FileError, match="no complete metadata index"):
+        mcap.metadata()
+    assert mcap.metadata(allow_full_scan=True) == [
+        McapMetadata(name="episode", metadata={"seq": "0"})
+    ]
+    assert len(list(mcap.messages(allow_full_scan=True))) == 9
+
+
+def test_messages_full_scan_validates_header_and_handles_empty_recording(
     tmp_dir, test_session
 ):
-    from datachain.lib.mcap import _McapSliceV1
-    from datachain.lib.model_store import ModelStore
-    from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+    for name, raw in [
+        ("empty.mcap", b""),
+        ("garbage.mcap", b"not an mcap file"),
+        ("magic_only.mcap", MCAP_MAGIC),
+        ("no_hdr.mcap", MCAP_MAGIC + _ch(1, "/a") + _msg()),
+    ]:
+        mcap = make_mcap_file(tmp_dir, test_session, name, raw)
+        with pytest.raises(FileError, match="no valid header"):
+            list(mcap.messages(allow_full_scan=True))
 
-    assert ModelStore.get_name(McapSlice) == "McapSlice@v2"
-    assert ModelStore.get_name(_McapSliceV1) == "McapSlice@v1"
-    assert McapSlice._compat_versions == (_McapSliceV1,)
-    assert _McapSliceV1._compat_target is McapSlice
-
-    saved_schema = SignalSchema({"clip": _McapSliceV1}).serialize()
-    assert saved_schema["clip"] == "McapSlice@v1"
-    v1_fields = saved_schema["_custom_types"]["McapSlice@v1"]["fields"]
-    assert "allow_full_scan" not in v1_fields
-
-    mcap = make_mcap_file(tmp_dir, test_session, "v1.mcap", build_mcap())
-    clip1 = _McapSliceV1(mcap=mcap, start=T0, end=T0 + SEC, topics=["/a"])
-    clip2 = _McapSliceV1(mcap=mcap, start=T0 + SEC, end=T0 + 2 * SEC, topics=["/a"])
-    dc.read_values(
-        id=[1, 2],
-        clip=[clip1, clip2],
-        opt_clip=[clip1, None],
-        clips=[[clip1], []],
-        output={
-            "id": int,
-            "clip": _McapSliceV1,
-            "opt_clip": _McapSliceV1 | None,
-            "clips": list[_McapSliceV1],
-        },
-        session=test_session,
-    ).save("legacy_mcap_slice")
-
-    # Also test a stored feature_schema whose bases come from legacy BaseModel/0.62.x.
-    catalog = test_session.catalog
-    ds_v1 = catalog.get_dataset("legacy_mcap_slice", versions=None)
-    legacy_feature_schema = dict(ds_v1.get_version(ds_v1.latest_version).feature_schema)
-    legacy_custom = dict(legacy_feature_schema["_custom_types"])
-    legacy_mcap_slice = dict(legacy_custom["McapSlice@v1"])
-    legacy_mcap_slice["bases"] = [
-        ["McapSlice", "datachain.lib.mcap", None],
-        ["BaseModel", "pydantic.main", None],
-        ["object", "builtins", None],
-    ]
-    legacy_custom["McapSlice@v1"] = legacy_mcap_slice
-    legacy_feature_schema["_custom_types"] = legacy_custom
-    catalog.metastore.update_dataset_version(
-        ds_v1, ds_v1.latest_version, feature_schema=legacy_feature_schema
+    empty_valid = make_mcap_file(
+        tmp_dir, test_session, "empty_valid.mcap", MCAP_MAGIC + _hdr() + _ch(1, "/a")
     )
-
-    saved_store = dict(ModelStore.store.get("McapSlice", {}))
-    # Simulate a fresh process where ModelStore has not registered McapSlice@v1 yet
-    ModelStore.store.pop("McapSlice", None)
-    ModelStore.store.pop("_McapSliceV1", None)
-    try:
-        restored = SignalSchema.deserialize(saved_schema).values["clip"]
-        assert restored is _McapSliceV1
-        assert list(restored.model_fields) == ["mcap", "start", "end", "topics"]
-
-        ModelStore.store.pop("McapSlice", None)
-        ModelStore.store.pop("_McapSliceV1", None)
-        reloaded = dc.read_dataset("legacy_mcap_slice", session=test_session)
-        rows = sorted(
-            reloaded.to_list("id", "clip", "opt_clip", "clips"), key=lambda r: r[0]
-        )
-        (_, loaded, opt1, list1), (_, loaded2, opt2, list2) = rows
-        for s in (loaded, loaded2, opt1, *list1):
-            assert isinstance(s, McapSlice)
-            assert type(s) is McapSlice
-            assert s.allow_full_scan is False
-            assert type(s.mcap) is McapFile
-        assert (loaded.start, loaded.end, loaded.topics) == (T0, T0 + SEC, ["/a"])
-        assert opt1 == McapSlice(
-            mcap=loaded.mcap, start=T0, end=T0 + SEC, topics=["/a"]
-        )
-        assert opt2 is None
-        assert list1 == [opt1]
-        assert list2 == []
-        msgs = list(loaded.messages())
-        assert len(msgs) == 1 and msgs[0].topic == "/a" and msgs[0].log_time == T0
-
-        def count_clip(clip: McapSlice) -> int:
-            return len(list(clip.messages()))
-
-        def count_opt(opt_clip: McapSlice | None) -> int:
-            return 0 if opt_clip is None else len(list(opt_clip.messages()))
-
-        def count_batch(clip: list[McapSlice]) -> list[int]:
-            return [len(list(c.messages())) for c in clip]
-
-        def wrong_type(clip: McapMetadata) -> int:
-            return len(clip.metadata)
-
-        assert reloaded.order_by("id").map(n=count_clip).to_values("n") == [1, 1]
-        assert reloaded.order_by("id").map(n=count_opt).to_values("n") == [1, 0]
-        assert reloaded.order_by("id").batch_map(n=count_batch, batch=2).to_values(
-            "n"
-        ) == [
-            1,
-            1,
-        ]
-        with pytest.raises(SignalResolvingError):
-            reloaded.map(n=wrong_type)
-
-        ModelStore.store.pop("McapSlice", None)
-        ModelStore.register(McapSlice)
-        assert ModelStore.get("McapSlice", 1, autoload=False) is _McapSliceV1
-    finally:
-        ModelStore.store["McapSlice"] = saved_store
-        ModelStore.register(McapSlice)
+    assert list(empty_valid.messages(allow_full_scan=True)) == []
 
 
-def test_mcap_slice_v1_containers_compat_map(tmp_dir, test_session):
-    from datachain.lib.mcap import _McapSliceV1
-    from datachain.lib.model_store import ModelStore
-    from datachain.lib.signal_schema import SignalResolvingError
+def test_messages_full_scan_failed_rewind_reopens(tmp_dir, test_session, mocker):
+    raw = build_mcap(finish=False)
+    mcap = make_mcap_file(tmp_dir, test_session, "rewind_fail.mcap", raw)
 
-    mcap = make_mcap_file(tmp_dir, test_session, "v1_containers.mcap", build_mcap())
-    clip1 = _McapSliceV1(mcap=mcap, start=T0, end=T0 + SEC, topics=["/a"])
-    clip2 = _McapSliceV1(mcap=mcap, start=T0 + SEC, end=T0 + 2 * SEC, topics=["/a"])
-    dc.read_values(
-        id=[1, 2],
-        clips=[[clip1], [clip2, clip1]],
-        opt_clips=[[clip1], None],
-        output={
-            "id": int,
-            "clips": list[_McapSliceV1],
-            "opt_clips": list[_McapSliceV1] | None,
-        },
-        session=test_session,
-    ).save("legacy_mcap_slice_containers")
+    class _RewindFailsAfterAdvance(io.BytesIO):
+        def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+            if whence == io.SEEK_SET and offset == 0 and self.tell() > 0:
+                raise ValueError("cannot rewind stream")
+            return super().seek(offset, whence)
 
-    saved_store = dict(ModelStore.store.get("McapSlice", {}))
-    ModelStore.store.pop("McapSlice", None)
-    ModelStore.store.pop("_McapSliceV1", None)
-    try:
-        reloaded = dc.read_dataset("legacy_mcap_slice_containers", session=test_session)
+    open_mock = mocker.patch.object(
+        mcap,
+        "_open_read",
+        side_effect=lambda *a, **kw: _RewindFailsAfterAdvance(raw),
+    )
+    assert len(list(mcap.messages(allow_full_scan=True))) == 9
+    assert open_mock.call_count == 2
 
-        def count_clips(clips: list[McapSlice]) -> int:
-            return sum(len(list(c.messages())) for c in clips)
 
-        def count_opt_clips(opt_clips: list[McapSlice] | None) -> int:
-            return (
-                -1
-                if opt_clips is None
-                else sum(len(list(c.messages())) for c in opt_clips)
-            )
+def test_try_get_summary_handles_large_summary_and_overflow(tmp_dir, test_session):
+    from datachain.lib.mcap import _try_get_summary
 
-        def count_opt_clips_nonnull(opt_clips: list[McapSlice]) -> int:
-            return (
-                -1
-                if opt_clips is None
-                else sum(len(list(c.messages())) for c in opt_clips)
-            )
+    buf = io.BytesIO()
+    w = McapWriter(buf, chunk_size=64)
+    w.start()
+    w.add_metadata("episode", {"seq": "0"})
+    schema = w.register_schema("Big", "raw", b"x" * (PARTIAL_READ_BLOCK_SIZE + 1024))
+    ch = w.register_channel("/a", "raw", schema)
+    w.add_message(ch, log_time=T0, data=b"ok", publish_time=T0)
+    w.finish()
+    raw = buf.getvalue()
 
-        def count_clips_batch(clips: list[list[McapSlice]]) -> list[int]:
-            return [sum(len(list(c.messages())) for c in row) for row in clips]
+    mcap = make_mcap_file(tmp_dir, test_session, "large_summary.mcap", raw)
+    assert mcap.metadata() == [McapMetadata(name="episode", metadata={"seq": "0"})]
+    assert len(list(mcap.messages(allow_full_scan=True))) == 1
 
-        def wrong_clips_type(clips: list[McapMetadata]) -> int:
-            return len(clips)
+    class _OverflowSeek(io.BytesIO):
+        def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+            if whence == io.SEEK_END:
+                raise OverflowError("offset too large")
+            return super().seek(offset, whence)
 
-        assert reloaded.order_by("id").map(n=count_clips).to_values("n") == [1, 2]
-        assert reloaded.order_by("id").map(n=count_opt_clips).to_values("n") == [1, -1]
-        assert reloaded.order_by("id").map(n=count_opt_clips_nonnull).to_values(
-            "n"
-        ) == [1, -1]
-        assert reloaded.order_by("id").batch_map(
-            n=count_clips_batch, batch=2
-        ).to_values("n") == [1, 2]
-        with pytest.raises(SignalResolvingError):
-            reloaded.map(n=wrong_clips_type)
-    finally:
-        ModelStore.store["McapSlice"] = saved_store
-        ModelStore.register(McapSlice)
+    assert _try_get_summary(_OverflowSeek(raw)) is None

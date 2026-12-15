@@ -37,7 +37,8 @@ def read_mcap(
         session: Session to use for the chain.
         settings: Settings to use for the chain.
         allow_full_scan: If `True`, read the whole file when an MCAP has no
-            complete footer summary section.
+            complete footer summary section. Pass `allow_full_scan=True` to
+            `.messages()` or `.metadata()` as well when reading unfinalized logs.
         kwargs: Parameters to pass to `read_storage`.
 
     Example:
@@ -71,11 +72,7 @@ def read_mcap(
         elif summary.messages:
             for start in range(summary.start, summary.end + 1, step):
                 yield McapSlice(
-                    mcap=mcap,
-                    start=start,
-                    end=start + step,
-                    topics=topics or [],
-                    allow_full_scan=allow_full_scan,
+                    mcap=mcap, start=start, end=start + step, topics=topics or []
                 )
 
     output: dict[str, Any] = (
