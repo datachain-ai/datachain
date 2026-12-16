@@ -3230,10 +3230,11 @@ class DatasetQuery:
                 chunked = query.steps[i].with_chunk(index, total)
                 if chunked is not None:
                     suffix = query.steps[i + 1 :]
+                    rand_idx = self._first_random_order_idx(suffix)
                     last_lim = max(
                         (
                             j
-                            for j, s in enumerate(suffix)
+                            for j, s in enumerate(suffix[:rand_idx])
                             if isinstance(s, (SQLLimit, SQLOffset))
                         ),
                         default=-1,
@@ -3242,19 +3243,24 @@ class DatasetQuery:
                         from .sample import SQLChunk
 
                         split = i + 2 + last_lim
+                        tail = self._chunk_limit(query.steps[split:], index, total)
                         query.steps = [
                             *query.steps[:split],
                             SQLChunk(index, total),
-                            *query.steps[split:],
+                            *tail,
                         ]
                     else:
+                        suffix = self._chunk_limit(suffix, index, total)
                         query.steps = [*query.steps[:i], chunked, *suffix]
                     break
             else:
+                rand_idx = self._first_random_order_idx(query.steps)
                 prior_lim = max(
                     (
                         j
-                        for j, s in enumerate(query.steps[:-1])
+                        for j, s in enumerate(
+                            query.steps[: min(rand_idx, len(query.steps) - 1)]
+                        )
                         if isinstance(s, (SQLLimit, SQLOffset))
                     ),
                     default=-1,
@@ -3322,11 +3328,35 @@ class DatasetQuery:
         return result.query_generator
 
     @staticmethod
-    def _chunk_limit(steps: list["Step"], index: int, total: int) -> list["Step"]:
-        if steps and isinstance(steps[-1], SQLLimit) and steps[-1].n > 0:
-            limit = steps[-1].n
-            chunk_n = limit // total + (1 if index < limit % total else 0)
-            return [*steps[:-1], SQLLimit(chunk_n)]
+    def _first_random_order_idx(steps: Sequence["Step"]) -> int:
+        for idx, step in enumerate(steps):
+            if isinstance(step, SQLOrderBy) and any(
+                isinstance(arg, rand) for arg in step.args
+            ):
+                return idx
+        return len(steps)
+
+    @classmethod
+    def _chunk_limit(cls, steps: list["Step"], index: int, total: int) -> list["Step"]:
+        if not steps:
+            return steps
+        if isinstance(steps[-1], SQLLimit):
+            lim_idx = len(steps) - 1
+        else:
+            rand_idx = cls._first_random_order_idx(steps)
+            lim_idx = max(
+                (
+                    j
+                    for j in range(rand_idx + 1, len(steps))
+                    if isinstance(steps[j], SQLLimit)
+                ),
+                default=-1,
+            )
+        if lim_idx >= 0:
+            step = steps[lim_idx]
+            if isinstance(step, SQLLimit) and step.n > 0:
+                chunk_n = step.n // total + (1 if index < step.n % total else 0)
+                return [*steps[:lim_idx], SQLLimit(chunk_n), *steps[lim_idx + 1 :]]
         return steps
 
     def cleanup(self) -> None:
