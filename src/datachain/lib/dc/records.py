@@ -17,6 +17,8 @@ from datachain.query import Session
 from datachain.query.schema import DEFAULT_DELIMITER
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from typing_extensions import ParamSpec
 
     from datachain.query.dataset import QueryStep
@@ -97,7 +99,7 @@ def create_records_dataset(
     session: Session | None = None,
     settings: dict | None = None,
     in_memory: bool = False,
-    source: "QueryStep | None" = None,
+    sources: "Sequence[QueryStep]" = (),
 ) -> "DataChain":
     """Create a temp dataset from pre-flattened records with caller-supplied
     ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
@@ -123,9 +125,9 @@ def create_records_dataset(
         for c in signal_schema.db_signals(as_columns=True)
     ]
 
-    if source is not None and content_hash is not None:
+    if sources and content_hash is not None:
         content_hash = hashlib.sha256(
-            (source.hash() + content_hash).encode()
+            ("".join(s.hash() for s in sources) + content_hash).encode()
         ).hexdigest()
     dsr = catalog.create_dataset(
         name,
@@ -165,7 +167,7 @@ def create_records_dataset(
         raise output_value_error(e, names, signal_schema) from e.__cause__
 
     # Finalize warehouse-derived metadata before marking the version COMPLETE.
-    if source is not None:
+    for source in sources:
         catalog.metastore.add_dataset_dependency(
             dsr, dataset_version, source.dataset, source.dataset_version
         )
@@ -255,7 +257,7 @@ def _read_records(
     session: Session | None,
     settings: dict | None,
     in_memory: bool = False,
-    source: "QueryStep | None" = None,
+    sources: "Sequence[QueryStep]" = (),
 ) -> "DataChain":
     if isinstance(to_insert, dict):
         to_insert = [to_insert]
@@ -282,5 +284,5 @@ def _read_records(
         session=session,
         settings=settings,
         in_memory=in_memory,
-        source=source,
+        sources=sources,
     )

@@ -44,9 +44,10 @@ chain.to_lance("output/shard.lance", table=False)  # single standalone .lance fi
 
 When exporting to storage, the `placement` parameter controls how file paths are constructed:
 
+- **`relpath`**: places [`TreeFile`](../references/data-types/treefile.md) rows at `relpath` (default for `TreeFile`)
 - **`filename`**: retains only the original filename, discards directories
 - **`filepath`**: preserves the relative directory structure
-- **`fullpath`**: prefixes paths with the storage host
+- **`fullpath`**: prefixes paths with the storage host (default for `File`)
 - **`etag`**: uses the file ETag with original extension (guarantees uniqueness)
 
 ```python
@@ -102,7 +103,7 @@ scores = chain.to_values("score")  # -> [0.9, 0.7, 0.3]
 rows = chain.to_list("file", "label")  # -> [(File, "cat"), (File, "dog")]
 ```
 
-For processing chain results, prefer `map()`/`gen()` over extracting and looping; they preserve parallelism and lineage.
+For processing chain results, prefer `map()`/`flat_map()` over extracting and looping; they preserve parallelism and lineage.
 
 ## Writing to Databases
 

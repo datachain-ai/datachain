@@ -48,6 +48,25 @@ logger = logging.getLogger("datachain")
 SELECT_BATCH_SIZE = 100_000  # number of rows to fetch at a time
 
 
+@attrs.frozen
+class UnnestColumnSpec:
+    """Specification for one SQL output column produced by ``unnest()``.
+
+    Attributes:
+        name: Output SQL column name.
+        sql_type: Target DataChain ``SQLType`` for the output column.
+        field_path: Backend-agnostic nested field path inside a structured
+            element (empty tuple for the element itself).
+        type_tag: Optional sentinel tag value for ``Optional[DataModel]``
+            presence columns.
+    """
+
+    name: str
+    sql_type: Any
+    field_path: tuple[str, ...] = ()
+    type_tag: str | None = None
+
+
 class AbstractWarehouse(ABC, Serializable):
     """
     Abstract Warehouse class, to be implemented by any Database Adapters
@@ -66,6 +85,10 @@ class AbstractWarehouse(ABC, Serializable):
     TMP_TABLE_NAME_PREFIX = "tmp_"
     INSERT_BATCH_SIZE: int = 10_000
     INSERT_FLUSH_INTERVAL: float = 2.0
+    # Bumped when full join results change, so checkpoints of the old ones miss.
+    FULL_JOIN_VERSION: int = 0
+    # Reading any row reads this many neighboring rows, e.g. a ClickHouse granule.
+    READ_GRANULE_SIZE: int = 1
 
     schema: "schema.Schema"
     db: "DatabaseEngine"
@@ -766,6 +789,7 @@ class AbstractWarehouse(ABC, Serializable):
             with_default(dr.c("rand", column="sys")),
             dr.c("location"),
             de.c(q, "source"),
+            *([with_default(dr.c("md5"))] if dr.col_name("md5") in dr.columns else []),
         ).select_from(q.outerjoin(dr.table, q.c.sys__id == dr.c("id", column="sys")))
 
     def get_node_by_path(self, dataset_rows: "DataTable", path: str) -> Node:
@@ -1151,6 +1175,21 @@ class AbstractWarehouse(ABC, Serializable):
             sa.select(sq)
             .select_from(sq.outerjoin(target_keys, on_clause))
             .where(target_keys.c["__dc_match"].is_(None))
+        )
+
+    def unnest_query(
+        self,
+        query: sa.Select,
+        source_col: str,
+        output_columns: Sequence[UnnestColumnSpec],
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> sa.Select:
+        """Explode a SQL array/list column into one row per element."""
+        raise NotImplementedError(
+            f"unnest() is not implemented for dialect {self.db.dialect.name!r}"
         )
 
     @abstractmethod

@@ -12,4 +12,6 @@
 
 ::: datachain.lib.mcap.McapTopic
 
+::: datachain.lib.mcap.McapMetadata
+
 ::: datachain.lib.mcap.McapMessage

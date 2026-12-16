@@ -706,3 +706,275 @@ def test_dataset_list_record_has_version_with_uuid(dataset_list_record):
 
     record = replace(dataset_list_record, _versions=[])
     assert record.has_version_with_uuid("anything") is False
+
+
+def test_added_file_columns_restricts_to_file_models_and_compatible_annotations():
+    import sqlalchemy as sa
+
+    from datachain.lib.data_model import DataModel
+    from datachain.lib.file import File, ImageFile, TextFile
+    from datachain.lib.signal_schema import SignalSchema
+    from datachain.query.dataset import _added_file_columns
+
+    class NonFileIntMd5(DataModel):
+        path: str = ""
+        md5: int = 0
+        is_deleted: int = 0
+
+    class NonFileStrMd5(DataModel):
+        path: str = ""
+        md5: str = "unset"
+        is_deleted: bool = False
+
+    class NullableMd5File(File):
+        md5: str | None = None  # type: ignore[assignment]
+        is_deleted: bool | None = None  # type: ignore[assignment]
+
+    class IntMd5File(File):
+        md5: int = 0  # type: ignore[assignment]
+        is_deleted: int = 0  # type: ignore[assignment]
+
+    class Wrapper(DataModel):
+        f: File
+        other: NonFileStrMd5
+
+    file_partial = SignalSchema({"file": File}).to_partial(
+        "file.path", "file.md5", "file.is_deleted"
+    )
+    img_partial = SignalSchema({"img": ImageFile}).to_partial(
+        "img.path", "img.md5", "img.is_deleted"
+    )
+    nonfile_partial = SignalSchema({"nf": NonFileStrMd5}).to_partial(
+        "nf.path", "nf.md5", "nf.is_deleted"
+    )
+
+    schema = SignalSchema(
+        {
+            "file": File,
+            "img": ImageFile,
+            "txt": TextFile,
+            "opt_file": File | None,
+            "union_item": File | NonFileStrMd5,
+            "opt_union": ImageFile | NonFileIntMd5 | None,
+            "wrap": Wrapper | None,
+            "nf_int": NonFileIntMd5,
+            "nf_str": NonFileStrMd5,
+            "null_md5_file": NullableMd5File,
+            "int_md5_file": IntMd5File,
+            "partial_file": file_partial.values["file"],
+            "partial_img": img_partial.values["img"],
+            "partial_nf": nonfile_partial.values["nf"],
+        }
+    )
+
+    md = sa.MetaData()
+    table = sa.Table(
+        "legacy",
+        md,
+        sa.Column("file__path", sa.String),
+        sa.Column("img__path", sa.String),
+        sa.Column("txt__path", sa.String),
+        sa.Column("opt_file___type_tag", sa.String),
+        sa.Column("opt_file__path", sa.String),
+        sa.Column("union_item___type_tag", sa.String),
+        sa.Column("union_item__File__path", sa.String),
+        sa.Column("union_item__NonFileStrMd5__path", sa.String),
+        sa.Column("opt_union___type_tag", sa.String),
+        sa.Column("opt_union__ImageFile__path", sa.String),
+        sa.Column("opt_union__NonFileIntMd5__path", sa.String),
+        sa.Column("wrap___type_tag", sa.String),
+        sa.Column("wrap__f__path", sa.String),
+        sa.Column("wrap__other__path", sa.String),
+        sa.Column("nf_int__path", sa.String),
+        sa.Column("nf_str__path", sa.String),
+        sa.Column("null_md5_file__path", sa.String),
+        sa.Column("int_md5_file__path", sa.String),
+        sa.Column("partial_file__path", sa.String),
+        sa.Column("partial_img__path", sa.String),
+        sa.Column("partial_nf__path", sa.String),
+    )
+
+    added = {col.name: col for col in _added_file_columns(table, schema)}
+
+    non_nullable_roots = (
+        "file",
+        "img",
+        "txt",
+        "partial_file",
+        "partial_img",
+    )
+    nullable_roots = (
+        "opt_file",
+        "union_item__File",
+        "opt_union__ImageFile",
+        "wrap__f",
+    )
+    expected = {
+        f"{root}__{field}"
+        for root in (*non_nullable_roots, *nullable_roots)
+        for field in ("md5", "is_deleted")
+    }
+    assert set(added) == expected
+
+    for root in non_nullable_roots:
+        for field in ("md5", "is_deleted"):
+            assert not getattr(added[f"{root}__{field}"].type, "dc_nullable", False)
+
+    for root in nullable_roots:
+        for field in ("md5", "is_deleted"):
+            assert getattr(added[f"{root}__{field}"].type, "dc_nullable", False)
+
+
+def test_added_file_columns_rejects_sibling_physical_name_collision(test_session):
+    import sqlalchemy as sa
+
+    import datachain as dc
+    from datachain.lib.data_model import DataModel
+    from datachain.lib.file import File
+    from datachain.lib.signal_schema import SignalSchema, SignalSchemaError
+    from datachain.query.dataset import _added_file_columns
+
+    class Wrapper(DataModel):
+        file: File
+        file__md5: str = "labels"
+
+    class UpperCaseWrapper(DataModel):
+        file: File
+        file__MD5: str = "labels"  # noqa: N815
+
+    md = sa.MetaData()
+    table = sa.Table(
+        "legacy_collision",
+        md,
+        sa.Column("w__file__path", sa.String),
+        sa.Column("w__file__md5", sa.String),
+    )
+    with pytest.raises(SignalSchemaError, match=r"w\.file\.md5.*w\.file__md5"):
+        _added_file_columns(table, SignalSchema({"w": Wrapper}))
+
+    case_table = sa.Table(
+        "legacy_case_collision",
+        md,
+        sa.Column("w__file__path", sa.String),
+        sa.Column("w__file__MD5", sa.String),
+    )
+    with pytest.raises(SignalSchemaError, match=r"w\.file\.md5.*w\.file__MD5"):
+        _added_file_columns(case_table, SignalSchema({"w": UpperCaseWrapper}))
+
+    top_table = sa.Table(
+        "legacy_top_collision",
+        md,
+        sa.Column("file__path", sa.String),
+        sa.Column("file__md5", sa.String),
+    )
+    with pytest.raises(SignalSchemaError, match=r"file\.md5.*file__md5"):
+        _added_file_columns(top_table, SignalSchema({"file": File, "file__md5": str}))
+
+    # Simulate a stored dataset with w.file (8 fields) and sibling w.file__md5.
+    class LegacyFile(DataModel):
+        source: str = ""
+        path: str = ""
+        size: int = 0
+        version: str = ""
+        etag: str = ""
+        is_latest: bool = True
+        last_modified: datetime = datetime(1970, 1, 1, tzinfo=UTC)
+        location: dict | list[dict] | None = None
+
+    class LegacyWrapper(DataModel):
+        file: LegacyFile
+        file__md5: str = "labels"
+
+    ds = dc.read_values(
+        w=[LegacyWrapper(file=LegacyFile(path="p"), file__md5="labels")],
+        session=test_session,
+    ).save("colliding_wrapper")
+    metastore = test_session.catalog.metastore
+    raw_schema = SignalSchema({"w": Wrapper}).serialize()
+    for ct in raw_schema.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and ct.get("name", "").startswith("File@"):
+            ct["fields"].pop("md5", None)
+            ct["fields"].pop("is_deleted", None)
+    metastore.update_dataset_version(
+        ds.dataset, ds.dataset.latest_version, feature_schema=raw_schema
+    )
+    with pytest.raises(SignalSchemaError, match=r"w\.file\.md5.*w\.file__md5"):
+        dc.read_dataset("colliding_wrapper", session=test_session).to_values("w")
+
+    class DeletedWrapper(DataModel):
+        file: File
+        file__is_deleted: bool = True
+
+    class LegacyDeletedWrapper(DataModel):
+        file: LegacyFile
+        file__is_deleted: bool = True
+
+    ds_del = dc.read_values(
+        w=[LegacyDeletedWrapper(file=LegacyFile(path="p"), file__is_deleted=True)],
+        session=test_session,
+    ).save("colliding_deleted_wrapper")
+    raw_del_schema = SignalSchema({"w": DeletedWrapper}).serialize()
+    for ct in raw_del_schema.get("_custom_types", {}).values():
+        if isinstance(ct, dict) and ct.get("name", "").startswith("File@"):
+            ct["fields"].pop("md5", None)
+            ct["fields"].pop("is_deleted", None)
+    metastore.update_dataset_version(
+        ds_del.dataset, ds_del.dataset.latest_version, feature_schema=raw_del_schema
+    )
+    with pytest.raises(
+        SignalSchemaError, match=r"w\.file\.is_deleted.*w\.file__is_deleted"
+    ):
+        dc.read_dataset("colliding_deleted_wrapper", session=test_session).to_values(
+            "w"
+        )
+
+    class UpperDeletedWrapper(DataModel):
+        file: File
+        file__IS_DELETED: bool = True  # noqa: N815
+
+    upper_del_table = sa.Table(
+        "legacy_upper_deleted_collision",
+        md,
+        sa.Column("w__file__path", sa.String),
+        sa.Column("w__file__IS_DELETED", sa.Boolean),
+    )
+    with pytest.raises(
+        SignalSchemaError, match=r"w\.file\.is_deleted.*w\.file__IS_DELETED"
+    ):
+        _added_file_columns(upper_del_table, SignalSchema({"w": UpperDeletedWrapper}))
+
+
+def test_key_present_treats_empty_string_tag_as_absent():
+    import sqlalchemy as sa
+
+    from datachain.lib.file import File
+    from datachain.lib.signal_schema import SignalSchema
+    from datachain.query.dataset import _added_file_columns
+
+    engine = sa.create_engine("sqlite:///:memory:")
+    md = sa.MetaData()
+    table = sa.Table(
+        "legacy_tags",
+        md,
+        sa.Column("id", sa.Integer),
+        sa.Column("opt___type_tag", sa.String),
+        sa.Column("opt__path", sa.String),
+    )
+    md.create_all(engine)
+    added = _added_file_columns(table, SignalSchema({"opt": File | None}))
+    assert [c.name for c in added] == ["opt__md5", "opt__is_deleted"]
+
+    with engine.begin() as conn:
+        conn.execute(
+            table.insert(),
+            [
+                {"id": 1, "opt___type_tag": "File", "opt__path": "a"},
+                {"id": 2, "opt___type_tag": None, "opt__path": None},
+                {"id": 3, "opt___type_tag": "", "opt__path": ""},
+            ],
+        )
+        rows = conn.execute(
+            sa.select(table.c.id, *added).select_from(table).order_by(table.c.id)
+        ).fetchall()
+    engine.dispose()
+    assert rows == [(1, "", False), (2, None, None), (3, None, None)]

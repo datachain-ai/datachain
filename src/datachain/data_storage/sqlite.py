@@ -1,8 +1,10 @@
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from datetime import date, datetime, time
 from functools import cached_property, partial, wraps
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any
@@ -22,9 +24,9 @@ from sqlalchemy import (
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable, DropTable
 from sqlalchemy.sql import func
-from sqlalchemy.sql.elements import BinaryExpression, BooleanClauseList
 from sqlalchemy.sql.expression import cast
 from sqlalchemy.sql.selectable import Select
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 import datachain.sql.sqlite
 from datachain import json
@@ -39,6 +41,7 @@ from datachain.data_storage.codec import (
 )
 from datachain.data_storage.db_engine import DatabaseEngine
 from datachain.data_storage.schema import DefaultSchema
+from datachain.data_storage.warehouse import UnnestColumnSpec
 from datachain.data_storage.writer import ID_BITS, LEDGER_COLUMNS
 from datachain.dataset import DatasetRecord, StorageURI
 from datachain.error import (
@@ -46,6 +49,7 @@ from datachain.error import (
     OutdatedDatabaseSchemaError,
     TableMissingError,
 )
+from datachain.lib.utils import unique_name
 from datachain.namespace import Namespace
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -56,7 +60,16 @@ from datachain.sql.sqlite.base import (
     load_usearch_extension,
 )
 from datachain.sql.sqlite.types import adapt_array
-from datachain.sql.types import Array, DateTime
+from datachain.sql.types import (
+    JSON,
+    Array,
+    Binary,
+    Boolean,
+    DateTime,
+    Float,
+    Int,
+    String,
+)
 from datachain.utils import DataChainDir
 
 if TYPE_CHECKING:
@@ -65,10 +78,17 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.base import Engine
     from sqlalchemy.schema import SchemaItem
     from sqlalchemy.sql._typing import _FromClauseArgument, _OnClauseArgument
-    from sqlalchemy.sql.elements import ColumnElement
+    from sqlalchemy.sql.elements import ClauseElement, ColumnElement
 
 
 logger = logging.getLogger("datachain")
+
+_SQLITE_ADAPTER_LOCK = threading.Lock()
+_PANDAS_SQLITE_ADAPTER_KEYS = (
+    (date, sqlite3.PrepareProtocol),
+    (datetime, sqlite3.PrepareProtocol),
+    (time, sqlite3.PrepareProtocol),
+)
 
 RETRY_START_SEC = 0.01
 RETRY_MAX_TIMES = 10
@@ -319,6 +339,21 @@ class SQLiteDatabaseEngine(DatabaseEngine):
             extend_existing=True,
         )
 
+    @classmethod
+    def compile_to_args(
+        cls, statement: "ClauseElement", **kwargs
+    ) -> tuple[str] | tuple[str, dict[str, Any]]:
+        args = super().compile_to_args(statement, **kwargs)
+        if len(args) == 2:
+            sql, params = args
+            if any(isinstance(v, datetime) for v in params.values()):
+                params = {
+                    k: adapt_datetime(v) if isinstance(v, datetime) else v
+                    for k, v in params.items()
+                }
+            return sql, params
+        return args
+
     @retry_sqlite_locks
     def execute(self, query) -> sqlite3.Cursor:
         if self.is_closed:
@@ -414,14 +449,31 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
         chunksize = self.max_variable_number // num_columns
 
-        return df.to_sql(
-            table_name,
-            self.db,
-            if_exists="append",
-            index=False,
-            method="multi",
-            chunksize=chunksize,
-        )
+        # pandas.io.sql.SQLiteTable._register_date_adapters() overwrites the
+        # global sqlite3 datetime adapter with val.isoformat(" "), which keeps
+        # timezone offsets and breaks comparisons against DataChain's naive UTC
+        # strings. Restore sqlite3's adapter table after to_sql completes.
+        with _SQLITE_ADAPTER_LOCK:
+            prev_adapters = {
+                k: sqlite3.adapters[k]
+                for k in _PANDAS_SQLITE_ADAPTER_KEYS
+                if k in sqlite3.adapters
+            }
+            try:
+                return df.to_sql(
+                    table_name,
+                    self.db,
+                    if_exists="append",
+                    index=False,
+                    method="multi",
+                    chunksize=chunksize,
+                )
+            finally:
+                for k in _PANDAS_SQLITE_ADAPTER_KEYS:
+                    if k in prev_adapters:
+                        sqlite3.adapters[k] = prev_adapters[k]
+                    else:
+                        sqlite3.adapters.pop(k, None)
 
     def cursor(self, factory=None):
         if factory is None:
@@ -845,6 +897,8 @@ class SQLiteWarehouse(AbstractWarehouse):
     This is currently used for the local cli.
     """
 
+    FULL_JOIN_VERSION = 1  # keeps duplicate rows
+
     db: SQLiteDatabaseEngine
 
     def __init__(
@@ -1016,47 +1070,162 @@ class SQLiteWarehouse(AbstractWarehouse):
         """
         Join two tables together.
         """
+        joined = sqlalchemy.join(left, right, onclause, isouter=full or not inner)
+        left_rows = sqlalchemy.select(*columns).select_from(joined)
         if not full:
-            join_query = sqlalchemy.join(
-                left,
-                right,
-                onclause,
-                isouter=not inner,
-            )
-            return sqlalchemy.select(*columns).select_from(join_query)
+            return left_rows
 
-        left_right_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(left, right, onclause, isouter=True)
+        # SQLite can build an automatic lookup index for each LEFT JOIN.
+        marker = unique_name("__dc_present", {c.name.lower() for c in joined.left.c})
+        on_ids = {id(e) for e in iterate(joined.onclause)}
+        keys = [c for c in joined.left.c if id(c) in on_ids]
+        marked_left = (
+            sqlalchemy.select(*keys, sqlalchemy.literal(1).label(marker))
+            .select_from(joined.left)
+            .subquery()
         )
-        right_left_join = sqlalchemy.select(*columns).select_from(
-            sqlalchemy.join(right, left, onclause, isouter=True)
-        )
+        # Right-only rows match no left row, so other left columns are NULL.
+        replacements = {
+            c: marked_left.c[c.name]
+            if id(c) in on_ids
+            else sqlalchemy.type_coerce(sqlalchemy.null(), c.type)
+            for c in joined.left.c
+        }
 
-        def add_left_rows_filter(exp: BinaryExpression):
-            """
-            Adds filter to right_left_join to remove unmatched left table rows by
-            getting column names that need to be NULL from BinaryExpressions in onclause
-            """
-            return right_left_join.where(
-                getattr(left.c, exp.left.name) == None  # type: ignore[union-attr] # noqa: E711
+        def rebind(expr):
+            return replacement_traverse(expr, {}, replacements.get)
+
+        right_only = (
+            sqlalchemy.select(*(rebind(c) for c in columns))
+            .select_from(
+                sqlalchemy.join(
+                    joined.right, marked_left, rebind(joined.onclause), isouter=True
+                )
             )
-
-        if isinstance(onclause, BinaryExpression):
-            right_left_join = add_left_rows_filter(onclause)
-
-        if isinstance(onclause, BooleanClauseList):
-            for c in onclause.get_children():
-                if isinstance(c, BinaryExpression):
-                    right_left_join = add_left_rows_filter(c)
-
-        union_cte = sqlalchemy.union(left_right_join, right_left_join).cte()
-        return sqlalchemy.select(*union_cte.c).select_from(union_cte)
+            .where(marked_left.c[marker].is_(None))
+        )
+        rows = left_rows.union_all(right_only).cte()
+        return sqlalchemy.select(*rows.c).select_from(rows)
 
     def _system_row_number_expr(self):
         return func.row_number().over()
 
     def _system_random_expr(self):
         return self._system_row_number_expr() * 1103515245 + 12345
+
+    @staticmethod
+    def _decode_json_array_elem(je: Any, spec_sql_type: Any) -> Any:
+        is_json_text = sqlalchemy.and_(
+            je.c.type == "text", func.json_valid(je.c.value) == 1
+        )
+        if isinstance(spec_sql_type, (Int, Float, Boolean, DateTime)):
+            return sqlalchemy.case(
+                (is_json_text, func.json_extract(je.c.value, "$")),
+                else_=je.c.value,
+            )
+        if isinstance(spec_sql_type, String):
+            inner_cases: list[tuple[Any, Any]] = [
+                (
+                    func.json_type(je.c.value) == "text",
+                    func.json_extract(je.c.value, "$"),
+                ),
+            ]
+            if getattr(spec_sql_type, "dc_nullable", False):
+                inner_cases.append(
+                    (func.json_type(je.c.value) == "null", sqlalchemy.null())
+                )
+            return sqlalchemy.case(
+                (is_json_text, sqlalchemy.case(*inner_cases, else_=je.c.value)),
+                else_=je.c.value,
+            )
+        if isinstance(spec_sql_type, (Array, JSON)):
+            return sqlalchemy.case(
+                (
+                    sqlalchemy.and_(je.c.type == "text", je.c.value == "null"),
+                    sqlalchemy.null(),
+                ),
+                else_=je.c.value,
+            )
+        return je.c.value
+
+    def unnest_query(
+        self,
+        query: "Select",
+        source_col: str,
+        output_columns: Sequence[UnnestColumnSpec],
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> "Select":
+        src = query.subquery()
+        src_col = src.c[source_col]
+        is_json_array_elem = isinstance(getattr(src_col.type, "item_type", None), JSON)
+        je = (
+            func.json_each(src_col)
+            .table_valued("key", "value", "type")
+            .alias("__dc_unnest")
+        )
+        joined = src.join(je, sqlalchemy.true(), isouter=keep_empty)
+
+        drop_names = {c.name for c in output_columns}
+        if drop_source:
+            drop_names.add(source_col)
+        if index_col is not None:
+            drop_names.add(index_col[0])
+
+        select_cols: list[Any] = [
+            c
+            for c in src.c
+            if c.name not in drop_names and not c.name.startswith("sys__")
+        ]
+
+        for spec in output_columns:
+            spec_sql_type = String() if spec.sql_type is str else spec.sql_type
+            if isinstance(spec_sql_type, type):
+                spec_sql_type = spec_sql_type()
+
+            json_path = "$." + ".".join(spec.field_path) if spec.field_path else None
+            if spec.type_tag is not None:
+                check_expr = (
+                    je.c.value
+                    if json_path is None
+                    else func.json_extract(je.c.value, json_path)
+                )
+                raw_expr: Any = sqlalchemy.case(
+                    (check_expr.is_not(None), sqlalchemy.literal(spec.type_tag)),
+                    else_=sqlalchemy.null(),
+                )
+            elif json_path is not None:
+                raw_expr = func.json_extract(je.c.value, json_path)
+            elif is_json_array_elem:
+                raw_expr = self._decode_json_array_elem(je, spec_sql_type)
+            else:
+                raw_expr = je.c.value
+
+            # Normalize JSON ISO-8601 datetime strings (e.g. "...T...Z" or "+02:00")
+            # to SQLite's native storage format ("YYYY-MM-DD HH:MM:SS[.ffffff]")
+            # so SQL comparisons, ORDER BY, and group_runs() match native columns.
+            if spec.type_tag is None:
+                if isinstance(spec_sql_type, DateTime):
+                    raw_expr = func.dt_cast(raw_expr)
+                elif isinstance(spec_sql_type, Binary):
+                    # json_extract returns UTF-8 TEXT for Pydantic-dumped bytes;
+                    # cast to LargeBinary (SQLite BLOB) so SQL ops match native columns.
+                    raw_expr = sqlalchemy.cast(raw_expr, sqlalchemy.LargeBinary)
+
+            select_cols.append(
+                sqlalchemy.type_coerce(raw_expr, spec_sql_type).label(spec.name)
+            )
+
+        if index_col is not None:
+            idx_name, idx_sql_type = index_col
+            select_cols.append(
+                sqlalchemy.type_coerce(je.c.key, idx_sql_type).label(idx_name)
+            )
+
+        inner = sqlalchemy.select(*select_cols).select_from(joined).subquery()
+        return sqlalchemy.select(*inner.c).select_from(inner)
 
     def create_pre_udf_table(self, query: "Select", name: str) -> "Table":
         """

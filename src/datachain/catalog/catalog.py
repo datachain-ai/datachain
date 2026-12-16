@@ -597,12 +597,14 @@ class Catalog:
         return Session.get(catalog=self)._with_catalog(self)
 
     def get_init_params(self) -> dict[str, Any]:
-        return {
+        params: dict[str, Any] = {
             **self._init_params,
             "client_config": self.client_config,
             "source_client_configs": self.source_client_configs,
-            "lance_storage_options": self.lance_storage_options,
         }
+        if self.lance_storage_options:
+            params["lance_storage_options"] = self.lance_storage_options
+        return params
 
     def copy(self, cache=True, db=True):
         """

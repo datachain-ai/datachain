@@ -122,14 +122,17 @@ nav:
           - Data Types:
               - Overview: references/data-types/index.md
               - File: references/data-types/file.md
+              - TreeFile: references/data-types/treefile.md
               - TextFile: references/data-types/textfile.md
               - ImageFile: references/data-types/imagefile.md
               - VideoFile: references/data-types/videofile.md
               - AudioFile: references/data-types/audiofile.md
               - TarVFile: references/data-types/tarvfile.md
+              - ZipVFile: references/data-types/zipvfile.md
               - ArrowRow: references/data-types/arrowrow.md
               - ZarrStore: references/data-types/zarrstore.md
               - McapFile: references/data-types/mcapfile.md
+              - LeRobot: references/data-types/lerobot.md
               - BBox: references/data-types/bbox.md
               - Pose: references/data-types/pose.md
               - Segment: references/data-types/segment.md
@@ -140,12 +143,15 @@ nav:
               - Aggregate: references/functions/aggregate.md
               - Array: references/functions/array.md
               - Conditional: references/functions/conditional.md
+              - JSON: references/functions/json.md
               - Numeric: references/functions/numeric.md
               - Path: references/functions/path.md
               - Random: references/functions/random.md
               - String: references/functions/string.md
               - Window: references/functions/window.md
           - LLM: references/llm.md
+          - Evals: references/evals.md
+          - Checks: references/checks.md
           - Toolkit: references/toolkit.md
       - 📖 CLI Reference:
           - Overview: commands/index.md

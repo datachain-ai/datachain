@@ -190,7 +190,9 @@ def test_batch_map_nested_outputs_and_params(test_session):
 
 @pytest.mark.parametrize("prefetch", [0, 2])
 @pytest.mark.parametrize("parallel", [False, 2])
-def test_batch_map_files(test_session_tmpfile, tmp_path, prefetch, parallel):
+def test_batch_map_files(
+    test_session_tmpfile, tmp_path, http_server, prefetch, parallel
+):
     for i in range(5):
         (tmp_path / f"{i}.txt").write_text(str(i))
 
@@ -208,7 +210,7 @@ def test_batch_map_files(test_session_tmpfile, tmp_path, prefetch, parallel):
                 result.append(stream.read().decode())
         return result
 
-    files = [dc.File(source=tmp_path.as_uri(), path=f"{i}.txt") for i in range(5)]
+    files = [dc.File(source=http_server, path=f"{i}.txt", size=1) for i in range(5)]
     result = (
         dc.read_values(file=files, session=test_session_tmpfile)
         .settings(prefetch=prefetch, parallel=parallel)

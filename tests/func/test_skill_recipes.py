@@ -172,8 +172,8 @@ def _write_video(path, seconds):
     av = pytest.importorskip("av")
     with av.open(str(path), "w") as container:
         stream = container.add_stream("mpeg4", rate=1)
-        stream.width = stream.height = 16
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
         for _ in range(seconds):
             container.mux(stream.encode(av.VideoFrame(16, 16, "yuv420p")))
         container.mux(stream.encode())
@@ -280,7 +280,10 @@ def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skippe
     (call,) = re.findall(r"`(dc\.read_parquet\(\S+meta/episodes/\S+\))`", _skill())
     episodes = eval(call, recipe)  # noqa: S307
 
-    assert dc.read_lerobot(recipe["root"], update=True).count() == 2
+    assert dc.read_lerobot(recipe["root"], update=True, missing="skip").count() == 2
+    with pytest.raises(FileNotFoundError):
+        dc.read_lerobot(recipe["root"], update=True)
+    assert dc.read_lerobot(recipe["root"], update=True, missing="keep").count() == 3
     assert episodes.order_by("episode_index").to_list(
         "episode_index", "stats_action_mean"
     ) == [(0, [1.0, 2.0]), (1, [3.0, 4.0]), (2, [5.0, 6.0])]

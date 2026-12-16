@@ -20,9 +20,9 @@ all_files = dc.read_storage("az://container/data/")
 
 The `type=` parameter selects the right File subclass (`ImageFile`, `VideoFile`, `AudioFile`, `TextFile`). Without it, files are plain `File` objects with binary access.
 
-The chain runs over a saved listing of the storage, a snapshot that later runs reuse. A saved listing of the URI, or of a prefix above it, younger than 4 hours is reused; otherwise the storage is listed and saved, and `update=True` lists it again. `dc.listings()` shows the saved listings. On a versioned bucket the chain holds current objects; `versions=False` lists faster and leaves old versions out of the snapshot.
+The chain runs over a saved listing of the storage, a snapshot that later runs reuse. A saved listing of the URI, or of a prefix above it, younger than 4 hours is reused; otherwise the storage is listed and saved, and `update=True` lists it again. `dc.listings()` shows the saved listings. On a versioned bucket the chain holds current objects by default; for old versions and deleted objects see [Versioned Buckets](listing-storage.md#versioned-buckets).
 
-For public buckets, pass `anon=True` explicitly; for explicit keys or an S3-compatible storage such as MinIO, pass `client_config`:
+A public bucket is detected; `anon=True` skips the detection. For explicit keys or an S3-compatible storage such as MinIO, pass `client_config`:
 
 ```python
 chain = dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)
@@ -242,7 +242,9 @@ import datachain as dc
 # joint states are logged at 15 Hz; find logs that recorded less
 joints = dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
 hz = dc.C("summary.messages") / dc.C("summary.duration")
-dropped = joints.mutate(hz=hz).filter(dc.C("hz") < 14)
+dropped = (
+    joints.filter(dc.C("summary.duration") > 0).mutate(hz=hz).filter(dc.C("hz") < 14)
+)
 ```
 
 ```python
@@ -277,54 +279,104 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Files need a complete summary section. Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+By default (`missing="raise"`), `read_mcap()` raises `FileError` on recordings without a complete summary (e.g. crashed before finalizing or written without statistics). Pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan those files from the start (slower, since the whole file is read), `missing="skip"` to drop them with a warning, or `missing="keep"` (when `duration` is not set) to keep them in the chain with `summary=None`.
+
+Windows seek only in files with chunk indexes (the MCAP writers' default); for files without them, process each file in one pass with `mcap.messages(topics)` (or `mcap.messages(topics, allow_full_scan=True)` on unfinalized logs) on the rows of `dc.read_mcap(path)`.
+
+**Custom episodes or intervals** compose cleanly from `mcap.metadata()` or a joined sidecar table using `dc.McapSlice` and `.windows(duration)`:
+
+```python
+def episode_windows(mcap: dc.McapFile):
+    for rec in mcap.metadata("episode"):
+        # `end` is exclusive; use int(end_ns) + 1 if your metadata end_ns is inclusive
+        ep = dc.McapSlice(
+            mcap=mcap,
+            start=int(rec.metadata["start_ns"]),
+            end=int(rec.metadata["end_ns"]),
+            topics=["/joint_states"],
+        )
+        for win in ep.windows(10):
+            yield rec.metadata.get("task"), win
+
+
+windows = (
+    dc.read_mcap("s3://bucket/logs/")
+    .settings(prefetch=0)
+    .gen(
+        episode_windows,
+        params=["mcap"],
+        output={"task": str | None, "mcap": dc.McapSlice},
+    )
+)
+```
 
 ## LeRobot Datasets
 
-`dc.read_lerobot()` reads a [LeRobot](https://github.com/huggingface/lerobot) v3 dataset as a row per episode: its metadata (`episode_index`, `length`, `tasks`, ...) and, under `videos`, a `VideoFragment` per camera that points into the shared mp4. Only the metadata is read, so the rows are ready in seconds; the videos are not downloaded. Column names and camera keys are normalized like `read_parquet` columns, e.g. `observation.image` becomes `videos.observation_image`.
+`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v3 datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only `meta/` files are read upfront; videos and frame data are loaded lazily on access. Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
 
-**Questions about episodes and frames run as SQL, without touching the videos.**
+**Filter episodes and combine campaigns without touching videos or frame data:**
 
 ```python
 import datachain as dc
 
-episodes = dc.read_lerobot("hf://datasets/lerobot/pusht")
-fps = 10  # "fps" in meta/info.json
-
-# hours of data, and how many episodes are longer than 20 s
-hours = episodes.sum("length") / fps / 3600
-long_ones = episodes.filter(dc.C("length") > 20 * fps).count()
+episodes = dc.read_lerobot(
+    ["s3://bucket/campaign_a/", "s3://bucket/campaign_b/"],
+    anon=True,
+)
+long_ones = episodes.filter(dc.C("length") > 20 * dc.C("source.fps")).count()
+healthy = episodes.filter(dc.func.array.length("issues") == 0)
 ```
 
+**Read only the frames you need per episode with `frames.to_pandas()` or `frames.to_arrow()`** (reading only intersecting row groups when uncached):
+
 ```python
-# short episodes that reached a high reward, from the per-frame table
-frames = dc.read_parquet("hf://datasets/lerobot/pusht/data/")
-max_reward = dc.func.max("next_reward")
-rewards = frames.group_by(reward=max_reward, partition_by="episode_index")
-episodes = episodes.merge(rewards, on="episode_index")
-good = episodes.filter((dc.C("reward") > 0.9) & (dc.C("length") < 150))
+def max_reward(frames: dc.LeRobotFrames | None) -> float | None:
+    if frames is None:
+        return None
+    return float(frames.to_pandas(columns=["next.reward"])["next.reward"].max())
+
+
+good = (
+    episodes.settings(parallel=8)
+    .map(reward=max_reward, params=["frames"])
+    .filter((dc.C("reward") > 0.9) & (dc.C("length") < 150))
+)
 ```
 
-**Questions about the video run your Python code on the frames of each episode.** Decoding a fragment seeks to that episode's span of the shared mp4 instead of reading the whole file. Episodes are processed in parallel, and the results become columns you can filter with SQL again:
+**Process episode video in parallel.** Each `VideoFragment` seeks to its episode's span in the shared mp4 (with `settings(cache=True)`, each mp4 downloads once and is reused across episodes):
 
 ```python
-def motion(cam: dc.VideoFragment) -> float:
-    start, end = round(cam.start * fps), round(cam.end * fps)
-    sampled = cam.video.get_frames(start, end, fps)  # a frame per second
+def motion(cam: dc.VideoFragment | None, source: dc.LeRobotSource) -> float:
+    if cam is None:
+        return 0.0
+    fps = round(source.fps)
+    sampled = cam.video.get_frames(round(cam.start * fps), round(cam.end * fps), fps)
     frames = [f.get_np().astype("float32") for f in sampled]
     diffs = [abs(a - b).mean() for a, b in zip(frames, frames[1:])]
     return float(sum(diffs) / len(diffs)) if diffs else 0.0
+
+
+stuck = (
+    good.settings(parallel=8)
+    .map(motion=motion, params=["videos.observation_image", "source"])
+    .filter(dc.C("motion") < 1.0)
+)
 ```
+
+By default (`missing="raise"`), missing data or video files raise `FileNotFoundError` (or `ValueError` for corrupt bounds); pass `missing="keep"` to keep the row with `None` in the missing field and details in `issues`, or `missing="skip"` to drop it with a warning. `stats/` columns are skipped—use `dc.read_parquet("<root>/meta/episodes/")` if you need them.
+
+**Train in PyTorch with `.to_pytorch_lerobot()`** (requires `datachain[torch]`, plus `datachain[video]` for video cameras):
 
 ```python
-camera = "videos.observation_image"
-scored = good.settings(parallel=8).map(motion=motion, params=[camera])
-stuck = scored.filter(dc.C("motion") < 1.0)  # the scene barely changes
+from torch.utils.data import DataLoader
+
+ds = (
+    healthy.order_by("uid")
+    .settings(cache=True)
+    .to_pytorch_lerobot(delta_timestamps={"action": [0.0, 0.1]})  # 10 FPS
+)
+loader = DataLoader(ds, batch_size=32, shuffle=True, num_workers=4)
 ```
-
-Many episodes share one mp4. A function that takes a fragment seeks to that episode's span instead of reading the whole file; with `settings(cache=True)` each mp4 downloads once and is reused by the other episodes.
-
-Episodes with a camera file missing from storage are skipped with a warning, and the `stats/` columns are left out: `dc.read_parquet("<root>/meta/episodes/")` has every episode with its stats.
 
 ## SQL Databases
 

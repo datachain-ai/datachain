@@ -11,6 +11,7 @@ BUILTIN_MODELS = {
     "AudioFile": "datachain.lib.file",
     "AudioFragment": "datachain.lib.file",
     "BBox": "datachain.model.bbox",
+    "Check": "datachain.checks.types",
     "DatasetInfo": "datachain.lib.dataset_info",
     "File": "datachain.lib.file",
     "HFAudio": "datachain.lib.hf",
@@ -19,18 +20,24 @@ BUILTIN_MODELS = {
     "Image": "datachain.lib.file",
     "ImageFile": "datachain.lib.file",
     "Laion": "datachain.lib.webdataset_laion",
+    "LeRobotFrames": "datachain.lib.lerobot",
+    "LeRobotSource": "datachain.lib.lerobot",
     "ListingInfo": "datachain.lib.listing_info",
     "McapFile": "datachain.lib.mcap",
     "McapMessage": "datachain.lib.mcap",
+    "McapMetadata": "datachain.lib.mcap",
     "McapSlice": "datachain.lib.mcap",
     "McapSummary": "datachain.lib.mcap",
     "McapTopic": "datachain.lib.mcap",
     "OBBox": "datachain.model.bbox",
     "Pose": "datachain.model.pose",
     "Pose3D": "datachain.model.pose",
+    "Score": "datachain.evals.types",
     "Segment": "datachain.model.segment",
     "Sys": "datachain.lib.dc.utils",
     "TextFile": "datachain.lib.file",
+    "TreeFile": "datachain.lib.tree_file",
+    "Usage": "datachain.llm.types",
     "Video": "datachain.lib.file",
     "VideoFile": "datachain.lib.file",
     "VideoFragment": "datachain.lib.file",
@@ -110,6 +117,7 @@ class ModelStore:
         unique_name = model.__name__
         version = ModelStore.get_version(model)
         is_builtin = model.__module__ == BUILTIN_MODELS.get(base_name)
+        is_synthetic = bool(vars(model).get("_is_synthetic", False))
 
         # Register under both:
         # - `base_name` (logical/original name, from `_modelstore_base_name` when set)
@@ -117,15 +125,24 @@ class ModelStore:
         #   `ModelStore.get("Foo", 1)` after deserialization/restore.
         # - `unique_name` (Python class `__name__`, e.g. `Foo_v1`) so callers can also
         #   resolve by the runtime class name.
-        for name in (base_name, unique_name):
+        names = (
+            (base_name,) if unique_name.startswith("_") else (base_name, unique_name)
+        )
+        for name in names:
             versions = cls.store.setdefault(name, {})
+            existing = versions.get(version)
+            if is_synthetic:
+                versions.setdefault(version, model)
+                continue
+            existing_is_synthetic = existing is not None and bool(
+                vars(existing).get("_is_synthetic", False)
+            )
             if (
                 is_builtin
-                and (existing := versions.get(version)) is not None
+                and existing is not None
                 and existing.__module__ != model.__module__
                 and (
-                    "_modelstore_base_name" not in vars(existing)
-                    or "_modelstore_module" in vars(existing)
+                    not existing_is_synthetic or "_modelstore_module" in vars(existing)
                 )
             ):
                 continue
@@ -134,6 +151,9 @@ class ModelStore:
         for f_info in model.model_fields.values():
             if (anno := ModelStore.to_pydantic(f_info.annotation)) is not None:
                 cls.register(anno)
+
+        for compat in vars(model).get("_compat_versions", ()):
+            cls.register(compat)
 
     @classmethod
     def get(
@@ -162,7 +182,13 @@ class ModelStore:
                     raise
                 return None
             cls.register(model)
-            return model if version in (None, cls.get_version(model)) else None
+            if version in (None, cls.get_version(model)):
+                return model
+            for compat in getattr(model, "_compat_versions", ()):
+                if cls.get_version(compat) == version:
+                    cls.register(compat)
+                    return compat
+            return None
         return None
 
     @classmethod
@@ -179,12 +205,15 @@ class ModelStore:
 
     @classmethod
     def remove(cls, fr: type) -> None:
-        version = fr._version  # type: ignore[attr-defined]
+        version = cls.get_version(fr)
         base_name = cls._base_name(fr)
         unique_name = fr.__name__
 
-        for name in (base_name, unique_name):
-            if name in cls.store and version in cls.store[name]:
+        names = (
+            (base_name,) if unique_name.startswith("_") else (base_name, unique_name)
+        )
+        for name in names:
+            if name in cls.store and cls.store[name].get(version) is fr:
                 del cls.store[name][version]
 
     @staticmethod

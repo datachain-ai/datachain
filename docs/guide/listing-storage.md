@@ -40,10 +40,15 @@ Each use lists the storage again: iterating the same listing twice lists it twic
 
 ## Versioned Buckets
 
-On a bucket with versioning enabled (S3, GCS, Azure), `list_storage()` and `read_storage()` give the current files only: old versions are not included, so counts and sums are over current files. `versions` decides only whether the rows carry version ids:
+On a bucket with versioning enabled (S3, GCS, Azure), `list_storage()` and `read_storage()` return current files by default. Use `versions` to choose what to include:
 
-- `versions=True`, the default: each file has its `version` id. The listing asks the storage for versions, so it is slower, and `save()` keeps old versions in the saved listing too.
+- `versions=True`, the default: each file has its `version` id. The listing asks the storage for versions, so it is slower, and `save()` keeps old versions and rows for deleted objects in the saved listing too.
 - `versions=False`: no version ids; a faster listing.
+- `versions="all"`: every retained version and rows for deleted objects, from the same saved listing as `True`.
+
+For rows for deleted objects, `file.is_deleted` is `True`; use `C("file.is_deleted")` to filter them in a query.
+
+S3 returns retained delete markers. GCS and Azure report a deleted object only while no current version remains. GCS uses the latest available archive time (`timeDeleted`), which can precede the final deletion if versions were removed; because noncurrent GCS generations keep their mutable `updated` timestamp in `last_modified`, editing metadata on a noncurrent generation after deletion can make its `last_modified` later than the `deleted:<generation>` row (affecting time-ordered cutoff queries). Azure uses epoch 0.
 
 ```python
 total = sum(
@@ -51,7 +56,7 @@ total = sum(
 )
 ```
 
-`read_storage()` reuses a listing from `save()` made with the same `versions`, on S3, GCS and Azure even when the bucket has no versioning. Local files, Hugging Face and HTTP storages have one kind of listing, and `versions` changes nothing there.
+`read_storage()` reuses a listing from `save()`: `True` and `"all"` share one saved listing and `False` has its own, on S3, GCS and Azure even when the bucket has no versioning. Local files, Hugging Face and HTTP storages have one kind of listing, and `versions` changes nothing there.
 
 Hugging Face repository files are read at the commit recorded in their listing, so later pushes do not change them; `update=True` re-lists to pick up new commits.
 

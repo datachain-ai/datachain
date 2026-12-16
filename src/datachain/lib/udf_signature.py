@@ -9,6 +9,7 @@ from datachain.lib.data_model import (
     DataType,
     DataTypeNames,
     is_chain_type,
+    unwrap_optional,
     validate_chain_type,
 )
 from datachain.lib.signal_schema import SignalSchema
@@ -77,6 +78,7 @@ class UdfSignature:  # noqa: PLW1641
         output: DataType | Sequence[str] | dict[str, DataType] | None = None,
         is_generator: bool = True,
         is_batch_map: bool = False,
+        allow_list_return: bool = False,
     ) -> "UdfSignature":
         keys = ", ".join(signal_map.keys())
         if len(signal_map) > 1:
@@ -117,6 +119,7 @@ class UdfSignature:  # noqa: PLW1641
                 ignore_return_annotation=is_batch_map
                 and bool(output)
                 and not isinstance(output, (str, Sequence)),
+                allow_list_return=allow_list_return,
             )
         )
 
@@ -126,17 +129,20 @@ class UdfSignature:  # noqa: PLW1641
             columns_explicit=params is not None,
         )
 
-        # For generators/aggregators, users must return an Iterator/Generator.
-        # Previously, this validation only happened when `output` was not explicitly
-        # provided, which allowed easy-to-miss return-shape bugs (e.g. returning a
-        # tuple row instead of yielding it).
+        # For generators/aggregators, users must return an Iterator/Generator
+        # (or list[T] for flat_map).
         if is_generator and has_return_annotation and not is_iterator:
+            expected = (
+                "Iterator/Generator or list[T]"
+                if allow_list_return
+                else "Iterator/Generator"
+            )
             raise UdfSignatureError(
                 chain,
                 (
                     f"function '{callable_name(udf_func)}' cannot be used in "
-                    "generator/aggregator because it returns a type that is "
-                    "not Iterator/Generator. "
+                    f"{'flat_map()' if allow_list_return else 'generator/aggregator'} "
+                    f"because it returns a type that is not {expected}. "
                     f"Instead, it returns '{func_outs_sign}'"
                 ),
             )
@@ -182,18 +188,16 @@ class UdfSignature:  # noqa: PLW1641
 
         for signal, anno in udf_output_map.items():
             UdfSignature._validate_type(chain, signal, anno)
+        output_schema = SignalSchema(udf_output_map).resolve_compat_types()
         assert_unique_export_columns(
-            [
-                c.split(DEFAULT_DELIMITER)
-                for c in SignalSchema(udf_output_map).db_signals()
-            ],
+            [c.split(DEFAULT_DELIMITER) for c in output_schema.db_signals()],
             DEFAULT_DELIMITER,
         )
 
         return cls(
             func=udf_func,
             params=udf_params,
-            output_schema=SignalSchema(udf_output_map),
+            output_schema=output_schema,
         )
 
     @staticmethod
@@ -257,6 +261,7 @@ class UdfSignature:  # noqa: PLW1641
         udf_func: Callable | UDFBase,
         is_batch_map: bool = False,
         ignore_return_annotation: bool = False,
+        allow_list_return: bool = False,
     ) -> tuple[dict[str, type], Sequence[type], bool, bool]:
         if isinstance(udf_func, AbstractUDF):
             func = udf_func.process  # type: ignore[unreachable]
@@ -279,10 +284,24 @@ class UdfSignature:  # noqa: PLW1641
         if anno == inspect.Signature.empty:
             output_types: list[type] = []
         else:
+            if allow_list_return:
+                anno, _ = unwrap_optional(anno)
             orig = get_origin(anno)
             is_batch_list = is_batch_map and orig is list and bool(get_args(anno))
+            is_flat_list = allow_list_return and (anno is list or orig is list)
             if is_batch_list:
                 anno = get_args(anno)[0]
+                orig = get_origin(anno)
+            elif is_flat_list:
+                is_iterator = True
+                args = get_args(anno)
+                if len(args) > 1:
+                    raise UdfSignatureError(
+                        chain,
+                        f"function '{callable_name(func)}' should return list with "
+                        f"a single element type while '{args}' are specified",
+                    )
+                anno = args[0] if args else UdfSignature.DEFAULT_RETURN_TYPE
                 orig = get_origin(anno)
             elif is_batch_map and not (
                 inspect.isclass(orig) and issubclass(orig, Iterator)
@@ -297,6 +316,7 @@ class UdfSignature:  # noqa: PLW1641
                 )
             if (
                 not is_batch_list
+                and not is_flat_list
                 and inspect.isclass(orig)
                 and issubclass(orig, Iterator)
             ):

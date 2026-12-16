@@ -30,14 +30,33 @@ def analyze(file: dc.File, client) -> Analysis:
 
 Runs a function on a batch of records per call, such as a model that encodes many images at once, and adds one result to each record. See [Batched Inference](batch-inference.md).
 
-### Generator: gen()
+### Conditional mapper: fill_map()
 
-Expands one record into multiple records. One video produces thousands of frames, one PDF yields many chunks.
+Python counterpart to [`fillna()`](operations.md#fill-missing-values-fillna). Runs functions only on rows where the target column is missing (`None`, or `NaN` for `float`) or where `where=<expr>` is `True`, keeping existing values untouched to avoid redundant compute or LLM calls. For multiple existing columns without `where`, chain `.fill_map(...)` calls.
 
 ```python
+chain = dc.read_values(
+    query=["hi", "hello", "hey"],
+    label=["cached", None, "old"],
+    score=[0.9, None, 0.2],
+)
+
+chain = chain.fill_map(label=lambda query: f"new:{query}")
+# label: ["cached", "new:hello", "old"]
+
+chain = chain.fill_map(where=dc.C("score") < 0.5, label=lambda query: f"retry:{query}")
+# label: ["cached", "new:hello", "retry:hey"]
+```
+
+### Flat mapper: flat_map()
+
+Expands each record into multiple records while keeping all existing columns — one PDF yields many chunks, one image yields many detections. Functions passed to `flat_map()` can either yield items (`-> Iterator[T]`) or return a list (`-> list[T]`); in contrast, `map()` is strictly 1:1 (returning `list[T]` keeps a single list column, and generators/iterators are rejected). Use `keep_empty=True` to keep parent rows that yield zero items, and `index=` to add a 0-based per-parent item index.
+
+```python
+from collections.abc import Iterator
+
 import datachain as dc
 from pydantic import BaseModel
-from typing import Iterator
 
 
 class Chunk(BaseModel):
@@ -50,7 +69,23 @@ def split_pdf(file: dc.File) -> Iterator[Chunk]:
         yield Chunk(text=page.text, embeddings=embed(page.text))
 
 
-chain = dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+chain = (
+    dc.read_storage("s3://docs/*.pdf")
+    .flat_map(chunk=split_pdf, index="page_idx")
+    .save("chunks")
+)
+```
+
+### Generator: gen() (Advanced)
+
+Like `flat_map()`, expands one record into multiple records, but **replaces** the schema with only the newly produced columns (dropping parent columns). Use `gen()` when you deliberately want a fresh schema — for example, self-contained sub-file models that already carry the parent file (`VideoFrame`, `VideoFragment`, `AudioFragment`), or exploding a manifest/archive file into clean records before `merge()`.
+
+```python
+chain = (
+    dc.read_storage("s3://bucket/videos/", type="video")
+    .gen(frame=lambda file: file.get_frames(step=30), output=dc.VideoFrame)
+    .save("video_frames")
+)
 ```
 
 ### Aggregator: agg()
@@ -155,7 +190,7 @@ chain = (
 
 ## Class-Based Lifecycle
 
-When `.setup()` is not enough (you need `teardown()`, shared mutable state across records, or multi-resource initialization), use the `dc.Mapper`, `dc.BatchMapper`, `dc.Generator`, and `dc.Aggregator` base classes:
+When `.setup()` is not enough (you need `teardown()`, shared mutable state across records, or multi-resource initialization), use the `dc.Mapper`, `dc.BatchMapper`, `dc.Generator` (for `gen()` and `flat_map()`), and `dc.Aggregator` base classes:
 
 ```python
 import datachain as dc

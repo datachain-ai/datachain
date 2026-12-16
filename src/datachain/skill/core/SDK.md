@@ -4,7 +4,7 @@ Apply every rule below when generating DataChain Python code.
 
 ## Pre-Generation Checklist
 
-- [ ] **Every UDF has a known output type.** Functions passed to `.map()`, `.batch_map()`, `.gen()`, or `.agg()` must have their return type resolved. See §2 Rule 2 — the #1 runtime error.
+- [ ] **Every UDF has a known output type.** Functions passed to `.map()`, `.batch_map()`, `.flat_map()`, `.gen()`, or `.agg()` must have their return type resolved. See §2 Rule 2 — the #1 runtime error.
 - [ ] **Use resolvable type annotations.** Postponed annotations resolve in the function's module; define model types at module level. Use explicit `output=` when a batched return type cannot be resolved.
 - [ ] **Heavy-init resources load via `.setup()`**, not module-level lazy globals:
   ```python
@@ -46,7 +46,7 @@ saved.to_csv("similar_results.csv")
 
 **What to save — the UDF rule:**
 
-- **Any chain that runs a UDF (`.map()`, `.batch_map()`, `.gen()`, `.agg()`)** must be saved with `.save("name")`. UDFs embody domain logic and produce structured output worth preserving.
+- **Any chain that runs a UDF (`.map()`, `.batch_map()`, `.flat_map()`, `.gen()`, `.agg()`)** must be saved with `.save("name")`. UDFs embody domain logic and produce structured output worth preserving.
 - **Final pipeline results.** Rankings, filtered cohorts, evaluation outputs, aggregations that later steps read — always `.save("name")`.
 - **Chains with no UDFs** (`read_storage` + `filter`/`mutate`/`select` only) may remain transient — cheap to recompute, easy to read from the code.
 
@@ -129,9 +129,9 @@ embeddings = (
 
 ### Row shape — grain and provenance
 
-**Grain: one row per unit the operation emits.** Object detection emits one detection per box → one row per detection; segmentation → one row per segment; LLM extraction → one row per response; header parsing → one row per file. At the operation's own grain every downstream question is one `.filter()` / `.group_by()`. At a coarser grain the answer sits inside `list[list[T]]` at the root, and every query needs a `.gen()` to fan it out first.
+**Grain: one row per unit the operation emits.** Object detection emits one detection per box → one row per detection; segmentation → one row per segment; LLM extraction → one row per response; header parsing → one row per file. At the operation's own grain every downstream question is one `.filter()` / `.group_by()`. At a coarser grain the answer sits inside `list[list[T]]` at the root, and every query needs a `.flat_map()` to fan it out first.
 
-Aggregating up from a fine grain costs one `.group_by()`; fanning down from a coarse one costs a `.gen()` per query, forever. The trap is matching the row to the first noun in the question ("find VIDEOS with people" → one row per video) and discovering at query time that the filter target (`label == "person"`) is nested two lists deep.
+Aggregating up from a fine grain costs one `.group_by()`; fanning down from a coarse one costs a `.flat_map()` per query, forever. The trap is matching the row to the first noun in the question ("find VIDEOS with people" → one row per video) and discovering at query time that the filter target (`label == "person"`) is nested two lists deep.
 
 ```python
 # ✗ per-video rows — no filter reaches `label`.
@@ -235,10 +235,12 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
    columns (e.g., nested fields like "file.path"). Prefer matching function parameter
    names to column names when possible.
 
-   `.gen()` needs an explicit `-> Iterator[T]` — not a bare return, not `Iterator`,
-   not `Iterator[Any]`; a missing annotation collapses the saved schema to str over
-   every row. `T` is a primitive or a Pydantic model declared at module level, never
-   nested inside the function or imported lazily.
+   `.flat_map()` accepts an explicit `-> Iterator[T]` or `-> list[T]` (while `.gen()`
+   requires `-> Iterator[T]`) — not a bare return, not `Iterator`, not `list`, not
+   `Iterator[Any]`; a missing annotation collapses the saved schema to str over every
+   row. `T` is a primitive or a Pydantic model declared at module level, never nested
+   inside the function or imported lazily. (With `.map()`, `-> list[T]` keeps one list
+   column per row; generators and `Iterator` returns are rejected.)
 
 3. AVOID FILE OBJECT WHEN CONTENT NOT NEEDED: Passing a File object to a UDF
     downloads the full content, even if the UDF only reads metadata. This applies
@@ -250,7 +252,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     ✓ chain.mutate(stem=dc.func.path.file_stem(dc.C("file.path")))   # pure SQL
     ✗ chain.map(category=lambda file: file.path.split("/")[-2])  # downloads entire file
 
-4. COLUMN NAMING: keyword in map/batch_map/gen/agg = new column name.
+4. COLUMN NAMING: keyword in map/batch_map/flat_map/gen/agg = new column name.
    chain.map(embedding=fn)  → column is named "embedding"
 
 5. INPUT PARAM: The file column is always named "file" regardless of modality.
@@ -273,7 +275,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
 
 7. PREFETCH FOR FILE-READING UDFs: Prefetch downloads whole files, never
    attributes such as file.path and file.size. For partial reads (get_info(),
-   read_bytes(n) with n > 0), set prefetch=0. For map() and gen() reading whole
+   read_bytes(n) with n > 0), set prefetch=0. For map(), flat_map(), and gen() reading whole
    files, keep the default (prefetch=16, 512 MiB read-ahead target); set 1 for
    very large files. For batch_map, prefetch counts batches: start with 1 or 2 and budget
    their combined file sizes. Up to 2 × prefetch + 1 batches can be on local
@@ -315,13 +317,13 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     Each produces one output signal and needs a return annotation. A function can
     read a sibling function's output by matching its parameter name. Do not combine
     multiple named functions with params= or output=; bind columns by parameter
-    name. gen() and agg() accept one function per call. Prefer a Pydantic model
+    name. flat_map(), gen(), and agg() accept one function per call. Prefer a Pydantic model
     for related fields produced by one function.
     ✓ chain.map(stem=get_stem, category=classify)
     ✓ chain.batch_map(embedding=encode_batch, label=classify_batch, batch=32)
 
 14. NO TUPLE RETURNS, NO DICT RETURNS: Always prefer Pydantic BaseModel classes to tuple
-    or dict in map/batch_map/gen/agg functions until user directly asks for tuple.
+    or dict in map/batch_map/flat_map/gen/agg functions until user directly asks for tuple.
     ✓ def fn(file: dc.File) -> MyModel: ...   # named fields via BaseModel
     ✓ def fn(file: dc.File) -> int: ...       # single scalar
     ✗ def fn(file: dc.File) -> tuple[int, int]: ...  # → col_0, col_1
@@ -340,7 +342,7 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
     ✗ def get_dims(file: dc.ImageFile) -> tuple[int, int]: ...
       chain.map(dims=get_dims, output={"width": int, "height": int})  # ← anti-pattern
 
-    **Scope.** This rule covers UDFs passed to `.map()`, `.batch_map()`, `.gen()`, `.agg()` — their
+    **Scope.** This rule covers UDFs passed to `.map()`, `.batch_map()`, `.flat_map()`, `.gen()`, `.agg()` — their
     return values become chain signals (columns). Tuple returns force auto-generated
     names (`col_0`, `col_1`) that downstream `.merge()` / `.select_except()` can't
     address. The rule does NOT apply to:
@@ -350,8 +352,8 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
         when the loader produces multiple distinct resources.
 
 15. MERGE NOT DICTS: When combining sources, read each as its own chain, parse
-    inside map()/gen(), then merge(). Never build Python dicts outside the chain
-    and close over them in map()/gen().
+    inside map()/flat_map()/gen(), then merge(). Never build Python dicts outside the chain
+    and close over them in map()/flat_map()/gen().
     ✓ annotations = dc.read_storage("./**/list.txt", type="text").gen(ann=parse_list)
       images = dc.read_storage("./images/", type="image")
       images.merge(annotations, on=dc.func.path.file_stem(dc.C("file.path")), right_on="ann.name")
@@ -417,10 +419,10 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
    `group_by()`, `order_by()`, `select()`, `merge()`, `union()`, `distinct()`, `limit()` —
    run in the warehouse using `dc.C()` and `dc.func.*`. Use them for relational queries.
    Stream saved rows with `to_iter()` when Python is a better fit. Compute Engine ops
-   (`map`/`gen`/`agg`) run per-row Python, including file reads, models and external APIs.
+   (`map`/`flat_map`/`gen`/`agg`) run per-row Python, including file reads, models and external APIs.
    Add parallel workers when the workload benefits.
 
-3. **Extracting results.** Use `to_values()` for one column (returns flat list); `to_list()` for multiple columns (returns tuples). Use `to_iter()` to stream saved rows without collecting them all in memory. For processing, use `map()` / `gen()` rather than extracting and looping.
+3. **Extracting results.** Use `to_values()` for one column (returns flat list); `to_list()` for multiple columns (returns tuples). Use `to_iter()` to stream saved rows without collecting them all in memory. For processing, use `map()` / `flat_map()` rather than extracting and looping.
    ```python
    files = chain.to_values("file")  # → [File(...), ...]
    rows = chain.to_list("file", "label")  # → [(File, "cat"), ...]
@@ -455,9 +457,9 @@ dc.read_csv("s3://bucket/data.csv")
 dc.read_json("s3://bucket/ann.json", jmespath="images")
 dc.read_parquet("s3://bucket/data/*.parquet")
 dc.read_hf("dataset-name", split="train")  # requires datachain[hf]
-# a row per MCAP file; duration=10: a row per 10 s window
+# a row per MCAP file; duration=10: 10 s windows; missing='raise'|'keep'|'skip'; allow_full_scan=True for no-summary files
 dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
-# LeRobot v3: a row per episode, a VideoFragment per camera
+# LeRobot v3: a row per episode (`source`, `frames`, `videos`, `issues`); missing="raise" (default) | "keep" | "skip"
 dc.read_lerobot("s3://bucket/dataset/")
 dc.read_pandas(df)
 dc.read_values(scores=[1.2, 3.4])
@@ -534,7 +536,8 @@ chain.file_diff(other)
 ```python
 chain.map(col_name=fn)  # 1 input → 1 output record
 chain.batch_map(col_name=fn, batch=32)  # lists in, one output per input row
-chain.gen(col_name=fn)  # 1 input → N output records
+chain.flat_map(col_name=fn)  # 1 input → N output records (keeps parent columns)
+chain.gen(col_name=fn)  # advanced 1:N: replaces schema (drops parent columns)
 chain.agg(col_name=fn, partition_by="key")
 ```
 
@@ -594,7 +597,12 @@ chain.to_pandas()
 chain.to_parquet("out.parquet")
 chain.to_csv("out.csv")
 chain.to_pytorch(transform=..., tokenizer=...)
-chain.to_storage("s3://output/", signal="file", placement="filepath")
+chain.to_pytorch_lerobot(
+    delta_timestamps=...
+)  # lazy map-style Dataset for read_lerobot() chains; missing="raise" (default) | "skip"
+chain.to_storage(
+    "s3://output/", signal="file", placement="filepath"
+)  # TreeFile defaults to "relpath"
 chain.count()
 chain.sum("column")
 chain.avg("column")
@@ -605,6 +613,8 @@ chain.avg("column")
 ```python
 dc.read_storage("s3://bucket/", update=True, delta=True)
 # Defaults: delta_on=("file.path", "file.etag", "file.version"); delta_compare=None.
+# GCS skips the etag, so metadata-only changes are not reprocessed: key by
+# generation (file.version) with versions, compare file.md5 without.
 # Override delta_compare="file.last_modified" only when etag is unreliable (e.g. local FS).
 # Build scripts reading storage take this path; plain queries over an existing
 # listing do not — there, re-listing the bucket only costs time.
@@ -631,11 +641,12 @@ class Detection(BaseModel):
 
 | Type | `type=` | `.read()` | Extra methods |
 |---|---|---|---|
-| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()` |
+| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()`, `.content_digest()`, `.as_tree_file()` |
 | `dc.TextFile` | `"text"` | `str` | `.read_text()` |
 | `dc.ImageFile` | `"image"` | `PIL.Image` | `.get_info()` → `dc.Image` |
 | `dc.VideoFile` | `"video"` | — | `.get_frame(frame, ...)`, `.get_frames(step=N, ...)`, `.get_fragments(duration)`, `.get_info()` → `dc.Video` |
 | `dc.AudioFile` | `"audio"` | — | `.get_fragments(duration)`, `.get_info()` → `dc.Audio` |
+| `dc.TreeFile` | — | `bytes` | `.relpath`, `.mode`, `.digest`; from `file.as_tree_file(relpath)` |
 
 `dc.Image`, `dc.Video`, `dc.Audio` are media metadata models in the `dc` namespace — NOT in `datachain.model`.
 
@@ -755,7 +766,7 @@ def encode(file: dc.ImageFile, encoder) -> list[float]:
 
 ```python
 # Stage 1 — build_chunks.py
-dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
+dc.read_storage("s3://docs/*.pdf").flat_map(chunk=split_pdf).save("chunks")
 
 # Stage 2 — build_chunk_embeddings.py
 (
@@ -776,10 +787,10 @@ dc.read_storage("s3://docs/*.pdf").gen(chunk=split_pdf).save("chunks")
 )
 ```
 
-**Generator (1 input → N outputs):**
+**Flat map (1 input → N outputs, keeping parent columns):**
 
 ```python
-from typing import Iterator
+from collections.abc import Iterator
 
 
 class Chunk(BaseModel):
@@ -792,8 +803,15 @@ def split_doc(file: dc.File) -> Iterator[Chunk]:
         yield Chunk(text=text, start_offset=offset)
 
 
-(dc.read_storage("s3://docs/").settings(parallel=4).gen(chunk=split_doc).save("chunks"))
+(
+    dc.read_storage("s3://docs/")
+    .settings(parallel=4)
+    .flat_map(chunk=split_doc, index="chunk_idx")
+    .save("chunks")
+)
 ```
+
+Use `.gen()` instead when you want to replace the schema (e.g., self-contained `VideoFrame`/`VideoFragment` models or exploding a manifest file before `merge()`).
 
 **Merge sidecar metadata:**
 
@@ -853,6 +871,81 @@ def analyze(file: dc.File, client) -> Analysis:
    .settings(parallel=8)
    .map(result=analyze)
    .save("analyzed"))
+```
+
+**Deterministic checks and LLM judging (`dc.checks.*` vs `dc.evals.judge()` vs `dc.llm.*`):**
+
+Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(status, rules, details, error)` where `status` is `"pass"` / `"fail"` / `"error"`, `rules` holds unique fired rule IDs, and `details` is capped at 100 entries with no raw matched values); in single-arm workflows you can filter out flagged rows before judging, while in multi-arm comparisons keep all rows (and compare checks as their own metric) to avoid survivorship bias. Run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"|"text"`, `retries=1`, `Windowed(agg="min"|"max")`, marks truncated inputs with `"[truncated]"` in `reason`, and fails fast on HTTP 400-404; for token/cost tracking add `usage=dc.llm.usage()` in the same `.map()`), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning), and `canary()` supports additive `include_defaults=True`, `strings=(...)`, and `from_metadata=False`.
+
+```python
+checked = dc.read_values(
+    arm=["v1", "v2"],
+    task=["t1", "t1"],
+    question=["2+2?", "2+2?"],
+    answer=["4", "5"],
+    human_label=[True, False],
+).map(leak=dc.checks.secrets("answer"))
+# Single-arm workflow: drop flagged rows before downstream steps:
+clean = checked.filter(dc.C("leak.status") == "pass")
+
+# Multi-arm eval: grade all rows without filtering by check outcome before compare():
+scored = (
+    checked.settings(llm="openai/gpt-4o-mini")
+    .map(
+        grade=dc.evals.judge(
+            "answer",
+            "Is the answer correct?",
+            context="question",
+            allow_abstain=True,
+        ),
+    )
+    .save("eval_scores")
+)
+# Inspect errors/abstentions separately from failed verdicts:
+errors = scored.filter(dc.C("grade.status") == "error")
+
+# Compare arms on both checks and judge verdicts (group, mean, delta, p_adj, n_error, ...):
+leak_summary = dc.evals.compare(
+    scored, by="arm", metric="leak", baseline="v1", on="task"
+)
+summary = dc.evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
+regs = (
+    dc.evals.diff(
+        scored, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
+    )
+    .filter(dc.C("change") == "regressed")
+    .order_by("delta")
+)
+report = dc.evals.validate(scored, pred="grade", gold="human_label", errors="exclude")
+
+# Multi-trial pass@k and pass^k consistency estimators in group_by() or mutate():
+by_task = scored.group_by(
+    pass_at_2=dc.evals.pass_at_k(
+        dc.func.count(),
+        dc.func.sum(dc.func.ifelse(dc.C("grade.value") >= 1.0, 1, 0)),
+        2,
+    ),
+    pass_hat_2=dc.evals.pass_hat_k(
+        dc.func.count(),
+        dc.func.sum(dc.func.ifelse(dc.C("grade.value") >= 1.0, 1, 0)),
+        2,
+    ),
+    partition_by=("arm", "task"),
+)
+```
+
+For storage files, pass `"file"` directly to `dc.checks.secrets("file")`, `dc.checks.pii("file")`, `dc.checks.canary("file")`, `dc.checks.patterns("file", ...)`, `dc.checks.schema("file", Model)`, or `dc.checks.media("file", mode="decode")` (`secrets`/`canary`/`patterns`/`pii` stream files, while `schema` reads the full file; matched text is never stored in `details`, and with `.settings(prefetch=0)` storage read errors are isolated in `error="read_error: ..."` with `status="error"`, or `status="fail"` when partial findings were already matched before the error), `.save(...)` the result, then filter by `dc.C("leak.status")` (`== "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`):
+
+```python
+scanned = (
+    dc.read_storage("s3://bucket/logs/")
+    .settings(prefetch=0)
+    .map(leak=dc.checks.secrets("file"))
+    .save("scanned_logs")
+)
+flagged = scanned.filter(dc.C("leak.status") == "fail")
+read_errors = scanned.filter(dc.C("leak.status") == "error")
+needs_review = scanned.filter(dc.C("leak.status") != "pass")
 ```
 
 **Metadata analytics (no Python needed):**

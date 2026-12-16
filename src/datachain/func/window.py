@@ -1,48 +1,380 @@
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from datachain.query.schema import ColumnExpr
+from sqlalchemy import asc, desc, nulls_first, nulls_last
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import (
+    BindParameter,
+    ClauseElement,
+    ColumnElement,
+    Over,
+    UnaryExpression,
+)
+from sqlalchemy.sql.selectable import SelectBase
+
+from datachain.lib.convert.sql_to_python import sql_to_python
+from datachain.lib.data_model import unwrap_optional
+from datachain.lib.model_store import ModelStore
+from datachain.lib.utils import DataChainParamsError
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+
+from .base import Function
+
+if TYPE_CHECKING:
+    from datachain.lib.signal_schema import SignalSchema
+
+WindowColT = str | ColumnExpr
+FrameBoundT = int | None
+FrameBoundsT = tuple[FrameBoundT, FrameBoundT]
+_MAX_INT64 = (1 << 63) - 1
+
+
+def normalize_window_cols(cols: Any) -> list[Any] | None:
+    if cols is None:
+        return []
+    if isinstance(cols, (str, ColumnElement)):
+        return [cols]
+    if isinstance(cols, Sequence) and not isinstance(cols, bytes):
+        return list(cols)
+    return None
+
+
+def _validate_window_cols(name: str, cols: Any) -> list[WindowColT]:
+    items = normalize_window_cols(cols)
+    if items is None:
+        raise DataChainParamsError(
+            f"Invalid {name} {cols!r}: expected str, ColumnExpr, or a sequence of them"
+        )
+    for item in items:
+        if not isinstance(item, (str, ColumnElement)):
+            raise DataChainParamsError(
+                f"Invalid {name} element {item!r}: expected str or ColumnExpr"
+            )
+        if contains_window(item):
+            raise DataChainParamsError(f"Window {name} cannot contain window functions")
+        if (
+            name == "partition_by"
+            and isinstance(item, UnaryExpression)
+            and item.modifier in _ORDER_MODIFIERS
+        ):
+            raise DataChainParamsError(
+                "Window partition_by cannot use ordering modifiers "
+                "(.asc()/.desc()/nulls_first()/nulls_last())"
+            )
+    return items
+
+
+def _validate_frame_bounds(name: str, bounds: Any) -> FrameBoundsT:
+    if (
+        not isinstance(bounds, Sequence)
+        or isinstance(bounds, (str, bytes))
+        or len(bounds) != 2
+    ):
+        raise DataChainParamsError(
+            f"Invalid {name} frame bounds {bounds!r}: expected a 2-tuple (start, end)"
+        )
+    start, end = bounds
+    for bound in (start, end):
+        if bound is not None and (
+            isinstance(bound, bool) or not isinstance(bound, int)
+        ):
+            raise DataChainParamsError(
+                f"Invalid {name} frame bound {bound!r}: expected int or None"
+            )
+        if bound is not None and abs(bound) > _MAX_INT64:
+            raise DataChainParamsError(
+                f"Invalid {name} frame bound {bound!r}: exceeds 64-bit integer range"
+            )
+    if start is not None and end is not None and start > end:
+        raise DataChainParamsError(
+            f"Invalid {name} frame bounds ({start}, {end}): "
+            "start cannot be greater than end"
+        )
+    return (start, end)
 
 
 @dataclass
 class Window:
-    """Represents a window specification for SQL window functions."""
+    """Represents a window specification for DataChain window functions."""
 
-    partition_by: str | ColumnExpr
-    order_by: str | ColumnExpr
+    partition_by: WindowColT | Sequence[WindowColT] | None = None
+    order_by: WindowColT | Sequence[WindowColT] | None = None
     desc: bool = False
+    rows: FrameBoundsT | None = None
+    range_: FrameBoundsT | None = None
+
+    def __post_init__(self) -> None:
+        _validate_window_cols("partition_by", self.partition_by)
+        order_by = _validate_window_cols("order_by", self.order_by)
+        if self.rows is not None and self.range_ is not None:
+            raise DataChainParamsError(
+                "Window cannot specify both 'rows' and 'range_' frame bounds"
+            )
+        if self.rows is not None:
+            self.rows = _validate_frame_bounds("rows", self.rows)
+        if self.range_ is not None:
+            self.range_ = _validate_frame_bounds("range_", self.range_)
+            if self.order_by is None:
+                raise DataChainParamsError(
+                    "Window with 'range_' frame requires 'order_by'"
+                )
+            if len(order_by) != 1:
+                raise DataChainParamsError(
+                    "Window with 'range_' frame requires a single 'order_by' column"
+                )
+
+    def can_frame_be_empty(self) -> bool:
+        """Return True if the explicit frame bounds can exclude the current row."""
+        bounds = self.rows if self.rows is not None else self.range_
+        if bounds is None:
+            return False
+        start, end = bounds
+        return (end is not None and end < 0) or (start is not None and start > 0)
+
+    def to_over_kwargs(
+        self,
+        signals_schema: "SignalSchema | None",
+        *,
+        use_frame: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve window clauses into keyword arguments for SQLAlchemy ``over()``."""
+        partition_by = _resolve_window_cols(
+            self.partition_by, signals_schema, expand_model=True
+        )
+        order_by_raw = _resolve_window_cols(self.order_by, signals_schema)
+        if use_frame and self.range_ is not None:
+            _validate_range_order_by(order_by_raw, signals_schema)
+        # NULLS LAST so window ordering matches across backends (SQLite
+        # orders NULLs first by default, ClickHouse last).
+        order_by = [_window_order_col(item, self.desc) for item in order_by_raw]
+        over_kwargs: dict[str, Any] = {
+            "partition_by": partition_by or None,
+            "order_by": order_by or None,
+        }
+        if use_frame:
+            if self.rows is not None:
+                over_kwargs["rows"] = self.rows
+            if self.range_ is not None:
+                over_kwargs["range_"] = self.range_
+        return over_kwargs
+
+
+_ORDER_MODIFIERS = (
+    operators.asc_op,
+    operators.desc_op,
+    operators.nulls_first_op,
+    operators.nulls_last_op,
+)
+_ORDER_MODIFIER_WRAPPERS: dict[Any, Callable[[Any], ColumnElement[Any]]] = {
+    operators.asc_op: asc,
+    operators.desc_op: desc,
+    operators.nulls_first_op: nulls_first,
+    operators.nulls_last_op: nulls_last,
+}
+
+
+def _unwrap_order_modifiers(col: Any) -> tuple[Any, list[Any]]:
+    modifiers: list[Any] = []
+    node = col
+    while isinstance(node, UnaryExpression) and node.modifier in _ORDER_MODIFIERS:
+        modifiers.append(node.modifier)
+        node = node.element
+    return node, modifiers
+
+
+def _attach_order_modifiers(node: Any, modifiers: list[Any]) -> Any:
+    for mod in reversed(modifiers):
+        node = _ORDER_MODIFIER_WRAPPERS[mod](node)
+    return node
+
+
+def _resolve_window_col(
+    key: Any,
+    signals_schema: "SignalSchema | None",
+    *,
+    expand_model: bool = False,
+) -> list[Any]:
+    key, modifiers = _unwrap_order_modifiers(key)
+    if isinstance(key, Column) and key.name and signals_schema is not None:
+        key = key.name
+    if not isinstance(key, str):
+        resolved_expr: Any = (
+            signals_schema.enrich_expr_types(key)
+            if signals_schema is not None and isinstance(key, ColumnElement)
+            else key
+        )
+        return [_attach_order_modifiers(resolved_expr, modifiers)]
+    if signals_schema is None:
+        db_name = ColumnMeta.to_db_name(key)
+        node = Column(db_name) if modifiers else db_name
+        return [_attach_order_modifiers(node, modifiers)]
+    if (err := signals_schema.multiarm_root_error(key)) is not None:
+        raise err
+    db_col = signals_schema.to_db_col(key)
+    col_type = signals_schema.get_column_type(db_col, with_subtree=True)
+    if ModelStore.is_pydantic(col_type):
+        if expand_model and not modifiers:
+            return list(signals_schema.db_signals(name=key))
+        user_col = db_col.replace(DEFAULT_DELIMITER, ".")
+        raise DataChainParamsError(
+            f"Window specification cannot order by complex object "
+            f"column '{user_col}'; use a scalar leaf field instead."
+        )
+    if modifiers:
+        return [_attach_order_modifiers(Column(db_col), modifiers)]
+    return [db_col]
+
+
+def _resolve_window_cols(
+    spec: Any,
+    signals_schema: "SignalSchema | None",
+    *,
+    expand_model: bool = False,
+) -> list[Any]:
+    cols: list[Any] = []
+    for item in normalize_window_cols(spec) or ():
+        cols.extend(
+            _resolve_window_col(item, signals_schema, expand_model=expand_model)
+        )
+    return cols
+
+
+def _window_order_col(col: Any, default_desc: bool) -> Any:
+    node, modifiers = _unwrap_order_modifiers(col)
+    direction_mod = next(
+        (m for m in modifiers if m in (operators.asc_op, operators.desc_op)), None
+    )
+    nulls_mod = next(
+        (
+            m
+            for m in modifiers
+            if m in (operators.nulls_first_op, operators.nulls_last_op)
+        ),
+        None,
+    )
+
+    if direction_mod is None:
+        ordering: ColumnElement[Any] = desc(node) if default_desc else asc(node)
+    elif direction_mod is operators.desc_op:
+        ordering = desc(node)
+    else:
+        ordering = asc(node)
+
+    if nulls_mod is operators.nulls_first_op:
+        return nulls_first(ordering)
+    return nulls_last(ordering)
+
+
+def _validate_range_order_by(
+    order_by_raw: list[Any], signals_schema: "SignalSchema | None"
+) -> None:
+    if signals_schema is None or not order_by_raw:
+        return
+    key, _ = _unwrap_order_modifiers(order_by_raw[0])
+    if isinstance(key, str):
+        order_type = signals_schema.get_column_type(key)
+    elif isinstance(key, Column):
+        order_type = signals_schema.get_column_type(key.name)
+    else:
+        order_type = sql_to_python(signals_schema.enrich_expr_types(key))
+    order_inner, _ = unwrap_optional(order_type)
+    if order_inner not in (int, float):
+        type_name = getattr(order_inner, "__name__", str(order_inner))
+        raise DataChainParamsError(
+            "Window with 'range_' frame requires a numeric (int or float) "
+            f"'order_by' column, got {type_name}"
+        )
+
+
+def contains_window(obj: Any) -> bool:
+    """Return True if ``obj`` contains a window expression outside a nested subquery."""
+    if isinstance(obj, Over):
+        return True
+    if isinstance(obj, SelectBase):
+        return False
+    if isinstance(obj, Function):
+        has_window = getattr(obj, "has_window", None)
+        return bool(has_window()) if callable(has_window) else False
+    if isinstance(obj, BindParameter):
+        return isinstance(obj.value, (Function, ClauseElement)) and contains_window(
+            obj.value
+        )
+    children = (
+        obj.values()
+        if isinstance(obj, dict)
+        else obj
+        if isinstance(obj, (tuple, list))
+        else obj.get_children()
+        if isinstance(obj, ClauseElement)
+        else ()
+    )
+    return any(contains_window(child) for child in children)
+
+
+def validate_window_placement(op_name: str, *exprs: Any) -> None:
+    """Reject window expressions in SQL clauses that forbid them (WHERE/GROUP BY)."""
+    if any(contains_window(expr) for expr in exprs):
+        raise DataChainParamsError(
+            f"Window functions cannot be used in {op_name}(); "
+            "compute the window column with mutate() first."
+        )
 
 
 def window(
-    partition_by: str | ColumnExpr,
-    order_by: str | ColumnExpr,
+    partition_by: WindowColT | Sequence[WindowColT] | None = None,
+    order_by: WindowColT | Sequence[WindowColT] | None = None,
     desc: bool = False,
+    *,
+    rows: FrameBoundsT | None = None,
+    range_: FrameBoundsT | None = None,
 ) -> Window:
     """
-    Defines a window specification for SQL window functions.
+    Defines a window specification for DataChain window functions.
 
-    The `window` function specifies how to partition and order the result set
-    for the associated window function. It is used to define the scope of the rows
-    that the window function will operate on.
+    The `window` function specifies how to partition, order, and frame the result
+    set for the associated window function.
 
     Args:
-        partition_by (str | ColumnExpr): The column name or expression by which
-            to partition the result set. Rows with the same value in the partition
-            column will be grouped together for the window function.
-        order_by (str | ColumnExpr): The column name or expression by which to
-            order the rows within each partition. This determines the sequence in
-            which the window function is applied.
-        desc (bool, optional): If True, the rows will be ordered in descending order.
-            Defaults to False, which orders the rows in ascending order.
+        partition_by (str | ColumnExpr | Sequence[str | ColumnExpr] | None, optional):
+            Column name(s) or expression(s) by which to partition the result set.
+            Rows with the same partition key values are grouped together. If None,
+            all rows form a single partition.
+        order_by (str | ColumnExpr | Sequence[str | ColumnExpr] | None, optional):
+            Column name(s) or expression(s) by which to order rows within each
+            partition. Individual expressions may carry explicit direction modifiers
+            such as `C("ts").desc()`.
+        desc (bool, optional): If True, order expressions without an explicit
+            direction modifier are ordered descending. Defaults to False (ascending).
+        rows (tuple[int | None, int | None] | None, optional): Row-offset frame
+            bounds `(start, end)` relative to the current row: `None` means
+            unbounded from the start of the partition (for `start`) or to the end
+            of the partition (for `end`), `0` means the current row, negative ints
+            mean rows before the current row, and positive ints mean rows after
+            the current row. Mutually exclusive with `range_`.
+        range_ (tuple[int | None, int | None] | None, optional): Value-range frame
+            bounds `(start, end)` relative to the current row's `order_by` value.
+            Uses the same bound conventions as `rows`. Requires a single numeric
+            (`int` or `float`) `order_by` column. Note that `None` values in
+            `order_by` may behave differently across execution environments when
+            using `range_` frames. Mutually exclusive with `rows`.
 
     Returns:
         Window: A `Window` object representing the window specification.
 
     Example:
         ```py
-        window = func.window(partition_by="signal.category", order_by="created_at")
+        w = func.window(partition_by=["episode_id", "sensor"], order_by="ts")
+        w_roll = func.window(
+            partition_by=["episode_id", "sensor"],
+            order_by="ts",
+            rows=(-2, 0),
+        )
         dc.mutate(
-            row_number=func.row_number().over(window),
+            row_number=func.row_number().over(w),
+            prev_value=func.lag("value", 1).over(w),
+            rolling_avg=func.avg("value").over(w_roll),
         )
         ```
     """
-    return Window(partition_by, order_by, desc)
+    return Window(partition_by, order_by, desc, rows=rows, range_=range_)

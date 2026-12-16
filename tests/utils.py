@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from PIL import Image
+from sqlalchemy.engine.default import DefaultDialect
 from upath.implementations.cloud import CloudPath
 
 import datachain as dc
@@ -52,7 +53,18 @@ LARGE_TREE: dict[str, Any] = {
     },
 }
 
-NUM_TREE = {f"{i:06d}": f"{i}" for i in range(1024)}
+# Used by test_udf_after_limit (.limit(100)); 256 keeps limit coverage while
+# avoiding 1,024 loopback HTTP PUTs that exhaust Windows ephemeral ports.
+NUM_TREE = {f"{i:06d}": f"{i}" for i in range(256)}
+
+
+async def listing_pages(client, prefix="", lo="", hi=None):
+    pages, token = [], None
+    while True:
+        page = await client._list_page(prefix, lo, token, hi)
+        pages.append(page)
+        if (token := page.token) is None:
+            return pages
 
 
 def _tree_files(tree, prefix=""):
@@ -401,3 +413,14 @@ def studio_login(
             studio = conf.get("studio", {})
             studio["team"] = default_team
             conf["studio"] = studio
+
+
+def clickhouse_dialect() -> DefaultDialect:
+    """Return the real ClickHouse SQLAlchemy dialect when installed, else a stub."""
+    try:
+        from clickhouse_sqlalchemy.drivers.base import ClickHouseDialect
+    except ImportError:
+        return type(
+            "_ClickHouseTestDialect", (DefaultDialect,), {"name": "clickhouse"}
+        )()
+    return ClickHouseDialect()

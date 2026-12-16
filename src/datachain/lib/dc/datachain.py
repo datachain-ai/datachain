@@ -7,9 +7,9 @@ import os
 import os.path
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
-from contextlib import closing
+from datetime import timedelta
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -25,14 +25,17 @@ from typing import (
 
 import sqlalchemy
 from pydantic import BaseModel
-from sqlalchemy.sql.elements import ColumnClause
-from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain import json, semver
 from datachain.checkpoint import CheckpointStatus
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
 from datachain.dataset import DatasetRecord, create_dataset_full_name
-from datachain.delta import delta_disabled, delta_key_changed_error
+from datachain.delta import (
+    checkpoint_version_matches,
+    delta_disabled,
+    delta_key_changed_error,
+    delta_params_hash,
+)
 from datachain.error import (
     JobAncestryDepthExceededError,
     ProjectCreateNotAllowedError,
@@ -42,6 +45,7 @@ from datachain.func import literal
 from datachain.func.array import cosine_distance, euclidean_distance
 from datachain.func.base import Function
 from datachain.func.func import Func
+from datachain.func.window import contains_window, validate_window_placement
 from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
@@ -53,10 +57,8 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
-    union_layout,
-    unwrap_optional,
 )
-from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileExporter
+from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.settings import Settings
@@ -86,17 +88,14 @@ from datachain.lib.utils import (
     DataChainParamsError,
     assert_unique_export_columns,
 )
-from datachain.progress import tqdm
 from datachain.project import Project
 from datachain.query import Session
 from datachain.query.dataset import (
     DatasetQuery,
     PartitionByType,
     RegenerateSystemColumns,
-    UnionSchemaMismatchError,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
-from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import (
     batched,
@@ -108,14 +107,11 @@ from datachain.utils import (
 )
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
+from .merge import MergeColType, MergeValidateType, _prepare_merge_keys
 from .utils import (
-    DatasetMergeError,
     DatasetPrepareError,
-    MergeColType,
     OutputType,
     Sys,
-    _get_merge_error_str,
-    _validate_merge_on,
     is_studio,
     resolve_columns,
 )
@@ -133,6 +129,7 @@ DEFAULT_PARQUET_CHUNK_SIZE = 100_000
 # across runs so chain hashes stay stable for checkpoint reuse).
 SIMILARITY_SCORE_COL_NAME = "sim_a4f74e9a"
 
+
 if TYPE_CHECKING:
     import sqlite3
     from typing import Self
@@ -142,6 +139,7 @@ if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
     from datachain.checkpoint import Checkpoint
+    from datachain.lib.lerobot_dataset import LeRobotDataset
     from datachain.lib.settings import LLMParams
 
     P = ParamSpec("P")
@@ -600,9 +598,10 @@ class DataChain:
                 Defaults to the number of workers the job starts with.
             namespace: Namespace to use for the chain by default.
             project: Project to use for the chain by default.
-            min_task_size: Minimum number of rows per task when Studio splits a UDF
-                across `workers`. Each worker can run several tasks. Applies to
-                distributed runs in Studio only. Defaults to 1.
+            min_task_size: Minimum number of rows per task. Studio splits a UDF
+                across `workers` in tasks of at least this many rows. In a local
+                run, each `parallel` process takes at least this many consecutive
+                rows at a time. Defaults to 1.
             batch_size: Number of rows per insert by UDF to fine tune and balance speed
                 and memory usage. This might be useful when processing large rows
                 or when running into memory issues. Defaults to 10,000 (8,192 in
@@ -709,6 +708,149 @@ class DataChain:
             column = f"{col}_expl"
 
         return self.map(json_to_model, params=col, output={column: model})
+
+    @delta_disabled  # type: ignore[arg-type]
+    def unnest(
+        self,
+        col: str,
+        *,
+        output: str | None = None,
+        index: str | None = None,
+        keep_empty: bool = False,
+    ) -> "Self":
+        """Expand a list or sequence column into one row per element.
+
+        Unlike :meth:`explode` (which expands a JSON object ``dict`` or ``str``
+        column 1:1 into structured model columns using a Python UDF),
+        ``unnest`` expands a sequence column 1:N into rows directly in the query
+        engine with no Python UDF overhead.
+
+        Args:
+            col: Name of the list or sequence column to unnest (e.g.
+                ``"tags"`` or ``"doc.tags"``).
+            output: Optional name for the unnested output column. Defaults to
+                ``col`` for top-level columns (replacing the sequence column).
+                Required when ``col`` is a nested field (e.g. ``"doc.tags"``).
+            index: Optional column name for the 0-based element index
+                (``int``, or ``int | None`` when ``keep_empty=True``).
+            keep_empty: If ``True``, rows with empty sequences or ``None`` are
+                preserved with ``None`` for the unnested column (and ``index``).
+                On backends without nullable array columns (such as ClickHouse),
+                unnesting a nested sequence (e.g. ``list[list[T]]``) preserves
+                empty rows with ``[]`` instead of ``None`` for the unnested
+                value while ``index`` is still ``None``. Defaults to ``False``.
+
+        Returns:
+            DataChain: A new DataChain with one row per sequence element.
+
+        Example:
+            ```py
+            import datachain as dc
+
+            chain = dc.read_values(id=[1, 2], tags=[["a", "b"], ["c"]])
+            unnested = chain.unnest("tags", output="tag", index="idx")
+            unnested.order_by("id", "idx").to_list()
+            # [(1, "a", 0), (1, "b", 1), (2, "c", 0)]
+            ```
+        """
+        from .unnest import unnest_chain
+
+        return unnest_chain(
+            self, col, output=output, index=index, keep_empty=keep_empty
+        )
+
+    @delta_disabled  # type: ignore[arg-type]
+    def group_runs(
+        self,
+        *conditions: str | ColumnExpr | Func | Function,
+        time: str | Column | None = None,
+        partition_by: str | Column | Sequence[str | Column] | None = None,
+        order_by: (
+            str | ColumnExpr | Function | Sequence[str | ColumnExpr | Function] | None
+        ) = None,
+        max_gap: float | timedelta | None = None,
+        index: str | None = None,
+        **aggregates: Func,
+    ) -> "Self":
+        """Collapse contiguous matching rows into one summary row per run.
+
+        Runs are detected directly in the query engine with no Python UDF
+        overhead within each ``partition_by`` group (or across the whole chain
+        when ``partition_by=None``). Multiple ``*conditions`` are combined
+        with logical AND, and rows where any condition evaluates to ``False``
+        or ``None`` break runs.
+
+        When ``time`` is provided, rows with ``time=None`` are excluded before
+        run detection, and each run reports the closed interval
+        ``[start, end]`` (a single-row run has ``duration == 0`` and
+        ``count == 1``). ``duration`` is expressed in ``time`` units for
+        numeric columns, or ``float`` seconds for ``datetime`` columns.
+        When ``time`` is ``None``, ``order_by`` is required and ``start``,
+        ``end``, and ``duration`` are omitted from the output.
+
+        Args:
+            *conditions: One or more boolean predicates (``ColumnExpr``,
+                scalar ``Func``, or ``bool`` column name). Multiple predicates
+                are AND-combined, and ``None`` breaks runs.
+            time: Optional numeric (``int``, ``float``) or ``datetime`` column
+                used to compute ``start``, ``end``, and ``duration``. Rows
+                where ``time`` is ``None`` are excluded before run detection.
+            partition_by: Optional partition key column name(s) or ``Column``
+                reference(s). If ``None`` or empty, the entire chain is treated
+                as a single partition.
+            order_by: Ordering column(s) or expression(s) within each
+                partition. Defaults to ``time`` ascending when ``time`` is
+                provided; required when ``time`` is ``None``. Include a
+                deterministic tie-breaker column if ``order_by`` can have ties.
+            max_gap: Optional non-negative threshold along ``time``. Splits a
+                matching run whenever the gap between consecutive matching rows
+                exceeds ``max_gap`` (it does not bridge ``False`` rows).
+                ``timedelta`` is supported when ``time`` is a ``datetime``
+                column.
+            index: Optional column name for a 0-based run index per partition
+                (assigned before any subsequent ``.filter()``). Omitted by
+                default.
+            **aggregates: Named aggregate ``Func`` expressions (such as
+                ``func.max("speed")`` or ``func.avg("score")``) evaluated on
+                the matching rows in each run.
+
+        Returns:
+            DataChain: A new DataChain with columns
+            ``*partition_by, [index,] [start, end, duration,] count, **aggregates``.
+
+        Example:
+            ```py
+            import datachain as dc
+            from datachain import C, func
+
+            chain = dc.read_values(
+                id=["a"] * 4,
+                t=[1, 2, 3, 4],
+                speed=[12, 15, 2, 14],
+            )
+            runs = chain.group_runs(
+                C("speed") > 10,
+                time="t",
+                partition_by="id",
+                index="run_idx",
+                peak_speed=func.max("speed"),
+            )
+            runs.order_by("run_idx").to_list()
+            # [("a", 0, 1, 2, 1, 2, 15), ("a", 1, 4, 4, 0, 1, 14)]
+            ```
+        """
+        from .group_runs import group_runs_chain
+
+        return group_runs_chain(
+            self,
+            *conditions,
+            time=time,
+            partition_by=partition_by,
+            order_by=order_by,
+            max_gap=max_gap,
+            index=index,
+            **aggregates,
+        )
 
     @property
     def namespace_name(self) -> str:
@@ -824,8 +966,7 @@ class DataChain:
                 file=sys.stderr,
             )
 
-        # Schema preparation
-        schema = self.signals_schema.clone_without_sys_signals().serialize()
+        params_hash = delta_params_hash(self._query.delta_sources())
 
         # Handle retry and delta functionality
         if not result:
@@ -836,7 +977,6 @@ class DataChain:
                 name=name,
                 version=version,
                 project=project,
-                schema=schema,
                 description=description,
                 attrs=attrs,
                 update_version=update_version,
@@ -844,10 +984,13 @@ class DataChain:
                 retry_salt=retry_attempt.created_at.isoformat()
                 if retry_attempt
                 else "",
+                chain_hash=_hash,
+                params_hash=params_hash,
             )
 
         if not result:
             # calculate chain if we already don't have result from checkpoint or delta
+            schema = self.signals_schema.clone_without_sys_signals().serialize()
             result = self._evolve(
                 query=self._query.save(
                     name=name,
@@ -866,6 +1009,9 @@ class DataChain:
             full_dataset_name = create_dataset_full_name(
                 namespace_name, project_name, name, result.version
             )
+            details = (
+                {"delta_params_hash": params_hash} if params_hash is not None else None
+            )
             catalog.metastore.log_checkpoint_event(
                 job_id=self.job.id,
                 event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
@@ -873,6 +1019,7 @@ class DataChain:
                 run_group_id=self.job.run_group_id,
                 dataset_name=full_dataset_name,
                 checkpoint_hash=_hash,
+                details=details,
             )
 
         if self._checkpoints_enabled:
@@ -1003,6 +1150,18 @@ class DataChain:
                 # checkpoint and recreate
                 return None
 
+            if not checkpoint_version_matches(
+                metastore,
+                dataset_version.job_id,
+                project.namespace.name,
+                project.name,
+                name,
+                dataset_version.version,
+                chain_hash,
+                delta_params_hash(self._query.delta_sources()),
+            ):
+                return None
+
             logger.debug(
                 "Reusing dataset version '%s' v%s from job ancestry "
                 "(job_id=%s, dataset_version_id=%s)",
@@ -1075,12 +1234,13 @@ class DataChain:
         name: str,
         version: str | None,
         project: Project,
-        schema: dict,
         description: str | None,
         attrs: list[str] | None,
         update_version: str | None,
         kwargs: dict,
         retry_salt: str = "",
+        chain_hash: str | None = None,
+        params_hash: str | None = None,
     ) -> "DataChain | None":
         """Try to save as a delta dataset.
 
@@ -1105,19 +1265,43 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
-            return self._evolve(
+            result_schema = result_ds.signals_schema.clone_without_sys_signals()
+            saved_schema = (
+                SignalSchema(
+                    {"sys": self.signals_schema.values["sys"]} | result_schema.values
+                )
+                if "sys" in self.signals_schema.values
+                else result_schema
+            )
+            saved = self._evolve(
                 query=result_ds._query.save(
                     name=name,
                     version=version,
                     project=project,
-                    feature_schema=schema,
+                    feature_schema=result_schema.serialize(),
                     dependencies=dependencies,
                     description=description,
                     attrs=attrs,
                     update_version=update_version,
                     **kwargs,
-                )
+                ),
+                signal_schema=saved_schema,
             )
+            if params_hash is not None:
+                assert saved.version is not None
+                full_dataset_name = create_dataset_full_name(
+                    project.namespace.name, project.name, name, saved.version
+                )
+                self.session.catalog.metastore.log_checkpoint_event(
+                    job_id=self.job.id,
+                    event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
+                    step_type=CheckpointStepType.DATASET_SAVE,
+                    run_group_id=self.job.run_group_id,
+                    dataset_name=full_dataset_name,
+                    checkpoint_hash=chain_hash,
+                    details={"delta_params_hash": params_hash},
+                )
+            return saved
 
         # Case 2: no changes → reuse last version
         if not has_changes:
@@ -1173,7 +1357,7 @@ class DataChain:
 
     def map(
         self,
-        func: Callable | None = None,
+        func: Callable | BoundSpec | None = None,
         params: str | Sequence[str] | None = None,
         output: OutputType = None,
         **signal_map: Any,
@@ -1272,9 +1456,76 @@ class DataChain:
             raise DataChainParamsError("batch_map() batch must be a positive integer")
         return self._map(func, params, output, signal_map, batch=batch)
 
+    def _add_udf(
+        self,
+        udf_obj: Mapper,
+        batch: int | None = None,
+        mask_col: str | None = None,
+        base_schema: SignalSchema | None = None,
+    ) -> "Self":
+        sys_schema = SignalSchema({"sys": Sys})
+        input_schema = (
+            SignalSchema(
+                {k: v for k, v in self.signals_schema.values.items() if k != mask_col}
+            )
+            if mask_col is not None
+            else self.signals_schema
+        )
+        return self._evolve(
+            query=self._query.add_signals(
+                udf_obj.to_udf_wrapper(
+                    self._settings.batch_size, batch=batch, settings=self._settings
+                ),
+                input_schema=input_schema,
+                mask_col=mask_col,
+                **self._settings.to_dict(),
+            ),
+            signal_schema=sys_schema
+            | (base_schema if base_schema is not None else input_schema)
+            | udf_obj.output,
+        )
+
+    def fill_map(
+        self,
+        *,
+        where: ColumnExpr | Func | None = None,
+        **signal_map: Any,
+    ) -> "Self":
+        """Python counterpart to `fillna()` — compute signals only where needed.
+
+        Runs functions only on matching rows and keeps existing values untouched,
+        avoiding redundant compute/LLM calls. For constant scalar defaults, use
+        the vectorized `fillna()` instead.
+
+        - `where=None`: fills `None` (and `NaN` for `float`) in one existing
+          column, or runs on all rows for new columns.
+        - `where=<expr>`: runs where `True`; else keeps value (or `None` / empty
+          collection if new). In multi-signal calls, functions can read earlier
+          outputs from the same call, but cannot read their own target column.
+
+        Example:
+            ```py
+            chain = dc.read_values(
+                query=["hi",     "hello", "hey"],
+                label=["cached", None,    "old"],
+                score=[0.9,      None,    0.2],
+            )
+            chain = chain.fill_map(label=lambda query: f"new:{query}")
+            # label: ["cached", "new:hello", "old"]
+
+            chain = chain.fill_map(
+                where=C("score") < 0.5, label=lambda query: f"retry:{query}"
+            )
+            # label: ["cached", "new:hello", "retry:hey"]
+            ```
+        """
+        from .fill_map import fill_map_chain
+
+        return fill_map_chain(self, where=where, **signal_map)
+
     def _map(
         self,
-        func: Callable | None,
+        func: Callable | BoundSpec | None,
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Any],
@@ -1311,27 +1562,29 @@ class DataChain:
                     f"{method}() requires a {target_class.__name__} instance; "
                     "use map() with Mapper or batch_map() with BatchMapper"
                 )
+            if (
+                batch is None
+                and (not isinstance(fn, UDFBase) or isinstance(fn, Mapper))
+                and inspect.isgeneratorfunction(
+                    fn.process if isinstance(fn, Mapper) else fn
+                )
+            ):
+                raise DataChainParamsError(
+                    "map() expects one result per input row (1:1), not a generator "
+                    "function. Use .flat_map() to emit multiple rows while keeping "
+                    "parent columns, or .gen() to replace columns."
+                )
         if len(signal_map) > 1:
             udf_obj = self._build_multi_signal_mapper(
                 func, params, output, signal_map, batch=batch
             )
         else:
             udf_obj = self._udf_to_obj(target_class, func, params, output, signal_map)
-
-        sys_schema = SignalSchema({"sys": Sys})
-        return self._evolve(
-            query=self._query.add_signals(
-                udf_obj.to_udf_wrapper(
-                    self._settings.batch_size, batch=batch, settings=self._settings
-                ),
-                **self._settings.to_dict(),
-            ),
-            signal_schema=sys_schema | self.signals_schema | udf_obj.output,
-        )
+        return self._add_udf(udf_obj, batch=batch)
 
     def _build_multi_signal_mapper(
         self,
-        func: Callable | None,
+        func: Callable | BoundSpec | None,
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Callable | BoundSpec | UDFBase],
@@ -1377,14 +1630,23 @@ class DataChain:
                         "with output={...} to name all columns"
                     )
 
+        target_cls = BatchMapper if batch is not None else Mapper
+        shared: dict[str, Any] = {}
         bound_columns: dict[str, list[str]] = {}
+        bound_signal_map: dict[str, Callable | UDFBase] = {}
         for k, v in signal_map.items():
             if isinstance(v, BoundSpec):
-                bound_columns[k] = v.input_columns()
-        bound_signal_map: dict[str, Callable | UDFBase] = {
-            k: self._bind_udf_settings(v, BatchMapper if batch is not None else Mapper)
-            for k, v in signal_map.items()
-        }
+                ctx = BindContext(
+                    settings=self._settings,
+                    target=target_cls,
+                    output_name=k,
+                    siblings=signal_map,
+                    shared=shared,
+                )
+                bound_signal_map[k] = v.bind(ctx)
+                bound_columns[k] = v.bind_columns(ctx)
+            else:
+                bound_signal_map[k] = self._bind_udf_settings(v, target_cls)
         multi_mapper = _MultiSignalMapper(
             bound_signal_map, bound_columns=bound_columns, batched=batch is not None
         )
@@ -1436,6 +1698,44 @@ class DataChain:
                 is_batch=True,
             )
 
+    def flat_map(
+        self,
+        func: Callable | Generator | BoundSpec | None = None,
+        params: str | Sequence[str] | None = None,
+        output: OutputType = None,
+        *,
+        keep_empty: bool = False,
+        index: str | None = None,
+        **signal_map,
+    ) -> "Self":
+        """Expand each row into 0 or more rows while keeping all parent columns.
+
+        Input-output relationship: 1:N. The function may yield items or return a
+        `list[T]`. Use `keep_empty=True` to retain parent rows that produce 0
+        items (output columns become `None`, or `[]`/`{}` for collections), and
+        `index="col"` to add a 0-based per-parent item index. For schema-replacing
+        1:N expansion, use `gen()`.
+
+        Example:
+            ```py
+            def tokenize(text: str) -> list[str]:
+                return text.split()
+
+            chain = chain.flat_map(token=tokenize, index="pos")
+            ```
+        """
+        from .flat_map import apply_flat_map
+
+        return apply_flat_map(
+            self,
+            func=func,
+            params=params,
+            output=output,
+            keep_empty=keep_empty,
+            index=index,
+            signal_map=signal_map,
+        )
+
     def gen(
         self,
         func: Callable | Generator | None = None,
@@ -1472,6 +1772,7 @@ class DataChain:
                 udf_obj.to_udf_wrapper(
                     self._settings.batch_size, settings=self._settings
                 ),
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
@@ -1647,6 +1948,7 @@ class DataChain:
                 udf_obj.to_udf_wrapper(self._settings.batch_size),
                 partition_by=processed_partition_by,
                 is_aggregator=True,
+                input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
@@ -1655,31 +1957,44 @@ class DataChain:
     def _udf_to_obj(
         self,
         target_class: type[UDFObjT],
-        func: Callable | UDFObjT | None,
+        func: Callable | BoundSpec | UDFObjT | None,
         params: str | Sequence[str] | None,
         output: OutputType,
-        signal_map: dict[str, Callable],
+        signal_map: Mapping[str, Callable | BoundSpec | UDFBase],
+        *,
+        allow_list_return: bool = False,
     ) -> UDFObjT:
         is_batch = target_class.is_input_batched
         is_generator = target_class.is_output_batched
         name = self.name or ""
 
-        if params is None:
+        bound_specs: list[BoundSpec] = [
+            s for s in (func, *signal_map.values()) if isinstance(s, BoundSpec)
+        ]
+        if bound_specs:
+            if params is not None:
+                raise DataChainParamsError(
+                    "params= cannot be used with a BoundSpec (e.g. datachain.llm); "
+                    "pass input columns to the spec directly"
+                )
             params = self._bound_udf_params(func, signal_map)
-        func = self._bind_udf_settings(func, target_class)
-        signal_map = {
+        bound_func = self._bind_udf_settings(func, target_class)
+        bound_signal_map = {
             k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
         }
 
         sign = UdfSignature.parse(
             name,
-            signal_map,
-            func,
+            bound_signal_map,
+            bound_func,
             params,
             output,
             is_generator,
             is_batch_map=issubclass(target_class, BatchMapper),
+            allow_list_return=allow_list_return,
         )
+        for spec in bound_specs:
+            spec.validate_output(sign.output_schema, is_generator=is_generator)
         DataModel.register(list(sign.output_schema.values.values()))
 
         params_schema = self.signals_schema.slice(
@@ -1857,7 +2172,9 @@ class DataChain:
         with aggregated values.
 
         The supported functions:
-           count(), sum(), avg(), min(), max(), any_value(), collect(), concat()
+           count(), count_distinct(), sum(), avg(), min(), max(),
+           arg_max(), arg_min(), stddev(), any_value(), collect(), concat(),
+           xor_agg()
 
         Example:
             ```py
@@ -1889,6 +2206,10 @@ class DataChain:
             partition_by = []
         elif isinstance(partition_by, (str, Func, ColumnExpr)):
             partition_by = [partition_by]
+        else:
+            partition_by = list(partition_by)
+
+        validate_window_placement("group_by", *partition_by, *kwargs.values())
 
         partition_by_columns: list[Column] = []
         seen_partition_cols: set[str] = set()
@@ -2089,6 +2410,34 @@ class DataChain:
             raise self._named_expression_error("mutate()", args[0])
         return self._mutate("mutate()", **kwargs)
 
+    def fillna(self, value: Any = None, /, **col_defaults: Any) -> "Self":
+        """Replace missing values (`None`, or `NaN` for `float`) with constant defaults.
+
+        Vectorized over `bool`, `int`, `float`, and `str` columns. Pass
+        per-column defaults, a positional default for all matching columns, or
+        both. For computed defaults or complex types, use `fill_map()`.
+
+        Example:
+            ```py
+            chain = dc.read_values(
+                count=[1,    None],
+                limit=[None, 2],
+                label=["ok", None],
+            )
+            chain.fillna(label="unknown")
+            # label: ["ok", "unknown"]
+
+            chain.fillna(0)
+            # count: [1, 0], limit: [0, 2], label: ["ok", None]
+
+            chain.fillna(0, limit=-1, label="n/a")
+            # count: [1, 0], limit: [-1, 2], label: ["ok", "n/a"]
+            ```
+        """
+        from .fill_map import fillna_chain
+
+        return fillna_chain(self, value, **col_defaults)
+
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
         resolved_kwargs = dict(kwargs)
@@ -2101,15 +2450,27 @@ class DataChain:
                 resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
         return resolved_kwargs
 
+    def _has_delta_key(self, key: str) -> bool:
+        try:
+            self.signals_schema.get_column_type(key, with_subtree=True)
+        except SignalResolvingError:
+            return False
+        return True
+
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        protected: dict[str, set[str]] = {}
+        db_kwargs = [
+            (name, ColumnMeta.to_db_name(name), value) for name, value in kwargs.items()
+        ]
+        protected: list[tuple[str, set[str]]] = []
         for on, result_on in self._delta_key_specs():
             for key, result_key in zip(on, result_on, strict=True):
                 path = ColumnMeta.to_db_name(result_key)
-                protected.setdefault(path, {path}).add(ColumnMeta.to_db_name(key))
-        for name, value in kwargs.items():
-            target = ColumnMeta.to_db_name(name)
-            for key, sources in protected.items():
+                source_path = ColumnMeta.to_db_name(key)
+                protected.append((path, {path, source_path}))
+                if source_path != path and not self._has_delta_key(result_key):
+                    protected.append((source_path, {source_path}))
+        for name, target, value in db_kwargs:
+            for key, sources in protected:
                 if key == target or key.startswith(target + DEFAULT_DELIMITER):
                     suffix = key[len(target) :]
                     unchanged = (
@@ -2125,10 +2486,23 @@ class DataChain:
                 if not unchanged:
                     raise delta_key_changed_error(name, method)
 
+    def _check_delta_window_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
+        if (
+            self.delta
+            and not self.delta_unsafe
+            and any(contains_window(expr) for expr in kwargs.values())
+        ):
+            raise NotImplementedError(
+                f"Cannot use window functions in {method} with delta datasets - may"
+                " cause inconsistency. Compute after save(), or set delta_unsafe=True"
+                " on every participating delta source to allow this operation."
+            )
+
     def _mutate(self, method: str, **kwargs) -> "Self":
         from sqlalchemy.sql.sqltypes import NullType
 
         self._check_delta_key_mutation(method, kwargs)
+        self._check_delta_window_mutation(method, kwargs)
 
         primitives = (bool, str, int, float)
 
@@ -2348,6 +2722,44 @@ class DataChain:
                 signals_schema.set_file_streams(objs, catalog, cache)
                 yield tuple(objs)
 
+    def to_pytorch_lerobot(
+        self,
+        *,
+        delta_timestamps: dict[str, list[float]] | None = None,
+        tolerance_s: float = 1e-4,
+        transform: Callable | None = None,
+        missing: Literal["raise", "skip"] = "raise",
+    ) -> "LeRobotDataset":
+        """Return a lazy map-style PyTorch `LeRobotDataset` for LeRobot episodes.
+
+        Raises `ValueError` if campaigns have mismatched `fps`/features or (when
+        `missing="raise"`) if any selected episode has missing/empty `frames` or
+        is missing a declared camera video (filter with
+        `dc.func.array.length("issues") == 0`, or pass `missing="skip"` here or
+        to `read_lerobot()`). Each sample includes `dc_uid`
+        matching the source episode's `uid`; call `.order_by(...)` first for
+        deterministic global frame `index` ordering. Enable `.settings(cache=True)`
+        for shuffled remote `DataLoader` workloads.
+
+        Parameters:
+            delta_timestamps: Per-feature offsets in seconds. Clamps to episode
+                bounds and adds `<key>_is_pad` masks.
+            tolerance_s: Max timestamp alignment error in seconds.
+            transform: Callable applied to each sample dict.
+            missing: How to handle incomplete episodes (missing/empty `frames` or
+                missing `videos.<cam>`): `"raise"` (default) raises `ValueError`;
+                `"skip"` drops them with a warning.
+        """
+        from datachain.lib.lerobot_dataset import LeRobotDataset
+
+        return LeRobotDataset(
+            self,
+            delta_timestamps,
+            tolerance_s,
+            transform,
+            missing=missing,
+        )
+
     def to_pytorch(
         self,
         transform=None,
@@ -2403,6 +2815,8 @@ class DataChain:
         inner=False,
         full=False,
         rname="right_",
+        *,
+        validate: MergeValidateType | None = None,
     ) -> "Self":
         """Merge two chains based on the specified criteria.
 
@@ -2417,6 +2831,10 @@ class DataChain:
             inner (bool): Whether to run inner join or outer join.
             full (bool): Whether to run full outer join.
             rname (str): Name prefix for conflicting signal names.
+            validate: Optional key-uniqueness check: `"1:1"` / `"one_to_one"`
+                (both sides), `"1:m"` / `"one_to_many"` (left), `"m:1"` /
+                `"many_to_one"` (right), or `"m:m"` / `"many_to_many"` (no-op).
+                Raises `DatasetMergeError` on duplicate non-`None` keys.
 
         Examples:
             ```py
@@ -2431,79 +2849,24 @@ class DataChain:
             ```
         )
         """
-        if on is None:
-            raise DatasetMergeError(["None"], None, "'on' must be specified")
+        merged, _ = self._merge_with_renames(
+            right_ds, on, right_on, inner, full, rname, validate
+        )
+        return merged
 
-        on = _validate_merge_on(on, self)
-        if not on:
-            raise DatasetMergeError(
-                on,
-                right_on,
-                (
-                    "'on' must be 'str', 'Func' or 'Sequence' object "
-                    f"but got type '{type(on)}'"
-                ),
-            )
-
-        if right_on is not None:
-            right_on = _validate_merge_on(right_on, right_ds)
-            if not right_on:
-                raise DatasetMergeError(
-                    on,
-                    right_on,
-                    "'right_on' must be 'str', 'Func' or 'Sequence' object"
-                    f" but got type '{type(right_on)}'",
-                )
-
-            if len(right_on) != len(on):
-                raise DatasetMergeError(
-                    on, right_on, "'on' and 'right_on' must have the same length'"
-                )
-
-        right_keys = right_on or on
-        right_table = right_ds._query.table
-        if self._query.table.name == right_table.name:
-            right_ds = right_ds.clone()
-
-            def rebind_right(element, **_kwargs):
-                if isinstance(element, ColumnClause) and element.table is right_table:
-                    column = sqlalchemy.column(element.name, element.type)
-                    column.table = right_ds._query.table
-                    return column
-                return None
-
-            right_keys = [
-                replacement_traverse(key, {}, rebind_right)
-                if isinstance(key, ColumnExpr)
-                else key
-                for key in right_keys
-            ]
-
-        errors = []
-
-        def _resolve(
-            ds: DataChain,
-            col: str | Function | ColumnExpr,
-            side: str | None,
-        ):
-            try:
-                if isinstance(col, Function):
-                    return ds.c(col.get_column())
-                return ds.c(col) if isinstance(col, (str, C)) else col
-            except ValueError:
-                if side:
-                    errors.append(f"{_get_merge_error_str(col)} in {side}")
-
-        ops = [
-            _resolve(self, left, "left")
-            == _resolve(right_ds, right, "right" if right_on else None)
-            for left, right in zip(on, right_keys, strict=False)
-        ]
-
-        if errors:
-            raise DatasetMergeError(
-                on, right_on, f"Could not resolve {', '.join(errors)}"
-            )
+    def _merge_with_renames(
+        self,
+        right_ds: "DataChain",
+        on: MergeColType | Sequence[MergeColType],
+        right_on: MergeColType | Sequence[MergeColType] | None,
+        inner: bool,
+        full: bool,
+        rname: str = "right_",
+        validate: MergeValidateType | None = None,
+    ) -> "tuple[Self, dict[str, str]]":
+        right_ds, ops, validation = _prepare_merge_keys(
+            self, right_ds, on, right_on, validate
+        )
 
         # Note: merge drops sys signals from both sides, make sure to not include it
         # in the resulting schema
@@ -2512,145 +2875,50 @@ class DataChain:
 
         def _model_tags(schema: "SignalSchema") -> tuple[tuple[str, str], ...]:
             return tuple(
-                (f"{k}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}", arm_selector(v))
+                (
+                    ColumnMeta.to_db_name(k) + DEFAULT_DELIMITER + TYPE_TAG_FIELD,
+                    arm_selector(v),
+                )
                 for k, v in schema.values.items()
                 if ModelStore.is_pydantic(v)
             )
 
+        merged, renames = signals_schema.merge_with_renames(
+            right_signals_schema, rname, left_nullable=full, right_nullable=not inner
+        )
+        left_tags = _model_tags(signals_schema) if full else ()
+        right_tags = _model_tags(right_signals_schema) if not inner else ()
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
             inner,
             full,
             rname,
-            left_tags=_model_tags(signals_schema) if full else (),
-            right_tags=_model_tags(right_signals_schema) if not inner else (),
+            left_tags=left_tags,
+            right_tags=right_tags,
+            right_renames=tuple(renames.items()),
+            validation=validation,
         )
-        query.feature_schema = None
-        ds = self._evolve(query=query)
-
-        ds.signals_schema = signals_schema.merge(
-            right_signals_schema,
-            rname,
-            left_nullable=full,
-            right_nullable=not inner,
-        )
-
-        return ds
-
-    def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
-        """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
-        ``Optional[T]`` side, so the result schema doesn't claim ``T`` while the
-        rows hold ``None``. The plain side gets nullable leaves and, for an
-        ``Optional[DataModel]``, a ``present`` ``_type_tag``.
-        """
-        from datachain.lib.signal_schema import SignalSchema
-
-        lvals = self.signals_schema.values
-        rvals = other.signals_schema.values
-        names = set(lvals) - {"sys"}  # a union's own result has no sys
-        if names != set(rvals) - {"sys"}:
-            return self, other  # genuinely different signals -> let union error
-
-        lprom, rprom = dict(lvals), dict(rvals)
-        left_add: dict[str, Any] = {}
-        right_add: dict[str, Any] = {}
-        sentinel_field = TYPE_TAG_FIELD
-
-        def _present_sentinel(arm: Any) -> Any:
-            # the active arm's selector name; nullable to match the _type_tag column
-            col = literal(arm_selector(arm))
-            col.type = SQLType.as_nullable(python_to_sql(str))
-            return col
-
-        def _nullable_leaf_casts(name: str, promoted: dict[str, Any]) -> dict[str, Any]:
-            # Re-cast leaves to nullable so the UNION keeps NULLs on CH (not 0/"").
-            casts: dict[str, Any] = {}
-            sub = SignalSchema({name: promoted[name]})
-            cols = cast(
-                "list[Column]",
-                sub.db_signals(as_columns=True, include_sentinels=False),
-            )
-            for col in cols:
-                ref = Column(col.name)
-                ref.type = col.type
-                casts[col.name] = ref
-            return casts
-
-        def _promote(
-            name: str, inner: Any, prom: dict[str, Any], add: dict[str, Any]
-        ) -> None:
-            prom[name] = inner | None
-            add.update(_nullable_leaf_casts(name, prom))
-            if ModelStore.is_pydantic(inner):
-                add[f"{name}{DEFAULT_DELIMITER}{sentinel_field}"] = _present_sentinel(
-                    inner
-                )
-
-        for name in names:
-            l_inner, l_opt = unwrap_optional(lvals[name])
-            r_inner, r_opt = unwrap_optional(rvals[name])
-            if l_inner != r_inner or l_opt == r_opt:
-                continue
-            if not l_opt:
-                _promote(name, l_inner, lprom, left_add)
-            if not r_opt:
-                _promote(name, r_inner, rprom, right_add)
-
-        left, right = self, other
-        if left_add:
-            schema = SignalSchema(lprom)
-            left = self._evolve(
-                query=self._query.mutate(new_schema=schema, **left_add),
-                signal_schema=schema,
-            )
-        if right_add:
-            schema = SignalSchema(rprom)
-            right = other._evolve(
-                query=other._query.mutate(new_schema=schema, **right_add),
-                signal_schema=schema,
-            )
-        return left, right
+        return self._evolve(query=query, signal_schema=merged), renames
 
     @delta_disabled
-    def union(self, other: "Self") -> "Self":
+    def union(self, other: "Self", *, widen: bool = True) -> "Self":
         """Return the set union of the two datasets.
 
         Parameters:
             other: chain whose rows will be added to `self`.
-        """
-        left, right = self._align_optional_for_union(other)
-        self_schema = left.signals_schema
-        other_schema = right.signals_schema
-        # report a union-vs-other mismatch by signal name, not leaked arm columns
-        lv, rv = self_schema.values, other_schema.values
-        for name in set(lv) & set(rv):
-            if lv[name] != rv[name] and (
-                union_layout(lv[name]) is not None or union_layout(rv[name]) is not None
-            ):
-                raise DataChainColumnError(
-                    name,
-                    f"cannot union a '{SignalSchema._type_to_str(lv[name])}' signal "
-                    f"with a '{SignalSchema._type_to_str(rv[name])}' signal; align "
-                    "the column types before union()",
-                )
-        missing_left, missing_right = self_schema.compare_signals(other_schema)
-        # collapse a union's arm-slot leaves back to the signal name
-        missing_left = {self_schema.multiarm_union_root(c) or c for c in missing_left}
-        missing_right = {
-            other_schema.multiarm_union_root(c) or c for c in missing_right
-        }
-        if missing_left or missing_right:
-            raise UnionSchemaMismatchError.from_column_sets(
-                missing_left,
-                missing_right,
-            )
+            widen: Whether to widen compatible differing schemas automatically
+                (additive `Optional` fields are filled with `None`, and `T` with
+                `T | None` widens to `T | None`). When `False`, enforce strict
+                schema equality and raise `UnionSchemaMismatchError` on any
+                schema mismatch.
 
-        # Evolve, don't mutate `left` in place — it may be the caller's own chain.
-        return left._evolve(
-            query=left._query.union(right._query),
-            signal_schema=self_schema.clone_without_sys_signals(),
-        )
+        Note:
+            Incompatible schemas raise `UnionSchemaMismatchError`.
+        """
+        from .schema_widening import union_chains
+
+        return union_chains(self, other, widen=widen)
 
     @delta_disabled
     def subtract(  # type: ignore[override]
@@ -2798,7 +3066,14 @@ class DataChain:
         """Calculate differences between two chains containing files.
 
         This method is specifically designed for file chains. It uses file `source`
-        and `path` to match files, and file `version` and `etag` to detect changes.
+        and `path` to match files, and file `version`, `is_deleted` (when present on
+        both sides), and `etag` to detect changes; where both files have `md5`, it
+        replaces `etag`.
+
+        Intended for current-file snapshots with unique `(source, path)` keys. To
+        compare multi-version `versions="all"` histories, use
+        `diff(on=["file.source", "file.path", "file.version"])` or filter to unique
+        paths first.
 
         Parameters:
             other: Chain to compare against.
@@ -2830,19 +3105,38 @@ class DataChain:
             ```
         """
         on_file_signals = ["source", "path"]
-        compare_file_signals = ["version", "etag"]
+        right_on = right_on or on
+
+        def _has_file_is_deleted(chain: "DataChain", signal: str) -> bool:
+            try:
+                db_col = chain.signals_schema.to_db_col(f"{signal}.is_deleted")
+            except SignalResolvingError:
+                return False
+            return any(
+                info.field == "is_deleted"
+                and DEFAULT_DELIMITER.join(info.path) == db_col
+                for info in chain.signals_schema.added_file_columns()
+            )
+
+        # Keep "etag" last so `_by_md5` replaces it when both files carry MD5.
+        compare_file_signals = (
+            ["version", "is_deleted", "etag"]
+            if _has_file_is_deleted(self, on) and _has_file_is_deleted(other, right_on)
+            else ["version", "etag"]
+        )
 
         def get_file_signals(file: str, signals):
             return [f"{file}.{c}" for c in signals]
-
-        right_on = right_on or on
 
         on_cols = get_file_signals(on, on_file_signals)
         right_on_cols = get_file_signals(right_on, on_file_signals)
         compare_cols = get_file_signals(on, compare_file_signals)
         right_compare_cols = get_file_signals(right_on, compare_file_signals)
 
-        return self.diff(
+        from datachain.diff import _compare
+
+        return _compare(
+            self,
             other,
             on_cols,
             right_on=right_on_cols,
@@ -2853,6 +3147,7 @@ class DataChain:
             modified=modified,
             same=same,
             status_col=status_col,
+            md5=(f"{on}.md5", f"{right_on}.md5"),
         )
 
     def to_pandas(
@@ -3508,7 +3803,7 @@ class DataChain:
         self,
         output: str | os.PathLike[str],
         signal: str = "file",
-        placement: FileExportPlacement = "fullpath",
+        placement: FileExportPlacement | None = None,
         link_type: Literal["copy", "symlink"] = "copy",
         num_threads: int | None = EXPORT_FILES_MAX_THREADS,
         anon: bool | None = None,
@@ -3520,16 +3815,17 @@ class DataChain:
         Args:
             output: Path to the target directory for exporting files.
             signal: Name of the signal to export files from.
-            placement: The method to use for naming exported files.
-                The possible values are: "filename", "etag", "fullpath",
-                "filepath", and "checksum".
+            placement: How to name exported files: "relpath", "filename",
+                "filepath", "fullpath", "etag", or "checksum". Defaults to
+                "relpath" for `TreeFile` and "fullpath" for `File`.
                 Example path translations for an object located at
-                ``s3://bucket/data/img.jpg`` and exported to ``./out``:
+                `s3://bucket/data/img.jpg` and exported to `./out`:
 
-                - "filename" -> ``./out/img.jpg`` (no directories)
-                - "filepath" -> ``./out/data/img.jpg`` (relative path kept)
-                - "fullpath" -> ``./out/bucket/data/img.jpg`` (remote host kept)
-                - "etag" -> ``./out/<etag>.jpg`` (unique name via object digest)
+                - "relpath" -> `./out/<TreeFile.relpath>` (requires `TreeFile`)
+                - "filename" -> `./out/img.jpg` (no directories)
+                - "filepath" -> `./out/data/img.jpg` (relative path kept)
+                - "fullpath" -> `./out/bucket/data/img.jpg` (remote host kept)
+                - "etag" -> `./out/<etag>.jpg` (unique name via object digest)
 
                 Local sources behave like "filepath" for "fullpath" placement.
                 Relative destinations such as "." or ".." and absolute paths
@@ -3538,11 +3834,8 @@ class DataChain:
                 Falls back to `'copy'` if symlinking fails.
             num_threads: number of threads to use for exporting files.
                 By default, it uses 5 threads.
-            anon: If True, we will treat cloud bucket as a public one. Default behavior
-                depends on the previous session configuration (e.g. happens in the
-                initial `read_storage`) and particular cloud storage client
-                implementation (e.g. S3 fallbacks to anonymous access if no credentials
-                were found).
+            anon: True writes without credentials; False requires credentials;
+                None (default) leaves the client config as is.
             client_config: Optional configuration for the destination storage client
 
         Example:
@@ -3554,39 +3847,18 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
-        chain = self.persist()
-        count = chain.count()
+        from datachain.lib.dc.to_storage import to_storage
 
-        if placement == "filename":
-            path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-            named = chain._query.filter(C(path_col).isnot(None))
-            if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
-                raise ValueError("Files with the same name found")
-
-        if anon is not None:
-            client_config = (client_config or {}) | {"anon": anon}
-
-        progress_bar = tqdm(
-            desc=f"Exporting files to {output}: ",
-            unit=" files",
-            unit_scale=True,
-            unit_divisor=10,
-            total=count,
-            leave=False,
-        )
-        file_exporter = FileExporter(
+        to_storage(
+            self,
             output,
-            placement,
-            self._settings.cache if self._settings else False,
-            link_type,
-            max_threads=num_threads or 1,
+            signal=signal,
+            placement=placement,
+            link_type=link_type,
+            num_threads=num_threads,
+            anon=anon,
             client_config=client_config,
         )
-        with closing(chain.to_iter(signal)) as rows_iter:
-            file_exporter.run(
-                (rows[0] for rows in rows_iter),
-                progress_bar,
-            )
 
     def shuffle(self) -> "Self":
         """Shuffle rows with a best-effort deterministic ordering.
@@ -3604,17 +3876,66 @@ class DataChain:
         )
         return chain.order_by("sys.rand")
 
-    def sample(self, n: int) -> "Self":
-        """Return a random sample from the chain.
+    @delta_disabled  # type: ignore[arg-type]
+    def sample(
+        self,
+        n: int | dict[Any, int] | None = None,
+        *,
+        frac: float | dict[Any, float] | None = None,
+        by: str | Sequence[str] | None = None,
+        strata: str | Sequence[str] | None = None,
+        seed: int | None = None,
+        prob_col: str | None = None,
+    ) -> "Self":
+        """Return a sample of rows (or whole groups) from the chain.
+
+        Pass `seed` for deterministic, repeatable sampling.
 
         Parameters:
-            n: Number of samples to draw.
+            n: Number of rows (or groups with `by`) to keep. With `strata`,
+                pass an `int` to take that many per stratum, or a `dict` of
+                per-stratum counts (unlisted strata get `0`). Mutually
+                exclusive with `frac`.
+            frac: Fraction in `[0.0, 1.0]` to keep (`float`, or a per-stratum
+                `dict` when `strata` is set). Mutually exclusive with `n`.
+            by: Column(s) identifying groups kept or dropped as a whole.
+            strata: Column(s) to sample within independently.
+            seed: Integer seed for repeatable sampling (`None` draws randomly).
+            prob_col: Optional output `float` column recording each row's
+                inclusion probability.
+
+        Examples:
+            ```py
+            chain.sample(100)                                # 100 random rows
+            chain.sample(frac=0.1, seed=42)                  # repeatable 10% sample
+            chain.sample(50, strata="label", seed=42)        # up to 50 rows per label
+            chain.sample(
+                {"cat": 100, "dog": 20},                     # per-label quotas
+                strata="label",
+                seed=42,
+                prob_col="sample_prob",
+            )
+
+            # Stratified 80/20 train/test split with no episode leakage:
+            test = chain.sample(frac=0.2, by="episode_id", strata="label", seed=42)
+            train = chain.subtract(test, on="episode_id")
+            ```
 
         Note:
-            Samples are not deterministic, and streamed/paginated queries or
-            multiple workers will draw samples with replacement.
+            With `seed`, sampling is deterministic within the same environment;
+            pass `by=<stable_id>` for stability across runs and environments.
         """
-        return self._evolve(query=self._query.sample(n))
+        from .sample import sample_chain
+
+        return sample_chain(
+            self,
+            n=n,
+            frac=frac,
+            by=by,
+            strata=strata,
+            seed=seed,
+            prob_col=prob_col,
+        )
 
     @resolve_columns
     def filter(self, *args: Any) -> "Self":
@@ -3709,6 +4030,7 @@ class DataChain:
             | `regexp(pattern)` | regular expression     | yes (use `(?i)`) |
             | `in_(values)`     | exact values           | yes              |
         """
+        validate_window_placement("filter", *args)
         return self._evolve(query=self._query.filter(*args))
 
     def limit(self, n: int) -> "Self":

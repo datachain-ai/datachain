@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import MAXYEAR, MINYEAR, UTC, date, datetime
 from types import MappingProxyType
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import sqlite
@@ -28,6 +29,10 @@ from datachain.sql.functions import (
 )
 from datachain.sql.functions import path as sql_path
 from datachain.sql.selectable import Values, base_values_compiler
+from datachain.sql.sqlite.aggregate import (
+    register_sqlite_aggregates_and_json,
+    register_sqlite_compilers,
+)
 from datachain.sql.sqlite.types import (
     SQLiteTypeConverter,
     register_type_converters,
@@ -113,6 +118,7 @@ def setup():
     compiles(numeric.bit_hamming_distance, "sqlite")(compile_bit_hamming_distance)
     compiles(string.string_hash, "sqlite")(compile_string_hash)
     compiles(aggregate.xor_agg, "sqlite")(compile_xor_agg)
+    register_sqlite_compilers()
 
     with closing(sqlite3.connect(":memory:")) as _usearch_conn:
         usearch_available = load_usearch_extension(_usearch_conn)
@@ -316,16 +322,20 @@ def sqlite_datetime_cast(value):
 
 def _normalize_datetime_for_storage(value: datetime) -> datetime:
     if value.tzinfo is None:
-        return value
-
-    try:
-        return value.astimezone(UTC).replace(tzinfo=None)
-    except (OverflowError, ValueError, OSError):
-        if value.year == MAXYEAR:
-            return datetime.max.replace(tzinfo=UTC).replace(tzinfo=None)
-        if value.year == MINYEAR:
-            return datetime.min.replace(tzinfo=UTC).replace(tzinfo=None)
-        raise
+        normalized = value
+    else:
+        try:
+            normalized = value.astimezone(UTC).replace(tzinfo=None)
+        except (OverflowError, ValueError, OSError):
+            if value.year == MAXYEAR:
+                return datetime.max.replace(tzinfo=UTC).replace(tzinfo=None)
+            if value.year == MINYEAR:
+                return datetime.min.replace(tzinfo=UTC).replace(tzinfo=None)
+            raise
+    if type(normalized) is not datetime:
+        # Convert subclasses (e.g. pandas.Timestamp) and drop nanoseconds.
+        return datetime.combine(normalized.date(), normalized.time())
+    return normalized
 
 
 def _normalize_datetime_for_read(value: datetime) -> datetime:
@@ -344,6 +354,22 @@ def _normalize_datetime_for_read(value: datetime) -> datetime:
 
 def _serialize_datetime(value: datetime) -> str:
     return _normalize_datetime_for_storage(value).isoformat(" ")
+
+
+def sqlite_datetime_diff(end: Any, start: Any) -> float | None:
+    if end is None or start is None:
+        return None
+
+    def _parse(val: Any) -> datetime:
+        if isinstance(val, datetime):
+            return _normalize_datetime_for_read(val)
+        if isinstance(val, str):
+            return _normalize_datetime_for_read(datetime.fromisoformat(val))
+        raise TypeError(
+            f"dc_datetime_diff() requires datetime arguments, got {type(val).__name__}"
+        )
+
+    return (_parse(end) - _parse(start)).total_seconds()
 
 
 def register_user_defined_sql_functions() -> None:
@@ -421,6 +447,9 @@ def register_user_defined_sql_functions() -> None:
             deterministic=True,
         )
         _create_function(conn, "dt_cast", 1, sqlite_datetime_cast, deterministic=True)
+        _create_function(
+            conn, "dc_datetime_diff", 2, sqlite_datetime_diff, deterministic=True
+        )
 
     _registered_function_creators["string_functions"] = create_string_functions
 
@@ -429,6 +458,9 @@ def register_user_defined_sql_functions() -> None:
         conn.create_aggregate("xor_agg", 1, SqliteXorAggregate)
 
     _registered_function_creators["hash_functions"] = create_hash_functions
+    _registered_function_creators["aggregate_and_json_functions"] = (
+        register_sqlite_aggregates_and_json
+    )
 
     def create_array_functions(conn):
         _create_function(
@@ -466,6 +498,13 @@ def register_user_defined_sql_functions() -> None:
             )
 
         _registered_function_creators["json_functions"] = create_json_functions
+
+    def create_eval_functions(conn):
+        from datachain.evals.metrics import register_sqlite_functions
+
+        register_sqlite_functions(conn, _create_function)
+
+    _registered_function_creators["eval_functions"] = create_eval_functions
 
 
 def adapt_datetime(val: datetime) -> str:
