@@ -241,7 +241,7 @@ def _sweep_retired(
 def _write_text_atomic(path: Path, content: str) -> None:
     with TemporaryDirectory(dir=path.parent) as staging:
         temporary = Path(staging) / path.name
-        temporary.write_text(content, encoding="utf-8")
+        temporary.write_text(content, encoding="utf-8", newline="\n")
         temporary.replace(path)
 
 
