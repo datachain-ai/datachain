@@ -5,9 +5,7 @@ description: Query cloud or local data files, run Python/ML UDFs, build typed ve
 
 # DataChain
 
-DataChain lists files, runs typed Python processing, and saves versioned datasets for later queries. Use it for reusable pipelines, media/robotics processing, model inference, or evals. For a trivial one-off shell question, use the shell.
-
-Local workflows need no service or knowledge-base setup.
+DataChain lists files, runs typed Python processing, and saves versioned datasets for later queries. Runs locally with no service setup. Use it for reusable pipelines, media/robotics processing, model inference, or evals; for a trivial one-off shell question, use the shell.
 
 ## Reuse saved results
 
@@ -49,7 +47,6 @@ print(long_videos.to_list("file.path", "info.duration"))
 - **Typed UDFs:** every UDF needs a return annotation (scalar or module-level Pydantic `BaseModel`, never `dict`/`tuple`) or a bound spec (`dc.llm.*`, `dc.checks.*`, `dc.evals.judge()`).
 - **Settings:** use `prefetch=0` for header/range reads and live files; `parallel=True` when I/O or CPU benefits (not when one model saturates a GPU); `cache=True` only for repeated reads.
 - **No double execution:** chains are lazy — reuse the chain returned by `.save("name")` or `.persist()`, never run two terminal ops on the same chain.
-- **Screen before LLMs, avoid survivorship bias:** run zero-token `dc.checks.*` before LLM calls, but do not filter arms by check outcomes before `dc.evals.compare()` / `diff()`.
 - **Verify exact parameters:** check `help(dc.<name>)` rather than guessing signatures.
 
 ## Load guides on demand

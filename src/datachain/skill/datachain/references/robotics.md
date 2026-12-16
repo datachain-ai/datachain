@@ -1,7 +1,5 @@
 # Robotics Workflows (LeRobot v3 & MCAP)
 
-Check exact signatures via `help(dc.read_lerobot)`, `help(dc.read_mcap)`, or `help(dc.DataChain.to_pytorch_lerobot)`.
-
 ## LeRobot datasets
 
 `dc.read_lerobot(path, *, missing="raise", **kwargs)` reads one or more LeRobot v3 dataset roots as one row per episode from `meta/` only; videos and parquet frames open lazily.
@@ -58,10 +56,9 @@ loader = DataLoader(ds, batch_size=32, shuffle=True)
 
 `dc.read_mcap(path, topics=None, duration=None, *, allow_full_scan=False, missing="raise", **kwargs)` indexes `*.mcap` files from footer summaries without scanning messages when Range requests are supported.
 
-- **Modes:** without `duration`, emits `mcap` (`dc.McapFile`) + `summary` (`McapSummary` or `McapSummary | None` under `missing="keep"`); with `duration`, emits `mcap` (`dc.McapSlice`) and disallows `missing="keep"`.
-- **Unindexed MCAP warning:** `duration=` seeks only when chunk indexes exist; on unindexed/`allow_full_scan=True` files it causes `O(W * S)` full rescans — iterate `mcap.messages(topics, allow_full_scan=True)` once per file instead.
-- **Filtering optional `summary`:** filter on scalar leaf fields (`dc.C("summary.duration") > 0`, `dc.C("summary.messages") > 0`) — never `dc.C("summary").isnot(None)`.
-- **Unfinalized files & delta:** default `missing="raise"` fails on missing summaries (`"skip"` drops with warning, `allow_full_scan=True` scans data sections — also pass `allow_full_scan=True` to `mcap.messages()` and `mcap.metadata()` on unfinalized files). `delta=True` tracks `topics`, `duration`, `allow_full_scan`, and `missing` (changing any triggers a full recompute).
+- **Modes & optional `summary`:** without `duration`, emits `mcap` (`dc.McapFile`) + `summary` (`McapSummary`, or `McapSummary | None` under `missing="keep"` — filter on leaf fields like `dc.C("summary.messages") > 0`, never `dc.C("summary").isnot(None)`). With `duration`, emits `mcap` (`dc.McapSlice`) and disallows `missing="keep"`.
+- **Unfinalized & unindexed files:** `missing="raise"` (default) fails on missing summaries, `"skip"` drops with a warning, and `allow_full_scan=True` scans data sections (also pass `allow_full_scan=True` to `mcap.messages()` / `mcap.metadata()`). Avoid `duration=` on unindexed/`allow_full_scan=True` files — it causes `O(W * S)` full rescans; iterate `mcap.messages(topics, allow_full_scan=True)` once per file instead.
+- **Delta:** `delta=True` tracks `topics`, `duration`, `allow_full_scan`, and `missing` (changing any triggers a full recompute).
 
 ```python
 import datachain as dc

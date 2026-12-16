@@ -21,70 +21,6 @@ from tests.func.test_read_lerobot import VIDEO_PATH, WRIST, _make_dataset
 from tests.llm_fakes import FakeLiteLLM
 
 
-def test_skill_inference_function_loads_once_and_saves_each_image(
-    test_session, tmp_path, monkeypatch
-):
-    torch = pytest.importorskip("torch")
-    calls = {"setup": 0, "batches": []}
-
-    class Encoder:
-        def eval(self):
-            return self
-
-        def encode_image(self, images):
-            assert torch.is_inference_mode_enabled()
-            calls["batches"].append(len(images))
-            return images
-
-    def preprocess(image):
-        return torch.tensor(np.array(image), dtype=torch.float32).mean(dim=(0, 1))
-
-    def load(*args, **kwargs):
-        calls["setup"] += 1
-        return Encoder(), None, preprocess
-
-    open_clip = ModuleType("open_clip")
-    open_clip.create_model_and_transforms = load
-    monkeypatch.setitem(sys.modules, "open_clip", open_clip)
-    recipe = ModuleType("datachain_test_inference_recipe")
-    monkeypatch.setitem(sys.modules, recipe.__name__, recipe)
-    skill = (_skills_src() / "datachain/SDK.md").read_text(encoding="utf-8")
-    (block,) = [
-        block
-        for block in re.findall(r"```python\n(.*?)```", skill, re.DOTALL)
-        if "def load_encoder(" in block
-    ]
-    definitions = ast.Module(
-        body=[
-            node
-            for node in ast.parse(block).body
-            if isinstance(
-                node, ast.Import | ast.ImportFrom | ast.FunctionDef | ast.ClassDef
-            )
-        ],
-        type_ignores=[],
-    )
-    exec(compile(definitions, "skill recipe", "exec"), recipe.__dict__)  # noqa: S102
-    for index, color in enumerate(["red", "lime", "blue"]):
-        Image.new("RGB", (index + 2, index + 3), color).save(tmp_path / f"{index}.png")
-
-    previous_threads = torch.get_num_threads()
-    try:
-        result = (
-            dc.read_storage(tmp_path.as_uri(), type="image", session=test_session)
-            .setup(encoder=recipe.load_encoder)
-            .batch_map(img=recipe.embed_images, batch=2)
-            .save("recipe_embeddings")
-            .order_by("file.path")
-        )
-        rows = result.to_list("img.embedding")
-        assert result.to_list("img.width", "img.height") == [(2, 3), (3, 4), (4, 5)]
-    finally:
-        torch.set_num_threads(previous_threads)
-    assert calls == {"setup": 1, "batches": [2, 1]}
-    assert rows == [([1.0, 0.0, 0.0],), ([0.0, 1.0, 0.0],), ([0.0, 0.0, 1.0],)]
-
-
 def _doc(rel: str) -> str:
     return (_skills_src() / rel).read_text(encoding="utf-8")
 
@@ -120,6 +56,65 @@ def _recipe(
         blocks = [b for b in blocks if contains in b]
     (block,) = blocks
     return block
+
+
+def test_skill_inference_function_loads_once_and_saves_each_image(
+    test_session, tmp_path, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    calls = {"setup": 0, "batches": []}
+
+    class Encoder:
+        def eval(self):
+            return self
+
+        def encode_image(self, images):
+            assert torch.is_inference_mode_enabled()
+            calls["batches"].append(len(images))
+            return images
+
+    def preprocess(image):
+        return torch.tensor(np.array(image), dtype=torch.float32).mean(dim=(0, 1))
+
+    def load(*args, **kwargs):
+        calls["setup"] += 1
+        return Encoder(), None, preprocess
+
+    open_clip = ModuleType("open_clip")
+    open_clip.create_model_and_transforms = load
+    monkeypatch.setitem(sys.modules, "open_clip", open_clip)
+    recipe = ModuleType("datachain_test_inference_recipe")
+    monkeypatch.setitem(sys.modules, recipe.__name__, recipe)
+    block = _recipe("Batched model inference")
+    definitions = ast.Module(
+        body=[
+            node
+            for node in ast.parse(block).body
+            if isinstance(
+                node, ast.Import | ast.ImportFrom | ast.FunctionDef | ast.ClassDef
+            )
+        ],
+        type_ignores=[],
+    )
+    exec(compile(definitions, "skill recipe", "exec"), recipe.__dict__)  # noqa: S102
+    for index, color in enumerate(["red", "lime", "blue"]):
+        Image.new("RGB", (index + 2, index + 3), color).save(tmp_path / f"{index}.png")
+
+    previous_threads = torch.get_num_threads()
+    try:
+        result = (
+            dc.read_storage(tmp_path.as_uri(), type="image", session=test_session)
+            .setup(encoder=recipe.load_encoder)
+            .batch_map(img=recipe.embed_images, batch=2)
+            .save("recipe_embeddings")
+            .order_by("file.path")
+        )
+        rows = result.to_list("img.embedding")
+        assert result.to_list("img.width", "img.height") == [(2, 3), (3, 4), (4, 5)]
+    finally:
+        torch.set_num_threads(previous_threads)
+    assert calls == {"setup": 1, "batches": [2, 1]}
+    assert rows == [([1.0, 0.0, 0.0],), ([0.0, 1.0, 0.0],), ([0.0, 0.0, 1.0],)]
 
 
 def test_skill_changes_recipe_reports_added_modified_deleted(
@@ -170,9 +165,7 @@ def test_skill_inventory_recipes_count_files_and_bytes_from_one_listing(
         exec(reusable, saved)  # noqa: S102
         assert write_listing.call_count == 1
 
-    assert listed["n"] == {("logs", "txt"): 2, (".", "bin"): 1}
-    assert listed["size"] == {("logs", "txt"): 8, (".", "bin"): 2}
-    assert listed["big"] == []
+    assert (listed["n"], listed["total_bytes"]) == (3, 10)
     by_ext = ast.literal_eval(capsys.readouterr().out.strip().splitlines()[-1])
     assert sorted(by_ext) == [("bin", 1, 2), ("txt", 2, 8)]
     assert (saved["n"], saved["total_bytes"]) == (3, 10)

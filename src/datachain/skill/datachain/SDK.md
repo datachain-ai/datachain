@@ -1,14 +1,13 @@
 # DataChain SDK Reference
 
-Core rules, operator cheat sheet, and canonical recipes. Check exact signatures via `help(dc.<name>)`.
+Core rules, operator cheat sheet, and canonical recipes.
 
 ## Core Rules
 
-- **Imports:** `import datachain as dc`, `from pydantic import BaseModel` (`from datachain import model` for `BBox` [`.coords`, `from_coco`/`from_yolo`], `OBBox`, `Pose`, `Segment`). Never `from datachain import DataChain` and never shadow `dc`.
+- **Imports:** `from pydantic import BaseModel`; `from datachain import model` for `BBox` (`.coords`, `from_coco`/`from_yolo`), `OBBox`, `Pose`, `Segment`. Never shadow `dc`.
 - **Save costly compute unfiltered:** end UDF pipelines with `.save("name")` (never bypass via `to_list()` + `open()`/`json.dump()`). Put cheap data-quality filters before UDFs and task thresholds after `.save()`. `.persist()` is script-local only.
 - **Fine grain & provenance:** emit one row per detection/chunk/verdict (not `list[list[T]]`). Use `.flat_map()` to keep parent columns automatically; carry typed `dc.File` / `dc.VideoFile` fields when using `.gen()`.
-- **Typed UDFs:** every UDF needs a return annotation (scalar or module-level `BaseModel`, no `dict`/`tuple`; lambdas only for `str`, else pass `output=`). In `.map()`, `-> list[T]` keeps one list column and generators raise; `.flat_map()` accepts `-> Iterator[T]` or `-> list[T]`; `.gen()` requires `-> Iterator[T]`.
-- **UDF arg binding in `.map()`:** function parameter names match top-level column names and `.setup()` names automatically; pass `params=["file.path", ...]` for nested fields or renamed args (never pass `params=` with `dc.llm.*` / `dc.checks.*` `BoundSpec`s, which take column names directly).
+- **UDF shapes & arg binding:** lambdas work only for `str` (else pass `output=`). In `.map()`, `-> list[T]` keeps one list column and generators raise; `.flat_map()` accepts `-> Iterator[T]` or `-> list[T]`; `.gen()` requires `-> Iterator[T]`. Parameter names match top-level columns and `.setup()` names automatically; pass `params=["file.path", ...]` for nested fields or renamed args (never pass `params=` with `dc.llm.*` / `dc.checks.*` `BoundSpec`s, which take column names directly).
 - **Batched UDF shape (`batch=` required):**
 
 | Primitive | Function receives | Function returns | Explicit `output=` (if needed) |
@@ -16,8 +15,8 @@ Core rules, operator cheat sheet, and canonical recipes. Check exact signatures 
 | `map` | `dc.ImageFile` | `list[float]` | `list[float]` |
 | `batch_map(batch=32)` | `list[dc.ImageFile]` | `list[list[float]]` | `list[float]` (one row) |
 
-- **Auth, prefetch, cache, Studio:** `anon=` auto-detects on `read_storage` (for UDF reads on saved public datasets, wrap in `with dc.Session("anon", client_config={"anon": True}):`). Default `prefetch=16` downloads full files; pass `prefetch=0` for header/range reads (`file.open(block_size=0)`) or live files. Leave `cache=False` unless re-reading files repeatedly. Guard Studio scaling with `if dc.is_studio(): chain = chain.settings(workers=8)`.
-- **Performance guardrails:** Metadata-only UDFs must not accept `File` (triggers full downloads via default `prefetch=16`; pass `params=["file.path", ...]` or `prefetch=0`). `batch_map(batch=N)` with `prefetch=P` can hold up to `(2 * P + 1) * N` prefetched files per worker (no 512 MiB cap) — size `workers`/`batch` to RAM and disk. Stream large outputs with `to_iter()` instead of `to_list()` (avoids OOM). Use `.merge()` instead of closing over large Python dicts in UDFs (avoids cloudpickle blowup).
+- **Auth & Studio:** `anon=` auto-detects on `read_storage` (for UDF reads on saved public datasets, wrap in `with dc.Session("anon", client_config={"anon": True}):`). Guard Studio scaling with `if dc.is_studio(): chain = chain.settings(workers=8)`.
+- **Prefetch & memory guardrails:** default `prefetch=16` downloads full files — metadata-only UDFs must not accept `File` (pass `params=["file.path", ...]` or `prefetch=0`; use `file.open(block_size=0)` for header/range reads). `batch_map(batch=N)` with `prefetch=P` can hold up to `(2 * P + 1) * N` prefetched files per worker (no 512 MiB cap) — size `workers`/`batch` to RAM and disk. Stream large outputs with `to_iter()` instead of `to_list()`, and use `.merge()` instead of closing over large dicts in UDFs (avoids cloudpickle blowup).
 - **Live/volatile files:** `.settings(prefetch=0)`, catch `dc.FileChangedError` before `FileNotFoundError`, and call `file.resolve()` (or re-list for reproducible snapshots).
 - **Joins & queries:** `merge()` has no `how=` (use `inner=True` or `full=True`, keyword-only `validate="1:1"|"1:m"|"m:1"|"m:m"`). `dc.func`/`dc.C` work directly in `merge(on=/right_on=)`, `group_by(partition_by=)`, and `order_by()`, whereas `dc.func.window(...)` and `group_runs(partition_by=...)` require column names/`dc.C` (use `.mutate()` first). Keep `.select_except()` after merges; `.save()` or `.persist()` UDF-bearing chains before multi-merge or downstream of `group_by()`.
 - **`.filter()` & optional `BaseModel`:** always parenthesize `&`, `|`, `~` with `dc.C("col")` (never Python `and`/`or`/`not`); never test an optional `BaseModel` column with `dc.C("opt").isnot(None)` — filter on a leaf field (`dc.C("opt.status").isnot(None)`) or `dc.func.isnone("opt")` (and never `~dc.func.isnone(...)`).
@@ -45,8 +44,7 @@ Core rules, operator cheat sheet, and canonical recipes. Check exact signatures 
 - `to_storage("./out", placement=...)` — plain `dc.File` defaults to `"fullpath"` (`"filepath"`/`"filename"`/`"etag"`); `"relpath"` requires `dc.TreeFile` (`file.as_tree_file("images/a.jpg")`, `file.content_digest()`), where `"relpath"` is the default
 - `datachain.lib.zip.process_zip` (backed by `dc.ZipVFile`) — virtual ZIP member reads; pair `.gen(file=process_zip)` with `.settings(prefetch=0)` (not set automatically; may fall back to full download if Range is unsupported)
 
-**`dc.func` highlights:** `cosine_distance`, `euclidean_distance`, `count`, `count_distinct`, `sum`, `avg`, `stddev`, `min`, `max`, `arg_max`, `arg_min`, `collect`, `json_extract(col, path, result_type=...)`, `cast`, `case`, `ifelse`, `isnone`, `path.*` (`parent`, `name`, `file_stem`, `file_ext`), `string.*`, `array.*`, and windows:
-`w = dc.func.window(partition_by=..., order_by=..., *, rows=..., range_=...)` with `rank()`, `dense_rank()`, `row_number()`, `first()`, `lag()`, `lead()`, `avg()`, `sum()` via `.over(w)`.
+**`dc.func` highlights:** `cosine_distance`, `euclidean_distance`, `count_distinct`, `arg_max`, `arg_min`, `collect`, `json_extract(col, path, result_type=...)`, `case`, `ifelse`, `isnone`, `path.*` (`parent`, `name`, `file_stem`, `file_ext`), `string.*`, `array.*`, and `dc.func.window(partition_by=..., order_by=..., *, rows=..., range_=...)` with `.over(w)`.
 
 **File types (`dc.*`):** `File`, `TreeFile`, `TextFile` (`"text"`), `ImageFile` (`"image"` -> `dc.Image`), `VideoFile` (`"video"` -> `dc.Video`, `VideoFrame`, `VideoFragment`), `AudioFile` (`"audio"` -> `dc.Audio`, `AudioFragment`), `McapFile`.
 
@@ -55,16 +53,11 @@ Core rules, operator cheat sheet, and canonical recipes. Check exact signatures 
 One-off totals without saving or downloading:
 
 ```python
-from collections import Counter
 import datachain as dc
 
-n, size, big = Counter(), Counter(), []
+n, total_bytes = 0, 0
 for f in dc.list_storage("s3://bucket/prefix/", versions=False):
-    key = f.parent, f.get_file_ext()
-    n[key] += 1
-    size[key] += f.size
-    if f.size > 1 << 30:
-        big.append(f.path)
+    n, total_bytes = n + 1, total_bytes + f.size
 ```
 
 Reusable listing queried natively:
@@ -201,8 +194,6 @@ valid = dc.read_dataset("image_embeddings").filter(
 )
 (q,) = next(valid.limit(1).to_iter("img.embedding"))
 top = valid.similarity_search("img.embedding", q, k=10, score_column="distance")
-for (vec,) in valid.to_iter("img.embedding"):
-    _ = len(vec)
 ```
 
 ## What changed since the last run

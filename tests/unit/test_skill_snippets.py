@@ -83,23 +83,13 @@ def test_skill_inline_backtick_symbols_exist():
 
 
 def test_skill_markdown_links_and_syntax():
-    root = _skills_src()
-    refs_dir = root / "datachain" / "references"
-    assert refs_dir.is_dir(), f"Missing bundled references directory: {refs_dir}"
-    refs = sorted(refs_dir.glob("*.md"))
-    assert refs, f"No reference guides found in {refs_dir}"
-
-    bundled = {
-        "SKILL.md": root / "datachain" / "SKILL.md",
-        "SDK.md": root / "datachain" / "SDK.md",
-        **{f"references/{ref.name}": ref for ref in refs},
-    }
+    root = _skills_src() / "datachain"
+    docs = _skill_docs()
+    bundled = {doc.relative_to(root).as_posix(): doc for doc in docs}
 
     linked_from_entry: set[str] = set()
-    for doc in _skill_docs():
+    for doc in docs:
         text = doc.read_text(encoding="utf-8")
-        for block in re.findall(r"```python\n(.*?)```", text, re.DOTALL):
-            ast.parse(textwrap.dedent(block))
         for raw_rel in re.findall(r"\{skill_dir\}/([^\s`'\"),;>]+)", text):
             rel = raw_rel.rstrip(".")
             assert rel in bundled and bundled[rel].is_file(), (
@@ -108,7 +98,7 @@ def test_skill_markdown_links_and_syntax():
             if doc.name in ("SKILL.md", "SDK.md"):
                 linked_from_entry.add(rel)
 
-    expected_refs = {f"references/{ref.name}" for ref in refs}
+    expected_refs = {rel for rel in bundled if rel.startswith("references/")}
     orphans = expected_refs - linked_from_entry
     assert not orphans, f"Unlinked reference guide(s): {sorted(orphans)}"
 

@@ -52,15 +52,6 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
     return match.group(1), text[match.end() :]
 
 
-def _frontmatter(text: str) -> str:
-    """The leading `---` block, empty if the document does not open with one.
-
-    Only the block counts: a `name:` further down is prose, and a skill that
-    documents ours would otherwise declare itself to be ours.
-    """
-    return _split_frontmatter(text)[0]
-
-
 def _transform_cursor_mdc(skill_text: str) -> str:
     """Build a Cursor .mdc rule inlining the SKILL.md body with alwaysApply: false."""
     raw_fm, body = _split_frontmatter(skill_text)
@@ -135,7 +126,8 @@ def _installed_by_datachain(skill_dest: Path, name: str) -> bool:
     except OSError:
         return False
     if text is not None:
-        frontmatter = _frontmatter(text)
+        # Only the leading frontmatter counts; a `name:` in prose is ignored.
+        frontmatter, _ = _split_frontmatter(text)
         if not re.search(
             rf"^name:\s*{re.escape(_frontmatter_name(name))}\s*$",
             frontmatter,
@@ -205,11 +197,16 @@ def _read_references(ref_src: Path) -> list[tuple[str, str]]:
     ]
 
 
-def _validate_target_file(path: Path, label: str) -> None:
-    if path.is_symlink():
+def _validate_path(
+    path: Path, label: str, *, is_dir: bool, allow_symlink: bool = False
+) -> None:
+    if not allow_symlink and path.is_symlink():
         raise ValueError(f"Refusing symlinked {label}: {path}")
-    if path.exists() and not path.is_file():
-        raise ValueError(f"Expected file at {label}: {path}")
+    if (path.exists() or path.is_symlink()) and (
+        not path.is_dir() if is_dir else not path.is_file()
+    ):
+        expected = "directory" if is_dir else "file"
+        raise ValueError(f"Expected {expected} at {label}: {path}")
 
 
 def _validate_install_targets(
@@ -220,32 +217,20 @@ def _validate_install_targets(
     commands_dir: Path | None = None,
     command_ext: str = "",
 ) -> None:
-    if dest.is_symlink():
-        raise ValueError(f"Refusing symlinked destination: {dest}")
-    if dest.exists() and not dest.is_dir():
-        raise ValueError(f"Expected directory at destination: {dest}")
-
     for name in ("SKILL.md", "SDK.md", _INSTALL_MARKER):
-        _validate_target_file(dest / name, name)
+        _validate_path(dest / name, name, is_dir=False)
 
     dest_refs = dest / _REF_DIR
-    if dest_refs.is_symlink():
-        raise ValueError(f"Refusing symlinked destination references: {dest_refs}")
-    if dest_refs.exists() and not dest_refs.is_dir():
-        raise ValueError(f"Expected directory at destination references: {dest_refs}")
-
+    _validate_path(dest_refs, "destination references", is_dir=True)
     for name, _ in entries:
-        _validate_target_file(dest_refs / name, "reference target")
+        _validate_path(dest_refs / name, "reference target", is_dir=False)
 
     if commands_dir is not None:
-        if commands_dir.is_symlink():
-            raise ValueError(f"Refusing symlinked companion directory: {commands_dir}")
-        if commands_dir.exists() and not commands_dir.is_dir():
-            raise ValueError(
-                f"Expected directory at companion directory: {commands_dir}"
-            )
+        _validate_path(
+            commands_dir, "companion directory", is_dir=True, allow_symlink=True
+        )
         command = commands_dir / f"datachain-{skill_name}{command_ext}"
-        _validate_target_file(command, "companion file")
+        _validate_path(command, "companion file", is_dir=False)
 
 
 def _write_references(entries: list[tuple[str, str]], dest: Path) -> list[Path]:
@@ -318,20 +303,22 @@ def _check_install_destinations(skills_dir: Path, names: list[str]) -> bool:
     return True
 
 
+def _parse_skills(skills: str | None, allowed: tuple[str, ...]) -> list[str]:
+    if not skills:
+        return list(allowed)
+    requested = [s.strip() for s in skills.split(",")]
+    invalid = [s for s in requested if s not in allowed]
+    if invalid:
+        valid = ", ".join(allowed)
+        raise ValueError(
+            f"Unknown skill(s): {', '.join(invalid)}. Valid skills: {valid}"
+        )
+    return requested
+
+
 def install_skills(skills: str | None, target: str, local: bool) -> int:
     skills_dir, commands_dir, command_ext = _layout(target, local)
-
-    if skills:
-        requested = [s.strip() for s in skills.split(",")]
-        invalid = [s for s in requested if s not in SKILLS]
-        if invalid:
-            valid = ", ".join(SKILLS)
-            raise ValueError(
-                f"Unknown skill(s): {', '.join(invalid)}. Valid skills: {valid}"
-            )
-        skills_to_install = requested
-    else:
-        skills_to_install = list(SKILLS)
+    skills_to_install = _parse_skills(skills, SKILLS)
 
     if not _check_install_destinations(skills_dir, skills_to_install):
         return 1
@@ -369,13 +356,6 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
             _write_text_atomic(
                 dest / "SKILL.md", _resolve_placeholders(skill_text, dest)
             )
-            if previously_owned - expected_refs:
-                _write_text_atomic(
-                    dest / _INSTALL_MARKER,
-                    _format_install_marker(
-                        skill_name, previously_owned | expected_refs
-                    ),
-                )
             _prune_references(dest, previously_owned, expected_refs, installed_targets)
             _write_text_atomic(
                 dest / _INSTALL_MARKER,
@@ -410,18 +390,7 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
 
 def uninstall_skills(skills: str | None, target: str, local: bool) -> int:
     skills_dir, commands_dir, command_ext = _layout(target, local)
-
-    if skills:
-        requested = [s.strip() for s in skills.split(",")]
-        invalid = [s for s in requested if s not in SKILLS + RETIRED_SKILLS]
-        if invalid:
-            valid = ", ".join(SKILLS + RETIRED_SKILLS)
-            raise ValueError(
-                f"Unknown skill(s): {', '.join(invalid)}. Valid skills: {valid}"
-            )
-        skills_to_uninstall = requested
-    else:
-        skills_to_uninstall = list(SKILLS) + list(RETIRED_SKILLS)
+    skills_to_uninstall = _parse_skills(skills, SKILLS + RETIRED_SKILLS)
 
     removed = []
     not_found = []
