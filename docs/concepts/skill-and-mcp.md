@@ -21,7 +21,7 @@ The **skill** ships with `pip install datachain` and teaches agents to inspect s
 
 ```bash
 pip install datachain
-datachain skill install --target claude     # also: cursor, codex
+datachain skill install --target claude     # also: cursor, codex, copilot, pi
 ```
 
 The Skill is the agent-side instruction package. Installing it places files into the agent harness's directory (for Claude Code: `~/.claude/skills/datachain/`). The default skill teaches the agent to inspect the Dataset DB, process data files, save expensive results and query them later.

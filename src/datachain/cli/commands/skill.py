@@ -69,7 +69,7 @@ def _transform_cursor_mdc(skill_text: str) -> str:
         str(parsed.get("description") or "") if isinstance(parsed, dict) else ""
     )
     header = yaml.safe_dump(
-        {"description": description, "globs": None, "alwaysApply": False},
+        {"description": description, "alwaysApply": False},
         sort_keys=False,
         allow_unicode=True,
         width=1000,
@@ -102,11 +102,13 @@ def _read_install_marker(skill_dest: Path) -> tuple[str, set[str]] | None:
     if not lines:
         return None
     owned = {
-        line.strip()
+        name
         for line in lines[1:]
-        if line.strip()
-        and Path(line.strip()).name == line.strip()
-        and line.strip().lower().endswith(".md")
+        if (name := line.strip())
+        and "/" not in name
+        and "\\" not in name
+        and Path(name).name == name
+        and name.lower().endswith(".md")
     }
     return lines[0], owned
 
@@ -213,6 +215,10 @@ def _validate_target_file(path: Path, label: str) -> None:
 def _validate_install_targets(
     dest: Path,
     entries: list[tuple[str, str]],
+    *,
+    skill_name: str,
+    commands_dir: Path | None = None,
+    command_ext: str = "",
 ) -> None:
     if dest.is_symlink():
         raise ValueError(f"Refusing symlinked destination: {dest}")
@@ -230,6 +236,16 @@ def _validate_install_targets(
 
     for name, _ in entries:
         _validate_target_file(dest_refs / name, "reference target")
+
+    if commands_dir is not None:
+        if commands_dir.is_symlink():
+            raise ValueError(f"Refusing symlinked companion directory: {commands_dir}")
+        if commands_dir.exists() and not commands_dir.is_dir():
+            raise ValueError(
+                f"Expected directory at companion directory: {commands_dir}"
+            )
+        command = commands_dir / f"datachain-{skill_name}{command_ext}"
+        _validate_target_file(command, "companion file")
 
 
 def _write_references(entries: list[tuple[str, str]], dest: Path) -> list[Path]:
@@ -329,7 +345,7 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
             missing.append(skill_name)
             continue
 
-        sdk_text = (_skills_src() / "core" / "SDK.md").read_text(encoding="utf-8")
+        sdk_text = (src / "SDK.md").read_text(encoding="utf-8")
         skill_text = (src / "SKILL.md").read_text(encoding="utf-8")
         ref_entries = _read_references(src / _REF_DIR)
         expected_refs = {name for name, _ in ref_entries}
@@ -337,7 +353,13 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
         marker = _read_install_marker(dest)
         previously_owned = marker[1] if marker is not None else set()
 
-        _validate_install_targets(dest, ref_entries)
+        _validate_install_targets(
+            dest,
+            ref_entries,
+            skill_name=skill_name,
+            commands_dir=commands_dir,
+            command_ext=command_ext,
+        )
 
         fresh = not dest.exists()
         dest.mkdir(parents=True, exist_ok=True)
@@ -347,11 +369,18 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
             _write_text_atomic(
                 dest / "SKILL.md", _resolve_placeholders(skill_text, dest)
             )
+            if previously_owned - expected_refs:
+                _write_text_atomic(
+                    dest / _INSTALL_MARKER,
+                    _format_install_marker(
+                        skill_name, previously_owned | expected_refs
+                    ),
+                )
+            _prune_references(dest, previously_owned, expected_refs, installed_targets)
             _write_text_atomic(
                 dest / _INSTALL_MARKER,
                 _format_install_marker(skill_name, expected_refs),
             )
-            _prune_references(dest, previously_owned, expected_refs, installed_targets)
             if commands_dir is not None:
                 _write_companion(
                     skill_name, skill_text, dest, commands_dir, command_ext

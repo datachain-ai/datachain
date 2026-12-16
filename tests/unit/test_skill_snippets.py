@@ -15,7 +15,7 @@ def _skill_docs() -> list[Path]:
     assert refs_dir.is_dir(), f"Missing bundled references directory: {refs_dir}"
     refs = sorted(refs_dir.glob("*.md"))
     assert refs, f"No reference guides found in {refs_dir}"
-    return [root / "datachain" / "SKILL.md", root / "core" / "SDK.md", *refs]
+    return [root / "datachain" / "SKILL.md", root / "datachain" / "SDK.md", *refs]
 
 
 def _problems(source: str) -> set[str]:
@@ -91,7 +91,7 @@ def test_skill_markdown_links_and_syntax():
 
     bundled = {
         "SKILL.md": root / "datachain" / "SKILL.md",
-        "SDK.md": root / "core" / "SDK.md",
+        "SDK.md": root / "datachain" / "SDK.md",
         **{f"references/{ref.name}": ref for ref in refs},
     }
 

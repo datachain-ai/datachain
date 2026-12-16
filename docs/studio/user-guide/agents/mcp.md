@@ -22,7 +22,7 @@ on the team's clusters. See [Tools](mcp-tools.md) for what it can do.
 
 ```bash
 pip install datachain
-datachain skill install --target claude   # also: --target cursor, --target codex
+datachain skill install --target claude   # also: --target cursor, --target codex, --target copilot, --target pi
 ```
 
 The default `datachain` skill guides agents to inspect shared datasets and jobs before

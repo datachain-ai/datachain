@@ -8,7 +8,7 @@ Check exact parameter lists via `help(dc.checks.<name>)`, `help(dc.llm.<name>)`,
 |---|---|
 | `dc.checks.Check` | `status: Literal["pass", "fail", "error"] = "pass"`, `rules`, `details`, `error`. **Partial read failure:** `status="fail"` can also set `error` — use `dc.C("chk.error").isnot(None)` to find all incomplete checks. |
 | `dc.evals.Score` | `value: float \| None`, `status: Literal["ok", "abstain", "error"]`, `reason`. Never collapse `"abstain"` or `"error"` to `0.0`. |
-| `dc.llm.Usage` | Companion column via `cost=dc.llm.usage()` (or `dc.llm.usage("sig")`) in `.map()` / `.fill_map()` (replaces deprecated `include_usage=True`). `cost_usd is None` means **unknown spend** — `sum("cost.cost_usd")` skips `None`, so report it as known cost and check `dc.C("cost.cost_usd").is_(None)`. |
+| `dc.llm.Usage` | Companion column via `cost=dc.llm.usage()` (or `dc.llm.usage("sig")`) in `.map()` / `.fill_map()` only (not `.flat_map()` / `.gen()`, replaces deprecated `include_usage=True`). `cost_usd is None` with tokens means **unknown spend** — `sum("cost.cost_usd")` skips `None`, so report it as known cost and check `(dc.C("cost.input_tokens") > 0) & dc.C("cost.cost_usd").is_(None)`. |
 | `dc.evals.compare` / `diff` | Keyword-only `by=`, `metric=`, `on=`. **No survivorship bias:** never filter arms by check outcomes before `compare`/`diff` — keep the full evaluation cohort, compare checks as their own metric, and report judge coverage separately. `errors="as_failure"` scores errors as `0.0` while still counting `n_error`. |
 | `dc.evals.validate` | Keyword-only `pred=`, `gold=`, optional `by=`, `errors=`, `threshold=`, `positive=True`. Outputs include `n_missing_pred` and `n_missing_gold`. `positive=False` flips both sides (align `pred` and `gold` polarity first). |
 | `dc.evals.pair_by` | `dc.evals.pair_by(chain, by, *, score, value, k=1, min_margin=0.0, tie_break=(), names=("high", "low"), index=None)`. Requires numeric score (e.g. `score="grade.value"`, not raw `Score`/`Check`); drops tied scores even when `min_margin=0`. |
@@ -92,6 +92,7 @@ judged = (
 known_usd = (first_usd or 0.0) + (retry_usd or 0.0)
 
 # Compare full cohort (checks and judge grades separately — no survivorship bias)
+# n_unscored / n_unpaired expose rows skipped by the screening fill_map above
 grade_summary = dc.evals.compare(
     judged, by="arm", metric="grade", baseline="v1", on="task_id"
 )

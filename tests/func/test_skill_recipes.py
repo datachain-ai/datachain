@@ -48,7 +48,7 @@ def test_skill_inference_function_loads_once_and_saves_each_image(
     monkeypatch.setitem(sys.modules, "open_clip", open_clip)
     recipe = ModuleType("datachain_test_inference_recipe")
     monkeypatch.setitem(sys.modules, recipe.__name__, recipe)
-    skill = (_skills_src() / "core/SDK.md").read_text(encoding="utf-8")
+    skill = (_skills_src() / "datachain/SDK.md").read_text(encoding="utf-8")
     (block,) = [
         block
         for block in re.findall(r"```python\n(.*?)```", skill, re.DOTALL)
@@ -90,9 +90,15 @@ def _doc(rel: str) -> str:
 
 
 def _recipes(
-    heading: str, uri: str | None = None, src=None, doc: str = "core/SDK.md"
+    heading: str,
+    uri: str | None = None,
+    src=None,
+    doc: str = "datachain/SDK.md",
+    *,
+    level: int = 2,
 ) -> list[str]:
-    section = _doc(doc).split(f"## {heading}", 1)[1].split("\n## ", 1)[0]
+    prefix = "#" * level
+    section = _doc(doc).split(f"{prefix} {heading}", 1)[1].split("\n## ", 1)[0]
     section = section.split("\n### ", 1)[0]
     blocks = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
     if uri is not None and src is not None:
@@ -105,10 +111,11 @@ def _recipe(
     uri: str | None = None,
     src=None,
     *,
-    doc: str = "core/SDK.md",
+    doc: str = "datachain/SDK.md",
     contains: str | None = None,
+    level: int = 2,
 ) -> str:
-    blocks = _recipes(heading, uri, src, doc=doc)
+    blocks = _recipes(heading, uri, src, doc=doc, level=level)
     if contains is not None:
         blocks = [b for b in blocks if contains in b]
     (block,) = blocks
@@ -403,7 +410,9 @@ def test_skill_reshape_sample_backfill_recipe(test_session):
     exec(recipe, ns)  # noqa: S102
 
     assert ns["flat"].count() == 5
-    assert ns["runs"].to_list("run_id", "n") == [("r1", 2)]
+    assert ns["runs"].to_list("run_id", "start", "end", "duration", "count") == [
+        ("r1", 1.0, 2.0, 1.0, 2)
+    ]
     assert ns["split"].count() >= 1
     assert ns["filled"].order_by("run_id", "ts").to_list("run_id", "ts", "score") == [
         ("r1", 0.0, 1.0),
@@ -423,7 +432,15 @@ def test_skill_evals_screening_recipe_skips_flagged_rows_and_retries_errors(
             if "TRIGGER_ERROR" in text and kwargs.get("model") == "openai/gpt-4o-mini":
                 self.calls.append(kwargs)
                 raise RuntimeError("transient error")
-            return super().completion(**kwargs)
+            if "REGRESSED_CANDIDATE" in text:
+                self.calls.append(kwargs)
+                from tests.llm_fakes import _response
+
+                resp = _response('{"verdict": "fail", "reason": "regressed"}')
+            else:
+                resp = super().completion(**kwargs)
+            resp.usage.cost_usd = 0.01
+            return resp
 
     fake = ScreeningFakeLLM()
     monkeypatch.setattr(llm_engine, "_litellm", lambda: fake)
@@ -437,10 +454,10 @@ def test_skill_evals_screening_recipe_skips_flagged_rows_and_retries_errors(
             "clean v1 transcript",
             "clean v2 t1 transcript",
             "clean v2 t2 transcript",
-            "clean v2 t3 transcript",
+            "REGRESSED_CANDIDATE v2 t3 transcript",
         ],
         task=["do 1", "do 2", "do 3", "do 1", "do 2", "do 3"],
-        human_label=[True, True, True, True, True, True],
+        human_label=[True, True, True, True, True, False],
         split=["dev", "dev", "dev", "dev", "dev", "dev"],
         session=test_session,
     ).save("agent_runs")
@@ -468,6 +485,101 @@ def test_skill_evals_screening_recipe_skips_flagged_rows_and_retries_errors(
         ("v2", "t3", "pass", "ok"),
     ]
     assert any(c.get("model") == "anthropic/claude-haiku-4-5" for c in fake.calls)
+    assert ns["known_usd"] == pytest.approx(0.05)
+    assert ns["regressions"].to_list("task_id", "change") == [("t3", "regressed")]
     assert ns["grade_summary"].count() == 2
     assert ns["leak_summary"].count() == 2
     assert ns["calibration"].count() == 1
+
+
+def test_skill_evals_checks_screening_recipe(test_session_tmpfile, tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "clean.txt").write_text("all clear, placeholder sk-test-placeholder only")
+    (logs / "secret.txt").write_text(
+        "token ghp_1234567890abcdef1234567890abcdef1234 leaked"
+    )
+    (logs / "pii.txt").write_text("contact alice@acme-corp.io for details")
+
+    recipe = _recipe(
+        "Zero-Token Checks (`dc.checks`)",
+        "s3://bucket/logs/",
+        logs,
+        doc="datachain/references/evals.md",
+    ).replace(".settings(parallel=True)", "")
+
+    ns: dict = {}
+    exec(recipe, ns)  # noqa: S102
+
+    saved = dc.read_dataset("screened_logs", session=test_session_tmpfile)
+    assert saved.count() == 3
+    assert sorted(ns["flagged"].to_values("file.path")) == ["pii.txt", "secret.txt"]
+    assert ns["incomplete"].count() == 0
+
+
+def test_skill_evals_pair_by_and_pass_at_k_recipe(test_session):
+    from datachain.evals import Score
+
+    judged = dc.read_values(
+        task_id=["t1", "t1", "t2", "t2"],
+        transcript=["bad t1", "good t1", "bad t2", "tie t2"],
+        grade=[
+            Score(value=0.2, status="ok", reason="low"),
+            Score(value=0.9, status="ok", reason="high"),
+            Score(value=0.5, status="ok", reason="tie"),
+            Score(value=0.5, status="ok", reason="tie"),
+        ],
+        session=test_session,
+    )
+    trials = dc.read_values(
+        arm=["v1"] * 5 + ["v2"] * 5,
+        task_id=["t1"] * 5 + ["t1"] * 5,
+        solved=[1, 0, 1, 0, 0, 1, 1, 1, 1, 1],
+        session=test_session,
+    )
+
+    recipe = _recipe(
+        "Judging, Backfill, Comparison & Calibration (`dc.evals`)",
+        doc="datachain/references/evals.md",
+        contains="dc.evals.pair_by",
+    )
+
+    ns: dict = {"judged": judged, "trials": trials}
+    exec(recipe, ns)  # noqa: S102
+
+    assert ns["pairs"].to_list("task_id", "high", "low") == [
+        ("t1", "good t1", "bad t1")
+    ]
+    by_arm = {
+        arm: (p5, ph4)
+        for arm, p5, ph4 in ns["task_pass"]
+        .order_by("arm")
+        .to_list("arm", "pass_at_5", "pass_hat_4")
+    }
+    assert by_arm["v1"] == pytest.approx((1.0, 0.0))
+    assert by_arm["v2"] == pytest.approx((1.0, 1.0))
+
+
+def test_skill_lerobot_pytorch_recipe(test_session_tmpfile, tmp_path):
+    pytest.importorskip("torch")
+    from tests.func.test_to_lerobot import _campaign
+
+    root = tmp_path / "lerobot"
+    _campaign(root)
+    dc.read_lerobot(root.as_uri(), session=test_session_tmpfile).save(
+        "lerobot_episodes"
+    )
+
+    recipe = _recipe(
+        "PyTorch training (`DataChain.to_pytorch_lerobot`)",
+        doc="datachain/references/robotics.md",
+        level=3,
+    )
+
+    ns: dict = {}
+    exec(recipe, ns)  # noqa: S102
+
+    assert ns["fps"] == 10
+    assert len(ns["ds"]) == 6
+    batch = next(iter(ns["loader"]))
+    assert tuple(batch["observation.state"].shape) == (6, 2, 1)

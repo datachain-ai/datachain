@@ -52,16 +52,16 @@ ds = (
 loader = DataLoader(ds, batch_size=32, shuffle=True)
 ```
 
-*Policy evals:* pass camera `dc.VideoFragment` columns directly to `dc.evals.judge(..., frames=12)`. Compare independent campaigns **without** `on=` — never pair different campaigns by local `episode_index`.
+*Policy evals:* pass a single camera `dc.VideoFragment` column (e.g., `"videos.observation_images_wrist"`) directly to `dc.evals.judge(..., frames=12)`; for multi-camera prompts use `dc.llm.complete` with `{label: col}`. Compare independent campaigns **without** `on=` — never pair different campaigns by local `episode_index`.
 
 ## MCAP robot logs
 
 `dc.read_mcap(path, topics=None, duration=None, *, allow_full_scan=False, missing="raise", **kwargs)` indexes `*.mcap` files from footer summaries without scanning messages when Range requests are supported.
 
 - **Modes:** without `duration`, emits `mcap` (`dc.McapFile`) + `summary` (`McapSummary` or `McapSummary | None` under `missing="keep"`); with `duration`, emits `mcap` (`dc.McapSlice`) and disallows `missing="keep"`.
-- **Unindexed MCAP warning:** `duration=` seeks only when chunk indexes exist; on unindexed/`allow_full_scan=True` files it causes `O(W * S)` full rescans — iterate `mcap.messages(topics)` once per file instead.
+- **Unindexed MCAP warning:** `duration=` seeks only when chunk indexes exist; on unindexed/`allow_full_scan=True` files it causes `O(W * S)` full rescans — iterate `mcap.messages(topics, allow_full_scan=True)` once per file instead.
 - **Filtering optional `summary`:** filter on scalar leaf fields (`dc.C("summary.duration") > 0`, `dc.C("summary.messages") > 0`) — never `dc.C("summary").isnot(None)`.
-- **Unfinalized files & delta:** default `missing="raise"` fails on missing summaries (`"skip"` drops with warning, `allow_full_scan=True` scans data sections). `delta=True` tracks `topics`, `duration`, `allow_full_scan`, and `missing` (changing any triggers a full recompute).
+- **Unfinalized files & delta:** default `missing="raise"` fails on missing summaries (`"skip"` drops with warning, `allow_full_scan=True` scans data sections — also pass `allow_full_scan=True` to `mcap.messages()` and `mcap.metadata()` on unfinalized files). `delta=True` tracks `topics`, `duration`, `allow_full_scan`, and `missing` (changing any triggers a full recompute).
 
 ```python
 import datachain as dc
