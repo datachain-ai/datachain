@@ -254,6 +254,8 @@ class QueryState:
         self.limited = False
         self.offset_applied = False
         self.distinct = False
+        # What the mutate() steps in the current SELECT compute.
+        self.mutated: tuple[Label, ...] = ()
 
     @property
     def has_finalizing_clause(self) -> bool:
@@ -272,7 +274,9 @@ class QueryState:
         # Some warehouses need dialect-specific LIMIT/OFFSET normalization
         # before the query is wrapped.
         query = self.warehouse.normalize_limit_offset(query)
-        sub = query.subquery()
+        # A CTE keeps long chains flat: SQLite before 3.46 can't parse more than
+        # 15 nested SELECTs.
+        sub = query.cte()
         new_query = sqlalchemy.select(*sub.c).select_from(sub)
 
         def q(*columns):
@@ -2219,8 +2223,21 @@ class SQLMutate(SQLClause):
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
+    def requires_boundary(self, state: "QueryState") -> bool:
+        # Consecutive mutates share one SELECT while none reads what another writes.
+        reads = self.used_columns()
+        earlier_reads = _expr_columns(state.mutated)
+        if not state.mutated or reads is None or earlier_reads is None:
+            return True
+        writes = {c.name for c in self.args}
+        earlier_writes = {c.name for c in state.mutated}
+        return bool(reads & earlier_writes or writes & earlier_reads)
+
+    def update_query_state(self, state: "QueryState") -> None:
+        state.mutated += self.args
+
     def apply_sql_clause(self, query: Select) -> Select:
-        original_subquery = query.subquery()
+        columns = query.selected_columns
         to_mutate = {c.name for c in self.args}
 
         # Drop the original versions to avoid name collisions, exclude renamed
@@ -2228,7 +2245,7 @@ class SQLMutate(SQLClause):
         new_schema_columns = set(self.new_schema.db_signals())
         base_cols = [
             c
-            for c in original_subquery.c
+            for c in columns
             if c.name not in to_mutate
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
@@ -2239,7 +2256,7 @@ class SQLMutate(SQLClause):
             if (
                 isinstance(element, C)
                 and element.table is None
-                and (col := original_subquery.c.get(element.name)) is not None
+                and (col := columns.get(element.name)) is not None
             ):
                 return (
                     sqlalchemy.type_coerce(col, element.type)
@@ -2250,16 +2267,7 @@ class SQLMutate(SQLClause):
             return None
 
         mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
-
-        # Create intermediate subquery to properly handle window functions
-        intermediate_query = sqlalchemy.select(*base_cols, *mutated_cols).select_from(
-            original_subquery
-        )
-        intermediate_subquery = intermediate_query.subquery()
-
-        return sqlalchemy.select(*intermediate_subquery.c).select_from(
-            intermediate_subquery
-        )
+        return query.with_only_columns(*base_cols, *mutated_cols)
 
 
 @frozen
@@ -3233,7 +3241,8 @@ class DatasetQuery:
         state = QueryState(self.catalog.warehouse)
         for i, step in enumerate(query.steps):
             hash_input = _hash
-            step = _project_step(step, query.steps[i + 1 :])
+            later_steps = query.steps[i + 1 :]
+            step = _project_step(step, later_steps)
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash
@@ -3252,6 +3261,13 @@ class DatasetQuery:
             # in-flight selectable, or manage flags themselves, opt out.
             if step.resets_query_state_after_apply:
                 state.reset()
+            # A WHERE added next to a mutate() would not see the new columns, and
+            # would change the rows its window functions run over.
+            if state.mutated and not (
+                later_steps and isinstance(later_steps[0], SQLMutate)
+            ):
+                generator = state.emit_boundary(result.query_generator)
+                result = attrs.evolve(result, query_generator=generator)
 
         return result.query_generator
 

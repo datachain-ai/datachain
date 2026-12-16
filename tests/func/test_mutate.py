@@ -1,4 +1,8 @@
+from typing import Any
+
 import pytest
+import sqlalchemy as sa
+from pydantic import create_model
 
 import datachain as dc
 from datachain import Column, func
@@ -291,3 +295,58 @@ def test_mutate_reject_new_nested_columns(test_session):
         dc.read_values(file=files, session=test_session).mutate(
             something__new=Column("file.source")
         ).save("test_reject_nested")
+
+
+def test_mutate_forty_times_on_wide_model_fits_in_one_query(test_session):
+    fields: dict[str, Any] = {f"f{i}": (int, i) for i in range(200)}
+    wide = create_model("Wide", __base__=DataModel, **fields)
+    chain = dc.read_values(wide=[wide()], session=test_session)
+
+    for i in range(40):
+        chain = chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1})
+
+    assert chain.to_list("m0", "m39") == [(1, 40)]
+
+
+def test_mutate_same_column_eighty_times_applies_each_step(test_session):
+    chain = dc.read_values(x=[0, 1], session=test_session)
+
+    for _ in range(80):
+        chain = chain.mutate(x=Column("x") + 1)
+
+    assert chain.order_by("x").to_values("x") == [80, 81]
+
+
+def test_filter_then_mutate_ten_times_applies_each_step(test_session):
+    chain = dc.read_values(x=[-1, 0, 5], session=test_session)
+
+    for i in range(10):
+        chain = chain.filter(Column("x") >= i).mutate(x=Column("x") + 1)
+
+    assert chain.order_by("x").to_values("x") == [10, 15]
+
+
+@pytest.mark.parametrize("x", [Column("x"), sa.column("x")], ids=["dc", "sqlalchemy"])
+def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, x):
+    chain = dc.read_values(x=[10], session=test_session)
+
+    chain = chain.mutate(y=x + 1).mutate(x=99)
+
+    assert chain.to_list("x", "y") == [(99, 11)]
+
+
+def test_filter_after_mutate_overwrite_compares_new_value(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session)
+
+    chain = chain.mutate(x=Column("x") + 100).filter(Column("x") > 102)
+
+    assert chain.to_values("x") == [103]
+
+
+def test_filter_after_window_mutate_keeps_row_numbers(test_session):
+    window = func.window(partition_by="g", order_by="x")
+    chain = dc.read_values(g=[1, 1, 1], x=[1, 2, 3], session=test_session)
+
+    chain = chain.mutate(n=func.row_number().over(window)).filter(Column("x") > 2)
+
+    assert chain.to_values("n") == [3]
