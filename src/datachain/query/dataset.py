@@ -22,16 +22,8 @@ from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
 from sqlalchemy import Column
 from sqlalchemy.sql import func as f
-from sqlalchemy.sql.elements import (
-    ClauseElement,
-    ColumnClause,
-    ColumnElement,
-    Label,
-    Over,
-    TextClause,
-)
+from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label, TextClause
 from sqlalchemy.sql.expression import label
-from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
@@ -94,6 +86,7 @@ from datachain.progress import (
 from datachain.project import Project
 from datachain.query.merge_validate import MergeValidation
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
+from datachain.query.select_scope import SelectScope
 from datachain.query.session import Session
 from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
@@ -253,17 +246,18 @@ class QueryState:
     underlying rows instead of the materialized state output.
     """
 
-    def __init__(self, warehouse: "AbstractWarehouse") -> None:
+    def __init__(
+        self, warehouse: "AbstractWarehouse", columns: Iterable[str] | None = None
+    ) -> None:
         self.warehouse = warehouse
-        self.reset()
+        self.reset(columns)
 
-    def reset(self) -> None:
+    def reset(self, columns: Iterable[str] | None = None) -> None:
         self.grouped = False
         self.limited = False
         self.offset_applied = False
         self.distinct = False
-        self.passthrough: set[str] | None = None
-        self.reads: set[str] = set()
+        self.scope = SelectScope(columns)
 
     @property
     def has_finalizing_clause(self) -> bool:
@@ -289,7 +283,7 @@ class QueryState:
         def q(*columns):
             return new_query.with_only_columns(*columns)
 
-        self.reset()
+        self.reset(c.name for c in sub.c)
         return QueryGenerator(func=q, columns=tuple(new_query.selected_columns))
 
 
@@ -2230,26 +2224,15 @@ class SQLMutate(SQLClause):
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
-    def shareable_reads(self) -> set[str] | None:
-        """The columns the step reads, or None if it needs a SELECT of its own."""
-        return self.used_columns() if all(map(_can_share_select, self.args)) else None
-
     def requires_boundary(self, state: "QueryState") -> bool:
-        reads = self.shareable_reads()
-        if reads is None or state.passthrough is None:
-            return True
-        writes = {c.name for c in self.args}
-        return bool(reads - state.passthrough or writes & state.reads)
+        return state.has_finalizing_clause or not state.scope.accepts(
+            self.args, self.used_columns()
+        )
 
     def update_query_state(self, state: "QueryState") -> None:
-        reads = self.shareable_reads()
-        if reads is None:
-            return
-        columns = set(map(str, self.new_schema.db_signals()))
-        if state.passthrough is not None:
-            columns &= state.passthrough
-        state.passthrough = columns - {c.name for c in self.args}
-        state.reads |= reads
+        state.scope.add_columns(
+            self.args, self.used_columns(), self.new_schema.db_signals()
+        )
 
     def apply_sql_clause(self, query: Select) -> Select:
         columns = query.selected_columns
@@ -2311,7 +2294,7 @@ class SQLFilter(SQLClause):
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        pass
+        state.scope.add_reads(self.used_columns())
 
 
 @frozen
@@ -2335,7 +2318,7 @@ class SQLOrderBy(SQLClause):
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
         # a boundary was emitted first.
-        pass
+        state.scope.add_reads(self.used_columns())
 
 
 @frozen
@@ -2939,21 +2922,6 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
     return names
 
 
-def _can_share_select(expr: ClauseElement, windowed: bool = False) -> bool:
-    """False for aggregates, rand() and unknown functions: their result can depend
-    on what else is in the SELECT."""
-    if isinstance(expr, FunctionElement) and not windowed:
-        package, _, module = type(expr).__module__.rpartition(".")
-        if expr.name not in ("coalesce", "divide") and (
-            package != "datachain.sql.functions" or module in ("aggregate", "random")
-        ):
-            return False
-    return all(
-        _can_share_select(child, isinstance(expr, Over) and child is expr.element)
-        for child in expr.get_children()
-    )
-
-
 def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     """The DB columns the steps read up to the first one that drops columns,
     such as a `select`, or None to keep all."""
@@ -3268,17 +3236,23 @@ class DatasetQuery:
         _hash = hasher.hexdigest()
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
-        state = QueryState(self.catalog.warehouse)
+        state = QueryState(
+            self.catalog.warehouse, (c.name for c in result.query_generator.columns)
+        )
         for i, step in enumerate(query.steps):
             hash_input = _hash
-            later_steps = query.steps[i + 1 :]
-            step = _project_step(step, later_steps)
+            step = _project_step(step, query.steps[i + 1 :])
             hasher.update(step.hash().encode("utf-8"))
             _hash = hasher.hexdigest()
             hash_output = _hash
 
+            generator = result.query_generator
+            if state.scope.computed and not isinstance(step, SQLMutate):
+                # A later WHERE must not change the rows a window function sees.
+                generator = state.emit_boundary(generator)
+
             result = step.apply(
-                result.query_generator,
+                generator,
                 self.temp_table_names,
                 state,
                 hash_input=hash_input,
@@ -3291,12 +3265,6 @@ class DatasetQuery:
             # in-flight selectable, or manage flags themselves, opt out.
             if step.resets_query_state_after_apply:
                 state.reset()
-            # Later clauses, joins and paging must see the computed columns.
-            if isinstance(step, SQLMutate) and not (
-                later_steps and isinstance(later_steps[0], SQLMutate)
-            ):
-                generator = state.emit_boundary(result.query_generator)
-                result = attrs.evolve(result, query_generator=generator)
 
         return result.query_generator
 

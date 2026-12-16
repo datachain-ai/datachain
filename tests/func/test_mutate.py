@@ -381,11 +381,12 @@ def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session,
     assert chain.order_by("z").to_list("x", "z") == [(99, 11), (99, 21)]
 
 
-def test_aggregate_after_aggregate_mutate_sees_one_row(test_session):
+@pytest.mark.parametrize("second", [1, func.count()], ids=["constant", "count"])
+def test_mutate_after_aggregate_mutate_sees_one_row(test_session, second):
     left = dc.read_values(x=[1, 2], session=test_session)
     right = dc.read_values(x=[3], session=test_session)
 
-    chain = left.union(right).mutate(x=func.count()).mutate(x=func.count())
+    chain = left.union(right).mutate(x=func.count()).mutate(x=second)
 
     assert chain.to_values("x") == [1]
 
@@ -406,6 +407,39 @@ def test_rand_in_two_mutates_gives_different_values(test_session):
 
     ((a, b),) = chain.to_list("a", "b")
     assert a != b
+
+
+def test_filter_then_mutate_uses_one_select(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    chain = chain.filter(Column("x") > 1).mutate(y=Column("x") + 1)
+
+    assert _sql(chain).count("SELECT") == 1
+    assert chain.order_by("y").to_values("y") == [3, 4]
+
+
+def test_mutate_overwrite_after_filter_filters_old_value(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    chain = chain.filter(Column("x") > 1).mutate(x=0)
+
+    assert chain.to_values("x") == [0, 0]
+
+
+def test_mutate_overwrite_after_order_by_keeps_order(test_session):
+    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
+
+    chain = chain.order_by("x").mutate(x=0 - Column("x"))
+
+    assert chain.to_values("x") == [-1, -2, -3]
+
+
+def test_window_mutate_after_limit_sees_limited_rows(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    chain = chain.limit(2).mutate(n=func.count().over(func.window()))
+
+    assert chain.to_values("n") == [2, 2]
 
 
 def test_filter_after_mutate_overwrite_compares_new_value(test_session):
