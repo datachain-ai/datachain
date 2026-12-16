@@ -1,4 +1,4 @@
-"""Operation-specific schema planners (`group_by`, `merge`, `diff`)."""
+"""Operation-specific schema planners (`group_by`, `merge`, `diff`, `mutate`)."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -6,22 +6,28 @@ from typing import TYPE_CHECKING, Any, cast
 
 import sqlalchemy as sa
 from sqlalchemy import func as sa_func
+from sqlalchemy.sql.sqltypes import NullType
 
+from datachain.func import literal
 from datachain.func.base import Function
 from datachain.func.func import Func
-from datachain.lib.data_model import unwrap_optional, widen_nullable
-from datachain.lib.utils import DataChainColumnError
-from datachain.query.schema import Column, ColumnExpr
+from datachain.func.window import contains_unwindowed_aggregate
+from datachain.lib.convert.python_to_sql import python_to_sql
+from datachain.lib.data_model import as_optional, unwrap_optional, widen_nullable
+from datachain.lib.utils import DataChainColumnError, DataChainParamsError
+from datachain.query.schema import Column, ColumnExpr, ColumnMeta
 
+from .errors import AmbiguousSignalError, SignalResolvingError
 from .graph import (
     ArmGuard,
+    SchemaGraph,
     SchemaNode,
     ascii_lower,
     merge_root_mapping,
     tag_col,
     validate_signal_names,
 )
-from .resolver import pair_subtrees, resolve_node
+from .resolver import extract_col_ref, pair_subtrees, resolve_node
 
 if TYPE_CHECKING:
     from datachain.lib.data_model import DataType
@@ -455,3 +461,201 @@ def deleted_key_projection(
         if root in touched:
             _visit(root, 0, None, None)
     return stages
+
+
+_MUTATE_PRIMITIVES = (bool, str, int, float)
+
+
+def _guard_write(node: SchemaNode, expr: Any) -> Any:
+    """Guard a nested field write so inactive union/Optional rows stay default."""
+    if not node.guards:
+        return sa.type_coerce(expr, node.sql_type()) if node.is_nullable() else expr
+    fallback = None if node.is_nullable() else node.column()
+    guarded = sa.case((node.presence_expr(), expr), else_=fallback)
+    return sa.type_coerce(guarded, node.sql_type()) if node.is_nullable() else guarded
+
+
+def _plan_mutate_targets(
+    graph: SchemaGraph, args_map: Mapping[str, Any]
+) -> tuple[dict[str, SchemaNode], set[str], set[str]]:
+    """Resolve nested/arm mutate targets and reject duplicates/renames/overlaps."""
+    targets: dict[str, SchemaNode] = {}
+    renamed: dict[str, str] = {}
+    seen_leaves: dict[tuple[str, ...], str] = {}
+    changed_roots: set[str] = set()
+    for name, value in args_map.items():
+        if name not in graph.roots and ColumnMeta.is_nested(name):
+            try:
+                node = resolve_node(
+                    graph,
+                    name,
+                    allow_dunder=True,
+                    allow_subtree=True,
+                )
+            except AmbiguousSignalError:
+                raise
+            except SignalResolvingError as err:
+                raise ValueError(
+                    f"Creating new nested columns directly is not allowed: {name}"
+                ) from err
+            if node.path[0] == "sys":
+                raise DataChainColumnError(
+                    name, "reserved 'sys' signal cannot be modified"
+                )
+            if not node.is_leaf:
+                raise ValueError(
+                    "Mutating nested model or union column directly is not allowed: "
+                    f"{name}"
+                )
+            if (prev := seen_leaves.setdefault(node.path, name)) != name:
+                msg = f"Duplicate mutate target '{node.dotted}' from '{prev}'/{name!r}"
+                raise DataChainColumnError(name, msg)
+            targets[name] = node
+        else:
+            changed_roots.add(name)
+        if (
+            isinstance(value, Column)
+            and (src := extract_col_ref(value)[0]) in graph.roots
+        ):
+            if src == "sys":
+                raise DataChainColumnError(
+                    name, "reserved 'sys' signal cannot be renamed"
+                )
+            if (prev := renamed.setdefault(src, name)) != name:
+                raise DataChainColumnError(
+                    name, f"Cannot rename '{src}' twice (already renamed to '{prev}')"
+                )
+            changed_roots.add(src)
+    for name, node in targets.items():
+        if (root := node.path[0]) in changed_roots:
+            raise DataChainColumnError(
+                root, f"Cannot modify both '{root}' and '{name}' in mutate()"
+            )
+    return targets, {src for src in renamed if src not in args_map}, changed_roots
+
+
+def _bind_mutate_column(
+    schema: "SignalSchema",
+    name: str,
+    value: Column,
+    t_node: SchemaNode | None,
+    assumed: frozenset[ArmGuard],
+) -> tuple["DataType", Any, bool]:
+    src_node = resolve_node(schema.graph, value)
+    has_unassumed = any(g not in assumed for g in src_node.enclosing_guards)
+    if has_unassumed and not src_node.is_leaf:
+        raw_name = extract_col_ref(value)[0]
+        raise DataChainColumnError(
+            raw_name,
+            f"Cannot copy model or union '{raw_name}' out of "
+            "an optional or union parent; copy its scalar fields instead",
+        )
+    new_type = as_optional(src_node.typ, has_unassumed)
+    is_nullable = has_unassumed or unwrap_optional(src_node.typ)[1]
+    if t_node is None:
+        return (
+            new_type,
+            {
+                name + leaf.db_name.removeprefix(src_node.db_name): leaf.column()
+                for leaf in src_node.iter_leaves()
+            },
+            is_nullable,
+        )
+    return new_type, (src_node.column() if src_node.is_leaf else None), is_nullable
+
+
+def _bind_mutate_entry(
+    schema: "SignalSchema",
+    name: str,
+    value: Any,
+    t_node: SchemaNode | None,
+    *,
+    method: str,
+) -> tuple["DataType", Any, bool]:
+    assumed: frozenset[ArmGuard] = (
+        frozenset(t_node.guards) if t_node is not None else frozenset()
+    )
+    if isinstance(value, Column):
+        return _bind_mutate_column(schema, name, value, t_node, assumed)
+    if isinstance(value, _MUTATE_PRIMITIVES):
+        lit = literal(value)
+        lit.type = python_to_sql(type(value))()
+        return type(value), lit, False
+    if isinstance(value, (Func, ColumnExpr)):
+        if t_node is not None and contains_unwindowed_aggregate(value):
+            raise DataChainParamsError(
+                f"{method} cannot write an unwindowed aggregate to nested column "
+                f"{name!r}; use a window function (.over(...)) or group_by() instead"
+            )
+        bound = schema.bind_expr(
+            value,
+            assumed_present=assumed,
+            coerce=not isinstance(value, Func),
+        )
+        if not isinstance(value, Func) and isinstance(bound.sa_expr.type, NullType):
+            raise DataChainColumnError(
+                name,
+                f"{method} cannot infer type for expression {bound.sa_expr}",
+            )
+        return bound.py_type, bound.sa_expr, bound.nullable
+    raise DataChainColumnError(
+        name,
+        f"{method} value has type {type(value)} but expected "
+        "bool, str, int, float, Column, Func, or ColumnExpr",
+    )
+
+
+def plan_mutate(
+    schema: "SignalSchema",
+    args_map: Mapping[str, Any],
+    *,
+    method: str = "mutate()",
+) -> tuple["SignalSchema", dict[str, Any], frozenset[str]]:
+    """Plan ``mutate()``, returning ``(new_schema, mutated_cols, dropped_cols)``."""
+    graph = schema.graph
+    targets, dropped_roots, changed_roots = _plan_mutate_targets(graph, args_map)
+    new_values = {k: v for k, v in schema.values.items() if k not in dropped_roots}
+    mutated: dict[str, Any] = {}
+
+    for name, value in args_map.items():
+        t_node = targets.get(name)
+        new_type, sql_val, is_nullable = _bind_mutate_entry(
+            schema, name, value, t_node, method=method
+        )
+        if t_node is not None:
+            cur_inner, cur_opt = unwrap_optional(t_node.typ)
+            if (not cur_opt and is_nullable) or (
+                t_node.typ != new_type and not (cur_opt and new_type == cur_inner)
+            ):
+                raise ValueError(
+                    f"Altering nested column type is not allowed: {name}, "
+                    f"current type: {t_node.typ}, "
+                    f"new type: {as_optional(new_type, is_nullable)}"
+                )
+            mutated[t_node.db_name] = _guard_write(t_node, sql_val)
+        else:
+            new_values[name] = new_type
+            if isinstance(sql_val, dict):
+                mutated.update(sql_val)
+            else:
+                mutated[name] = sql_val
+
+    dropped_cols = frozenset(
+        leaf.db_name
+        for root_name in dropped_roots | (changed_roots & graph.roots.keys())
+        for leaf in graph.roots[root_name].iter_leaves()
+        if leaf.db_name not in mutated
+    )
+    result = (
+        schema
+        if (
+            not dropped_roots
+            and not schema.setup_func
+            and not schema.setup_values
+            and not schema._read_guards
+            and new_values == schema.values
+        )
+        else type(schema)(new_values)
+    )
+    result.graph.validate_collisions(with_sys=False)
+    return result, mutated, dropped_cols

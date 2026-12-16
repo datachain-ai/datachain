@@ -484,9 +484,7 @@ def test_json_extract_hashing_includes_result_type(test_session):
     ) == len(types)
     assert len(
         {
-            SQLMutate(
-                (json_extract(raw_col, path, rt).label("x"),), new_schema=None
-            ).hash()
+            SQLMutate((json_extract(raw_col, path, rt).label("x"),)).hash()
             for rt in types
         }
     ) == len(types)

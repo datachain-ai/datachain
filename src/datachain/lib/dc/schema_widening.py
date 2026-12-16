@@ -98,10 +98,9 @@ def _project_sql_cols(exprs: Any, cols: Mapping[str, SQLType]) -> dict[str, SQLT
 def _apply_mutate_sql_types(
     step: SQLMutate, cols: Mapping[str, SQLType]
 ) -> dict[str, SQLType]:
-    schema_cols = set(step.new_schema.db_signals())
-    out = {k: v for k, v in cols.items() if k in schema_cols}
+    out = {k: v for k, v in cols.items() if k not in step.dropped_cols}
     for arg in step.args:
-        if (st := _step_label_sql_type(arg, out)) is not None:
+        if (st := _step_label_sql_type(arg, cols)) is not None:
             out[arg.name] = st
         else:
             out.pop(arg.name, None)
@@ -865,7 +864,10 @@ class _UnionSchemaWidener:
                     self._project_missing(sides[side_idx], side_idx, dst_node)
 
         res: list[T] = []
-        for chain, vals, side in ((left, l_map, sides[0]), (right, r_map, sides[1])):
+        for chain, vals, src_cols, side in (
+            (left, l_map, self._db_cols[0], sides[0]),
+            (right, r_map, self._db_cols[1], sides[1]),
+        ):
             changed = bool(side.add) or any(
                 vals.get(k) is not v for k, v in widened.items()
             )
@@ -873,12 +875,16 @@ class _UnionSchemaWidener:
                 schema = SignalSchema(
                     ({"sys": vals["sys"]} if "sys" in vals else {}) | widened
                 )
-                chain = chain._evolve(
-                    query=chain._query.mutate(*side.add.items(), new_schema=schema)
-                    if side.add
-                    else chain._query,
-                    signal_schema=schema,
-                )
+                if side.add:
+                    dropped = frozenset(
+                        src_cols - set(schema.db_signals()) - side.add.keys()
+                    )
+                    query = chain._query.mutate(
+                        *side.add.items(), _dropped_cols=dropped
+                    )
+                else:
+                    query = chain._query
+                chain = chain._evolve(query=query, signal_schema=schema)
             res.append(chain)
         return res[0], res[1]
 

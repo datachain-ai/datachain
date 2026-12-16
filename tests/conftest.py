@@ -360,6 +360,26 @@ def test_session(catalog):
 
 
 @pytest.fixture
+def with_duplicate_sys_ids():
+    """Project a constant ``sys__id`` onto a chain for malformed-input tests.
+
+    Public APIs forbid mutating ``sys`` and SQLite enforces PK uniqueness on
+    stored ``sys__id``, whereas non-PK-enforcing warehouses can hold duplicates.
+    Asserting read-back here verifies duplicate IDs actually reach the target op.
+    """
+
+    def _apply(chain, sys_id: int = 1):
+        row_count = chain.count()
+        dup = chain._evolve(
+            query=chain._query.mutate(("sys__id", sqlalchemy.literal(sys_id)))
+        )
+        assert dup.to_values("sys.id") == [sys_id] * row_count
+        return dup
+
+    return _apply
+
+
+@pytest.fixture
 def metastore_tmpfile(monkeypatch, tmp_path):
     if os.environ.get("DATACHAIN_METASTORE"):
         _metastore = get_metastore()

@@ -6,8 +6,9 @@ Every :class:`~datachain.lib.dc.DataChain` carries a ``SignalSchema`` describing
 its logical signals (``values: dict[str, DataType]``) and optional UDF setup
 callbacks (``setup_func`` / ``setup_values``).
 
-This module is a thin public facade for schema algebra (``resolve``, ``mutate``,
-``plan_merge``, ``plan_group_by``, ``select_except_signals``, ``|``);
+This module is a thin public facade for schema algebra (``resolve``,
+``plan_mutate``, ``plan_merge``, ``plan_group_by``, ``select_except_signals``,
+``|``);
 all low-level machinery lives in focused submodules under
 :mod:`datachain.lib.schema`.
 
@@ -43,16 +44,9 @@ from typing import (
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 
-from datachain.func import literal
 from datachain.func.binder import ExprBinder
 from datachain.func.func import Func
-from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import (
-    DataModel,
-    DataType,
-    unwrap_optional,
-)
+from datachain.lib.data_model import DataModel, DataType
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.codec import (
@@ -81,7 +75,8 @@ from datachain.lib.schema.graph import (
 )
 from datachain.lib.schema.plan import plan_group_by as _plan_group_by
 from datachain.lib.schema.plan import plan_merge as _plan_merge
-from datachain.lib.schema.resolver import extract_col_ref, lookup_node, resolve_node
+from datachain.lib.schema.plan import plan_mutate as _plan_mutate
+from datachain.lib.schema.resolver import lookup_node, resolve_node
 from datachain.lib.schema.serde import (
     build_partial_values,
     create_feature_model,
@@ -91,7 +86,7 @@ from datachain.lib.schema.serde import (
     serialize_schema,
 )
 from datachain.lib.utils import DataChainColumnError
-from datachain.query.schema import C, Column, ColumnExpr
+from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.types import SQLType
 
 if TYPE_CHECKING:
@@ -496,65 +491,14 @@ class SignalSchema:
     def clone_without_sys_signals(self) -> "SignalSchema":
         return self._without_sys
 
-    def mutate(self, args_map: dict) -> "SignalSchema":
-        new_values = self.values.copy()
-        primitives = (bool, str, int, float)
-
-        for name, value in args_map.items():
-            current_type = None
-            assumed: frozenset[ArmGuard] = frozenset()
-            is_nested = name not in self.values and C.is_nested(name)
-            if is_nested:
-                try:
-                    target_node = resolve_node(
-                        self.graph, name, allow_dunder=True, allow_subtree=True
-                    )
-                    current_type = target_node.typ
-                    assumed = frozenset(target_node.guards)
-                except SignalResolvingError as err:
-                    raise ValueError(
-                        f"Creating new nested columns directly is not allowed: {name}"
-                    ) from err
-
-            if (
-                isinstance(value, Column)
-                and (src := extract_col_ref(value)[0]) in self.values
-            ):
-                del new_values[src]
-                new_values[name] = self.values[src]
-            elif isinstance(value, Column):
-                new_values[name] = resolve_node(
-                    self.graph, value, allow_subtree=True
-                ).typ
-            elif isinstance(value, primitives):
-                val = literal(value)
-                val.type = python_to_sql(type(value))()
-                new_values[name] = sql_to_python(val)
-            elif isinstance(value, (Func, ColumnExpr)):
-                new_values[name] = self.bind_expr(
-                    value, assumed_present=assumed
-                ).py_type
-            else:
-                new_values[name] = value
-
-            if is_nested:
-                cur_inner, cur_opt = unwrap_optional(current_type)
-                widened = self.graph.multiarm_root_for(
-                    lookup_node(self.graph, name, allow_dunder=True)
-                ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
-                fits_optional = cur_opt and new_values[name] == cur_inner
-                if (
-                    current_type != new_values[name]
-                    and not widened
-                    and not fits_optional
-                ):
-                    raise ValueError(
-                        f"Altering nested column type is not allowed: {name}, "
-                        f"current type: {current_type}, new type: {new_values[name]}"
-                    )
-                del new_values[name]
-
-        return SignalSchema(new_values)
+    def plan_mutate(
+        self,
+        args_map: Mapping[str, Any],
+        *,
+        method: str = "mutate()",
+    ) -> tuple["SignalSchema", dict[str, Any], frozenset[str]]:
+        """Plan ``mutate()``, returning ``(new_schema, mutated_cols, dropped_cols)``."""
+        return _plan_mutate(self, args_map, method=method)
 
     def plan_merge(
         self,

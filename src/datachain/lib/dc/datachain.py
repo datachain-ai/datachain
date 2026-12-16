@@ -27,7 +27,6 @@ import sqlalchemy
 from pydantic import BaseModel
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import UnaryExpression
-from sqlalchemy.sql.sqltypes import NullType
 
 from datachain import json, semver
 from datachain.checkpoint import CheckpointStatus
@@ -47,14 +46,11 @@ from datachain.error import (
     ProjectCreateNotAllowedError,
     ProjectNotFoundError,
 )
-from datachain.func import literal
 from datachain.func.array import cosine_distance, euclidean_distance
 from datachain.func.base import Function
 from datachain.func.func import Func
 from datachain.func.window import contains_window, validate_window_placement
 from datachain.job import Job
-from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
     DataModel,
     DataType,
@@ -96,10 +92,7 @@ from datachain.lib.udf_signature import (
     _param_column_types,
     _resolve_annotation,
 )
-from datachain.lib.utils import (
-    DataChainColumnError,
-    DataChainParamsError,
-)
+from datachain.lib.utils import DataChainParamsError
 from datachain.project import Project
 from datachain.query import Session
 from datachain.query.dataset import (
@@ -108,8 +101,7 @@ from datachain.query.dataset import (
     RegenerateSystemColumns,
 )
 from datachain.query.merge_validate import MergeValidation
-from datachain.query.schema import Column, ColumnExpr, ColumnMeta
-from datachain.sql.types import SQLType
+from datachain.query.schema import Column, ColumnExpr
 from datachain.utils import (
     batched,
     checkpoints_enabled,
@@ -191,16 +183,6 @@ if TYPE_CHECKING:
 
 
 T = TypeVar("T", bound="DataChain")
-
-
-def _is_coercible_sql_type(sql_type: Any) -> bool:
-    if inspect.isclass(sql_type):
-        return issubclass(sql_type, SQLType)
-    if not isinstance(sql_type, SQLType):
-        return False
-
-    item_type = getattr(sql_type, "item_type", None)
-    return item_type is None or _is_coercible_sql_type(item_type)
 
 
 class DataChainSchema(dict[str, DataType]):
@@ -2301,19 +2283,6 @@ class DataChain:
 
         return fillna_chain(self, value, **col_defaults)
 
-    def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
-        g = self.signals_schema.graph
-        resolved_kwargs = dict(kwargs)
-        for col_name, expr in kwargs.items():
-            if (
-                isinstance(expr, Column)
-                and (resolved := lookup_node(g, expr)) is not None
-                and resolved.db_name != expr.name
-            ):
-                resolved_kwargs[col_name] = resolved.column()
-        return resolved_kwargs
-
     def _check_delta_key_mutation(
         self, method: str, kwargs: dict[str, Any]
     ) -> dict[tuple[str, str], frozenset[str]]:
@@ -2344,79 +2313,17 @@ class DataChain:
         validate_signal_names(kwargs, allow_sys=False)
         self._check_delta_window_mutation(method, kwargs)
 
-        primitives = (bool, str, int, float)
-
         try:
-            kwargs = self._resolve_arm_columns(kwargs)
-            bound_exprs = {}
-
-            for col_name, expr in kwargs.items():
-                if not isinstance(expr, (*primitives, Column, Func)):
-                    if not isinstance(expr, ColumnExpr):
-                        raise DataChainColumnError(
-                            col_name,
-                            f"{method} value has type {type(expr)} but expected "
-                            "bool, str, int, float, Column, Func, or ColumnExpr",
-                        )
-                    bound = self.signals_schema.bind_expr(expr)
-                    if isinstance(bound.sa_expr.type, NullType):
-                        raise DataChainColumnError(
-                            col_name,
-                            f"{method} cannot infer type for "
-                            f"expression {bound.sa_expr}",
-                        )
-                    kwargs[col_name] = bound.sa_expr
-                    bound_exprs[col_name] = bound
-
-            mutated = {}
-            schema = self.signals_schema
-            for name, value in kwargs.items():
-                if isinstance(value, Column):
-                    # renaming existing column
-                    src_name = extract_col_ref(value)[0]
-                    signals = schema.db_signals(name=src_name, as_columns=True)
-                    src_node = lookup_node(schema.graph, src_name, allow_dunder=True)
-                    src_db = (
-                        src_node.db_name
-                        if src_node is not None
-                        else ColumnMeta.to_db_name(src_name)
-                    )
-                    target_db = ColumnMeta.to_db_name(name)
-                    for signal in signals:
-                        mutated_name = signal.name.replace(src_db, target_db, 1)
-                        mutated[mutated_name] = signal
-                elif isinstance(value, Func):
-                    # adding new signal
-                    mutated[name] = value.get_column(schema)
-                elif isinstance(value, primitives):
-                    val = literal(value)
-                    val.type = python_to_sql(type(value))()
-                    mutated[name] = val  # type: ignore[assignment]
-                else:
-                    sql_type: Any = value.type
-                    if not isinstance(sql_type, SQLType):
-                        try:
-                            sql_type = python_to_sql(sql_to_python(value))
-                        except TypeError:
-                            sql_type = None
-
-                    # python_to_sql has no mapping for some expression types
-                    # (e.g. enums resolve to a plain python type, dates raise);
-                    # such expressions keep their raw type uncoerced
-                    if _is_coercible_sql_type(sql_type):
-                        # nullable physical type so ClickHouse keeps the NULL
-                        if bound_exprs[name].nullable:
-                            sql_type = SQLType.as_nullable(sql_type)
-                        value = sqlalchemy.type_coerce(value, sql_type)
-                    mutated[name] = value  # type: ignore[assignment]
-
-            new_schema = schema.mutate(kwargs)
-            new_schema.graph.validate_collisions(with_sys=False)
+            new_schema, mutated, dropped_cols = self.signals_schema.plan_mutate(
+                kwargs, method=method
+            )
+        except AmbiguousSignalError:
+            raise
         except SignalResolvingError as err:
             raise SignalResolvingError(None, f"{method} error - {err}") from err
 
         return self._evolve(
-            query=self._query.mutate(new_schema=new_schema, **mutated),
+            query=self._query.mutate(*mutated.items(), _dropped_cols=dropped_cols),
             signal_schema=new_schema,
             _delta_key_holders=transition_delta_select(
                 self._delta_key_specs(), new_schema.graph, holders
