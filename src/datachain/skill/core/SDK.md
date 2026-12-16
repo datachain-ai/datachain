@@ -600,7 +600,9 @@ chain.to_pytorch(transform=..., tokenizer=...)
 chain.to_pytorch_lerobot(
     delta_timestamps=...
 )  # lazy map-style Dataset for read_lerobot() chains; missing="raise" (default) | "skip"
-chain.to_storage("s3://output/", signal="file", placement="filepath")
+chain.to_storage(
+    "s3://output/", signal="file", placement="filepath"
+)  # TreeFile defaults to "relpath"
 chain.count()
 chain.sum("column")
 chain.avg("column")
@@ -639,11 +641,12 @@ class Detection(BaseModel):
 
 | Type | `type=` | `.read()` | Extra methods |
 |---|---|---|---|
-| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()` |
+| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()`, `.content_digest()`, `.as_tree_file()` |
 | `dc.TextFile` | `"text"` | `str` | `.read_text()` |
 | `dc.ImageFile` | `"image"` | `PIL.Image` | `.get_info()` → `dc.Image` |
 | `dc.VideoFile` | `"video"` | — | `.get_frame(frame, ...)`, `.get_frames(step=N, ...)`, `.get_fragments(duration)`, `.get_info()` → `dc.Video` |
 | `dc.AudioFile` | `"audio"` | — | `.get_fragments(duration)`, `.get_info()` → `dc.Audio` |
+| `dc.TreeFile` | — | `bytes` | `.relpath`, `.mode`, `.digest`; from `file.as_tree_file(relpath)` |
 
 `dc.Image`, `dc.Video`, `dc.Audio` are media metadata models in the `dc` namespace — NOT in `datachain.model`.
 
@@ -872,15 +875,22 @@ def analyze(file: dc.File, client) -> Analysis:
 
 **Deterministic checks and LLM judging (`dc.checks.*` vs `dc.evals.judge()` vs `dc.llm.*`):**
 
-Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(status, rules, details, error)` where `status` is `"pass"` / `"fail"` / `"error"`, `rules` holds unique fired rule IDs, and `details` is capped at 100 entries with no raw matched values), filter out non-passing rows, then run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"|"text"`, `retries=1`, `Windowed(agg="min"|"max")`, marks truncated inputs with `"[truncated]"` in `reason`, and fails fast on HTTP 400-404), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning), and `canary()` supports additive `include_defaults=True`, `strings=(...)`, and `from_metadata=False`.
+Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(status, rules, details, error)` where `status` is `"pass"` / `"fail"` / `"error"`, `rules` holds unique fired rule IDs, and `details` is capped at 100 entries with no raw matched values); in single-arm workflows you can filter out flagged rows before judging, while in multi-arm comparisons keep all rows (and compare checks as their own metric) to avoid survivorship bias. Run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`, supports `type="image"|"document"|"text"`, `retries=1`, `Windowed(agg="min"|"max")`, marks truncated inputs with `"[truncated]"` in `reason`, and fails fast on HTTP 400-404; for token/cost tracking add `usage=dc.llm.usage()` in the same `.map()`), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning), and `canary()` supports additive `include_defaults=True`, `strings=(...)`, and `from_metadata=False`.
 
 ```python
-checked = dc.read_values(question=["2+2?"], answer=["4"]).map(
-    leak=dc.checks.secrets("answer")
-)
+checked = dc.read_values(
+    arm=["v1", "v2"],
+    task=["t1", "t1"],
+    question=["2+2?", "2+2?"],
+    answer=["4", "5"],
+    human_label=[True, False],
+).map(leak=dc.checks.secrets("answer"))
+# Single-arm workflow: drop flagged rows before downstream steps:
+clean = checked.filter(dc.C("leak.status") == "pass")
+
+# Multi-arm eval: grade all rows without filtering by check outcome before compare():
 scored = (
-    checked.filter(dc.C("leak.status") == "pass")
-    .settings(llm="openai/gpt-4o-mini")
+    checked.settings(llm="openai/gpt-4o-mini")
     .map(
         grade=dc.evals.judge(
             "answer",
@@ -893,6 +903,35 @@ scored = (
 )
 # Inspect errors/abstentions separately from failed verdicts:
 errors = scored.filter(dc.C("grade.status") == "error")
+
+# Compare arms on both checks and judge verdicts (group, mean, delta, p_adj, n_error, ...):
+leak_summary = dc.evals.compare(
+    scored, by="arm", metric="leak", baseline="v1", on="task"
+)
+summary = dc.evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
+regs = (
+    dc.evals.diff(
+        scored, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
+    )
+    .filter(dc.C("change") == "regressed")
+    .order_by("delta")
+)
+report = dc.evals.validate(scored, pred="grade", gold="human_label", errors="exclude")
+
+# Multi-trial pass@k and pass^k consistency estimators in group_by() or mutate():
+by_task = scored.group_by(
+    pass_at_2=dc.evals.pass_at_k(
+        dc.func.count(),
+        dc.func.sum(dc.func.ifelse(dc.C("grade.value") >= 1.0, 1, 0)),
+        2,
+    ),
+    pass_hat_2=dc.evals.pass_hat_k(
+        dc.func.count(),
+        dc.func.sum(dc.func.ifelse(dc.C("grade.value") >= 1.0, 1, 0)),
+        2,
+    ),
+    partition_by=("arm", "task"),
+)
 ```
 
 For storage files, pass `"file"` directly to `dc.checks.secrets("file")`, `dc.checks.pii("file")`, `dc.checks.canary("file")`, `dc.checks.patterns("file", ...)`, `dc.checks.schema("file", Model)`, or `dc.checks.media("file", mode="decode")` (`secrets`/`canary`/`patterns`/`pii` stream files, while `schema` reads the full file; matched text is never stored in `details`, and with `.settings(prefetch=0)` storage read errors are isolated in `error="read_error: ..."` with `status="error"`, or `status="fail"` when partial findings were already matched before the error), `.save(...)` the result, then filter by `dc.C("leak.status")` (`== "pass"`, `== "fail"`, `== "error"`, or `!= "pass"`):

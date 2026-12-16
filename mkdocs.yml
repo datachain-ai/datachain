@@ -122,6 +122,7 @@ nav:
           - Data Types:
               - Overview: references/data-types/index.md
               - File: references/data-types/file.md
+              - TreeFile: references/data-types/treefile.md
               - TextFile: references/data-types/textfile.md
               - ImageFile: references/data-types/imagefile.md
               - VideoFile: references/data-types/videofile.md

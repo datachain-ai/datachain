@@ -322,16 +322,20 @@ def sqlite_datetime_cast(value):
 
 def _normalize_datetime_for_storage(value: datetime) -> datetime:
     if value.tzinfo is None:
-        return value
-
-    try:
-        return value.astimezone(UTC).replace(tzinfo=None)
-    except (OverflowError, ValueError, OSError):
-        if value.year == MAXYEAR:
-            return datetime.max.replace(tzinfo=UTC).replace(tzinfo=None)
-        if value.year == MINYEAR:
-            return datetime.min.replace(tzinfo=UTC).replace(tzinfo=None)
-        raise
+        normalized = value
+    else:
+        try:
+            normalized = value.astimezone(UTC).replace(tzinfo=None)
+        except (OverflowError, ValueError, OSError):
+            if value.year == MAXYEAR:
+                return datetime.max.replace(tzinfo=UTC).replace(tzinfo=None)
+            if value.year == MINYEAR:
+                return datetime.min.replace(tzinfo=UTC).replace(tzinfo=None)
+            raise
+    if type(normalized) is not datetime:
+        # Convert subclasses (e.g. pandas.Timestamp) and drop nanoseconds.
+        return datetime.combine(normalized.date(), normalized.time())
+    return normalized
 
 
 def _normalize_datetime_for_read(value: datetime) -> datetime:
@@ -494,6 +498,13 @@ def register_user_defined_sql_functions() -> None:
             )
 
         _registered_function_creators["json_functions"] = create_json_functions
+
+    def create_eval_functions(conn):
+        from datachain.evals.metrics import register_sqlite_functions
+
+        register_sqlite_functions(conn, _create_function)
+
+    _registered_function_creators["eval_functions"] = create_eval_functions
 
 
 def adapt_datetime(val: datetime) -> str:

@@ -127,7 +127,7 @@ DatasetDependencyType = tuple["DatasetRecord", str]
 def _apply_child_query(dq: "DatasetQuery", temp_tables: list[str]) -> sa.Select:
     before = len(dq.temp_table_names)
     try:
-        return dq.apply_steps().select()
+        return dq.apply_steps(_use_env_chunk=False).select()
     finally:
         transferred = dq.temp_table_names[before:]
         del dq.temp_table_names[before:]
@@ -306,10 +306,6 @@ class Step(ABC):
         """Names of the input columns this step reads, or None if unknown."""
         return None
 
-    def requires_boundary(self, state: "QueryState") -> bool:
-        """Whether the query so far must become a CTE before this step."""
-        return False
-
     @abstractmethod
     def apply(
         self,
@@ -320,9 +316,11 @@ class Step(ABC):
     ) -> "StepResult":
         """Apply the processing step.
 
-        ``state`` carries the in-flight query-state flags. SQL clauses that
-        finalize output (``LIMIT``, ``GROUP BY``, etc.) update it. Steps that
-        don't care may ignore it.
+        ``state`` carries the in-flight query-state flags. SQL clauses
+        that finalize output (``filter`` after ``GROUP BY``/``LIMIT``, etc.)
+        inspect and update it via ``state.emit_boundary`` to materialize
+        a CTE boundary when needed. Steps that don't care may
+        ignore it.
         """
 
     @abstractmethod
@@ -352,6 +350,10 @@ class Step(ABC):
         replacements: dict[int, "DatasetQuery"],
     ) -> "Step":
         return self
+
+    def with_chunk(self, index: int, total: int) -> "Step | None":
+        """Return a chunked copy of this step if it partitions rows after itself."""
+        return None
 
 
 @frozen
@@ -2124,6 +2126,9 @@ class SQLClause(Step, ABC):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
+        if self.requires_boundary(state):
+            query_generator = state.emit_boundary(query_generator)
+
         query = query_generator.select()
         new_query = self.apply_sql_clause(query)
         new_query = state.warehouse.normalize_limit_offset(new_query)
@@ -2143,6 +2148,9 @@ class SQLClause(Step, ABC):
     @abstractmethod
     def apply_sql_clause(self, query: Any) -> Any:
         pass
+
+    def requires_boundary(self, state: "QueryState") -> bool:
+        return False
 
     def update_query_state(self, state: "QueryState") -> None:
         # SELECT / SELECT_EXCEPT / COUNT etc. all wrap the prior result in a
@@ -2287,15 +2295,21 @@ class SQLFilter(SQLClause):
 @frozen
 class SQLOrderBy(SQLClause):
     args: tuple[Function | ColumnElement, ...]
+    replace: bool = False
 
     def hash_inputs(self) -> str:
-        return hash_column_elements(self.args)
+        base = hash_column_elements(self.args)
+        if self.replace:
+            return hashlib.sha256(f"{base}:replace".encode()).hexdigest()
+        return base
 
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
     def apply_sql_clause(self, query: Select) -> Select:
         args = self.parse_cols(self.args)
+        if self.replace:
+            query = query.order_by(None)
         return query.order_by(*_bind_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
@@ -3178,7 +3192,7 @@ class DatasetQuery:
             for sub_query in step.sub_queries:
                 sub_query.resolve_all_listings()
 
-    def apply_steps(self) -> QueryGenerator:
+    def apply_steps(self, *, _use_env_chunk: bool = True) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
         sqlalchemy.SelectBase.
@@ -3192,8 +3206,16 @@ class DatasetQuery:
 
         query = self.clone()
 
-        index = os.getenv("DATACHAIN_QUERY_CHUNK_INDEX", self._chunk_index)
-        total = os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL", self._chunk_total)
+        index = (
+            os.getenv("DATACHAIN_QUERY_CHUNK_INDEX", self._chunk_index)
+            if _use_env_chunk
+            else self._chunk_index
+        )
+        total = (
+            os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL", self._chunk_total)
+            if _use_env_chunk
+            else self._chunk_total
+        )
 
         if index is not None and total is not None:
             index, total = int(index), int(total)  # os.getenv returns str
@@ -3201,12 +3223,66 @@ class DatasetQuery:
             if not (0 <= index < total):
                 raise ValueError("chunk index must be between 0 and total")
 
-            # Respect limit in chunks
-            query.steps = self._chunk_limit(query.steps, index, total)
+            for i in range(len(query.steps) - 1, -1, -1):
+                chunked = query.steps[i].with_chunk(index, total)
+                if chunked is not None:
+                    suffix = query.steps[i + 1 :]
+                    rand_idx = self._first_random_order_idx(suffix)
+                    last_lim = max(
+                        (
+                            j
+                            for j, s in enumerate(suffix[:rand_idx])
+                            if isinstance(s, (SQLLimit, SQLOffset))
+                        ),
+                        default=-1,
+                    )
+                    if last_lim >= 0:
+                        from .sample import SQLChunk
 
-            # Prepend the chunk filter to the step chain.
-            query = query.filter(C.sys__rand % total == index)
-            query.steps = query.steps[-1:] + query.steps[:-1]
+                        split = i + 2 + last_lim
+                        tail = self._chunk_limit(query.steps[split:], index, total)
+                        query.steps = [
+                            *query.steps[:split],
+                            SQLChunk(index, total),
+                            *tail,
+                        ]
+                    else:
+                        suffix = self._chunk_limit(suffix, index, total)
+                        query.steps = [*query.steps[:i], chunked, *suffix]
+                    break
+            else:
+                rand_idx = self._first_random_order_idx(query.steps)
+                prior_lim = max(
+                    (
+                        j
+                        for j, s in enumerate(
+                            query.steps[: min(rand_idx, len(query.steps) - 1)]
+                        )
+                        if isinstance(s, (SQLLimit, SQLOffset))
+                    ),
+                    default=-1,
+                )
+                if prior_lim >= 0:
+                    from .sample import SQLChunk
+
+                    split = prior_lim + 1
+                    if split < len(query.steps) and isinstance(
+                        query.steps[split], SQLOffset
+                    ):
+                        split += 1
+                    suffix = self._chunk_limit(query.steps[split:], index, total)
+                    query.steps = [
+                        *query.steps[:split],
+                        SQLChunk(index, total),
+                        *suffix,
+                    ]
+                else:
+                    # Respect limit in chunks
+                    query.steps = self._chunk_limit(query.steps, index, total)
+
+                    # Prepend the chunk filter to the step chain without merging into
+                    # a trailing SQLFilter (which may reference post-sample/map cols).
+                    query.steps.insert(0, SQLFilter((C.sys__rand % total == index,)))
 
         if query.starting_step is not None:
             result = query.starting_step.apply()
@@ -3233,12 +3309,8 @@ class DatasetQuery:
             _hash = hasher.hexdigest()
             hash_output = _hash
 
-            generator = result.query_generator
-            if step.requires_boundary(state):
-                generator = state.emit_boundary(generator)
-
             result = step.apply(
-                generator,
+                result.query_generator,
                 self.temp_table_names,
                 state,
                 hash_input=hash_input,
@@ -3255,23 +3327,35 @@ class DatasetQuery:
         return result.query_generator
 
     @staticmethod
-    def _chunk_limit(steps: list["Step"], index: int, total: int) -> list["Step"]:
-        no_limit_steps = []
-        limit = None
-        for step in steps:
-            # Remember last limit
-            if isinstance(step, SQLLimit):
-                limit = step.n
-            # Only keep non-limit steps
-            else:
-                no_limit_steps.append(step)
-        # Chunk the limit
-        if limit:
-            limit_modulo = limit % total
-            limit = limit // total
-            if index < limit_modulo:
-                limit += 1
-            return [*no_limit_steps, SQLLimit(limit)]
+    def _first_random_order_idx(steps: Sequence["Step"]) -> int:
+        for idx, step in enumerate(steps):
+            if isinstance(step, SQLOrderBy) and any(
+                isinstance(arg, rand) for arg in step.args
+            ):
+                return idx
+        return len(steps)
+
+    @classmethod
+    def _chunk_limit(cls, steps: list["Step"], index: int, total: int) -> list["Step"]:
+        if not steps:
+            return steps
+        if isinstance(steps[-1], SQLLimit):
+            lim_idx = len(steps) - 1
+        else:
+            rand_idx = cls._first_random_order_idx(steps)
+            lim_idx = max(
+                (
+                    j
+                    for j in range(rand_idx + 1, len(steps))
+                    if isinstance(steps[j], SQLLimit)
+                ),
+                default=-1,
+            )
+        if lim_idx >= 0:
+            step = steps[lim_idx]
+            if isinstance(step, SQLLimit) and step.n > 0:
+                chunk_n = step.n // total + (1 if index < step.n % total else 0)
+                return [*steps[:lim_idx], SQLLimit(chunk_n), *steps[lim_idx + 1 :]]
         return steps
 
     def cleanup(self) -> None:
@@ -3325,9 +3409,39 @@ class DatasetQuery:
         NOTE: Sampled are not deterministic, and streamed/paginated queries or
         multiple workers will draw samples with replacement.
         """
-        sampled = self.order_by(rand())
+        query = self.clone(new_table=False)
+        replace = any(isinstance(s, SQLOrderBy) for s in query.steps)
+        query.steps.append(SQLOrderBy((rand(),), replace=replace))
 
-        return sampled.limit(n)
+        return query.limit(n)
+
+    @detach
+    def deterministic_sample(
+        self,
+        *,
+        seed: int,
+        is_frac: bool,
+        target: float | tuple[tuple[tuple[Any, ...], float], ...],
+        by_cols: tuple[str, ...] = (),
+        strata_cols: tuple[str, ...] = (),
+        prob_col: str | None = None,
+    ) -> "Self":
+        from .sample import SQLSample
+
+        query = self.clone()
+        materialize = bool(by_cols and set(strata_cols) - set(by_cols) and self.steps)
+        query.steps.append(
+            SQLSample(
+                seed=seed,
+                is_frac=is_frac,
+                target=target,
+                by_cols=by_cols,
+                strata_cols=strata_cols,
+                prob_col=prob_col,
+                materialize=materialize,
+            )
+        )
+        return query
 
     def clone(self, new_table=True) -> "Self":
         obj = copy(self)

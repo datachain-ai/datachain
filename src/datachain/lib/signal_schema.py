@@ -14,9 +14,10 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property
+from functools import cached_property, reduce
 from inspect import isclass
 from operator import itemgetter
+from operator import or_ as bitwise_or
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -322,6 +323,27 @@ class SignalReader(NamedTuple):
     layout: "UnionLayout | None"
     model: "type[BaseModel] | None"
     columns: list[str]
+    has_compat: bool = False
+
+
+def _has_compat_target(cls: Any) -> bool:
+    return isinstance(cls, type) and "_compat_target" in cls.__dict__
+
+
+def _resolve_compat_annotation(anno: Any) -> Any:
+    """Map compat model classes (`_compat_target`) to their runtime target type."""
+    if isinstance(anno, type):
+        return anno.__dict__.get("_compat_target", anno)
+    origin = get_origin(anno)
+    args = get_args(anno) if origin is not None else ()
+    if not args:
+        return anno
+    resolved = tuple(_resolve_compat_annotation(a) for a in args)
+    if resolved == args:
+        return anno
+    if origin in (types.UnionType, Union):
+        return reduce(bitwise_or, resolved)
+    return origin[resolved[0] if len(resolved) == 1 else resolved]
 
 
 def _tag_col(prefix: str) -> str:
@@ -895,10 +917,16 @@ class SignalSchema:
         for name, anno in self.values.items():
             layout = union_layout(anno)
             inner, _ = unwrap_optional(anno)
+            model = None if layout is not None else ModelStore.to_pydantic(inner)
+            has_compat = (
+                any(_has_compat_target(arm) for arm in layout.arms)
+                if layout is not None
+                else _has_compat_target(model)
+            )
             plan[name] = SignalReader(
                 anno=anno,
                 layout=layout,
-                model=None if layout is not None else ModelStore.to_pydantic(inner),
+                model=model,
                 columns=(
                     []
                     if name in self.setup_func
@@ -907,8 +935,16 @@ class SignalSchema:
                         for path in iter_field_columns(anno, tuple(name.split(".")))
                     ]
                 ),
+                has_compat=has_compat,
             )
         return plan
+
+    def resolve_compat_types(self) -> "SignalSchema":
+        """Replace compat model annotations with their runtime target types."""
+        values = {k: _resolve_compat_annotation(v) for k, v in self.values.items()}
+        if values == self.values:
+            return self
+        return SignalSchema(values, self.setup_func)
 
     @staticmethod
     def _read_signal(
@@ -922,9 +958,15 @@ class SignalSchema:
         ``Optional[Model]``) hydrates only its active arm; ``convert_scalar`` (if
         given) post-processes a plain scalar leaf."""
         if reader.layout is not None:
-            return read_union(reader.layout, row, pos, read_model)
+            val, next_pos = read_union(reader.layout, row, pos, read_model)
+            if reader.has_compat and "_compat_target" in type(val).__dict__:
+                val = val._to_compat()
+            return val, next_pos
         if reader.model is not None:
-            return read_model(reader.model, row, pos)
+            val, next_pos = read_model(reader.model, row, pos)
+            if reader.has_compat and val is not None:
+                val = val._to_compat()
+            return val, next_pos
         value = row[pos]
         if convert_scalar is not None:
             value = convert_scalar(reader.anno, value)
@@ -1228,11 +1270,15 @@ class SignalSchema:
                 if schema_opt:
                     param_type = unwrap_optional(param_type)[0]
 
-            if param_type == schema_inner or (
-                isclass(param_type)
-                and isclass(schema_inner)
-                and issubclass(param_type, File)
-                and issubclass(schema_inner, File)
+            if (
+                param_type == schema_inner
+                or param_type == _resolve_compat_annotation(schema_inner)
+                or (
+                    isclass(param_type)
+                    and isclass(schema_inner)
+                    and issubclass(param_type, File)
+                    and issubclass(schema_inner, File)
+                )
             ):
                 schema[param] = schema_type
                 continue
@@ -1271,7 +1317,11 @@ class SignalSchema:
                 obj = annotation(**value)
             else:
                 return result
-            result = obj
+            result = (
+                obj._to_compat()  # type: ignore[union-attr]
+                if "_compat_target" in type(obj).__dict__
+                else obj
+            )
         elif is_sequence_annotation(annotation):
             parts = annotation_parts(annotation)
             if parts and isinstance(value, (list, tuple)):

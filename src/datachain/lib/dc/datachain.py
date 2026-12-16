@@ -9,7 +9,6 @@ import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
-from contextlib import closing
 from datetime import timedelta
 from typing import (
     IO,
@@ -59,7 +58,7 @@ from datachain.lib.data_model import (
     arm_selector,
     dict_to_data_model,
 )
-from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
+from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.model_store import ModelStore
 from datachain.lib.settings import Settings
@@ -89,7 +88,6 @@ from datachain.lib.utils import (
     DataChainParamsError,
     assert_unique_export_columns,
 )
-from datachain.progress import tqdm
 from datachain.project import Project
 from datachain.query import Session
 from datachain.query.dataset import (
@@ -98,7 +96,6 @@ from datachain.query.dataset import (
     RegenerateSystemColumns,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
-from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import (
     batched,
@@ -1633,14 +1630,23 @@ class DataChain:
                         "with output={...} to name all columns"
                     )
 
+        target_cls = BatchMapper if batch is not None else Mapper
+        shared: dict[str, Any] = {}
         bound_columns: dict[str, list[str]] = {}
+        bound_signal_map: dict[str, Callable | UDFBase] = {}
         for k, v in signal_map.items():
             if isinstance(v, BoundSpec):
-                bound_columns[k] = v.input_columns()
-        bound_signal_map: dict[str, Callable | UDFBase] = {
-            k: self._bind_udf_settings(v, BatchMapper if batch is not None else Mapper)
-            for k, v in signal_map.items()
-        }
+                ctx = BindContext(
+                    settings=self._settings,
+                    target=target_cls,
+                    output_name=k,
+                    siblings=signal_map,
+                    shared=shared,
+                )
+                bound_signal_map[k] = v.bind(ctx)
+                bound_columns[k] = v.bind_columns(ctx)
+            else:
+                bound_signal_map[k] = self._bind_udf_settings(v, target_cls)
         multi_mapper = _MultiSignalMapper(
             bound_signal_map, bound_columns=bound_columns, batched=batch is not None
         )
@@ -3797,7 +3803,7 @@ class DataChain:
         self,
         output: str | os.PathLike[str],
         signal: str = "file",
-        placement: FileExportPlacement = "fullpath",
+        placement: FileExportPlacement | None = None,
         link_type: Literal["copy", "symlink"] = "copy",
         num_threads: int | None = EXPORT_FILES_MAX_THREADS,
         anon: bool | None = None,
@@ -3809,16 +3815,17 @@ class DataChain:
         Args:
             output: Path to the target directory for exporting files.
             signal: Name of the signal to export files from.
-            placement: The method to use for naming exported files.
-                The possible values are: "filename", "etag", "fullpath",
-                "filepath", and "checksum".
+            placement: How to name exported files: "relpath", "filename",
+                "filepath", "fullpath", "etag", or "checksum". Defaults to
+                "relpath" for `TreeFile` and "fullpath" for `File`.
                 Example path translations for an object located at
-                ``s3://bucket/data/img.jpg`` and exported to ``./out``:
+                `s3://bucket/data/img.jpg` and exported to `./out`:
 
-                - "filename" -> ``./out/img.jpg`` (no directories)
-                - "filepath" -> ``./out/data/img.jpg`` (relative path kept)
-                - "fullpath" -> ``./out/bucket/data/img.jpg`` (remote host kept)
-                - "etag" -> ``./out/<etag>.jpg`` (unique name via object digest)
+                - "relpath" -> `./out/<TreeFile.relpath>` (requires `TreeFile`)
+                - "filename" -> `./out/img.jpg` (no directories)
+                - "filepath" -> `./out/data/img.jpg` (relative path kept)
+                - "fullpath" -> `./out/bucket/data/img.jpg` (remote host kept)
+                - "etag" -> `./out/<etag>.jpg` (unique name via object digest)
 
                 Local sources behave like "filepath" for "fullpath" placement.
                 Relative destinations such as "." or ".." and absolute paths
@@ -3840,35 +3847,18 @@ class DataChain:
             ds.to_storage("gs://mybucket", placement="filename")
             ```
         """
-        chain = self.persist()
-        count = chain.count()
+        from datachain.lib.dc.to_storage import to_storage
 
-        _preflight_to_storage(chain, signal, output, placement)
-
-        if anon is not None:
-            client_config = (client_config or {}) | {"anon": anon}
-
-        progress_bar = tqdm(
-            desc=f"Exporting files to {output}: ",
-            unit=" files",
-            unit_scale=True,
-            unit_divisor=10,
-            total=count,
-            leave=False,
-        )
-        file_exporter = FileExporter(
+        to_storage(
+            self,
             output,
-            placement,
-            self._settings.cache if self._settings else False,
-            link_type,
-            max_threads=num_threads or 1,
+            signal=signal,
+            placement=placement,
+            link_type=link_type,
+            num_threads=num_threads,
+            anon=anon,
             client_config=client_config,
         )
-        with closing(chain.to_iter(signal)) as rows_iter:
-            file_exporter.run(
-                (rows[0] for rows in rows_iter),
-                progress_bar,
-            )
 
     def shuffle(self) -> "Self":
         """Shuffle rows with a best-effort deterministic ordering.
@@ -3886,17 +3876,66 @@ class DataChain:
         )
         return chain.order_by("sys.rand")
 
-    def sample(self, n: int) -> "Self":
-        """Return a random sample from the chain.
+    @delta_disabled  # type: ignore[arg-type]
+    def sample(
+        self,
+        n: int | dict[Any, int] | None = None,
+        *,
+        frac: float | dict[Any, float] | None = None,
+        by: str | Sequence[str] | None = None,
+        strata: str | Sequence[str] | None = None,
+        seed: int | None = None,
+        prob_col: str | None = None,
+    ) -> "Self":
+        """Return a sample of rows (or whole groups) from the chain.
+
+        Pass `seed` for deterministic, repeatable sampling.
 
         Parameters:
-            n: Number of samples to draw.
+            n: Number of rows (or groups with `by`) to keep. With `strata`,
+                pass an `int` to take that many per stratum, or a `dict` of
+                per-stratum counts (unlisted strata get `0`). Mutually
+                exclusive with `frac`.
+            frac: Fraction in `[0.0, 1.0]` to keep (`float`, or a per-stratum
+                `dict` when `strata` is set). Mutually exclusive with `n`.
+            by: Column(s) identifying groups kept or dropped as a whole.
+            strata: Column(s) to sample within independently.
+            seed: Integer seed for repeatable sampling (`None` draws randomly).
+            prob_col: Optional output `float` column recording each row's
+                inclusion probability.
+
+        Examples:
+            ```py
+            chain.sample(100)                                # 100 random rows
+            chain.sample(frac=0.1, seed=42)                  # repeatable 10% sample
+            chain.sample(50, strata="label", seed=42)        # up to 50 rows per label
+            chain.sample(
+                {"cat": 100, "dog": 20},                     # per-label quotas
+                strata="label",
+                seed=42,
+                prob_col="sample_prob",
+            )
+
+            # Stratified 80/20 train/test split with no episode leakage:
+            test = chain.sample(frac=0.2, by="episode_id", strata="label", seed=42)
+            train = chain.subtract(test, on="episode_id")
+            ```
 
         Note:
-            Samples are not deterministic, and streamed/paginated queries or
-            multiple workers will draw samples with replacement.
+            With `seed`, sampling is deterministic within the same environment;
+            pass `by=<stable_id>` for stability across runs and environments.
         """
-        return self._evolve(query=self._query.sample(n))
+        from .sample import sample_chain
+
+        return sample_chain(
+            self,
+            n=n,
+            frac=frac,
+            by=by,
+            strata=strata,
+            seed=seed,
+            prob_col=prob_col,
+        )
 
     @resolve_columns
     def filter(self, *args: Any) -> "Self":
@@ -4174,132 +4213,3 @@ class DataChain:
             ```
         """
         return self.to_iter()
-
-
-def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
-    try:
-        return schema.to_db_col(f"{signal}.{field}")
-    except SignalResolvingError:
-        return None
-
-
-def _preflight_to_storage(
-    chain: DataChain,
-    signal: str,
-    output: str | os.PathLike[str],
-    placement: FileExportPlacement,
-) -> None:
-    if placement == "filename":
-        filename_path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-        named = chain._query.filter(C(filename_path_col).isnot(None))
-        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
-            raise ValueError("Files with the same name found")
-
-    schema = chain.signals_schema
-    source_col = _resolve_file_db_col(schema, signal, "source")
-    path_col = _resolve_file_db_col(schema, signal, "path")
-    deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
-    has_inherited_deleted = bool(
-        deleted_col
-        and any(
-            info.field == "is_deleted"
-            and DEFAULT_DELIMITER.join(info.path) == deleted_col
-            for info in schema.added_file_columns()
-        )
-    )
-    check_collision = placement in ("filepath", "fullpath")
-    if not has_inherited_deleted and not check_collision:
-        return
-
-    db = chain._query.catalog.warehouse.db
-    subq = chain._query.apply_steps().select().subquery()
-
-    if has_inherited_deleted and deleted_col and deleted_col in subq.c:
-        src_expr = (
-            subq.c[source_col]
-            if source_col and source_col in subq.c
-            else sqlalchemy.literal("")
-        )
-        pth_expr = (
-            subq.c[path_col]
-            if path_col and path_col in subq.c
-            else sqlalchemy.literal("")
-        )
-        stmt = (
-            sqlalchemy.select(src_expr, pth_expr)
-            .where(subq.c[deleted_col] == sqlalchemy.true())
-            .limit(1)
-        )
-        if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
-            raise FileError(
-                "object was deleted",
-                deleted_row[0] or "",
-                deleted_row[1] or "",
-            )
-
-    if check_collision:
-        _check_to_storage_collisions(
-            db, subq, schema, signal, output, placement, source_col, path_col
-        )
-
-
-def _check_to_storage_collisions(
-    db: Any,
-    subq: Any,
-    schema: SignalSchema,
-    signal: str,
-    output: str | os.PathLike[str],
-    placement: FileExportPlacement,
-    source_col: str | None,
-    path_col: str | None,
-) -> None:
-    version_col = _resolve_file_db_col(schema, signal, "version")
-    etag_col = _resolve_file_db_col(schema, signal, "etag")
-    cols = (source_col, path_col, version_col, etag_col)
-    if not all(cols) or not set(cols) <= set(subq.c.keys()):
-        return
-
-    from datachain.client.fsspec import Client
-    from datachain.client.local import FileClient
-
-    assert source_col and path_col and version_col and etag_col
-    is_local = Client.get_implementation(output) is FileClient
-    src = sqlalchemy.func.coalesce(subq.c[source_col], "")
-    pth = subq.c[path_col]
-    ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
-    etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
-
-    where = [pth.isnot(None), pth != ""]
-    if is_local:
-        where.append(~pth.contains("//"))
-
-    diff_obj = (
-        (sqlalchemy.func.min(src) != sqlalchemy.func.max(src))
-        | (sqlalchemy.func.min(ver) != sqlalchemy.func.max(ver))
-        | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
-    )
-    if placement == "fullpath":
-        dest_src = sqlalchemy.case((src.like("file://%"), ""), else_=src)
-        collision_stmt = (
-            sqlalchemy.select(sqlalchemy.func.min(src), pth)
-            .where(*where)
-            .group_by(dest_src, pth)
-            .having(diff_obj)
-            .limit(1)
-        )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
-            dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
-                placement
-            )
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
-            )
-    else:
-        collision_stmt = (
-            sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
-        )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
-            dest = str(row[0]).lstrip("/")
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
-            )

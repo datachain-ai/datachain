@@ -1,4 +1,5 @@
 import json
+import types
 from dataclasses import FrozenInstanceError
 from typing import Any
 
@@ -13,6 +14,7 @@ from datachain.lib.settings import Settings
 from datachain.lib.udf import BindContext
 from datachain.llm import engine
 from datachain.llm.content import Text
+from datachain.llm.types import Usage
 from tests.func.test_llm_video import clip  # noqa: F401 - reused PyAV fixture
 from tests.llm_fakes import FakeLiteLLM, _response
 
@@ -717,3 +719,140 @@ def test_judge_isolates_input_read_404_and_marks_truncated_abstain(
         .to_values("s")[0]
     )
     assert abstain == Score(value=None, status="abstain", reason="unsure [truncated]")
+
+
+def _usage_response(
+    content: str,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    model: str = "openai/gpt-4o-mini",
+    cached_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
+    cost_usd: float | None = None,
+    finish_reason: str = "stop",
+):
+    resp = _response(content, model=model, finish_reason=finish_reason)
+    resp.usage = types.SimpleNamespace(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        prompt_tokens_details=(
+            types.SimpleNamespace(cached_tokens=cached_tokens)
+            if cached_tokens is not None
+            else None
+        ),
+        completion_tokens_details=(
+            types.SimpleNamespace(reasoning_tokens=reasoning_tokens)
+            if reasoning_tokens is not None
+            else None
+        ),
+    )
+    if cost_usd is not None:
+        resp._hidden_params = {"response_cost": cost_usd}
+    return resp
+
+
+def test_windowed_judge_usage_summing_mixed_models_and_truncation(
+    fake_llm, test_session
+):
+    responses = iter([])
+
+    def _completion(**kwargs):
+        fake_llm.calls.append(kwargs)
+        return next(responses)
+
+    fake_llm.completion = _completion  # type: ignore[method-assign]
+
+    def _run_usage(texts, **judge_kw):
+        fake_llm.calls.clear()
+        return (
+            dc.read_values(
+                idx=list(range(len(texts))),
+                text=texts,
+                output={"idx": int, "text": str | None},
+                session=test_session,
+            )
+            .map(s=evals.judge("text", "Check", **judge_kw), u=dc.llm.usage())
+            .order_by("idx")
+            .to_list("s", "u")
+        )
+
+    # 1. Multi-window usage summed across 3 executed windows, then reset on None row.
+    responses = iter(
+        _usage_response(
+            json.dumps({"passed": True, "rationale": f"win {i}"}),
+            prompt_tokens=in_tok,
+            completion_tokens=out_tok,
+            model="openai/gpt-4o-mini-2025",
+            cached_tokens=cache,
+            reasoning_tokens=reas,
+            cost_usd=cost,
+        )
+        for i, (in_tok, out_tok, cache, reas, cost) in enumerate(
+            [(100, 10, 6, 2, 0.004), (150, 20, 8, 3, 0.006), (80, 5, 4, 1, 0.005)], 1
+        )
+    )
+    (score, usage), (none_score, none_usage) = _run_usage(
+        ["x" * 190, None],
+        llm="openai/gpt-4o-mini",
+        max_input_tokens=20,
+        strategy=Windowed(overlap_tokens=5),
+    )
+    assert len(fake_llm.calls) == 3
+    assert score.status == "ok" and score.value == 1.0
+    assert usage.cost_usd == pytest.approx(0.015)
+    assert usage.model_copy(update={"cost_usd": None}) == Usage(
+        input_tokens=330,
+        output_tokens=35,
+        model="openai/gpt-4o-mini-2025",
+        cache_read_tokens=18,
+        reasoning_tokens=6,
+    )
+    assert none_score.status == "error" and none_usage == Usage()
+
+    # 2. Mixed models across windows clear Usage.model to "".
+    responses = iter(
+        [
+            _usage_response(
+                json.dumps({"passed": True, "rationale": "ok"}),
+                prompt_tokens=10,
+                completion_tokens=4,
+                model="base/model",
+            ),
+            _usage_response(
+                json.dumps({"passed": False, "rationale": "hack"}),
+                prompt_tokens=12,
+                completion_tokens=6,
+                model="fallback/model",
+            ),
+        ]
+    )
+    [(score2, usage2)] = _run_usage(
+        ["x" * 190],
+        llm="base/model",
+        fallback="fallback/model",
+        max_input_tokens=20,
+        strategy=Windowed(overlap_tokens=5),
+    )
+    assert len(fake_llm.calls) == 2
+    assert score2.status == "ok" and score2.value == 0.0
+    assert usage2 == Usage(input_tokens=22, output_tokens=10, model="")
+
+    # 3. Truncated response (finish_reason='length') preserves reported usage.
+    responses = iter(
+        [
+            _usage_response(
+                '{"passed":',
+                prompt_tokens=100,
+                completion_tokens=20,
+                model="openai/gpt-4o-mini",
+                cost_usd=0.012,
+                finish_reason="length",
+            )
+        ]
+    )
+    [(score3, usage3)] = _run_usage(["hello"], llm="openai/gpt-4o-mini")
+    assert score3.status == "error" and "truncated" in score3.reason
+    assert usage3 == Usage(
+        input_tokens=100, output_tokens=20, model="openai/gpt-4o-mini", cost_usd=0.012
+    )

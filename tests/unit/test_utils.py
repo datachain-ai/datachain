@@ -471,6 +471,19 @@ def test_is_subpath_win_mixed_rejects_outside():
     assert not is_subpath("C:/Users/out", "C:\\Users\\escape.txt")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only verbatim/drive-root check")
+def test_is_subpath_win_verbatim_and_drive_root():
+    assert is_subpath("C:\\Users\\out", "\\\\?\\C:\\Users\\out\\file.txt")
+    assert is_subpath("\\\\?\\C:\\Users\\out", "C:\\Users\\out\\file.txt")
+    assert is_subpath("C:\\", "C:\\file.txt")
+
+
+def test_is_subpath_posix_root():
+    if os.name != "nt":
+        assert is_subpath("/", "/var/data/file.txt")
+        assert not is_subpath("/", "/")
+
+
 def test_is_subpath_rejects_dotdot_traversal(tmp_path):
     """Defence in depth: ``..`` in an absolute child must not bypass the check."""
     output = str(tmp_path / "output")

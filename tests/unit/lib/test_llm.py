@@ -1,3 +1,4 @@
+import math
 import types
 from collections.abc import Iterator
 from unittest import mock
@@ -616,7 +617,9 @@ def test_none_input_return_annotation_is_optional():
 
 
 def test_none_input_with_usage_pairs_none_and_zero_usage(fake_llm):
-    value, usage = bind(llm.complete("t", include_usage=True), llm="m")(None)
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.complete("t", include_usage=True)
+    value, usage = bind(spec, llm="m")(None)
     assert value is None
     assert (usage.input_tokens, usage.output_tokens) == (0, 0)
     assert fake_llm.calls == []
@@ -629,14 +632,17 @@ def test_none_input_in_gen_yields_no_rows(fake_llm):
 
 
 def test_include_usage_return_annotation():
-    text = llm.complete("c", include_usage=True).return_annotation()
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        text = llm.complete("c", include_usage=True).return_annotation()
     assert text == tuple[str | None, Usage]
-    ann = llm.complete("c", schema=Scene, include_usage=True).return_annotation()
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        ann = llm.complete("c", schema=Scene, include_usage=True).return_annotation()
     assert ann == tuple[Scene | None, Usage]
 
 
 def test_include_usage_list_return_annotation():
-    spec = llm.complete("c", schema=list[Scene], include_usage=True)
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.complete("c", schema=list[Scene], include_usage=True)
     assert spec.return_annotation() == tuple[list[Scene] | None, Usage]  # .map()
     gen = spec.return_annotation(to_many=True)  # .gen()
     assert gen == Iterator[tuple[Scene, Usage]]
@@ -644,7 +650,9 @@ def test_include_usage_list_return_annotation():
 
 def test_include_usage_runtime_pairs_value_and_usage(fake_llm):
     fake_llm.text_response = "hi"
-    value, usage = bind(llm.complete("c", include_usage=True), llm="m")("x")
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.complete("c", include_usage=True)
+    value, usage = bind(spec, llm="m")("x")
     assert value == "hi"
     assert isinstance(usage, Usage)
     assert usage.input_tokens == 11
@@ -660,7 +668,8 @@ def test_include_usage_gen_attributes_usage_to_first_row(fake_llm):
     fake_llm.structured_overrides["LLMListOutput"] = (
         '{"items": [{"objects": [], "risk": 0.1}, {"objects": [], "risk": 0.2}]}'
     )
-    spec = llm.complete("c", schema=list[Scene], include_usage=True)
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.complete("c", schema=list[Scene], include_usage=True)
     rows = bind(spec, target=GEN, llm="m")("x")  # .gen() fans out
     assert len(rows) == 2
     (i0, u0), (i1, u1) = rows
@@ -676,14 +685,17 @@ def test_list_schema_in_map_returns_list_value(fake_llm):
 
 
 def test_embed_usage_has_no_output_tokens(fake_llm):
-    _, usage = bind(llm.embed("c", include_usage=True), llm="m")("x")
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.embed("c", include_usage=True)
+    _, usage = bind(spec, llm="m")("x")
     assert usage.input_tokens == 5
     assert usage.output_tokens == 0
 
 
 def test_include_usage_in_identity():
     a = llm.complete("c").identity("m")
-    b = llm.complete("c", include_usage=True).identity("m")
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        b = llm.complete("c", include_usage=True).identity("m")
     assert a != b
 
 
@@ -939,7 +951,8 @@ def test_multi_col_partial_none_and_all_none(fake_llm):
     assert f(None, None) is None
     assert fake_llm.calls == []
 
-    spec_usage = llm.complete(["a", "b"], include_usage=True)
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec_usage = llm.complete(["a", "b"], include_usage=True)
     assert bind(spec_usage, llm="m")(None, None) == (None, Usage())
 
     spec_gen = llm.complete(["a", "b"], schema=list[Chunk])
@@ -1163,9 +1176,9 @@ def test_on_error_null_handles_row_failures_and_continues(fake_llm, caplog):
         )
     assert "llm.complete failed for a row" in caplog.text
     assert "RuntimeError: model m failed" in caplog.text
-    assert bind(llm.complete("c", include_usage=True, on_error="null"), llm="m")(
-        "x"
-    ) == (None, Usage())
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        usage_spec = llm.complete("c", include_usage=True, on_error="null")
+    assert bind(usage_spec, llm="m")("x") == (None, Usage())
     assert (
         bind(
             llm.complete("c", schema=list[Chunk], on_error="null"), target=GEN, llm="m"
@@ -1385,16 +1398,22 @@ def test_on_error_null_reraises_real_litellm_fatal_exceptions(fake_llm):
 
 
 def test_usage_reports_response_model(fake_llm):
-    _, usage_empty = bind(llm.complete("c", include_usage=True), llm="m")("x")
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.complete("c", include_usage=True)
+    _, usage_empty = bind(spec, llm="m")("x")
     assert usage_empty.model == ""
     assert (
         engine._usage(types.SimpleNamespace(model=mock.Mock(), usage=None)).model == ""
     )
 
     fake_llm.response_model = "backup/m-2026"
-    _, usage = bind(llm.complete("c", include_usage=True), llm="m")("x")
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec2 = llm.complete("c", include_usage=True)
+    _, usage = bind(spec2, llm="m")("x")
     assert usage == Usage(input_tokens=11, output_tokens=7, model="backup/m-2026")
-    _, emb_usage = bind(llm.embed("c", include_usage=True), llm="m")("x")
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        emb_spec = llm.embed("c", include_usage=True)
+    _, emb_usage = bind(emb_spec, llm="m")("x")
     assert emb_usage.model == "backup/m-2026"
 
 
@@ -1403,7 +1422,8 @@ def test_include_usage_gen_reports_model_on_every_row(fake_llm):
     fake_llm.structured_overrides["LLMListOutput"] = (
         '{"items": [{"objects": [], "risk": 0.1}, {"objects": [], "risk": 0.2}]}'
     )
-    spec = llm.complete("c", schema=list[Scene], include_usage=True)
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.complete("c", schema=list[Scene], include_usage=True)
     (_, u0), (_, u1) = bind(spec, target=GEN, llm="m")("x")
     assert (u0.input_tokens, u0.model) == (11, "m-1")
     assert (u1.input_tokens, u1.output_tokens, u1.model) == (0, 0, "m-1")
@@ -1438,4 +1458,780 @@ def test_usage_v1_preserves_old_v0_signal_schema_deserialization(
 
     restored_v1 = SignalSchema.deserialize(v1_schema).values["tok"]
     assert restored_v1 is Usage
-    assert list(restored_v1.model_fields) == ["input_tokens", "output_tokens", "model"]
+    assert list(restored_v1.model_fields) == [
+        "input_tokens",
+        "output_tokens",
+        "model",
+        "cache_read_tokens",
+        "reasoning_tokens",
+        "cost_usd",
+    ]
+
+
+def test_include_usage_emits_deprecation_warning():
+    from datachain.lib.settings import Settings
+    from datachain.lib.udf import BindContext
+
+    for fn, args, kwargs in (
+        (llm.complete, ("c",), {"include_usage": True}),
+        (llm.classify, ("c", ["a", "b"]), {"include_usage": True}),
+        (llm.score, ("c",), {"include_usage": True}),
+        (llm.embed, ("c",), {"include_usage": True}),
+    ):
+        with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)") as rec:
+            spec = fn(*args, **kwargs)
+        assert spec.include_usage is True
+        assert rec[0].filename == __file__
+        # Binding snapshots via dataclasses.replace() and must not double-warn.
+        spec.bind(BindContext(settings=Settings(llm="openai/gpt-4o-mini")))
+
+
+def test_usage_spec_validation():
+    assert llm.usage().signal is None
+    assert llm.usage("grade").signal == "grade"
+    assert llm.usage().output_count == 1
+    assert llm.usage().input_columns() == []
+
+    for bad in ("", 123):
+        with pytest.raises(ValueError, match="non-empty column name"):
+            llm.usage(bad)  # type: ignore[arg-type]
+
+
+def test_sum_usage_aggregation_and_cost_propagation():
+    from datachain.llm.types import _INT64_MAX, sum_usage
+
+    assert sum_usage([]) == sum_usage([None, None]) == Usage()
+
+    u1 = Usage(
+        input_tokens=10,
+        output_tokens=5,
+        model="openai/gpt-4o-mini",
+        cache_read_tokens=4,
+        reasoning_tokens=2,
+        cost_usd=0.01,
+    )
+    u2 = Usage(
+        input_tokens=20,
+        output_tokens=8,
+        model="openai/gpt-4o-mini",
+        cache_read_tokens=6,
+        cost_usd=0.02,
+    )
+    same = sum_usage([u1, u2])
+    assert same.cost_usd == pytest.approx(0.03)
+    assert same.model_copy(update={"cost_usd": None}) == Usage(
+        input_tokens=30,
+        output_tokens=13,
+        model="openai/gpt-4o-mini",
+        cache_read_tokens=10,
+        reasoning_tokens=2,
+    )
+
+    # Distinct/empty models clear .model; None cost or None slot clears cost_usd.
+    u3 = Usage(input_tokens=5, output_tokens=0, model="openai/text-embedding-3-small")
+    assert sum_usage([u1, u3]) == Usage(
+        input_tokens=15,
+        output_tokens=5,
+        model="",
+        cache_read_tokens=4,
+        reasoning_tokens=2,
+    )
+    assert sum_usage([u1, None]) == Usage(
+        input_tokens=10,
+        output_tokens=5,
+        model="openai/gpt-4o-mini",
+        cache_read_tokens=4,
+        reasoning_tokens=2,
+    )
+    assert (
+        sum_usage([u1, Usage(input_tokens=3, output_tokens=1, cost_usd=0.01)]).model
+        == ""
+    )
+
+    # Plain usages keep optional fields None; overflow caps tokens and clears cost.
+    assert sum_usage(
+        [
+            Usage(input_tokens=10, output_tokens=5, model="m"),
+            Usage(input_tokens=20, output_tokens=3, model="m"),
+        ]
+    ) == Usage(input_tokens=30, output_tokens=8, model="m")
+    overflow = sum_usage(
+        [
+            Usage(input_tokens=_INT64_MAX, output_tokens=1, cost_usd=1e308),
+            Usage(input_tokens=10, output_tokens=1, cost_usd=1e308),
+        ]
+    )
+    assert overflow.input_tokens == _INT64_MAX and overflow.cost_usd is None
+
+
+def test_usage_collector_shared_bind_pickle_and_cycle(test_session):
+    import cloudpickle
+
+    import datachain as dc
+    from datachain.lib.settings import Settings
+    from datachain.lib.udf import BindContext, Mapper
+    from datachain.lib.utils import DataChainParamsError
+    from datachain.llm.types import get_usage_collector
+
+    # Shared collector is created once per BindContext.shared and survives cloudpickle
+    # with preserved identity across sibling closures while starting with empty state.
+    siblings = {"a": llm.complete("text"), "u": llm.usage()}
+    shared: dict = {}
+    ctx_a = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="a",
+        siblings=siblings,
+        shared=shared,
+    )
+    ctx_u = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="u",
+        siblings=siblings,
+        shared=shared,
+    )
+    c1 = get_usage_collector(ctx_a)
+    c2 = get_usage_collector(ctx_u)
+    assert c1 is not None and c1 is c2
+    assert llm.usage().bind_columns(ctx_u) == ["a"]
+    c1.record("a", Usage(input_tokens=5, output_tokens=2, model="m"))
+
+    read_fn = llm.usage().bind(ctx_u)
+    assert read_fn("ignored") == Usage(input_tokens=5, output_tokens=2, model="m")
+    c_unpickled, read_unpickled = cloudpickle.loads(cloudpickle.dumps((c1, read_fn)))
+    assert read_unpickled("ignored") == Usage()
+    c_unpickled.record("a", Usage(input_tokens=9, output_tokens=1, model="m"))
+    assert read_unpickled("ignored") == Usage(
+        input_tokens=9, output_tokens=1, model="m"
+    )
+
+    # Without shared dict (direct BindContext misuse), UsageSpec.bind rejects cleanly.
+    with pytest.raises(DataChainParamsError, match=r"only supported inside \.map"):
+        llm.usage().bind(
+            BindContext(
+                settings=Settings(llm="m"),
+                target=Mapper,
+                output_name="u",
+                siblings=siblings,
+            )
+        )
+
+    # Cyclic dependency (producer reading usage column) is caught by _MultiSignalMapper.
+    chain = dc.read_values(text=["hi"], session=test_session).settings(llm="m")
+    with pytest.raises(ValueError, match="Cyclic dependency"):
+        chain.map(summary=llm.complete("cost"), cost=llm.usage())
+
+
+def test_engine_usage_edge_cases_and_gen_rest_cost(fake_llm, monkeypatch):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    from datachain.llm import engine
+    from datachain.llm.types import sum_usage
+
+    # 1) output_tokens_details fallback when completion_tokens_details lacks reasoning.
+    resp1 = SimpleNamespace(
+        model="m-1",
+        usage={
+            "prompt_tokens": 54,
+            "completion_tokens": 15,
+            "completion_tokens_details": {"audio_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 8},
+        },
+        _hidden_params={"response_cost": 0.002},
+    )
+    assert engine._usage(resp1) == Usage(
+        input_tokens=54,
+        output_tokens=15,
+        model="m-1",
+        reasoning_tokens=8,
+        cost_usd=0.002,
+    )
+
+    # 2) input_tokens/output_tokens fallback + dict validation of bad values.
+    resp2 = SimpleNamespace(
+        model="m-2",
+        usage={
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "input_tokens": 54,
+            "output_tokens": 15,
+            "input_tokens_details": {"cached_tokens": 8},
+        },
+    )
+    assert engine._usage(resp2) == Usage(
+        input_tokens=54, output_tokens=15, model="m-2", cache_read_tokens=8
+    )
+    bad = SimpleNamespace(
+        model="m",
+        usage={
+            "prompt_tokens": -3,
+            "completion_tokens": True,
+            "cache_read_tokens": -1,
+            "reasoning_tokens": 10**400,
+            "cost_usd": -0.5,
+        },
+    )
+    assert engine._usage(bad) == Usage(input_tokens=0, output_tokens=0, model="m")
+
+    # 3) Deprecated .gen(include_usage=True) sets cost_usd=0.0 on rows 1..N-1.
+    orig_completion = fake_llm.completion
+
+    def _costed_completion(**kw):
+        resp = orig_completion(**kw)
+        resp._hidden_params = {"response_cost": 0.01}
+        return resp
+
+    fake_llm.response_model = "m-1"
+    fake_llm.structured_overrides["LLMListOutput"] = (
+        '{"items": [{"objects": [], "risk": 0.1}, {"objects": [], "risk": 0.2}]}'
+    )
+    monkeypatch.setattr(fake_llm, "completion", _costed_completion)
+    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
+        spec = llm.complete("c", schema=list[Scene], include_usage=True)
+    (_, u0), (_, u1) = bind(spec, target=GEN, llm="m")("x")
+    assert u0.cost_usd == 0.01 and u1.cost_usd == 0.0
+    assert sum_usage([u0, u1]).cost_usd == pytest.approx(0.01)
+
+    # 4) embed() normalizes output_tokens to 0; malformed responses attach usage.
+    def _fake_embed(**_kw):
+        return SimpleNamespace(
+            data=[{"embedding": [0.5, 0.25]}],
+            model="hf/embed",
+            usage={"prompt_tokens": 2, "completion_tokens": 2},
+        )
+
+    monkeypatch.setattr(
+        engine, "_litellm", lambda: SimpleNamespace(embedding=_fake_embed)
+    )
+    vec, emb_u = engine.embed("hf/embed", "hi", 0, None, {})
+    assert vec == [0.5, 0.25]
+    assert emb_u == Usage(input_tokens=2, output_tokens=0, model="hf/embed")
+
+    bad_resp = SimpleNamespace(
+        choices=[],
+        data=[],
+        usage=SimpleNamespace(prompt_tokens=45, completion_tokens=0),
+        model="m-1",
+        _hidden_params={"response_cost": 0.42},
+    )
+    monkeypatch.setattr(
+        engine,
+        "_litellm",
+        lambda: SimpleNamespace(
+            completion=lambda **_kw: bad_resp, embedding=lambda **_kw: bad_resp
+        ),
+    )
+    for fn, args in (
+        (
+            engine.complete_text,
+            ("m-1", [{"role": "user", "content": "hi"}], 0, None, {}),
+        ),
+        (engine.embed, ("m-1", "hi", 0, None, {})),
+    ):
+        with pytest.raises(llm.LLMError) as exc_info:
+            fn(*args)
+        err_u = getattr(exc_info.value, "usage", None)
+        assert isinstance(err_u, Usage)
+        assert err_u.input_tokens == 45 and err_u.cost_usd == pytest.approx(0.42)
+
+    # 5) Frozen exception is never masked by _attach_usage().
+    @dataclass(frozen=True)
+    class _FrozenError(Exception):
+        msg: str
+
+    ok_resp = SimpleNamespace(
+        model="m-1",
+        usage={"prompt_tokens": 3, "completion_tokens": 1},
+        choices=[
+            SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="x"))
+        ],
+    )
+    monkeypatch.setattr(
+        engine, "_litellm", lambda: SimpleNamespace(completion=lambda **_kw: ok_resp)
+    )
+    with pytest.raises(_FrozenError):
+        engine._complete_and_parse(
+            {}, lambda _c: (_ for _ in ()).throw(_FrozenError("boom")), "x"
+        )
+
+    # 6) _UsageCollector unpickles on protocol 0; pricing keys stay hashed.
+    import pickle
+
+    from datachain.llm.types import _UsageCollector
+
+    c0 = pickle.loads(pickle.dumps(_UsageCollector(), protocol=0))  # noqa: S301
+    c0.reset("a")
+    c0.record("a", Usage(input_tokens=3))
+    assert c0.read(["a"]).input_tokens == 3
+    s1 = llm.complete("c", prompt="p", input_cost_per_token=0.01)
+    s2 = llm.complete("c", prompt="p", input_cost_per_token=0.02)
+    assert s1.identity("m") != s2.identity("m")
+
+
+def test_usage_compat_v0_model_store_resolution(empty_model_store):
+    from datachain.lib.data_model import DataModel
+    from datachain.lib.model_store import ModelStore
+    from datachain.lib.signal_schema import SignalSchema
+    from datachain.llm.types import _UsageV0
+
+    ModelStore.register(Usage)
+    assert issubclass(Usage, DataModel)
+    assert ModelStore.get_name(Usage) == "Usage@v1"
+    assert ModelStore.get_name(_UsageV0) == "Usage"
+    assert Usage._compat_versions == (_UsageV0,)
+    assert "_UsageV0" not in ModelStore.store
+
+    v0_schema = SignalSchema({"tok": _UsageV0}).serialize()
+    assert v0_schema["tok"] == "Usage"
+    assert list(v0_schema["_custom_types"]["Usage"]["fields"]) == [
+        "input_tokens",
+        "output_tokens",
+    ]
+
+    ModelStore.store.clear()
+    assert ModelStore.get("Usage", 0) is _UsageV0
+    assert ModelStore.get("Usage", 1) is Usage
+    assert ModelStore.get("Usage", 999) is None
+    assert "_UsageV0" not in ModelStore.store
+
+    # Clearing ModelStore.store and registering Usage restores compat versions too.
+    ModelStore.store.clear()
+    ModelStore.register(Usage)
+    assert ModelStore.get("Usage", 0, autoload=False) is _UsageV0
+    assert ModelStore.get("Usage", 1, autoload=False) is Usage
+    assert ModelStore.get("Usage", 0, module="user_models") is not _UsageV0
+
+
+def test_usage_compat_v0_dataset_deserializes_into_usage_v1(
+    test_session, empty_model_store
+):
+    import datachain as dc
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    dc.read_values(
+        id=[1, 2],
+        tok=[
+            old_usage(input_tokens=11, output_tokens=7),
+            old_usage(input_tokens=4, output_tokens=2),
+        ],
+        opt_tok=[old_usage(input_tokens=3, output_tokens=1), None],
+        toks=[[old_usage(input_tokens=6, output_tokens=5)], []],
+        output={
+            "id": int,
+            "tok": old_usage,
+            "opt_tok": old_usage | None,
+            "toks": list[old_usage],
+        },
+        session=test_session,
+    ).save("legacy_usage_v0")
+
+    ModelStore.store.clear()
+    reloaded = dc.read_dataset("legacy_usage_v0", session=test_session)
+    assert reloaded.schema["tok"] is _UsageV0
+    rows = sorted(reloaded.to_list("id", "tok", "opt_tok", "toks"), key=lambda r: r[0])
+    (_, u1, opt1, list1), (_, u2, opt2, list2) = rows
+    for u in (u1, u2, opt1, *list1):
+        assert isinstance(u, dc.llm.Usage)
+        assert type(u) is dc.llm.Usage
+        assert u.model == ""
+        assert u.cache_read_tokens is None
+        assert u.reasoning_tokens is None
+        assert u.cost_usd is None
+    assert u1 == Usage(input_tokens=11, output_tokens=7)
+    assert u2 == Usage(input_tokens=4, output_tokens=2)
+    assert opt1 == Usage(input_tokens=3, output_tokens=1)
+    assert opt2 is None
+    assert list1 == [Usage(input_tokens=6, output_tokens=5)]
+    assert list2 == []
+
+    def get_in(tok: Usage) -> int:
+        return tok.input_tokens
+
+    assert sorted(reloaded.map(t=get_in).to_values("t")) == [4, 11]
+    assert reloaded.sum("tok.input_tokens") == 15
+
+
+def test_compat_hook_ignores_user_model_with_to_compat_method(test_session):
+    import datachain as dc
+    from datachain.lib.data_model import DataModel
+
+    calls: list[int] = []
+
+    class UserModelWithToCompat(DataModel):
+        value: int = 0
+
+        def _to_compat(self):
+            calls.append(self.value)
+            raise AssertionError("user _to_compat must not be invoked")
+
+    chain = dc.read_values(
+        id=[1, 2],
+        item=[UserModelWithToCompat(value=10), UserModelWithToCompat(value=20)],
+        opt_item=[UserModelWithToCompat(value=30), None],
+        items=[[UserModelWithToCompat(value=40)], []],
+        output={
+            "id": int,
+            "item": UserModelWithToCompat,
+            "opt_item": UserModelWithToCompat | None,
+            "items": list[UserModelWithToCompat],
+        },
+        session=test_session,
+    ).save("user_model_to_compat")
+
+    rows = sorted(chain.to_list("id", "item", "opt_item", "items"), key=lambda r: r[0])
+    assert calls == []
+    assert rows == [
+        (
+            1,
+            UserModelWithToCompat(value=10),
+            UserModelWithToCompat(value=30),
+            [UserModelWithToCompat(value=40)],
+        ),
+        (2, UserModelWithToCompat(value=20), None, []),
+    ]
+
+
+def test_legacy_usage_v0_passthrough_udf_preserves_neighbor_columns(
+    test_session, empty_model_store
+):
+    import datachain as dc
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    dc.read_values(
+        id=[1, 2],
+        tok=[
+            old_usage(input_tokens=3, output_tokens=2),
+            old_usage(input_tokens=8, output_tokens=5),
+        ],
+        opt_tok=[old_usage(input_tokens=1, output_tokens=4), None],
+        toks=[[old_usage(input_tokens=7, output_tokens=6)], []],
+        output={
+            "id": int,
+            "tok": old_usage,
+            "opt_tok": old_usage | None,
+            "toks": list[old_usage],
+        },
+        session=test_session,
+    ).save("legacy_v0_passthrough_src")
+
+    ModelStore.store.clear()
+    legacy = dc.read_dataset("legacy_v0_passthrough_src", session=test_session)
+    assert legacy.schema["tok"] is _UsageV0
+
+    # Passing legacy _UsageV0 + neighbor column through .map() upgrades output
+    # schema to Usage without shifting/truncating neighbor columns.
+    mapped = legacy.map(
+        lambda id, tok: (tok, f"kept-{id}"),
+        params=["id", "tok"],
+        output={"copy": legacy.schema["tok"], "label": str},
+    ).save("legacy_v0_passthrough_out")
+    assert mapped.schema["copy"] is Usage
+    rows = sorted(mapped.to_list("id", "copy", "label"), key=lambda r: r[0])
+    assert rows == [
+        (1, Usage(input_tokens=3, output_tokens=2), "kept-1"),
+        (2, Usage(input_tokens=8, output_tokens=5), "kept-2"),
+    ]
+    assert all(type(u) is Usage for _, u, _ in rows)
+
+    # Optional and list legacy compat annotations also upgrade cleanly with neighbors.
+    opt_mapped = legacy.map(
+        lambda id, opt_tok, toks: (opt_tok, toks, f"side-{id}"),
+        params=["id", "opt_tok", "toks"],
+        output={
+            "opt_copy": legacy.schema["opt_tok"],
+            "list_copy": legacy.schema["toks"],
+            "label": str,
+        },
+    ).save("legacy_v0_passthrough_opt_list")
+    assert opt_mapped.schema["opt_copy"] == (Usage | None)
+    assert opt_mapped.schema["list_copy"] == list[Usage]
+    opt_rows = sorted(
+        opt_mapped.to_list("id", "opt_copy", "list_copy", "label"), key=lambda r: r[0]
+    )
+    assert opt_rows == [
+        (
+            1,
+            Usage(input_tokens=1, output_tokens=4),
+            [Usage(input_tokens=7, output_tokens=6)],
+            "side-1",
+        ),
+        (2, None, [], "side-2"),
+    ]
+
+    # Generator passthrough outputting the legacy schema also preserves neighbors.
+    def gen_pass(id, tok):
+        yield id, tok, f"gen-{id}"
+
+    generated = legacy.gen(
+        gen_pass,
+        params=["id", "tok"],
+        output={"id": int, "tok": legacy.schema["tok"], "label": str},
+    )
+    assert generated.schema["tok"] is Usage
+    assert sorted(generated.to_list("id", "tok", "label"), key=lambda r: r[0]) == [
+        (1, Usage(input_tokens=3, output_tokens=2), "gen-1"),
+        (2, Usage(input_tokens=8, output_tokens=5), "gen-2"),
+    ]
+
+
+def test_emitting_real_usage_v0_preserves_neighbor_columns(
+    test_session, empty_model_store
+):
+    import datachain as dc
+    from datachain.lib.convert.flatten import flatten
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0
+
+    assert flatten(_UsageV0(input_tokens=5, output_tokens=3)) == (
+        5,
+        3,
+        "",
+        None,
+        None,
+        None,
+    )
+
+    # Direct read_values emitting a real _UsageV0 instance keeps neighbor columns.
+    direct = dc.read_values(
+        id=[1],
+        tok=[_UsageV0(input_tokens=5, output_tokens=3)],
+        lbl=["a"],
+        output={"id": int, "tok": _UsageV0, "lbl": str},
+        session=test_session,
+    ).save("real_v0_direct")
+    assert direct.schema["tok"] is Usage
+    assert direct.to_list("id", "tok", "lbl") == [
+        (1, Usage(input_tokens=5, output_tokens=3), "a")
+    ]
+
+    # Nested model holding legacy Usage keeps _UsageV0 inside Wrap; extracting
+    # box.tok into a compat output column must upgrade before flattening.
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    wrap = create_model("Wrap", tok=(old_usage, ...))
+    dc.read_values(
+        id=[1],
+        box=[wrap(tok=old_usage(input_tokens=5, output_tokens=3))],
+        output={"id": int, "box": wrap},
+        session=test_session,
+    ).save("legacy_v0_nested_wrap")
+
+    ModelStore.store.clear()
+    legacy = dc.read_dataset("legacy_v0_nested_wrap", session=test_session)
+    legacy_tok_type = legacy.schema["box"].model_fields["tok"].annotation
+    assert legacy_tok_type is _UsageV0
+
+    mapped = legacy.map(
+        lambda box: (box.tok, "neighbor"),
+        params=["box"],
+        output={"copy": legacy_tok_type, "label": str},
+    ).save("legacy_v0_nested_out")
+    assert mapped.schema["copy"] is Usage
+    rows = mapped.to_list("copy", "label")
+    assert len(rows) == 1
+    copy, label = rows[0]
+    assert type(copy) is Usage
+    assert copy == Usage(input_tokens=5, output_tokens=3)
+    assert copy.model == ""
+    assert label == "neighbor"
+
+
+def test_legacy_usage_v0_typed_collection_and_union_udf_params(
+    test_session, empty_model_store
+):
+    import datachain as dc
+    from datachain.lib.model_store import ModelStore
+    from datachain.llm.types import _UsageV0
+
+    old_usage = create_model(
+        "Usage",
+        __module__="datachain.llm.types",
+        input_tokens=(int, 0),
+        output_tokens=(int, 0),
+    )
+    dc.read_values(
+        id=[1, 2],
+        toks=[[old_usage(input_tokens=6, output_tokens=5)], []],
+        tok_map=[{"a": old_usage(input_tokens=9, output_tokens=1)}, {}],
+        tok_or_int=[old_usage(input_tokens=2, output_tokens=3), 42],
+        output={
+            "id": int,
+            "toks": list[old_usage],
+            "tok_map": dict[str, old_usage],
+            "tok_or_int": old_usage | int,
+        },
+        session=test_session,
+    ).save("legacy_v0_typed_params")
+
+    ModelStore.store.clear()
+    reloaded = dc.read_dataset("legacy_v0_typed_params", session=test_session)
+    assert reloaded.schema["toks"] == list[_UsageV0]
+    assert reloaded.schema["tok_map"] == dict[str, _UsageV0]
+    assert reloaded.schema["tok_or_int"] == (_UsageV0 | int)
+
+    def sum_list(toks: list[Usage]) -> int:
+        assert all(type(u) is Usage for u in toks)
+        return sum(u.input_tokens for u in toks)
+
+    def sum_map(tok_map: dict[str, Usage]) -> int:
+        assert all(type(u) is Usage for u in tok_map.values())
+        return sum(u.input_tokens for u in tok_map.values())
+
+    def extract_union(tok_or_int: Usage | int) -> int:
+        if isinstance(tok_or_int, int):
+            return tok_or_int
+        assert type(tok_or_int) is Usage
+        return tok_or_int.input_tokens
+
+    out = reloaded.map(
+        list_in=sum_list,
+        map_in=sum_map,
+        union_in=extract_union,
+    )
+    assert sorted(
+        out.to_list("id", "list_in", "map_in", "union_in"), key=lambda r: r[0]
+    ) == [(1, 6, 9, 2), (2, 0, 0, 42)]
+
+
+def test_usage_spec_fill_map_bind_context_and_edge_cases():
+    from datachain import evals
+    from datachain.lib.settings import Settings
+    from datachain.lib.udf import BindContext, Mapper
+    from datachain.lib.utils import DataChainParamsError
+    from datachain.llm.types import get_usage_collector, sum_usage
+
+    # Simulate fill_map_chain() BindContext: Mapper, output_name, siblings, shared.
+    def _helper(text: str) -> int:
+        return len(text)
+
+    signal_map = {
+        "answer": llm.complete("text", "Answer"),
+        "grade": evals.judge("answer", "Is it good?"),
+        "helper": _helper,
+        "cost": llm.usage(),
+        "grade_cost": llm.usage("grade"),
+    }
+    shared: dict = {}
+    ctx_answer = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="answer",
+        siblings=signal_map,
+        shared=shared,
+    )
+    ctx_grade = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="grade",
+        siblings=signal_map,
+        shared=shared,
+    )
+    ctx_cost = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="cost",
+        siblings=signal_map,
+        shared=shared,
+    )
+    ctx_grade_cost = BindContext(
+        settings=Settings(llm="m"),
+        target=Mapper,
+        output_name="grade_cost",
+        siblings=signal_map,
+        shared=shared,
+    )
+
+    assert signal_map["cost"].consumes_usage is True
+    assert signal_map["cost"].input_columns() == []
+    assert signal_map["cost"].bind_columns(ctx_cost) == ["answer", "grade"]
+    assert signal_map["grade_cost"].bind_columns(ctx_grade_cost) == ["grade"]
+
+    read_all = signal_map["cost"].bind(ctx_cost)
+    read_grade = signal_map["grade_cost"].bind(ctx_grade_cost)
+    assert read_all.__annotations__["return"] is Usage
+    c_answer = get_usage_collector(ctx_answer)
+    c_grade = get_usage_collector(ctx_grade)
+    assert c_answer is not None and c_answer is c_grade
+
+    c_answer.reset("answer")
+    c_answer.record(
+        "answer", Usage(input_tokens=10, output_tokens=4, model="m", cost_usd=0.01)
+    )
+    c_grade.reset("grade")
+    c_grade.record(
+        "grade", Usage(input_tokens=6, output_tokens=2, model="m", cost_usd=0.02)
+    )
+    assert read_grade() == Usage(
+        input_tokens=6, output_tokens=2, model="m", cost_usd=0.02
+    )
+    assert read_all().model_copy(update={"cost_usd": None}) == Usage(
+        input_tokens=16, output_tokens=6, model="m"
+    )
+    assert read_all().cost_usd == pytest.approx(0.03)
+
+    # Error messages mention both .map() and .fill_map() (keeping .map() matches).
+    with pytest.raises(DataChainParamsError, match=r"\.map\(\) or \.fill_map\(\)"):
+        llm.usage().bind_columns(
+            BindContext(
+                settings=Settings(llm="m"),
+                target=Mapper,
+                output_name=None,
+                siblings=None,
+                shared=None,
+            )
+        )
+    with pytest.raises(DataChainParamsError, match=r"\.map\(\) or \.fill_map\(\)"):
+        llm.usage().bind_columns(
+            BindContext(
+                settings=Settings(llm="m"),
+                target=Mapper,
+                output_name="cost",
+                siblings={"helper": _helper, "cost": llm.usage()},
+                shared={},
+            )
+        )
+    with pytest.raises(DataChainParamsError, match=r"\.map\(\) / \.fill_map\(\)"):
+        llm.usage("missing").bind_columns(ctx_cost)
+
+    # sum_usage edge cases: zero optional counts kept, -0.0 normalized, NaN dropped.
+    zero_meta = sum_usage(
+        [
+            Usage(
+                input_tokens=0,
+                output_tokens=0,
+                model="m",
+                cache_read_tokens=0,
+                reasoning_tokens=0,
+                cost_usd=-0.0,
+            ),
+            Usage(input_tokens=5, output_tokens=2, model="m", cost_usd=0.0),
+        ]
+    )
+    assert zero_meta.cache_read_tokens == 0
+    assert zero_meta.reasoning_tokens == 0
+    assert zero_meta.cost_usd == 0.0 and not math.copysign(1.0, zero_meta.cost_usd) < 0
+
+    sanitized = sum_usage(
+        [Usage(input_tokens=-1, output_tokens=-2, model="m", cost_usd=float("nan"))]
+    )
+    assert sanitized == Usage(input_tokens=0, output_tokens=0, model="m", cost_usd=None)
