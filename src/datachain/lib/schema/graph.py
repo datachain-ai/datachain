@@ -325,6 +325,30 @@ class SchemaNode:
         expr.type = SQLType.as_nullable(python_to_sql(str))
         return self.type_tag_col, expr
 
+    def active_arms_filter(
+        self, arms: Sequence["SchemaNode"]
+    ) -> sa.ColumnElement[bool] | None:
+        """SQL predicate keeping rows where ``arms`` (or an unknown tag) is active."""
+        preds: list[sa.ColumnElement[bool]] = []
+        if self.guards:
+            preds.append(self.presence_expr())
+        if self.is_multiarm_union:
+            assert self.type_tag_col is not None
+            tag = bind_column(self.type_tag_col)
+            is_opt = unwrap_optional(self.typ)[1]
+            if is_opt:
+                preds.extend((tag.is_not(None), tag != ""))
+            arm_set = set(arms)
+            if other := [c.raw_name for c in self.data_children if c not in arm_set]:
+                preds.append(
+                    tag.notin_(other)
+                    if is_opt
+                    else sa.or_(tag.is_(None), tag.notin_(other))
+                )
+        if not preds:
+            return None
+        return preds[0] if len(preds) == 1 else sa.and_(*preds)
+
     def iter_subtree(self) -> Iterator["SchemaNode"]:
         yield self
         for child in self.children:

@@ -36,6 +36,7 @@ from datachain.lib.data_model import (
     DataType,
     UnionLayout,
     annotation_parts,
+    arm_for_tag,
     is_mapping_annotation,
     is_sequence_annotation,
     is_tuple_annotation,
@@ -524,3 +525,37 @@ def make_type_tag_inferrer(graph: SchemaGraph) -> Callable[[dict[str, Any]], Non
                     break
 
     return infer
+
+
+def make_arm_subset_reader(
+    sig_node: SchemaNode,
+    arms: Sequence[SchemaNode],
+    catalog: "Catalog",
+    cache: bool = False,
+) -> tuple[list[str], Callable[[Sequence[Any]], Any]]:
+    """Compile a narrow projection & reader hydrating only ``arms`` of a union node."""
+    assert sig_node.type_tag_col is not None
+    layout = union_layout(sig_node.typ)
+    assert layout is not None
+    db_cols: list[str] = [sig_node.type_tag_col]
+    arm_readers: dict[Any, tuple[Callable[[Any], list[Any]], int, int]] = {}
+    for arm in arms:
+        reader = _reader_for_node(arm)
+        start = len(db_cols)
+        db_cols.extend(reader.columns)
+        arm_readers[arm.typ] = (
+            make_row_reader({arm.dotted: reader}, lambda: None, reader.columns),
+            start,
+            len(db_cols),
+        )
+
+    def read_row(row: Sequence[Any]) -> Any:
+        active = arm_for_tag(layout, row[0])
+        if active is None or active not in arm_readers:
+            return None
+        read, start, end = arm_readers[active]
+        obj = read(row[start:end])[0]
+        _set_file_stream(obj, catalog, cache)
+        return obj
+
+    return db_cols, read_row
