@@ -202,9 +202,9 @@ def step_result(
     )
 
 
-def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
-    """Bind bare names that several of the query's sources have, like both
-    sides of a join, to the columns the query selects under those names."""
+def _bind_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
+    """Bind bare names to the query's columns, so that they are not ambiguous
+    after a join and a column added later under the same name can't capture them."""
     seen: set[str] = set()
     shared: set[str] = set()
     for source in query.columns_clause_froms:
@@ -213,18 +213,26 @@ def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
     names = {
         name: c.element if isinstance(c, Label) else c
         for name, c in query.selected_columns.items()
-        if name in shared
+        if name in shared or not isinstance(c, Label)
     }
-    if not names:
-        return tuple(cols)
 
     def bind(element, **_kwargs):
         # A nested SELECT resolves names against its own FROM. Artificial for
         # now: only hand-written SQLAlchemy puts one in these clauses.
         if isinstance(element, SelectBase):
             return element
-        if isinstance(element, C) and element.table is None:
-            return names.get(element.name)
+        if isinstance(element, ColumnClause) and element.table is None:
+            col = names.get(element.name)
+            if (
+                col is None
+                or isinstance(element.type, sa.types.NullType)
+                or element.type is col.type
+            ):
+                return col
+            return sqlalchemy.type_coerce(col, element.type)
+        # sa.desc("x") keeps the name as a string.
+        if isinstance(name := getattr(element, "element", None), str):
+            return names.get(name)
         return None
 
     return tuple(
@@ -246,18 +254,17 @@ class QueryState:
     underlying rows instead of the materialized state output.
     """
 
-    def __init__(
-        self, warehouse: "AbstractWarehouse", columns: Iterable[str] | None = None
-    ) -> None:
+    def __init__(self, warehouse: "AbstractWarehouse", columns: Iterable[str]) -> None:
         self.warehouse = warehouse
-        self.reset(columns)
+        self.reset()
+        self.scope = SelectScope(columns)
 
-    def reset(self, columns: Iterable[str] | None = None) -> None:
+    def reset(self) -> None:
         self.grouped = False
         self.limited = False
         self.offset_applied = False
         self.distinct = False
-        self.scope = SelectScope(columns)
+        self.scope = SelectScope(closed=True)
 
     @property
     def has_finalizing_clause(self) -> bool:
@@ -283,7 +290,8 @@ class QueryState:
         def q(*columns):
             return new_query.with_only_columns(*columns)
 
-        self.reset(c.name for c in sub.c)
+        self.reset()
+        self.scope = SelectScope(c.name for c in sub.c)
         return QueryGenerator(func=q, columns=tuple(new_query.selected_columns))
 
 
@@ -298,6 +306,10 @@ class Step(ABC):
         """Names of the input columns this step reads, or None if unknown."""
         return None
 
+    def requires_boundary(self, state: "QueryState") -> bool:
+        """Whether the query so far must become a CTE before this step."""
+        return False
+
     @abstractmethod
     def apply(
         self,
@@ -308,11 +320,9 @@ class Step(ABC):
     ) -> "StepResult":
         """Apply the processing step.
 
-        ``state`` carries the in-flight query-state flags. SQL clauses
-        that finalize output (``filter`` after ``GROUP BY``/``LIMIT``, etc.)
-        inspect and update it via ``state.emit_boundary`` to materialize
-        a subquery boundary when needed. Steps that don't care may
-        ignore it.
+        ``state`` carries the in-flight query-state flags. SQL clauses that
+        finalize output (``LIMIT``, ``GROUP BY``, etc.) update it. Steps that
+        don't care may ignore it.
         """
 
     @abstractmethod
@@ -2114,9 +2124,6 @@ class SQLClause(Step, ABC):
         state: "QueryState",
         **kwargs,
     ) -> StepResult:
-        if self.requires_boundary(state):
-            query_generator = state.emit_boundary(query_generator)
-
         query = query_generator.select()
         new_query = self.apply_sql_clause(query)
         new_query = state.warehouse.normalize_limit_offset(new_query)
@@ -2136,9 +2143,6 @@ class SQLClause(Step, ABC):
     @abstractmethod
     def apply_sql_clause(self, query: Any) -> Any:
         pass
-
-    def requires_boundary(self, state: "QueryState") -> bool:
-        return False
 
     def update_query_state(self, state: "QueryState") -> None:
         # SELECT / SELECT_EXCEPT / COUNT etc. all wrap the prior result in a
@@ -2226,7 +2230,7 @@ class SQLMutate(SQLClause):
 
     def requires_boundary(self, state: "QueryState") -> bool:
         return state.has_finalizing_clause or not state.scope.accepts(
-            self.args, self.used_columns()
+            self.used_columns()
         )
 
     def update_query_state(self, state: "QueryState") -> None:
@@ -2235,7 +2239,6 @@ class SQLMutate(SQLClause):
         )
 
     def apply_sql_clause(self, query: Select) -> Select:
-        columns = query.selected_columns
         to_mutate = {c.name for c in self.args}
 
         # Drop the original versions to avoid name collisions, exclude renamed
@@ -2243,29 +2246,12 @@ class SQLMutate(SQLClause):
         new_schema_columns = set(self.new_schema.db_signals())
         base_cols = [
             c
-            for c in columns
+            for c in query.selected_columns
             if c.name not in to_mutate
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
 
-        def bind(element, **_kwargs):
-            if isinstance(element, SelectBase):
-                return element
-            if (
-                isinstance(element, C)
-                and element.table is None
-                and (col := columns.get(element.name)) is not None
-            ):
-                return (
-                    sqlalchemy.type_coerce(col, element.type)
-                    if not isinstance(element.type, sa.types.NullType)
-                    and element.type is not col.type
-                    else col
-                )
-            return None
-
-        mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
-        return query.with_only_columns(*base_cols, *mutated_cols)
+        return query.with_only_columns(*base_cols, *_bind_names(self.args, query))
 
 
 @frozen
@@ -2284,17 +2270,18 @@ class SQLFilter(SQLClause):
 
     def apply_sql_clause(self, query: Select) -> Select:
         expressions = self.parse_cols(self.expressions)
-        return query.filter(*_bind_shared_names(expressions, query))
+        return query.filter(*_bind_names(expressions, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT would filter
-        # the underlying rows, not the materialized state output.
-        return state.has_finalizing_clause
+        # the underlying rows, not the materialized state output. After MUTATE it
+        # would change the rows a window function sees.
+        return state.scope.computed or state.has_finalizing_clause
 
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        state.scope.add_reads(self.used_columns())
+        state.scope.add_clause(self.parse_cols(self.expressions), self.used_columns())
 
 
 @frozen
@@ -2309,16 +2296,16 @@ class SQLOrderBy(SQLClause):
 
     def apply_sql_clause(self, query: Select) -> Select:
         args = self.parse_cols(self.args)
-        return query.order_by(*_bind_shared_names(args, query))
+        return query.order_by(*_bind_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # Re-ordering after LIMIT/OFFSET would change which rows are kept.
-        return state.limited or state.offset_applied
+        return state.scope.computed or state.limited or state.offset_applied
 
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
         # a boundary was emitted first.
-        state.scope.add_reads(self.used_columns())
+        state.scope.add_clause(self.parse_cols(self.args), self.used_columns())
 
 
 @frozen
@@ -2391,7 +2378,7 @@ class SQLDistinct(SQLClause):
         return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query):
-        args = _bind_shared_names(self.args, query)
+        args = _bind_names(self.args, query)
         if self.dialect == "sqlite":
             return query.group_by(*args)
 
@@ -2401,7 +2388,7 @@ class SQLDistinct(SQLClause):
         # DISTINCT after GROUP BY / LIMIT / OFFSET should de-duplicate the
         # materialized rows, not the underlying ones. Re-distinct also needs
         # a boundary.
-        return state.grouped or state.limited or state.offset_applied or state.distinct
+        return state.scope.computed or state.has_finalizing_clause
 
     def update_query_state(self, state: "QueryState") -> None:
         state.distinct = True
@@ -3247,8 +3234,7 @@ class DatasetQuery:
             hash_output = _hash
 
             generator = result.query_generator
-            if state.scope.computed and not isinstance(step, SQLMutate):
-                # A later WHERE must not change the rows a window function sees.
+            if step.requires_boundary(state):
                 generator = state.emit_boundary(generator)
 
             result = step.apply(

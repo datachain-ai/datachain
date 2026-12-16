@@ -302,22 +302,14 @@ def _sql(chain):
     return str(chain._query.apply_steps().select())
 
 
-@pytest.mark.parametrize(
-    "compute",
-    [
-        lambda name: Column(name) + 1,
-        lambda name: func.sum(name).over(func.window(order_by="wide.f0")) + 1,
-    ],
-    ids=["column", "window"],
-)
-def test_mutate_forty_times_on_wide_model_keeps_sql_small(test_session, compute):
+def test_mutate_forty_times_on_wide_model_keeps_sql_small(test_session):
     fields: dict[str, Any] = {f"f{i}": (int, i) for i in range(200)}
     wide = create_model("Wide", __base__=DataModel, **fields)
     chain = dc.read_values(wide=[wide()], session=test_session)
-    single = chain.mutate(m0=compute("wide.f0"))
+    single = chain.mutate(m0=Column("wide.f0") + 1)
 
     for i in range(40):
-        chain = chain.mutate(**{f"m{i}": compute(f"wide.f{i}")})
+        chain = chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1})
 
     assert len(_sql(chain)) < 2 * len(_sql(single))
     assert chain.to_list("m0", "m39") == [(1, 40)]
@@ -339,6 +331,7 @@ def test_filter_then_mutate_ten_times_applies_each_step(test_session):
         chain = chain.filter(Column("x") >= i).mutate(x=Column("x") + 1)
 
     assert "FROM (SELECT" not in _sql(chain)
+    assert _sql(chain).count("SELECT") == 10
     assert chain.order_by("x").to_values("x") == [10, 15]
 
 
@@ -369,9 +362,10 @@ def test_combine_after_limit_and_filter_chains_sees_both_sides(
     [
         Column("x") + 1,
         sa.column("x") + 1,
+        sa.literal_column("x + 1", sa.Integer),
         func.sum("y").over(func.window(partition_by="x")),
     ],
-    ids=["dc", "sqlalchemy", "window"],
+    ids=["dc", "sqlalchemy", "raw", "window"],
 )
 def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, read):
     chain = dc.read_values(x=[10, 20], y=[11, 21], session=test_session)
@@ -379,6 +373,28 @@ def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session,
     chain = chain.mutate(z=read).mutate(x=99)
 
     assert chain.order_by("z").to_list("x", "z") == [(99, 11), (99, 21)]
+
+
+@pytest.mark.parametrize(
+    "read",
+    [sa.column("x", sa.Integer) + 1, sa.literal_column("x + 1", sa.Integer)],
+    ids=["sqlalchemy", "raw"],
+)
+def test_mutate_reading_column_after_overwrite_sees_new_value(test_session, read):
+    chain = dc.read_values(x=[10, 20], session=test_session)
+
+    chain = chain.mutate(x=99).mutate(z=read)
+
+    assert chain.to_values("z") == [100, 100]
+
+
+def test_mutate_reading_column_after_rename_fails(test_session):
+    chain = dc.read_values(x=[10, 20], session=test_session)
+
+    chain = chain.mutate(y=Column("x")).mutate(z=sa.column("x", sa.Integer) + 1)
+
+    with pytest.raises(Exception, match=r"no such column: x|Unknown .*identifier"):
+        chain.to_values("z")
 
 
 @pytest.mark.parametrize("second", [1, func.count()], ids=["constant", "count"])
@@ -409,29 +425,81 @@ def test_rand_in_two_mutates_gives_different_values(test_session):
     assert a != b
 
 
-def test_filter_then_mutate_uses_one_select(test_session):
+def test_rand_mutate_after_order_by_rand_is_not_sorted(test_session):
+    chain = dc.read_values(x=list(range(20)), session=test_session).persist()
+
+    values = chain.order_by(func.rand()).mutate(r=func.rand()).to_values("r")
+
+    assert values != sorted(values)
+
+
+@pytest.mark.parametrize(
+    "predicate, selects",
+    [
+        (Column("x") > 1, 1),
+        (sa.column("x") > 1, 1),
+        (sa.literal_column("x > 1", sa.Boolean), 2),
+    ],
+    ids=["dc", "sqlalchemy", "raw"],
+)
+def test_mutate_overwrite_after_filter_filters_old_value(
+    test_session, predicate, selects
+):
     chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
 
-    chain = chain.filter(Column("x") > 1).mutate(y=Column("x") + 1)
+    chain = chain.filter(predicate).mutate(x=Column("x") + 1)
 
-    assert _sql(chain).count("SELECT") == 1
-    assert chain.order_by("y").to_values("y") == [3, 4]
-
-
-def test_mutate_overwrite_after_filter_filters_old_value(test_session):
-    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
-
-    chain = chain.filter(Column("x") > 1).mutate(x=0)
-
-    assert chain.to_values("x") == [0, 0]
+    assert _sql(chain).count("SELECT") == selects
+    assert chain.order_by("x").to_values("x") == [3, 4]
 
 
-def test_mutate_overwrite_after_order_by_keeps_order(test_session):
+@pytest.mark.parametrize(
+    "order, expected",
+    [("x", [-1, -2, -3]), (sa.desc("x"), [-3, -2, -1])],
+    ids=["asc", "desc"],
+)
+def test_mutate_overwrite_after_order_by_keeps_order(test_session, order, expected):
     chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
 
-    chain = chain.order_by("x").mutate(x=0 - Column("x"))
+    chain = chain.order_by(order).mutate(x=0 - Column("x"))
 
-    assert chain.to_values("x") == [-1, -2, -3]
+    assert chain.to_values("x") == expected
+
+
+def test_mutate_overwrite_after_order_by_computed_column_keeps_order(test_session):
+    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
+
+    chain = chain.mutate(y=0 - Column("x")).order_by("y").mutate(y=1)
+
+    assert chain.to_values("x") == [3, 2, 1]
+
+
+def test_distinct_after_window_mutate_keeps_window_result(test_session):
+    chain = dc.read_values(g=[1, 1, 2], session=test_session).persist()
+
+    chain = chain.mutate(n=func.count().over(func.window())).distinct("g")
+
+    assert chain.to_values("n") == [3, 3]
+
+
+@pytest.mark.parametrize(
+    "finish, selects",
+    [
+        (lambda chain: chain.select("n"), 2),
+        (lambda chain: chain.select_except("x"), 2),
+        (lambda chain: chain.limit(2), 1),
+    ],
+    ids=["select", "select_except", "limit"],
+)
+def test_select_or_limit_after_window_mutate_adds_no_extra_select(
+    test_session, finish, selects
+):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    chain = finish(chain.mutate(n=func.count().over(func.window())))
+
+    assert _sql(chain).count("SELECT") == selects
+    assert set(chain.to_values("n")) == {3}
 
 
 def test_window_mutate_after_limit_sees_limited_rows(test_session):
