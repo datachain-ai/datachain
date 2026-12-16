@@ -499,6 +499,13 @@ def register_user_defined_sql_functions() -> None:
 
         _registered_function_creators["json_functions"] = create_json_functions
 
+    def create_eval_functions(conn):
+        from datachain.evals.metrics import register_sqlite_functions
+
+        register_sqlite_functions(conn, _create_function)
+
+    _registered_function_creators["eval_functions"] = create_eval_functions
+
 
 def adapt_datetime(val: datetime) -> str:
     return _serialize_datetime(val)

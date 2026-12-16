@@ -68,8 +68,13 @@ def test_exports_and_builtin_models(test_session):
         "JudgeSpec",
         "Score",
         "Windowed",
+        "compare",
+        "diff",
         "judge",
         "pair_by",
+        "pass_at_k",
+        "pass_hat_k",
+        "validate",
     ]
     assert sorted(checks.__all__) == [
         "Check",
