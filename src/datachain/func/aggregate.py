@@ -402,9 +402,7 @@ class _AggFunc(Func):
     def _result_type_from_db_cols(
         self, signals_schema: "SignalSchema"
     ) -> "DataType | None":
-        return (
-            infer_col_type(signals_schema, self._db_cols[0]) if self._db_cols else None
-        )
+        return infer_col_type(signals_schema, self.cols[0]) if self.cols else None
 
 
 def _has_order_modifier(expr: Any) -> bool:
@@ -466,7 +464,7 @@ class _ArgExtremumFunc(_AggFunc):
         super()._validate_sql_func_columns(signals_schema)
         if not signals_schema:
             return
-        for role, arg in zip(("order", "tie_break"), self._db_cols[1:], strict=False):
+        for role, arg in zip(("order", "tie_break"), self.cols[1:], strict=False):
             col_type = infer_col_type(signals_schema, arg)
             if _is_non_scalar_type(col_type):
                 type_name = getattr(col_type, "__name__", str(col_type))

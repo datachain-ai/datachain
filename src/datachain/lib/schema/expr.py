@@ -32,7 +32,7 @@ from datachain.query.schema import Column, column_with_table
 from datachain.sql.types import String as dc_String
 
 from .graph import SchemaGraph
-from .resolver import extract_col_ref, resolve_col_ref
+from .resolver import extract_col_ref, resolve_col_ref, scalar_column_error
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,12 +49,14 @@ def _bind_column(
     graph: SchemaGraph,
     table: Any,
 ) -> tuple[Any, bool]:
-    _, is_bound = extract_col_ref(node)
+    raw, is_bound = extract_col_ref(node)
     if is_bound:
         if node.table is not None and table is not None and node.table is not table:
             return (node, bool(getattr(node.type, "dc_nullable", False)))
         ref = graph.by_db.get(node.name)
-        if ref is not None and ref.is_leaf:
+        if ref is not None:
+            if not ref.is_leaf:
+                raise scalar_column_error(raw, ref)
             return (ref.column(table=table), ref.can_be_null())
         return (
             column_with_table(node, table),

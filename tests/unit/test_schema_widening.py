@@ -937,11 +937,18 @@ def test_union_regression_edge_cases(test_session, fresh_model_store):
         session=test_session,
     )
     opt_u = c_opt_a.union(c_opt_b)
-    assert opt_u.order_by("id").to_list("id", "f._type_tag") == [
-        (1, "OptTagB"),
+    expected_opt_rows = [
+        (1, opt_b(x=1, note=None)),
         (2, None),
-        (3, "OptTagB"),
+        (3, opt_b(x=3, note="hi")),
     ]
+    assert opt_u.order_by("id").to_list("id", "f") == expected_opt_rows
+    reloaded_opt = dc.read_dataset(opt_u.persist().name, session=test_session)
+    assert reloaded_opt.order_by("id").to_list("id", "f") == expected_opt_rows
+    assert reloaded_opt.filter(func.isnone("f")).to_values("id") == [2]
+    assert reloaded_opt.filter(func.not_(func.isnone("f"))).order_by("id").to_values(
+        "id"
+    ) == [1, 3]
 
     # 4. Incompatible File added-field ownership is rejected.
     class OverrideDeletedFile(File):

@@ -42,8 +42,8 @@ def chain():
 
 def test_db_cols():
     rnd = rand()
-    assert rnd._db_cols == []
-    assert rnd._result_type_from_db_cols(SignalSchema({})) is None
+    assert rnd.cols == []
+    assert rnd.get_result_type(SignalSchema({})) is int
 
 
 def test_label():

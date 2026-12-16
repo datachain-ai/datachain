@@ -80,7 +80,7 @@ def plan_group_by(
 
     for col in partition_by:
         if isinstance(col, (str, Column)):
-            node = resolve_node(graph, col, allow_type_tag=False)
+            node = resolve_node(graph, col)
             node = graph.multiarm_root_for(node) or node
             for leaf in node.iter_leaves():
                 _add_partition(leaf.column())

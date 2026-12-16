@@ -7,7 +7,8 @@ from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain.func import base
-from datachain.lib.schema.resolver import extract_col_ref
+from datachain.lib.schema.errors import SignalResolvingError
+from datachain.lib.schema.resolver import extract_col_ref, resolve_node
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.merge_validate import MergeValidation, flatten_keys
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
@@ -218,7 +219,7 @@ def _rebind_merge_keys(
         if isinstance(element, ColumnClause) and element.table is old_table:
             try:
                 return new_ds.c(
-                    element if isinstance(element, Column) else element.name
+                    element if isinstance(element, Column) else Column(element.name)
                 )
             except ValueError:
                 if errors is not None:
@@ -280,9 +281,20 @@ def _prepare_merge_keys(
         side: str,
     ):
         try:
-            if isinstance(col, Function):
-                return ds.c(col.get_column())
-            return ds.c(col) if isinstance(col, (str, Column)) else col
+            if isinstance(col, (str, Column)):
+                raw = extract_col_ref(col)[0]
+                node = resolve_node(
+                    ds.signals_schema.graph, col, allow_tagged_root=False
+                )
+                if not node.is_leaf:
+                    raise DatasetMergeError(
+                        on_keys, right_on, f"Cannot merge on complex object '{raw}'"
+                    )
+                return node.column(table=ds._query.table)
+            return col
+        except SignalResolvingError as err:
+            errors.append(f"{_get_merge_error_str(col)} in {side} ({err})")
+            return None
         except ValueError:
             errors.append(f"{_get_merge_error_str(col)} in {side}")
             return None
