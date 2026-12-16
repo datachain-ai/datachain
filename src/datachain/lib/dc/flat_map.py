@@ -15,7 +15,10 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import Select
 
 from datachain.data_storage.schema import partition_col_names
-from datachain.delta import delta_key_changed_error
+from datachain.delta import (
+    established_delta_keys,
+    plan_flat_map_delta_keys,
+)
 from datachain.lib.data_model import (
     as_optional,
     is_mapping_annotation,
@@ -24,9 +27,11 @@ from datachain.lib.data_model import (
     widen_nullable,
 )
 from datachain.lib.schema.codec import make_row_flattener
-from datachain.lib.schema.graph import ascii_lower, validate_signal_names
-from datachain.lib.schema.resolver import lookup_node, pair_keys
-from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.schema.graph import (
+    ascii_lower,
+    validate_signal_names,
+)
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import (
     BoundSpec,
     Generator,
@@ -44,7 +49,7 @@ from datachain.lib.utils import (
     callable_name,
 )
 from datachain.query.dataset import QueryGeneratorFunc, RowGenerator
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnMeta
+from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.sql.types import Int64, SQLType, UInt64
 from datachain.utils import safe_closing
 
@@ -54,7 +59,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from datachain.catalog import Catalog
-    from datachain.lib.schema.graph import KeyPresence
     from datachain.query.batch import RowsOutput
 
     from .datachain import DataChain
@@ -384,51 +388,6 @@ def _promote_keep_empty_schema(
     return promoted_schema, insertions
 
 
-def _output_touches_key(output: SignalSchema, key: str) -> bool:
-    """Whether `output` creates `key` or overlaps with it at any nesting depth."""
-    targets = {ColumnMeta.to_db_name(key)}
-    if (node := lookup_node(output.graph, key, allow_dunder=True)) is not None:
-        targets.add(node.db_name)
-    candidates = {ColumnMeta.to_db_name(name) for name in output.values} | set(
-        output.db_signals()
-    )
-    return any(
-        col == target
-        or col.startswith(target + DEFAULT_DELIMITER)
-        or target.startswith(col + DEFAULT_DELIMITER)
-        for target in targets
-        for col in candidates
-    )
-
-
-def _flat_map_delta_keys(
-    chain: "DataChain", output: SignalSchema
-) -> tuple[list[tuple[str, str]], list[tuple["KeyPresence", "KeyPresence"]]]:
-    """Pair each composite delta key component individually (parent keys remain)."""
-    pairs: list[tuple[str, str]] = []
-    presence: list[tuple[KeyPresence, KeyPresence]] = []
-    for on, result_on in chain._delta_key_specs():
-        for on_i, res_i in zip(on, result_on, strict=True):
-            matched = False
-            for key in ([on_i], [res_i]):
-                try:
-                    columns, present = pair_keys(
-                        chain.signals_schema.graph, key, output.graph, [res_i]
-                    )
-                    pairs.extend(columns)
-                    presence.extend(present)
-                    matched = True
-                    break
-                except (SignalResolvingError, DataChainParamsError):
-                    continue
-            if not matched:
-                if _output_touches_key(output, res_i):
-                    chain._check_delta_key_mutation("flat_map()", {res_i: None})
-                if _output_touches_key(output, on_i):
-                    raise delta_key_changed_error(on_i, "flat_map()")
-    return list(dict.fromkeys(pairs)), list(dict.fromkeys(presence))
-
-
 def apply_flat_map(
     chain: ChainT,
     func: Callable | Generator | BoundSpec | None = None,
@@ -478,23 +437,14 @@ def apply_flat_map(
         promoted_output, tag_insertions = udf_obj.output, ()
 
     _validate_flat_map_columns(chain.signals_schema, promoted_output, index)
-    if index is not None:
-        chain._check_delta_key_mutation("flat_map()", {index: None})
-    for on, _result_on in chain._delta_key_specs():
-        for on_i in on:
-            if _output_touches_key(promoted_output, on_i) or (
-                index is not None
-                and _output_touches_key(SignalSchema({index: int}), on_i)
-            ):
-                raise delta_key_changed_error(on_i, "flat_map()")
-    if keep_empty:
-        chain._check_delta_key_mutation(
-            "flat_map()", dict.fromkeys(promoted_output.values, None)
-        )
-    else:
-        udf_obj.delta_key, udf_obj.delta_key_presence = _flat_map_delta_keys(
-            chain, udf_obj.output
-        )
+    udf_obj.delta_key, udf_obj.delta_key_presence = plan_flat_map_delta_keys(
+        chain.signals_schema.graph,
+        promoted_output,
+        chain._delta_key_specs(),
+        established=chain._delta_established,
+        index=index,
+        keep_empty=keep_empty,
+    )
 
     adapter_output = dict(promoted_output.to_udf_spec())
     adapter_output[FLAT_MAP_PARENT_ID] = UInt64()
@@ -524,5 +474,14 @@ def apply_flat_map(
         ),
         signal_schema=(
             SignalSchema({"sys": Sys}) | chain.signals_schema | promoted_output | extra
+        ),
+        _delta_established=(
+            chain._delta_established
+            if keep_empty
+            else established_delta_keys(
+                chain._delta_key_specs(),
+                udf_obj.output.graph,
+                chain._delta_established,
+            )
         ),
     )

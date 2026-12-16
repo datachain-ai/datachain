@@ -336,29 +336,60 @@ class Step(ABC):
         return self
 
 
+def _freeze_keys(value: str | Sequence[str]) -> str | tuple[str, ...]:
+    return value if isinstance(value, str) else tuple(value)
+
+
+def _freeze_opt_keys(
+    value: str | Sequence[str] | None,
+) -> str | tuple[str, ...] | None:
+    return None if value is None else _freeze_keys(value)
+
+
 @frozen
 class DeltaSpec:
-    on: str | Sequence[str]
-    right_on: str | Sequence[str] | None = None
-    compare: str | Sequence[str] | None = None
+    on: str | tuple[str, ...] = attrs.field(converter=_freeze_keys)
+    right_on: str | tuple[str, ...] | None = attrs.field(
+        default=None, converter=_freeze_opt_keys
+    )
+    compare: str | tuple[str, ...] | None = attrs.field(
+        default=None, converter=_freeze_opt_keys
+    )
     delta_retry: bool | str | None = None
     delta_unsafe: bool = False
     compare_md5: bool = False
     params_hash: str | None = None
 
-    @staticmethod
-    def _normalize_hash_value(
-        value: str | Sequence[str] | bool | None,
-    ) -> str | tuple[str, ...] | bool | None:
-        if isinstance(value, str) or value is None or isinstance(value, bool):
-            return value
-        return tuple(value)
+    @property
+    def on_keys(self) -> tuple[str, ...]:
+        return (self.on,) if isinstance(self.on, str) else self.on
+
+    @property
+    def result_on_keys(self) -> tuple[str, ...]:
+        raw = self.right_on if self.right_on is not None else self.on
+        return (raw,) if isinstance(raw, str) else raw
+
+    def __attrs_post_init__(self) -> None:
+        if not self.on_keys:
+            raise DataChainParamsError("'delta_on' must be non-empty")
+        if self.right_on is not None:
+            right_keys = self.result_on_keys
+            if len(right_keys) != len(self.on_keys):
+                raise DataChainParamsError(
+                    "'delta_on' and 'delta_result_on' must have the same length"
+                )
+            if dup := next(
+                (k for i, k in enumerate(right_keys) if k in right_keys[:i]), None
+            ):
+                raise DataChainParamsError(
+                    f"Duplicate key {dup!r} in 'delta_result_on'"
+                )
 
     def hash(self) -> str:
         normalized = (
-            self._normalize_hash_value(self.on),
-            self._normalize_hash_value(self.right_on),
-            self._normalize_hash_value(self.compare),
+            self.on,
+            self.right_on,
+            self.compare,
             self.delta_retry,
             self.delta_unsafe,
         )

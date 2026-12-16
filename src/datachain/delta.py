@@ -1,9 +1,9 @@
 import hashlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import copy
 from functools import wraps
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from datachain.checkpoint_event import CheckpointEvent, CheckpointEventType
 from datachain.dataset import (
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
     from datachain.lib.dc import DataChain
+    from datachain.lib.schema.graph import KeyPresence, SchemaGraph
     from datachain.lib.signal_schema import SignalSchema
     from datachain.query.dataset import DatasetQuery, DeltaSpec
 
@@ -90,6 +91,210 @@ def delta_key_changed_error(key: str, method: str) -> Exception:
     return DataChainParamsError(
         f"{method} can't change delta key {key!r}: write the new value to another"
         " column, or set delta_unsafe=True"
+    )
+
+
+def resolve_key_path(
+    graph: "SchemaGraph",
+    ref: Any,
+    *,
+    allow_dunder: bool | None = None,
+) -> tuple[str, ...]:
+    """Resolve a delta key name or Column to its structural logical path tuple."""
+    from datachain.lib.schema.resolver import extract_col_ref, lookup_node
+
+    node = lookup_node(graph, ref, allow_dunder=allow_dunder)
+    if node is not None:
+        return node.path
+    return tuple(extract_col_ref(ref)[0].split("."))
+
+
+def _active_delta_keys(
+    specs: Sequence[tuple[Sequence[str], Sequence[str]]],
+    established: frozenset[tuple[str, str]] = frozenset(),
+) -> list[tuple[str, str, bool]]:
+    return [
+        (on_i, res_i, (on_i, res_i) in established)
+        for on, result_on in specs
+        for on_i, res_i in zip(on, result_on, strict=True)
+    ]
+
+
+def _output_touches_delta_key(
+    source_graph: "SchemaGraph",
+    output_graph: "SchemaGraph",
+    key: str,
+) -> bool:
+    """Whether ``output_graph`` creates ``key`` or overlaps with it at any depth."""
+    from datachain.lib.schema.graph import paths_overlap
+    from datachain.lib.schema.resolver import lookup_node
+    from datachain.query.schema import DEFAULT_DELIMITER
+
+    target = (
+        node.path
+        if (node := lookup_node(output_graph, key, allow_dunder=True)) is not None
+        else resolve_key_path(source_graph, key)
+    )
+    target_db = DEFAULT_DELIMITER.join(target)
+    return target_db in output_graph.by_db or any(
+        paths_overlap(root.path, target) for root in output_graph.roots.values()
+    )
+
+
+def pair_delta_keys(
+    source_graph: "SchemaGraph",
+    target_graph: "SchemaGraph",
+    specs: Sequence[tuple[Sequence[str], Sequence[str]]],
+    *,
+    established: frozenset[tuple[str, str]] = frozenset(),
+    on_unmatched: "Callable[[str, str], None] | None" = None,
+) -> tuple[list[tuple[str, str]], list[tuple["KeyPresence", "KeyPresence"]]]:
+    """Pair each delta key component between ``source_graph`` and ``target_graph``."""
+    from datachain.lib.schema.errors import SignalResolvingError
+    from datachain.lib.schema.resolver import pair_keys
+    from datachain.lib.utils import DataChainParamsError
+
+    pairs: list[tuple[str, str]] = []
+    presence: list[tuple[KeyPresence, KeyPresence]] = []
+    for on_i, res_i, is_established in _active_delta_keys(specs, established):
+        matched = False
+        candidates = ((res_i,),) if is_established else ((on_i,), (res_i,))
+        for key in candidates:
+            try:
+                columns, present = pair_keys(source_graph, key, target_graph, (res_i,))
+                pairs.extend(columns)
+                presence.extend(present)
+                matched = True
+                break
+            except (SignalResolvingError, DataChainParamsError):
+                continue
+        if not matched and on_unmatched is not None:
+            on_unmatched(on_i, res_i)
+    return list(dict.fromkeys(pairs)), list(dict.fromkeys(presence))
+
+
+def established_delta_keys(
+    specs: Sequence[tuple[Sequence[str], Sequence[str]]],
+    output_graph: "SchemaGraph",
+    established: frozenset[tuple[str, str]] = frozenset(),
+) -> frozenset[tuple[str, str]]:
+    """Mark renamed delta key pairs present in ``output_graph`` as established."""
+    from datachain.lib.schema.resolver import lookup_node
+
+    return established | {
+        (on_i, res_i)
+        for on_i, res_i, is_established in _active_delta_keys(specs, established)
+        if not is_established
+        and on_i != res_i
+        and lookup_node(output_graph, res_i) is not None
+    }
+
+
+def check_delta_key_mutation(
+    graph: "SchemaGraph",
+    specs: Sequence[tuple[Sequence[str], Sequence[str]]],
+    method: str,
+    kwargs: Mapping[str, Any],
+    *,
+    established: frozenset[tuple[str, str]] = frozenset(),
+) -> frozenset[tuple[str, str]]:
+    """Reject ``mutate()``/``select()`` calls that overwrite a protected delta key
+    and return the updated set of established renamed key pairs."""
+    from datachain.lib.schema.graph import paths_overlap
+    from datachain.lib.schema.resolver import lookup_node
+    from datachain.query.schema import Column
+
+    protected: list[
+        tuple[tuple[str, ...], set[tuple[str, ...]], tuple[str, str] | None]
+    ] = []
+    for key, result_key, is_established in _active_delta_keys(specs, established):
+        res_node = lookup_node(graph, result_key)
+        rp = res_node.path if res_node is not None else tuple(result_key.split("."))
+        sp = resolve_key_path(graph, key)
+        if is_established or sp == rp:
+            protected.append((rp, {rp}, None))
+        else:
+            protected.append((rp, {rp, sp}, (key, result_key)))
+            protected.append((sp, {sp}, None))
+    newly_established: set[tuple[str, str]] = set()
+    for name, value in kwargs.items():
+        target = resolve_key_path(graph, name, allow_dunder=True)
+        val_path = resolve_key_path(graph, value) if isinstance(value, Column) else None
+        for res_path, sources, key_pair in protected:
+            if not paths_overlap(res_path, target):
+                continue
+            if len(target) <= len(res_path):
+                suffix = res_path[len(target) :]
+                unchanged = val_path is not None and val_path + suffix in sources
+                if (
+                    unchanged
+                    and key_pair is not None
+                    and val_path is not None
+                    and val_path + suffix != res_path
+                ):
+                    newly_established.add(key_pair)
+            else:
+                suffix = target[len(res_path) :]
+                unchanged = val_path is not None and any(
+                    val_path == src + suffix for src in sources
+                )
+            if not unchanged:
+                raise delta_key_changed_error(name, method)
+    return established | newly_established
+
+
+def plan_flat_map_delta_keys(
+    source_graph: "SchemaGraph",
+    output: "SignalSchema",
+    specs: Sequence[tuple[Sequence[str], Sequence[str]]],
+    *,
+    established: frozenset[tuple[str, str]] = frozenset(),
+    index: str | None = None,
+    keep_empty: bool = False,
+) -> tuple[list[tuple[str, str]], list[tuple["KeyPresence", "KeyPresence"]]]:
+    """Validate ``flat_map()`` outputs against delta keys and pair runtime keys."""
+    if not specs:
+        return [], []
+    if index is not None:
+        check_delta_key_mutation(
+            source_graph, specs, "flat_map()", {index: None}, established=established
+        )
+    index_graph = type(output)({index: int}).graph if index is not None else None
+    for on_i, _res_i, is_established in _active_delta_keys(specs, established):
+        if not is_established and (
+            _output_touches_delta_key(source_graph, output.graph, on_i)
+            or (
+                index_graph is not None
+                and _output_touches_delta_key(source_graph, index_graph, on_i)
+            )
+        ):
+            raise delta_key_changed_error(on_i, "flat_map()")
+    if keep_empty:
+        check_delta_key_mutation(
+            source_graph,
+            specs,
+            "flat_map()",
+            dict.fromkeys(output.values, None),
+            established=established,
+        )
+        return [], []
+
+    def _check_unmatched(_on_i: str, res_i: str) -> None:
+        if _output_touches_delta_key(source_graph, output.graph, res_i):
+            check_delta_key_mutation(
+                source_graph,
+                specs,
+                "flat_map()",
+                {res_i: None},
+                established=established,
+            )
+
+    return pair_delta_keys(
+        source_graph,
+        output.graph,
+        specs,
+        established=established,
+        on_unmatched=_check_unmatched,
     )
 
 
@@ -241,9 +446,7 @@ def _get_shared_result_key(
     delta_sources: Sequence["DatasetQuery"],
 ) -> tuple[str, ...]:
     result_keys = {
-        (fields,)
-        if isinstance(fields := source.delta_spec.right_on or source.delta_spec.on, str)
-        else tuple(fields)
+        source.delta_spec.result_on_keys
         for source in delta_sources
         if source.delta_spec is not None
     }
@@ -257,31 +460,42 @@ def _get_shared_result_key(
 
 def _validate_result_keys(dc: "DataChain", sources: Sequence["DatasetQuery"]) -> None:
     from datachain.lib.schema.errors import SignalResolvingError
-    from datachain.lib.schema.resolver import pair_keys
+    from datachain.lib.schema.resolver import pair_keys, reject_union_keys
     from datachain.lib.signal_schema import SignalSchema
     from datachain.lib.utils import DataChainParamsError
 
     for source in sources:
         spec = source.delta_spec
         assert spec is not None
-        on, right_on = spec.on, spec.right_on or spec.on
+        on, right_on = spec.on_keys, spec.result_on_keys
         source_schema = (
             SignalSchema.deserialize(source.feature_schema)
             if source.feature_schema
             else SignalSchema.from_column_types(source.column_types or {})
         )
+        reject_union_keys(source_schema.graph, on, "delta", allow_missing=True)
+        reject_union_keys(
+            dc.signals_schema.graph, right_on, "delta", allow_missing=True
+        )
         try:
-            pair_keys(
+            pairs, _ = pair_keys(
                 source_schema.graph,
-                [on] if isinstance(on, str) else on,
+                on,
                 dc.signals_schema.graph,
-                [right_on] if isinstance(right_on, str) else right_on,
+                right_on,
             )
         except SignalResolvingError as exc:
             raise DataChainParamsError(
                 "Delta keys must be present in the source (delta_on) and result "
                 "(delta_result_on). Keep the source key when processing records."
             ) from exc
+        seen_right: set[str] = set()
+        for _, rn in pairs:
+            if rn in seen_right:
+                raise DataChainParamsError(
+                    f"Overlapping 'delta_result_on' keys map to the same column {rn!r}"
+                )
+            seen_right.add(rn)
 
 
 def _build_source_replay_input(
