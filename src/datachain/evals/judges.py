@@ -1,9 +1,9 @@
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast, get_args
+from typing import Any, ClassVar, Literal, cast, get_args
 
 from pydantic import BaseModel, Field, StrictBool, field_validator
 
@@ -33,6 +33,7 @@ from datachain.llm.spec import (
     _snapshot_llm_params,
     _validate_call_args,
 )
+from datachain.llm.types import Usage, _UsageCollector, get_usage_collector
 
 logger = logging.getLogger("datachain")
 
@@ -181,6 +182,14 @@ def _truncate_chars(text: str, max_chars: int, mode: TruncateMode = "head_tail")
         return _TRUNCATE_MARKER.lstrip("\n") + text[-keep:]
     head = keep // 2
     return text[:head] + _TRUNCATE_MARKER + text[-(keep - head) :]
+
+
+def _reject_include_usage(params: Mapping[str, Any]) -> None:
+    if "include_usage" in params:
+        raise ValueError(
+            "datachain.evals.judge: 'include_usage' cannot be passed as params; "
+            "add usage=dc.llm.usage() in the same .map() instead."
+        )
 
 
 def _apply_text_budget(
@@ -346,6 +355,8 @@ def _normalize_strategy(
 class JudgeSpec(BoundSpec):
     """A configured `evals.judge()` operation for `.map()`."""
 
+    produces_usage: ClassVar[bool] = True
+
     col: str
     prompt: str
     kind: JudgeKind = "pass_fail"
@@ -389,6 +400,7 @@ class JudgeSpec(BoundSpec):
                 f"max_input_tokens must be an int >= 1, got {self.max_input_tokens!r}"
             )
         self.strategy = _normalize_strategy(self.strategy, self.max_input_tokens)
+        _reject_include_usage(self.params)
         _validate_call_args(
             col=self.col,
             context_col=self.context_col,
@@ -443,7 +455,11 @@ class JudgeSpec(BoundSpec):
         params: dict[str, Any],
         parts: list[Any],
         ctx_text: str | None,
+        collector: _UsageCollector | None = None,
+        signal: str | None = None,
     ) -> Score:
+        called = False
+        recorded = False
         try:
             messages = _judge_messages(
                 self.prompt,
@@ -452,7 +468,8 @@ class JudgeSpec(BoundSpec):
                 ctx_text,
                 allow_abstain=self.allow_abstain,
             )
-            verdict, _ = engine.complete_structured(
+            called = True
+            verdict, usage = engine.complete_structured(
                 model,
                 messages,
                 _VERDICT_SCHEMAS[(self.kind, self.allow_abstain)],
@@ -460,9 +477,17 @@ class JudgeSpec(BoundSpec):
                 self.fallback,
                 params,
             )
+            if collector is not None and signal is not None:
+                collector.record(signal, usage)
+            recorded = True
             return verdict.to_score()
         except Exception as exc:  # noqa: BLE001 - isolate judge errors in Score
-            return _error_result(exc)
+            score = _error_result(exc)
+            if called and not recorded and collector is not None and signal is not None:
+                raw_usage = getattr(exc, "usage", None)
+                err_usage = raw_usage if isinstance(raw_usage, Usage) else None
+                collector.record(signal, err_usage)
+            return score
 
     def _aggregate_windows(
         self, strategy: Windowed, results: list[Score], n_windows: int
@@ -505,6 +530,8 @@ class JudgeSpec(BoundSpec):
         params: dict[str, Any],
         text_str: str,
         ctx_text: str | None,
+        collector: _UsageCollector | None = None,
+        signal: str | None = None,
     ) -> Score:
         budget = self.max_input_tokens * _CHARS_PER_TOKEN
         # Account for "<context>\n...\n</context>" plus "\n\n" separator in messages.
@@ -529,7 +556,14 @@ class JudgeSpec(BoundSpec):
         remaining = budget - ctx_chars
         if len(text_str) <= remaining:
             return _mark_truncated(
-                self._call_window(model, params, [Text(text_str)], ctx_text),
+                self._call_window(
+                    model,
+                    params,
+                    [Text(text_str)],
+                    ctx_text,
+                    collector=collector,
+                    signal=signal,
+                ),
                 truncated=ctx_truncated,
             )
 
@@ -554,6 +588,8 @@ class JudgeSpec(BoundSpec):
                 params,
                 [Text(f"[Window {idx}/{n_windows}]\n{chunk}")],
                 ctx_text,
+                collector=collector,
+                signal=signal,
             )
             results.append(win)
             if self._should_short_circuit(strategy, win):
@@ -567,7 +603,13 @@ class JudgeSpec(BoundSpec):
         )
 
     def _run_strategy(
-        self, model: str, params: dict[str, Any], value: Any, context: Any
+        self,
+        model: str,
+        params: dict[str, Any],
+        value: Any,
+        context: Any,
+        collector: _UsageCollector | None = None,
+        signal: str | None = None,
     ) -> Score:
         try:
             input_parts: list[Any] = list(
@@ -583,7 +625,13 @@ class JudgeSpec(BoundSpec):
             len(input_parts) == 1 and isinstance(input_parts[0], Text)
         ):
             return self._run_windowed(
-                self.strategy, model, params, input_parts[0].text, ctx_text
+                self.strategy,
+                model,
+                params,
+                input_parts[0].text,
+                ctx_text,
+                collector=collector,
+                signal=signal,
             )
         mode: TruncateMode = (
             "head_tail"
@@ -598,7 +646,9 @@ class JudgeSpec(BoundSpec):
                 status="error", reason="media labels exceed max_input_tokens budget"
             )
         return _mark_truncated(
-            self._call_window(model, params, parts, budgeted_ctx),
+            self._call_window(
+                model, params, parts, budgeted_ctx, collector=collector, signal=signal
+            ),
             truncated=was_truncated,
         )
 
@@ -608,17 +658,29 @@ class JudgeSpec(BoundSpec):
         params: dict[str, Any] | Callable[[], dict[str, Any]],
         value: Any,
         context: Any = None,
+        collector: _UsageCollector | None = None,
+        signal: str | None = None,
     ) -> Score:
+        if collector is not None and signal is not None:
+            collector.reset(signal)
         if value is None:
             return Score(status="error", reason="missing_input")
         try:
             resolved_params = params() if callable(params) else params
+            _reject_include_usage(resolved_params)
         except (TypeError, ValueError):
             raise
         except Exception as exc:  # noqa: BLE001 - isolate runtime param errors
             return _error_result(exc)
         try:
-            return self._run_strategy(model, resolved_params, value, context)
+            return self._run_strategy(
+                model,
+                resolved_params,
+                value,
+                context,
+                collector=collector,
+                signal=signal,
+            )
         except Exception as exc:  # noqa: BLE001 - isolate non-fatal row errors
             return _error_result(exc)
 
@@ -632,6 +694,8 @@ class JudgeSpec(BoundSpec):
             )
         model = _resolve_model(self.llm, ctx.settings, op="evals.judge()")
         llm_params = _snapshot_llm_params(ctx.settings.llm_params)
+        if isinstance(llm_params, Mapping):
+            _reject_include_usage(llm_params)
         config_hash = self.identity(model, llm_params)
         spec = replace(
             self,
@@ -639,10 +703,14 @@ class JudgeSpec(BoundSpec):
             params=_snapshot(self.params),
         )
         params = _lazy_params(llm_params, spec.params)
+        collector = get_usage_collector(ctx)
+        signal = ctx.output_name if collector is not None else None
         return _bind_single_runner(
             spec.context_col is not None,
             config_hash,
-            lambda value, context: spec._run(model, params, value, context),
+            lambda value, context: spec._run(
+                model, params, value, context, collector=collector, signal=signal
+            ),
             return_type=Score,
             name="evals_judge",
         )
@@ -680,7 +748,9 @@ def judge(
     `0.0`, while fatal configuration/authentication/unknown-model errors
     (HTTP 400-404, missing dependencies, or invalid `llm_params`) propagate
     immediately. When input text or context is truncated to fit
-    `max_input_tokens`, `Score.reason` includes a `"[truncated]"` marker.
+    `max_input_tokens`, `Score.reason` includes a `"[truncated]"` marker. To
+    record token counts and cost, add `usage=dc.llm.usage()` in the same
+    `.map()`.
 
     Args:
         col: Input column to judge (text, image, document, video, or model).

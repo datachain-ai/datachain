@@ -86,6 +86,8 @@ def iter_field_columns(anno: Any, path: tuple[str, ...]) -> Iterator[tuple[str, 
 
 
 def flatten(obj: BaseModel) -> tuple:
+    if "_compat_target" in type(obj).__dict__:
+        obj = obj._to_compat()  # type: ignore[attr-defined]
     return tuple(_flatten_model(type(obj), obj, []))
 
 

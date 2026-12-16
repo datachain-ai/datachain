@@ -151,8 +151,8 @@ def check_usage() -> None:
         dc.read_values(review=[POSITIVE, NEGATIVE])
         .settings(llm=CHAT)
         .map(
-            llm.complete("review", "Summarize in one word.", include_usage=True),
-            output={"out": str, "tok": llm.Usage},
+            out=llm.complete("review", "Summarize in one word."),
+            tok=llm.usage(),
         )
         .to_values("tok")
     )

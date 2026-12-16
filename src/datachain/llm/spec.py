@@ -3,7 +3,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -23,7 +23,7 @@ from datachain.llm.content import (
     validate_sampling,
 )
 from datachain.llm.engine import LLMConfigError
-from datachain.llm.types import Usage
+from datachain.llm.types import Usage, _UsageCollector, get_usage_collector
 
 if TYPE_CHECKING:
     from datachain.lib.settings import Settings
@@ -88,6 +88,16 @@ def _is_fatal_model_error(exc: Exception) -> bool:
             and getattr(resp, "status_code", None) in _FATAL_HTTP_STATUSES
         )
     )
+
+
+def _warn_include_usage(include_usage: bool, *, stacklevel: int = 3) -> None:
+    if include_usage:
+        warnings.warn(
+            "include_usage=True is deprecated and will be removed in a future "
+            "release; pass usage=dc.llm.usage() in the same .map() instead.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
 
 
 def _normalize_multi_col(col: Any) -> tuple[tuple[str, str], ...]:
@@ -184,8 +194,13 @@ def _is_secret_key(key: Any) -> bool:
         return False
     k = key.lower()
     hints = ("key", "secret", "password", "authorization", "credential")
-    # `_token` as a suffix so `max_tokens` is not treated as a secret
-    return any(s in k for s in hints) or k == "token" or k.endswith("_token")
+    # `_token` as a suffix so `max_tokens` is not treated as a secret;
+    # `_per_token` (e.g. LiteLLM's `input_cost_per_token`) is pricing, not a secret.
+    return (
+        any(s in k for s in hints)
+        or k == "token"
+        or (k.endswith("_token") and not k.endswith("_per_token"))
+    )
 
 
 def _without_secrets(value: Any) -> Any:
@@ -365,6 +380,8 @@ class LLMSpec(BoundSpec):
     directly. The chain binds it to the active settings when the verb runs.
     """
 
+    produces_usage: ClassVar[bool] = True
+
     kind: Literal["complete", "classify", "score", "embed"]
     col: ColInput
     prompt: str | None = None
@@ -514,6 +531,8 @@ class LLMSpec(BoundSpec):
                 ("retries", self.retries),
                 ("fallback", fallback_key),
             )
+            if self.include_usage:
+                key += (("err_usage", True),)
         return key
 
     def _resolve_model(self, settings: "Settings") -> str:
@@ -536,7 +555,11 @@ class LLMSpec(BoundSpec):
         value: Any,
         context: Any,
         to_many: bool,
+        collector: _UsageCollector | None = None,
+        signal: str | None = None,
     ) -> Any:
+        if collector is not None and signal is not None:
+            collector.reset(signal)
         empty = (
             all(v is None for v in value)
             if self._multi_cols is not None
@@ -556,33 +579,47 @@ class LLMSpec(BoundSpec):
         except Exception as exc:
             if self.on_error != "null" or _is_fatal_model_error(exc):
                 raise
-            return self._handle_row_error(exc, to_many)
+            raw_usage = getattr(exc, "usage", None)
+            err_usage = raw_usage if isinstance(raw_usage, Usage) else None
+            if collector is not None and signal is not None:
+                collector.record(signal, err_usage)
+            return self._handle_row_error(exc, to_many, err_usage)
+        if collector is not None and signal is not None:
+            collector.record(signal, usage)
         if to_many:  # .gen(): fan the list out, one row per item
             if not self.include_usage:
                 return result
             # per-call tokens on the first row, zero on the rest, so a sum counts once
-            rest = Usage(model=usage.model)
+            rest = Usage(
+                model=usage.model,
+                cost_usd=0.0 if usage.cost_usd is not None else None,
+            )
             return [(item, usage if i == 0 else rest) for i, item in enumerate(result)]
         return (result, usage) if self.include_usage else result
 
-    def _handle_row_error(self, exc: Exception, to_many: bool) -> Any:
+    def _handle_row_error(
+        self, exc: Exception, to_many: bool, usage: Usage | None = None
+    ) -> Any:
         logger.warning(
             "llm.%s failed for a row, storing None (on_error='null'): %s",
             self.kind,
             _sanitize_error(exc),
         )
-        return self._empty(to_many)
+        return self._empty(to_many, usage)
 
-    def _empty(self, to_many: bool) -> Any:
+    def _empty(self, to_many: bool, usage: Usage | None = None) -> Any:
         if to_many:
             return []
-        return (None, Usage()) if self.include_usage else None
+        return (
+            (None, usage if usage is not None else Usage())
+            if self.include_usage
+            else None
+        )
 
     def _prepare_input(self, value: Any, context: Any) -> Any:
         """Encode row input(s) before making a provider call."""
         if self.kind == "embed":
             return to_text(value)
-
         if self._multi_cols is not None:
             items = [
                 (label, v)
@@ -684,10 +721,14 @@ class LLMSpec(BoundSpec):
 
         # `_id` default arg bakes the cache key into the UDF hash (via __defaults__).
         _id = spec.identity(model, llm_params)
+        collector = get_usage_collector(ctx)
+        signal = ctx.output_name if collector is not None else None
         if spec._multi_cols is not None:
 
             def invoke(values: tuple[Any, ...], context: Any) -> Any:
-                return spec._run(model, params, values, context, to_many)
+                return spec._run(
+                    model, params, values, context, to_many, collector, signal
+                )
 
             runner = _make_multi_runner(
                 len(spec._multi_cols), spec.context_col is not None, _id, invoke
@@ -695,16 +736,31 @@ class LLMSpec(BoundSpec):
             return spec._stamp(runner, to_many)
 
         if spec.context_col:
+            if collector is None:
 
-            def run_with_context(value, context, _id=_id):
-                return spec._run(model, params, value, context, to_many)
+                def run_with_context(value, context, _id=_id):
+                    return spec._run(model, params, value, context, to_many)
 
-            return spec._stamp(run_with_context, to_many)
+                return spec._stamp(run_with_context, to_many)
 
-        def run(value, _id=_id):
-            return spec._run(model, params, value, None, to_many)
+            def run_with_context_usage(value, context, _id=_id):
+                return spec._run(
+                    model, params, value, context, to_many, collector, signal
+                )
 
-        return spec._stamp(run, to_many)
+            return spec._stamp(run_with_context_usage, to_many)
+
+        if collector is None:
+
+            def run(value, _id=_id):
+                return spec._run(model, params, value, None, to_many)
+
+            return spec._stamp(run, to_many)
+
+        def run_usage(value, _id=_id):
+            return spec._run(model, params, value, None, to_many, collector, signal)
+
+        return spec._stamp(run_usage, to_many)
 
     def input_columns(self) -> list[str]:
         if self._multi_cols is not None:
@@ -731,3 +787,87 @@ class LLMSpec(BoundSpec):
                 f"{first_name!r} (e.g. {type_name} | None) or list "
                 f"output=['{first_name}', ...]"
             )
+
+
+@dataclass(frozen=True)
+class UsageSpec(BoundSpec):
+    """Companion spec returned by `dc.llm.usage()` for `.map()` / `.fill_map()`."""
+
+    consumes_usage: ClassVar[bool] = True
+
+    signal: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.signal is not None and (
+            not isinstance(self.signal, str) or not self.signal
+        ):
+            raise ValueError(
+                f"signal must be a non-empty column name or None, got {self.signal!r}"
+            )
+
+    def _resolve_sources(self, ctx: BindContext) -> tuple[str, ...]:
+        if ctx.target is not None and (
+            getattr(ctx.target, "is_output_batched", False)
+            or getattr(ctx.target, "is_input_batched", False)
+        ):
+            raise DataChainParamsError(
+                "llm.usage() is only supported inside .map() or .fill_map()"
+            )
+        siblings = ctx.siblings
+        if not siblings:
+            raise DataChainParamsError(
+                "llm.usage() must be used alongside at least one LLM or "
+                "evals.judge() entry in the same .map() or .fill_map(), e.g. "
+                "chain.map(summary=llm.complete(...), usage=llm.usage())"
+            )
+        if self.signal is not None:
+            if self.signal == ctx.output_name:
+                raise DataChainParamsError(
+                    f"llm.usage({self.signal!r}) cannot reference its own output column"
+                )
+            if self.signal not in siblings:
+                available = sorted(k for k in siblings if k != ctx.output_name)
+                raise DataChainParamsError(
+                    f"llm.usage({self.signal!r}) references unknown signal "
+                    f"{self.signal!r}; available in this .map() / .fill_map(): "
+                    f"{available}"
+                )
+            if not getattr(siblings[self.signal], "produces_usage", False):
+                raise DataChainParamsError(
+                    f"llm.usage({self.signal!r}) target {self.signal!r} is not an "
+                    "LLM or evals.judge() spec"
+                )
+            return (self.signal,)
+        producers = tuple(
+            k for k, v in siblings.items() if getattr(v, "produces_usage", False)
+        )
+        if not producers:
+            raise DataChainParamsError(
+                "llm.usage() requires at least one LLM or evals.judge() entry "
+                "in the same .map() or .fill_map()"
+            )
+        return producers
+
+    def input_columns(self) -> list[str]:
+        return []
+
+    @property
+    def output_count(self) -> int:
+        return 1
+
+    def bind_columns(self, ctx: BindContext) -> list[str]:
+        return list(self._resolve_sources(ctx))
+
+    def bind(self, ctx: BindContext) -> Callable:
+        sources = self._resolve_sources(ctx)
+        collector = get_usage_collector(ctx)
+        if collector is None:
+            raise DataChainParamsError(
+                "llm.usage() is only supported inside .map() or .fill_map()"
+            )
+
+        def _read_usage(*_ignored: Any) -> Usage:
+            return collector.read(sources)
+
+        _read_usage.__name__ = _read_usage.__qualname__ = "llm_usage"
+        return _read_usage

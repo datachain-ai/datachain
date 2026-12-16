@@ -126,26 +126,30 @@ output-affecting params in the dict form or in per-call keyword arguments.
 
 ## Token usage
 
-Pass `include_usage=True` to capture token counts for a call. The function then
-returns a tuple `(value, dc.llm.Usage)`, so you name both columns with the
-multi-output form (use `Scene | None` or `output=["res", "tok"]` when inputs
-can be `None` or `on_error="null"` is set):
+Add `usage=llm.usage()` in the same `.map()` to capture token counts, model, and
+cost alongside any `dc.llm.*` or `dc.evals.judge()` call—without changing the
+value column's type or leaving keyword `.map()` syntax:
 
 ```python
-.map(
-    llm.complete("file", schema=Scene, include_usage=True),
-    output={"res": Scene | None, "tok": dc.llm.Usage},
+from datachain import evals, llm
+
+chain = chain.map(
+    scene=llm.complete("file", schema=Scene),
+    grade=evals.judge("scene", "Is the scene valid?"),
+    cost=llm.usage(),  # sum of all LLM calls in this .map()
+    grade_usage=llm.usage("grade"),  # or a single call's Usage (keeps .model)
 )
-# res: Scene | None   (or output=["res", "tok"]),  tok: Usage
 ```
 
-`Usage` records `input_tokens`, `output_tokens`, and `model` (the provider's
-reported model, showing when a `fallback` answered). Aggregate on it afterwards:
+`Usage` records `input_tokens`, `output_tokens`, `model` (the provider's
+reported model, showing when a `fallback` answered), `cache_read_tokens`,
+`reasoning_tokens`, and `cost_usd`. Aggregate on it afterwards:
 
 ```python
-chain.sum("tok.input_tokens")
+chain.sum("cost.input_tokens")
+chain.sum("cost.cost_usd")  # sums known costs (rows with cost_usd=None are skipped)
 # or per group:
-chain.group_by(in_tok=dc.func.sum("tok.input_tokens"), partition_by="group")
+chain.group_by(in_tok=dc.func.sum("cost.input_tokens"), partition_by="group")
 ```
 
 Notes:
@@ -153,6 +157,30 @@ Notes:
 - Embeddings report no output tokens, so `output_tokens` stays 0.
 - In `.flat_map()` / `.gen()` (1:N) a call's usage is attributed to one emitted row and zero on
   the rest, so summing it counts each call once (a naive `sum` is correct).
+- `cost_usd` is `None` when no call ran on the row, pricing is unavailable, or a
+  call failed without returning usage. `chain.sum("cost.cost_usd")` ignores `None`
+  rows; check `chain.filter(dc.C("cost.cost_usd") == None).count()` if you need a
+  strict total.
+- `include_usage=True` on `llm.*` is deprecated; use `llm.usage()` instead. For
+  1:N list schemas with usage, materialize the list and usage first with `.map()`,
+  sum `usage` at call grain, then fan out items with `.gen()`:
+
+```python
+from collections.abc import Iterator
+
+
+def explode(items: list[Chunk] | None) -> Iterator[Chunk]:
+    yield from items or ()
+
+
+mapped = chain.map(
+    items=llm.complete("file", schema=list[Chunk], prompt="split"),
+    usage=llm.usage(),
+).save("chunks_raw")
+total_in = mapped.sum("usage.input_tokens")
+chunks = mapped.gen(chunk=explode)
+```
+
 - Transient provider errors are retried by LiteLLM (with backoff); structured
   output relies on the provider's response_format and is not re-asked on a bad
   parse (that raises a clear error).
@@ -198,5 +226,7 @@ hard boolean so re-thresholding stays free:
 ::: datachain.llm.score
 
 ::: datachain.llm.embed
+
+::: datachain.llm.usage
 
 ::: datachain.llm.Usage

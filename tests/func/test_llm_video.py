@@ -265,13 +265,13 @@ def test_chain_on_error_null_keeps_rows_with_missing_video(
     fake_llm.text_response = "a robot arm"
     missing = _missing_fragment(tmp_path, test_session)
     ok = VideoFragment(video=clip, start=0.0, end=1.0)
-    spec = llm.complete(
-        "clip", "describe", frames=2, include_usage=True, on_error="null"
-    )
     chain = (
         dc.read_values(idx=[0, 1], clip=[missing, ok], session=test_session)
         .settings(llm="m")
-        .map(spec, output={"desc": str | None, "tok": Usage})
+        .map(
+            desc=llm.complete("clip", "describe", frames=2, on_error="null"),
+            tok=llm.usage(),
+        )
         .order_by("idx")
     )
     rows = chain.to_list("desc", "tok")
