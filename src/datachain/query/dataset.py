@@ -22,8 +22,16 @@ from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK, TqdmCallback
 from sqlalchemy import Column
 from sqlalchemy.sql import func as f
-from sqlalchemy.sql.elements import ColumnClause, ColumnElement, Label, TextClause
+from sqlalchemy.sql.elements import (
+    ClauseElement,
+    ColumnClause,
+    ColumnElement,
+    Label,
+    Over,
+    TextClause,
+)
 from sqlalchemy.sql.expression import label
+from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
@@ -239,7 +247,7 @@ class QueryState:
     query during ``DatasetQuery.apply_steps``.
 
     A subsequent clause inspects these flags to decide whether the prior
-    output must be wrapped in a subquery (a *state boundary*) before the
+    output must be wrapped in a CTE (a *state boundary*) before the
     new clause is applied — otherwise constructs like ``WHERE`` after
     ``GROUP BY`` or ``ORDER BY`` after ``LIMIT`` would affect the
     underlying rows instead of the materialized state output.
@@ -254,7 +262,8 @@ class QueryState:
         self.limited = False
         self.offset_applied = False
         self.distinct = False
-        self.mutated: tuple[Label, ...] = ()
+        self.passthrough: set[str] | None = None
+        self.reads: set[str] = set()
 
     @property
     def has_finalizing_clause(self) -> bool:
@@ -262,11 +271,11 @@ class QueryState:
         return self.grouped or self.limited or self.offset_applied or self.distinct
 
     def emit_boundary(self, query_generator: "QueryGenerator") -> "QueryGenerator":
-        """Materialize the in-flight query as a subquery and reset flags.
+        """Materialize the in-flight query as a CTE and reset flags.
 
         After this call, the returned generator represents a fresh state:
         any prior ``LIMIT``/``OFFSET``/``GROUP BY``/``DISTINCT`` is folded
-        into the inner subquery, so the caller can apply its clause to the
+        into the CTE, so the caller can apply its clause to the
         outer level without affecting underlying rows.
         """
         query: GenerativeSelect = query_generator.select()
@@ -2138,8 +2147,8 @@ class SQLClause(Step, ABC):
         return False
 
     def update_query_state(self, state: "QueryState") -> None:
-        # SELECT / MUTATE / SELECT_EXCEPT / COUNT etc. all wrap the prior
-        # result in a fresh subquery, so any prior state flags no longer apply.
+        # SELECT / SELECT_EXCEPT / COUNT etc. all wrap the prior result in a
+        # fresh subquery, so any prior state flags no longer apply.
         state.reset()
 
 
@@ -2221,17 +2230,26 @@ class SQLMutate(SQLClause):
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
+    def shareable_reads(self) -> set[str] | None:
+        """The columns the step reads, or None if it needs a SELECT of its own."""
+        return self.used_columns() if all(map(_can_share_select, self.args)) else None
+
     def requires_boundary(self, state: "QueryState") -> bool:
-        reads = self.used_columns()
-        earlier_reads = _expr_columns(state.mutated)
-        if not state.mutated or reads is None or earlier_reads is None:
+        reads = self.shareable_reads()
+        if reads is None or state.passthrough is None:
             return True
         writes = {c.name for c in self.args}
-        earlier_writes = {c.name for c in state.mutated}
-        return bool(reads & earlier_writes or writes & earlier_reads)
+        return bool(reads - state.passthrough or writes & state.reads)
 
     def update_query_state(self, state: "QueryState") -> None:
-        state.mutated += self.args
+        reads = self.shareable_reads()
+        if reads is None:
+            return
+        columns = set(map(str, self.new_schema.db_signals()))
+        if state.passthrough is not None:
+            columns &= state.passthrough
+        state.passthrough = columns - {c.name for c in self.args}
+        state.reads |= reads
 
     def apply_sql_clause(self, query: Select) -> Select:
         columns = query.selected_columns
@@ -2921,6 +2939,21 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
     return names
 
 
+def _can_share_select(expr: ClauseElement, windowed: bool = False) -> bool:
+    """False for aggregates, rand() and unknown functions: their result can depend
+    on what else is in the SELECT."""
+    if isinstance(expr, FunctionElement) and not windowed:
+        package, _, module = type(expr).__module__.rpartition(".")
+        if expr.name not in ("coalesce", "divide") and (
+            package != "datachain.sql.functions" or module in ("aggregate", "random")
+        ):
+            return False
+    return all(
+        _can_share_select(child, isinstance(expr, Over) and child is expr.element)
+        for child in expr.get_children()
+    )
+
+
 def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     """The DB columns the steps read up to the first one that drops columns,
     such as a `select`, or None to keep all."""
@@ -3258,8 +3291,8 @@ class DatasetQuery:
             # in-flight selectable, or manage flags themselves, opt out.
             if step.resets_query_state_after_apply:
                 state.reset()
-            # A later WHERE must run after the new columns and window functions.
-            if state.mutated and not (
+            # Later clauses, joins and paging must see the computed columns.
+            if isinstance(step, SQLMutate) and not (
                 later_steps and isinstance(later_steps[0], SQLMutate)
             ):
                 generator = state.emit_boundary(result.query_generator)

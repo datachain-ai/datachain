@@ -11,6 +11,7 @@ from datachain.lib.data_model import DataModel
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.query.dataset import DatasetQuery
+from tests.utils import skip_if_not_sqlite
 
 
 def _create_test_files(names_and_sizes):
@@ -297,14 +298,28 @@ def test_mutate_reject_new_nested_columns(test_session):
         ).save("test_reject_nested")
 
 
-def test_mutate_forty_times_on_wide_model_fits_in_one_query(test_session):
+def _sql(chain):
+    return str(chain._query.apply_steps().select())
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [
+        lambda name: Column(name) + 1,
+        lambda name: func.sum(name).over(func.window(order_by="wide.f0")) + 1,
+    ],
+    ids=["column", "window"],
+)
+def test_mutate_forty_times_on_wide_model_keeps_sql_small(test_session, compute):
     fields: dict[str, Any] = {f"f{i}": (int, i) for i in range(200)}
     wide = create_model("Wide", __base__=DataModel, **fields)
     chain = dc.read_values(wide=[wide()], session=test_session)
+    single = chain.mutate(m0=compute("wide.f0"))
 
     for i in range(40):
-        chain = chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1})
+        chain = chain.mutate(**{f"m{i}": compute(f"wide.f{i}")})
 
+    assert len(_sql(chain)) < 2 * len(_sql(single))
     assert chain.to_list("m0", "m39") == [(1, 40)]
 
 
@@ -318,21 +333,79 @@ def test_mutate_same_column_eighty_times_applies_each_step(test_session):
 
 
 def test_filter_then_mutate_ten_times_applies_each_step(test_session):
-    chain = dc.read_values(x=[-1, 0, 5], session=test_session)
+    chain = dc.read_values(x=[-1, 0, 5], session=test_session).persist()
 
     for i in range(10):
         chain = chain.filter(Column("x") >= i).mutate(x=Column("x") + 1)
 
+    assert "FROM (SELECT" not in _sql(chain)
     assert chain.order_by("x").to_values("x") == [10, 15]
 
 
-@pytest.mark.parametrize("x", [Column("x"), sa.column("x")], ids=["dc", "sqlalchemy"])
-def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, x):
-    chain = dc.read_values(x=[10], session=test_session)
+@pytest.mark.parametrize(
+    "combine, expected",
+    [
+        (lambda left, right: left.union(right), [1, 2, 3, 3, 4]),
+        (lambda left, right: left.merge(right, on="x", inner=True), [3]),
+        (lambda left, right: left.subtract(right, on="x"), [1, 2]),
+    ],
+    ids=["union", "merge", "subtract"],
+)
+def test_combine_after_limit_and_filter_chains_sees_both_sides(
+    test_session, combine, expected
+):
+    left = dc.read_values(x=[1, 2, 3], session=test_session)
+    right = dc.read_values(x=[3, 4], session=test_session)
 
-    chain = chain.mutate(y=x + 1).mutate(x=99)
+    for _ in range(5):
+        left = left.limit(10).filter(Column("x") > 0)
+        right = right.limit(10).filter(Column("x") > 0)
 
-    assert chain.to_list("x", "y") == [(99, 11)]
+    assert combine(left, right).order_by("x").to_values("x") == expected
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        Column("x") + 1,
+        sa.column("x") + 1,
+        func.sum("y").over(func.window(partition_by="x")),
+    ],
+    ids=["dc", "sqlalchemy", "window"],
+)
+def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, read):
+    chain = dc.read_values(x=[10, 20], y=[11, 21], session=test_session)
+
+    chain = chain.mutate(z=read).mutate(x=99)
+
+    assert chain.order_by("z").to_list("x", "z") == [(99, 11), (99, 21)]
+
+
+def test_aggregate_after_aggregate_mutate_sees_one_row(test_session):
+    left = dc.read_values(x=[1, 2], session=test_session)
+    right = dc.read_values(x=[3], session=test_session)
+
+    chain = left.union(right).mutate(x=func.count()).mutate(x=func.count())
+
+    assert chain.to_values("x") == [1]
+
+
+@skip_if_not_sqlite  # ClickHouse rejects aggregates next to other columns
+def test_aggregate_after_window_mutate_keeps_window_result(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session)
+
+    chain = chain.mutate(n=func.count().over(func.window())).mutate(mean=func.avg("x"))
+
+    assert chain.to_list("n", "mean") == [(3, 2.0)]
+
+
+def test_rand_in_two_mutates_gives_different_values(test_session):
+    chain = dc.read_values(x=[1], session=test_session)
+
+    chain = chain.mutate(a=func.rand()).mutate(b=func.rand())
+
+    ((a, b),) = chain.to_list("a", "b")
+    assert a != b
 
 
 def test_filter_after_mutate_overwrite_compares_new_value(test_session):
