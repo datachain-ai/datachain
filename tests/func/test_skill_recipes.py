@@ -16,12 +16,13 @@ from PIL import Image
 import datachain as dc
 from datachain.cli.commands.skill import _skills_src
 from datachain.client.fsspec import Client
+from datachain.llm import engine as llm_engine
 from tests.func.test_read_lerobot import VIDEO_PATH, WRIST, _make_dataset
+from tests.llm_fakes import FakeLiteLLM
 
 
-@pytest.mark.parametrize("document", ["datachain/SKILL.md", "core/SDK.md"])
 def test_skill_inference_function_loads_once_and_saves_each_image(
-    test_session, tmp_path, monkeypatch, document
+    test_session, tmp_path, monkeypatch
 ):
     torch = pytest.importorskip("torch")
     calls = {"setup": 0, "batches": []}
@@ -47,7 +48,7 @@ def test_skill_inference_function_loads_once_and_saves_each_image(
     monkeypatch.setitem(sys.modules, "open_clip", open_clip)
     recipe = ModuleType("datachain_test_inference_recipe")
     monkeypatch.setitem(sys.modules, recipe.__name__, recipe)
-    skill = (_skills_src() / document).read_text(encoding="utf-8")
+    skill = (_skills_src() / "core/SDK.md").read_text(encoding="utf-8")
     (block,) = [
         block
         for block in re.findall(r"```python\n(.*?)```", skill, re.DOTALL)
@@ -69,39 +70,48 @@ def test_skill_inference_function_loads_once_and_saves_each_image(
 
     previous_threads = torch.get_num_threads()
     try:
-        chain = dc.read_storage(
-            tmp_path.as_uri(), type="image", session=test_session
-        ).setup(encoder=recipe.load_encoder)
-        if document == "core/SDK.md":
-            result = chain.map(emb=recipe.encode)
-            expected_batches = [1, 1, 1]
-            embedding = "emb"
-        else:
-            result = chain.batch_map(img=recipe.embed_images, batch=2)
-            expected_batches = [2, 1]
-            embedding = "img.embedding"
-        result = result.save("recipe_embeddings").order_by("file.path")
-        rows = result.to_list(embedding)
-        if document == "datachain/SKILL.md":
-            assert result.to_list("img.width", "img.height") == [(2, 3), (3, 4), (4, 5)]
+        result = (
+            dc.read_storage(tmp_path.as_uri(), type="image", session=test_session)
+            .setup(encoder=recipe.load_encoder)
+            .batch_map(img=recipe.embed_images, batch=2)
+            .save("recipe_embeddings")
+            .order_by("file.path")
+        )
+        rows = result.to_list("img.embedding")
+        assert result.to_list("img.width", "img.height") == [(2, 3), (3, 4), (4, 5)]
     finally:
         torch.set_num_threads(previous_threads)
-    assert calls == {"setup": 1, "batches": expected_batches}
+    assert calls == {"setup": 1, "batches": [2, 1]}
     assert rows == [([1.0, 0.0, 0.0],), ([0.0, 1.0, 0.0],), ([0.0, 0.0, 1.0],)]
 
 
-def _skill() -> str:
-    return (_skills_src() / "datachain" / "SKILL.md").read_text(encoding="utf-8")
+def _doc(rel: str) -> str:
+    return (_skills_src() / rel).read_text(encoding="utf-8")
 
 
-def _recipes(heading: str, uri: str, src) -> list[str]:
-    section = _skill().split(f"## {heading}", 1)[1].split("\n### ", 1)[0]
+def _recipes(
+    heading: str, uri: str | None = None, src=None, doc: str = "core/SDK.md"
+) -> list[str]:
+    section = _doc(doc).split(f"## {heading}", 1)[1].split("\n## ", 1)[0]
+    section = section.split("\n### ", 1)[0]
     blocks = re.findall(r"```python\n(.*?)```", section, re.DOTALL)
-    return [block.replace(uri.rstrip("/"), src.as_uri()) for block in blocks]
+    if uri is not None and src is not None:
+        return [block.replace(uri.rstrip("/"), src.as_uri()) for block in blocks]
+    return blocks
 
 
-def _recipe(heading: str, uri: str, src) -> str:
-    (block,) = _recipes(heading, uri, src)
+def _recipe(
+    heading: str,
+    uri: str | None = None,
+    src=None,
+    *,
+    doc: str = "core/SDK.md",
+    contains: str | None = None,
+) -> str:
+    blocks = _recipes(heading, uri, src, doc=doc)
+    if contains is not None:
+        blocks = [b for b in blocks if contains in b]
+    (block,) = blocks
     return block
 
 
@@ -186,8 +196,18 @@ def test_skill_reuse_recipe_queries_the_dataset_the_media_recipe_saved(
     videos.mkdir()
     _write_video(videos / "short.mp4", 5)
     _write_video(videos / "long.mp4", 62)
-    (reuse,) = _recipes("Reuse saved results", "s3://bucket/videos/", videos)
-    media, _ = _recipes("Per-file media metadata", "s3://bucket/videos/", videos)
+    reuse = _recipe(
+        "Reuse saved results",
+        "s3://bucket/videos/",
+        videos,
+        doc="datachain/SKILL.md",
+    )
+    media = _recipe(
+        "Per-file media metadata",
+        "s3://bucket/videos/",
+        videos,
+        contains="def info(",
+    )
 
     exec(media, {})  # noqa: S102
     exec(reuse, {})  # noqa: S102
@@ -199,7 +219,12 @@ def test_skill_reuse_recipe_queries_the_dataset_the_media_recipe_saved(
 def test_skill_header_read_recipe_reads_parquet_footer_in_exact_ranges(
     test_session, tmp_path, mocker
 ):
-    _, block = _recipes("Per-file media metadata", "s3://bucket/videos/", tmp_path)
+    block = _recipe(
+        "Per-file media metadata",
+        "s3://bucket/videos/",
+        tmp_path,
+        contains="def parquet_rows(",
+    )
     recipe: dict = {}
     exec(block, recipe)  # noqa: S102
     pq.write_table(pa.table({"a": [1, 2, 3]}), tmp_path / "t.parquet")
@@ -214,7 +239,7 @@ def test_skill_header_read_recipe_reads_parquet_footer_in_exact_ranges(
     assert download.call_count == 0
 
 
-def _write_mcap(path, seconds_by_topic, **writer_options):
+def _write_mcap(path, seconds_by_topic, metadata=(), **writer_options):
     with open(path, "wb") as f:
         writer = McapWriter(f, **writer_options)
         writer.start()
@@ -223,6 +248,8 @@ def _write_mcap(path, seconds_by_topic, **writer_options):
             for second in seconds:
                 stamp = second * 1_000_000_000
                 writer.add_message(channel, stamp, b"{}", stamp)
+        for name, data in metadata:
+            writer.add_metadata(name=name, data=data)
         writer.finish()
 
 
@@ -237,7 +264,14 @@ def test_skill_mcap_recipe_saves_logs_with_the_topic_and_their_time_windows(
     _write_mcap(logs / "unchunked.mcap", joints, use_chunking=False)
     _write_mcap(logs / "unindexed.mcap", joints, index_types=IndexType.NONE)
 
-    exec(_recipe("MCAP robot logs", "s3://bucket/logs/", logs), {})  # noqa: S102
+    mcap_recipe = _recipe(
+        "MCAP robot logs",
+        "s3://bucket/logs/",
+        logs,
+        doc="datachain/references/robotics.md",
+        contains="def message_count(",
+    )
+    exec(mcap_recipe, {})  # noqa: S102
 
     saved = dc.read_dataset("joint_logs", session=test_session_tmpfile)
     assert saved.order_by("mcap.path").to_list(
@@ -267,7 +301,13 @@ def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skippe
     _make_dataset(root)
     recipe: dict = {}
 
-    exec(_recipe("LeRobot datasets", "s3://bucket/dataset", root), recipe)  # noqa: S102
+    lerobot_recipe = _recipe(
+        "LeRobot datasets",
+        "s3://bucket/dataset",
+        root,
+        doc="datachain/references/robotics.md",
+    )
+    exec(lerobot_recipe, recipe)  # noqa: S102
 
     assert not recipe["root"].endswith("/")
     scored = dc.read_dataset("episode_scores", session=test_session_tmpfile)
@@ -277,7 +317,10 @@ def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skippe
     )
 
     (root / VIDEO_PATH.format(video_key=WRIST, chunk_index=0, file_index=1)).unlink()
-    (call,) = re.findall(r"`(dc\.read_parquet\(\S+meta/episodes/\S+\))`", _skill())
+    (call,) = re.findall(
+        r"`(dc\.read_parquet\(\S+meta/episodes/\S+\))`",
+        _doc("datachain/references/robotics.md"),
+    )
     episodes = eval(call, recipe)  # noqa: S307
 
     assert dc.read_lerobot(recipe["root"], update=True, missing="skip").count() == 2
@@ -287,3 +330,144 @@ def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skippe
     assert episodes.order_by("episode_index").to_list(
         "episode_index", "stats_action_mean"
     ) == [(0, [1.0, 2.0]), (1, [3.0, 4.0]), (2, [5.0, 6.0])]
+
+
+def test_skill_mcap_slice_episodes_recipe(test_session_tmpfile, tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    _write_mcap(
+        logs / "ep.mcap",
+        {"/joint_states": range(25)},
+        metadata=[
+            (
+                "episode",
+                {
+                    "start_ns": str(0),
+                    "end_ns": str(15 * 1_000_000_000),
+                },
+            ),
+            (
+                "episode",
+                {
+                    "start_ns": str(20 * 1_000_000_000),
+                    "end_ns": str(25 * 1_000_000_000),
+                },
+            ),
+        ],
+    )
+
+    recipe = _recipe(
+        "MCAP robot logs",
+        "s3://bucket/logs/",
+        logs,
+        doc="datachain/references/robotics.md",
+        contains="def slice_episodes(",
+    )
+    exec(recipe, {})  # noqa: S102
+
+    saved = dc.read_dataset("mcap_episode_windows", session=test_session_tmpfile)
+    assert "summary" not in saved.signals_schema.values
+    assert saved.order_by("mcap.start").to_list("mcap.start", "mcap.end") == [
+        (0, 10_000_000_000),
+        (10_000_000_000, 15_000_000_000),
+        (20_000_000_000, 25_000_000_000),
+    ]
+
+
+def test_skill_search_embeddings_recipe(test_session):
+    from pydantic import BaseModel
+
+    class ImgEmb(BaseModel):
+        embedding: list[float]
+
+    dc.read_values(
+        img=[
+            ImgEmb(embedding=[1.0, 0.0]),
+            ImgEmb(embedding=[0.0, 1.0]),
+            ImgEmb(embedding=[]),
+        ],
+        session=test_session,
+    ).save("image_embeddings")
+
+    recipe = _recipe("Search saved embeddings")
+    ns: dict = {}
+    exec(recipe, ns)  # noqa: S102
+
+    assert ns["top"].count() == 2
+    assert len(ns["q"]) == 2
+
+
+def test_skill_reshape_sample_backfill_recipe(test_session):
+    recipe = _recipe("Reshape, sample, and backfill")
+    ns: dict = {}
+    exec(recipe, ns)  # noqa: S102
+
+    assert ns["flat"].count() == 5
+    assert ns["runs"].to_list("run_id", "n") == [("r1", 2)]
+    assert ns["split"].count() >= 1
+    assert ns["filled"].order_by("run_id", "ts").to_list("run_id", "ts", "score") == [
+        ("r1", 0.0, 1.0),
+        ("r1", 1.0, 0.0),
+        ("r1", 2.0, 0.0),
+        ("r2", 0.0, 0.9),
+    ]
+
+
+def test_skill_evals_screening_recipe_skips_flagged_rows_and_retries_errors(
+    test_session, monkeypatch
+):
+    class ScreeningFakeLLM(FakeLiteLLM):
+        def completion(self, **kwargs):
+            text = str(kwargs.get("messages", ""))
+            assert "ghp_1234567890abcdef1234567890abcdef1234" not in text
+            if "TRIGGER_ERROR" in text and kwargs.get("model") == "openai/gpt-4o-mini":
+                self.calls.append(kwargs)
+                raise RuntimeError("transient error")
+            return super().completion(**kwargs)
+
+    fake = ScreeningFakeLLM()
+    monkeypatch.setattr(llm_engine, "_litellm", lambda: fake)
+
+    dc.read_values(
+        task_id=["t1", "t2", "t3", "t1", "t2", "t3"],
+        arm=["v1", "v1", "v1", "v2", "v2", "v2"],
+        transcript=[
+            "secret ghp_1234567890abcdef1234567890abcdef1234",
+            "TRIGGER_ERROR needs fallback",
+            "clean v1 transcript",
+            "clean v2 t1 transcript",
+            "clean v2 t2 transcript",
+            "clean v2 t3 transcript",
+        ],
+        task=["do 1", "do 2", "do 3", "do 1", "do 2", "do 3"],
+        human_label=[True, True, True, True, True, True],
+        split=["dev", "dev", "dev", "dev", "dev", "dev"],
+        session=test_session,
+    ).save("agent_runs")
+
+    recipe = _recipe(
+        "Judging, Backfill, Comparison & Calibration (`dc.evals`)",
+        doc="datachain/references/evals.md",
+        contains='dc.read_dataset("agent_runs")',
+    ).replace(", parallel=4", "")
+
+    ns: dict = {}
+    exec(recipe, ns)  # noqa: S102
+
+    saved = dc.read_dataset("agent_judged", session=test_session)
+    assert saved.count() == 6
+    rows = saved.order_by("arm", "task_id").to_list(
+        "arm", "task_id", "leak.status", "grade.status"
+    )
+    assert rows == [
+        ("v1", "t1", "fail", None),
+        ("v1", "t2", "pass", "ok"),
+        ("v1", "t3", "pass", "ok"),
+        ("v2", "t1", "pass", "ok"),
+        ("v2", "t2", "pass", "ok"),
+        ("v2", "t3", "pass", "ok"),
+    ]
+    assert any(c.get("model") == "anthropic/claude-haiku-4-5" for c in fake.calls)
+    assert ns["grade_summary"].count() == 2
+    assert ns["leak_summary"].count() == 2
+    assert ns["calibration"].count() == 1
