@@ -1,28 +1,29 @@
 """Tests for the `datachain skill` CLI command."""
 
+import re
 import shutil
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import yaml
 
 from datachain.cli.commands import skill
 from datachain.cli.commands.skill import (
     _INSTALL_MARKER,
+    LEGACY_COMPANION_PATHS,
+    LEGACY_SKILL_ROOTS,
     RETIRED_SKILLS,
     SKILLS,
     TARGET_LAYOUT,
     _read_install_marker,
-    _resolve_placeholders,
     _skills_src,
-    _transform_copilot_instructions,
-    _transform_cursor_mdc,
     install_skills,
     list_skills,
     uninstall_skills,
 )
 from datachain.cli.parser import get_parser
+
+ALL_TARGETS = ("agents", "claude", "codex", "cursor", "copilot", "pi")
 
 
 def _make_fake_skills_src(tmp_path: Path) -> Path:
@@ -31,9 +32,10 @@ def _make_fake_skills_src(tmp_path: Path) -> Path:
     skill_source.mkdir(parents=True)
     (skill_source / "SKILL.md").write_text(
         "---\nname: datachain\ndescription: Test skill datachain\n"
-        "---\n# datachain\nRead `{skill_dir}/SDK.md`.\n"
+        "---\n# datachain\nRead [SDK.md](SDK.md).\n",
+        encoding="utf-8",
     )
-    (skill_source / "SDK.md").write_text("# DataChain SDK Rules\n")
+    (skill_source / "SDK.md").write_text("# DataChain SDK Rules\n", encoding="utf-8")
     return skills_src
 
 
@@ -82,7 +84,7 @@ def test_skill_install_multiple_skills():
     assert args.skills == "graph,core"
 
 
-@pytest.mark.parametrize("target", ["claude", "cursor", "codex", "pi", "copilot"])
+@pytest.mark.parametrize("target", ALL_TARGETS)
 def test_skill_install_targets(target):
     args = get_parser().parse_args(["skill", "install", "--target", target])
     assert args.target == target
@@ -129,7 +131,7 @@ def test_list_skills_output(capsys):
     assert "datachain" in out
     assert "core" not in out
     assert "knowledge" not in out
-    for target in ("claude", "cursor", "codex", "pi", "copilot"):
+    for target in ALL_TARGETS:
         assert target in out
 
 
@@ -144,63 +146,6 @@ def test_install_missing_source_returns_nonzero(tmp_path, project_home, monkeypa
 
     assert install_skills(skills=None, target="claude", local=False) == 1
     assert not (fake_home / ".claude" / "skills" / "core").exists()
-
-
-@pytest.mark.parametrize(
-    "source,expected_desc,expected_body,forbidden",
-    [
-        (
-            "# No frontmatter here\nRead `{skill_dir}/SDK.md`.\n",
-            "",
-            ["# No frontmatter here", "{skill_dir}/SDK.md"],
-            [],
-        ),
-        (
-            "---\nname: test-skill\n---\n\n# Body\nSee `{skill_dir}/SDK.md`.\n",
-            "",
-            ["# Body", "{skill_dir}/SDK.md"],
-            ["name: test-skill"],
-        ),
-        (
-            (
-                "---\nname: datachain\ndescription: 'DataChain: query & evals'\n"
-                "---\n# Body\n"
-            ),
-            "DataChain: query & evals",
-            ["# Body"],
-            ["name: datachain"],
-        ),
-    ],
-)
-def test_transform_cursor_mdc(source, expected_desc, expected_body, forbidden):
-    result = _transform_cursor_mdc(source)
-    raw_header = result.split("---", 2)[1]
-    assert "globs:" not in raw_header
-    assert yaml.safe_load(raw_header) == {
-        "description": expected_desc,
-        "alwaysApply": False,
-    }
-    for snippet in expected_body:
-        assert snippet in result
-    for snippet in forbidden:
-        assert snippet not in result
-
-
-def test_transform_copilot_instructions_inlines_skill_body():
-    """Copilot companion strips original frontmatter and inlines SKILL.md body."""
-    result = _transform_copilot_instructions(
-        "---\n"
-        "name: datachain-core\n"
-        "description: SDK skill\n"
-        "triggers: ['py']\n"
-        "---\n\n"
-        "# Body\nRead `{skill_dir}/SDK.md`.\n"
-    )
-    assert result.startswith("---\napplyTo: '**/*.py'\n---\n")
-    assert "# Body" in result
-    assert "{skill_dir}/SDK.md" in result
-    assert "name: datachain-core" not in result
-    assert "triggers:" not in result
 
 
 def test_skills_src_resolves_real_package():
@@ -218,7 +163,7 @@ def test_skills_src_resolves_real_package():
 
 def _seed_someone_elses_jobs_skill(fake_home: Path, target: str = "cursor") -> Path:
     """A `jobs` skill datachain did not install. `skills/` is a shared namespace."""
-    skill_dir = fake_home / TARGET_LAYOUT[target][False][0] / "jobs"
+    skill_dir = fake_home / TARGET_LAYOUT[target][False] / "jobs"
     (skill_dir / "scripts").mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text("---\nname: my-own-jobs\n---\n# mine\n")
     (skill_dir / "scripts" / "run.py").write_text("print('mine')\n")
@@ -238,7 +183,7 @@ def test_install_leaves_a_jobs_skill_we_did_not_install(skill_env):
 def test_install_leaves_a_jobs_skill_that_only_writes_about_ours(skill_env):
     """Ownership is the frontmatter, not any `name:` in the document body."""
     _, fake_home, _ = skill_env
-    skill_dir = fake_home / TARGET_LAYOUT["cursor"][False][0] / "jobs"
+    skill_dir = fake_home / TARGET_LAYOUT["cursor"][False] / "jobs"
     (skill_dir / "scripts").mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
         "---\nname: my-own-jobs\n---\n"
@@ -294,85 +239,41 @@ def test_uninstall_error_names_the_retired_skill(project_home):
         uninstall_skills(skills="nope", target="cursor", local=False)
 
 
-def _assert_companion_content(
-    companion: Path,
-    target: str,
-    local: bool,
-    project: Path,
-    skill_header: dict,
-    expected_dir: str,
-) -> None:
-    companion_text = companion.read_text(encoding="utf-8")
-    assert "{skill_dir}" not in companion_text
-    raw_header = companion_text.split("---", 2)[1]
-    header = yaml.safe_load(raw_header)
-    reference = f"{expected_dir}/SDK.md"
-    if target in ("cursor", "copilot"):
-        expected_header = (
-            {"description": skill_header["description"], "alwaysApply": False}
-            if target == "cursor"
-            else {"applyTo": "**/*.py"}
-        )
-        if target == "cursor":
-            assert "globs:" not in raw_header
-        assert header == expected_header
-        assert "name: datachain" not in companion_text
-        assert "# DataChain\n" in companion_text
-        assert reference in companion_text
-        assert f"{expected_dir}/references/evals.md" in companion_text
-    else:
-        assert header == skill_header
-        assert reference in companion_text
-    if local:
-        assert project.as_posix() not in companion_text
-    assert "# DataChain SDK Reference" not in companion_text
-
-
 @pytest.mark.parametrize(
-    "target,local,skills_path,companion_path",
+    "target,local,skills_path",
     [
-        ("claude", False, ".claude/skills", None),
-        ("claude", True, ".claude/skills", ".claude/commands/datachain-datachain.md"),
-        ("cursor", False, ".cursor/skills", ".cursor/rules/datachain-datachain.mdc"),
-        ("cursor", True, ".cursor/skills", ".cursor/rules/datachain-datachain.mdc"),
-        ("codex", False, ".codex/skills", None),
-        ("codex", True, ".codex/skills", None),
-        ("pi", False, ".pi/agent/skills", ".pi/agent/prompts/datachain-datachain.md"),
-        ("pi", True, ".pi/skills", ".pi/prompts/datachain-datachain.md"),
-        (
-            "copilot",
-            False,
-            ".copilot/skills",
-            ".copilot/instructions/datachain-datachain.instructions.md",
-        ),
-        (
-            "copilot",
-            True,
-            ".datachain/skills",
-            ".github/instructions/datachain-datachain.instructions.md",
-        ),
+        ("agents", False, ".agents/skills"),
+        ("agents", True, ".agents/skills"),
+        ("claude", False, ".claude/skills"),
+        ("claude", True, ".claude/skills"),
+        ("codex", False, ".agents/skills"),
+        ("codex", True, ".agents/skills"),
+        ("cursor", False, ".cursor/skills"),
+        ("cursor", True, ".cursor/skills"),
+        ("copilot", False, ".copilot/skills"),
+        ("copilot", True, ".github/skills"),
+        ("pi", False, ".pi/agent/skills"),
+        ("pi", True, ".pi/skills"),
     ],
 )
 def test_default_package_round_trip_and_reference_reachability(
-    tmp_path, project_home, target, local, skills_path, companion_path
+    tmp_path, project_home, target, local, skills_path
 ):
     project, fake_home = project_home
     base = project if local else fake_home
     skills_dir = base / skills_path
     dest = skills_dir / "datachain"
+    src = _skills_src() / "datachain"
     expected = {
         (dest / name).relative_to(tmp_path).as_posix()
         for name in ("SKILL.md", "SDK.md", ".datachain-installed")
     }
-    references_src = _skills_src() / "datachain" / "references"
-    if references_src.is_dir():
-        expected.update(
-            (dest / "references" / path.name).relative_to(tmp_path).as_posix()
-            for path in references_src.glob("*.md")
-            if path.is_file()
-        )
-    if companion_path:
-        expected.add((base / companion_path).relative_to(tmp_path).as_posix())
+    references_src = src / "references"
+    ref_files = [p for p in sorted(references_src.glob("*.md")) if p.is_file()]
+    expected.update(
+        (dest / "references" / path.name).relative_to(tmp_path).as_posix()
+        for path in ref_files
+    )
 
     def installed():
         return {
@@ -382,61 +283,56 @@ def test_default_package_round_trip_and_reference_reachability(
         }
 
     assert install_skills(skills=None, target=target, local=local) == 0
+    # No companion rule/command/prompt files are generated.
     assert installed() == expected
     assert {p.name for p in skills_dir.iterdir()} == {"datachain"}
-    expected_dir = (dest.relative_to(project) if local else dest).as_posix()
 
-    sdk_content = (dest / "SDK.md").read_text(encoding="utf-8")
-    assert sdk_content.startswith("# DataChain SDK Reference\n")
-    assert f"{expected_dir}/references/evals.md" in sdk_content
-    assert f"{expected_dir}/references/robotics.md" in sdk_content
-    assert "{skill_dir}" not in sdk_content
+    # Installed docs are byte-identical to source and have valid relative links.
+    installed_docs = [
+        (src / "SKILL.md", dest / "SKILL.md"),
+        (src / "SDK.md", dest / "SDK.md"),
+        *((p, dest / "references" / p.name) for p in ref_files),
+    ]
+    resolved_dest = dest.resolve()
+    for src_file, dst_file in installed_docs:
+        assert dst_file.read_bytes() == src_file.read_bytes()
+        text = dst_file.read_text(encoding="utf-8")
+        assert "{skill_dir}" not in text
+        prose = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+        for raw_target in re.findall(r"\[[^\]]+\]\(([^)\s]+)\)", prose):
+            if raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            target_path = (dst_file.parent / raw_target.split("#", 1)[0]).resolve()
+            assert target_path.is_file()
+            target_path.relative_to(resolved_dest)
+
     assert not (dest / "reference.md").exists()
-
-    content = (dest / "SKILL.md").read_text(encoding="utf-8")
-    assert "{skill_dir}" not in content
-    assert "name: datachain\n" in content
-    assert f"{expected_dir}/SDK.md" in content
-    assert f"{expected_dir}/references/evals.md" in content
-    assert f"{expected_dir}/references/robotics.md" in content
-    if local:
-        assert project.as_posix() not in content
-        assert project.as_posix() not in sdk_content
-    if companion_path:
-        skill_header = yaml.safe_load(content.split("---", 2)[1])
-        _assert_companion_content(
-            base / companion_path,
-            target,
-            local,
-            project,
-            skill_header,
-            expected_dir,
-        )
 
     assert uninstall_skills(skills=None, target=target, local=local) == 0
     assert installed() == set()
     assert not dest.exists()
-    if companion_path:
-        assert not (base / companion_path).exists()
 
 
-def _seed_legacy_skills(base, target, local, marked=False):
-    skills_path, commands_path, suffix = TARGET_LAYOUT[target][local]
+def _seed_legacy_skills(base: Path, target: str, local: bool, marked: bool = False):
+    legacy_root = LEGACY_SKILL_ROOTS.get((target, local))
+    skills_path = legacy_root or TARGET_LAYOUT[target][local]
     skills = base / skills_path
+    companion = LEGACY_COMPANION_PATHS.get((target, local))
     for name in RETIRED_SKILLS:
         dest = skills / name
-        dest.mkdir(parents=True)
+        dest.mkdir(parents=True, exist_ok=True)
         (dest / "SKILL.md").write_text(f"---\nname: datachain-{name}\n---\n")
         if marked:
             (dest / ".datachain-installed").write_text(name)
-        if commands_path:
+        if companion is not None:
+            commands_path, suffix = companion
             command = base / commands_path / f"datachain-{name}{suffix}"
             command.parent.mkdir(parents=True, exist_ok=True)
             command.write_text(f"# datachain-{name}\n")
     return skills
 
 
-@pytest.mark.parametrize("target", ["claude", "cursor", "codex", "pi", "copilot"])
+@pytest.mark.parametrize("target", ALL_TARGETS)
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("marked", [False, True])
 def test_upgrade_removes_legacy_skills_and_preserves_data(
@@ -444,7 +340,7 @@ def test_upgrade_removes_legacy_skills_and_preserves_data(
 ):
     project, fake_home = project_home
     base = project if local else fake_home
-    skills = _seed_legacy_skills(base, target, local, marked)
+    legacy_skills = _seed_legacy_skills(base, target, local, marked)
     untouched = [
         project / ".datachain" / "db",
         project / "dc-knowledge" / "index.md",
@@ -455,12 +351,14 @@ def test_upgrade_removes_legacy_skills_and_preserves_data(
         path.write_bytes(b"user data")
 
     assert install_skills(None, target, local) == 0
-    assert {p.name for p in skills.iterdir()} == {"datachain"}
-    _, commands_path, suffix = TARGET_LAYOUT[target][local]
-    if commands_path:
-        assert {p.name for p in (base / commands_path).iterdir()} == {
-            f"datachain-datachain{suffix}"
-        }
+    new_skills = base / TARGET_LAYOUT[target][local]
+    assert {p.name for p in new_skills.iterdir()} == {"datachain"}
+    if legacy_skills != new_skills:
+        assert not any(legacy_skills.iterdir())
+    companion = LEGACY_COMPANION_PATHS.get((target, local))
+    if companion is not None:
+        commands_path, _ = companion
+        assert not any((base / commands_path).iterdir())
     assert all(path.read_bytes() == b"user data" for path in untouched)
 
 
@@ -468,6 +366,10 @@ def test_upgrade_removes_legacy_skills_and_preserves_data(
 def test_failed_default_upgrade_keeps_legacy_skills(skill_env, failure):
     project, _, fake_skills_src = skill_env
     _seed_legacy_skills(project, "cursor", True, marked=True)
+    legacy_mdc = project / ".cursor" / "rules" / "datachain-datachain.mdc"
+    legacy_mdc.write_text(
+        "---\ndescription: Old DataChain\nalwaysApply: true\n---\n# DataChain\n"
+    )
     before = {
         path: path.read_bytes()
         for path in (project / ".cursor").rglob("*")
@@ -542,9 +444,7 @@ def test_default_upgrade_removes_previous_release_skills(
 
     assert install_skills(None, "cursor", True) == 0
     assert {p.name for p in skills.iterdir()} == {"datachain"}
-    assert {p.name for p in (project / ".cursor" / "rules").iterdir()} == {
-        "datachain-datachain.mdc"
-    }
+    assert not any((project / ".cursor" / "rules").iterdir())
 
 
 def test_uninstall_reports_only_requested_missing_skills(project_home, capsys):
@@ -615,32 +515,6 @@ def test_marker_only_install_can_be_retried_or_removed(skill_env, action):
         assert not dest.exists()
 
 
-@pytest.mark.parametrize("local", [False, True])
-def test_install_resolves_skill_dir_in_sdk_skill_and_references(skill_env, local):
-    project, fake_home, fake_skills_src = skill_env
-    refs = fake_skills_src / "datachain" / "references"
-    refs.mkdir()
-    placeholder = "{skill_dir}"
-    (fake_skills_src / "datachain" / "SDK.md").write_text(
-        f"# DataChain SDK Rules\nSee `{placeholder}/references/topic.md`.\n"
-    )
-    (fake_skills_src / "datachain" / "SKILL.md").write_text(
-        "---\nname: datachain\ndescription: Test skill\n---\n"
-        f"Read `{placeholder}/SDK.md` and `{placeholder}/references/topic.md`.\n"
-    )
-    (refs / "topic.md").write_text(f"Back to `{placeholder}/SDK.md`.\n")
-
-    assert install_skills(skills=None, target="claude", local=local) == 0
-
-    base = project if local else fake_home
-    dest = base / ".claude" / "skills" / "datachain"
-    expected_dir = ".claude/skills/datachain" if local else dest.as_posix()
-    for file_path in (dest / "SDK.md", dest / "SKILL.md", dest / "references/topic.md"):
-        text = file_path.read_text(encoding="utf-8")
-        assert "{skill_dir}" not in text
-        assert expected_dir in text
-
-
 @pytest.mark.parametrize("with_user_files", [False, True])
 def test_install_prunes_owned_stale_refs_and_empty_dir(skill_env, with_user_files):
     project, _, fake_skills_src = skill_env
@@ -701,10 +575,7 @@ def test_install_case_differing_ref_does_not_self_delete(skill_env):
     assert existing.read_text() == "# New Evals\n"
 
 
-def test_install_allows_symlinked_commands_dir_and_rejects_symlinked_dest(
-    tmp_path, skill_env
-):
-    """Symlinked companion dir (e.g. Stow/chezmoi) works; symlinked dest is refused."""
+def test_install_rejects_symlinked_dest(tmp_path, skill_env):
     project, _, _ = skill_env
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -713,15 +584,7 @@ def test_install_allows_symlinked_commands_dir_and_rejects_symlinked_dest(
     dest.parent.mkdir(parents=True)
     dest.symlink_to(outside)
     assert install_skills(None, "cursor", True) == 1
-    dest.unlink()
-
-    stowed_rules = tmp_path / "dotfiles_rules"
-    stowed_rules.mkdir()
-    commands_dir = project / ".cursor" / "rules"
-    commands_dir.symlink_to(stowed_rules)
-
-    assert install_skills(None, "cursor", True) == 0
-    assert (stowed_rules / "datachain-datachain.mdc").is_file()
+    assert dest.is_symlink()
 
 
 @pytest.mark.parametrize(
@@ -730,10 +593,8 @@ def test_install_allows_symlinked_commands_dir_and_rejects_symlinked_dest(
         ("symlink_ref", "symlinked reference target"),
         ("symlink_refs_dir", "symlinked destination references"),
         ("file_refs_dir", "Expected directory at destination references"),
-        ("file_commands_dir", "Expected directory at companion directory"),
-        ("broken_symlink_commands_dir", "Expected directory at companion directory"),
-        ("symlink_companion", "symlinked companion file"),
-        ("dir_companion", "Expected file at companion file"),
+        ("symlink_skill_md", "symlinked SKILL.md"),
+        ("symlink_sdk_md", "symlinked SDK.md"),
     ],
 )
 def test_install_preflight_rejects_invalid_targets_without_mutating_dest(
@@ -748,8 +609,6 @@ def test_install_preflight_rejects_invalid_targets_without_mutating_dest(
     assert install_skills(None, "cursor", True) == 0
 
     dest = project / ".cursor" / "skills" / "datachain"
-    commands_dir = project / ".cursor" / "rules"
-    companion = commands_dir / "datachain-datachain.mdc"
     before = {
         name: (dest / name).read_text(encoding="utf-8")
         for name in ("SKILL.md", "SDK.md", _INSTALL_MARKER, "references/a_first.md")
@@ -773,18 +632,12 @@ def test_install_preflight_rejects_invalid_targets_without_mutating_dest(
     elif case == "file_refs_dir":
         shutil.rmtree(dest / "references")
         (dest / "references").write_text("not a dir")
-    elif case == "file_commands_dir":
-        shutil.rmtree(commands_dir)
-        commands_dir.write_text("not a dir")
-    elif case == "broken_symlink_commands_dir":
-        shutil.rmtree(commands_dir)
-        commands_dir.symlink_to(tmp_path / "missing_dir")
-    elif case == "symlink_companion":
-        companion.unlink()
-        companion.symlink_to(outside / "target.mdc")
-    elif case == "dir_companion":
-        companion.unlink()
-        companion.mkdir()
+    elif case == "symlink_skill_md":
+        (dest / "SKILL.md").unlink()
+        (dest / "SKILL.md").symlink_to(outside / "skill.md")
+    elif case == "symlink_sdk_md":
+        (dest / "SDK.md").unlink()
+        (dest / "SDK.md").symlink_to(outside / "sdk.md")
 
     with pytest.raises(ValueError, match=match):
         install_skills(None, "cursor", True)
@@ -795,26 +648,36 @@ def test_install_preflight_rejects_invalid_targets_without_mutating_dest(
             "file_refs_dir",
         ):
             continue
+        if (case == "symlink_skill_md" and name == "SKILL.md") or (
+            case == "symlink_sdk_md" and name == "SDK.md"
+        ):
+            continue
         assert (dest / name).read_text(encoding="utf-8") == expected_text
+
+
+def _seed_0634_skill_dir(dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "SKILL.md").write_text(
+        "---\nname: datachain\ndescription: Old 0.63.4 skill\n---\n# DataChain\n",
+        encoding="utf-8",
+    )
+    (dest / "SDK.md").write_text("# Old 0.63.4 SDK\n", encoding="utf-8")
+    (dest / _INSTALL_MARKER).write_text("datachain", encoding="utf-8")
 
 
 def test_upgrade_from_0634_in_place_and_followup_retirement(
     tmp_path, project_home, monkeypatch
 ):
-    """Upgrade from 0.63.4 layout (1-line marker, no references/, alwaysApply: true)."""
+    """Upgrade from 0.63.4 removes legacy .mdc, adds references/, and tracks refs."""
     project, _ = project_home
     dest = project / ".cursor" / "skills" / "datachain"
-    dest.mkdir(parents=True)
-    (dest / "SKILL.md").write_text(
-        "---\nname: datachain\ndescription: Old 0.63.4 skill\n---\n# Old\n"
-    )
-    (dest / "SDK.md").write_text("# Old 0.63.4 SDK\n")
-    (dest / _INSTALL_MARKER).write_text("datachain")
+    _seed_0634_skill_dir(dest)
 
     companion = project / ".cursor" / "rules" / "datachain-datachain.mdc"
     companion.parent.mkdir(parents=True)
     companion.write_text(
-        "---\ndescription: Old\nglobs: null\nalwaysApply: true\n---\n# Old\n"
+        "---\ndescription: Old DataChain skill\nglobs: null\nalwaysApply: true\n"
+        "---\n# DataChain\nRead `.cursor/skills/datachain/SDK.md`.\n"
     )
 
     assert install_skills(None, "cursor", True) == 0
@@ -825,12 +688,7 @@ def test_upgrade_from_0634_in_place_and_followup_retirement(
         "evals.md",
         "robotics.md",
     ]
-
-    raw_header = companion.read_text(encoding="utf-8").split("---", 2)[1]
-    assert "globs:" not in raw_header
-    header = yaml.safe_load(raw_header)
-    assert header["alwaysApply"] is False
-    assert "description" in header
+    assert not companion.exists()
 
     # Follow-up upgrade retiring robotics.md prunes it cleanly.
     next_src = tmp_path / "next_skills_src"
@@ -845,6 +703,239 @@ def test_upgrade_from_0634_in_place_and_followup_retirement(
         "datachain",
         "evals.md",
     ]
+
+
+@pytest.mark.parametrize(
+    "target,local,legacy_root,legacy_companion,companion_content",
+    [
+        (
+            "codex",
+            False,
+            ".codex/skills",
+            None,
+            None,
+        ),
+        (
+            "codex",
+            True,
+            ".codex/skills",
+            None,
+            None,
+        ),
+        (
+            "copilot",
+            True,
+            ".datachain/skills",
+            ".github/instructions/datachain-datachain.instructions.md",
+            "---\napplyTo: '**/*.py'\n---\n\n# DataChain\n",
+        ),
+        (
+            "copilot",
+            False,
+            None,
+            ".copilot/instructions/datachain-datachain.instructions.md",
+            "---\napplyTo: '**/*.py'\n---\n\n# DataChain\n",
+        ),
+        (
+            "claude",
+            True,
+            None,
+            ".claude/commands/datachain-datachain.md",
+            "---\nname: datachain\ndescription: DataChain\n---\n# DataChain\n",
+        ),
+        (
+            "pi",
+            False,
+            None,
+            ".pi/agent/prompts/datachain-datachain.md",
+            "---\nname: datachain\ndescription: DataChain\n---\n# DataChain\n",
+        ),
+        (
+            "pi",
+            True,
+            None,
+            ".pi/prompts/datachain-datachain.md",
+            "---\nname: datachain\ndescription: DataChain\n---\n# DataChain\n",
+        ),
+    ],
+)
+def test_upgrade_from_0634_migrates_legacy_roots_and_companions(
+    project_home, target, local, legacy_root, legacy_companion, companion_content
+):
+    project, fake_home = project_home
+    base = project if local else fake_home
+    if legacy_root:
+        _seed_0634_skill_dir(base / legacy_root / "datachain")
+    if legacy_companion:
+        comp = base / legacy_companion
+        comp.parent.mkdir(parents=True, exist_ok=True)
+        comp.write_text(companion_content, encoding="utf-8")
+
+    # Preserve project .datachain/db even when migrating .datachain/skills.
+    db_file = project / ".datachain" / "db"
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    db_file.write_bytes(b"sqlite")
+
+    assert install_skills(None, target, local) == 0
+
+    new_dest = base / TARGET_LAYOUT[target][local] / "datachain"
+    assert (new_dest / "SKILL.md").is_file()
+    assert (new_dest / "SDK.md").is_file()
+    assert (new_dest / "references" / "evals.md").is_file()
+    if legacy_root:
+        assert not (base / legacy_root / "datachain").exists()
+    if legacy_companion:
+        assert not (base / legacy_companion).exists()
+    assert db_file.read_bytes() == b"sqlite"
+
+
+@pytest.mark.parametrize(
+    "target,local,companion_rel",
+    [
+        ("cursor", True, ".cursor/rules/datachain-datachain.mdc"),
+        ("copilot", True, ".github/instructions/datachain-datachain.instructions.md"),
+        ("claude", True, ".claude/commands/datachain-datachain.md"),
+    ],
+)
+@pytest.mark.parametrize(
+    "kind", ["custom_text", "custom_rule", "symlink_to_datachain", "directory"]
+)
+def test_upgrade_and_uninstall_preserve_non_datachain_or_symlinked_companions(
+    tmp_path, project_home, target, local, companion_rel, kind
+):
+    project, _ = project_home
+    companion = project / companion_rel
+    companion.parent.mkdir(parents=True, exist_ok=True)
+
+    outside = tmp_path / "outside.md"
+    outside.write_text(
+        "---\nname: datachain\ndescription: DataChain\n---\n# DataChain\n",
+        encoding="utf-8",
+    )
+
+    if kind == "custom_text":
+        companion.write_text("My personal project notes.\n", encoding="utf-8")
+    elif kind == "custom_rule":
+        companion.write_text(
+            "---\ndescription: Format with ruff\nalwaysApply: false\n---\nUse ruff.\n",
+            encoding="utf-8",
+        )
+    elif kind == "symlink_to_datachain":
+        companion.symlink_to(outside)
+    elif kind == "directory":
+        companion.mkdir()
+        (companion / "keep.txt").write_text("keep", encoding="utf-8")
+
+    assert install_skills(None, target, local) == 0
+    assert companion.exists() or companion.is_symlink()
+    assert uninstall_skills(None, target, local) == 0
+    if kind == "symlink_to_datachain":
+        assert companion.is_symlink()
+        assert outside.is_file()
+    elif kind == "directory":
+        assert (companion / "keep.txt").read_text(encoding="utf-8") == "keep"
+    else:
+        assert companion.is_file()
+
+
+@pytest.mark.parametrize(
+    "target,local,legacy_root",
+    [
+        ("codex", False, ".codex/skills"),
+        ("codex", True, ".codex/skills"),
+        ("copilot", True, ".datachain/skills"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["foreign", "symlink"])
+def test_upgrade_and_uninstall_preserve_foreign_or_symlinked_legacy_skill_dir(
+    tmp_path, project_home, target, local, legacy_root, kind
+):
+    project, fake_home = project_home
+    base = project if local else fake_home
+    legacy_dest = base / legacy_root / "datachain"
+    legacy_dest.parent.mkdir(parents=True, exist_ok=True)
+
+    outside = tmp_path / "outside_skill"
+    _seed_0634_skill_dir(outside)
+
+    if kind == "foreign":
+        legacy_dest.mkdir()
+        (legacy_dest / "SKILL.md").write_text(
+            "---\nname: datachain\n---\nUser custom skill without marker\n",
+            encoding="utf-8",
+        )
+    else:
+        legacy_dest.symlink_to(outside)
+
+    assert install_skills(None, target, local) == 0
+    assert legacy_dest.exists() or legacy_dest.is_symlink()
+    assert uninstall_skills(None, target, local) == 0
+    if kind == "symlink":
+        assert legacy_dest.is_symlink()
+        assert (outside / "SKILL.md").is_file()
+    else:
+        assert (legacy_dest / "SKILL.md").is_file()
+
+
+def test_codex_upgrade_when_legacy_root_symlinks_to_agents_dir(project_home):
+    """If `.codex/skills` symlinks to `.agents/skills`, upgrade must not self-delete."""
+    project, _ = project_home
+    agents_skills = project / ".agents" / "skills"
+    agents_skills.mkdir(parents=True)
+    codex_dir = project / ".codex"
+    codex_dir.mkdir()
+    (codex_dir / "skills").symlink_to(agents_skills)
+
+    assert install_skills(None, "codex", True) == 0
+    assert (agents_skills / "datachain" / "SKILL.md").is_file()
+    assert (agents_skills / "datachain" / "SDK.md").is_file()
+
+
+@pytest.mark.parametrize(
+    "target,local,legacy_root,legacy_companion,companion_content",
+    [
+        ("codex", False, ".codex/skills", None, None),
+        ("codex", True, ".codex/skills", None, None),
+        (
+            "copilot",
+            True,
+            ".datachain/skills",
+            ".github/instructions/datachain-datachain.instructions.md",
+            "---\napplyTo: '**/*.py'\n---\n\n# DataChain\n",
+        ),
+        (
+            "cursor",
+            True,
+            None,
+            ".cursor/rules/datachain-datachain.mdc",
+            "---\ndescription: DataChain\nalwaysApply: false\n---\n# DataChain\n",
+        ),
+        (
+            "claude",
+            True,
+            None,
+            ".claude/commands/datachain-datachain.md",
+            "---\nname: datachain\ndescription: DataChain\n---\n# DataChain\n",
+        ),
+    ],
+)
+def test_uninstall_cleans_up_legacy_roots_and_companions(
+    project_home, target, local, legacy_root, legacy_companion, companion_content
+):
+    project, fake_home = project_home
+    base = project if local else fake_home
+    if legacy_root:
+        _seed_0634_skill_dir(base / legacy_root / "datachain")
+    if legacy_companion:
+        comp = base / legacy_companion
+        comp.parent.mkdir(parents=True, exist_ok=True)
+        comp.write_text(companion_content, encoding="utf-8")
+
+    assert uninstall_skills(None, target, local) == 0
+    if legacy_root:
+        assert not (base / legacy_root / "datachain").exists()
+    if legacy_companion:
+        assert not (base / legacy_companion).exists()
 
 
 def test_prune_references_failure_retried_on_next_install(skill_env):
@@ -898,18 +989,6 @@ def test_prune_references_failure_retried_on_next_install(skill_env):
         "keep.md",
         "new.md",
     ]
-
-
-def test_resolve_placeholders_windows_path_with_spaces():
-    win_dest = PureWindowsPath("C:/Users/Jane Doe/.claude/skills/datachain")
-    resolved = _resolve_placeholders(
-        "Read `{skill_dir}/SDK.md` and `{skill_dir}/references/evals.md`.",
-        win_dest,  # type: ignore[arg-type]
-    )
-    assert resolved == (
-        "Read `C:/Users/Jane Doe/.claude/skills/datachain/SDK.md` "
-        "and `C:/Users/Jane Doe/.claude/skills/datachain/references/evals.md`."
-    )
 
 
 def test_read_install_marker_rejects_traversal_symlinks_and_non_md(tmp_path):

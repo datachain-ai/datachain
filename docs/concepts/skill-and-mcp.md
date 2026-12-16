@@ -4,7 +4,7 @@ title: Skill and MCP
 
 # Skill and MCP
 
-The **skill** ships with `pip install datachain` and teaches agents to inspect saved results, process files and save new datasets. It guides local SDK workflows and, when connected, shared team workflows through **Studio MCP**. Local use needs no Studio account. Studio is optional and currently invite-only.
+The **skill** can be installed directly via `npx skills add` or `gh skill install`, and also ships with `pip install datachain`. It teaches agents to inspect saved results, process files and save new datasets. It guides local SDK workflows and, when connected, shared team workflows through **Studio MCP**. Local use needs no Studio account. Studio is optional and currently invite-only.
 
 ## Local SDK and Studio MCP
 
@@ -20,11 +20,19 @@ The **skill** ships with `pip install datachain` and teaches agents to inspect s
 ## The Skill (OSS)
 
 ```bash
-pip install datachain
-datachain skill install --target claude     # also: cursor, codex, copilot, pi
+npx skills add datachain-ai/datachain
+# Node-free alternative (GitHub CLI):
+gh skill install datachain-ai/datachain
 ```
 
-The Skill is the agent-side instruction package. Installing it places files into the agent harness's directory (for Claude Code: `~/.claude/skills/datachain/`). The default skill teaches the agent to inspect the Dataset DB, process data files, save expensive results and query them later.
+For offline, Python-only, or version-pinned installs (bundled with `datachain`):
+
+```bash
+pip install datachain
+datachain skill install --target agents     # .agents/skills (also: claude, codex, cursor, copilot, pi)
+```
+
+The Skill is the agent-side instruction package (`SKILL.md`, `SDK.md`, and `references/`). Installing it places files directly into the agent harness's skills directory (for example, `.agents/skills/datachain/` for `agents` and `codex`, `.claude/skills/datachain/` for Claude Code, `.cursor/skills/datachain/` for Cursor, or `.github/skills/datachain/` for local GitHub Copilot). The default skill teaches the agent to inspect the Dataset DB, process data files, save expensive results and query them later.
 
 Agents inspect saved datasets with `dc.datasets()`, `dc.describe()` and `dc.read_dataset()`. The skill does not maintain local markdown summaries.
 

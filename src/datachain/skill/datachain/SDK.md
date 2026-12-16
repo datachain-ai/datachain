@@ -211,4 +211,4 @@ if prev is not None:
     print(changes.to_list("status", "file.path"))  # A added, M modified, D deleted
 ```
 
-For topic guides, see `{skill_dir}/references/evals.md` and `{skill_dir}/references/robotics.md`.
+For topic guides, see [references/evals.md](references/evals.md) and [references/robotics.md](references/robotics.md).

@@ -21,14 +21,22 @@ results across sessions.
     uv add datachain
     ```
 
-Install the skill for the current project, then start a new agent session:
+Install the skill for your coding agent, then start a new agent session:
 
 ```bash
-datachain skill install --target claude --local
-# Other targets: cursor, codex, copilot, pi
+npx skills add datachain-ai/datachain
+# Node-free alternative (GitHub CLI):
+gh skill install datachain-ai/datachain
 ```
 
-Omit `--local` to install for your user account. The default `datachain` skill
+For offline, Python-only, or version-pinned installs (bundled with the `datachain` package):
+
+```bash
+datachain skill install --target agents --local
+# Targets: agents (.agents/skills), claude, codex, cursor, copilot, pi
+```
+
+Omit `--local` to install for your user account. Targets install directly into each tool's skills directory (`.agents/skills` for `agents` and `codex`, `.claude/skills` for `claude`, `.cursor/skills` for `cursor`, `.github/skills` local or `~/.copilot/skills` global for `copilot`, and `.pi/skills` local or `~/.pi/agent/skills` global for `pi`). The default `datachain` skill
 includes recipes for inventories, media metadata, batched inference, video and recording readers,
 saved-result queries, updates and interrupted runs.
 
@@ -66,7 +74,7 @@ or pandas for ready-made tables.
 
 [Studio MCP](../studio/user-guide/agents/mcp.md) provides shared dataset descriptions and knowledge search. Locally, agents inspect saved datasets with `dc.datasets()`, `dc.describe()` and `dc.read_dataset()`.
 
-Installing `datachain` replaces the retired `core`, `knowledge` and `jobs` skills in the selected target and scope, including their companion instructions. Existing datasets and `dc-knowledge/` files are preserved.
+Installing `datachain` with `datachain skill install` cleans up the retired `core`, `knowledge`, and `jobs` skills and any legacy companion files in the selected target and scope. Existing datasets and `dc-knowledge/` files are preserved.
 
 ## Next Steps
 

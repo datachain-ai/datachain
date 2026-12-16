@@ -72,8 +72,12 @@ pip install 'datachain[video]'
 For a coding agent, also install the skill and start a new agent session in that directory:
 
 ```bash
-datachain skill install --target claude --local
-# Or: --target codex, cursor, copilot, pi
+npx skills add datachain-ai/datachain
+# Node-free alternative (GitHub CLI):
+gh skill install datachain-ai/datachain
+# Offline / Python-only / version-pinned alternative:
+datachain skill install --target agents --local
+# Targets: agents (.agents/skills), claude, codex, cursor, copilot, pi
 ```
 
 Ask your agent:

@@ -1,11 +1,12 @@
 ---
 name: datachain
-description: Query cloud or local data files, run Python/ML UDFs, build typed versioned datasets, process MCAP/LeRobot robotics recordings, and run LLM evals and deterministic checks with DataChain.
+description: Query cloud or local data files, run Python/ML UDFs, build typed versioned datasets, process MCAP/LeRobot robotics recordings, and run LLM evals and deterministic checks with DataChain. Use when writing or debugging `datachain` / `dc.` pipelines, cataloging S3/GCS/Azure/local media or parquet files, running batched ML inference UDFs, building typed versioned datasets, slicing MCAP/LeRobot robotics recordings, or running LLM evals and deterministic checks.
+license: Apache-2.0
 ---
 
 # DataChain
 
-DataChain lists files, runs typed Python processing, and saves versioned datasets for later queries. Runs locally with no service setup. Use it for reusable pipelines, media/robotics processing, model inference, or evals; for a trivial one-off shell question, use the shell.
+DataChain lists files, runs typed Python processing, and saves versioned datasets for later queries. Runs locally with no service setup (`uv add datachain` or `uv run --with datachain`). Use it for reusable pipelines, media/robotics processing, model inference, or evals; for a trivial one-off shell question, use the shell.
 
 ## Reuse saved results
 
@@ -53,8 +54,8 @@ print(long_videos.to_list("file.path", "info.duration"))
 
 Read only the guide needed for the current task:
 
-- `{skill_dir}/SDK.md` — full Python rules, `map`/`batch_map` shapes, query operators (`flat_map`, `unnest`, `group_runs`, `sample`, `fill_map`, `merge(validate=...)`, `union(widen=...)`, `read_lance`/`to_lance`, `TreeFile`, `process_zip`, `dc.func`), and standard recipes (inventory, media metadata, batched inference, reshape/backfill, similarity search, delta/diff).
-- `{skill_dir}/references/evals.md` — `dc.checks.*`, `dc.llm.*` + `dc.llm.usage()`, `dc.evals.*` (`judge`, `compare`, `diff`, `validate`, `pair_by`, `pass_at_k`, `pass_hat_k`).
-- `{skill_dir}/references/robotics.md` — `dc.read_lerobot`, `DataChain.to_pytorch_lerobot`, `dc.read_mcap`, `dc.McapSlice.windows`.
+- [SDK.md](SDK.md) — full Python rules, `map`/`batch_map` shapes, query operators (`flat_map`, `unnest`, `group_runs`, `sample`, `fill_map`, `merge(validate=...)`, `union(widen=...)`, `read_lance`/`to_lance`, `TreeFile`, `process_zip`, `dc.func`), and standard recipes (inventory, media metadata, batched inference, reshape/backfill, similarity search, delta/diff).
+- [references/evals.md](references/evals.md) — `dc.checks.*`, `dc.llm.*` + `dc.llm.usage()`, `dc.evals.*` (`judge`, `compare`, `diff`, `validate`, `pair_by`, `pass_at_k`, `pass_hat_k`).
+- [references/robotics.md](references/robotics.md) — `dc.read_lerobot`, `DataChain.to_pytorch_lerobot`, `dc.read_mcap`, `dc.McapSlice.windows`.
 
 *Optional Studio MCP:* if connected, check shared datasets, jobs, and compute via Studio MCP before recomputing locally.

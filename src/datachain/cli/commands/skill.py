@@ -5,8 +5,6 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import yaml
-
 SKILLS = ("datachain",)
 _INSTALL_MARKER = ".datachain-installed"
 _REF_DIR = "references"
@@ -15,28 +13,44 @@ RETIRED_SKILLS = ("jobs", "core", "knowledge")
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 
-TARGET_LAYOUT: dict[str, dict[bool, tuple[str, str | None, str]]] = {
-    "claude": {
-        False: (".claude/skills", None, ".md"),
-        True: (".claude/skills", ".claude/commands", ".md"),
-    },
-    "cursor": dict.fromkeys((False, True), (".cursor/skills", ".cursor/rules", ".mdc")),
-    "codex": dict.fromkeys((False, True), (".codex/skills", None, "")),
-    "pi": {
-        False: (".pi/agent/skills", ".pi/agent/prompts", ".md"),
-        True: (".pi/skills", ".pi/prompts", ".md"),
-    },
-    "copilot": {
-        False: (".copilot/skills", ".copilot/instructions", ".instructions.md"),
-        True: (".datachain/skills", ".github/instructions", ".instructions.md"),
-    },
+TARGET_LAYOUT: dict[str, dict[bool, str]] = {
+    "agents": {False: ".agents/skills", True: ".agents/skills"},
+    "claude": {False: ".claude/skills", True: ".claude/skills"},
+    "codex": {False: ".agents/skills", True: ".agents/skills"},
+    "cursor": {False: ".cursor/skills", True: ".cursor/skills"},
+    "copilot": {False: ".copilot/skills", True: ".github/skills"},
+    "pi": {False: ".pi/agent/skills", True: ".pi/skills"},
+}
+
+# Pre-migration skill roots cleaned up safely on upgrade or uninstall.
+LEGACY_SKILL_ROOTS: dict[tuple[str, bool], str] = {
+    ("codex", False): ".codex/skills",
+    ("codex", True): ".codex/skills",
+    ("copilot", True): ".datachain/skills",
+}
+
+# Pre-migration companion rule/prompt paths cleaned up safely on upgrade or uninstall.
+LEGACY_COMPANION_PATHS: dict[tuple[str, bool], tuple[str, str]] = {
+    ("claude", True): (".claude/commands", ".md"),
+    ("cursor", False): (".cursor/rules", ".mdc"),
+    ("cursor", True): (".cursor/rules", ".mdc"),
+    ("copilot", False): (".copilot/instructions", ".instructions.md"),
+    ("copilot", True): (".github/instructions", ".instructions.md"),
+    ("pi", False): (".pi/agent/prompts", ".md"),
+    ("pi", True): (".pi/prompts", ".md"),
 }
 
 
-def _layout(target: str, local: bool) -> tuple[Path, Path | None, str]:
-    skills_dir, commands_dir, command_ext = TARGET_LAYOUT[target][local]
+def _layout(
+    target: str, local: bool
+) -> tuple[Path, Path | None, tuple[Path, str] | None]:
     base = Path() if local else Path.home()
-    return base / skills_dir, base / commands_dir if commands_dir else None, command_ext
+    skills_dir = base / TARGET_LAYOUT[target][local]
+    legacy_rel = LEGACY_SKILL_ROOTS.get((target, local))
+    legacy_dir = base / legacy_rel if legacy_rel else None
+    comp = LEGACY_COMPANION_PATHS.get((target, local))
+    legacy_comp = (base / comp[0], comp[1]) if comp else None
+    return skills_dir, legacy_dir, legacy_comp
 
 
 def _skills_src() -> Path:
@@ -50,31 +64,6 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
     if not match:
         return "", text
     return match.group(1), text[match.end() :]
-
-
-def _transform_cursor_mdc(skill_text: str) -> str:
-    """Build a Cursor .mdc rule inlining the SKILL.md body with alwaysApply: false."""
-    raw_fm, body = _split_frontmatter(skill_text)
-    parsed = yaml.safe_load(raw_fm) if raw_fm else {}
-    description = (
-        str(parsed.get("description") or "") if isinstance(parsed, dict) else ""
-    )
-    header = yaml.safe_dump(
-        {"description": description, "alwaysApply": False},
-        sort_keys=False,
-        allow_unicode=True,
-        width=1000,
-    )
-    body = body.lstrip("\r\n")
-    return f"---\n{header}---\n\n{body}" if body else f"---\n{header}---\n"
-
-
-def _transform_copilot_instructions(skill_text: str) -> str:
-    """Build a GitHub Copilot .instructions.md rule inlining the SKILL.md body."""
-    _, body = _split_frontmatter(skill_text)
-    body = body.lstrip("\r\n")
-    header = "---\napplyTo: '**/*.py'\n---\n"
-    return f"{header}\n{body}" if body else header
 
 
 def _frontmatter_name(name: str) -> str:
@@ -115,7 +104,7 @@ def _installed_by_datachain(skill_dest: Path, name: str) -> bool:
 
     `skills/<name>` is a shared namespace - anything may keep a `jobs` skill there -
     so ownership uses frontmatter and the generic default also needs our marker.
-    Installing resolves placeholders and preserves the frontmatter name.
+    Installing copies SKILL.md verbatim and writes the install marker.
     """
     if skill_dest.is_symlink():
         return False
@@ -140,39 +129,110 @@ def _installed_by_datachain(skill_dest: Path, name: str) -> bool:
     return marker is not None and marker[0] == name
 
 
-def _remove_skill(
-    skills_dir: Path, commands_dir: Path | None, command_ext: str | None, name: str
+def _is_datachain_companion(path: Path, skill_name: str) -> bool:
+    """Whether `path` is a regular file generated as a DataChain companion."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    frontmatter, body = _split_frontmatter(text)
+    if re.search(
+        rf"^name:\s*{re.escape(_frontmatter_name(skill_name))}\s*$",
+        frontmatter,
+        re.MULTILINE,
+    ):
+        return True
+    if "datachain" not in text.lower():
+        return False
+    if frontmatter and any(
+        marker in frontmatter for marker in ("alwaysApply:", "applyTo:", "description:")
+    ):
+        return True
+    return any(
+        marker in body
+        for marker in ("SKILL.md", "SDK.md", "DataChain", f"datachain-{skill_name}")
+    )
+
+
+def _remove_skill_dir(
+    root: Path | None,
+    name: str,
+    *,
+    skip_same_as: Path | None = None,
+) -> str:
+    """Remove a DataChain-owned skill directory; return removed/unrelated/absent."""
+    if root is None:
+        return "absent"
+    dest = root / name
+    if not (dest.exists() or dest.is_symlink()):
+        return "absent"
+    if (
+        skip_same_as is not None
+        and skip_same_as.exists()
+        and dest.exists()
+        and dest.samefile(skip_same_as)
+    ):
+        return "absent"
+    if not _installed_by_datachain(dest, name):
+        return "unrelated"
+    shutil.rmtree(dest)
+    return "removed"
+
+
+def _remove_legacy_companion(
+    legacy_companion: tuple[Path, str] | None, name: str
 ) -> bool:
-    """Delete a skill's directory and command file. True if anything was removed.
+    """Remove a DataChain-generated legacy companion; skip symlinks and user files."""
+    if legacy_companion is None:
+        return False
+    commands_dir, command_ext = legacy_companion
+    cmd_dest = commands_dir / f"datachain-{name}{command_ext}"
+    if not _is_datachain_companion(cmd_dest, name):
+        return False
+    cmd_dest.unlink()
+    return True
+
+
+def _remove_skill(
+    skills_dir: Path,
+    name: str,
+    *,
+    legacy_skills_dir: Path | None = None,
+    legacy_companion: tuple[Path, str] | None = None,
+) -> bool:
+    """Delete a skill's directory plus any legacy directory and companion file.
 
     An unrelated skill keeps both its directory and companion instructions.
     """
-    found = False
-    skill_dest = skills_dir / name
-    if skill_dest.exists() or skill_dest.is_symlink():
-        if not _installed_by_datachain(skill_dest, name):
-            return False
-        shutil.rmtree(skill_dest)
-        found = True
-    if commands_dir and command_ext:
-        cmd_dest = commands_dir / f"datachain-{name}{command_ext}"
-        if cmd_dest.exists():
-            cmd_dest.unlink()
-            found = True
-    return found
+    statuses = (
+        _remove_skill_dir(skills_dir, name),
+        _remove_skill_dir(legacy_skills_dir, name),
+    )
+    removed = "removed" in statuses
+    if "unrelated" not in statuses and _remove_legacy_companion(legacy_companion, name):
+        removed = True
+    return removed
 
 
 def _sweep_retired(
     skills_dir: Path,
-    commands_dir: Path | None,
-    command_ext: str | None,
     names: tuple[str, ...],
+    *,
+    legacy_skills_dir: Path | None = None,
+    legacy_companion: tuple[Path, str] | None = None,
 ) -> None:
-    """Remove old installed skills and their companion instructions."""
+    """Remove old installed skills and their legacy companion instructions."""
     removed = [
         name
         for name in names
-        if _remove_skill(skills_dir, commands_dir, command_ext, name)
+        if _remove_skill(
+            skills_dir,
+            name,
+            legacy_skills_dir=legacy_skills_dir,
+            legacy_companion=legacy_companion,
+        )
     ]
     if removed:
         print(f"Removed old skills: {', '.join(removed)}")
@@ -197,10 +257,8 @@ def _read_references(ref_src: Path) -> list[tuple[str, str]]:
     ]
 
 
-def _validate_path(
-    path: Path, label: str, *, is_dir: bool, allow_symlink: bool = False
-) -> None:
-    if not allow_symlink and path.is_symlink():
+def _validate_path(path: Path, label: str, *, is_dir: bool) -> None:
+    if path.is_symlink():
         raise ValueError(f"Refusing symlinked {label}: {path}")
     if (path.exists() or path.is_symlink()) and (
         not path.is_dir() if is_dir else not path.is_file()
@@ -212,10 +270,6 @@ def _validate_path(
 def _validate_install_targets(
     dest: Path,
     entries: list[tuple[str, str]],
-    *,
-    skill_name: str,
-    commands_dir: Path | None = None,
-    command_ext: str = "",
 ) -> None:
     for name in ("SKILL.md", "SDK.md", _INSTALL_MARKER):
         _validate_path(dest / name, name, is_dir=False)
@@ -224,13 +278,6 @@ def _validate_install_targets(
     _validate_path(dest_refs, "destination references", is_dir=True)
     for name, _ in entries:
         _validate_path(dest_refs / name, "reference target", is_dir=False)
-
-    if commands_dir is not None:
-        _validate_path(
-            commands_dir, "companion directory", is_dir=True, allow_symlink=True
-        )
-        command = commands_dir / f"datachain-{skill_name}{command_ext}"
-        _validate_path(command, "companion file", is_dir=False)
 
 
 def _write_references(entries: list[tuple[str, str]], dest: Path) -> list[Path]:
@@ -241,7 +288,7 @@ def _write_references(entries: list[tuple[str, str]], dest: Path) -> list[Path]:
     installed_targets: list[Path] = []
     for name, text in entries:
         target = dest_refs / name
-        _write_text_atomic(target, _resolve_placeholders(text, dest))
+        _write_text_atomic(target, text)
         installed_targets.append(target)
     return installed_targets
 
@@ -269,24 +316,6 @@ def _prune_references(
         candidate.unlink()
     if not expected and not any(dest_refs.iterdir()):
         dest_refs.rmdir()
-
-
-def _write_companion(
-    skill_name: str,
-    skill_text: str,
-    dest: Path,
-    commands_dir: Path,
-    command_ext: str,
-) -> None:
-    commands_dir.mkdir(parents=True, exist_ok=True)
-    if command_ext == ".mdc":
-        content = _transform_cursor_mdc(skill_text)
-    elif command_ext == ".instructions.md":
-        content = _transform_copilot_instructions(skill_text)
-    else:
-        content = skill_text
-    command = commands_dir / f"datachain-{skill_name}{command_ext}"
-    _write_text_atomic(command, _resolve_placeholders(content, dest))
 
 
 def _check_install_destinations(skills_dir: Path, names: list[str]) -> bool:
@@ -317,7 +346,7 @@ def _parse_skills(skills: str | None, allowed: tuple[str, ...]) -> list[str]:
 
 
 def install_skills(skills: str | None, target: str, local: bool) -> int:
-    skills_dir, commands_dir, command_ext = _layout(target, local)
+    skills_dir, legacy_skills_dir, legacy_companion = _layout(target, local)
     skills_to_install = _parse_skills(skills, SKILLS)
 
     if not _check_install_destinations(skills_dir, skills_to_install):
@@ -340,40 +369,35 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
         marker = _read_install_marker(dest)
         previously_owned = marker[1] if marker is not None else set()
 
-        _validate_install_targets(
-            dest,
-            ref_entries,
-            skill_name=skill_name,
-            commands_dir=commands_dir,
-            command_ext=command_ext,
-        )
+        _validate_install_targets(dest, ref_entries)
 
         fresh = not dest.exists()
         dest.mkdir(parents=True, exist_ok=True)
         try:
-            _write_text_atomic(dest / "SDK.md", _resolve_placeholders(sdk_text, dest))
+            _write_text_atomic(dest / "SDK.md", sdk_text)
             installed_targets = _write_references(ref_entries, dest)
-            _write_text_atomic(
-                dest / "SKILL.md", _resolve_placeholders(skill_text, dest)
-            )
+            _write_text_atomic(dest / "SKILL.md", skill_text)
             _prune_references(dest, previously_owned, expected_refs, installed_targets)
             _write_text_atomic(
                 dest / _INSTALL_MARKER,
                 _format_install_marker(skill_name, expected_refs),
             )
-            if commands_dir is not None:
-                _write_companion(
-                    skill_name, skill_text, dest, commands_dir, command_ext
-                )
         except BaseException:
             if fresh:
                 shutil.rmtree(dest)
             raise
 
+        _remove_skill_dir(legacy_skills_dir, skill_name, skip_same_as=dest)
+        _remove_legacy_companion(legacy_companion, skill_name)
         installed.append(f"  {skill_name} -> {dest}")
 
     if not missing:
-        _sweep_retired(skills_dir, commands_dir, command_ext, RETIRED_SKILLS)
+        _sweep_retired(
+            skills_dir,
+            RETIRED_SKILLS,
+            legacy_skills_dir=legacy_skills_dir,
+            legacy_companion=legacy_companion,
+        )
 
     if installed:
         scope = "local" if local else "global"
@@ -389,13 +413,18 @@ def install_skills(skills: str | None, target: str, local: bool) -> int:
 
 
 def uninstall_skills(skills: str | None, target: str, local: bool) -> int:
-    skills_dir, commands_dir, command_ext = _layout(target, local)
+    skills_dir, legacy_skills_dir, legacy_companion = _layout(target, local)
     skills_to_uninstall = _parse_skills(skills, SKILLS + RETIRED_SKILLS)
 
     removed = []
     not_found = []
     for skill_name in skills_to_uninstall:
-        if _remove_skill(skills_dir, commands_dir, command_ext, skill_name):
+        if _remove_skill(
+            skills_dir,
+            skill_name,
+            legacy_skills_dir=legacy_skills_dir,
+            legacy_companion=legacy_companion,
+        ):
             removed.append(f"  {skill_name}")
         elif skills:
             not_found.append(skill_name)
@@ -422,7 +451,3 @@ def list_skills() -> int:
     for name in SKILLS:
         print(f"{name:<12}  {targets}")
     return 0
-
-
-def _resolve_placeholders(text: str, dest: Path) -> str:
-    return text.replace("{skill_dir}", dest.as_posix())

@@ -1,12 +1,15 @@
 import ast
 import inspect
+import json
 import re
 import textwrap
 from operator import attrgetter
 from pathlib import Path
 
+import yaml
+
 import datachain as dc
-from datachain.cli.commands.skill import _skills_src
+from datachain.cli.commands.skill import _skills_src, _split_frontmatter
 
 
 def _skill_docs() -> list[Path]:
@@ -83,24 +86,63 @@ def test_skill_inline_backtick_symbols_exist():
 
 
 def test_skill_markdown_links_and_syntax():
-    root = _skills_src() / "datachain"
+    root = (_skills_src() / "datachain").resolve()
     docs = _skill_docs()
-    bundled = {doc.relative_to(root).as_posix(): doc for doc in docs}
+    bundled = {doc.resolve().relative_to(root).as_posix(): doc for doc in docs}
 
     linked_from_entry: set[str] = set()
+    link_count = 0
     for doc in docs:
         text = doc.read_text(encoding="utf-8")
-        for raw_rel in re.findall(r"\{skill_dir\}/([^\s`'\"),;>]+)", text):
-            rel = raw_rel.rstrip(".")
-            assert rel in bundled and bundled[rel].is_file(), (
-                f"{doc.name}: broken link {{skill_dir}}/{rel}"
+        assert "{skill_dir}" not in text, f"{doc.name}: legacy {{skill_dir}} found"
+        prose = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+        for raw_target in re.findall(r"\[[^\]]+\]\(([^)\s]+)\)", prose):
+            if raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel = raw_target.split("#", 1)[0]
+            resolved = (doc.parent / rel).resolve()
+            assert resolved.is_file(), f"{doc.name}: broken link ({raw_target})"
+            rel_from_root = resolved.relative_to(root).as_posix()
+            assert rel_from_root in bundled, (
+                f"{doc.name}: link escapes bundled skill ({raw_target})"
             )
+            link_count += 1
             if doc.name in ("SKILL.md", "SDK.md"):
-                linked_from_entry.add(rel)
+                linked_from_entry.add(rel_from_root)
 
+    assert link_count > 0
+    assert "SDK.md" in linked_from_entry
     expected_refs = {rel for rel in bundled if rel.startswith("references/")}
     orphans = expected_refs - linked_from_entry
     assert not orphans, f"Unlinked reference guide(s): {sorted(orphans)}"
+
+
+def test_skill_frontmatter_and_skills_sh_manifest():
+    skill_md = (_skills_src() / "datachain" / "SKILL.md").read_text(encoding="utf-8")
+    raw_fm, _ = _split_frontmatter(skill_md)
+    parsed = yaml.safe_load(raw_fm)
+    assert isinstance(parsed, dict)
+    assert parsed["name"] == "datachain"
+    description = parsed["description"]
+    assert isinstance(description, str)
+    assert "Use when" in description
+    assert len(description) < 1024
+
+    repo_root = Path(__file__).resolve().parents[2]
+    manifest_path = repo_root / "skills.sh.json"
+    assert manifest_path.is_file(), f"Missing {manifest_path}"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert isinstance(manifest.get("$schema"), str) and manifest["$schema"]
+    paths = manifest.get("paths")
+    assert isinstance(paths, list) and paths
+    found_skill = False
+    for raw_path in paths:
+        assert isinstance(raw_path, str)
+        resolved = (repo_root / raw_path).resolve()
+        assert resolved.is_dir(), f"skills.sh.json path missing: {raw_path}"
+        if (resolved / "datachain" / "SKILL.md").is_file():
+            found_skill = True
+    assert found_skill, "skills.sh.json paths do not contain datachain/SKILL.md"
 
 
 def test_snippet_check_reports_bad_names_and_arguments_but_not_unpacked_ones():
