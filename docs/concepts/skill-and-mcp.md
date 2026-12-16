@@ -4,7 +4,7 @@ title: Skill and MCP
 
 # Skill and MCP
 
-The **skill** can be installed directly via `npx skills add` or `gh skill install`, and also ships with `pip install datachain`. It teaches agents to inspect saved results, process files and save new datasets. It guides local SDK workflows and, when connected, shared team workflows through **Studio MCP**. Local use needs no Studio account. Studio is optional and currently invite-only.
+The **skill** ships with `pip install datachain` and teaches agents to inspect saved results, process files and save new datasets. It guides local SDK workflows and, when connected, shared team workflows through **Studio MCP**. Local use needs no Studio account. Studio is optional and currently invite-only.
 
 ## Local SDK and Studio MCP
 
@@ -18,14 +18,6 @@ The **skill** can be installed directly via `npx skills add` or `gh skill instal
 | Audience | Local data processing and saved results | Teams; large datasets; headless agent services |
 
 ## The Skill (OSS)
-
-```bash
-npx skills add datachain-ai/datachain
-# Node-free alternative (GitHub CLI):
-gh skill install datachain-ai/datachain
-```
-
-For offline, Python-only, or version-pinned installs (bundled with `datachain`):
 
 ```bash
 pip install datachain

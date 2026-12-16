@@ -21,14 +21,6 @@ on the team's clusters. See [Tools](mcp-tools.md) for what it can do.
 ## Install the skill
 
 ```bash
-npx skills add datachain-ai/datachain
-# Node-free alternative (GitHub CLI):
-gh skill install datachain-ai/datachain
-```
-
-For offline, Python-only, or version-pinned installs (bundled with `datachain`):
-
-```bash
 pip install datachain
 datachain skill install --target agents   # .agents/skills (also: claude, codex, cursor, copilot, pi)
 ```

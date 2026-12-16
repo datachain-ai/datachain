@@ -21,15 +21,7 @@ results across sessions.
     uv add datachain
     ```
 
-Install the skill for your coding agent, then start a new agent session:
-
-```bash
-npx skills add datachain-ai/datachain
-# Node-free alternative (GitHub CLI):
-gh skill install datachain-ai/datachain
-```
-
-For offline, Python-only, or version-pinned installs (bundled with the `datachain` package):
+Install the skill for the current project, then start a new agent session:
 
 ```bash
 datachain skill install --target agents --local
