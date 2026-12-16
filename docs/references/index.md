@@ -9,6 +9,7 @@ DataChain's API is organized into several modules:
 - [DataChain](./datachain.md) - Core chain operations and dataset management
 - [Data Types](./data-types/index.md) - Supported data types and schema definitions
     - [File](./data-types/file.md) - File handling and storage operations
+    - [TreeFile](./data-types/treefile.md) - File in a directory tree
     - [TextFile](./data-types/textfile.md) - Text file
     - [ImageFile](./data-types/imagefile.md) - Image file
     - [VideoFile](./data-types/videofile.md) - Video file

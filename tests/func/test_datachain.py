@@ -2565,11 +2565,25 @@ def test_sample_chunk(catalog_tmpfile):
         session=catalog_tmpfile.session,
     ).save("sample-chunk-func-ds")
 
-    c0 = ds.sample(4).chunk(0, 2).to_values("id")
-    c1 = ds.sample(4).chunk(1, 2).to_values("id")
-    assert [len(c0), len(c1)] == [2, 2]
-    assert set(c0).isdisjoint(set(c1))
-    assert len(set(c0) | set(c1)) == 4
+    for _ in range(25):
+        c0 = ds.sample(4).chunk(0, 2).to_values("id")
+        c1 = ds.sample(4).chunk(1, 2).to_values("id")
+        assert [len(c0), len(c1)] == [2, 2]
+        assert set(c0).isdisjoint(set(c1))
+        assert len(set(c0) | set(c1)) == 4
+
+    u0 = ds.order_by("id").limit(20).sample(5).chunk(0, 2).to_values("id")
+    u1 = ds.order_by("id").limit(20).sample(5).chunk(1, 2).to_values("id")
+    assert [len(u0), len(u1)] == [3, 2]
+    assert set(u0).isdisjoint(set(u1))
+    assert all(i < 20 for i in u0 + u1)
+
+    base20 = set(ds.sample(20, seed=42).to_values("id"))
+    k0 = ds.sample(20, seed=42).sample(4).chunk(0, 2).to_values("id")
+    k1 = ds.sample(20, seed=42).sample(4).chunk(1, 2).to_values("id")
+    assert [len(k0), len(k1)] == [2, 2]
+    assert set(k0).isdisjoint(set(k1))
+    assert set(k0 + k1).issubset(base20)
 
     expected_s = set(ds.sample(4, seed=42).to_values("id"))
     s0 = ds.sample(4, seed=42).chunk(0, 2).to_values("id")

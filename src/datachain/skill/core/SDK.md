@@ -600,7 +600,9 @@ chain.to_pytorch(transform=..., tokenizer=...)
 chain.to_pytorch_lerobot(
     delta_timestamps=...
 )  # lazy map-style Dataset for read_lerobot() chains; missing="raise" (default) | "skip"
-chain.to_storage("s3://output/", signal="file", placement="filepath")
+chain.to_storage(
+    "s3://output/", signal="file", placement="filepath"
+)  # TreeFile defaults to "relpath"
 chain.count()
 chain.sum("column")
 chain.avg("column")
@@ -639,11 +641,12 @@ class Detection(BaseModel):
 
 | Type | `type=` | `.read()` | Extra methods |
 |---|---|---|---|
-| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()` |
+| `dc.File` | (default) | `bytes` | `.read_text()`, `.open()`, `.ensure_cached()`, `.content_digest()`, `.as_tree_file()` |
 | `dc.TextFile` | `"text"` | `str` | `.read_text()` |
 | `dc.ImageFile` | `"image"` | `PIL.Image` | `.get_info()` → `dc.Image` |
 | `dc.VideoFile` | `"video"` | — | `.get_frame(frame, ...)`, `.get_frames(step=N, ...)`, `.get_fragments(duration)`, `.get_info()` → `dc.Video` |
 | `dc.AudioFile` | `"audio"` | — | `.get_fragments(duration)`, `.get_info()` → `dc.Audio` |
+| `dc.TreeFile` | — | `bytes` | `.relpath`, `.mode`, `.digest`; from `file.as_tree_file(relpath)` |
 
 `dc.Image`, `dc.Video`, `dc.Audio` are media metadata models in the `dc` namespace — NOT in `datachain.model`.
 

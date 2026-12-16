@@ -217,5 +217,5 @@ them apart. A collection as one of the types (`str | list[str]`) is not supporte
 - **DataChain**: the core class for composing queries with 60+ methods
 - **DataModel**: Pydantic base for structured types
 - **Column** (aliased as `C`): references a column by name for vectorized expressions
-- **File**, **ImageFile**, **VideoFile**, **AudioFile**, **TextFile**: storage-native file types
+- **File**, **TreeFile**, **ImageFile**, **VideoFile**, **AudioFile**, **TextFile**: storage-native file types
 - **BBox**, **OBBox**, **Pose**, **Pose3D**, **Segment**: annotation types (in `datachain.model`)
