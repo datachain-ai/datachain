@@ -3886,17 +3886,66 @@ class DataChain:
         )
         return chain.order_by("sys.rand")
 
-    def sample(self, n: int) -> "Self":
-        """Return a random sample from the chain.
+    @delta_disabled  # type: ignore[arg-type]
+    def sample(
+        self,
+        n: int | dict[Any, int] | None = None,
+        *,
+        frac: float | dict[Any, float] | None = None,
+        by: str | Sequence[str] | None = None,
+        strata: str | Sequence[str] | None = None,
+        seed: int | None = None,
+        prob_col: str | None = None,
+    ) -> "Self":
+        """Return a sample of rows (or whole groups) from the chain.
+
+        Pass `seed` for deterministic, repeatable sampling.
 
         Parameters:
-            n: Number of samples to draw.
+            n: Number of rows (or groups with `by`) to keep. With `strata`,
+                pass an `int` to take that many per stratum, or a `dict` of
+                per-stratum counts (unlisted strata get `0`). Mutually
+                exclusive with `frac`.
+            frac: Fraction in `[0.0, 1.0]` to keep (`float`, or a per-stratum
+                `dict` when `strata` is set). Mutually exclusive with `n`.
+            by: Column(s) identifying groups kept or dropped as a whole.
+            strata: Column(s) to sample within independently.
+            seed: Integer seed for repeatable sampling (`None` draws randomly).
+            prob_col: Optional output `float` column recording each row's
+                inclusion probability.
+
+        Examples:
+            ```py
+            chain.sample(100)                                # 100 random rows
+            chain.sample(frac=0.1, seed=42)                  # repeatable 10% sample
+            chain.sample(50, strata="label", seed=42)        # up to 50 rows per label
+            chain.sample(
+                {"cat": 100, "dog": 20},                     # per-label quotas
+                strata="label",
+                seed=42,
+                prob_col="sample_prob",
+            )
+
+            # Stratified 80/20 train/test split with no episode leakage:
+            test = chain.sample(frac=0.2, by="episode_id", strata="label", seed=42)
+            train = chain.subtract(test, on="episode_id")
+            ```
 
         Note:
-            Samples are not deterministic, and streamed/paginated queries or
-            multiple workers will draw samples with replacement.
+            With `seed`, sampling is deterministic within the same environment;
+            pass `by=<stable_id>` for stability across runs and environments.
         """
-        return self._evolve(query=self._query.sample(n))
+        from .sample import sample_chain
+
+        return sample_chain(
+            self,
+            n=n,
+            frac=frac,
+            by=by,
+            strata=strata,
+            seed=seed,
+            prob_col=prob_col,
+        )
 
     @resolve_columns
     def filter(self, *args: Any) -> "Self":
