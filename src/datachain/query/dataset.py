@@ -254,7 +254,6 @@ class QueryState:
         self.limited = False
         self.offset_applied = False
         self.distinct = False
-        # What the mutate() steps in the current SELECT compute.
         self.mutated: tuple[Label, ...] = ()
 
     @property
@@ -274,8 +273,7 @@ class QueryState:
         # Some warehouses need dialect-specific LIMIT/OFFSET normalization
         # before the query is wrapped.
         query = self.warehouse.normalize_limit_offset(query)
-        # A CTE keeps long chains flat: SQLite before 3.46 can't parse more than
-        # 15 nested SELECTs.
+        # SQLite before 3.46 can't parse more than 15 nested SELECTs.
         sub = query.cte()
         new_query = sqlalchemy.select(*sub.c).select_from(sub)
 
@@ -2224,7 +2222,6 @@ class SQLMutate(SQLClause):
         return _expr_columns(self.args)
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        # Consecutive mutates share one SELECT while none reads what another writes.
         reads = self.used_columns()
         earlier_reads = _expr_columns(state.mutated)
         if not state.mutated or reads is None or earlier_reads is None:
@@ -3261,8 +3258,7 @@ class DatasetQuery:
             # in-flight selectable, or manage flags themselves, opt out.
             if step.resets_query_state_after_apply:
                 state.reset()
-            # A WHERE added next to a mutate() would not see the new columns, and
-            # would change the rows its window functions run over.
+            # A later WHERE must run after the new columns and window functions.
             if state.mutated and not (
                 later_steps and isinstance(later_steps[0], SQLMutate)
             ):
