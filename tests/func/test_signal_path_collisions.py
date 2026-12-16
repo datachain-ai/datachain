@@ -762,3 +762,28 @@ def test_diff_rejects_nested_multiarm_union_key(test_session):
     with pytest.raises(DataChainColumnError) as exc:
         left.diff(right, on="k")
     assert "k" in str(exc.value)
+
+
+def test_diff_preserves_deleted_key_model_when_left_is_optional_and_right_is_required(
+    test_session,
+):
+    """``diff`` reconstructs deleted key models when left is ``Optional[Model]``."""
+    left = dc.read_values(
+        id=[1, 2],
+        k=[Inner(x=1), Inner(x=3)],
+        output={"id": int, "k": Inner | None},
+        session=test_session,
+    )
+    right = dc.read_values(
+        id=[1, 2],
+        k=[Inner(x=1), Inner(x=2)],
+        output={"id": int, "k": Inner},
+        session=test_session,
+    )
+    assert left.diff(right, on="k", same=True, status_col="diff").order_by(
+        "diff"
+    ).to_list("diff", "k") == [
+        ("A", Inner(x=3)),
+        ("D", Inner(x=2)),
+        ("S", Inner(x=1)),
+    ]

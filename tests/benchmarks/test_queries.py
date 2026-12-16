@@ -354,3 +354,15 @@ def test_map_unused_wide_column(benchmark, test_session):
         )
 
     assert benchmark(run) == NUM_JSON_OBJECTS
+
+
+def test_flat_multi_operand_mutate_schema_plan(benchmark, test_session):
+    chain = dc.read_values(x=[1, 2], session=test_session)
+    expr = C("x")
+    for _ in range(4095):
+        expr = expr + C("x")
+
+    def run():
+        return chain.mutate(total=expr).schema["total"]
+
+    assert benchmark(run) is int

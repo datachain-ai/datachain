@@ -331,3 +331,41 @@ def test_ifelse_with_string_greatest_preserves_str_type(test_session):
         ("beta", "beta"),
         ("z", "tail"),
     ]
+
+
+def test_func_get_element_over_non_optional_list_is_nullable(test_session):
+    """Out-of-bounds ``array.get_element`` over ``list[T]`` yields ``T | None``."""
+    out = (
+        dc.read_values(
+            id=[1, 2],
+            words=[["hi"], []],
+            nums=[[10], []],
+            floats=[[1.5], []],
+            text=["a b", None],
+            output={
+                "id": int,
+                "words": list[str],
+                "nums": list[int],
+                "floats": list[float],
+                "text": str | None,
+            },
+            session=test_session,
+        )
+        .mutate(
+            w0=func.array.get_element("words", 0),
+            n0=func.array.get_element("nums", 0),
+            f0=func.array.get_element("floats", 0),
+            parts=func.string.split("text", " "),
+        )
+        .mutate(p0=func.array.get_element("parts", 0))
+    )
+    assert out.schema["w0"] == str | None
+    assert out.schema["n0"] == int | None
+    assert out.schema["f0"] == float | None
+    assert out.schema["p0"] == str | None
+    out.save("get_element_non_optional_list")
+    reloaded = dc.read_dataset("get_element_non_optional_list", session=test_session)
+    assert reloaded.order_by("id").to_list("w0", "n0", "f0", "p0") == [
+        ("hi", 10, 1.5, "a"),
+        (None, None, None, None),
+    ]

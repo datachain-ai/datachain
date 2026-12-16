@@ -391,12 +391,23 @@ def test_mutate_rejects_incompatible_nested_container(test_session, copy_fn):
     [
         lambda c: c.mutate(doc__title=func.array.get_element("doc.tags", 0)),
         lambda c: c.mutate(doc__title=func.array.get_element("tags", 0)),
+        lambda c: c.mutate(doc__title=func.array.get_element("req_tags", 0)),
         lambda c: c.mutate(outer__doc__title=func.array.get_element("tags", 0)),
         lambda c: c.mutate(t=func.array.get_element("tags", 0)).mutate(
             doc__title=C("t")
         ),
+        lambda c: c.mutate(t=func.array.get_element("req_tags", 0)).mutate(
+            doc__title=C("t")
+        ),
     ],
-    ids=["same_doc_tags", "top_tags", "nested_outer_tags", "two_step_top_tags"],
+    ids=[
+        "same_doc_tags",
+        "top_tags",
+        "req_top_tags",
+        "nested_outer_tags",
+        "two_step_top_tags",
+        "two_step_req_top_tags",
+    ],
 )
 def test_mutate_array_get_element_rejected_for_required_field(test_session, bad_call):
     """Writing nullable ``array.get_element`` into a required string field raises."""
@@ -412,6 +423,7 @@ def test_mutate_array_get_element_rejected_for_required_field(test_session, bad_
     chain = dc.read_values(
         id=[1, 2],
         tags=[["a"], [None]],
+        req_tags=[["a"], []],
         doc=[_Doc(title="x"), _Doc(title="y")],
         outer=[
             _OuterDoc(doc=_Doc(title="x"), n=1),
@@ -420,6 +432,7 @@ def test_mutate_array_get_element_rejected_for_required_field(test_session, bad_
         output={
             "id": int,
             "tags": list[str | None],
+            "req_tags": list[str],
             "doc": _Doc | None,
             "outer": _OuterDoc | None,
         },
@@ -444,6 +457,7 @@ def test_mutate_array_get_element_allowed_for_optional_field(test_session):
     chain = dc.read_values(
         id=[1, 2],
         tags=[["a"], [None]],
+        req_tags=[["a"], []],
         doc=[_Doc(title="x"), _Doc(title="y")],
         outer=[
             _OuterDoc(doc=_Doc(title="x"), n=1),
@@ -452,16 +466,19 @@ def test_mutate_array_get_element_allowed_for_optional_field(test_session):
         output={
             "id": int,
             "tags": list[str | None],
+            "req_tags": list[str],
             "doc": _Doc | None,
             "outer": _OuterDoc | None,
         },
         session=test_session,
     )
     updated = chain.mutate(
-        doc__opt_title=func.array.get_element("tags", 0),
+        doc__opt_title=func.array.get_element("req_tags", 0),
         outer__doc__opt_title=func.array.get_element("tags", 0),
     )
-    assert updated.order_by("id").to_list("id", "doc", "outer") == [
+    updated.save("get_element_optional_field")
+    reloaded = dc.read_dataset("get_element_optional_field", session=test_session)
+    assert reloaded.order_by("id").to_list("id", "doc", "outer") == [
         (
             1,
             _Doc(title="x", opt_title="a", tags=[]),

@@ -168,3 +168,46 @@ def test_delta_on_rejects_missing_or_double_underscore_key(test_session, key):
         dc.read_dataset(
             "delta_dunder_src", delta=True, delta_on=key, session=test_session
         ).save("delta_dunder_dst")
+
+
+def test_delta_trailing_underscore_key_removes_deleted_rows_across_versions(
+    test_session,
+):
+    """Incremental delta with trailing-underscore key drops deleted source rows."""
+
+    class _Item(DataModel):
+        b: int
+
+    dc.read_values(
+        file_=[_Item(b=1), _Item(b=2)],
+        session=test_session,
+    ).save("trailing_inc_src")
+    v1 = (
+        dc.read_dataset(
+            "trailing_inc_src",
+            delta=True,
+            delta_on="file_.b",
+            delta_result_on="file",
+            session=test_session,
+        )
+        .mutate(file=C("file_.b"))
+        .save("trailing_inc_res")
+    )
+    assert v1.order_by("file").to_values("file") == [1, 2]
+
+    dc.read_values(
+        file_=[_Item(b=2), _Item(b=3)],
+        session=test_session,
+    ).save("trailing_inc_src")
+    v2 = (
+        dc.read_dataset(
+            "trailing_inc_src",
+            delta=True,
+            delta_on="file_.b",
+            delta_result_on="file",
+            session=test_session,
+        )
+        .mutate(file=C("file_.b"))
+        .save("trailing_inc_res")
+    )
+    assert v2.order_by("file").to_values("file") == [2, 3]

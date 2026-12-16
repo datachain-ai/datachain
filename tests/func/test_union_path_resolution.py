@@ -435,9 +435,19 @@ def test_merge_hides_nested_hidden_fields_in_pandas(test_session, inner):
     [
         lambda c: c.select("u._type_tag"),
         lambda c: c.select("u___type_tag"),
+        lambda c: c.select(C("u._type_tag")),
+        lambda c: c.select(leaked=C("u._type_tag").label("foo")),
+        lambda c: c.select(leaked=func.cast(C("u._type_tag"), str)),
         lambda c: c.select_except("u._type_tag"),
     ],
-    ids=["select_dot", "select_col", "select_except"],
+    ids=[
+        "select_dot",
+        "select_dunder",
+        "select_col",
+        "select_label",
+        "select_cast",
+        "select_except",
+    ],
 )
 def test_type_tag_columns_rejected_in_select(test_session, op):
     """Internal type-tag columns cannot be selected or excluded via ``select``."""
@@ -554,3 +564,44 @@ def test_filter_double_underscore_col_ref_on_dunder_model_field(test_session):
         session=test_session,
     )
     assert nested.filter(C("v__user__id") == 10).to_values("id") == [1]
+
+
+def test_map_params_resolves_union_arm_shorthand(test_session):
+    """``map(params=['u.a'])`` resolves a unique union arm shorthand path."""
+    chain = dc.read_values(
+        id=[1, 2],
+        u=[_Foo(a=7), 3],
+        output={"id": int, "u": _Foo | int},
+        session=test_session,
+    )
+    res = chain.map(
+        out=lambda v: -1 if v is None else v,
+        params=["u.a"],
+        output=int,
+    )
+    assert res.order_by("id").to_values("out") == [7, -1]
+
+
+def test_map_params_union_shorthand_does_not_read_double_underscore_sibling(
+    test_session,
+):
+    """``map(params=['u.a'])`` reads the union arm, not sibling ``u__a``."""
+    chain = dc.read_values(
+        id=[1, 2],
+        u=[_Foo(a=7), 3],
+        u__a=[100, 200],
+        output={"id": int, "u": _Foo | int, "u__a": int},
+        session=test_session,
+    )
+    from_union = chain.map(
+        out=lambda v: -1 if v is None else v,
+        params=["u.a"],
+        output=int,
+    )
+    from_sibling = chain.map(
+        out=lambda v: v,
+        params=["u__a"],
+        output=int,
+    )
+    assert from_union.order_by("id").to_values("out") == [7, -1]
+    assert from_sibling.order_by("id").to_values("out") == [100, 200]

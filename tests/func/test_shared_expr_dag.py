@@ -131,3 +131,31 @@ def test_shared_dag_depth_64_schema_build(test_session, family, mode, expected_t
     else:
         out = chain.mutate(res=expr)
         assert out.schema["res"] is expected_type
+
+
+def test_flat_multi_operand_arithmetic_preserves_type_and_nullability(test_session):
+    """Flat multi-operand ``+`` preserves inferred type, promotion, and nullability."""
+    chain = dc.read_values(
+        x=[1, 2],
+        f=[0.5, 0.5],
+        opt=[10, None],
+        output={"x": int, "f": float, "opt": int | None},
+        session=test_session,
+    )
+    sum_20 = C("x")
+    for _ in range(19):
+        sum_20 = sum_20 + C("x")
+
+    out = chain.mutate(
+        s_int=sum_20,
+        s_float=sum_20 + C("f"),
+        s_opt=sum_20 + C("opt"),
+    ).save("flat_multi_operand_arith")
+
+    assert out.schema["s_int"] is int
+    assert out.schema["s_float"] is float
+    assert out.schema["s_opt"] == int | None
+    assert out.order_by("x").to_list("s_int", "s_float", "s_opt") == [
+        (20, 20.5, 30),
+        (40, 40.5, None),
+    ]
