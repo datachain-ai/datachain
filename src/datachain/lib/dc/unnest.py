@@ -172,9 +172,7 @@ def unnest_chain(
     if not isinstance(col, str) or not col:
         raise DataChainParamsError("unnest() requires a non-empty column name")
 
-    node = resolve_node(
-        chain.signals_schema.graph, col, allow_dunder=True, allow_subtree=False
-    )
+    node = resolve_node(chain.signals_schema.graph, col, allow_subtree=False)
     col_type, db_col = node.typ, node.db_name
     base_values = chain.signals_schema.clone_without_sys_signals().values
     is_nested = col not in base_values

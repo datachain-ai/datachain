@@ -299,7 +299,6 @@ def _resolve_scalar_expr(
         node = resolve_node(
             signals_schema.graph,
             item,
-            allow_dunder=True,
             allow_subtree=True,
             allow_tagged_root=False,
         )
@@ -395,7 +394,7 @@ def _resolve_col_node(
             f"group_runs() '{param_name}' column name must be non-empty"
         )
     return (
-        resolve_node(signals_schema.graph, col, allow_dunder=True, allow_subtree=True),
+        resolve_node(signals_schema.graph, col, allow_subtree=True),
         raw,
     )
 

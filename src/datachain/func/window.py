@@ -144,7 +144,9 @@ class Window:
         )
         order_by_raw = _resolve_window_cols(self.order_by, signals_schema)
         if use_frame and self.range_ is not None:
-            _validate_range_order_by(order_by_raw, signals_schema)
+            _validate_range_order_by(
+                _normalize_window_cols(self.order_by) or [], signals_schema
+            )
         # NULLS LAST so window ordering matches across backends (SQLite
         # orders NULLs first by default, ClickHouse last).
         order_by = [_window_order_col(item, self.desc) for item in order_by_raw]
@@ -196,9 +198,10 @@ def _resolve_window_col(
     expand_model: bool = False,
 ) -> list[Any]:
     key, modifiers = _unwrap_order_modifiers(key)
-    if not isinstance(key, (str, Column)) or (
-        isinstance(key, Column) and (not key.name or signals_schema is None)
-    ):
+    is_col_ref = isinstance(key, str) or (
+        isinstance(key, Column) and bool(key.name) and signals_schema is not None
+    )
+    if not is_col_ref:
         resolved_expr: Any = (
             bind_expr(key, signals_schema.graph).sa_expr
             if signals_schema is not None and isinstance(key, ColumnElement)
@@ -213,7 +216,6 @@ def _resolve_window_col(
     resolved = resolve_node(
         signals_schema.graph,
         key,
-        allow_dunder=True,
         allow_subtree=True,
         allow_tagged_root=False,
     )
@@ -276,9 +278,7 @@ def _validate_range_order_by(
         return
     key, _ = _unwrap_order_modifiers(order_by_raw[0])
     if isinstance(key, (str, Column)):
-        order_type = resolve_node(
-            signals_schema.graph, key, allow_dunder=True, allow_subtree=False
-        ).typ
+        order_type = resolve_node(signals_schema.graph, key, allow_subtree=False).typ
     else:
         order_type = bind_expr(key, signals_schema.graph).py_type
     order_inner, _ = unwrap_optional(order_type)
