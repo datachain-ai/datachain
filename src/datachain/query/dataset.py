@@ -77,7 +77,7 @@ from datachain.lib.signal_schema import (
     merge_root_mapping,
 )
 from datachain.lib.udf import _get_cache, _Progress
-from datachain.lib.utils import unique_name
+from datachain.lib.utils import DataChainParamsError, unique_name
 from datachain.progress import (
     CombinedDownloadCallback,
     TqdmCombinedDownloadCallback,
@@ -109,8 +109,10 @@ if TYPE_CHECKING:
 
     from datachain.catalog import Catalog
     from datachain.data_storage import AbstractWarehouse
+    from datachain.data_storage.warehouse import UnnestColumnSpec
     from datachain.dataset import DatasetRecord
     from datachain.lib.udf import UDFAdapter, UDFPart, UDFResult
+    from datachain.query.pair_by import SQLPairBy
 
     P = ParamSpec("P")
 
@@ -2231,8 +2233,26 @@ class SQLMutate(SQLClause):
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
 
+        def bind(element, **_kwargs):
+            if isinstance(element, SelectBase):
+                return element
+            if (
+                isinstance(element, C)
+                and element.table is None
+                and (col := original_subquery.c.get(element.name)) is not None
+            ):
+                return (
+                    sqlalchemy.type_coerce(col, element.type)
+                    if not isinstance(element.type, sa.types.NullType)
+                    and element.type is not col.type
+                    else col
+                )
+            return None
+
+        mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
+
         # Create intermediate subquery to properly handle window functions
-        intermediate_query = sqlalchemy.select(*base_cols, *self.args).select_from(
+        intermediate_query = sqlalchemy.select(*base_cols, *mutated_cols).select_from(
             original_subquery
         )
         intermediate_subquery = intermediate_query.subquery()
@@ -2803,7 +2823,7 @@ class SQLGroupBy(SQLClause):
         state.grouped = True
 
 
-class UnionSchemaMismatchError(ValueError):
+class UnionSchemaMismatchError(DataChainParamsError, ValueError):
     """Union input columns mismatch."""
 
     @classmethod
@@ -2904,7 +2924,7 @@ def _used_columns(steps: Sequence[Step]) -> set[str] | None:
     used: set[str] = set()
     bounded = False
     for step in steps:
-        if not bounded and isinstance(step, UDFSignal):
+        if not bounded and isinstance(step, UDFStep) and not step.bounds_columns:
             return None
         if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
             break  # later steps sit behind a subquery boundary
@@ -2942,6 +2962,7 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
 def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
+        and step.bounds_columns
         and step.udf.inner.projectable
         and (
             projected := step.udf.inner.project(
@@ -3505,6 +3526,66 @@ class DatasetQuery:
         query.steps.append(SQLGroupBy(cols, group_by))
         return query
 
+    @detach
+    def unnest(
+        self,
+        source_col: str,
+        output_columns: "Sequence[UnnestColumnSpec]",
+        *,
+        drop_source: bool = True,
+        index_col: tuple[str, Any] | None = None,
+        keep_empty: bool = False,
+    ) -> "Self":
+        from .unnest import SQLUnnest
+
+        query = self.clone()
+        query.steps.append(
+            SQLUnnest(
+                source_col=source_col,
+                output_columns=tuple(output_columns),
+                drop_source=drop_source,
+                index_col=index_col,
+                keep_empty=keep_empty,
+            )
+        )
+        return query
+
+    @detach
+    def group_runs(
+        self,
+        *,
+        where: ColumnElement,
+        partition_cols: Sequence[str],
+        order_by: Sequence[ColumnElement],
+        time_col: str | None = None,
+        time_sql_type: Any = None,
+        duration_sql_type: Any = None,
+        is_datetime_time: bool = False,
+        max_gap: float | None = None,
+        index_col: str | None = None,
+        aggregates: Sequence[Label] = (),
+        agg_input_cols: Sequence[str] = (),
+    ) -> "Self":
+        from .group_runs import SQLGroupRuns
+
+        query = self.clone()
+        query.steps.append(
+            SQLGroupRuns(
+                where=where,
+                partition_cols=tuple(partition_cols),
+                order_by=tuple(order_by),
+                time_col=time_col,
+                time_sql_type=time_sql_type,
+                duration_sql_type=duration_sql_type,
+                is_datetime_time=is_datetime_time,
+                max_gap=max_gap,
+                index_col=index_col,
+                aggregates=tuple(aggregates),
+                agg_input_cols=tuple(agg_input_cols),
+            )
+        )
+        return query
+
     def _synthesized_added_file_columns(self) -> set[str]:
         """DB column names synthesized from ``File._ADDED_COLUMNS`` for a legacy
         stored table that physically lacked them."""
@@ -3560,6 +3641,12 @@ class DatasetQuery:
             theirs.lance_storage_options | ours.lance_storage_options
         )
         return self.session._with_catalog(catalog)
+
+    @detach
+    def pair_by(self, step: "SQLPairBy") -> "Self":
+        query = self.clone()
+        query.steps.append(step)
+        return query
 
     def union(self, dataset_query: "DatasetQuery") -> "DatasetQuery":
         self._check_same_database(dataset_query)
@@ -3715,11 +3802,12 @@ class DatasetQuery:
         namespace: str | None = None,
         project: str | None = None,
         input_schema: SignalSchema | None = None,
+        step_cls: type[RowGenerator] = RowGenerator,
     ) -> "Self":
         query = self.clone()
         steps = query.steps
         steps.append(
-            RowGenerator(
+            step_cls(
                 udf,
                 self.session,
                 partition_by=partition_by,

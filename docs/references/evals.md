@@ -6,7 +6,8 @@ broke policy, or a video finished its task takes judgment—that is what
 `evals.judge()` is for.
 
 Pass `evals.judge()` to `.map()` to get a `Score` column (`value`, `status`,
-`reason`).
+`reason`), and `evals.pair_by()` to turn grouped scored candidates into
+high/low preference pairs.
 
 ```python
 import datachain as dc
@@ -38,3 +39,5 @@ scored = (
 ::: datachain.evals.JudgeSpec
 
 ::: datachain.evals.judge
+
+::: datachain.evals.pair_by

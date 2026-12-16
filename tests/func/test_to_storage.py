@@ -435,12 +435,17 @@ def test_to_storage_keyboard_interrupt_does_not_lock_cleanup(
             from datachain.lib.file import File
 
             original_export = File.export
-            signaled = threading.Event()
+            signal_lock = threading.Lock()
+            signaled = False
 
             def patched_export(self, *args, **kwargs):
-                if not signaled.is_set():
-                    signaled.set()
-
+                global signaled
+                should_signal = False
+                with signal_lock:
+                    if not signaled:
+                        signaled = True
+                        should_signal = True
+                if should_signal:
                     def interrupt():
                         time.sleep(0.2)
                         signal.raise_signal(signal.SIGINT)

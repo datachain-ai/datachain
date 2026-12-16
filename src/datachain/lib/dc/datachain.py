@@ -10,6 +10,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
 from contextlib import closing
+from datetime import timedelta
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -57,8 +58,6 @@ from datachain.lib.data_model import (
     StandardType,
     arm_selector,
     dict_to_data_model,
-    union_layout,
-    unwrap_optional,
 )
 from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
 from datachain.lib.file import ExportPlacement as FileExportPlacement
@@ -97,8 +96,6 @@ from datachain.query.dataset import (
     DatasetQuery,
     PartitionByType,
     RegenerateSystemColumns,
-    UnionSchemaMismatchError,
-    _added_file_column_expr,
 )
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import path as pathfunc
@@ -715,6 +712,149 @@ class DataChain:
 
         return self.map(json_to_model, params=col, output={column: model})
 
+    @delta_disabled  # type: ignore[arg-type]
+    def unnest(
+        self,
+        col: str,
+        *,
+        output: str | None = None,
+        index: str | None = None,
+        keep_empty: bool = False,
+    ) -> "Self":
+        """Expand a list or sequence column into one row per element.
+
+        Unlike :meth:`explode` (which expands a JSON object ``dict`` or ``str``
+        column 1:1 into structured model columns using a Python UDF),
+        ``unnest`` expands a sequence column 1:N into rows directly in the query
+        engine with no Python UDF overhead.
+
+        Args:
+            col: Name of the list or sequence column to unnest (e.g.
+                ``"tags"`` or ``"doc.tags"``).
+            output: Optional name for the unnested output column. Defaults to
+                ``col`` for top-level columns (replacing the sequence column).
+                Required when ``col`` is a nested field (e.g. ``"doc.tags"``).
+            index: Optional column name for the 0-based element index
+                (``int``, or ``int | None`` when ``keep_empty=True``).
+            keep_empty: If ``True``, rows with empty sequences or ``None`` are
+                preserved with ``None`` for the unnested column (and ``index``).
+                On backends without nullable array columns (such as ClickHouse),
+                unnesting a nested sequence (e.g. ``list[list[T]]``) preserves
+                empty rows with ``[]`` instead of ``None`` for the unnested
+                value while ``index`` is still ``None``. Defaults to ``False``.
+
+        Returns:
+            DataChain: A new DataChain with one row per sequence element.
+
+        Example:
+            ```py
+            import datachain as dc
+
+            chain = dc.read_values(id=[1, 2], tags=[["a", "b"], ["c"]])
+            unnested = chain.unnest("tags", output="tag", index="idx")
+            unnested.order_by("id", "idx").to_list()
+            # [(1, "a", 0), (1, "b", 1), (2, "c", 0)]
+            ```
+        """
+        from .unnest import unnest_chain
+
+        return unnest_chain(
+            self, col, output=output, index=index, keep_empty=keep_empty
+        )
+
+    @delta_disabled  # type: ignore[arg-type]
+    def group_runs(
+        self,
+        *conditions: str | ColumnExpr | Func | Function,
+        time: str | Column | None = None,
+        partition_by: str | Column | Sequence[str | Column] | None = None,
+        order_by: (
+            str | ColumnExpr | Function | Sequence[str | ColumnExpr | Function] | None
+        ) = None,
+        max_gap: float | timedelta | None = None,
+        index: str | None = None,
+        **aggregates: Func,
+    ) -> "Self":
+        """Collapse contiguous matching rows into one summary row per run.
+
+        Runs are detected directly in the query engine with no Python UDF
+        overhead within each ``partition_by`` group (or across the whole chain
+        when ``partition_by=None``). Multiple ``*conditions`` are combined
+        with logical AND, and rows where any condition evaluates to ``False``
+        or ``None`` break runs.
+
+        When ``time`` is provided, rows with ``time=None`` are excluded before
+        run detection, and each run reports the closed interval
+        ``[start, end]`` (a single-row run has ``duration == 0`` and
+        ``count == 1``). ``duration`` is expressed in ``time`` units for
+        numeric columns, or ``float`` seconds for ``datetime`` columns.
+        When ``time`` is ``None``, ``order_by`` is required and ``start``,
+        ``end``, and ``duration`` are omitted from the output.
+
+        Args:
+            *conditions: One or more boolean predicates (``ColumnExpr``,
+                scalar ``Func``, or ``bool`` column name). Multiple predicates
+                are AND-combined, and ``None`` breaks runs.
+            time: Optional numeric (``int``, ``float``) or ``datetime`` column
+                used to compute ``start``, ``end``, and ``duration``. Rows
+                where ``time`` is ``None`` are excluded before run detection.
+            partition_by: Optional partition key column name(s) or ``Column``
+                reference(s). If ``None`` or empty, the entire chain is treated
+                as a single partition.
+            order_by: Ordering column(s) or expression(s) within each
+                partition. Defaults to ``time`` ascending when ``time`` is
+                provided; required when ``time`` is ``None``. Include a
+                deterministic tie-breaker column if ``order_by`` can have ties.
+            max_gap: Optional non-negative threshold along ``time``. Splits a
+                matching run whenever the gap between consecutive matching rows
+                exceeds ``max_gap`` (it does not bridge ``False`` rows).
+                ``timedelta`` is supported when ``time`` is a ``datetime``
+                column.
+            index: Optional column name for a 0-based run index per partition
+                (assigned before any subsequent ``.filter()``). Omitted by
+                default.
+            **aggregates: Named aggregate ``Func`` expressions (such as
+                ``func.max("speed")`` or ``func.avg("score")``) evaluated on
+                the matching rows in each run.
+
+        Returns:
+            DataChain: A new DataChain with columns
+            ``*partition_by, [index,] [start, end, duration,] count, **aggregates``.
+
+        Example:
+            ```py
+            import datachain as dc
+            from datachain import C, func
+
+            chain = dc.read_values(
+                id=["a"] * 4,
+                t=[1, 2, 3, 4],
+                speed=[12, 15, 2, 14],
+            )
+            runs = chain.group_runs(
+                C("speed") > 10,
+                time="t",
+                partition_by="id",
+                index="run_idx",
+                peak_speed=func.max("speed"),
+            )
+            runs.order_by("run_idx").to_list()
+            # [("a", 0, 1, 2, 1, 2, 15), ("a", 1, 4, 4, 0, 1, 14)]
+            ```
+        """
+        from .group_runs import group_runs_chain
+
+        return group_runs_chain(
+            self,
+            *conditions,
+            time=time,
+            partition_by=partition_by,
+            order_by=order_by,
+            max_gap=max_gap,
+            index=index,
+            **aggregates,
+        )
+
     @property
     def namespace_name(self) -> str:
         """Current namespace name in which the chain is running."""
@@ -829,8 +969,6 @@ class DataChain:
                 file=sys.stderr,
             )
 
-        # Schema preparation
-        schema = self.signals_schema.clone_without_sys_signals().serialize()
         params_hash = delta_params_hash(self._query.delta_sources())
 
         # Handle retry and delta functionality
@@ -842,7 +980,6 @@ class DataChain:
                 name=name,
                 version=version,
                 project=project,
-                schema=schema,
                 description=description,
                 attrs=attrs,
                 update_version=update_version,
@@ -856,6 +993,7 @@ class DataChain:
 
         if not result:
             # calculate chain if we already don't have result from checkpoint or delta
+            schema = self.signals_schema.clone_without_sys_signals().serialize()
             result = self._evolve(
                 query=self._query.save(
                     name=name,
@@ -1099,7 +1237,6 @@ class DataChain:
         name: str,
         version: str | None,
         project: Project,
-        schema: dict,
         description: str | None,
         attrs: list[str] | None,
         update_version: str | None,
@@ -1131,18 +1268,27 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
+            result_schema = result_ds.signals_schema.clone_without_sys_signals()
+            saved_schema = (
+                SignalSchema(
+                    {"sys": self.signals_schema.values["sys"]} | result_schema.values
+                )
+                if "sys" in self.signals_schema.values
+                else result_schema
+            )
             saved = self._evolve(
                 query=result_ds._query.save(
                     name=name,
                     version=version,
                     project=project,
-                    feature_schema=schema,
+                    feature_schema=result_schema.serialize(),
                     dependencies=dependencies,
                     description=description,
                     attrs=attrs,
                     update_version=update_version,
                     **kwargs,
-                )
+                ),
+                signal_schema=saved_schema,
             )
             if params_hash is not None:
                 assert saved.version is not None
@@ -1419,6 +1565,18 @@ class DataChain:
                     f"{method}() requires a {target_class.__name__} instance; "
                     "use map() with Mapper or batch_map() with BatchMapper"
                 )
+            if (
+                batch is None
+                and (not isinstance(fn, UDFBase) or isinstance(fn, Mapper))
+                and inspect.isgeneratorfunction(
+                    fn.process if isinstance(fn, Mapper) else fn
+                )
+            ):
+                raise DataChainParamsError(
+                    "map() expects one result per input row (1:1), not a generator "
+                    "function. Use .flat_map() to emit multiple rows while keeping "
+                    "parent columns, or .gen() to replace columns."
+                )
         if len(signal_map) > 1:
             udf_obj = self._build_multi_signal_mapper(
                 func, params, output, signal_map, batch=batch
@@ -1533,6 +1691,44 @@ class DataChain:
                 self._setup,
                 is_batch=True,
             )
+
+    def flat_map(
+        self,
+        func: Callable | Generator | BoundSpec | None = None,
+        params: str | Sequence[str] | None = None,
+        output: OutputType = None,
+        *,
+        keep_empty: bool = False,
+        index: str | None = None,
+        **signal_map,
+    ) -> "Self":
+        """Expand each row into 0 or more rows while keeping all parent columns.
+
+        Input-output relationship: 1:N. The function may yield items or return a
+        `list[T]`. Use `keep_empty=True` to retain parent rows that produce 0
+        items (output columns become `None`, or `[]`/`{}` for collections), and
+        `index="col"` to add a 0-based per-parent item index. For schema-replacing
+        1:N expansion, use `gen()`.
+
+        Example:
+            ```py
+            def tokenize(text: str) -> list[str]:
+                return text.split()
+
+            chain = chain.flat_map(token=tokenize, index="pos")
+            ```
+        """
+        from .flat_map import apply_flat_map
+
+        return apply_flat_map(
+            self,
+            func=func,
+            params=params,
+            output=output,
+            keep_empty=keep_empty,
+            index=index,
+            signal_map=signal_map,
+        )
 
     def gen(
         self,
@@ -1759,6 +1955,8 @@ class DataChain:
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: Mapping[str, Callable | BoundSpec | UDFBase],
+        *,
+        allow_list_return: bool = False,
     ) -> UDFObjT:
         is_batch = target_class.is_input_batched
         is_generator = target_class.is_output_batched
@@ -1787,6 +1985,7 @@ class DataChain:
             output,
             is_generator,
             is_batch_map=issubclass(target_class, BatchMapper),
+            allow_list_return=allow_list_return,
         )
         for spec in bound_specs:
             spec.validate_output(sign.output_schema, is_generator=is_generator)
@@ -2696,189 +2895,24 @@ class DataChain:
         )
         return self._evolve(query=query, signal_schema=merged), renames
 
-    def _align_optional_for_union(self, other: "Self") -> "tuple[Self, Self]":
-        """Promote a plain ``T`` to ``Optional[T]`` when unioned with an
-        ``Optional[T]`` side, so the result schema doesn't claim ``T`` while the
-        rows hold ``None``. The plain side gets nullable leaves and, for an
-        ``Optional[DataModel]``, a ``present`` ``_type_tag``.
-        """
-        from datachain.lib.signal_schema import SignalSchema
-
-        lvals = self.signals_schema.values
-        rvals = other.signals_schema.values
-        names = set(lvals) - {"sys"}  # a union's own result has no sys
-        if names != set(rvals) - {"sys"}:
-            return self, other  # genuinely different signals -> let union error
-
-        lprom, rprom = dict(lvals), dict(rvals)
-        left_add: dict[str, Any] = {}
-        right_add: dict[str, Any] = {}
-        sentinel_field = TYPE_TAG_FIELD
-
-        def _present_sentinel(arm: Any) -> Any:
-            # the active arm's selector name; nullable to match the _type_tag column
-            col = literal(arm_selector(arm))
-            col.type = SQLType.as_nullable(python_to_sql(str))
-            return col
-
-        def _nullable_leaf_casts(name: str, promoted: dict[str, Any]) -> dict[str, Any]:
-            # Re-cast leaves to nullable so the UNION keeps NULLs on CH (not 0/"").
-            casts: dict[str, Any] = {}
-            sub = SignalSchema({name: promoted[name]})
-            cols = cast(
-                "list[Column]",
-                sub.db_signals(as_columns=True, include_sentinels=False),
-            )
-            for col in cols:
-                ref = Column(col.name)
-                ref.type = col.type
-                casts[col.name] = ref
-            return casts
-
-        def _promote(
-            name: str, inner: Any, prom: dict[str, Any], add: dict[str, Any]
-        ) -> None:
-            prom[name] = inner | None
-            add.update(_nullable_leaf_casts(name, prom))
-            if ModelStore.is_pydantic(inner):
-                add[f"{name}{DEFAULT_DELIMITER}{sentinel_field}"] = _present_sentinel(
-                    inner
-                )
-
-        for name in names:
-            l_inner, l_opt = unwrap_optional(lvals[name])
-            r_inner, r_opt = unwrap_optional(rvals[name])
-            if l_inner != r_inner or l_opt == r_opt:
-                continue
-            if not l_opt:
-                _promote(name, l_inner, lprom, left_add)
-            if not r_opt:
-                _promote(name, r_inner, rprom, right_add)
-
-        left, right = self, other
-        if left_add:
-            schema = SignalSchema(lprom)
-            left = self._evolve(
-                query=self._query.mutate(new_schema=schema, **left_add),
-                signal_schema=schema,
-            )
-        if right_add:
-            schema = SignalSchema(rprom)
-            right = other._evolve(
-                query=other._query.mutate(new_schema=schema, **right_add),
-                signal_schema=schema,
-            )
-        return left, right
-
-    def _align_added_file_columns_for_union(
-        self, other: "Self"
-    ) -> tuple["Self", "Self"]:
-        """Synthesize missing ``File._ADDED_COLUMNS`` on a narrower ``FilePartial``."""
-
-        def _widen(narrow: "Self", wide: "Self") -> "Self":
-            n_schema = narrow.signals_schema.clone_without_sys_signals()
-            w_schema = wide.signals_schema.clone_without_sys_signals()
-            by_root: dict[str, list[Any]] = {}
-            for info in w_schema.added_file_columns():
-                by_root.setdefault(info.path[0], []).append(info)
-            if not by_root:
-                return narrow
-            n_db = set(cast("list[str]", n_schema.db_signals()))
-            to_add: dict[str, Any] = {}
-            new_values = dict(n_schema.values)
-            for root, infos in by_root.items():
-                if root not in n_schema.values or root not in w_schema.values:
-                    continue
-                w_inner, _ = unwrap_optional(w_schema.values[root])
-                _, n_opt = unwrap_optional(n_schema.values[root])
-                widened_type = (w_inner | None) if n_opt else w_inner
-                n_cols = set(
-                    cast(
-                        "list[str]",
-                        SignalSchema({root: n_schema.values[root]}).db_signals(),
-                    )
-                )
-                w_cols = set(
-                    cast("list[str]", SignalSchema({root: widened_type}).db_signals())
-                )
-                missing = w_cols - n_cols
-                if not missing or not (n_cols <= w_cols):
-                    continue
-                added_map = {DEFAULT_DELIMITER.join(i.path): i for i in infos}
-                if not (missing <= added_map.keys()):
-                    continue
-                root_add: dict[str, Any] = {}
-                valid = True
-                for db_name in missing:
-                    info = added_map[db_name]
-                    parent_path = info.path[:-1]
-                    parent_prefix = (
-                        DEFAULT_DELIMITER.join(parent_path) + DEFAULT_DELIMITER
-                    )
-                    owner = n_schema.file_owner(parent_path, info.field)
-                    if (
-                        owner is None
-                        or getattr(owner, "_partial_fingerprint", None) is None
-                        or info.field in getattr(owner, "_excluded_file_fields", ())
-                        or not any(c.startswith(parent_prefix) for c in n_db)
-                    ):
-                        valid = False
-                        break
-                    presence = n_schema.presence_for_path(parent_path)
-                    root_add[db_name] = _added_file_column_expr(info.field, presence)
-                if valid and root_add:
-                    to_add.update(root_add)
-                    new_values[root] = widened_type
-            if not to_add:
-                return narrow
-            schema = SignalSchema(new_values)
-            return narrow._evolve(
-                query=narrow._query.mutate(new_schema=schema, **to_add),
-                signal_schema=schema,
-            )
-
-        return _widen(self, other), _widen(other, self)
-
     @delta_disabled
-    def union(self, other: "Self") -> "Self":
+    def union(self, other: "Self", *, widen: bool = True) -> "Self":
         """Return the set union of the two datasets.
 
         Parameters:
             other: chain whose rows will be added to `self`.
-        """
-        left, right = self._align_added_file_columns_for_union(other)
-        left, right = left._align_optional_for_union(right)
-        self_schema = left.signals_schema
-        other_schema = right.signals_schema
-        # report a union-vs-other mismatch by signal name, not leaked arm columns
-        lv, rv = self_schema.values, other_schema.values
-        for name in set(lv) & set(rv):
-            if lv[name] != rv[name] and (
-                union_layout(lv[name]) is not None or union_layout(rv[name]) is not None
-            ):
-                raise DataChainColumnError(
-                    name,
-                    f"cannot union a '{SignalSchema._type_to_str(lv[name])}' signal "
-                    f"with a '{SignalSchema._type_to_str(rv[name])}' signal; align "
-                    "the column types before union()",
-                )
-        missing_left, missing_right = self_schema.compare_signals(other_schema)
-        # collapse a union's arm-slot leaves back to the signal name
-        missing_left = {self_schema.multiarm_union_root(c) or c for c in missing_left}
-        missing_right = {
-            other_schema.multiarm_union_root(c) or c for c in missing_right
-        }
-        if missing_left or missing_right:
-            raise UnionSchemaMismatchError.from_column_sets(
-                missing_left,
-                missing_right,
-            )
+            widen: Whether to widen compatible differing schemas automatically
+                (additive `Optional` fields are filled with `None`, and `T` with
+                `T | None` widens to `T | None`). When `False`, enforce strict
+                schema equality and raise `UnionSchemaMismatchError` on any
+                schema mismatch.
 
-        # Evolve, don't mutate `left` in place — it may be the caller's own chain.
-        return left._evolve(
-            query=left._query.union(right._query),
-            signal_schema=self_schema.clone_without_sys_signals(),
-        )
+        Note:
+            Incompatible schemas raise `UnionSchemaMismatchError`.
+        """
+        from .schema_widening import union_chains
+
+        return union_chains(self, other, widen=widen)
 
     @delta_disabled
     def subtract(  # type: ignore[override]

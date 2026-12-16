@@ -22,7 +22,7 @@ from pydantic import BaseModel
 
 ## Always Type Your Python Operations
 
-Every function passed to `map()`, `gen()`, or `agg()` must have a return type annotation. Missing annotations default to `str` and crash at runtime.
+Every function passed to `map()`, `flat_map()`, `gen()`, or `agg()` must have a return type annotation. Missing annotations default to `str` and crash at runtime.
 
 ```python
 # GOOD

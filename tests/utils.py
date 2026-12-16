@@ -53,7 +53,9 @@ LARGE_TREE: dict[str, Any] = {
     },
 }
 
-NUM_TREE = {f"{i:06d}": f"{i}" for i in range(1024)}
+# Used by test_udf_after_limit (.limit(100)); 256 keeps limit coverage while
+# avoiding 1,024 loopback HTTP PUTs that exhaust Windows ephemeral ports.
+NUM_TREE = {f"{i:06d}": f"{i}" for i in range(256)}
 
 
 async def listing_pages(client, prefix="", lo="", hi=None):
