@@ -282,7 +282,7 @@ jobs:
   check:
     if: always()
     needs: [lint, lockfile, datachain, examples]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - uses: re-actors/alls-green@v1.3.0
         with:
