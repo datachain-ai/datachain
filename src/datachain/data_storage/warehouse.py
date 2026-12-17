@@ -302,6 +302,10 @@ class AbstractWarehouse(ABC, Serializable):
             f"{prefix}{namespace}_{project}_{dataset_name}_{version.replace('.', '_')}"
         )
 
+    def fits_dataset_name(self, name: str) -> bool:
+        """Whether a dataset name fits the backend's limits on its length."""
+        return True
+
     def temp_table_name(self) -> str:
         return self.TMP_TABLE_NAME_PREFIX + _random_string(6)
 

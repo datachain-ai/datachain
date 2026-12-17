@@ -2020,7 +2020,12 @@ class Catalog:
         Returns list of ListingInfo objects which are representing specific
         storage listing datasets
         """
-        from datachain.lib.listing import listing_name_prefixes
+        from datachain.lib.listing import (
+            LISTING_PREFIX,
+            is_filtered_listing,
+            listing_name_prefixes,
+            listing_uri_from_name,
+        )
         from datachain.lib.listing_info import ListingInfo
 
         prefixes: list[str | None] = [None]
@@ -2037,6 +2042,12 @@ class Catalog:
                 project=self.metastore.listing_project,
             )
             if is_listing_dataset(d.name)
+            and not is_filtered_listing(d.name)
+            and (
+                not prefix
+                or prefix.startswith(LISTING_PREFIX)
+                or listing_uri_from_name(d.name).startswith(prefix)
+            )
         ]
 
     def ls_dataset_rows(

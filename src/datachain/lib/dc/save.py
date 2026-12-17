@@ -49,7 +49,7 @@ def save_dataset(
     chain_hash = None
     retry_attempt = None
     # Resolve all listings (including sub-queries in union/join) before hashing
-    owner._query.resolve_all_listings()
+    owner._query.resolve_all_listings(narrow=True)
 
     # Calculate hash including dataset name and job context to avoid conflicts
     base_hash = owner._query.hash()

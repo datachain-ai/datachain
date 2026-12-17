@@ -13,6 +13,7 @@ import threading
 import traceback
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from datachain.lib.file import as_file_row
@@ -216,10 +217,11 @@ class Pool:
                 logger.warning("Listing in one process: no listing process runs")
 
     async def list_page(
-        self, prefix: str, start_after: str, token: Any, hi: str | None
+        self, prefix: str, start_after: str, token: Any, hi: str | None, **scan: Any
     ) -> ranges.Page | None:
         """The page after ``token`` (or after ``start_after``) from the least busy
-        child; None when no child runs, or the child fails or dies first."""
+        child; None when no child runs, or the child fails or dies first. ``scan``
+        is the requesting scan's own ``glob`` of keys and rows to ``keep``."""
         if not self.children:
             return None
         proc, replies = min(self.children.items(), key=lambda c: len(c[1]))
@@ -229,7 +231,7 @@ class Pool:
         rid = next(self.ids)
         replies[rid] = reply = asyncio.get_running_loop().create_future()
         try:
-            proc.stdin.write(dump((rid, prefix, start_after, token, hi)))
+            proc.stdin.write(dump((rid, prefix, start_after, token, hi, scan)))
             # not wait_for: on Python 3.11 it drops a cancel that comes with the
             # reply, as when the pool closes, and the cancelled listing hangs
             await asyncio.wait([reply], timeout=REPLY_TIMEOUT)
@@ -335,14 +337,17 @@ async def _serve(
         write_frame(dump(message))
 
     async def reply(
-        rid: int, prefix: str, start_after: str, token: Any, hi: str | None
+        rid: int, prefix: str, start_after: str, token: Any, hi: str | None, scan=()
     ) -> None:
         # None, also when a page fails to pickle: the parent fetches it and raises
         # a lasting error; every request gets an answer
         answer = None
         with suppress(Exception):
-            page = await client._list_page(prefix, start_after, token, hi)
-            encode = client.encode_page or Rows
+            scan = dict(scan)
+            encode: Any = client.encode_page or Rows
+            if keep := scan.pop("keep", None):
+                encode = replace(encode, keep=keep)
+            page = await client._list_page(prefix, start_after, token, hi, **scan)
             answer = dump((rid, (encode(page.rows), *page[1:])))
         write_frame(answer or dump((rid, None)))
 

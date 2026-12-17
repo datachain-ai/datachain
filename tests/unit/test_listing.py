@@ -21,6 +21,7 @@ from datachain.lib.listing import (
     get_listing,
     glob_match,
     is_listing_dataset,
+    listing_name_prefixes,
     listing_uri_from_name,
     parse_listing_uri,
     select_paths,
@@ -399,6 +400,14 @@ def test_listing_of_current_objects_has_its_own_name():
     # neither listing is a prefix of the other, so one is never reused for the other
     assert not current.startswith(full)
     assert not full.startswith(current)
+
+
+def test_listing_name_prefixes_encodes_uri_prefix():
+    uri = "s3://bucket/dc__k0_xlrd/v1.0/"
+    full, _, _ = parse_listing_uri(uri)
+    current, _, _ = parse_listing_uri(uri, versions=False)
+    assert listing_name_prefixes(uri) == [full, current]
+    assert listing_name_prefixes(full) == [full]
 
 
 def _ds_name(uri: str) -> str:

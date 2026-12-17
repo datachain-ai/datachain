@@ -72,10 +72,9 @@ from datachain.lib.data_model import (
 from datachain.lib.file import File
 from datachain.lib.listing import (
     VERSIONS_COMPLETE,
-    ensure_listing,
     is_listing_dataset,
-    resolve_listings,
 )
+from datachain.lib.listing_filter import resolve_query_listings
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import (
     KeyPresence,
@@ -92,7 +91,7 @@ from datachain.progress import (
 )
 from datachain.project import Project
 from datachain.query.merge_validate import MergeValidation
-from datachain.query.pushdown import narrow_step
+from datachain.query.pushdown import _SYS, _names_sys, narrow_step
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
 from datachain.query.udf import UdfInfo
@@ -118,6 +117,7 @@ if TYPE_CHECKING:
     from datachain.data_storage import AbstractWarehouse
     from datachain.data_storage.warehouse import UnnestColumnSpec
     from datachain.dataset import DatasetRecord, DatasetVersion
+    from datachain.lib.listing_filter import RowFilter
     from datachain.lib.udf import UDFAdapter, UDFPart, UDFResult
     from datachain.query.pair_by import SQLPairBy
 
@@ -131,7 +131,9 @@ DatasetDependencyType = tuple["DatasetRecord", str]
 
 
 def _apply_child_query(dq: "DatasetQuery", temp_tables: list[str]) -> sa.Select:
-    return dq.apply_steps(temp_tables=temp_tables, _use_env_chunk=False).select()
+    return dq.apply_steps(
+        temp_tables=temp_tables, _use_env_chunk=False, resolved=True
+    ).select()
 
 
 logger = logging.getLogger("datachain")
@@ -332,6 +334,11 @@ class Step(ABC):
     def sub_queries(self) -> list["DatasetQuery"]:
         """Immediate sub-queries contained in this step."""
         return []
+
+    @property
+    def reads_sub_query_sys(self) -> bool:
+        """Whether the step reads sys.id or sys.rand of its sub-queries' rows."""
+        return False
 
     def replace_sources(
         self,
@@ -2258,12 +2265,16 @@ class RegenerateSystemColumns(Step):
 class SQLSelect(SQLClause):
     bounds_columns: ClassVar[bool] = True
     args: tuple[Function | ColumnElement, ...]
+    implicit_sys: bool = False
 
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
     def used_columns(self) -> set[str] | None:
-        return _expr_columns(self.args) if self.args else None
+        if not self.args:
+            return None
+        cols = _expr_columns(self.args)
+        return cols - _SYS if cols is not None and self.implicit_sys else cols
 
     def apply_sql_clause(self, query) -> Select:
         subquery = query.subquery()
@@ -2493,6 +2504,7 @@ class SQLDistinct(SQLClause):
 class SQLUnion(Step):
     query1: "DatasetQuery"
     query2: "DatasetQuery"
+    from_storage: bool = False
 
     def hash_inputs(self) -> str:
         return hashlib.sha256(
@@ -2645,6 +2657,12 @@ class SQLJoin(Step):
             query1=self.query1.replace_sources(replacements),
             query2=self.query2.replace_sources(replacements),
         )
+
+    @property
+    def reads_sub_query_sys(self) -> bool:
+        predicates = ensure_sequence(self.predicates)
+        on = [p for p in predicates if isinstance(p, (str, ColumnElement))]
+        return _names_sys(_expr_columns(on))
 
     def get_query(
         self,
@@ -3044,7 +3062,8 @@ class DatasetQuery:
         self.ext_settings: dict[str, Any] = {}  # chain settings for external reads
 
         self.list_ds_name: str | None = None
-        self.listing_ds: list[DatasetRecord] = []  # shared with clones
+        self.listing_ds: dict[str, DatasetRecord] = {}  # by name, shared with clones
+        self.listing_keep: RowFilter | None = None  # of the filtered listing read
         self.dialect = self.catalog.warehouse.db.dialect
 
         if name is None:
@@ -3181,22 +3200,15 @@ class DatasetQuery:
         """Setting listing function to be run if needed"""
         self.listing_fn = fn
 
-    def resolve_listing(self, dataset: "DatasetRecord | None" = None) -> None:
+    def resolve_listing(self) -> None:
         """Runs listing pre-step if needed"""
-        if self.list_ds_name and not self.starting_step:
-            if not self.listing_ds:
-                self.listing_ds.append(
-                    dataset
-                    or ensure_listing(
-                        self.list_ds_name,
-                        self.catalog,
-                        self.listing_fn,
-                        update=self.update,
-                    )
-                )
+        resolve_query_listings(self, recursive=False)
 
-            # at this point we know what is our starting listing dataset name
-            self._set_starting_step(self.listing_ds[0])
+    def resolve_all_listings(self, narrow: bool = False) -> None:
+        """Resolve query leaves once per snapshot before compiling their SQL."""
+        resolve_query_listings(self, narrow=narrow)
+
+    def _check_complete_listing(self) -> None:
         if self.require_complete_listing and self.starting_step is not None:
             version = self.starting_step.dataset.get_version(
                 self.starting_step.dataset_version
@@ -3207,18 +3219,12 @@ class DatasetQuery:
                     "with versions='all' to refresh it"
                 )
 
-    def _unresolved_listings(self) -> Iterator["DatasetQuery"]:
-        if (self.list_ds_name and not self.starting_step) or (
-            self.require_complete_listing and self.starting_step is not None
-        ):
-            yield self
-        for step in self.steps:
-            for sub_query in step.sub_queries:
-                yield from sub_query._unresolved_listings()
-
-    def resolve_all_listings(self) -> None:
-        """Resolve query leaves once per snapshot before compiling their SQL."""
-        resolve_listings(self._unresolved_listings())
+    def _read_listing(self, dataset: "DatasetRecord", keep: "RowFilter | None") -> None:
+        self.listing_ds[dataset.name] = dataset
+        self.listing_keep = keep
+        self.version = None  # a listing is read at its latest version
+        self._set_starting_step(dataset)
+        self._check_complete_listing()
 
     def _apply_chunk_steps(
         self, query: "DatasetQuery", *, _use_env_chunk: bool
@@ -3294,15 +3300,23 @@ class DatasetQuery:
             query.steps.insert(0, SQLFilter((C.sys__rand % total == index,)))
 
     def apply_steps(
-        self, temp_tables: list[str] | None = None, *, _use_env_chunk: bool = True
+        self,
+        temp_tables: list[str] | None = None,
+        *,
+        uses_sys: bool = False,
+        _use_env_chunk: bool = True,
+        resolved: bool = False,
     ) -> QueryGenerator:
         """
         Apply the steps in the query and return the resulting
-        sqlalchemy.SelectBase.
+        sqlalchemy.SelectBase. ``resolved`` is for a sub-query: the query that
+        reads it resolves its listings, which the steps above it can narrow.
         """
         if temp_tables is None:
             temp_tables = self.temp_table_names
-        self.resolve_all_listings()
+        if not resolved:
+            self.resolve_all_listings(narrow=not uses_sys)
+        self.dependencies = set()  # of this run: the sources read can change
 
         hasher = hashlib.sha256()
         hasher.update(self._starting_step_hash.encode("utf-8"))
@@ -3416,6 +3430,7 @@ class DatasetQuery:
         self.temp_table_names = []
 
     def db_results(self, row_factory=None, **kwargs):
+        kwargs.setdefault("uses_sys", True)
         with self.as_iterable(**kwargs) as result:
             if row_factory:
                 cols = result.columns
@@ -3426,10 +3441,10 @@ class DatasetQuery:
         return self.db_results(lambda cols, row: dict(zip(cols, row, strict=False)))
 
     @contextlib.contextmanager
-    def as_iterable(self, **kwargs) -> Iterator[ResultIter]:
+    def as_iterable(self, *, uses_sys: bool = False, **kwargs) -> Iterator[ResultIter]:
         result: ResultIter | None = None
         try:
-            query = self.apply_steps().select()
+            query = self.apply_steps(uses_sys=uses_sys).select()
             selected_columns = [c.name for c in query.selected_columns]
             result = ResultIter(
                 self.catalog.warehouse.dataset_rows_select(query, **kwargs),
@@ -3516,7 +3531,7 @@ class DatasetQuery:
         return cast("Self", rewritten)
 
     @detach
-    def select(self, *args, **kwargs) -> "Self":
+    def select(self, *args, implicit_sys: bool = False, **kwargs) -> "Self":
         """
         Select the given columns or expressions using a subquery.
 
@@ -3533,7 +3548,7 @@ class DatasetQuery:
         """
         named_args = [v.label(k) for k, v in kwargs.items()]
         query = self.clone()
-        query.steps.append(SQLSelect((*args, *named_args)))
+        query.steps.append(SQLSelect((*args, *named_args), implicit_sys=implicit_sys))
         return query
 
     @detach

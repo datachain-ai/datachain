@@ -159,7 +159,9 @@ class SQLSample(Step):
     chunk: tuple[int, int] | None = None
 
     def used_columns(self) -> set[str]:
-        return set(self.by_cols) | set(self.strata_cols)
+        return (set(self.by_cols) if self.by_cols else {"sys__id"}) | set(
+            self.strata_cols
+        )
 
     def with_chunk(self, index: int, total: int) -> "SQLSample":
         return attrs.evolve(self, chunk=(index, total))
@@ -450,7 +452,7 @@ class SQLChunk(Step):
     total: int
 
     def used_columns(self) -> set[str]:
-        return set()
+        return {"sys__id"}
 
     def hash_inputs(self) -> str:
         return hashlib.sha256(f"{self.index}:{self.total}".encode()).hexdigest()
