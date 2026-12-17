@@ -151,6 +151,18 @@ def test_rows_for_deleted_objects_round_trip_through_parquet(history, tmp_path):
     assert back.filter(dc.C("file.is_deleted")).to_values("file.version") == ["m1"]
 
 
+@skip_if_not_sqlite
+def test_register_parquet_partitioned_by_delete_marker(history, tmp_path):
+    directory = tmp_path / "history"
+    history.to_parquet(f"{directory}/", partition_cols=["file.is_deleted"])
+    registered = dc.register_dataset("history", directory, session=history.session)
+    assert sorted(registered.to_list("file.version", "file.is_deleted")) == [
+        ("1", False),
+        ("2", False),
+        ("m1", True),
+    ]
+
+
 # phase: (writes before the cutoff, writes after it); "-" deletes
 SCENARIOS = {
     "unchanged": ("A", ""),

@@ -865,6 +865,123 @@ def test_dataset_version_parse_storage_and_validate():
             validate_storage(bad)
 
 
+def test_local_and_portable_storage_uri_helpers(tmp_path):
+    import os
+
+    from datachain.fs.utils import path_to_fsspec_uri
+    from datachain.lib.external_storage import (
+        is_local_storage_uri,
+        local_storage_uri,
+        resolve_storage_uri,
+    )
+
+    proj, outside = tmp_path / "proj", tmp_path / "outside"
+    (proj / "data" / "sub").mkdir(parents=True)
+    outside.mkdir()
+    inside_f = proj / "data" / "sub" / "cats.parquet"
+    outside_f = outside / "dogs.parquet"
+    for p in (inside_f, outside_f):
+        p.write_bytes(b"ok")
+    (internal_link := proj / "data" / "internal.parquet").symlink_to(inside_f)
+    (escaped_link := proj / "data" / "escaped.parquet").symlink_to(outside_f)
+    (escaped_dir := proj / "data" / "link_dir").symlink_to(
+        outside, target_is_directory=True
+    )
+
+    in_uri = path_to_fsspec_uri(str(inside_f))
+    out_uri = path_to_fsspec_uri(str(outside_f))
+    int_uri = path_to_fsspec_uri(str(internal_link))
+    p_str = str(proj)
+    cases = [
+        (inside_f, p_str, "data/sub/cats.parquet", in_uri),
+        (internal_link, p_str, "data/internal.parquet", int_uri),
+        (outside_f, p_str, out_uri, out_uri),
+        (escaped_link, p_str, out_uri, None),
+        (escaped_dir / "dogs.parquet", p_str, out_uri, None),
+        (inside_f, None, in_uri, None),
+    ]
+    if os.name != "nt":
+        non_portable_f = proj / "data" / "C:cats.parquet"
+        non_portable_f.write_bytes(b"ok")
+        cases.append(
+            (non_portable_f, p_str, path_to_fsspec_uri(str(non_portable_f)), None)
+        )
+    for path, root, exp_stored, exp_resolved in cases:
+        assert local_storage_uri(str(path), root) == exp_stored
+        if exp_resolved is not None:
+            assert resolve_storage_uri(exp_stored, root) == exp_resolved
+
+    assert resolve_storage_uri("s3://bkt/c.pq", p_str) == "s3://bkt/c.pq"
+    assert resolve_storage_uri("local:///tmp/c.pq", p_str) == "file:///tmp/c.pq"
+    assert resolve_storage_uri("LOCAL:///tmp/c.pq", p_str) == "file:///tmp/c.pq"
+
+    # Symlinked project_root normalizes both link-relative and realpath-resolved paths.
+    link_proj = tmp_path / "link_proj"
+    link_proj.symlink_to(proj, target_is_directory=True)
+    assert local_storage_uri(
+        str(link_proj / "data" / "sub" / "cats.parquet"), str(link_proj)
+    ) == ("data/sub/cats.parquet")
+    assert local_storage_uri(str(inside_f.resolve()), str(link_proj)) == (
+        "data/sub/cats.parquet"
+    )
+    assert (
+        local_storage_uri(str(link_proj / "data" / "escaped.parquet"), str(link_proj))
+        == out_uri
+    )
+
+    for esc_rel, root in (
+        ("data/escaped.parquet", p_str),
+        ("data/link_dir/dogs.parquet", p_str),
+        ("data/escaped.parquet", str(link_proj)),
+        ("data/sub/cats.parquet", None),
+    ):
+        with pytest.raises(ValueError, match="resolves outside project root"):
+            resolve_storage_uri(esc_rel, root)
+
+    for u in ("data/c.pq", "file:///tmp/c.pq", "FILE:///tmp/c.pq", "local:///tmp/c.pq"):
+        assert is_local_storage_uri(u) is True
+    for u in ("s3://bkt/c.pq", "gs://bkt/c.pq"):
+        assert is_local_storage_uri(u) is False
+
+    bad_rels = ". .. ../x a/../b a/./b /abs dir/ a//b a\\b C:/x C:x data/C:x"
+    for bad_rel in ("", *bad_rels.split()):
+        with pytest.raises(ValueError, match="Invalid portable relative storage path"):
+            resolve_storage_uri(bad_rel, p_str)
+
+
+def test_stat_and_blob_sha1_atomic_and_rejects_mid_hash_change(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from datachain.lib.external_storage import blob_sha1, stat_and_blob_sha1
+
+    f = tmp_path / "data.bin"
+    f.write_bytes(b"hello world")
+    st = os.stat(f)
+    size, mtime, sha1 = stat_and_blob_sha1(str(f))
+    assert (size, mtime, sha1) == (st.st_size, st.st_mtime, blob_sha1(str(f)))
+
+    # Mutating size or mtime between pre-hash and post-hash fstat must raise OSError.
+    orig_fstat = os.fstat
+    calls = 0
+
+    def mutated_fstat(fd):
+        nonlocal calls
+        calls += 1
+        real = orig_fstat(fd)
+        if calls == 2:
+            return SimpleNamespace(
+                st_size=real.st_size + 1,
+                st_mtime=real.st_mtime,
+                st_mtime_ns=real.st_mtime_ns,
+            )
+        return real
+
+    monkeypatch.setattr(os, "fstat", mutated_fstat)
+    with pytest.raises(OSError, match="File changed while hashing"):
+        stat_and_blob_sha1(str(f))
+
+
 def test_added_file_columns_restricts_to_file_models_and_compatible_annotations():
     import sqlalchemy as sa
 

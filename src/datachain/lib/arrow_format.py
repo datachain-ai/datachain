@@ -48,6 +48,8 @@ DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY = b"DataChain SignalSchema"
 DATACHAIN_FORMAT_VERSION_PARQUET_KEY = b"DataChain format version"
 # The table version DataChain committed; a later version may hold other rows.
 DATACHAIN_TABLE_VERSION_KEY = b"DataChain table version"
+# Immutable dataset-version UUID owning a committed Lance table version.
+DATACHAIN_LANCE_OWNER_KEY = b"datachain:lance_owner"
 # Version 2 marks optional every signal that holds a null, one column per leaf;
 # version 3 also nests DataModel signals as Arrow structs. Files without the key
 # are version 1 and may hold nulls in non-optional signals.
@@ -55,6 +57,23 @@ DATACHAIN_TABLE_VERSION_KEY = b"DataChain table version"
 DATACHAIN_FORMAT_VERSION = 3
 # Parquet is written flat: released readers find a model's leaves by column name.
 PARQUET_FORMAT_VERSION = 2
+CSV_FORMAT_VERSION = 2
+
+
+DATASET_FORMAT_BY_EXT = {
+    ".parquet": "parquet",
+    ".pq": "parquet",
+    ".lance": "lance",
+    ".csv": "csv",
+    ".tsv": "tsv",
+}
+# The dataset file formats, as `format=` names them.
+DATASET_FORMATS = tuple(dict.fromkeys(DATASET_FORMAT_BY_EXT.values()))
+
+
+def infer_dataset_format(path: str) -> str | None:
+    low = path.lower()
+    return next((v for k, v in DATASET_FORMAT_BY_EXT.items() if low.endswith(k)), None)
 
 
 def parquet_metadata(signal_schema: SignalSchema, version: int) -> dict[bytes, bytes]:

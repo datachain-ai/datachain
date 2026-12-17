@@ -28,6 +28,19 @@ chain.to_json("output/results.json")
 chain.to_storage("s3://bucket/output/", signal="file")
 ```
 
+### Saving a named dataset
+
+Use `save(name, to=...)` to write directly to open files while registering the output as a versioned dataset. A `.parquet`, `.pq`, `.csv`, or `.tsv` target writes a single file (saving to the same path again raises `FileExistsError`). A path without an extension (such as `runs` or `runs/2026.12`) writes a directory with one file per version (Parquet by default, or CSV/TSV with `format=`). A `.lance` target — or an extensionless path with `format="lance"` — creates a Lance table directory and commits a new table version on each save.
+
+```python
+chain.save("results", to="output/results.parquet")  # single file
+chain.save("metrics", to="output/metrics.csv")  # single file
+chain.save("runs", to="s3://bucket/runs")  # dir: runs/1.0.0.parquet
+chain.save("embeddings", to="data/emb", format="lance")  # Lance table dir
+```
+
+Single-file paths must not end with `/`; directories and Lance tables accept an optional trailing `/`. See [Datasets in your files](datasets.md#datasets-in-your-files) for all target rules.
+
 ### Parquet
 
 `to_parquet()` preserves DataChain's column types — including Pydantic models, lists of objects, nullable fields, and dicts — so `read_parquet()` restores them automatically.
@@ -48,7 +61,7 @@ Directory exports write shards named `part-00000-<id>.parquet`, `part-00001-<id>
 shards = chain.to_parquet("s3://bucket/shards", max_shard_bytes=256 * 1024**2)
 ```
 
-To organize exported files into subfolders by column value (Hive-style folders such as `year=2025/month=01/part-0.parquet`), pass `partition_cols` with a directory path (without `max_shard_bytes`):
+To organize exported files into subfolders by column value (Hive-style folders such as `year=2025/month=01/part-0.parquet`), pass `partition_cols` with a directory path (without `max_shard_bytes`). When you register the directory with `register_dataset()`, the partition values become columns:
 
 ```python
 parts = chain.to_parquet("s3://bucket/events", partition_cols=["year", "month"])

@@ -8,7 +8,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, field_validator
 
 import datachain as dc
-from datachain.lib.csv_io import encode_csv_cell, write_csv
+from datachain.lib.csv_io import decode_csv_cell, encode_csv_cell, write_csv
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
@@ -55,6 +55,27 @@ def test_encode_nested_csv_cells():
     hex_raw = '[{"raw":"ff00","scores":{"abcd":1}}]'
     assert encode_csv_cell([hex_item], list[HexBlobItem]) == hex_exp
     assert encode_csv_cell(hex_raw, list[HexBlobItem]) == hex_exp
+
+    assert (decode_csv_cell("/w==", bytes), decode_csv_cell("", bytes)) == (
+        b"\xff",
+        b"",
+    )
+    assert decode_csv_cell("2023-01-01 00:00:00", datetime) == t0
+    assert decode_csv_cell("2023-01-01T00:00:00Z", datetime) == t0
+    assert decode_csv_cell('["YQ==","Yg=="]', list[bytes]) == [b"a", b"b"]
+    assert decode_csv_cell('{"YWJj":"YQ=="}', dict[bytes, bytes]) == {b"abc": b"a"}
+    assert decode_csv_cell('{"k":"/wD+"}', dict[str, bytes]) == {"k": b"\xff\x00\xfe"}
+    assert decode_csv_cell('{"/wD+":1}', dict[bytes, int]) == {b"\xff\x00\xfe": 1}
+    assert decode_csv_cell(exp, list[BlobItem], for_json=True) == exp
+    bad_cases = (
+        ("!!!!", bytes),
+        ("[]", dict),
+        ('{"a":42}', dict[str, bytes]),
+        ('{"a":"x"}', dict[str, int]),
+    )
+    for bad_val, bad_anno in bad_cases:
+        with pytest.raises(ValueError):
+            decode_csv_cell(bad_val, bad_anno, for_json=bad_anno is not bytes)
 
 
 def test_csv_quotes_json_with_custom_line_terminator(tmp_dir, test_session):
@@ -105,20 +126,39 @@ def test_to_csv_failure_cleans_up_query_and_preserves_file(tmp_dir, test_session
 
 @skip_if_not_sqlite
 def test_csv_stored_model_values(tmp_dir, test_session):
-    for name, item, expected in (
-        ("inc", IncItem(x=1), '[{"x":2}]'),
+    for name, item, expected, can_save in (
+        ("inc", IncItem(x=1), '[{"x":2}]', True),
         (
             "hex",
             HexBlobItem(raw=b"\xff\x00", scores={b"\xab\xcd": 1}),
             '[{"raw":"\\/wA=","scores":{"q80=":1}}]',
+            False,
         ),
     ):
-        dest = tmp_dir / f"{name}_to.csv"
-        dc.read_values(
+        ch = dc.read_values(
             items=[[item]],
             output={"items": list[type(item)]},
             session=test_session,
-        ).save(f"{name}_src").to_csv(dest)
-        with open(dest, newline="") as fp:
-            rows = list(csv.DictReader(fp))
-        assert len(rows) == 1 and rows[0]["items"] == expected
+        ).save(f"{name}_src")
+        paths = [tmp_dir / f"{name}_to.csv"]
+        ch.to_csv(paths[0])
+        if can_save:
+            paths.append(tmp_dir / f"{name}_save.csv")
+            ch.save(f"{name}_csv", to=paths[-1])
+        for p in paths:
+            with open(p, newline="") as fp:
+                rows = list(csv.DictReader(fp))
+            assert len(rows) == 1 and rows[0]["items"] == expected
+
+
+def test_read_csv_unchanged(tmp_dir, test_session):
+    (path := tmp_dir / "plain.csv").write_text(
+        'idx,b,d,s\n0,1234,"{""a"":1}",NULL\n1,!!!!,"{""a"":2}",""\n'
+    )
+    uri, cols = path.as_uri(), ("idx", "b", "d", "s")
+    untyped = dc.read_csv(uri, session=test_session).order_by("idx").to_list(*cols)
+    assert untyped == [(0, "1234", '{"a":1}', None), (1, "!!!!", '{"a":2}', None)]
+    out = {"idx": int, "b": bytes, "d": str, "s": str | None}
+    typed = dc.read_csv(uri, output=out, session=test_session).order_by("idx")
+    expected_typed = [(0, b"1234", '{"a":1}', None), (1, b"!!!!", '{"a":2}', None)]
+    assert typed.to_list(*cols) == expected_typed

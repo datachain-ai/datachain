@@ -1,9 +1,18 @@
+import errno
+import hashlib
+import os
 import re
 from datetime import datetime
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, unquote_to_bytes
 
-from datachain.fs.utils import _URI_SCHEME_RE, is_win_local_path
+from datachain.fs.utils import (
+    _URI_SCHEME_RE,
+    is_subpath,
+    is_win_local_path,
+    path_to_fsspec_uri,
+)
 
 _GIT_HEX_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _FILES_STORAGE_KEYS = frozenset({"format", "files", "partitioning", "options"})
@@ -45,6 +54,73 @@ def is_portable_relpath(rel_path: str) -> bool:
             for p in rel_path.split("/")
         )
     )
+
+
+def _in_project(path: str, root: str) -> bool:
+    p, r = os.path.abspath(path), os.path.abspath(root)
+    real_r = os.path.realpath(r)
+    return (is_subpath(r, p) or is_subpath(real_r, p)) and is_subpath(
+        real_r, os.path.realpath(p)
+    )
+
+
+def local_storage_uri(abs_path: str, project_root: str | None) -> str:
+    norm_path = os.path.abspath(abs_path)
+    if project_root and _in_project(norm_path, project_root):
+        root_abs = os.path.abspath(project_root)
+        base = (
+            root_abs if is_subpath(root_abs, norm_path) else os.path.realpath(root_abs)
+        )
+        rel = Path(os.path.relpath(norm_path, base)).as_posix()
+        if is_portable_relpath(rel):
+            return rel
+    return path_to_fsspec_uri(os.path.realpath(norm_path))
+
+
+def resolve_storage_uri(uri: str, project_root: str | None) -> str:
+    if not is_relative_storage_uri(uri):
+        if uri.lower().startswith("local://"):
+            return "file://" + uri[len("local://") :]
+        return uri
+    if not is_portable_relpath(uri):
+        raise ValueError(f"Invalid portable relative storage path: {uri!r}")
+    p = os.path.abspath(os.path.join(project_root or "", *PurePosixPath(uri).parts))
+    if not (project_root and _in_project(p, project_root)):
+        raise ValueError(f"Relative storage path {uri!r} resolves outside project root")
+    return path_to_fsspec_uri(p)
+
+
+def stat_and_blob_sha1(path: str) -> tuple[int, float, str]:
+    """Return ``(size, mtime, git_blob_sha1)`` from one open file descriptor.
+
+    Re-checks ``os.fstat`` after hashing and raises ``OSError`` if size or mtime
+    changed mid-hash.
+    """
+    with open(path, "rb") as f:
+        st_before = os.fstat(f.fileno())
+        hdr = f"blob {st_before.st_size}\0".encode()
+        h = hashlib.sha1(hdr, usedforsecurity=False)
+        read_bytes = 0
+        while chunk := f.read(1 << 20):
+            read_bytes += len(chunk)
+            h.update(chunk)
+        st_after = os.fstat(f.fileno())
+        if (
+            st_after.st_size != st_before.st_size
+            or st_after.st_mtime != st_before.st_mtime
+            or st_after.st_mtime_ns != st_before.st_mtime_ns
+            or read_bytes != st_before.st_size
+        ):
+            raise OSError(
+                errno.EAGAIN,
+                f"File changed while hashing: {path!r}",
+                path,
+            )
+        return st_before.st_size, st_before.st_mtime, h.hexdigest()
+
+
+def blob_sha1(path: str) -> str:
+    return stat_and_blob_sha1(path)[2]
 
 
 def _check_local_uri(

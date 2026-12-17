@@ -1443,6 +1443,13 @@ def test_read_lance_counts_blob_rows_without_reading_blobs(
     assert dc.read_lance(t, session=test_session).count() == 2
     assert scanned == [()]
     assert dc.read_lance(t, session=test_session, source=False).count() == 2
+    if test_session.catalog._allows_local_storage():
+        registered = dc.register_dataset("blobs", t, session=test_session)
+        scanned.clear()
+        assert registered.count() == 2
+        assert scanned == []
+        assert registered.filter(dc.C("sys.id") >= 1).count() == 2
+        assert scanned == [()]
 
 
 def test_decode_lance_schema_keeps_nullability():
@@ -1582,6 +1589,11 @@ def test_read_lance_hydrates_legacy_file_missing_added_fields(
                 w.write_batch(b)
             w.add_schema_metadata(key.decode(), meta[key].decode())
 
+    if test_session.catalog._allows_local_storage():
+        registered = dc.register_dataset("legacy_lance", target, session=test_session)
+        assert registered.order_by("file.path").to_list(
+            "file.is_deleted", "opt_file.is_deleted"
+        ) == [(False, False), (False, None)]
     loaded = dc.read_lance(target, session=test_session).order_by("file.path")
     files = loaded.to_values("file")
     opts = loaded.to_values("opt_file")

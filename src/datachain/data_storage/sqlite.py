@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -37,6 +38,7 @@ from datachain.data_storage.codec import (
     cast_arrow_column,
     compose,
     decode_datetime,
+    decode_float,
     value_codec,
 )
 from datachain.data_storage.db_engine import DatabaseEngine
@@ -838,6 +840,13 @@ def decode_sqlite_datetime(value: Any) -> Any:
     return None if value is None else _normalize_datetime_for_read(value)
 
 
+def _decode_nullable_float(value: Any) -> Any:
+    # sqlite3 binds a floating-point NaN as SQL NULL.
+    return (
+        None if isinstance(value, float) and math.isnan(value) else decode_float(value)
+    )
+
+
 def _decode_array(item: Callable[[Any], Any], value: Any) -> Any:
     return item(json.loads(value) if isinstance(value, str) else value)
 
@@ -1032,7 +1041,12 @@ class SQLiteWarehouse(AbstractWarehouse):
             int,
             float,
         ):
-            return codec._replace(encode_column=partial(_encode_scalar_column, kept))
+            return codec._replace(
+                encode_column=partial(_encode_scalar_column, kept),
+                decode=_decode_nullable_float
+                if kept is float and sql_type.dc_nullable
+                else codec.decode,
+            )
         return codec
 
     def export_dataset_table(

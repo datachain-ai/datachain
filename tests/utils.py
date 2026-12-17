@@ -415,6 +415,23 @@ def studio_login(
             conf["studio"] = studio
 
 
+def assert_registered_preview(chain: dc.DataChain) -> list[dict]:
+    from datachain import json
+
+    assert chain.name is not None
+    assert chain.version is not None
+    version = chain.session.catalog.get_dataset(
+        chain.name, versions=[chain.version], include_preview=True
+    ).get_version(chain.version)
+    query = chain.settings(sys=True).limit(20)._query
+    with query.as_iterable() as rows:
+        first = [dict(zip(rows.columns, r, strict=True)) for r in rows]
+    assert version.preview == (
+        json.loads(json.dumps(first, serialize_bytes=True)) or None
+    )
+    return version.preview or []
+
+
 def nest_parquet(path, **kwargs) -> None:
     # Rewrites a flat DataChain Parquet file in format 3: each model as a struct.
     import pyarrow as pa

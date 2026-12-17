@@ -205,6 +205,27 @@ def test_complete_external_dataset_version_is_atomic_and_prevents_overwrite(
     assert completed.status == DatasetStatus.COMPLETE
     assert completed.get_version("1.0.0").storage == storage_a
 
+    job_2 = catalog.metastore.create_job("job-2", "")
+    ds_cols = catalog.create_dataset(
+        "atomic_ext_cols",
+        version="1.0.0",
+        columns=cols,
+        job_id=job_2,
+        storage={"format": "parquet", "files": []},
+    )
+    from datachain.sql.types import String
+
+    updated_schema = {"val": Int64().to_dict(), "label": String().to_dict()}
+    catalog.complete_dataset_version(
+        ds_cols,
+        "1.0.0",
+        expected_job_id=job_2,
+        schema=updated_schema,
+        storage=storage_a,
+    )
+    reloaded_cols = catalog.get_dataset("atomic_ext_cols", versions=["1.0.0"])
+    assert set(reloaded_cols.get_version("1.0.0").schema) == {"val", "label"}
+
     with pytest.raises(ConcurrentDatasetModificationError):
         catalog.complete_dataset_version(
             ds_b,

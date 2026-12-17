@@ -40,6 +40,7 @@ print(long_videos.to_list("file.path", "info.duration"))
 | 1:N expansion keeping parent columns | `.flat_map(col=fn)` (use `.gen()` only to replace schema) |
 | Expand existing list column natively | `.unnest("col", output="item")` |
 | Selective recompute / scalar defaults | `.fill_map(where=..., col=...)` / `.fillna(...)` |
+| Open-file dataset / zero-copy register | `.save("name", to="runs")` / `dc.register_dataset("name", uri)` |
 | Incremental file refresh | `dc.read_storage(..., update=True, delta=True)` |
 
 ## Core rules

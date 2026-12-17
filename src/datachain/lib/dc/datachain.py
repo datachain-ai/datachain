@@ -4,7 +4,6 @@ import inspect
 import io
 import logging
 import os
-import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
@@ -26,16 +25,22 @@ import sqlalchemy
 from pydantic import BaseModel
 
 from datachain import json, semver
-from datachain.checkpoint import CheckpointStatus
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
-from datachain.dataset import DatasetRecord, create_dataset_full_name
+from datachain.dataset import (
+    DatasetDependency,
+    DatasetRecord,
+    DatasetStatus,
+    create_dataset_full_name,
+)
 from datachain.delta import (
-    checkpoint_version_matches,
     delta_disabled,
     delta_key_changed_error,
     delta_params_hash,
+    find_save_event,
 )
 from datachain.error import (
+    DatasetNotFoundError,
+    DatasetVersionNotFoundError,
     JobAncestryDepthExceededError,
     ProjectCreateNotAllowedError,
     ProjectNotFoundError,
@@ -138,6 +143,7 @@ if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
     from datachain.checkpoint import Checkpoint
+    from datachain.dataset import DatasetVersion
     from datachain.lib.lerobot_dataset import LeRobotDataset
     from datachain.lib.settings import LLMParams
 
@@ -367,6 +373,7 @@ class DataChain:
         self._settings = settings
         self._query = query
         self._query.checkpoints_enabled = self._checkpoints_enabled
+        self._query.ext_settings = settings.to_dict() if settings else {}
         self.signals_schema = signal_schema
         self._setup: dict = setup or {}
         self._sys = _sys
@@ -650,6 +657,7 @@ class DataChain:
     def reset_settings(self, settings: Settings | None = None) -> "Self":
         """Reset all chain settings to default values."""
         self._settings = settings or Settings()
+        self._query.ext_settings = self._settings.to_dict()
         return self
 
     def explode(
@@ -907,7 +915,10 @@ class DataChain:
         description: str | None = None,
         attrs: list[str] | None = None,
         update_version: str | None = "patch",
-        **kwargs,
+        *,
+        to: str | os.PathLike[str] | None = None,
+        format: str | None = None,
+        **kwargs: Any,
     ) -> "DataChain":
         """Save to a Dataset. It returns the chain itself.
 
@@ -923,6 +934,15 @@ class DataChain:
                 or with a value, e.g "location=US".
             update_version: which part of the dataset version to automatically increase.
                 Available values: `major`, `minor` or `patch`. Default is `patch`.
+            to: destination path or URI for saving directly to open files instead of
+                the warehouse (e.g. `"out.parquet"`, `"out.csv"`, a directory
+                `"s3://bucket/runs"` for one file per version, or `"data/emb.lance"`
+                for a Lance table directory). Existing files raise `FileExistsError`.
+            format: file format (`"parquet"`, `"csv"`, `"tsv"`, or `"lance"`).
+                Inferred from the path extension; defaults to `"parquet"` for
+                directories.
+            kwargs: format-specific save options (e.g. `delimiter` for CSV/TSV,
+                defaulting to `","` for CSV and tab for TSV).
         """
         if self._settings.ephemeral:
             raise RuntimeError(
@@ -930,104 +950,30 @@ class DataChain:
                 "Remove .settings(ephemeral=True) to save datasets."
             )
 
-        catalog = self.session.catalog
+        from .save import save_dataset
 
-        result = None  # result chain that will be returned at the end
-
-        # Version validation
         self._validate_version(version)
         self._validate_update_version(update_version)
+        write_external = None
+        if to is not None:
+            from .save_external import prepare_external_save
 
-        namespace_name, project_name, name = catalog.get_full_dataset_name(
+            write_external = prepare_external_save(self, to, format, kwargs)
+        elif bad := kwargs.keys() & {"delimiter", "chunk_size", "overwrite", "table"}:
+            raise TypeError(f"save() got an unexpected keyword argument {min(bad)!r}")
+        elif format is not None:
+            raise DataChainParamsError("format requires 'to' to be specified")
+
+        return save_dataset(
+            self,
             name,
-            namespace_name=self._settings.namespace,
-            project_name=self._settings.project,
+            version,
+            description,
+            attrs,
+            update_version,
+            kwargs,
+            write_external,
         )
-        project = self._get_or_create_project(namespace_name, project_name)
-
-        # Resolve all listings (including sub-queries in union/join) before hashing
-        self._query.resolve_all_listings()
-
-        # Calculate hash including dataset name and job context to avoid conflicts
-
-        base_hash = self._query.hash()
-        name_salt = f"{namespace_name}/{project_name}/{name}"
-        if version is not None:
-            name_salt += f"/{version}"
-        _hash = hashlib.sha256((base_hash + name_salt).encode("utf-8")).hexdigest()
-
-        retry_attempt = None
-        result = self._resolve_checkpoint(name, project, _hash, kwargs)
-        if result:
-            print(
-                f"Reusing dataset '{result.name}@{result.version}' "
-                "(skipping recompute)",
-                file=sys.stderr,
-            )
-
-        params_hash = delta_params_hash(self._query.delta_sources())
-
-        # Handle retry and delta functionality
-        if not result:
-            retry_attempt = self._start_delta_retry_attempt(
-                f"{namespace_name}/{project_name}/{name}"
-            )
-            result = self._handle_delta(
-                name=name,
-                version=version,
-                project=project,
-                description=description,
-                attrs=attrs,
-                update_version=update_version,
-                kwargs=kwargs,
-                retry_salt=retry_attempt.created_at.isoformat()
-                if retry_attempt
-                else "",
-                chain_hash=_hash,
-                params_hash=params_hash,
-            )
-
-        if not result:
-            # calculate chain if we already don't have result from checkpoint or delta
-            schema = self.signals_schema.clone_without_sys_signals().serialize()
-            result = self._evolve(
-                query=self._query.save(
-                    name=name,
-                    version=version,
-                    project=project,
-                    description=description,
-                    attrs=attrs,
-                    feature_schema=schema,
-                    update_version=update_version,
-                    **kwargs,
-                )
-            )
-
-            # Log checkpoint event for new dataset save
-            assert result.version is not None
-            full_dataset_name = create_dataset_full_name(
-                namespace_name, project_name, name, result.version
-            )
-            details = (
-                {"delta_params_hash": params_hash} if params_hash is not None else None
-            )
-            catalog.metastore.log_checkpoint_event(
-                job_id=self.job.id,
-                event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
-                step_type=CheckpointStepType.DATASET_SAVE,
-                run_group_id=self.job.run_group_id,
-                dataset_name=full_dataset_name,
-                checkpoint_hash=_hash,
-                details=details,
-            )
-
-        if self._checkpoints_enabled:
-            catalog.metastore.get_or_create_checkpoint(self.job.id, _hash)
-        if retry_attempt is not None:
-            catalog.metastore.update_checkpoints(
-                [retry_attempt.id], status=CheckpointStatus.DELETED
-            )
-        return result
 
     def _validate_version(self, version: str | None) -> None:
         """Validate dataset version if provided."""
@@ -1085,12 +1031,33 @@ class DataChain:
             )
             metastore.record_dataset_version_access(source_dataset, dependency.version)
 
+    def _is_external_checkpoint_valid(
+        self, name: str, dataset_version: "DatasetVersion"
+    ) -> bool:
+        from datachain.lib.arrow import verify_external_storage
+
+        try:
+            verify_external_storage(dataset_version, self.session)
+        except Exception:
+            logger.debug(
+                "External checkpoint storage pin invalid for '%s' v%s "
+                "(job_id=%s). Creating new version.",
+                name,
+                dataset_version.version,
+                self.job.id,
+                exc_info=True,
+            )
+            return False
+        return True
+
     def _resolve_checkpoint(
         self,
         name: str,
         project: Project,
         chain_hash: str,
         kwargs: dict,
+        *,
+        is_external: bool = False,
     ) -> "DataChain | None":
         """Check if checkpoint exists and return cached dataset if possible."""
         from .datasets import read_dataset
@@ -1114,16 +1081,16 @@ class DataChain:
 
         # Search current job first, then previous job — "done" save checkpoints
         # act as a cache keyed by hash.
-        found = any(
-            metastore.find_checkpoint(j, chain_hash)
-            for j in (self.job.id, self.job.rerun_from_job_id)
-            if j
+        matched_job_id = next(
+            (
+                j
+                for j in (self.job.id, self.job.rerun_from_job_id)
+                if j and metastore.find_checkpoint(j, chain_hash)
+            ),
+            None,
         )
 
-        if found:
-            # checkpoint found → find which dataset version to reuse
-
-            # Find dataset version that was created by any ancestor job
+        if matched_job_id is not None:
             try:
                 dataset_version = metastore.get_dataset_version_for_job_ancestry(
                     name,
@@ -1138,7 +1105,42 @@ class DataChain:
                     "parent job."
                 ) from None
 
-            if not dataset_version:
+            events_cache: dict[str, Any] = {}
+            if not getattr(self, "delta", False):
+                prefix = create_dataset_full_name(
+                    project.namespace.name, project.name, name, ""
+                )
+                save_event, events_supported = find_save_event(
+                    metastore,
+                    matched_job_id,
+                    project.namespace.name,
+                    project.name,
+                    name,
+                    chain_hash=chain_hash,
+                    include_skipped=True,
+                    events_cache=events_cache,
+                )
+                if save_event and save_event.dataset_name:
+                    event_version = save_event.dataset_name[len(prefix) :]
+                    try:
+                        ds = metastore.get_dataset(
+                            name,
+                            namespace_name=project.namespace.name,
+                            project_name=project.name,
+                            versions=[event_version],
+                        )
+                        dataset_version = ds.get_version(event_version)
+                        if dataset_version.status != DatasetStatus.COMPLETE:
+                            dataset_version = None
+                    except (DatasetNotFoundError, DatasetVersionNotFoundError):
+                        dataset_version = None
+                elif events_supported:
+                    # Non-delta saves always emit DATASET_SAVE_COMPLETED/SKIPPED;
+                    # do not fall back to an unattributed version (e.g.
+                    # register_dataset).
+                    dataset_version = None
+
+            if not dataset_version or dataset_version.is_external != is_external:
                 logger.debug(
                     "Checkpoint found but no dataset version for '%s' "
                     "in job ancestry (job_id=%s). Creating new version.",
@@ -1149,15 +1151,35 @@ class DataChain:
                 # checkpoint and recreate
                 return None
 
-            if not checkpoint_version_matches(
+            ver_event, _ = find_save_event(
                 metastore,
                 dataset_version.job_id,
                 project.namespace.name,
                 project.name,
                 name,
-                dataset_version.version,
-                chain_hash,
-                delta_params_hash(self._query.delta_sources()),
+                version=dataset_version.version,
+                events_cache=events_cache,
+            )
+            params_hash = delta_params_hash(self._query.delta_sources())
+            if (
+                (
+                    ver_event is not None
+                    and ver_event.checkpoint_hash is not None
+                    and ver_event.checkpoint_hash != chain_hash
+                )
+                or (
+                    params_hash is not None
+                    and (
+                        (ver_event.details or {}).get("delta_params_hash")
+                        if ver_event is not None
+                        else None
+                    )
+                    != params_hash
+                )
+                or (
+                    is_external
+                    and not self._is_external_checkpoint_valid(name, dataset_version)
+                )
             ):
                 return None
 
@@ -1171,12 +1193,13 @@ class DataChain:
             )
 
             # Read the specific version from ancestry
+            read_kwargs = {k: v for k, v in kwargs.items() if k != "query_script"}
             chain = read_dataset(
                 name,
                 namespace=project.namespace.name,
                 project=project.name,
                 version=dataset_version.version,
-                **{"session": self.session, **kwargs},
+                **{"session": self.session, **read_kwargs},
             )
 
             # Reusing a completed save checkpoint skips QueryStep.apply(), so mark
@@ -1231,15 +1254,10 @@ class DataChain:
     def _handle_delta(
         self,
         name: str,
-        version: str | None,
         project: Project,
-        description: str | None,
-        attrs: list[str] | None,
-        update_version: str | None,
-        kwargs: dict,
+        save_fn: Callable[["DataChain", list[DatasetDependency] | None], "DataChain"],
         retry_salt: str = "",
-        chain_hash: str | None = None,
-        params_hash: str | None = None,
+        matches_version: Callable[[Any], bool] | None = None,
     ) -> "DataChain | None":
         """Try to save as a delta dataset.
 
@@ -1264,43 +1282,7 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
-            result_schema = result_ds.signals_schema.clone_without_sys_signals()
-            saved_schema = (
-                SignalSchema(
-                    {"sys": self.signals_schema.values["sys"]} | result_schema.values
-                )
-                if "sys" in self.signals_schema.values
-                else result_schema
-            )
-            saved = self._evolve(
-                query=result_ds._query.save(
-                    name=name,
-                    version=version,
-                    project=project,
-                    feature_schema=result_schema.serialize(),
-                    dependencies=dependencies,
-                    description=description,
-                    attrs=attrs,
-                    update_version=update_version,
-                    **kwargs,
-                ),
-                signal_schema=saved_schema,
-            )
-            if params_hash is not None:
-                assert saved.version is not None
-                full_dataset_name = create_dataset_full_name(
-                    project.namespace.name, project.name, name, saved.version
-                )
-                self.session.catalog.metastore.log_checkpoint_event(
-                    job_id=self.job.id,
-                    event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
-                    step_type=CheckpointStepType.DATASET_SAVE,
-                    run_group_id=self.job.run_group_id,
-                    dataset_name=full_dataset_name,
-                    checkpoint_hash=chain_hash,
-                    details={"delta_params_hash": params_hash},
-                )
-            return saved
+            return save_fn(result_ds, dependencies)
 
         # Case 2: no changes → reuse last version
         if not has_changes:
@@ -1312,21 +1294,32 @@ class DataChain:
                 name,
                 namespace=project.namespace.name,
                 project=project.name,
-                **{"session": self.session, **kwargs},
+                session=self.session,
             )
             starting_step = result._query.starting_step
             if starting_step is not None:
+                prev_version = starting_step.dataset.get_version(
+                    starting_step.dataset_version
+                )
+                if matches_version is not None and not matches_version(prev_version):
+                    return None
+                if prev_version.is_external and not self._is_external_checkpoint_valid(
+                    name, prev_version
+                ):
+                    return None
                 metastore = self.session.catalog.metastore
                 metastore.record_dataset_version_access(
                     starting_step.dataset,
                     starting_step.dataset_version,
                 )
                 metastore.link_dataset_version_to_job(
-                    starting_step.dataset.get_version(starting_step.dataset_version).id,
+                    prev_version.id,
                     self.job.id,
                     is_creator=False,
                 )
-            return result
+            return self._evolve(
+                query=result._query, signal_schema=result.signals_schema
+            )
 
         # Case 3: first creation of dataset
         return None

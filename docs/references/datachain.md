@@ -58,6 +58,8 @@ for examples of how to create a chain.
 
 ::: datachain.lib.dc.datasets.move_dataset
 
+::: datachain.lib.dc.datasets.register_dataset
+
 ::: datachain.lib.namespaces.delete_namespace
 
 

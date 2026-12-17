@@ -11,7 +11,7 @@ from datachain.cache import Cache
 from datachain.lib.file import File, FileError
 from datachain.lib.mcap import McapFile, McapSlice, _read_summary
 from datachain.lib.tar import process_tar
-from tests.utils import make_tar
+from tests.utils import make_tar, skip_if_not_sqlite
 
 T0 = 1_700_000_000_000_000_000
 SEC = 1_000_000_000
@@ -851,6 +851,33 @@ def test_read_mcap_delta_param_changes_recompute_without_mixing(
         dc.read_mcap(
             uri, missing="raise", session=test_session, delta=True, update=True
         ).save("mcap_delta_missing")
+
+
+@skip_if_not_sqlite
+def test_read_mcap_delta_file_backed_output(tmp_dir, test_session, mocker):
+    logs = tmp_dir / "logs"
+    logs.mkdir()
+    (logs / "one.mcap").write_bytes(mcap_bytes())
+
+    def save(topic):
+        return dc.read_mcap(
+            logs.as_uri(), topics=topic, update=True, delta=True, session=test_session
+        ).save("mcap_output", to=tmp_dir / "output")
+
+    first = save("/a")
+    assert first.to_values("summary.messages") == [10]
+    summarize = mocker.spy(McapFile, "summary")
+    assert save("/a").version == first.version
+    summarize.assert_not_called()
+
+    (logs / "two.mcap").write_bytes(mcap_bytes())
+    second = save("/a")
+    assert second.to_values("summary.messages") == [10, 10]
+    assert second.version != first.version
+    assert summarize.call_count == 1
+    assert save("/a").version == second.version
+    assert summarize.call_count == 1
+    assert save("/b").to_values("summary.messages") == [4, 4]
 
 
 def test_read_mcap_delta_canonical_topics_and_empty(tmp_dir, test_session, mocker):

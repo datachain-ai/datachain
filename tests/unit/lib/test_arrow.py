@@ -25,6 +25,7 @@ from datachain.lib.arrow import (
     ArrowGenerator,
     arrow_type_mapper,
     file_schemas,
+    hive_partitioning,
     is_parquet,
     schema_to_output,
 )
@@ -1383,6 +1384,25 @@ def test_second_save_of_same_chain_does_not_parse_file_again(
     assert ds1.order_by("n").to_values("n") == [1, 2, 3]
     assert filtered.order_by("n").to_values("n") == [2, 3]
     assert ds2.order_by("n").to_values("n") == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "paths,types",
+    [
+        (["y=%31", "y=-9223372036854775808", "y=9223372036854775807"], ["int64"]),
+        (["y=1", "y=9223372036854775808"], ["string"]),
+        (["y=-0"], ["string"]),
+        (["y=001/w=1", "y=1/w=__HIVE_DEFAULT_PARTITION__"], ["string", "int64"]),
+        (["y=1/y=2"], ["int64"]),
+        (["y=1", "z=1"], None),
+        (["y=1", "."], None),
+        *(([p], None) for p in ("y=1/raw", "V=1", "sys=x", "2026-01=b", "a-b=1/a_b=2")),
+    ],
+)
+def test_hive_partitioning_types_of_third_party_directories(paths, types):
+    uris = [f"s3://b/t/{p}/f.pq" for p in paths]
+    found = hive_partitioning(uris, pa.schema([("v", pa.int64())]))
+    assert (found and [str(t) for t in found[0].types]) == types
 
 
 def test_arrow_generator_hash_distinguishes_reordered_output_fields(

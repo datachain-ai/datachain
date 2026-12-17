@@ -22,12 +22,16 @@ from datachain import DataModel, func
 from datachain.client.local import FileClient
 from datachain.client.publish import is_dir_target, target_ext, target_file
 from datachain.client.s3 import ClientS3
+from datachain.error import DatasetNotFoundError
 from datachain.lib import arrow, arrow_format, arrow_write
 from datachain.lib.arrow import ArrowGenerator
-from datachain.lib.arrow_write import write_parquet
+from datachain.lib.arrow_write import write_lance, write_parquet
 from datachain.lib.dc import C
+from datachain.lib.external import ExternalDatasetWrite
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.utils import DataChainParamsError
+from datachain.query.dataset import DatasetQuery
 from datachain.sql.types import Int64
 from tests.utils import nest_parquet, skip_if_not_sqlite
 
@@ -1155,6 +1159,9 @@ def test_windows_export_targets(monkeypatch):
         for uri in ("C:\\out.parquet", "file:///C:/out.parquet"):
             assert FileClient.split_url(uri) == ("C:/", "out.parquet")
             assert target_file(uri).get_fs_path() == "C:/out.parquet"
+        uri = r"file:///C:\a.b\runs"
+        assert target_ext(uri) == ""
+        assert target_file(uri, dirs=True).get_fs_path() == "C:/a.b/runs"
         assert target_file("C:\\var\\..\\out.parquet").get_fs_path() == "C:/out.parquet"
         for uri in (
             "C:\\",
@@ -1474,9 +1481,10 @@ def test_to_parquet_writes_one_flat_column_per_leaf_for_every_target(
         *chain.to_parquet(f"{tmp_dir}/shards/"),
         *chain.to_parquet(tmp_dir / "parts", partition_cols=["id"]),
     ]
+    chain.save("pts", to=tmp_dir / "saved.parquet")
     assert len(written) == 4
     pts = pa.list_(pa.struct([("x", pa.int64()), ("tag", pa.string())]))
-    for path in (f.get_fs_path() for f in written):
+    for path in [*(f.get_fs_path() for f in written), tmp_dir / "saved.parquet"]:
         schema = pq.read_schema(path)
         types = {f.name: f.type for f in schema}
         assert schema.metadata[b"DataChain format version"] == b"2"
@@ -1552,8 +1560,71 @@ def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
     assert chain.filter(C("j") == '{"a":2}').to_values("id") == [2]
 
 
+class NestedItem(dc.DataModel):
+    a: int
+    b: str | None = None
+
+
+class OuterItem(dc.DataModel):
+    item: NestedItem
+
+
 class LabelledFile(File):
     size: str = "10"  # type: ignore[assignment]
+
+
+_OPT_CHUNKS = [[[1, 2], ["NestedItem", None], [None, None], ["x", None]]]
+
+
+@pytest.mark.parametrize(
+    "fmt,writer",
+    [("parquet", write_parquet), ("lance", write_lance)],
+)
+@pytest.mark.parametrize(
+    "schema_dict,chunks,field_match",
+    [
+        ({"id": int, "n": NestedItem}, [[[1, 2], [10, None], ["ok", None]]], r"n\.a"),
+        ({"id": int, "outer": OuterItem}, [[[1], [None], ["ok"]]], r"outer\.item\.a"),
+        ({"id": int, "maybe": NestedItem | None}, _OPT_CHUNKS, r"maybe\.a"),
+    ],
+)
+def test_write_mode_create_rejects_required_nested_none_before_publish(
+    tmp_dir, test_session, fmt, writer, schema_dict, chunks, field_match
+):
+    path = tmp_dir / f"bad.{fmt}"
+    t, s = File.at(path, session=test_session), SignalSchema(schema_dict)
+    with pytest.raises(ValueError, match=field_match):
+        writer(t, s, chunks, mode="create", save=ExternalDatasetWrite())
+    assert not path.exists()
+
+
+def test_ordinary_export_non_int_file_size_and_mode_validation(tmp_dir, test_session):
+    chain = dc.read_values(
+        f=[LabelledFile(path="a", size="10")],
+        output={"f": LabelledFile},
+        session=test_session,
+    )
+    buf = io.BytesIO()
+    assert chain.to_parquet(buf) is None
+    f_pq = chain.to_parquet(tmp_dir / "l.parquet", partition_cols=[], mode="create")
+    f_lance = chain.to_lance(tmp_dir / "labelled.lance", mode="create", table=False)
+    assert buf.getvalue() and isinstance(f_pq, File)
+    assert f_lance.size == (tmp_dir / "labelled.lance").stat().st_size
+
+    s, t = (
+        SignalSchema({"x": int}),
+        File.at(tmp_dir / "m.parquet", session=test_session),
+    )
+    for bad_call in (
+        lambda: write_parquet(t, s, [[[1]]], mode="invalid"),
+        lambda: write_parquet(io.BytesIO(), s, [[[1]]], mode="create"),
+        lambda: chain.to_parquet(
+            tmp_dir / "parts", partition_cols=["f.path"], mode="create"
+        ),
+        lambda: chain.to_parquet("hf://datasets/org/repo/out.parquet", mode="create"),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()
 
 
 @pytest.mark.parametrize(
@@ -1599,6 +1670,35 @@ def test_parquet_upload_error_closes_remote_stream(test_session):
     discard.assert_called_once_with()
     flush.assert_not_called()
     assert stream.closed
+
+
+def test_written_file_info_pins_upload_etag_when_head_denied():
+    from types import SimpleNamespace
+
+    from datachain.client.publish import written_file_info
+
+    def deny(*args, **kwargs):
+        raise PermissionError("HEAD denied")
+
+    client = SimpleNamespace(uri="s3://bucket", get_file_info=deny)
+
+    for ver_in, etag_in, exp_ver in (
+        (None, '"deadbeef"', ""),
+        ("v1", "deadbeef", "v1"),
+    ):
+        pinned = written_file_info(
+            client, "a.parquet", 42, ver_in, is_save=True, expected_etag=etag_in
+        )
+        assert (
+            pinned.source,
+            pinned.path,
+            pinned.size,
+            pinned.etag,
+            pinned.version,
+        ) == ("s3://bucket", "a.parquet", 42, "deadbeef", exp_ver)
+
+    with pytest.raises(PermissionError, match="HEAD denied"):
+        written_file_info(client, "a.parquet", 42, is_save=True)
 
 
 @pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
@@ -1765,6 +1865,114 @@ def test_partitioned_export_contracts(tmp_dir, test_session):
     assert len(err_parts) == 3 and {f.path for f in err_parts} == disk_files(err_dir)
     with pytest.raises(pa.ArrowInvalid):
         chain.to_parquet(err_dir, partition_cols=["p"], existing_data_behavior="error")
+
+
+@skip_if_not_sqlite
+def test_save_target_validation_before_query_execution(
+    tmp_dir, test_session, monkeypatch, mocker
+):
+    from datachain.lib.dc import save_external
+
+    chain = dc.read_values(x=[1, 2], session=test_session)
+    apply_spy = mocker.spy(DatasetQuery, "apply_steps")
+    for kwargs, match in (
+        ({"format": "parquet"}, "format requires 'to' to be specified"),
+        ({"to": f"{tmp_dir}/trailing/", "format": "jsonl"}, "Unsupported save format"),
+        ({"to": "/"}, "Invalid write target"),
+        ({"to": "s3://bucket"}, "Invalid write target"),
+        ({"to": "cats.lance/", "format": "csv"}, "does not match"),
+        ({"to": "out.csv", "format": "tsv"}, "does not match"),
+        ({"to": "out.pq", "format": "lance"}, "does not match"),
+        ({"to": "out.parquet/"}, "cannot end in a slash"),
+        ({"to": "out.tsv/"}, "cannot end in a slash"),
+        ({"to": "out.parquet.gz"}, "Unsupported save target extension"),
+        ({"to": "out.txt/", "format": "lance"}, "Unsupported save target extension"),
+        ({"to": "gs://bkt/a#b.parquet"}, "GCS keys containing"),
+        ({"to": "out.csv", "delimiter": "é"}, "delimiter"),
+        ({"to": "out.parquet", "delimiter": ","}, "delimiter"),
+        ({"to": "hf://datasets/org/repo/out.parquet"}, "Unsupported storage backend"),
+        ({"to": "memory://bkt/out.parquet"}, "Unsupported storage backend"),
+    ):
+        with pytest.raises(DataChainParamsError, match=match):
+            chain.save("bad_ds", **kwargs)
+    for size in (0, -1, True, "bad"):
+        with pytest.raises(
+            DataChainParamsError, match="chunk_size must be a positive integer"
+        ):
+            chain.save("bad_ds", to="out.parquet", chunk_size=size)
+    with monkeypatch.context() as m:
+        resolve = mocker.Mock()
+        m.setattr(save_external, "resolve_save_target", resolve)
+        for to in (None, "gs://bkt/out.parquet"):
+            for kw in ("overwrite", "table"):
+                with pytest.raises(TypeError, match=kw):
+                    chain.save("bad_ds", to=to, **{kw: True})
+        resolve.assert_not_called()
+    target = save_external.resolve_save_target(test_session, "s3://bucket/run:/", None)
+    assert (target.file.source, target.file.path, target.format, target.kind) == (
+        "s3://bucket",
+        "run:",
+        "parquet",
+        "directory",
+    )
+
+    with monkeypatch.context() as m:
+        gcs_client = test_session.catalog.get_client("gs://bkt", anon=True)
+
+        async def _zonal(_b):
+            return True
+
+        m.setattr(gcs_client.fs, "_is_zonal_bucket", _zonal, raising=False)
+        m.setattr(test_session.catalog, "get_client", lambda *a, **kw: gcs_client)
+        with pytest.raises(DataChainParamsError, match="zonal buckets"):
+            chain.save("bad_ds", to="gs://bkt/out.parquet")
+    with monkeypatch.context() as m:
+        m.setattr("datachain.lib.dc.utils.is_studio", lambda: True)
+        for p in (tmp_dir / "studio_local.parquet", "studio_rel.parquet"):
+            with pytest.raises(
+                DataChainParamsError, match="Local storage is not supported"
+            ):
+                chain.save("bad_ds", to=p)
+    assert apply_spy.call_count == 0
+    with pytest.raises(DatasetNotFoundError):
+        test_session.catalog.get_dataset(
+            "bad_ds", versions=None, include_incomplete=True
+        )
+
+
+@skip_if_not_sqlite
+def test_save_to_uppercase_file_uri(tmp_dir, test_session):
+    path = tmp_dir / "out.parquet"
+    uri = path.as_uri().replace("file://", "FILE://")
+    dc.read_values(x=[1], session=test_session).save("ds", to=uri)
+    assert pq.read_table(path)["x"].to_pylist() == [1]
+
+
+@skip_if_not_sqlite
+def test_save_checkpoint_reuse_warehouse_and_mixed_ancestry(
+    tmp_dir, test_session, monkeypatch
+):
+    monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "0")
+    test_session.get_or_create_job()
+    c = dc.read_values(x=[1, 2], session=test_session)
+    assert (c.save("ckpt_mix").version, c.save("ckpt_mix").version) == (
+        "1.0.0",
+        "1.0.0",
+    )
+    v1_path, v2_path = tmp_dir / "v1.parquet", tmp_dir / "v2.parquet"
+    ext1, ext2 = (
+        c.save("ckpt_mix", to=v1_path),
+        c.save("ckpt_mix", to=v2_path),
+    )
+    assert (ext1.version, ext2.version) == ("1.0.1", "1.0.2")
+    assert (c.save("ckpt_mix").version, c.save("ckpt_mix").version) == (
+        "1.0.0",
+        "1.0.0",
+    )
+    assert c.save("ckpt_mix", to=v1_path).version == "1.0.1"
+    ds = test_session.catalog.get_dataset("ckpt_mix", versions=["1.0.0", "1.0.1"])
+    assert not ds.get_version("1.0.0").is_external
+    assert ds.get_version("1.0.1").is_external
 
 
 def _one_row(session, x, v):
@@ -2086,6 +2294,14 @@ def test_read_parquet_legacy_file_hydration_and_scalar_projection(
     )
 
     uri = path.as_uri()
+    if test_session.catalog._allows_local_storage():
+        registered = dc.register_dataset("legacy_file", uri, session=test_session)
+        rows = registered.order_by("file.path").to_list(
+            "file.md5", "file.is_deleted", "opt_file.is_deleted"
+        )
+        md5s = ["", ""] if "md5" in drop_fields else ["m1", "m2"]
+        assert rows == [(md5s[0], False, False), (md5s[1], False, None)]
+
     loaded = dc.read_parquet(uri, session=test_session).order_by("file.path")
     files = loaded.to_values("file")
     opts = loaded.to_values("opt_file")

@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, get_origin, get_type_hints
 
-from datachain.catalog import is_namespace_local
+from datachain.catalog.catalog import is_namespace_local
 from datachain.dataset import (
     LISTING_PREFIX,
     SESSION_DATASET_PREFIX,
@@ -26,6 +26,7 @@ from datachain.lib.signal_schema import SignalSchema
 from datachain.query import Session
 from datachain.query.dataset import DatasetQuery, DeltaSpec
 
+from .register import register_dataset  # noqa: F401
 from .utils import Sys, is_studio
 from .values import read_values
 
@@ -61,8 +62,8 @@ def _read_query(
     signals_schema = SignalSchema({"sys": Sys})
     if query.feature_schema:
         signals_schema |= SignalSchema.deserialize(query.feature_schema)
-    else:
-        signals_schema |= SignalSchema.from_column_types(query.column_types or {})
+    elif query.column_types:
+        signals_schema |= SignalSchema.from_column_types(query.column_types)
 
     if delta:
         signals_schema = signals_schema.clone_without_sys_signals()
@@ -457,7 +458,8 @@ def delete_dataset(
     a force flag.
 
     The rows table is dropped but the version metadata is kept so the semver
-    stays reserved and dependents can still resolve lineage.
+    stays reserved and dependents can still resolve lineage. The files of a
+    version saved with `to=` or registered with `register_dataset()` are kept.
 
     Args:
         name: The dataset name, which can be a fully qualified name including the
