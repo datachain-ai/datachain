@@ -10,7 +10,7 @@ from datachain.lib.data_model import DataModel
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.query.dataset import DatasetQuery
-from tests.utils import skip_if_not_sqlite
+from tests.utils import skip_if_not_sqlite, trace_sqlite_statements
 
 
 def _create_test_files(names_and_sizes):
@@ -297,48 +297,59 @@ def test_mutate_reject_new_nested_columns(test_session):
         ).save("test_reject_nested")
 
 
-@pytest.fixture
-def executed_sql(test_session):
-    statements: list[str] = []
-    test_session.catalog.warehouse.db.db.set_trace_callback(statements.append)
-    return statements
-
-
 def _read_wide_model(session):
     fields: dict[str, Any] = {f"f{i}": (int, i) for i in range(200)}
     wide = create_model("Wide", __base__=DataModel, **fields)
     return dc.read_values(wide=[wide()], session=session).persist()
 
 
+def _read_sql(chain, *columns):
+    with trace_sqlite_statements(chain.session) as executed:
+        chain.to_list(*columns)
+    return max(executed, key=len)
+
+
 @skip_if_not_sqlite  # reads the statements that SQLite runs
 @pytest.mark.parametrize(
-    "step, max_growth",
+    "step, columns, max_growth",
     [
-        (lambda chain, i: chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1}), 1.5),
-        (lambda chain, i: chain.mutate(wide__f0=Column("wide.f0") + 1), 10),
-        (lambda chain, i: chain.mutate(wide__f0=func.greatest("wide.f0", i)), 10),
+        (
+            lambda chain, i: chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1}),
+            [f"m{i}" for i in range(10)],
+            1.5,
+        ),
+        (
+            lambda chain, i: chain.mutate(wide__f0=Column("wide.f0") + 1),
+            ["wide.f0"],
+            10,
+        ),
+        (
+            lambda chain, i: chain.mutate(wide__f0=func.greatest("wide.f0", i)),
+            ["wide.f0"],
+            10,
+        ),
         (
             lambda chain, i: chain.filter(Column("wide.f0") >= i).mutate(
                 wide__f0=Column("wide.f0") + 1
             ),
+            ["wide.f0"],
             10,
         ),
     ],
     ids=["independent", "dependent", "function", "filter"],
 )
 def test_mutate_ten_times_on_wide_model_keeps_sql_small(
-    test_session, executed_sql, step, max_growth
+    test_session, step, columns, max_growth
 ):
     chain = _read_wide_model(test_session)
-    chain.to_values("wide.f0")
-    plain_read = executed_sql[-1]
+    plain_read = _read_sql(chain, "wide.f0")
 
     for i in range(10):
         chain = step(chain, i)
-    chain.to_values("wide.f0")
+    sql = _read_sql(chain, *columns)
 
-    assert len(executed_sql[-1]) < max_growth * len(plain_read)
-    assert executed_sql[-1].count("FROM (SELECT") == plain_read.count("FROM (SELECT")
+    assert len(sql) < max_growth * len(plain_read)
+    assert sql.count("FROM (SELECT") == plain_read.count("FROM (SELECT")
 
 
 def test_mutate_forty_times_on_wide_model_applies_each_step(test_session):
@@ -347,7 +358,8 @@ def test_mutate_forty_times_on_wide_model_applies_each_step(test_session):
     for i in range(40):
         chain = chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1})
 
-    assert chain.to_list("m0", "m39") == [(1, 40)]
+    columns = [f"m{i}" for i in range(40)]
+    assert chain.to_list(*columns) == [tuple(range(1, 41))]
 
 
 def test_mutate_same_column_eighty_times_applies_each_step(test_session):
@@ -394,9 +406,11 @@ def test_combine_after_limit_and_filter_chains_sees_both_sides(
     "read",
     [
         Column("x") + 1,
+        1 - -Column("x"),
+        func.ifelse(Column("x") == 10, 11, 21),
         func.sum("y").over(func.window(partition_by="x")),
     ],
-    ids=["column", "window"],
+    ids=["column", "negation", "ifelse", "window"],
 )
 def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, read):
     chain = dc.read_values(x=[10, 20], y=[11, 21], session=test_session)
@@ -413,6 +427,23 @@ def test_mutate_reading_column_after_rename_fails(test_session):
 
     with pytest.raises(Exception, match=r"no such column: x|Unknown .*identifier"):
         chain.to_values("z")
+
+
+def test_mutate_constant_twice_on_only_column_keeps_every_row(test_session):
+    left = dc.read_values(x=[1, 2], session=test_session)
+    right = dc.read_values(x=[3], session=test_session)
+
+    chain = left.union(right).mutate(x=1).mutate(x=2)
+
+    assert chain.to_values("x") == [2, 2, 2]
+
+
+def test_mutate_overwrite_after_order_by_keeps_order(test_session):
+    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
+
+    chain = chain.order_by("x").mutate(x=0 - Column("x"))
+
+    assert chain.to_values("x") == [-1, -2, -3]
 
 
 @pytest.mark.parametrize("second", [1, func.count()], ids=["constant", "count"])
@@ -440,6 +471,14 @@ def test_mutate_overwrite_after_filter_filters_old_value(test_session):
     chain = chain.filter(Column("x") > 1).mutate(x=Column("x") + 1)
 
     assert chain.order_by("x").to_values("x") == [3, 4]
+
+
+def test_mutate_reusing_renamed_column_after_filter_filters_old_value(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    chain = chain.filter(Column("x") > 1).mutate(y=Column("x")).mutate(x=0)
+
+    assert chain.order_by("y").to_list("x", "y") == [(0, 2), (0, 3)]
 
 
 def test_distinct_after_window_mutate_keeps_window_result(test_session):

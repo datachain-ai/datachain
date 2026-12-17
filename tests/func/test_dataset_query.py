@@ -100,6 +100,20 @@ def test_save_multiple_versions(cloud_test_catalog, animal_dataset, no_studio_da
         DatasetQuery(name=ds_name, version="4.0.0", catalog=catalog).count()
 
 
+@pytest.mark.parametrize(
+    "predicates, expected",
+    [((True,), 3), ((False,), 0), ((True, C("x") > 1), 2)],
+    ids=["true", "false", "true-and-column"],
+)
+def test_filter_with_bool_constant_keeps_matching_rows(
+    test_session, predicates, expected
+):
+    dc.read_values(x=[1, 2, 3], session=test_session).save("numbers")
+    query = DatasetQuery("numbers", session=test_session)
+
+    assert query.filter(*predicates).count() == expected
+
+
 @pytest.mark.parametrize("save", [True, False])
 @pytest.mark.parametrize(
     "cloud_type,version_aware",

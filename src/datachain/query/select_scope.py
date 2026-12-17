@@ -43,6 +43,9 @@ class SelectScope:
     def accepts(self, exprs: Iterable[Any]) -> bool:
         return not self.closed and (not self.computed or self._row_by_row(exprs))
 
+    def close(self) -> None:
+        self.closed = True
+
     def add_filter(self, exprs: Iterable[Any]) -> None:
         self.closed = self.closed or not self._row_by_row(exprs)
 

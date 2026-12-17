@@ -198,9 +198,9 @@ def step_result(
     )
 
 
-def _bind_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
-    """Bind bare names to the query's columns, so that they are not ambiguous
-    after a join and a column added later under the same name can't capture them."""
+def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
+    """Bind bare names that several of the query's sources have, like both
+    sides of a join, to the columns the query selects under those names."""
     seen: set[str] = set()
     shared: set[str] = set()
     for source in query.columns_clause_froms:
@@ -209,8 +209,10 @@ def _bind_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
     names = {
         name: c.element if isinstance(c, Label) else c
         for name, c in query.selected_columns.items()
-        if name in shared or not isinstance(c, Label)
+        if name in shared
     }
+    if not names:
+        return tuple(cols)
 
     def bind(element, **_kwargs):
         # A nested SELECT resolves names against its own FROM. Artificial for
@@ -218,14 +220,7 @@ def _bind_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
         if isinstance(element, SelectBase):
             return element
         if isinstance(element, C) and element.table is None:
-            col = names.get(element.name)
-            if (
-                col is None
-                or isinstance(element.type, sa.types.NullType)
-                or element.type is col.type
-            ):
-                return col
-            return sqlalchemy.type_coerce(col, element.type)
+            return names.get(element.name)
         return None
 
     return tuple(
@@ -281,7 +276,7 @@ class QueryState:
         # Some warehouses need dialect-specific LIMIT/OFFSET normalization
         # before the query is wrapped.
         query = self.warehouse.normalize_limit_offset(query)
-        # SQLite before 3.46 can't parse more than 15 nested SELECTs.
+        # SQLite before 3.46 runs out of parser stack at about 15 nested SELECTs.
         sub = query.cte()
         new_query = sqlalchemy.select(*sub.c).select_from(sub)
 
@@ -2318,6 +2313,7 @@ class SQLMutate(SQLClause):
         state.scope.add_mutate(self.args, self.new_schema.db_signals())
 
     def apply_sql_clause(self, query: Select) -> Select:
+        columns = query.selected_columns
         to_mutate = {c.name for c in self.args}
 
         # Drop the original versions to avoid name collisions, exclude renamed
@@ -2325,14 +2321,42 @@ class SQLMutate(SQLClause):
         new_schema_columns = set(self.new_schema.db_signals())
         base_cols = [
             c
-            for c in query.selected_columns
+            for c in columns
             if c.name not in to_mutate
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
 
-        return query.with_only_columns(
-            *base_cols, *_bind_names(self.args, query), maintain_column_froms=True
-        )
+        def bind(element, **_kwargs):
+            if isinstance(element, SelectBase):
+                return element
+            if (
+                isinstance(element, C)
+                and element.table is None
+                and (col := columns.get(element.name)) is not None
+            ):
+                return (
+                    sqlalchemy.type_coerce(col, element.type)
+                    if not isinstance(element.type, sa.types.NullType)
+                    and element.type is not col.type
+                    else col
+                )
+            return None
+
+        cols = [*base_cols, *(replacement_traverse(a, {}, bind) for a in self.args)]
+        where = query.whereclause
+        replaced = set(columns.keys()) - {c.name for c in base_cols}
+        # ClickHouse would filter on a new column that has the name of a replaced one.
+        if (
+            where is not None
+            and replaced
+            and any(isinstance(e, C) and e.name in replaced for e in iterate(where))
+        ):
+            return (
+                sqlalchemy.select(*cols)
+                .select_from(*query.columns_clause_froms)
+                .where(replacement_traverse(where, {}, bind))
+            )
+        return query.with_only_columns(*cols, maintain_column_froms=True)
 
 
 @frozen
@@ -2351,7 +2375,7 @@ class SQLFilter(SQLClause):
 
     def apply_sql_clause(self, query: Select) -> Select:
         expressions = self.parse_cols(self.expressions)
-        return query.filter(*_bind_names(expressions, query))
+        return query.filter(*_bind_shared_names(expressions, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT would filter
@@ -2383,7 +2407,7 @@ class SQLOrderBy(SQLClause):
         args = self.parse_cols(self.args)
         if self.replace:
             query = query.order_by(None)
-        return query.order_by(*_bind_names(args, query))
+        return query.order_by(*_bind_shared_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # Re-ordering after LIMIT/OFFSET would change which rows are kept.
@@ -2392,7 +2416,7 @@ class SQLOrderBy(SQLClause):
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
         # a boundary was emitted first. An aggregate can't join an ordered SELECT.
-        state.scope.closed = True
+        state.scope.close()
 
 
 @frozen
@@ -2465,7 +2489,7 @@ class SQLDistinct(SQLClause):
         return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query):
-        args = _bind_names(self.args, query)
+        args = _bind_shared_names(self.args, query)
         if self.dialect == "sqlite":
             return query.group_by(*args)
 
