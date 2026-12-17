@@ -2,8 +2,9 @@ import copy
 import hashlib
 import importlib.util
 import json
+import sqlite3
 import uuid
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 
 import attrs
 import pyarrow as pa
@@ -16,6 +17,7 @@ from sqlalchemy.sql.elements import quoted_name
 import datachain as dc
 from datachain import C, func
 from datachain.lib import arrow, listing, signal_schema, udf
+from datachain.lib.dc import database
 from datachain.query import dataset as ds
 from datachain.query import pushdown as pd
 from datachain.query.session import Session
@@ -87,6 +89,18 @@ def _write_source(kind: str, tmp_dir, session, *, settings=None):
             pq.write_table(tbl.slice(0, 3), ep / "file-001.parquet", row_group_size=2)
             pq.write_table(tbl.slice(3, 3), ep / "file-002.parquet", row_group_size=2)
         return dc.read_lerobot(d.as_uri(), **kw)
+    if kind == "database":
+        p = tmp_dir / "src.db"
+        if not p.exists():
+            cols = [n.lower() for n in _TBL.column_names]
+            rows = list(
+                zip(*(_TBL[n].to_pylist() for n in _TBL.column_names), strict=True)
+            )
+            with closing(sqlite3.connect(p)) as con, con:
+                con.execute(f"CREATE TABLE t ({', '.join(cols)})")
+                q = f"INSERT INTO t VALUES ({', '.join('?' * len(cols))})"  # noqa: S608
+                con.executemany(q, rows)
+        return dc.read_database("SELECT * FROM t", f"sqlite:///{p}", **kw)
     if kind in ("parquet_multi", "external_parquet", "csv"):
         sub = "csv" if kind == "csv" else "parquet_multi"
         d = tmp_dir / f"src_{sub}"
@@ -132,6 +146,7 @@ def _write_source(kind: str, tmp_dir, session, *, settings=None):
         "lance_file",
         "lance_table",
         "csv",
+        "database",
     ]
 )
 def source_kind(request, catalog):
@@ -263,6 +278,11 @@ def test_pushdown_conformance_sys_id(source_kind, tmp_dir, catalog):
     assert [r[0] for r in pushed] == [r[0] for r in ref] == [2, 5]
     if source_kind in ("external_parquet", "csv"):
         assert pushed == ref
+    elif source_kind == "database":
+        # Pushed DB filters keep NULL rows (OR col IS NULL), so the read writes
+        # 3 rows (numbered 1..3) before SQL drops the NULL row.
+        ids = {r[1] for r in pushed}
+        assert len(ids) == len(pushed) and ids <= {1, 2, 3}
     else:
         # For non-external pushed reads, sys.id numbers the table the read writes.
         assert sorted(r[1] for r in pushed) == list(range(1, len(pushed) + 1))
@@ -393,7 +413,9 @@ def test_partial_recovery_different_filter(tmp_dir, test_session, monkeypatch):
 
 
 @skip_if_not_sqlite
-@pytest.mark.parametrize("kind", ["parquet_multi", "lerobot", "lance_table", "csv"])
+@pytest.mark.parametrize(
+    "kind", ["parquet_multi", "lerobot", "lance_table", "csv", "database"]
+)
 def test_pushdown_conformance_parallel_workers(kind, tmp_dir, catalog_tmpfile):
     run = lambda c: _rows(c.filter(C("mixval") == 20), "id", "mixval")  # noqa: E731
     res = [(2, 20), (5, 20)]
@@ -842,3 +864,22 @@ def test_parquet_column_pruning_select_except(tmp_dir, catalog, arrow_reads):
         rows = q.db_results()
         assert len(rows) == 3
     assert arrow_reads and all("extra" in cols for cols in arrow_reads)
+
+
+def test_database_between_in_pushes_range(tmp_dir, test_session):
+    c = _write_source("database", tmp_dir, test_session)
+    step = c._query.steps[-1]
+    assert isinstance(step, ds.RowGenerator)
+    gen = step.udf.inner
+    assert isinstance(gen, database._DatabaseGenerator) and gen.output is not None
+    later = c.filter(_RANGE)._query.steps[len(c._query.steps) :]
+    req = pd.build_request(later, gen.output.db_signals(), table=c._query.table)
+    assert req is not None and req.columns is None and len(req.terms) == 1
+    nar = gen.narrow(req)
+    assert nar is not None and len(nar.pushed_terms) == 1
+    assert nar.pushed_terms[0] is req.terms[0]
+    where = str(nar.source.query).split("WHERE", 1)[1]
+    assert all(
+        k in where
+        for k in ("id BETWEEN", "NOT BETWEEN", "NOT IN", "id IN (", "IS NOT NULL")
+    )
