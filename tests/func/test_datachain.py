@@ -1883,7 +1883,8 @@ def test_to_read_parquet_remote(cloud_test_catalog_upload, chunk_size, kwargs):
 
     df = pd.DataFrame(DF_DATA)
     dc_to = dc.read_pandas(df, session=ctc.session)
-    dc_to.to_parquet(path, chunk_size=chunk_size, **kwargs)
+    f = dc_to.to_parquet(path, chunk_size=chunk_size, **kwargs)
+    assert isinstance(f, File) and f.path == "test.parquet" and f.size > 0 and f.etag
 
     dc_from = dc.read_parquet(path, session=ctc.session)
     df1 = dc_from.select("first_name", "age", "city").to_pandas()
@@ -1897,12 +1898,37 @@ def test_to_read_parquet_partitioned_remote(cloud_test_catalog_upload):
 
     df = pd.DataFrame(DF_DATA)
     dc_to = dc.read_pandas(df, session=ctc.session)
-    dc_to.to_parquet(path, partition_cols=["first_name"], chunk_size=2)
+    files = dc_to.to_parquet(path, partition_cols=["first_name"], chunk_size=2)
+    assert len(files) == len(set(df["first_name"]))
+    assert all(isinstance(f, File) and f.size > 0 and f.etag for f in files)
 
     dc_from = dc.read_parquet(path, session=ctc.session)
     df1 = dc_from.select("first_name", "age", "city").to_pandas()
     df1 = df1.sort_values("first_name").reset_index(drop=True)
     assert df_equal(df1, df)
+
+
+@pytest.mark.parametrize("fmt", ("parquet", "lance"))
+def test_to_parquet_and_to_lance_mode_create_remote(
+    cloud_test_catalog_upload, version_aware, fmt
+):
+    ctc = cloud_test_catalog_upload
+    path = f"{ctc.src_uri}/created.{fmt}"
+    chain = dc.read_values(x=[1, 2], session=ctc.session).order_by("x")
+    export = getattr(chain, f"to_{fmt}")
+    read = getattr(dc, f"read_{fmt}")
+
+    kw = {"mode": "create", **({"table": False} if fmt == "lance" else {})}
+    f = export(path, **kw)
+    assert isinstance(f, File) and f.path == f"created.{fmt}" and f.size > 0 and f.etag
+    if version_aware:
+        assert f.version
+
+    if not path.startswith("gs://"):  # fake-gcs-server skips resumable precondition
+        other = dc.read_values(x=[99], session=ctc.session)
+        with pytest.raises(FileExistsError):
+            getattr(other, f"to_{fmt}")(path, **kw)
+    assert sorted(read(path, session=ctc.session).to_values("x")) == [1, 2]
 
 
 @pytest.fixture

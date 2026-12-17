@@ -98,10 +98,15 @@ class FileClient(Client):
 
     @classmethod
     def split_url(cls, url: str) -> tuple[str, str]:
-        if not url.startswith("file://"):
+        if url[:7].lower() == "file://":
+            url = FileClient.PREFIX + url[7:]
+        else:
             url = path_to_fsspec_uri(url)
 
         os_path = LocalFileSystem._strip_protocol(url)
+        if os.name == "nt":
+            os_path = os_path.replace("\\", "/")
+            url = url.replace("\\", "/")
         is_abs = os_path.startswith("/")
 
         # Preserve "directory" semantics when a trailing slash is present.
@@ -117,6 +122,8 @@ class FileClient(Client):
 
         if os.name == "nt":
             bucket = bucket.removeprefix("/")
+            if len(bucket) == 2 and bucket[1] == ":":
+                bucket += "/"
 
         return bucket, path
 

@@ -40,7 +40,8 @@ Core rules, operator cheat sheet, and canonical recipes.
 - `read_storage(..., update=True, delta=True)` — tracks `delta_on`, `delta_compare`, `delta_retry`; when external model weights change without file/script edits, rebuild with **both** `delta=False` **and** `DATACHAIN_IGNORE_CHECKPOINTS=1`
 
 **Export & archives:**
-- `save`, `persist`, `to_values`, `to_list`, `to_iter`, `to_pandas(flatten=True)`, `to_csv`, `to_parquet`, `to_lance`, `to_jsonl`, `to_database`, `to_pytorch`
+- `save`, `persist`, `to_values`, `to_list`, `to_iter`, `to_pandas(flatten=True)`, `to_jsonl`, `to_database`, `to_pytorch`
+- `to_parquet("out.parquet")` -> `File`; extensionless `"shards"` -> `list[File]` (replaces prior shards and Hive partitions on overwrite; use `existing_data_behavior="overwrite_or_ignore"` for additive Hive exports); `to_lance("emb.lance")` commits a table (`mode="overwrite"` default, `table=False` -> `File`); `to_csv("out.csv")` -> `File`
 - `to_storage("./out", placement=...)` — plain `dc.File` defaults to `"fullpath"` (`"filepath"`/`"filename"`/`"etag"`); `"relpath"` requires `dc.TreeFile` (`file.as_tree_file("images/a.jpg")`, `file.content_digest()`), where `"relpath"` is the default
 - `datachain.lib.zip.process_zip` (backed by `dc.ZipVFile`) — virtual ZIP member reads; pair `.gen(file=process_zip)` with `.settings(prefetch=0)` (not set automatically; may fall back to full download if Range is unsupported)
 

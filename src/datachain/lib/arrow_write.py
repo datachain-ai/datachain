@@ -3,19 +3,29 @@
 import base64
 import errno
 import os
+import re
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import nullcontext, suppress
 from functools import partial
-from typing import Any, BinaryIO, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
+from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from fsspec.implementations.local import LocalFileSystem
 
+from datachain.client import Client
 from datachain.client.publish import (
+    is_dir_target,
     staged_file,
+    staged_stream,
     target_client,
+    target_ext,
+    write_target,
+    written_file_info,
 )
+from datachain.client.s3 import ClientS3
 from datachain.lib.arrow_format import (
     DATACHAIN_FORMAT_VERSION,
     DATACHAIN_TABLE_VERSION_KEY,
@@ -35,18 +45,44 @@ from datachain.lib.lance_io import (
     require_lance,
 )
 from datachain.lib.signal_schema import SignalSchema
-from datachain.utils import safe_closing
+from datachain.utils import _validate_positive_int, safe_closing
+
+if TYPE_CHECKING:
+    from datachain.lib.dc.datachain import DataChain
 
 # A Hive directory's value for null, as Hive, Spark and pyarrow write it.
 HIVE_NULL = "__HIVE_DEFAULT_PARTITION__"
 _DEFAULT_MAX_ROWS_PER_FILE = 1024 * 1024
+DEFAULT_SHARD_ROW_GROUP_BYTES = 32 * 2**20
 # Rows buffered for one Lance data file, at most; Lance reads a stream on its own
 # thread, where the warehouse connection can't be used.
 LANCE_WRITE_BUFFER_BYTES = 256 * 2**20
 
 
+def _write_parquet_tables(
+    sink: str | BinaryIO,
+    signal_schema: SignalSchema,
+    schema: pa.Schema,
+    tables: Iterable[pa.Table],
+    **kwargs: Any,
+) -> None:
+    null_free = set(schema.names)
+    with (
+        pa.OSFile(sink, "wb") if isinstance(sink, str) else nullcontext(sink) as out,
+        pq.ParquetWriter(out, schema, **kwargs) as writer,
+    ):
+        for table in tables:
+            null_free &= _null_free(table)
+            writer.write_table(table)
+        marked = _marked_signal_schema(signal_schema, null_free)
+        meta = parquet_metadata(marked, PARQUET_FORMAT_VERSION)
+        arrow_schema = base64.b64encode(
+            schema.with_metadata(meta).serialize().to_pybytes()
+        )
+        writer.add_key_value_metadata({**meta, b"ARROW:schema": arrow_schema})
+
+
 def write_single_file(
-    fmt: str,
     target: File | BinaryIO,
     signal_schema: SignalSchema,
     column_chunks: Iterable[Sequence[list[Any]]],
@@ -54,44 +90,56 @@ def write_single_file(
     fs_kwargs: dict[str, Any] | None = None,
     mode: str = "overwrite",
     **kwargs: Any,
-) -> None:
-    if mode not in ("overwrite", "create"):
-        raise ValueError(f"Unsupported write mode: {mode!r}")
-    if mode == "create" and not isinstance(target, File):
-        raise ValueError("mode='create' requires a File target")
-    pq_schema = parquet_schema(signal_schema)
-    is_l = fmt == "lance"
-    out_schema = pa.schema(nest_lance(pq_schema)[0]) if is_l else pq_schema
+) -> File | None:
+    if not isinstance(target, File) and mode != "overwrite":
+        raise ValueError("A stream target requires mode='overwrite'")
+    schema = parquet_schema(signal_schema)
+    committed: list[File] = []
     stage_cm = (
-        staged_file(target, fs_kwargs, mode=mode)
+        staged_file(target, fs_kwargs, mode=mode, committed=committed)
         if isinstance(target, File)
-        else nullcontext(target)
+        else staged_stream(target)
     )
-
     with safe_closing(column_chunks), stage_cm as sink:
-        if fmt == "parquet":
-            writer_cm: Any = pq.ParquetWriter(sink, out_schema, **kwargs)
-        else:
-            writer_cm = require_lance().file.LanceFileWriter(
-                str(sink), out_schema, **kwargs
-            )
-        null_free = set(pq_schema.names)
-        with writer_cm as writer:
-            for table in _tables(pq_schema, column_chunks):
-                null_free &= _null_free(table)
-                if is_l:
-                    cols = nest_lance(pq_schema, table.columns)[1]
-                    table = pa.Table.from_arrays(cols, schema=out_schema)
-                (writer.write_batch if is_l else writer.write_table)(table)
-            marked = _marked_signal_schema(signal_schema, null_free)
-            if fmt == "parquet":
-                meta = parquet_metadata(marked, PARQUET_FORMAT_VERSION)
-                final = out_schema.with_metadata(meta)
-                arrow_schema = base64.b64encode(final.serialize().to_pybytes())
-                writer.add_key_value_metadata({**meta, b"ARROW:schema": arrow_schema})
-            elif is_l:
-                for k, v in parquet_metadata(marked, DATACHAIN_FORMAT_VERSION).items():
-                    writer.add_schema_metadata(k.decode(), v.decode())
+        _write_parquet_tables(
+            sink, signal_schema, schema, _tables(schema, column_chunks), **kwargs
+        )
+    return committed[0] if isinstance(target, File) else None
+
+
+def _write_lance_file(
+    sink: str,
+    signal_schema: SignalSchema,
+    schema: pa.Schema,
+    column_chunks: Iterable[Sequence[list[Any]]],
+    **kwargs: Any,
+) -> None:
+    null_free = set(schema.names)
+    out_schema = pa.schema(nest_lance(schema)[0])
+    with require_lance().file.LanceFileWriter(sink, out_schema, **kwargs) as writer:
+        for table in _tables(schema, column_chunks):
+            null_free &= _null_free(table)
+            cols = nest_lance(schema, table.columns)[1]
+            writer.write_batch(pa.Table.from_arrays(cols, schema=out_schema))
+        marked = _marked_signal_schema(signal_schema, null_free)
+        for k, v in parquet_metadata(marked, DATACHAIN_FORMAT_VERSION).items():
+            writer.add_schema_metadata(k.decode(), v.decode())
+
+
+def to_lance(
+    chain: "DataChain",
+    path: str | os.PathLike[str],
+    /,
+    *,
+    chunk_size: int,
+    table: bool,
+    **kwargs: Any,
+) -> File | None:
+    target = write_target(path, chain.session, dirs=table)
+    _, chunks = chain.to_columnar_data_with_names(chunk_size, include_sentinels=True)
+    return write_lance(
+        target, chain._effective_signals_schema, chunks, table=table, **kwargs
+    )
 
 
 def write_lance(
@@ -99,12 +147,12 @@ def write_lance(
     signal_schema: SignalSchema,
     column_chunks: Iterable[Sequence[list[Any]]],
     *,
-    mode: Literal["create", "overwrite"] = "create",
+    mode: Literal["create", "overwrite"] = "overwrite",
     table: bool = True,
     fs_kwargs: dict[str, Any] | None = None,
     storage_options: dict[str, Any] | None = None,
     **kwargs: Any,
-) -> None:
+) -> File | None:
     with safe_closing(column_chunks):
         if mode not in ("create", "overwrite"):
             raise ValueError(f"Unsupported mode {mode!r}")
@@ -131,22 +179,18 @@ def write_lance(
         if has_table and (not table or mode == "create"):
             raise FileExistsError(errno.EEXIST, "Lance table already exists", uri)
         if not table:
-            if mode == "create" and client.fs.exists(dst_path):
+            exists = False
+            with suppress(PermissionError):
+                exists = mode == "create" and client.fs.exists(dst_path)
+            if exists:
                 raise FileExistsError(errno.EEXIST, "File already exists", uri)
-            write_single_file(
-                "lance",
-                target,
-                signal_schema,
-                column_chunks,
-                fs_kwargs=fs_kwargs,
-                mode=mode,
-                **kwargs,
-            )
-            return
+            committed: list[File] = []
+            with staged_file(target, fs_kwargs, mode=mode, committed=committed) as sink:
+                _write_lance_file(sink, signal_schema, s, column_chunks, **kwargs)
+            return committed[0]
         has_file = False
-        if not has_table:
-            with suppress(Exception):
-                has_file = holds_non_lance(client, dst_path)
+        with suppress(Exception):
+            has_file = not has_table and holds_non_lance(client, dst_path)
         if has_file:
             raise FileExistsError(
                 errno.EEXIST, "Not a Lance table, already exists", uri
@@ -217,6 +261,7 @@ def write_lance(
                     errno.EEXIST, "Lance table already exists", uri
                 ) from exc
             raise
+        return None
 
 
 def _cleanup_local_lance_fragments(
@@ -257,6 +302,229 @@ def _split_batches(
     return full.slice(0, cut).to_batches(), full.slice(cut).to_batches()
 
 
+def _rows_that_fit(table: pa.Table, rows: int, budget: int) -> int:
+    if table.slice(0, rows).nbytes <= budget:
+        return rows
+    return bisect_right(range(1, rows), budget, key=lambda n: table.slice(0, n).nbytes)
+
+
+def _parquet_shards(
+    tables: Iterable[pa.Table], row_limit: int, byte_limit: int | None
+) -> Iterator[Iterator[pa.Table]]:
+    nonempty = (t for t in tables if t.num_rows)
+    remaining = next(nonempty, None)
+
+    def shard() -> Iterator[pa.Table]:
+        nonlocal remaining
+        rows = size = 0
+        while remaining is not None and rows < row_limit:
+            take = min(remaining.num_rows, row_limit - rows)
+            if byte_limit is not None:
+                take = _rows_that_fit(remaining, take, byte_limit - size)
+                if not take and rows:
+                    return
+                take = max(1, take)
+            piece = remaining.slice(0, take)
+            yield piece
+            rows += take
+            if byte_limit is not None:
+                size += piece.nbytes
+            remaining = (
+                remaining.slice(take)
+                if take < remaining.num_rows
+                else next(nonempty, None)
+            )
+
+    while True:
+        yield shard()
+        if remaining is None:
+            return
+
+
+def _write_parquet_shards(
+    target: File,
+    signal_schema: SignalSchema,
+    column_chunks: Iterable[Sequence[list[Any]]],
+    limit: int,
+    *,
+    max_shard_bytes: int | None = None,
+    fs_kwargs: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> list[File]:
+    """Publish at least one shard and replace the previous parts on success."""
+    base, tag = target.path.rstrip("/"), uuid4().hex[:12]
+    client = target_client(target, fs_kwargs)
+    old = _parquet_parts(client, target)
+
+    def part(idx: int) -> File:
+        rel = f"{base}/part-{idx:05d}-{tag}.parquet".lstrip("/")
+        f = File(source=target.source, path=rel)
+        f._set_stream(target._catalog)  # type: ignore[arg-type]
+        return f
+
+    shards: list[File] = []
+    attempted: list[str] = []
+    try:
+        with safe_closing(column_chunks):
+            schema = parquet_schema(signal_schema)
+            tables = _tables(schema, column_chunks)
+            for shard in _parquet_shards(tables, limit, max_shard_bytes):
+                file = part(len(shards))
+                attempted.append(file.get_fs_path())
+                with staged_file(file, fs_kwargs, committed=shards) as sink:
+                    _write_parquet_tables(sink, signal_schema, schema, shard, **kwargs)
+    except BaseException:
+        for path in attempted:
+            with suppress(Exception):
+                client.fs.rm_file(path)
+        raise
+    if old:
+        _remove_partition_files(
+            client, target.get_fs_path(), old, keep_rels={f.path for f in shards}
+        )
+    return shards
+
+
+_SHARD_PART_RE = re.compile(r"part-[0-9]{5,}-[0-9a-f]{12}\.parquet")
+
+
+def _is_hive_segment(segment: str) -> bool:
+    name, eq, _ = segment.partition("=")
+    return bool(eq and name)
+
+
+def _is_managed_parquet_rel(sub_rel: str) -> bool:
+    *dirs, filename = sub_rel.split("/")
+    if not dirs:
+        return _SHARD_PART_RE.fullmatch(filename) is not None
+    return filename.endswith(".parquet") and all(_is_hive_segment(d) for d in dirs)
+
+
+def _parquet_parts(client: Client, target: File) -> list[str]:
+    """Managed Parquet files under the target directory: root shards and
+    Hive-partitioned ``*.parquet`` files."""
+    fs = client.fs
+    root = fs._strip_protocol(target.get_fs_path()).rstrip("/")
+    fs.invalidate_cache(root)
+    try:
+        entries = fs.ls(root, detail=True)
+    except (FileNotFoundError, PermissionError):
+        return []
+    prefix = f"{target.path.rstrip('/')}/"
+    found: list[str] = []
+
+    def add_if_managed(name: str, info: dict[str, Any]) -> None:
+        if info.get("type") != "file":
+            return
+        rel = client.rel_path(name)
+        if rel.startswith(prefix) and _is_managed_parquet_rel(rel.removeprefix(prefix)):
+            found.append(name)
+
+    for entry in entries:
+        name = entry["name"]
+        if entry.get("type") == "directory":
+            rel = client.rel_path(name)
+            seg = rel.removeprefix(prefix).rstrip("/")
+            if rel.startswith(prefix) and "/" not in seg and _is_hive_segment(seg):
+                try:
+                    sub_entries = fs.find(name.rstrip("/"), detail=True)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                for sub_name, info in sub_entries.items():
+                    add_if_managed(sub_name, info)
+        else:
+            add_if_managed(name, entry)
+    return found
+
+
+def _prune_empty_dirs(root: str, paths: Sequence[str], fs: LocalFileSystem) -> None:
+    root_norm = os.path.normpath(root)
+    for p in paths:
+        parent = os.path.dirname(os.path.normpath(fs._strip_protocol(p)))
+        while parent != root_norm and parent.startswith(root_norm + os.sep):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+
+
+def _remove_partition_files(
+    client: Client,
+    root: str,
+    paths: Sequence[str],
+    *,
+    keep_rels: set[str],
+    best_effort: bool = False,
+) -> None:
+    fs = client.fs
+    stale = [p for p in paths if client.rel_path(p) not in keep_rels]
+    if not stale:
+        return
+    caught: tuple[type[Exception], ...] = (
+        (Exception,) if best_effort else (FileNotFoundError,)
+    )
+    try:
+        for p in stale:
+            with suppress(*caught):
+                fs.rm_file(p)
+        if isinstance(fs, LocalFileSystem):
+            _prune_empty_dirs(fs._strip_protocol(root), stale, fs)
+    finally:
+        with suppress(Exception):
+            fs.invalidate_cache(fs._strip_protocol(root).rstrip("/"))
+
+
+def parquet_directory(target: File) -> bool:
+    ext = target_ext(target)
+    if ext and ext not in (".parquet", ".pq"):
+        raise ValueError(f"Unsupported Parquet target extension: {ext!r}")
+    return not ext
+
+
+def to_parquet(
+    chain: "DataChain",
+    path: str | os.PathLike[str] | BinaryIO,
+    /,
+    *,
+    partition_cols: Sequence[str] | None,
+    chunk_size: int,
+    max_row_group_bytes: int | None,
+    max_shard_bytes: int | None,
+    **kwargs: Any,
+) -> File | list[File] | None:
+    if max_row_group_bytes is not None:
+        max_row_group_bytes = _validate_positive_int(
+            "max_row_group_bytes", max_row_group_bytes
+        )
+    target: File | BinaryIO
+    if hasattr(path, "write"):
+        target = cast("BinaryIO", path)
+    else:
+        raw = os.fspath(path)
+        target = write_target(raw, chain.session, dirs=True)
+        if is_dir_target(raw) and not parquet_directory(target):
+            raise ValueError(f"Invalid write target: {raw!r}")
+
+    def column_chunks() -> Iterator[list[list[Any]]]:
+        group_bytes = max_row_group_bytes
+        if group_bytes is None and max_shard_bytes is not None:
+            group_bytes = min(max_shard_bytes, DEFAULT_SHARD_ROW_GROUP_BYTES)
+        _, chunks = chain.to_columnar_data_with_names(
+            chunk_size, include_sentinels=True, max_batch_bytes=group_bytes
+        )
+        yield from chunks
+
+    return write_parquet(
+        target,
+        chain._effective_signals_schema,
+        column_chunks(),
+        partition_cols=list(partition_cols) if partition_cols else None,
+        max_shard_bytes=max_shard_bytes,
+        **kwargs,
+    )
+
+
 def write_parquet(
     target: File | BinaryIO,
     signal_schema: SignalSchema,
@@ -264,22 +532,76 @@ def write_parquet(
     *,
     fs_kwargs: dict[str, Any] | None = None,
     partition_cols: list[str] | None = None,
+    mode: str = "overwrite",
+    max_rows_per_file: int | None = None,
+    max_shard_bytes: int | None = None,
     **kwargs: Any,
-) -> None:
+) -> File | list[File] | None:
     """Write the signals' columns to Parquet, typed by the signals. The signal
     schema each file stores marks optional each signal the file holds a null for."""
-    if not partition_cols:
-        write_single_file(
-            "parquet", target, signal_schema, column_chunks, fs_kwargs=fs_kwargs,
-            **kwargs,
+    if max_rows_per_file is not None:
+        max_rows_per_file = _validate_positive_int(
+            "max_rows_per_file", max_rows_per_file
+        )
+    if max_shard_bytes is not None:
+        max_shard_bytes = _validate_positive_int("max_shard_bytes", max_shard_bytes)
+        if partition_cols:
+            raise ValueError("max_shard_bytes cannot be combined with partition_cols")
+    if not isinstance(target, File) or not parquet_directory(target):
+        if partition_cols or max_rows_per_file or max_shard_bytes:
+            raise ValueError(
+                "partition_cols, max_rows_per_file and max_shard_bytes require "
+                "a directory target without a .parquet or .pq extension"
+            )
+        return write_single_file(
+            target, signal_schema, column_chunks,
+            fs_kwargs=fs_kwargs, mode=mode, **kwargs,
         )  # fmt: skip
-        return
-    assert isinstance(target, File)
+    if mode != "overwrite":
+        raise ValueError("A directory target requires mode='overwrite'")
+    if not partition_cols:
+        limit = max_rows_per_file or _DEFAULT_MAX_ROWS_PER_FILE
+        return _write_parquet_shards(
+            target, signal_schema, column_chunks, limit,
+            max_shard_bytes=max_shard_bytes, fs_kwargs=fs_kwargs, **kwargs,
+        )  # fmt: skip
+    return _write_partitioned_parquet(
+        target,
+        signal_schema,
+        column_chunks,
+        partition_cols=partition_cols,
+        max_rows_per_file=max_rows_per_file,
+        fs_kwargs=fs_kwargs,
+        **kwargs,
+    )
+
+
+def _write_partitioned_parquet(  # noqa: C901
+    target: File,
+    signal_schema: SignalSchema,
+    column_chunks: Iterable[Sequence[list[Any]]],
+    *,
+    partition_cols: list[str],
+    max_rows_per_file: int | None = None,
+    fs_kwargs: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> list[File]:
+    kwargs["max_rows_per_file"] = max_rows_per_file
+    # write_to_dataset takes its row-group limit from row_group_size or chunk_size.
+    if kwargs.get("row_group_size") is None and kwargs.get("chunk_size") is None:
+        group_size = kwargs.pop("max_rows_per_group", None)
+        if group_size is None and max_rows_per_file is not None:
+            group_size = min(max_rows_per_file, _DEFAULT_MAX_ROWS_PER_FILE)
+        kwargs["row_group_size"] = group_size
     schema = parquet_schema(signal_schema)
     # Hive keeps partition values in the path: a file with no other column has no rows.
     if set(schema.names) <= set(partition_cols):
         raise ValueError("partition_cols must leave at least one column in the files")
-    fs, root = target_client(target, fs_kwargs).fs, target.get_fs_path()
+    client = target_client(target, fs_kwargs)
+    fs, root = client.fs, target.get_fs_path()
+    if isinstance(client, ClientS3):
+        kwargs.setdefault("create_dir", False)
+    paths: dict[str, int] = {}
     user_visitor = kwargs.pop("file_visitor", None)
     metadata_collector = kwargs.pop("metadata_collector", None)
     if metadata_collector is not None and user_visitor is not None:
@@ -289,6 +611,10 @@ def write_parquet(
         )
     tmpl = kwargs.pop("basename_template", None)
     behavior = kwargs.pop("existing_data_behavior", None)
+    old = _parquet_parts(client, target) if behavior is None else []
+    old_rels = {client.rel_path(p) for p in old}
+    if behavior is None and tmpl is None:
+        tmpl = f"part-{{i}}-{uuid4().hex[:12]}.parquet"
     part_counts: dict[tuple, int] = {}
 
     def visit(wf: Any) -> None:
@@ -296,38 +622,57 @@ def write_parquet(
             user_visitor(wf)
         if metadata_collector is not None:
             metadata_collector.append(wf.metadata)
+        paths[wf.path] = wf.size
 
-    with safe_closing(column_chunks):
-        for table in _tables(schema, column_chunks):
-            for key, part in _partition_parts(table, partition_cols):
-                wrote = bool(part_counts)
-                idx = part_counts.get(key, 0)
-                part_counts[key] = idx + 1
-                part_kw = dict(kwargs)
-                if tmpl is not None:
-                    part_kw["basename_template"] = (
-                        tmpl.replace("{i}", f"{idx}-{{i}}")
-                        if idx and "{i}" in tmpl
-                        else tmpl
+    try:
+        with safe_closing(column_chunks):
+            for table in _tables(schema, column_chunks):
+                for key, part in _partition_parts(table, partition_cols):
+                    wrote = bool(part_counts)
+                    idx = part_counts.get(key, 0)
+                    part_counts[key] = idx + 1
+                    part_kw = dict(kwargs)
+                    if tmpl is not None:
+                        part_kw["basename_template"] = (
+                            tmpl.replace("{i}", f"{idx}-{{i}}")
+                            if idx and "{i}" in tmpl
+                            else tmpl
+                        )
+                    if behavior is not None:
+                        part_kw["existing_data_behavior"] = (
+                            "overwrite_or_ignore"
+                            if (behavior == "error" and wrote)
+                            or (behavior == "delete_matching" and idx)
+                            else behavior
+                        )
+                    marked = _marked_signal_schema(signal_schema, _null_free(part))
+                    pq.write_to_dataset(
+                        part.replace_schema_metadata(
+                            parquet_metadata(marked, PARQUET_FORMAT_VERSION)
+                        ),
+                        root_path=root,
+                        partition_cols=partition_cols,
+                        filesystem=fs,
+                        file_visitor=visit,
+                        **part_kw,
                     )
-                if behavior is not None:
-                    part_kw["existing_data_behavior"] = (
-                        "overwrite_or_ignore"
-                        if (behavior == "error" and wrote)
-                        or (behavior == "delete_matching" and idx)
-                        else behavior
-                    )
-                marked = _marked_signal_schema(signal_schema, _null_free(part))
-                pq.write_to_dataset(
-                    part.replace_schema_metadata(
-                        parquet_metadata(marked, PARQUET_FORMAT_VERSION)
-                    ),
-                    root_path=root,
-                    partition_cols=partition_cols,
-                    filesystem=fs,
-                    file_visitor=visit,
-                    **part_kw,
-                )
+        prefix, base = f"{root.rstrip('/')}/", target.path.rstrip("/")
+        out: list[File] = []
+        for p, size in paths.items():
+            rel = f"{base}/{p.removeprefix(prefix)}" if base else p.removeprefix(prefix)
+            f = written_file_info(client, rel, size)
+            f._set_stream(target._catalog)  # type: ignore[arg-type]
+            out.append(f)
+    except BaseException:
+        if behavior is None:
+            _remove_partition_files(
+                client, root, list(paths), keep_rels=old_rels, best_effort=True
+            )
+        raise
+    if behavior is None and old:
+        written_rels = {client.rel_path(p) for p in paths}
+        _remove_partition_files(client, root, old, keep_rels=written_rels)
+    return out
 
 
 def _tables(
