@@ -89,7 +89,7 @@ chain = (
     .save("file_response")
 )
 
-positive_chain = chain.filter(Column("is_positive") == True)
+positive_chain = chain.filter(dc.Column("is_positive") == True)
 positive_chain.to_storage("./output")
 
 print(f"{positive_chain.count()} files were exported")
@@ -173,6 +173,7 @@ structure (class `ChatCompletionResponse`), DataChain can
 serialize the entire LLM response to the internal DB:
 
 ``` py
+import os
 from mistralai import Mistral
 from mistralai.models import ChatCompletionResponse
 import datachain as dc
@@ -181,8 +182,8 @@ PROMPT = "Was this dialog successful? Answer in a single word: Success or Failur
 
 
 def eval_dialog(file: dc.File) -> ChatCompletionResponse:
-    client = MistralClient()
-    return client.chat(
+    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
+    return client.chat.complete(
         model="open-mixtral-8x22b",
         messages=[
             {"role": "system", "content": PROMPT},
@@ -223,7 +224,16 @@ path                  usage        usage             usage
 
 ## Iterating over Python data structures
 
-In the previous examples, datasets were saved in SQLite in the project's `.datachain` folder (see [how DataChain finds it](../guide/env.md#project-files)). These datasets were automatically versioned and can be accessed using `dc.read_dataset("dataset_name")`.
+In the previous examples, datasets were saved in SQLite in the project's `.datachain` folder (see [how DataChain finds it](../guide/env.md#project-files)), which keeps repeated SQL queries fast and makes datasets centrally shareable across a team in Studio. These datasets were automatically versioned and can be accessed using `dc.read_dataset("dataset_name")`.
+
+When you want to keep a versioned dataset directly in your own open Parquet, Lance, or CSV files instead (with zero vendor lock-in), pass `to=`:
+
+``` py
+# Writes runs/response/1.0.0.parquet (or use an s3://bucket/... URI)
+chain.save("response_export", to="runs/response")
+```
+
+See [Datasets in your files](../guide/datasets.md#datasets-in-your-files) for target rules and `dc.register_dataset()`.
 
 Here is how to retrieve a saved dataset and iterate over the objects:
 
@@ -262,7 +272,7 @@ output tokens:
 ``` py
 import datachain as dc
 
-chain = dc.read_dataset("mistral_dataset")
+chain = dc.read_dataset("response")
 
 cost = (
     chain.sum("response.usage.prompt_tokens") * 0.000002

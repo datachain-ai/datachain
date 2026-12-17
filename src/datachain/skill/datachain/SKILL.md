@@ -18,7 +18,7 @@ datachain dataset describe <name>     # schema, versions, lineage, saved code
 datachain show <name> --limit 5       # peek at rows
 ```
 
-Query saved datasets with `dc.read_dataset(name, version=...)` (inspect metadata in Python via `dc.describe(name)`). `read_storage` reuses listings under 4 hours old; pass `update=True` only when storage changed or refresh is requested. End costly pipelines (decoding, embeddings, LLM/judge calls) with `.save("name")`.
+Query saved datasets with `dc.read_dataset(name, version=...)` (inspect metadata in Python via `dc.describe(name)`). `read_storage` reuses listings under 4 hours old; pass `update=True` only when storage changed or refresh is requested. End costly pipelines (decoding, embeddings, LLM/judge calls) with `.save("name")` (Dataset DB — fast repeated SQL queries and team collaboration); pass `to="runs"` (`.save("name", to="runs")`) for open-format Parquet/Lance/CSV deliverables, or `dc.register_dataset("name", uri)` to version existing files without copying.
 
 ```python
 import datachain as dc

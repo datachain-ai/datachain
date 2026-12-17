@@ -16,16 +16,18 @@ import datachain as dc
 # Stage 1: Extract chunks from PDFs
 dc.read_storage("s3://docs/*.pdf").flat_map(chunk=split_pdf).save("chunks")
 
-# Stage 2: Generate embeddings
+# Stage 2: Generate embeddings (kept in Dataset DB for fast joins/filtering)
 dc.read_dataset("chunks").setup(model=lambda: load_embedding_model()).settings(
     parallel=8
 ).map(emb=embed_chunk).save("chunk_embeddings")
 
-# Stage 3: Classify with LLM
+# Stage 3: Classify with LLM; pass to= to publish the final deliverable as open Parquet
 dc.read_dataset("chunk_embeddings").setup(client=lambda: create_llm_client()).settings(
     parallel=4
-).map(category=classify).save("classified_chunks")
+).map(category=classify).save("classified_chunks", to="s3://bucket/classified_chunks")
 ```
+
+Keeping intermediate stages (`chunks`, `chunk_embeddings`) in the Dataset DB gives fast SQL queries, joins, and centralized collaboration across runs; saving the final deliverable with `to=` writes versioned Parquet directly to your bucket so downstream tools can read it without lock-in.
 
 If Stage 2 fails at 80% completion, checkpoints preserve completed rows. Fix the bug, re-run, and DataChain resumes from where it left off. Stage 1 is skipped entirely because its chain hash matches.
 

@@ -4,7 +4,33 @@ title: Datasets
 
 # Datasets
 
-A dataset is a unit of reasoning, not just storage. It is the atom of the [Dataset DB](dataset-db.md): a named, versioned collection of typed records. Every query produces one; every subsequent query starts from one. Each dataset encodes a conclusion the team or an agent reached, and the next consumer starts from that conclusion as a settled fact.
+A dataset is a unit of reasoning, not just storage: a named, versioned collection of typed records tracked by the [Dataset DB](dataset-db.md) registry. Every query produces one; every subsequent query starts from one. Each dataset encodes a conclusion the team or an agent reached, and the next consumer starts from that conclusion as a settled fact.
+
+## Where Dataset Rows Live
+
+DataChain separates a dataset's **identity** (name, version, Pydantic schema, provenance — always in the registry) from **where its rows are stored**:
+
+| Mode | API | Best for |
+| --- | --- | --- |
+| **Dataset DB** | `chain.save("name")` | Intermediate stages, iterative exploration, fast repeated SQL queries (`filter`, `group_by`, `merge`, `diff`), and centralized team collaboration in Studio. |
+| **Your own files** | `chain.save("name", to="s3://bucket/runs")` | Open-format deliverables (Parquet, Lance, CSV/TSV) read by PyTorch, DuckDB, Polars, or LanceDB — no vendor lock-in and no duplicate copy in the warehouse. |
+| **Existing files** | `dc.register_dataset("name", "s3://bucket/data/*.parquet")` | Bringing existing Parquet, Lance, or CSV data lakes under DataChain versioning, schema, and lineage with zero copy. |
+
+A practical rule of thumb: **save to the Dataset DB what DataChain will query repeatedly or share centrally across a team; save to your own files (`to=`) what external tools will consume or what you want to keep directly in object storage; register files that already exist.**
+
+```python
+import datachain as dc
+
+# Intermediate results in the Dataset DB for fast follow-up SQL queries
+scored = (
+    dc.read_storage("s3://bucket/frames/", type="image")
+    .map(score=run_scorer)
+    .save("scored_frames")
+)
+
+# Final training selection in your own open Parquet files (one file per version)
+scored.filter(dc.C("score") >= 0.8).save("training_frames", to="s3://bucket/training")
+```
 
 ## Immutability Is the Foundation of Trust
 
@@ -65,6 +91,9 @@ Lineage references track specific versions, not names; the registry records exac
 ## Sharing Through Datasets
 
 The dataset is the collaboration primitive. When one person saves a dataset, the next person starts from it, not from a re-run, not from a shared folder, not from a Slack message with a path. Provenance makes each dataset self-describing. The knowledge base makes it discoverable.
+
+- **DB-backed datasets (`save("name")`)** give teams a centralized, directly queryable and browsable store with zero storage-path setup.
+- **File-backed datasets (`save("name", to="s3://...")`)** let teams share versioned Parquet or Lance files directly in cloud storage while keeping metadata, schemas, and lineage in the shared registry — `datachain dataset pull` syncs metadata without copying rows.
 
 ```python
 import datachain as dc

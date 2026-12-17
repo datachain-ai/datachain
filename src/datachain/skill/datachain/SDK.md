@@ -5,7 +5,7 @@ Core rules, operator cheat sheet, and canonical recipes.
 ## Core Rules
 
 - **Imports:** `from pydantic import BaseModel`; `from datachain import model` for `BBox` (`.coords`, `from_coco`/`from_yolo`), `OBBox`, `Pose`, `Segment`. Never shadow `dc`.
-- **Save costly compute unfiltered:** end UDF pipelines with `.save("name")` (never bypass via `to_list()` + `open()`/`json.dump()`). Put cheap data-quality filters before UDFs and task thresholds after `.save()`. `.persist()` is script-local only.
+- **Save costly compute unfiltered:** end UDF pipelines with `.save("name")` (never bypass via `to_list()` + `open()`/`json.dump()`). Keep intermediate/re-queried datasets in the Dataset DB (`.save("name")`) for fast repeated SQL queries and team sharing; pass `to="s3://bucket/runs"` (or a local directory) for open Parquet/Lance/CSV deliverables instead of `.save()` + `.to_parquet()`. Use a directory or `.lance` target for multi-version/`delta` saves (single `.parquet`/`.csv` targets are write-once; local `to=` paths require local SQLite). Put cheap data-quality filters before UDFs and task thresholds after `.save()`. `.persist()` is script-local only.
 - **Fine grain & provenance:** emit one row per detection/chunk/verdict (not `list[list[T]]`). Use `.flat_map()` to keep parent columns automatically; carry typed `dc.File` / `dc.VideoFile` fields when using `.gen()`.
 - **UDF shapes & arg binding:** lambdas work only for `str` (else pass `output=`). In `.map()`, `-> list[T]` keeps one list column and generators raise; `.flat_map()` accepts `-> Iterator[T]` or `-> list[T]`; `.gen()` requires `-> Iterator[T]`. Parameter names match top-level columns and `.setup()` names automatically; pass `params=["file.path", ...]` for nested fields or renamed args (never pass `params=` with `dc.llm.*` / `dc.checks.*` `BoundSpec`s, which take column names directly).
 - **Batched UDF shape (`batch=` required):**
@@ -23,7 +23,7 @@ Core rules, operator cheat sheet, and canonical recipes.
 
 ## Operator Cheat Sheet
 
-**Readers:** `read_storage`, `list_storage`, `read_csv` (`header=False` requires `output=` without `columns=`), `read_json`, `read_parquet`, `read_lance`, `read_hf`, `read_pandas`, `read_values`, `read_records`, `read_database`, `read_dataset`, `dc.register_dataset` (zero-copy Parquet/Lance/CSV/Hive registration), `dc.describe`.
+**Readers:** `read_storage`, `list_storage`, `read_csv` (`header=False` requires `output=` without `columns=`), `read_json`, `read_parquet`, `read_lance`, `read_hf`, `read_pandas`, `read_values`, `read_records`, `read_database`, `read_dataset`, `dc.register_dataset` / `datachain dataset register` (zero-copy Parquet/Lance/CSV/Hive registration), `dc.describe`.
 
 **Query & reshape (native):**
 - `filter`, `mutate`, `select`, `select_except`, `order_by`, `distinct`, `limit`, `group_by`, `subtract`, `diff`, `file_diff`, `fillna`
@@ -32,7 +32,7 @@ Core rules, operator cheat sheet, and canonical recipes.
 - `unnest(col, *, output=None, index=None, keep_empty=False)` — top-level replaces source column; nested fields (e.g., `"doc.tags"`) require `output=`
 - `group_runs(cond, time=..., partition_by=..., order_by=..., max_gap=..., **aggs)` — contiguous matching runs emitting `[*partition_by, start, end, duration, count, **aggs]` (`order_by=` is required when `time=` is omitted)
 - `sample(n=None, *, frac=None, by=None, strata=None, seed=None, prob_col=None)` — **random when `seed=None` in all modes**; pass explicit `seed=<int>` for reproducible splits
-- *Delta chains:* `unnest`, `group_runs`, `sample`, and `dc.evals.pair_by` all require `delta_unsafe=True` on delta chains.
+- *Delta chains:* end the incremental stage with `.save("name")` to get a normal (non-delta) chain for `merge`, `group_by`, `distinct`, `diff`, `unnest`, `group_runs`, `sample`, or window functions (never `.persist()`, which bypasses delta). Running `unnest`, `group_runs`, `sample`, `dc.evals.pair_by`, or other restricted ops *inside* a delta chain requires `delta_unsafe=True`.
 
 **Compute & incremental:**
 - `map`, `batch_map(batch=N)`, `flat_map(keep_empty=False, index=None)`, `gen`, `agg(partition_by=...)`, `setup(res=loader)`
@@ -40,7 +40,7 @@ Core rules, operator cheat sheet, and canonical recipes.
 - `read_storage(..., update=True, delta=True)` — tracks `delta_on`, `delta_compare`, `delta_retry`; when external model weights change without file/script edits, rebuild with **both** `delta=False` **and** `DATACHAIN_IGNORE_CHECKPOINTS=1`
 
 **Export & archives:**
-- `save("name")` (Dataset DB) vs `save("name", to="runs")` (`<dir>/<version>.<format>`, Parquet default; `.parquet`/`.pq`/`.csv`/`.tsv` write-once; `.lance` or `format="lance"` commits a table version), `persist`, `to_values`, `to_list`, `to_iter`, `to_pandas(flatten=True)`, `to_jsonl`, `to_database`, `to_pytorch`
+- `save("name")` (Dataset DB) vs `save("name", to="runs")` (`<dir>/<version>.<format>`, Parquet default; pass `partition_cols`/`max_rows_per_file`/`max_shard_bytes` for `<dir>/<version>/` shards/Hive partitions; `.parquet`/`.pq`/`.csv`/`.tsv` write-once; `.lance` or `format="lance"` commits a table version), `persist`, `to_values`, `to_list`, `to_iter`, `to_pandas(flatten=True)`, `to_jsonl`, `to_database`, `to_pytorch`
 - `to_parquet("out.parquet")` -> `File`; extensionless `"shards"` -> `list[File]` (replaces prior shards and Hive partitions on overwrite; use `existing_data_behavior="overwrite_or_ignore"` for additive Hive exports); `to_lance("emb.lance")` commits a table (`mode="overwrite"` default, `table=False` -> `File`); `to_csv("out.csv")` -> `File`
 - `to_storage("./out", placement=...)` — plain `dc.File` defaults to `"fullpath"` (`"filepath"`/`"filename"`/`"etag"`); `"relpath"` requires `dc.TreeFile` (`file.as_tree_file("images/a.jpg")`, `file.content_digest()`), where `"relpath"` is the default
 - `datachain.lib.zip.process_zip` (backed by `dc.ZipVFile`) — virtual ZIP member reads; pair `.gen(file=process_zip)` with `.settings(prefetch=0)` (not set automatically; may fall back to full download if Range is unsupported)

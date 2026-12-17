@@ -159,6 +159,7 @@ nav:
               - gc: commands/gc.md
               - dataset:
                   - describe: commands/dataset/describe.md
+                  - register: commands/dataset/register.md
               - auth:
                   - login: commands/auth/login.md
                   - logout: commands/auth/logout.md
