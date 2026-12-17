@@ -920,7 +920,15 @@ class DataChain:
         format: str | None = None,
         **kwargs: Any,
     ) -> "DataChain":
-        """Save to a Dataset. It returns the chain itself.
+        """Save the chain as a versioned dataset and return it.
+
+        Without ``to``, rows are stored in the Dataset DB for fast repeated SQL
+        queries and centralized collaboration. With ``to``, rows are written to
+        your own open Parquet, Lance, or CSV/TSV files while keeping versions,
+        schemas, and lineage in the dataset registry. On a delta chain
+        (``delta=True``), ``save()`` runs the incremental update and returns a
+        normal (non-delta) ``DataChain`` where all operations (``merge``,
+        ``group_by``, ``sample``, etc.) are available.
 
         Parameters:
             name: dataset name. This can be either a fully qualified name, including

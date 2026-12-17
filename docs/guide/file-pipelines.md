@@ -30,8 +30,9 @@ scored = (
     .map(motion=motion, params=["videos.observation_images_wrist_image_left"])
     .save("robot_episodes")
 )
-training = scored.filter(dc.C("motion") >= 10).save("training_episodes")
-training.to_parquet("training_manifest.parquet")
+training = scored.filter(dc.C("motion") >= 10).save(
+    "training_episodes", to="training_manifest"
+)
 ```
 
 The public DROID sample contains 100 LeRobot v3 episodes at 15 fps. The reader attaches
@@ -40,8 +41,10 @@ start/end times in the shared MP4. Only the wrist camera is decoded for this sco
 The score is mean absolute RGB pixel change between the first frame and one second later,
 or the last frame for shorter episodes. It measures visual change, not grasp success.
 
-A reference run selected 63 episodes. The manifest keeps the scores, metadata and
-camera references; creating it does not repack videos. Accessing pixels reads video bytes.
+A reference run selected 63 episodes. `robot_episodes` stays in the Dataset DB for fast follow-up
+SQL queries, while `training_episodes` writes `training_manifest/1.0.0.parquet` directly with
+full lineage attached (no separate `to_parquet()` call needed). The manifest keeps the scores,
+metadata and camera references; creating it does not repack videos. Accessing pixels reads video bytes.
 Source-store versioning and retention determine how long the original contents remain available.
 
 ## Inspect and revise a saved selection
@@ -61,19 +64,21 @@ import datachain as dc
 
 scored = dc.read_dataset("robot_episodes", version="1.0.0")
 original = dc.read_dataset("training_episodes", version="1.0.0")
-relaxed = scored.filter(dc.C("motion") >= 5).save("training_episodes")
+relaxed = scored.filter(dc.C("motion") >= 5).save(
+    "training_episodes", to="training_manifest"
+)
 print(original.count(), relaxed.count())  # 63 71
 ```
 
-This creates a new selection version without decoding the cameras again. The previous version
-remains readable. To hand the selection to another project, share `training_manifest.parquet`
+This creates a new selection version (`training_manifest/1.0.1.parquet`) without decoding the cameras again. The previous version
+(`training_manifest/1.0.0.parquet`) remains readable. To hand the selection to another project, share `training_manifest/1.0.0.parquet`
 and access to the source storage. Load a selected camera frame in that project:
 
 ```python
 import datachain as dc
 
 session = dc.Session(client_config={"anon": True})
-selection = dc.read_parquet("training_manifest.parquet", session=session)
+selection = dc.read_parquet("training_manifest/1.0.0.parquet", session=session)
 camera = selection.limit(1).to_values("videos.observation_images_wrist_image_left")[0]
 frame = camera.video.get_frame(round(camera.start * 15)).get_np()
 print(frame.shape)  # (180, 320, 3)
@@ -130,14 +135,13 @@ files = dc.read_storage(
 ).settings(parallel=True, prefetch=0)
 images = files.map(info=image_info).save("pet_images")
 training = images.filter(dc.C("info.width") >= 224, dc.C("info.height") >= 224).save(
-    "training_images"
+    "training_images", to="training_images"
 )
-training.to_parquet("training_manifest.parquet")
 training.select("file.path", "info.width", "info.height").order_by("file.path").show(3)
 ```
 
 Run it with `python build_images.py`. A reference run saved 300 rows in `pet_images` and
-291 in `training_images`:
+291 in `training_images` (`training_images/1.0.0.parquet`):
 
 ```text
                                           file  info   info
@@ -204,8 +208,9 @@ for name, topics in {
     writer.finish()
 
 logs = dc.read_mcap("recordings/*.mcap", topics="/joint_states")
-selected = logs.filter(dc.C("summary.messages") > 0).save("training_recordings")
-selected.to_parquet("recording_manifest.parquet")
+selected = logs.filter(dc.C("summary.messages") > 0).save(
+    "training_recordings", to="recording_manifest"
+)
 print(selected.count())  # 1
 ```
 
@@ -233,8 +238,9 @@ samples = dc.read_webdataset(
     anon=True,
     settings={"prefetch": 0},
 ).save("image_samples")
-dogs = samples.filter(dc.C("wds.json.caption").ilike("%dog%")).save("dogs")
-dogs.to_parquet("dog_manifest.parquet")
+dogs = samples.filter(dc.C("wds.json.caption").ilike("%dog%")).save(
+    "dogs", to="dog_manifest"
+)
 ```
 
 A new process can select cats from `dc.read_dataset("image_samples")` without scanning the TAR again.

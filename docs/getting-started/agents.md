@@ -52,6 +52,7 @@ Report file counts and bytes by source, folder and extension without downloading
 | Batched inference | A function with `setup()` and `batch_map(..., batch=32)` |
 | Video and recordings | Use `dc.read_lerobot` / `dc.read_mcap` (or `VideoFile.get_frames` in `map`/`gen`); retain source files and timestamps |
 | Saved results | Inspect datasets and recorded code, then query `read_dataset()` |
+| Open-file datasets | `.save("name", to="runs")` for versioned Parquet/Lance/CSV deliverables, or `dc.register_dataset()` for existing files |
 | File updates | A compatible pipeline with `read_storage(..., update=True, delta=True)` |
 | Interrupted runs | Rerun the script to reuse checkpointed work |
 
