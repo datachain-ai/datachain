@@ -261,7 +261,8 @@ class SQLPairBy(Step):
         state: "QueryState",
         **kwargs,
     ) -> "StepResult":
-        if state.has_finalizing_clause:
+        # An unused aggregate still decides how many rows there are.
+        if state.has_finalizing_clause or state.scope.computed:
             query_generator = state.emit_boundary(query_generator)
 
         # 1. Project only columns needed by the window & pairing pass.

@@ -20,10 +20,9 @@ class SelectScope:
     def add_clause(self, exprs: Iterable[Any], reads: set[str] | None) -> None:
         # Aggregates, window functions and rand() can change their result when
         # columns are added next to them.
-        self.closed |= reads is None or any(
+        self.closed = not self.accepts(reads) or any(
             isinstance(element, FunctionElement)
             for expr in exprs
-            if not isinstance(expr, str)
             for element in iterate(expr)
         )
 

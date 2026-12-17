@@ -525,3 +525,67 @@ def test_filter_after_window_mutate_keeps_row_numbers(test_session):
     chain = chain.mutate(n=func.row_number().over(window)).filter(Column("x") > 2)
 
     assert chain.to_values("n") == [3]
+
+
+@pytest.mark.parametrize(
+    "make_keys, expected",
+    [
+        (lambda chain: chain.mutate(x=func.row_number().over(func.window())), []),
+        (lambda chain: chain.limit(0).persist().mutate(x=1), [1, 2, 3]),
+    ],
+    ids=["window", "empty"],
+)
+def test_subtract_after_mutate_of_only_column_sees_every_key(
+    test_session, make_keys, expected
+):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+
+    left = chain.subtract(make_keys(chain), on="x")
+
+    assert left.order_by("x").to_values("x") == expected
+
+
+def test_aggregate_mutate_after_order_by_sees_all_rows(test_session):
+    left = dc.read_values(x=[1, 2], session=test_session)
+    right = dc.read_values(x=[3], session=test_session)
+
+    chain = left.union(right).limit(3).order_by("x").mutate(x=func.count())
+
+    assert chain.to_values("x") == [3]
+
+
+def test_mutate_after_filter_on_missing_column_fails(test_session):
+    chain = dc.read_values(x=[1, 2], session=test_session).persist()
+
+    chain = chain.filter(Column("y") > 1).mutate(y=Column("x") + 1)
+
+    with pytest.raises(Exception, match=r"no such column: y|Unknown .*identifier"):
+        chain.to_values("y")
+
+
+@pytest.mark.parametrize(
+    "name, expr, expected",
+    [
+        ("*", func.count().over(func.window()), 2),
+        ("1", sa.literal_column("1", sa.Integer), 1),
+    ],
+    ids=["star", "number"],
+)
+def test_mutate_with_literal_named_like_a_column_keeps_literal(
+    test_session, name, expr, expected
+):
+    chain = dc.read_values(session=test_session, **{name: [22, None]})
+
+    assert chain.mutate(n=expr).to_values("n") == [expected, expected]
+
+
+@skip_if_not_sqlite  # ClickHouse rejects aggregates next to other columns
+def test_pair_by_after_aggregate_mutate_sees_one_row(test_session):
+    chain = dc.read_values(
+        g=["g", "g"], score=[2.0, 1.0], answer=["a", "b"], session=test_session
+    )
+
+    chain = chain.mutate(n=func.count())
+
+    pairs = dc.evals.pair_by(chain, "g", score="score", value="answer")
+    assert pairs.to_list() == []

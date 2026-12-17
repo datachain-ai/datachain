@@ -221,7 +221,11 @@ def _bind_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
         # now: only hand-written SQLAlchemy puts one in these clauses.
         if isinstance(element, SelectBase):
             return element
-        if isinstance(element, ColumnClause) and element.table is None:
+        if (
+            isinstance(element, ColumnClause)
+            and element.table is None
+            and not element.is_literal
+        ):
             col = names.get(element.name)
             if (
                 col is None
@@ -230,9 +234,6 @@ def _bind_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
             ):
                 return col
             return sqlalchemy.type_coerce(col, element.type)
-        # sa.desc("x") keeps the name as a string.
-        if isinstance(name := getattr(element, "element", None), str):
-            return names.get(name)
         return None
 
     return tuple(
@@ -2259,7 +2260,9 @@ class SQLMutate(SQLClause):
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
 
-        return query.with_only_columns(*base_cols, *_bind_names(self.args, query))
+        return query.with_only_columns(
+            *base_cols, *_bind_names(self.args, query), maintain_column_froms=True
+        )
 
 
 @frozen
@@ -2318,8 +2321,8 @@ class SQLOrderBy(SQLClause):
 
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
-        # a boundary was emitted first.
-        state.scope.add_clause(self.parse_cols(self.args), self.used_columns())
+        # a boundary was emitted first. An aggregate can't join an ordered SELECT.
+        state.scope.closed = True
 
 
 @frozen
