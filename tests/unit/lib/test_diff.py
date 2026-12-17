@@ -1177,3 +1177,51 @@ def test_file_diff_detects_is_deleted_change_and_preserves_md5_and_subclasses(
         status_col="s",
     )
     assert ver_diff.to_values("s") == [CompareStatus.SAME, CompareStatus.SAME]
+
+
+def test_diff_scalar_type_drift_marks_rows_modified(test_session):
+    left_str = dc.read_values(k=[1, 2], v=["10", "20"], session=test_session)
+    right_int = dc.read_values(k=[1, 2], v=[10, 20], session=test_session)
+
+    # Default and explicit compare both catch int vs str despite SQLite affinity.
+    for kw in ({}, {"compare": "v"}):
+        res = left_str.diff(right_int, on="k", same=True, status_col="s", **kw)
+        assert dict(res.to_list("k", "s")) == {
+            1: CompareStatus.MODIFIED,
+            2: CompareStatus.MODIFIED,
+        }
+
+    # Optional widening on the same scalar type still compares values normally.
+    left_opt = dc.read_values(
+        k=[1, 2], v=[10, None], output={"k": int, "v": int | None}, session=test_session
+    )
+    opt_res = left_opt.diff(right_int, on="k", same=True, status_col="s")
+    assert dict(opt_res.to_list("k", "s")) == {
+        1: CompareStatus.SAME,
+        2: CompareStatus.MODIFIED,
+    }
+
+    # String Literal model field vs reconstructed str avoids false type drift.
+    from typing import Literal
+
+    class LitItem(BaseModel):
+        tag: Literal["a", "b"]
+
+    class StrItem(BaseModel):
+        tag: str
+
+    lit_chain = dc.read_values(
+        k=[1, 2],
+        item=[LitItem(tag="a"), LitItem(tag="b")],
+        session=test_session,
+    )
+    str_chain = dc.read_values(
+        k=[1, 2],
+        item=[StrItem(tag="a"), StrItem(tag="c")],
+        session=test_session,
+    )
+    lit_res = lit_chain.diff(str_chain, on="k", same=True, status_col="s")
+    assert dict(lit_res.to_list("k", "s")) == {
+        1: CompareStatus.SAME,
+        2: CompareStatus.MODIFIED,
+    }
