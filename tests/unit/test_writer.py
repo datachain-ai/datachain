@@ -4,6 +4,7 @@ import pyarrow as pa
 import pytest
 import sqlalchemy as sa
 
+from datachain.data_storage.sqlite import RETRY_MAX_TIMES
 from datachain.data_storage.writer import (
     ID_BITS,
     MAX_WRITER_NO,
@@ -146,6 +147,39 @@ def test_lock_retry_writes_every_row(warehouse, tables, monkeypatch):
     assert warehouse.db.db.failed
     assert rows(warehouse, table) == [(1, 10), (2, 20), (3, 30)]
     assert ledger(warehouse, parts) == [(42, 0, 1, 3)]
+
+
+class _BusyInsertOnce(_BusyOnce):
+    def execute(self, sql, *args):
+        if sql.startswith("INSERT") and not self.failed:
+            self.executemany(sql, [()])
+        return self._db.execute(sql, *args)
+
+
+@skip_if_not_sqlite
+def test_claim_retries_a_locked_insert(warehouse, tables, monkeypatch):
+    _, parts = tables
+    monkeypatch.setattr("datachain.data_storage.sqlite.sleep", lambda _: None)
+    monkeypatch.setattr(warehouse.db, "db", _BusyInsertOnce(warehouse.db.db))
+    assert warehouse.claim_writer_no(parts) == 0
+    assert warehouse.db.db.failed
+
+
+@skip_if_not_sqlite
+def test_blocked_claim_gives_up_after_one_round_of_lock_retries(
+    warehouse_tmpfile, monkeypatch
+):
+    db = warehouse_tmpfile.db
+    parts = warehouse_tmpfile.create_parts_table("out_parts")
+    db.execute_str("PRAGMA busy_timeout = 0")
+    monkeypatch.setattr("datachain.data_storage.sqlite.sleep", lambda _: None)
+    statements = []
+    db.db.set_trace_callback(statements.append)
+    with db.clone() as holder, holder.transaction():
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            warehouse_tmpfile.claim_writer_no(parts)
+    assert statements.count("BEGIN IMMEDIATE") == RETRY_MAX_TIMES
+    assert not db.db.in_transaction
 
 
 def test_trim_after_many_claims(warehouse, tables):
