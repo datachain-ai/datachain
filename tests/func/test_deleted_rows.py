@@ -485,7 +485,7 @@ def test_non_parquet_exports_with_rows_for_deleted_objects(history, tmp_path):
     ordered.to_csv(csv_path)
     with open(csv_path, newline="") as f:
         rows_csv = list(csv.DictReader(f))
-    assert [r["file.is_deleted"] for r in rows_csv] == ["False", "False", "True"]
+    assert [r["file.is_deleted"] for r in rows_csv] == ["false", "false", "true"]
 
     json_path = tmp_path / "history.json"
     ordered.to_json(json_path)

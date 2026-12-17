@@ -20,6 +20,7 @@ from datachain.utils import (
     interprocess_file_lock,
     nested_dict_path_set,
     retry_with_backoff,
+    row_batcher,
     row_to_nested_dict,
     sizeof_fmt,
     sql_escape_like,
@@ -284,6 +285,16 @@ def test_batched_row_limit():
     assert batches[1] == (4, 5, 6, 7)
     assert batches[2] == (8, 9, 10, 11)
     assert batches[3] == (12, 13, 14)
+
+
+def test_row_batcher():
+    rows = [(0, "a"), (1, "b"), (2, "é"), (3, "x" * 200), (4, "c")]
+    assert [len(b) for b in row_batcher(2, None)(rows)] == [2, 2, 1]
+    assert [len(b) for b in row_batcher(3, 26)(rows)] == [2, 1, 1, 1]
+    with pytest.raises(ValueError, match="chunk_size"):
+        row_batcher(0, None)
+    with pytest.raises(ValueError, match="max_batch_bytes"):
+        row_batcher(2, -1)
 
 
 def test_interprocess_file_lock_writes_pid_and_releases(tmp_path):

@@ -1,17 +1,30 @@
+import io
 import json
+import ntpath
 import os
+import re
+import sys
+from functools import partial
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import sqlalchemy
+from fsspec.spec import AbstractBufferedFile
 from sqlalchemy.sql.elements import quoted_name
 
 import datachain as dc
 from datachain import DataModel, func
+from datachain.client.local import FileClient
+from datachain.client.publish import is_dir_target, target_ext, target_file
+from datachain.client.s3 import ClientS3
 from datachain.lib import arrow, arrow_format, arrow_write
 from datachain.lib.arrow import ArrowGenerator
+from datachain.lib.arrow_write import write_parquet
 from datachain.lib.dc import C
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
@@ -587,8 +600,12 @@ def test_filter_batches_with_empty_projection(tmp_path):
 
 @pytest.mark.skipif(os.sep != "/", reason="backslash is a path separator")
 def test_to_parquet_keeps_trailing_backslash(tmp_path, test_session):
-    path = tmp_path / "rows.parquet\\"
-    dc.read_values(x=[1], session=test_session).to_parquet(path)
+    chain = dc.read_values(x=[1], session=test_session)
+    with pytest.raises(ValueError, match="Unsupported Parquet target extension"):
+        chain.to_parquet(tmp_path / "rows.parquet\\")
+    path = tmp_path / "rows\\"
+    (part,) = chain.to_parquet(path)
+    assert Path(part.get_fs_path()).parent == path
     assert pq.read_table(path).to_pydict() == {"x": [1]}
 
 
@@ -1085,6 +1102,305 @@ def test_read_parquet_cached_hive_partitioning(tmp_dir, test_session):
             assert rows[0][0].read() == {"a": 1, "year": 2024}
 
 
+@pytest.mark.parametrize(
+    "uri,ext",
+    [
+        ("s3://bucket.v1/runs/v1.0/", ""),
+        ("gs://bucket/reports/data.PARQUET", ".parquet"),
+        ("az://bucket/data.PQ/", ".pq"),
+        ("hf://datasets/org/repo/part.CSV", ".csv"),
+        ("file:///C:/data.tsv", ".tsv"),
+        ("cats.LANCE/", ".lance"),
+        ("runs/data.é", ""),
+    ],
+)
+def test_target_ext(uri, ext):
+    assert target_ext(uri) == ext
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "out/shards",
+        "runs/2026.12",
+        ".hidden",
+        pytest.param(
+            "foo.",
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Windows strips trailing dots from directory names",
+            ),
+        ),
+        "runs/v1.0",
+    ],
+)
+def test_to_parquet_directory_path(tmp_dir, test_session, name):
+    path = tmp_dir / name
+    chain = dc.read_values(id=[1, 2], session=test_session)
+    files = chain.to_parquet(path)
+    assert isinstance(files, list)
+    (part,) = files
+    assert isinstance(part, File) and Path(part.get_fs_path()).parent == path
+    assert pq.read_table(path)["id"].to_pylist() == [1, 2]
+
+
+def test_windows_export_targets(monkeypatch):
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        mp.setattr(os, "name", "nt")
+        mp.setattr(os, "sep", "\\")
+        mp.setattr(os, "path", ntpath)
+        mp.setattr("datachain.fs.utils.Path", PureWindowsPath)
+        mp.setattr("datachain.lib.file.Path", PureWindowsPath)
+        for uri in ("C:\\out.parquet", "file:///C:/out.parquet"):
+            assert FileClient.split_url(uri) == ("C:/", "out.parquet")
+            assert target_file(uri).get_fs_path() == "C:/out.parquet"
+        assert target_file("C:\\var\\..\\out.parquet").get_fs_path() == "C:/out.parquet"
+        for uri in (
+            "C:\\",
+            "file:///C:/",
+            "file:///C:/var/../out.parquet",
+            "file:///C:/var\\..\\out.parquet",
+        ):
+            with pytest.raises(ValueError, match="Invalid write target"):
+                target_file(uri, dirs=True)
+        for uri in ("C:\\", "file:///C:/"):
+            assert is_dir_target(uri)
+        with pytest.raises(ValueError, match="drive letter"):
+            target_file("file:///tmp/out")
+        assert is_dir_target("out.parquet\\")
+        assert not is_dir_target("s3://bucket/shards\\")
+
+
+@pytest.mark.parametrize(
+    "options,groups",
+    [
+        ({}, [1, 1, 1]),
+        ({"max_rows_per_group": 1}, [1, 2, 2]),
+    ],
+)
+def test_partitioned_parquet_file_and_row_group_limits(
+    tmp_dir, test_session, options, groups
+):
+    chain = dc.read_values(id=list(range(5)), grp=["a"] * 5, session=test_session)
+    path = tmp_dir / "parts"
+    files = chain.to_parquet(
+        path,
+        partition_cols=["grp"],
+        max_rows_per_file=2,
+        **options,
+    )
+    metadata = [pq.read_metadata(f.get_fs_path()) for f in files]
+    assert sorted(m.num_rows for m in metadata) == [1, 2, 2]
+    assert sorted(m.num_row_groups for m in metadata) == groups
+    assert sorted(pq.read_table(path)["id"].to_pylist()) == list(range(5))
+
+
+@pytest.mark.parametrize(
+    "target,options,message",
+    [
+        ("out.csv", {}, "Unsupported Parquet target extension"),
+        ("out.json", {}, "Unsupported Parquet target extension"),
+        ("out.parquet/", {}, "Invalid write target"),
+        ("out.parquet", {"partition_cols": ["grp"]}, "directory target"),
+        ("out.parquet", {"max_rows_per_file": 1}, "directory target"),
+        ("out.parquet", {"max_shard_bytes": 8}, "directory target"),
+        (None, {"partition_cols": ["grp"]}, "directory target"),
+        (None, {"mode": "create"}, "overwrite"),
+        ("shards", {"max_shard_bytes": 8, "partition_cols": ["grp"]}, "partition_cols"),
+        ("shards", {"mode": "create"}, "overwrite"),
+        ("shards", {"max_rows_per_file": 0}, "max_rows_per_file"),
+        ("shards", {"max_row_group_bytes": 0}, "max_row_group_bytes"),
+        ("shards", {"max_row_group_bytes": True}, "max_row_group_bytes"),
+        ("shards", {"max_shard_bytes": -1}, "max_shard_bytes"),
+        ("shards", {"max_shard_bytes": 1.5}, "max_shard_bytes"),
+        ("out.pq", {"mode": "invalid"}, "Unsupported write mode"),
+        (
+            "hf://datasets/org/repo/out.parquet",
+            {"mode": "create"},
+            "Unsupported storage",
+        ),
+    ],
+)
+def test_to_parquet_rejects_invalid_options(
+    tmp_dir, test_session, target, options, message
+):
+    chain = dc.read_values(id=[1], grp=["a"], session=test_session)
+    with pytest.raises(ValueError, match=message):
+        chain.to_parquet(io.BytesIO() if target is None else target, **options)
+    assert not (tmp_dir / "out.parquet").exists()
+    assert not (tmp_dir / "shards").exists()
+
+
+def test_to_parquet_directory_target_exists_as_file(tmp_dir, test_session):
+    target = tmp_dir / "shards"
+    target.write_bytes(b"previous")
+    with pytest.raises(FileExistsError, match="Target exists and is a file") as caught:
+        dc.read_values(x=[1], session=test_session).to_parquet(target)
+    assert caught.value.filename == str(target)
+    assert target.read_bytes() == b"previous"
+
+
+def test_to_parquet_directory_shards(tmp_dir, test_session):
+    class Pt(dc.DataModel):
+        x: int
+
+    chain = dc.read_values(
+        id=list(range(5)),
+        pt=[Pt(x=i) for i in range(5)],
+        session=test_session,
+    ).order_by("id")
+    sharded_dir = tmp_dir / "shards"
+    files = chain.to_parquet(f"{sharded_dir}/", chunk_size=2, max_rows_per_file=2)
+    names = [Path(f.path).name for f in files]
+    assert [n[:10] for n in names] == ["part-00000", "part-00001", "part-00002"]
+    assert sorted(p.name for p in sharded_dir.iterdir()) == names
+    assert [pq.read_metadata(sharded_dir / n).num_rows for n in names] == [2, 2, 1]
+    read = dc.read_parquet(f"{sharded_dir}/", session=test_session).order_by("id")
+    assert read.to_list("id", "pt") == [(i, Pt(x=i)) for i in range(5)]
+    with pytest.raises((pa.ArrowInvalid, pa.ArrowTypeError)):
+        write_parquet(
+            File.at(sharded_dir, session=test_session),
+            SignalSchema({"id": int}),
+            [[[7, 8]], [["bad"]]],
+            max_rows_per_file=1,
+        )
+    assert sorted(p.name for p in sharded_dir.iterdir()) == names
+
+
+@pytest.mark.parametrize("limit,expected", [(26, [2, 1, 1, 2, 1]), (1024, [3, 3, 1])])
+def test_parquet_row_groups_respect_byte_and_row_limits(test_session, limit, expected):
+    texts = ["a", "b", "é", "x" * 200, "c", "d", "e"]
+    chain = dc.read_values(
+        id=list(range(7)), text=texts, session=test_session
+    ).order_by("id")
+    sink = io.BytesIO()
+    assert chain.to_parquet(sink, chunk_size=3, max_row_group_bytes=limit) is None
+    reader = pq.ParquetFile(sink)
+    assert [
+        reader.metadata.row_group(i).num_rows for i in range(reader.num_row_groups)
+    ] == expected
+    assert reader.read()["text"].to_pylist() == texts
+
+
+@pytest.mark.parametrize("group_limit", [None, 1024])
+def test_parquet_byte_bounded_shards_and_overwrite(tmp_dir, test_session, group_limit):
+    texts = ["a", "b", "c", "d", "é" * 14, "é" * 12, "x" * 200, "e", "f", "g", "h"]
+    chain = dc.read_values(
+        id=list(range(len(texts))), text=texts, session=test_session
+    ).order_by("id")
+    target = tmp_dir / "out/shards"
+    files = chain.to_parquet(
+        target,
+        chunk_size=2,
+        max_rows_per_file=3,
+        max_shard_bytes=60,
+        max_row_group_bytes=group_limit,
+    )
+    assert isinstance(files, list) and all(isinstance(f, File) for f in files)
+    for i, f in enumerate(files):
+        assert re.fullmatch(rf"part-{i:05d}-[0-9a-f]{{12}}\.parquet", Path(f.path).name)
+        assert f.size == Path(f.get_fs_path()).stat().st_size
+    tables = [pq.read_table(f.get_fs_path()) for f in files]
+    assert [t.num_rows for t in tables] == [3, 2, 1, 1, 3, 1]
+    assert all(t.nbytes <= 60 for t in tables if t.num_rows > 1)
+    assert pa.concat_tables(tables)["text"].to_pylist() == texts
+
+    (empty,) = chain.limit(0).to_parquet(target, max_shard_bytes=60)
+    assert list(target.iterdir()) == [Path(empty.get_fs_path())]
+    assert empty.path not in {f.path for f in files}
+    assert pq.read_table(empty.get_fs_path()).to_pydict() == {"id": [], "text": []}
+    assert dc.read_parquet(target, session=test_session).count() == 0
+
+
+def test_to_parquet_shards_cleanup_spares_siblings_and_new_parts(tmp_dir, test_session):
+    chain = dc.read_values(id=[1, 2, 3], session=test_session)
+    meta_dir, sibling = tmp_dir / "run[1]", tmp_dir / "run1"
+    sibling.mkdir()
+    (sibling / "part-00000-0123456789ab.parquet").write_bytes(b"x")
+    chain.to_parquet(f"{meta_dir}/")
+    (meta_dir / "part-archive.parquet").mkdir()
+    (meta_dir / "part-backup.parquet").write_bytes(b"backup")
+    orig = arrow_write._write_parquet_tables
+
+    def concurrent_part(*args, **kwargs):
+        (meta_dir / "part-00009-abcdef012345.parquet").write_bytes(b"x")
+        return orig(*args, **kwargs)
+
+    with patch.object(arrow_write, "_write_parquet_tables", concurrent_part):
+        (new,) = chain.to_parquet(f"{meta_dir}/")
+    assert sorted(p.name for p in meta_dir.iterdir()) == sorted(
+        [
+            Path(new.path).name,
+            "part-00009-abcdef012345.parquet",
+            "part-archive.parquet",
+            "part-backup.parquet",
+        ]
+    )
+    assert (meta_dir / "part-backup.parquet").read_bytes() == b"backup"
+    assert pq.read_table(new.get_fs_path()).column("id").to_pylist() == [1, 2, 3]
+    assert [p.name for p in sibling.iterdir()] == ["part-00000-0123456789ab.parquet"]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "/",
+        "file:///",
+        "file:///tmp/..",
+        "file://out.parquet",
+        "s3://",
+        "s3://bucket",
+        "s3://bucket//out.parquet",
+        "s3://bucket/a/../out.parquet",
+        "a\x00b.parquet",
+        "",
+        "..",
+        "out/..",
+    ],
+)
+def test_exports_reject_invalid_targets(test_session, uri):
+    chain = dc.read_values(id=[1], session=test_session)
+    for export in (
+        target_ext,
+        chain.to_parquet,
+        chain.to_lance,
+        chain.to_csv,
+        chain.to_json,
+    ):
+        with pytest.raises(ValueError, match="Invalid write target"):
+            export(uri)
+
+
+def test_exports_allow_relative_dotdot_paths(tmp_dir, test_session, monkeypatch):
+    sub = tmp_dir / "sub"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    chain = dc.read_values(id=[1, 2], session=test_session).order_by("id")
+    cases = [
+        (chain.to_csv, dc.read_csv, "../out.csv"),
+        (chain.to_parquet, dc.read_parquet, "../out.parquet"),
+        (chain.to_parquet, dc.read_parquet, "../data/out.parquet"),
+    ]
+    written = [(write(rel), read, rel) for write, read, rel in cases]
+    for file, read, rel in written:
+        expected = tmp_dir / rel.removeprefix("../")
+        assert expected.is_file()
+        assert Path(file.get_fs_path()).resolve() == expected.resolve()
+        assert read(rel, session=test_session).order_by("id").to_values("id") == [1, 2]
+
+
+def test_single_file_exports_reject_trailing_separator(tmp_dir, test_session):
+    chain = dc.read_values(id=[1], session=test_session)
+    report = tmp_dir / "report.csv"
+    report.write_text("keep")
+    exports = (chain.to_csv, chain.to_json, chain.to_jsonl)
+    for export in (*exports, partial(chain.to_lance, table=False, mode="overwrite")):
+        with pytest.raises(ValueError, match="Invalid write target"):
+            export(f"{report}/")
+    assert report.read_text() == "keep"
+
+
 @pytest.mark.parametrize("layout", ["flat", "struct"])
 def test_model_field_filter_prunes_row_groups(
     tmp_dir, test_session, monkeypatch, layout
@@ -1135,6 +1451,39 @@ def test_model_field_filter_probes_large_row_groups(
     chain = dc.read_parquet(path, session=test_session).filter(C("pt.x") >= 5)
     assert sorted(chain.to_list("id", "pt.y")) == [(5, "y5"), (6, "y6"), (7, "y7")]
     assert probe.call_count == 2
+
+
+@skip_if_not_sqlite
+def test_to_parquet_writes_one_flat_column_per_leaf_for_every_target(
+    tmp_dir, test_session
+):
+    class Pt(dc.DataModel):
+        x: int
+        tag: str = "t"
+
+    chain = dc.read_values(
+        id=[1, 2],
+        pt=[Pt(x=1), Pt(x=2)],
+        file=[File(source="s3://b", path=f"{i}.txt") for i in range(2)],
+        pts=[[Pt(x=3)], []],
+        meta=[{"k": 1}, {}],
+        session=test_session,
+    )
+    written = [
+        chain.to_parquet(tmp_dir / "one.parquet"),
+        *chain.to_parquet(f"{tmp_dir}/shards/"),
+        *chain.to_parquet(tmp_dir / "parts", partition_cols=["id"]),
+    ]
+    assert len(written) == 4
+    pts = pa.list_(pa.struct([("x", pa.int64()), ("tag", pa.string())]))
+    for path in (f.get_fs_path() for f in written):
+        schema = pq.read_schema(path)
+        types = {f.name: f.type for f in schema}
+        assert schema.metadata[b"DataChain format version"] == b"2"
+        assert {"pt.tag", "file.source", "file.path"} <= set(types)
+        assert (types["pt.x"], types["meta"]) == (pa.int64(), pa.json_())
+        assert types["pts"] == pts
+        assert not any(map(pa.types.is_struct, schema.types))
 
 
 def test_to_parquet_partition_by_model_field(tmp_dir, test_session):
@@ -1205,6 +1554,296 @@ def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
 
 class LabelledFile(File):
     size: str = "10"  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    "ext,kw",
+    [
+        ("parquet", {}),
+        ("parquet", {"mode": "create", "partition_cols": []}),
+        ("lance", {"table": False, "mode": "overwrite"}),
+        ("lance", {"table": False, "mode": "create"}),
+        ("csv", {}),
+        ("csv", {"mode": "create"}),
+        ("json", {}),
+        ("jsonl", {}),
+    ],
+)
+def test_exporters_return_file_and_mode_create(tmp_dir, test_session, ext, kw):
+    chain = dc.read_values(f=[LabelledFile(path="a", size="10")], session=test_session)
+    dest = tmp_dir / ("out.PQ" if ext == "parquet" else f"out.{ext}")
+    export = getattr(chain, f"to_{ext}")
+    f = export(dest, **kw)
+    assert isinstance(f, File) and f.path == dest.name
+    assert Path(f.get_fs_path()) == dest
+    assert f.size == dest.stat().st_size and f.etag
+    if kw.get("mode") == "create":
+        orig = dest.read_bytes()
+        with pytest.raises(FileExistsError):
+            export(dest, **kw)
+        assert dest.read_bytes() == orig
+
+
+def test_parquet_upload_error_closes_remote_stream(test_session):
+    chain = dc.read_values(x=[1], session=test_session)
+    stream = AbstractBufferedFile(None, "out.parquet", mode="wb")
+    fs = SimpleNamespace(open=lambda *args: stream)
+    with (
+        patch.object(ClientS3, "fs", fs),
+        patch.object(stream, "write", side_effect=OSError("upload failed")),
+        patch.object(stream, "flush", wraps=stream.flush) as flush,
+        patch.object(stream, "discard", side_effect=OSError) as discard,
+        pytest.raises(OSError, match="upload failed"),
+    ):
+        chain.to_parquet("s3://bucket/out.parquet")
+    discard.assert_called_once_with()
+    flush.assert_not_called()
+    assert stream.closed
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [True], indirect=True)
+def test_parquet_returns_written_file_when_head_denied(cloud_test_catalog_upload):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2], session=ctc.session)
+    path = "reports/export.parquet"
+    uri = f"{ctc.src_uri}/{path}"
+    with patch.object(ClientS3.FS_CLASS, "_info", side_effect=PermissionError):
+        written = chain.to_parquet(uri, mode="create")
+        with pytest.raises(FileExistsError):
+            chain.to_parquet(uri, mode="create")
+    payload = (ctc.src / path).read_bytes()
+    assert isinstance(written, File)
+    assert (written.source, written.path, written.size) == (
+        ctc.src_uri,
+        path,
+        len(payload),
+    )
+    assert written.etag == ""
+    assert written.version != ""
+    dc.read_values(x=[3, 4], session=ctc.session).to_parquet(uri)
+    assert written.read_bytes() == payload
+    assert pq.read_table(io.BytesIO(payload))["x"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+def test_sharded_parquet_on_write_only_s3(cloud_test_catalog_upload):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2], session=ctc.session).order_by("x")
+    with (
+        patch.object(ClientS3.FS_CLASS, "_lsdir", side_effect=PermissionError) as ls,
+        patch.object(ClientS3.FS_CLASS, "_info", side_effect=PermissionError),
+    ):
+        files = chain.to_parquet(f"{ctc.src_uri}/shards", max_rows_per_file=1)
+    ls.assert_awaited()
+    assert len(files) == 2
+    for i, f in enumerate(files, 1):
+        payload = f.read_bytes()
+        assert f.parent == "shards" and f.size == len(payload)
+        assert pq.read_table(io.BytesIO(payload))["x"].to_pylist() == [i]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    ("denial", "prefix"),
+    [("head_denied", "a.b/out"), ("write_only", "fresh/out")],
+)
+def test_partitioned_parquet_on_restricted_s3(
+    cloud_test_catalog_upload, denial, prefix
+):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2], p=["a", "b"], session=ctc.session)
+    bucket_probes = {"head_bucket", "get_bucket_location", "create_bucket"}
+    seen: list[str] = []
+    if denial == "head_denied":
+        deny = patch.object(ClientS3.FS_CLASS, "_info", side_effect=PermissionError)
+    else:
+        orig_call_s3 = ClientS3.FS_CLASS._call_s3
+
+        async def guard(self, method, *args, **kwargs):
+            seen.append(method)
+            if method in bucket_probes | {"list_objects_v2", "head_object"}:
+                raise PermissionError(method)
+            return await orig_call_s3(self, method, *args, **kwargs)
+
+        deny = patch.object(ClientS3.FS_CLASS, "_call_s3", guard)
+
+    with deny:
+        files = chain.to_parquet(f"{ctc.src_uri}/{prefix}", partition_cols=["p"])
+    if denial == "write_only":
+        assert not (bucket_probes & set(seen))
+    assert {f.parent for f in files} == {f"{prefix}/p=a", f"{prefix}/p=b"}
+    for f in files:
+        payload = f.read_bytes()
+        assert f.size == len(payload)
+        if denial == "head_denied":
+            assert f.version == f.etag == ""
+        assert pq.read_table(io.BytesIO(payload))["x"].to_pylist() == [
+            1 if f.parent.endswith("p=a") else 2
+        ]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize("error", [FileNotFoundError(), ConnectionError()])
+def test_parquet_shard_head_error_preserves_previous_parts(
+    cloud_test_catalog_upload, error
+):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2, 3], session=ctc.session)
+    target = f"{ctc.src_uri}/shards"
+    (old,) = chain.to_parquet(target)
+    get_file_info = ClientS3.get_file_info
+
+    def fail_second(client, path, version_id=None):
+        if Path(path).name.startswith("part-00001-"):
+            raise error
+        return get_file_info(client, path, version_id=version_id)
+
+    with (
+        patch.object(ClientS3, "get_file_info", fail_second),
+        pytest.raises(type(error)) as caught,
+    ):
+        chain.to_parquet(target, max_shard_bytes=8, max_row_group_bytes=1024)
+    assert caught.value is error
+    assert [p.name for p in (ctc.src / "shards").iterdir()] == [Path(old.path).name]
+    assert pq.read_table(io.BytesIO(old.read_bytes()))["x"].to_pylist() == [1, 2, 3]
+
+
+def test_partitioned_export_contracts(tmp_dir, test_session):
+    def disk_files(d):
+        return {p.relative_to(tmp_dir).as_posix() for p in d.rglob("*.parquet")}
+
+    chain = dc.read_values(
+        p=["a", "b", "a"], x=[1, 2, 3], session=test_session
+    ).order_by("x")
+    part_dir, visited, metas = tmp_dir / "parts", [], []
+    with pytest.raises(ValueError, match="metadata_collector"):
+        chain.to_parquet(
+            part_dir,
+            partition_cols=["p"],
+            file_visitor=visited.append,
+            metadata_collector=metas,
+        )
+    stale = part_dir / "p=a" / "stale.parquet"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"stale")
+    parts = chain.to_parquet(
+        part_dir,
+        partition_cols=["p"],
+        chunk_size=1,
+        basename_template="part-{i}.parquet",
+        existing_data_behavior="delete_matching",
+        file_visitor=visited.append,
+    )
+    assert not stale.exists() and len(parts) == len(visited) == 3
+    assert (
+        {f.path for f in parts}
+        == disk_files(part_dir)
+        == {
+            "parts/p=a/part-0.parquet",
+            "parts/p=a/part-1-0.parquet",
+            "parts/p=b/part-0.parquet",
+        }
+    )
+    assert all(f.size > 0 and f.etag for f in parts)
+    assert (
+        chain.filter(dc.C("x") < 0).to_parquet(tmp_dir / "empty", partition_cols=["p"])
+        == []
+    )
+
+    err_dir = tmp_dir / "parts_err"
+    err_parts = chain.to_parquet(
+        err_dir,
+        partition_cols=["p"],
+        chunk_size=1,
+        basename_template="part-{i}.parquet",
+        existing_data_behavior="error",
+    )
+    assert len(err_parts) == 3 and {f.path for f in err_parts} == disk_files(err_dir)
+    with pytest.raises(pa.ArrowInvalid):
+        chain.to_parquet(err_dir, partition_cols=["p"], existing_data_behavior="error")
+
+
+def _one_row(session, x, v):
+    return dc.read_values(x=[x], v=[v], session=session)
+
+
+def test_parquet_directory_overwrite_replaces_managed_files_only(tmp_dir, test_session):
+    out = tmp_dir / "events"
+    (first_file,) = _one_row(test_session, 1, 10).to_parquet(out, partition_cols=["x"])
+    unrelated = [
+        out / "other_table" / "x=1" / "y.parquet",
+        out / "x=1" / "non_hive" / "keep.parquet",
+        out / "x=1" / "notes.txt",
+        out / "=bad" / "x.parquet",
+        out / "manual.parquet",
+        out / "part-backup.parquet",
+    ]
+    for path in unrelated:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+    old_shard = out / "part-00000-0123456789ab.parquet"
+    old_shard.write_bytes(b"old-shard")
+
+    # Partitioned overwrite replaces old Hive files and root shards, keeping unrelated.
+    (second_file,) = _one_row(test_session, 2, 20).to_parquet(out, partition_cols=["x"])
+    assert not Path(first_file.get_fs_path()).exists()
+    assert not old_shard.exists()
+    assert Path(second_file.get_fs_path()).exists()
+    assert pq.read_table(second_file.get_fs_path()).to_pydict() == {"v": [20]}
+    for path in unrelated:
+        assert path.read_bytes() == b"keep"
+
+    # Sharded overwrite cleans Hive partitions while preserving unrelated files.
+    (new_shard,) = _one_row(test_session, 3, 30).to_parquet(out)
+    assert not (out / "x=2").exists()
+    assert not list((out / "x=1").glob("*.parquet"))
+    assert pq.read_table(new_shard.get_fs_path()).to_pydict() == {"x": [3], "v": [30]}
+    for path in unrelated:
+        assert path.read_bytes() == b"keep"
+
+    # End-to-end Hive overwrite, overwrite_or_ignore append, and empty overwrite.
+    hive = tmp_dir / "hive"
+    _one_row(test_session, 1, 10).to_parquet(hive, partition_cols=["x"])
+    _one_row(test_session, 2, 20).to_parquet(hive, partition_cols=["x"])
+    assert not (hive / "x=1").exists()
+    assert dc.read_parquet(hive, update=True, session=test_session).to_list(
+        "x", "v"
+    ) == [(2, 20)]
+
+    _one_row(test_session, 1, 10).to_parquet(
+        hive, partition_cols=["x"], existing_data_behavior="overwrite_or_ignore"
+    )
+    assert sorted(
+        dc.read_parquet(hive, update=True, session=test_session).to_list("x", "v")
+    ) == [(1, 10), (2, 20)]
+
+    assert (
+        _one_row(test_session, 1, 10).limit(0).to_parquet(hive, partition_cols=["x"])
+        == []
+    )
+    assert list(hive.rglob("*.parquet")) == []
+
+
+def test_parquet_overwrite_propagates_delete_permission_error(
+    tmp_dir, test_session, monkeypatch
+):
+    from fsspec.implementations.local import LocalFileSystem
+
+    out = tmp_dir / "perm"
+    _one_row(test_session, 1, 10).to_parquet(out, partition_cols=["x"])
+
+    def deny_rm(self, path):
+        raise PermissionError(f"delete denied: {path}")
+
+    monkeypatch.setattr(LocalFileSystem, "rm_file", deny_rm)
+    with pytest.raises(PermissionError, match="delete denied"):
+        _one_row(test_session, 2, 20).to_parquet(out, partition_cols=["x"])
+    with pytest.raises(PermissionError, match="delete denied"):
+        _one_row(test_session, 3, 30).to_parquet(out)
 
 
 @pytest.fixture

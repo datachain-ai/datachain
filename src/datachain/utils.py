@@ -1,16 +1,18 @@
 import glob
 import io
 import logging
+import numbers
 import os
 import os.path as osp
 import random
 import re
 import sys
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -367,6 +369,56 @@ def batched(iterable: Iterable[_T_co], batch_size: int) -> Iterator[tuple[_T_co,
     The last batch may be shorter.
     """
     yield from (tuple(batch) for batch in _dynamic_batched_core(iterable, batch_size))
+
+
+def _validate_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+def _estimate_value_bytes(value: Any) -> int:
+    if value is None or isinstance(value, (int, float, datetime)):
+        return 1 if isinstance(value, bool) else 8
+    if isinstance(value, str):
+        return 4 + (len(value) if value.isascii() else len(value.encode("utf-8")))
+    if isinstance(value, (bytes, bytearray)):
+        return 4 + len(value)
+
+    if isinstance(value, (list, tuple)):
+        return 4 + sum(_estimate_value_bytes(item) for item in value)
+    if isinstance(value, dict):
+        return 4 + sum(
+            _estimate_value_bytes(k) + _estimate_value_bytes(v)
+            for k, v in value.items()
+        )
+    return sys.getsizeof(value)
+
+
+def _byte_bounded_batches(
+    rows: Iterable[tuple[Any, ...]], row_limit: int, byte_limit: int
+) -> Iterator[list[tuple[Any, ...]]]:
+    batch: list[tuple[Any, ...]] = []
+    size = 0
+    for row in rows:
+        row_bytes = sum(_estimate_value_bytes(v) for v in row)
+        if batch and (len(batch) == row_limit or size + row_bytes > byte_limit):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += row_bytes
+    if batch:
+        yield batch
+
+
+def row_batcher(
+    chunk_size: int, max_batch_bytes: int | None
+) -> Callable[[Iterable[tuple[Any, ...]]], Iterator[Sequence[tuple[Any, ...]]]]:
+    chunk_size = _validate_positive_int("chunk_size", chunk_size)
+    if max_batch_bytes is None:
+        return partial(batched, batch_size=chunk_size)
+    byte_limit = _validate_positive_int("max_batch_bytes", max_batch_bytes)
+    return partial(_byte_bounded_batches, row_limit=chunk_size, byte_limit=byte_limit)
 
 
 def flatten(items):

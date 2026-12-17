@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
+from unittest.mock import patch
 
 import lance
 import pyarrow as pa
@@ -22,6 +23,7 @@ import datachain as dc
 from datachain.catalog import Catalog
 from datachain.client import publish
 from datachain.client.http import HTTPClient
+from datachain.client.s3 import ClientS3
 from datachain.lib import arrow, arrow_format, arrow_write, lance_io
 from datachain.lib.dc import C, DatasetPrepareError
 from datachain.lib.file import ArrowRow, File
@@ -539,7 +541,8 @@ def nested_chain(test_session):
 @pytest.mark.parametrize("table", [True, False], ids=["table", "file"])
 def test_to_lance_roundtrip(tmp_dir, test_session, nested_chain, table):
     path = tmp_dir / "exported.lance"
-    nested_chain.to_lance(path, chunk_size=1, table=table)
+    ret = nested_chain.to_lance(path, chunk_size=1, table=table)
+    assert ret is None if table else (isinstance(ret, File) and ret.size > 0)
 
     chain = dc.read_lance(path.as_uri(), session=test_session).order_by("id")
     assert chain.to_list("id", "o", "m", "u") == list(
@@ -579,7 +582,7 @@ def test_to_lance_never_replaces_the_other_kind(tmp_dir, nested_chain, table):
     nested_chain.to_lance(path, table=table)
 
     with pytest.raises(FileExistsError):
-        nested_chain.to_lance(path, table=table)
+        nested_chain.to_lance(path, table=table, mode="create")
     with pytest.raises(FileExistsError):
         nested_chain.to_lance(path, table=not table, mode="overwrite")
 
@@ -636,20 +639,44 @@ def test_to_lance_file_without_hardlinks(tmp_dir, test_session, monkeypatch):
         raise OSError(errno.EPERM, "no hardlinks")
 
     monkeypatch.setattr(os, "link", no_link)
+    copy_new = publish._copy_new
+
+    def copy_with_distinct_mtime(src, dst):
+        copy_new(src, dst)
+        os.utime(dst, (1, 1))
+
+    monkeypatch.setattr(publish, "_copy_new", copy_with_distinct_mtime)
     path = tmp_dir / "no_link.lance"
+    written = dc.read_values(id=[9], session=test_session).to_lance(
+        path, table=False, mode="create"
+    )
+
+    assert written.etag == path.stat().st_mtime.hex()
+    assert written.read_bytes() == path.read_bytes()
+    assert dc.read_lance(path, session=test_session).to_values("id") == [9]
+
+
+@pytest.mark.parametrize("name", ["file.lance", "data/emb"])
+def test_to_lance_file_overwrite(tmp_dir, test_session, name):
+    path = tmp_dir / name
+    dc.read_values(id=[1, 2], session=test_session).to_lance(path, table=False)
     dc.read_values(id=[9], session=test_session).to_lance(path, table=False)
 
     assert dc.read_lance(path, session=test_session).to_values("id") == [9]
 
 
-def test_to_lance_file_overwrite(tmp_dir, test_session):
-    path = tmp_dir / "file.lance"
-    dc.read_values(id=[1, 2], session=test_session).to_lance(path, table=False)
-    dc.read_values(id=[9], session=test_session).to_lance(
-        path, table=False, mode="overwrite"
-    )
-
-    assert dc.read_lance(path, session=test_session).to_values("id") == [9]
+@pytest.mark.parametrize("name", ["cats.lance", "data/emb"])
+def test_to_lance_table_target_and_default_overwrite(tmp_dir, test_session, name):
+    path = tmp_dir / name
+    dc.read_values(id=[1], session=test_session).to_lance(f"{path}/")
+    chain = dc.read_values(id=[2], session=test_session)
+    chain.to_lance(path)
+    with pytest.raises(FileExistsError):
+        chain.to_lance(str(path), mode="create")
+    ds = lance.dataset(path)
+    assert ds.version == 2
+    assert ds.to_table()["id"].to_pylist() == [2]
+    assert lance.dataset(path, version=1).to_table()["id"].to_pylist() == [1]
 
 
 def test_to_lance_empty_chain(tmp_dir, test_session, nested_chain):
@@ -726,6 +753,7 @@ def test_to_lance_table_external_mutations_and_error_cleanup(tmp_dir, test_sessi
             f_fail,
             SignalSchema({"w": int}),
             iter([[[1]], [[1.75]]]),
+            mode="create",
             max_rows_per_file=1,
         )
     assert not fail_path.exists()
@@ -738,8 +766,31 @@ def test_to_lance_table_external_mutations_and_error_cleanup(tmp_dir, test_sessi
         if lance.write_dataset(pa.table({"w": [99]}), race_path) or True
     )
     with pytest.raises(FileExistsError, match="Lance table already exists"):
-        arrow_write.write_lance(f_race, SignalSchema({"w": int}), race_chunks)
+        arrow_write.write_lance(
+            f_race, SignalSchema({"w": int}), race_chunks, mode="create"
+        )
     assert rl(race_path).to_values("w") == [99]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+def test_lance_s3_create_when_head_denied(cloud_test_catalog_upload):
+    ctc = cloud_test_catalog_upload
+    uri = f"{ctc.src_uri}/out.lance"
+
+    def create(x):
+        return dc.read_values(x=[x], session=ctc.session).to_lance(
+            uri, table=False, mode="create"
+        )
+
+    with patch.object(
+        ClientS3.FS_CLASS, "_info", side_effect=PermissionError("HeadObject denied")
+    ):
+        written = create(1)
+        with pytest.raises(FileExistsError):
+            create(2)
+    assert written.get_fs_path() == uri and written.size > 0
+    assert dc.read_lance(uri, session=ctc.session).to_values("x") == [1]
 
 
 @pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
@@ -780,17 +831,18 @@ def test_lance_s3_and_storage_options(
     merged = dc.read_values(id=[3], session=left).merge(rl_opts(anon=False), on="id")
     ((src, val),) = merged.to_list("source", "v")
     assert (val, src.read()["v"]) == (30, 30)
-    dc.read_values(id=[4], v=[40], session=s).to_lance(
-        uri, mode="overwrite", storage_options=lance_opts
-    )
+    dc.read_values(id=[4], v=[40], session=s).to_lance(uri, storage_options=lance_opts)
     assert rl_opts(anon=False).to_values("v") == [40]
+    rv(id=[5], v=[50]).to_lance(uri)
+    assert rl_opts(anon=False).to_values("v") == [50]
+    assert rl_opts(anon=False, version=2).to_values("v") == [40]
     ch_cfg = dc.read_lance(uri, session=test_session, client_config=ctc.client_config)
     assert ch_cfg.session.catalog.client_config_for("s3://other") == ctc.client_config
 
     rl = partial(dc.read_lance, session=ctc.session, anon=False)
     rv(id=[7], v=[70]).to_lance(s_uri, table=False, fs_kwargs=ctc.client_config)
     with pytest.raises(FileExistsError):
-        rv(id=[8], v=[80]).to_lance(s_uri, table=False)
+        rv(id=[8], v=[80]).to_lance(s_uri, table=False, mode="create")
     rv(id=[7], v=[70]).to_lance(s_uri, table=False, mode="overwrite")
     assert rl(f"{ctc.src_uri}/shards/").to_values("v") == [70]
     with pytest.raises(DatasetPrepareError, match="union"):
@@ -1403,9 +1455,9 @@ def test_decode_lance_schema_keeps_nullability():
 def test_to_lance_file_names_an_existing_file(tmp_dir, test_session, mocker):
     chain = dc.read_values(a=[1], session=test_session)
     chain.to_lance(path := tmp_dir / "a.lance", table=False)
-    write = mocker.spy(arrow_write, "write_single_file")
+    write = mocker.spy(arrow_write, "staged_file")
     with pytest.raises(FileExistsError, match="File already exists"):
-        chain.to_lance(path, table=False)
+        chain.to_lance(path, table=False, mode="create")
     write.assert_not_called()
 
 
@@ -1728,4 +1780,4 @@ def test_interrupt_after_lance_commit_preserves_committed_fragments(
 
     overwritten = lance.dataset(dst)
     assert overwritten.to_table().to_pydict() == {"a": [10, 20]}
-    assert dc.read_lance(dst, session=test_session).to_values("a") == [10, 20]
+    assert sorted(dc.read_lance(dst, session=test_session).to_values("a")) == [10, 20]

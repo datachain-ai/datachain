@@ -97,11 +97,11 @@ from datachain.query.dataset import (
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.types import SQLType
 from datachain.utils import (
-    batched,
     checkpoints_enabled,
     env2bool,
     inside_notebook,
     internal,
+    row_batcher,
     safe_closing,
 )
 
@@ -2601,15 +2601,14 @@ class DataChain:
         self,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         include_sentinels: bool = False,
+        max_batch_bytes: int | None = None,
     ) -> tuple[list[str], Iterator[list[list[Any]]]]:
-        """Returns column names and the results as an iterator that provides chunks,
-        with each chunk containing a list of columns, where each column contains a
-        list of the row values for that column in that chunk. Useful for columnar data
-        formats, such as parquet or other OLAP databases.
+        """Return column names and batches of column values.
 
-        ``include_sentinels`` keeps the ``_type_tag`` discriminator, which round-trip
-        formats (parquet) need to reconstruct a multi-arm union.
+        Set `include_sentinels` to keep union type tags. Each batch has at most
+        `chunk_size` rows. A row exceeding `max_batch_bytes` gets its own batch.
         """
+        batch_rows = row_batcher(chunk_size, max_batch_bytes)
         headers, _ = self._effective_signals_schema.get_headers_with_length(
             include_sentinels=include_sentinels
         )
@@ -2619,7 +2618,7 @@ class DataChain:
             with safe_closing(
                 self._leaf_values(include_sentinels=include_sentinels)
             ) as results_iter:
-                for chunk in batched(results_iter, chunk_size):
+                for chunk in batch_rows(results_iter):
                     yield (
                         [list(col) for col in zip(*chunk, strict=True)]
                         if column_names
@@ -3329,44 +3328,45 @@ class DataChain:
         partition_cols: Sequence[str] | None = None,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         fs_kwargs: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> None:
-        """Save chain to parquet file with SignalSchema metadata.
+        *,
+        mode: Literal["overwrite", "create"] = "overwrite",
+        max_rows_per_file: int | None = None,
+        max_row_group_bytes: int | None = None,
+        max_shard_bytes: int | None = None,
+        **kwargs: Any,
+    ) -> File | list[File] | None:
+        """Export rows to Parquet, preserving DataChain's column types.
 
-        Parameters:
-            path: Path or a file-like binary object to save the file. This supports
-                local paths as well as remote paths, such as s3:// or hf:// with fsspec.
-            partition_cols: Column names by which to partition the dataset. They
-                can't be all of the columns.
-            chunk_size: The chunk size of results to read and convert to columnar
-                data, to avoid running out of memory.
-            fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
-                when writing (e.g., s3://, gs://, hf://), fsspec-specific options
-                are supported.
+        Preserves Pydantic models, lists of objects, nullable fields, and dicts
+        so `read_parquet()` restores them automatically.
 
-        Column types follow the signal types. A `DataModel` signal is written as
-        one column per field, named by its path (`file.path`), `list[Model]` as
-        `list<struct>`, and `dict` as JSON text.
-
-        A `Union` signal is written with its `_type_tag` column, which names the arm
-        each value holds. Dropping that column loses the arm types on read-back.
+        - A `.parquet` or `.pq` path writes one file and returns a `File`
+          populated with storage metadata (`size`, `etag`, `version`,
+          `last_modified`).
+        - A path without an extension (such as `logs_2026_01` or `runs/2026.12`)
+          writes a directory of Parquet files and always returns a `list[File]`,
+          even if only one file was written.
+        - Pass `partition_cols` with a directory path to organize files into
+          subfolders by column value (for example, `year=2025/part-0.parquet`).
+        - Directory exports require `mode="overwrite"` and replace previous
+          DataChain-written Parquet files in that folder while leaving unrelated
+          files untouched; pass `existing_data_behavior="overwrite_or_ignore"`
+          with `partition_cols` to keep existing files.
+        - Passing a writable binary buffer (such as `io.BytesIO()`) writes one
+          Parquet file to it and returns `None`.
         """
-        from datachain.lib.arrow_write import write_parquet
+        from datachain.lib.arrow_write import to_parquet
 
-        target = (
-            path
-            if hasattr(path, "write")
-            else File.at(os.fspath(path).rstrip("/" + os.sep), session=self.session)
-        )
-        _, column_chunks = self.to_columnar_data_with_names(
-            chunk_size, include_sentinels=True
-        )
-        write_parquet(
-            target,  # type: ignore[arg-type]
-            self._effective_signals_schema,
-            column_chunks,
+        return to_parquet(
+            self,
+            path,
+            partition_cols=partition_cols,
+            chunk_size=chunk_size,
             fs_kwargs=fs_kwargs,
-            partition_cols=list(partition_cols) if partition_cols else None,
+            mode=mode,
+            max_rows_per_file=max_rows_per_file,
+            max_row_group_bytes=max_row_group_bytes,
+            max_shard_bytes=max_shard_bytes,
             **kwargs,
         )
 
@@ -3376,45 +3376,27 @@ class DataChain:
         *,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         fs_kwargs: dict[str, Any] | None = None,
-        mode: Literal["create", "overwrite"] = "create",
+        mode: Literal["create", "overwrite"] = "overwrite",
         table: bool = True,
         storage_options: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> None:
-        """Save chain to a Lance table or standalone `.lance` data file.
+    ) -> File | None:
+        """Write a versioned Lance table and return `None`.
 
-        `DataModel` signals are stored as Arrow `struct` columns so field paths
-        such as `p.x` work natively in Lance, LanceDB, and DuckDB.
-
-        Parameters:
-            path: Target path or storage URI (`s3://`, `gs://`, `az://`, or `hf://`
-                with `table=False`).
-            chunk_size: Rows per chunk to bound memory while reading the chain.
-            fs_kwargs: Storage configuration (fsspec key names) forwarded to
-                fsspec or translated for Lance.
-            mode: `"create"` (default, fails with `FileExistsError` if target
-                exists) or `"overwrite"` (commits a new table version or replaces
-                the standalone file).
-            table: If `True` (default), write a versioned Lance table directory;
-                if `False`, write a single standalone `.lance` v2 file via fsspec.
-            storage_options: Lance storage options for tables (Lance key names),
-                merged over translated `fs_kwargs`.
-            kwargs: Forwarded to `write_fragments` or `LanceFileWriter`.
+        The default `mode="overwrite"` commits a new table version. With
+        `table=False`, writes one standalone `.lance` file and returns a `File`
+        populated with storage metadata (`size`, `etag`, `version`,
+        `last_modified`).
         """
-        from datachain.lib.arrow_write import write_lance
+        from datachain.lib.arrow_write import to_lance
 
-        # a backslash ends a name on POSIX
-        target = File.at(os.fspath(path).rstrip("/" + os.sep), session=self.session)
-        _, column_chunks = self.to_columnar_data_with_names(
-            chunk_size, include_sentinels=True
-        )
-        write_lance(
-            target,
-            self._effective_signals_schema,
-            column_chunks,
+        return to_lance(
+            self,
+            path,
+            chunk_size=chunk_size,
+            fs_kwargs=fs_kwargs,
             mode=mode,
             table=table,
-            fs_kwargs=fs_kwargs,
             storage_options=storage_options,
             **kwargs,
         )
@@ -3424,35 +3406,31 @@ class DataChain:
         path: str | os.PathLike[str],
         delimiter: str = ",",
         fs_kwargs: dict[str, Any] | None = None,
-        **kwargs,
+        *,
+        chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
+        mode: Literal["overwrite", "create"] = "overwrite",
+        **kwargs: Any,
     ) -> File:
-        """Save chain to a csv (comma-separated values) file and return the stored
-        `File`.
+        """Export rows to a CSV file.
 
-        Parameters:
-            path: Path to save the file. This supports local paths as well as
-                remote paths, such as s3:// or hf:// with fsspec.
-            delimiter: Delimiter to use for the resulting file.
-            fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
-                when writing (e.g., s3://, gs://, hf://), fsspec-specific options
-                are supported.
+        Nested fields become dotted columns (such as `p.x` or `user.name`);
+        lists and dicts are written as JSON and bytes as base64.
 
-        Returns:
-            File: The stored file with refreshed metadata (version, etag, size).
+        Returns a `File` populated with storage metadata (`size`, `etag`,
+        `version`, `last_modified`). To round-trip nulls in a single-column CSV
+        with `read_csv()`, pass `parse_options={"ignore_empty_lines": False}`.
         """
-        import csv
+        from datachain.lib.csv_io import to_csv
 
-        target = File.at(path, session=self.session)
-
-        headers, _ = self._effective_signals_schema.get_headers_with_length()
-        column_names = [".".join(filter(None, header)) for header in headers]
-
-        with target.open("w", newline="", client_config=fs_kwargs) as f:
-            writer = csv.writer(f, delimiter=delimiter, **kwargs)
-            writer.writerow(column_names)
-            writer.writerows(self._leaf_values())
-
-        return target
+        return to_csv(
+            self,
+            path,
+            delimiter=delimiter,
+            fs_kwargs=fs_kwargs,
+            chunk_size=chunk_size,
+            mode=mode,
+            **kwargs,
+        )
 
     def to_json(
         self,
@@ -3473,9 +3451,11 @@ class DataChain:
                 writes in the JSON lines format.
 
         Returns:
-            File: The stored file with refreshed metadata (version, etag, size).
+            File: The stored file.
         """
-        target = File.at(path, session=self.session)
+        from datachain.client.publish import write_target
+
+        target = write_target(path, self.session)
         with target.open("wb", client_config=fs_kwargs) as f:
             self._write_json_stream(f, include_outer_list)
         return target
@@ -3513,7 +3493,7 @@ class DataChain:
                 are supported.
 
         Returns:
-            File: The stored file with refreshed metadata (version, etag, size).
+            File: The stored file.
         """
         return self.to_json(path, fs_kwargs, include_outer_list=False)
 

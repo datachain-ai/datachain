@@ -2,14 +2,16 @@
 
 import errno
 import os
+import posixpath
 import shutil
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from fsspec.implementations.local import LocalFileSystem
 
+from datachain.client import Client
 from datachain.client.azure import AzureClient
 from datachain.client.gcs import GCSClient
 from datachain.client.local import FileClient
@@ -17,7 +19,8 @@ from datachain.client.s3 import ClientS3
 from datachain.lib.file import File
 
 if TYPE_CHECKING:
-    from datachain.client import Client
+    from datachain.dataset import StorageURI
+    from datachain.query import Session
 
 
 def target_client(target: File, fs_kwargs: dict[str, Any] | None) -> "Client":
@@ -33,6 +36,67 @@ def target_client(target: File, fs_kwargs: dict[str, Any] | None) -> "Client":
         }
         target._set_stream(catalog)
     return catalog.get_client(target.source)
+
+
+def is_dir_target(uri: str) -> bool:
+    return uri.endswith("/") or (
+        uri.endswith(os.sep) and Client.get_implementation(uri) is FileClient
+    )
+
+
+def _split_target(uri: str) -> tuple["StorageURI", str]:
+    if not uri or "\x00" in uri:
+        raise ValueError(f"Invalid write target: {uri!r}")
+    client_cls = Client.get_implementation(uri)
+    if client_cls is FileClient:
+        scheme, sep, path = uri.partition("://")
+        if sep and scheme.lower() == "file":
+            if not path.startswith("/"):
+                raise ValueError(f"Invalid write target: {uri!r}")
+            uri = FileClient.PREFIX + path
+        stripped = uri.removeprefix("file://").rstrip("/" + os.sep)
+        _, rest = os.path.splitdrive(stripped)
+        raw_parts = (rest.replace("\\", "/") if os.name == "nt" else rest).split("/")
+        if os.path.basename(stripped) in ("", ".", "..") or (sep and ".." in raw_parts):
+            raise ValueError(f"Invalid write target: {uri!r}")
+        if not sep and ".." in raw_parts:
+            parent, base = os.path.split(os.path.expanduser(stripped))
+            uri = os.path.join(os.path.realpath(parent), base)
+        else:
+            uri = uri.rstrip("/" + os.sep)
+    client_cls.validate_source(uri)
+    name, key = client_cls.split_url(uri)
+    key = key.rstrip("/")
+    if (
+        not name
+        or not key
+        or key.startswith("/")
+        or any(part in (".", "..") for part in key.split("/"))
+    ):
+        raise ValueError(f"Invalid write target: {uri!r}")
+    return client_cls.storage_uri(name), key
+
+
+def target_ext(target: File | str) -> str:
+    """Return the lowercase suffix when it starts with an ASCII letter."""
+    key = target.path if isinstance(target, File) else _split_target(target)[1]
+    ext = posixpath.splitext(key)[1]
+    return ext.lower() if len(ext) > 1 and ext[1].isascii() and ext[1].isalpha() else ""
+
+
+def target_file(uri: str, *, dirs: bool = False) -> File:
+    if not dirs and is_dir_target(uri):
+        raise ValueError(f"Invalid write target: {uri!r}")
+    source, key = _split_target(uri)
+    return File(source=source, path=key)
+
+
+def write_target(
+    path: str | os.PathLike[str], session: "Session", *, dirs: bool = False
+) -> File:
+    target = target_file(os.fspath(path), dirs=dirs)
+    target._set_stream(session.catalog)
+    return target
 
 
 def check_create_target(target: File, client: "Client") -> None:
@@ -69,6 +133,26 @@ def _is_create_conflict(exc: BaseException) -> bool:
     )
 
 
+def written_file_info(
+    client: "Client", path: str, size: int, version_id: str | None = None
+) -> File:
+    try:
+        info = client.get_file_info(path, version_id=version_id)
+    except PermissionError:
+        return File(source=client.uri, path=path, size=size, version=version_id or "")
+    if version_id and not info.version:
+        return info.model_copy(update={"version": version_id})
+    return info
+
+
+def _abort_upload(stream: Any) -> None:
+    if discard := getattr(stream, "discard", None):
+        with suppress(Exception):
+            discard()
+    # Closing an fsspec upload would flush and commit its final block.
+    stream.closed = True
+
+
 def _link_or_copy(staged: str, path: str, uri: str) -> None:
     try:
         try:
@@ -101,15 +185,26 @@ def _copy_new(src_path: str, dst: str) -> None:
 
 
 @contextmanager
+def staged_stream(target: BinaryIO) -> Iterator[BinaryIO]:
+    with tempfile.TemporaryFile() as staged:
+        yield staged
+        staged.seek(0)
+        shutil.copyfileobj(staged, target)
+
+
+@contextmanager
 def staged_file(
     target: File,
     fs_kwargs: dict[str, Any] | None,
     *,
     mode: str = "overwrite",
+    committed: list[File],
 ) -> Iterator[str]:
     """Yield a local path to write the file to. Once written in full, it replaces
     a local target in one step, or is uploaded, which object stores show only
     once complete."""
+    if mode not in ("overwrite", "create"):
+        raise ValueError(f"Unsupported write mode: {mode!r}")
     client = target_client(target, fs_kwargs)
     if mode == "create":
         check_create_target(target, client)
@@ -118,7 +213,14 @@ def staged_file(
     if local:
         path = os.path.realpath(path) if mode == "overwrite" else os.path.abspath(path)
         staging = os.path.dirname(path)
-        os.makedirs(staging, exist_ok=True)
+        try:
+            os.makedirs(staging, exist_ok=True)
+        except FileExistsError as exc:
+            if os.path.isfile(staging):
+                raise FileExistsError(
+                    errno.EEXIST, "Target exists and is a file", staging
+                ) from exc
+            raise
     else:
         staging = client.cache.tmp_dir
     with tempfile.TemporaryDirectory(
@@ -133,6 +235,10 @@ def staged_file(
                 os.replace(staged, path)
             else:
                 _link_or_copy(staged, path, uri)
+            st = os.stat(path)
+            info = client.info_to_file(
+                {"size": st.st_size, "mtime": st.st_mtime}, target.path
+            )
         else:
             with open(staged, "rb") as src:
                 dst = None
@@ -140,19 +246,22 @@ def staged_file(
                     dst = fs.open(path, "xb" if mode == "create" else "wb")
                     bs = getattr(dst, "blocksize", None)
                     step = bs if isinstance(bs, int) and bs > 0 else 8 << 20
-                    while chunk := src.read(step):
-                        dst.write(chunk)
+                    shutil.copyfileobj(src, dst, step)
                     dst.close()
                 except BaseException as exc:
                     if dst is not None:
-                        dst.closed = True
-                    if abort := getattr(dst, "_abort_mpu", None):
-                        with suppress(Exception):
-                            abort()
+                        _abort_upload(dst)
                     if mode == "create" and _is_create_conflict(exc):
                         raise FileExistsError(
                             errno.EEXIST, "File already exists", uri
                         ) from exc
                     raise
+            ver = ClientS3.clean_s3_version(target._extract_write_version(dst))
             with suppress(Exception):
                 fs.invalidate_cache(path)
+            info_ver = ver if ver and client._is_version_aware() else None
+            info = written_file_info(
+                client, target.path, os.path.getsize(staged), info_ver
+            )
+        info._set_stream(target._catalog)  # type: ignore[arg-type]
+        committed.append(info)

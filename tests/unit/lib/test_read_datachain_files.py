@@ -110,18 +110,18 @@ def _rich_chain(session):
     )
 
 
-FORMATS = ["parquet", "struct_parquet", "lance"]
+FORMATS = ["parquet", "struct.parquet", "lance"]
 
 
 def _write(chain, path, fmt):
     kw = {"table": False, "mode": "overwrite"} if fmt == "lance" else {}
-    getattr(chain, f"to_{fmt.removeprefix('struct_')}")(path, **kw)
-    if fmt == "struct_parquet":
+    getattr(chain, f"to_{fmt.removeprefix('struct.')}")(path, **kw)
+    if fmt == "struct.parquet":
         nest_parquet(path)
 
 
 def _read(path, fmt, session, **kwargs):
-    read = getattr(dc, f"read_{fmt.removeprefix('struct_')}")
+    read = getattr(dc, f"read_{fmt.removeprefix('struct.')}")
     return read(str(path), session=session, **kwargs)
 
 
@@ -250,7 +250,7 @@ def test_datachain_file_none_in_non_optional_field_fails_both_ways(
     chunks = [[[1, 2], [5, None], ["x", "y"]]]
     if fmt != "lance":
         write_parquet(File.at(path, session=test_session), schema, chunks)
-        if fmt == "struct_parquet":
+        if fmt == "struct.parquet":
             nest_parquet(path)
     else:
         arrow_write.write_lance(

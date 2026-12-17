@@ -2323,13 +2323,13 @@ def test_read_csv(tmp_dir, test_session):
 
 
 def test_to_read_csv(tmp_dir, test_session):
-    df = pd.DataFrame(DF_DATA)
+    df = pd.DataFrame({**DF_DATA, "score": [0.0, 1.0, 2.0, 3.0, 4.0]})
     dc_to = dc.read_pandas(df, session=test_session)
     path = tmp_dir / "test.csv"
     dc_to.to_csv(path)
     dc_from = dc.read_csv(path.as_uri(), session=test_session)
-    df1 = dc_from.select("first_name", "age", "city").to_pandas()
-    assert df_equal(df1, df)
+    df1 = dc_from.select("first_name", "age", "city", "score").to_pandas()
+    assert df_equal(df1, df) and dc_from.schema["score"] == float | None
 
 
 def test_read_csv_in_memory(tmp_dir):
