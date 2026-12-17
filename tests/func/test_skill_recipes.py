@@ -325,7 +325,7 @@ def test_skill_lerobot_recipe_scores_episodes_and_its_episode_table_keeps_skippe
 
     assert dc.read_lerobot(recipe["root"], update=True, missing="skip").count() == 2
     with pytest.raises(FileNotFoundError):
-        dc.read_lerobot(recipe["root"], update=True)
+        dc.read_lerobot(recipe["root"], update=True).count()
     assert dc.read_lerobot(recipe["root"], update=True, missing="keep").count() == 3
     assert episodes.order_by("episode_index").to_list(
         "episode_index", "stats_action_mean"

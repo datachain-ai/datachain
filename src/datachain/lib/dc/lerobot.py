@@ -1,11 +1,9 @@
 import glob
 import hashlib
 import json
-import logging
-import math
 import os
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import reduce
 from types import UnionType
@@ -16,20 +14,17 @@ from pydantic import AliasChoices
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.file import File, VideoFragment
-from datachain.lib.lerobot import (
-    LeRobotFrames,
-    LeRobotSource,
-    _as_int,
-    _load_tasks,
-)
+from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.utils import assert_unique_export_columns
 from datachain.query import Session
+from datachain.query.schema import DEFAULT_DELIMITER
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from .datachain import DataChain
+    from datachain.lib.lerobot import CampaignSpec
 
-logger = logging.getLogger("datachain")
+    from .datachain import DataChain
 
 # data_path and video_path come from the dataset, so format() gets only these
 # fields, padded to 99 digits at most.
@@ -41,52 +36,6 @@ _BRACE_RANGE = re.compile(r"(?:[0-9]+\.\.[0-9]+|[A-Za-z]\.\.[A-Za-z])")
 _ALLOWED_STORAGE_KWARGS = frozenset(
     {"anon", "client_config", "in_memory", "update", "versions"}
 )
-
-
-def _as_nonneg_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, (int, float)):
-        f = float(val)
-        return f if math.isfinite(f) and f >= 0 else None
-    return None
-
-
-def _coords(row: dict[str, Any], prefix: str) -> tuple[int, int] | None:
-    c = _as_int(row.get(prefix + "chunk_index"))
-    i = _as_int(row.get(prefix + "file_index"))
-    return None if c is None or i is None or c < 0 or i < 0 else (c, i)
-
-
-def _format_path(
-    info: dict[str, Any], key: str, coords: tuple[int, int], video_key: str = ""
-) -> str | None:
-    if not (tmpl := info.get(key)):
-        return None
-    c, i = coords
-    return tmpl.format(video_key=video_key, chunk_index=c, file_index=i)
-
-
-def _parse_task(row: dict[str, Any], tasks: dict[int, str]) -> str | None:
-    task = row.get("tasks")
-    if isinstance(task, list):
-        task = next((t for t in task if t is not None), None)
-    if task is None:
-        task = row.get("task")
-    if task is None:
-        task = row.get("task_index")
-    if (idx := _as_int(task)) is not None:
-        return tasks.get(idx)
-    return task if isinstance(task, str) else None
-
-
-def _open(file: File):
-    """Open a listed file uncached, failing if it changed since listing.
-
-    Each read fetches only the bytes asked for: the Parquet columns, not the stats.
-    """
-    client = file._catalog.get_client(file.source)  # type: ignore[union-attr]
-    return client.open_object(file, use_cache=False, block_size=0)
 
 
 def _normalize_root_uri(p: str | os.PathLike[str]) -> str:
@@ -128,85 +77,6 @@ def _videos_model(keys: list[str]):
         f"LeRobotVideos_{digest}",
         dict.fromkeys(keys, cast("Any", VideoFragment | None)),
     )
-
-
-def _normalize_arrow_type(arrow_type: "pa.DataType") -> "pa.DataType":
-    import pyarrow as pa
-
-    result = arrow_type
-    if pa.types.is_date(arrow_type):
-        result = pa.timestamp("us", tz="UTC")
-    elif pa.types.is_timestamp(arrow_type):
-        result = pa.timestamp(arrow_type.unit, tz="UTC")
-    elif pa.types.is_struct(arrow_type):
-        result = pa.struct(
-            [
-                pa.field(f.name, _normalize_arrow_type(f.type), nullable=True)
-                for f in arrow_type
-            ]
-        )
-    elif (
-        pa.types.is_list(arrow_type)
-        or pa.types.is_large_list(arrow_type)
-        or pa.types.is_fixed_size_list(arrow_type)
-    ):
-        elem = pa.field(
-            arrow_type.value_field.name,
-            _normalize_arrow_type(arrow_type.value_type),
-            nullable=True,
-        )
-        if pa.types.is_large_list(arrow_type):
-            result = pa.large_list(elem)
-        elif pa.types.is_fixed_size_list(arrow_type):
-            result = pa.list_(elem, arrow_type.list_size)
-        else:
-            result = pa.list_(elem)
-    elif pa.types.is_map(arrow_type):
-        result = pa.map_(
-            _normalize_arrow_type(arrow_type.key_type),
-            pa.field(
-                arrow_type.item_field.name,
-                _normalize_arrow_type(arrow_type.item_type),
-                nullable=True,
-            ),
-        )
-    return result
-
-
-def _unify_schemas(schemas: list["pa.Schema"]) -> "pa.Schema":
-    import pyarrow as pa
-
-    nullable = [
-        pa.schema(
-            [pa.field(f.name, _normalize_arrow_type(f.type), nullable=True) for f in s]
-        )
-        for s in schemas
-    ]
-    try:
-        return pa.unify_schemas(nullable, promote_options="permissive")
-    except pa.ArrowException as exc:
-        raise ValueError(f"Incompatible episode metadata schemas: {exc}") from exc
-
-
-def _align_table(table: "pa.Table", target: "pa.Schema") -> "pa.Table":
-    import pyarrow as pa
-
-    cols = []
-    for field in target:
-        if field.name not in table.column_names:
-            cols.append(pa.nulls(len(table), type=field.type))
-        else:
-            col = table.column(field.name)
-            if col.type != field.type:
-                try:
-                    col = col.cast(field.type)
-                except pa.ArrowException as exc:
-                    raise ValueError(
-                        f"Cannot cast episode metadata column {field.name!r} "
-                        f"from {col.type} to {field.type}: {exc}"
-                    ) from exc
-            cols.append(col)
-    return pa.table(cols, schema=target)
 
 
 def _annotation_signature(ann: Any) -> Any:
@@ -279,48 +149,14 @@ def _make_models_optional(ann: Any, *, wrap_top: bool = False) -> Any:
     return ann
 
 
-def _build_model_validator(ann: Any):
-    from datachain.lib.model_store import ModelStore
-
-    origin = get_origin(ann)
-    if origin in (Union, UnionType):
-        non_none = [a for a in get_args(ann) if a is not type(None)]
-        if len(non_none) == 1:
-            return _build_model_validator(non_none[0])
-        return None
-    if ModelStore.is_pydantic(ann):
-        return ann.model_validate
-    if origin is list:
-        args = get_args(ann)
-        if args and (inner := _build_model_validator(args[0])) is not None:
-            return lambda vals, _fn=inner: [
-                None if item is None else _fn(item) for item in vals
-            ]
-    return None
-
-
-def _model_validators(names: Sequence[str], annotations: Iterable[Any]):
-    return {
-        n: fn
-        for n, ann in zip(names, annotations, strict=True)
-        if (fn := _build_model_validator(ann)) is not None
-    }
-
-
 @dataclass
-class _Campaign:
-    source: LeRobotSource
-    info: dict[str, Any]
-    prefix: str
-    tasks: dict[int, str]
-    table: "pa.Table"
+class _LoadedCampaign:
+    listing: "DataChain"
+    shards: list[File]
+    spec: "CampaignSpec"
     meta_schema: "pa.Schema"
-    files: dict[str, File]
-    offsets: dict[tuple[int, int], int]
-
-    @property
-    def video_keys(self) -> list[str]:
-        return [k for k, f in self.info["features"].items() if f["dtype"] == "video"]
+    shard_meta: dict[tuple[Any, ...], bytes]
+    row_offsets: dict[tuple[str, str], int]
 
 
 def _resolve_markers(uri: str, listing: "DataChain"):
@@ -376,80 +212,59 @@ def _validate_info(uri: str, info: dict[str, Any]) -> str:
     return str(version)
 
 
-def _load_campaign(uri: str, listing: "DataChain") -> _Campaign:
+def _load_campaign(uri: str, listing: "DataChain") -> _LoadedCampaign:
     import pyarrow as pa
-    import pyarrow.parquet as pq
+
+    from datachain.lib.lerobot import (
+        CampaignSpec,
+        LeRobotSource,
+        _load_tasks,
+        open_uncached,
+        read_shard_schemas,
+    )
 
     from .datachain import C
 
     uri, marker, tasks_file, stats_file = _resolve_markers(uri, listing)
     prefix = marker.path.removesuffix("meta/info.json")
-    with _open(marker) as stream:
+    with open_uncached(marker) as stream:
         info = json.load(stream)
     version = _validate_info(uri, info)
     tasks: dict[int, str] = {}
     if tasks_file is not None:
-        with _open(tasks_file) as stream:
+        with open_uncached(tasks_file) as stream:
             tasks = _load_tasks(stream.read())
 
-    shard_filter = C("file.path").glob(glob.escape(prefix) + "meta/episodes/*.parquet")
-    shards = cast(
+    video_keys = tuple(k for k, f in info["features"].items() if f["dtype"] == "video")
+    p = C("file.path")
+    globs = [p.glob(glob.escape(prefix) + "meta/episodes/*.parquet")]
+    if data_path := info.get("data_path"):
+        dpfx = prefix + data_path.split("{", 1)[0]
+        globs.append(p.glob(glob.escape(dpfx) + "*"))
+    if video_keys and (video_path := info.get("video_path")):
+        vpfx = prefix + video_path.split("{", 1)[0]
+        globs.append(p.glob(glob.escape(vpfx) + "*"))
+    discovered = cast(
         "list[File]",
-        listing.filter(shard_filter).order_by("file.path").to_values("file"),
+        listing.filter(reduce(lambda a, b: a | b, globs)).to_values("file"),
+    )
+    shard_prefix = prefix + "meta/episodes/"
+    shards = sorted(
+        (
+            f
+            for f in discovered
+            if f.path.startswith(shard_prefix) and f.path.endswith(".parquet")
+        ),
+        key=lambda f: f.path,
     )
     if not shards:
         raise ValueError(f"No meta/episodes/ parquet files under '{uri}'")
 
-    tables = []
-    for shard in shards:
-        with _open(shard) as stream:
-            pf = pq.ParquetFile(stream)
-            cols = [c for c in pf.schema_arrow.names if not c.startswith("stats/")]
-            tables.append(pf.read(columns=cols))
-    shard_schema = _unify_schemas([t.schema.remove_metadata() for t in tables])
-    table = pa.concat_tables([_align_table(t, shard_schema) for t in tables])
-
-    meta_cols = [c for c in table.column_names if not c.startswith("videos/")]
-    meta_schema = table.select(meta_cols).schema.remove_metadata()
-
-    video_keys = [k for k, f in info["features"].items() if f["dtype"] == "video"]
-    coord_cols = [
-        c
-        for c in table.column_names
-        if c
-        in (
-            "dataset_from_index",
-            "dataset_to_index",
-            "data/chunk_index",
-            "data/file_index",
-        )
-        or (c.startswith("videos/") and c.endswith(("/chunk_index", "/file_index")))
-    ]
-    offsets: dict[tuple[int, int], int] = {}
-    referenced: set[str] = set()
-    for row in table.select(coord_cols).to_pylist():
-        if dc := _coords(row, "data/"):
-            if (p := _format_path(info, "data_path", dc)) is not None:
-                referenced.add(prefix + p)
-            from_idx = _as_int(row.get("dataset_from_index"))
-            to_idx = _as_int(row.get("dataset_to_index"))
-            if from_idx is not None and to_idx is not None and 0 <= from_idx <= to_idx:
-                offsets[dc] = min(from_idx, offsets.get(dc, from_idx))
-        for k in video_keys:
-            if (vc := _coords(row, f"videos/{k}/")) and (
-                p := _format_path(info, "video_path", vc, k)
-            ) is not None:
-                referenced.add(prefix + p)
-
-    files: dict[str, File] = {}
-    ordered = sorted(referenced)
-    for i in range(0, len(ordered), 500):
-        batch = ordered[i : i + 500]
-        matched = cast(
-            "list[File]", listing.filter(C("file.path").in_(batch)).to_values("file")
-        )
-        for f in matched:
-            files[f.path] = f
+    unified, shard_meta, row_offsets = read_shard_schemas(shards)
+    meta_schema = pa.schema(
+        [f for f in unified if not f.name.startswith("videos/")]
+    ).remove_metadata()
+    files = {f.path: f for f in discovered}
 
     source = LeRobotSource(
         uri=uri,
@@ -461,210 +276,63 @@ def _load_campaign(uri: str, listing: "DataChain") -> _Campaign:
         tasks_file=tasks_file,
         stats_file=stats_file,
     )
-    return _Campaign(
+    spec = CampaignSpec(
         source=source,
-        info=info,
         prefix=prefix,
+        data_path=info.get("data_path"),
+        video_path=info.get("video_path"),
         tasks=tasks,
-        table=table,
-        meta_schema=meta_schema,
+        video_keys=video_keys,
         files=files,
-        offsets=offsets,
+    )
+    return _LoadedCampaign(
+        listing=listing,
+        shards=shards,
+        spec=spec,
+        meta_schema=meta_schema,
+        shard_meta=shard_meta,
+        row_offsets=row_offsets,
     )
 
 
-def _resolve_episode_frames(
-    campaign: _Campaign,
-    raw: dict[str, Any],
-    ep_idx: int | None,
-    record_missing,
-) -> LeRobotFrames | None:
-    if ep_idx is None:
-        record_missing("missing_data: missing episode_index", exc_cls=ValueError)
-        return None
-    if not campaign.info.get("data_path"):
-        record_missing(
-            "missing_data: missing data_path in meta/info.json", exc_cls=ValueError
-        )
-        return None
-    if (dc := _coords(raw, "data/")) is None:
-        record_missing("missing_data: missing shard coordinates", exc_cls=ValueError)
-        return None
-    dpath = _format_path(campaign.info, "data_path", dc)
-    data = campaign.files.get(campaign.prefix + dpath) if dpath else None
-    if data is None:
-        record_missing(f"missing_data: {dpath}")
-        return None
-    from_idx = _as_int(raw.get("dataset_from_index"))
-    to_idx = _as_int(raw.get("dataset_to_index"))
-    raw_len = raw.get("length")
-    ep_len = _as_int(raw_len)
-    if (
-        from_idx is None
-        or to_idx is None
-        or from_idx < 0
-        or to_idx <= from_idx
-        or dc not in campaign.offsets
-    ):
-        err = (
-            "missing_data: invalid frame range "
-            f"[{raw.get('dataset_from_index')}, "
-            f"{raw.get('dataset_to_index')}) for {dpath}"
-        )
-    elif raw_len is not None and (ep_len is None or to_idx - from_idx != ep_len):
-        err = (
-            "missing_data: frame range "
-            f"[{from_idx}, {to_idx}) does not match length={raw_len!r} for {dpath}"
-        )
-    else:
-        off = campaign.offsets[dc]
-        return LeRobotFrames(
-            file=data,
-            start=from_idx - off,
-            end=to_idx - off,
-            dataset_from_index=from_idx,
-            episode_index=ep_idx,
-        )
-    record_missing(err, exc_cls=ValueError)
-    return None
+def _select_shards(listing: "DataChain", shards: list[File]) -> "DataChain":
+    from .datachain import C
 
-
-def _resolve_episode_videos(
-    campaign: _Campaign,
-    raw: dict[str, Any],
-    keys: Sequence[str],
-    record_missing,
-) -> dict[str, VideoFragment | None]:
-    cameras: dict[str, VideoFragment | None] = {}
-    for k in keys:
-        pfx = f"videos/{k}/"
-        if not campaign.info.get("video_path"):
-            record_missing(
-                f"missing_video ({k}): missing video_path in meta/info.json",
-                exc_cls=ValueError,
-            )
-            continue
-        if (vc := _coords(raw, pfx)) is None:
-            record_missing(
-                f"missing_video ({k}): missing shard coordinates", exc_cls=ValueError
-            )
-            continue
-        vpath = _format_path(campaign.info, "video_path", vc, k)
-        vid = campaign.files.get(campaign.prefix + vpath) if vpath else None
-        if vid is None:
-            record_missing(f"missing_video ({k}): {vpath}")
-            continue
-        s = _as_nonneg_float(raw.get(pfx + "from_timestamp"))
-        e = _as_nonneg_float(raw.get(pfx + "to_timestamp"))
-        if s is None or e is None or e < s:
-            record_missing(
-                f"missing_video ({k}): invalid timestamp range "
-                f"[{raw.get(pfx + 'from_timestamp')}, "
-                f"{raw.get(pfx + 'to_timestamp')}) for {vpath}",
-                exc_cls=ValueError,
-            )
-            continue
-        cameras[k] = VideoFragment(video=vid.as_video_file(), start=s, end=e)
-    return cameras
-
-
-def _campaign_records(
-    campaign: _Campaign,
-    meta_schema: "pa.Schema",
-    col_map: list[tuple[str, str]],
-    validators: dict[str, Any],
-    videos_model: Any,
-    missing: Literal["raise", "keep", "skip"],
-) -> list[dict[str, Any]]:
-    ctrl_cols = [
-        c
-        for c in campaign.table.column_names
-        if c
-        in (
-            "episode_index",
-            "length",
-            "tasks",
-            "task",
-            "task_index",
-            "data/chunk_index",
-            "data/file_index",
-            "dataset_from_index",
-            "dataset_to_index",
-        )
-        or c.startswith("videos/")
+    paths = [f.path for f in shards]
+    preds: list[Any] = [
+        C("file.path").in_(paths[i : i + 500]) for i in range(0, len(paths), 500)
     ]
-    raw_rows = (
-        campaign.table.select(ctrl_cols).to_pylist(maps_as_pydicts="strict")
-        if ctrl_cols
-        else [{} for _ in range(campaign.table.num_rows)]
-    )
-    meta_rows = (
-        _align_table(campaign.table, meta_schema).to_pylist(maps_as_pydicts="strict")
-        if len(meta_schema)
-        else [{} for _ in range(campaign.table.num_rows)]
-    )
-    keys = campaign.video_keys
-    records: list[dict[str, Any]] = []
-    seen_episodes: set[int] = set()
-    skipped = 0
+    return listing.filter(reduce(lambda a, b: a | b, preds))
 
-    for idx, (raw, meta) in enumerate(zip(raw_rows, meta_rows, strict=True)):
-        issues: list[str] = []
-        ep_idx = _as_int(raw.get("episode_index"))
-        if ep_idx is not None:
-            if ep_idx in seen_episodes:
-                raise ValueError(
-                    f"Duplicate episode_index {ep_idx} in {campaign.source.uri}"
-                )
-            seen_episodes.add(ep_idx)
 
-        def record_missing(
-            issue: str,
-            *,
-            exc_cls: type[Exception] = FileNotFoundError,
-            _ep=ep_idx,
-            _issues=issues,
-        ) -> None:
-            if missing == "raise":
-                ep_label = _ep if _ep is not None else "?"
-                raise exc_cls(f"Episode {ep_label} in {campaign.source.uri}: {issue}")
-            _issues.append(issue)
-
-        frames = _resolve_episode_frames(campaign, raw, ep_idx, record_missing)
-        cameras = _resolve_episode_videos(campaign, raw, keys, record_missing)
-        if issues and missing == "skip":
-            skipped += 1
-            continue
-
-        uid = (
-            f"{campaign.source.uri}:{ep_idx}"
-            if ep_idx is not None
-            else f"{campaign.source.uri}:row:{idx}"
+def _validate_read_args(
+    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+    missing: Literal["raise", "keep", "skip"],
+    kwargs: dict[str, Any],
+) -> list[str]:
+    if missing not in ("keep", "skip", "raise"):
+        raise ValueError(f"Invalid missing policy: {missing!r}")
+    delta = kwargs.pop("delta", False)
+    if delta is not False or any(k.startswith("delta_") for k in kwargs):
+        raise ValueError(
+            "delta is not supported by read_lerobot(); save the chain and use "
+            "read_dataset(..., delta=True, delta_on='uid') for incremental processing"
         )
-        record: dict[str, Any] = {
-            "uid": uid,
-            "source": campaign.source,
-            "task": _parse_task(raw, campaign.tasks),
-            "frames": frames,
-            "issues": issues,
-        }
-        if videos_model is not None:
-            record["videos"] = videos_model(**cameras)
-        for col, orig in col_map:
-            val = meta[orig]
-            if val is not None and (validate := validators.get(orig)) is not None:
-                val = validate(val)
-            record[col] = val
-        records.append(record)
+    if bad_kw := sorted(k for k in kwargs if k not in _ALLOWED_STORAGE_KWARGS):
+        raise ValueError(f"Unsupported keyword arguments: {', '.join(bad_kw)}")
+    if kwargs.get("versions") == "all":
+        raise ValueError("versions='all' is not supported by read_lerobot()")
 
-    if skipped:
-        logger.warning(
-            "Skipped %d of %d episodes with missing files in '%s'",
-            skipped,
-            len(raw_rows),
-            campaign.source.uri,
-        )
-    return records
+    paths = [path] if isinstance(path, (str, os.PathLike)) else path
+    roots = sorted({_normalize_root_uri(p) for p in paths})
+    if not roots:
+        raise ValueError("At least one LeRobot campaign root is required")
+    for root in roots:
+        if glob.has_magic(root) or _has_brace_pattern(root):
+            raise ValueError(
+                f"Glob and brace patterns are not supported in read_lerobot(): {root!r}"
+            )
+    return roots
 
 
 def read_lerobot(
@@ -685,9 +353,11 @@ def read_lerobot(
     missing-asset diagnostics in `issues`, and episode metadata from
     `meta/episodes/` (excluding `stats/*` and `videos/*`).
 
-    Only `meta/` files (`meta/info.json`, `meta/tasks.parquet`, and
-    `meta/episodes/*.parquet`) are read upfront; video and per-frame data parquet
-    files are opened lazily when accessed.
+    Only `meta/info.json`, `meta/tasks.parquet`, and `meta/episodes/*.parquet`
+    footers are read at call time; episode shards read lazily on execution so
+    metadata filters and column selection push down into Parquet, and video and
+    per-frame data parquet files are opened lazily when accessed. Row-level
+    errors and missing-asset warnings surface on execution.
 
     Parameters:
         path: Dataset path(s), e.g. `"s3://bucket/campaign_a/"` or
@@ -716,64 +386,56 @@ def read_lerobot(
         ```
     """
     from datachain.lib.arrow import schema_to_output
+    from datachain.lib.lerobot import (
+        LeRobotFrames,
+        LeRobotGenerator,
+        LeRobotSource,
+        _unify_schemas,
+    )
     from datachain.lib.utils import unique_name
 
-    from .records import read_records
     from .storage import read_storage
 
-    if missing not in ("keep", "skip", "raise"):
-        raise ValueError(f"Invalid missing policy: {missing!r}")
-    delta = kwargs.pop("delta", False)
-    if delta is not False or any(k.startswith("delta_") for k in kwargs):
-        raise ValueError(
-            "delta is not supported by read_lerobot(); save the chain and use "
-            "read_dataset(..., delta=True, delta_on='uid') for incremental processing"
+    roots = _validate_read_args(path, missing, kwargs)
+
+    listings = [
+        (
+            root,
+            read_storage(
+                root if root.endswith("/") else root + "/",
+                session=session,
+                settings=settings,
+                **kwargs,
+            ),
         )
-    if bad_kw := sorted(k for k in kwargs if k not in _ALLOWED_STORAGE_KWARGS):
-        raise ValueError(f"Unsupported keyword arguments: {', '.join(bad_kw)}")
-    if kwargs.get("versions") == "all":
-        raise ValueError("versions='all' is not supported by read_lerobot()")
+        for root in roots
+    ]
+    if len(listings) > 1:
+        reduce(
+            lambda a, b: a.union(b), (listing for _, listing in listings)
+        )._query.resolve_all_listings()
+        for _, listing in listings:
+            listing._query.update = False
 
-    paths = [path] if isinstance(path, (str, os.PathLike)) else path
-    roots = sorted({_normalize_root_uri(p) for p in paths})
-    if not roots:
-        raise ValueError("At least one LeRobot campaign root is required")
-    for root in roots:
-        if glob.has_magic(root) or _has_brace_pattern(root):
-            raise ValueError(
-                f"Glob and brace patterns are not supported in read_lerobot(): {root!r}"
-            )
-
-    campaigns: dict[str, _Campaign] = {}
+    loaded_campaigns: dict[str, _LoadedCampaign] = {}
     configs: dict[str, Any] = {}
-    result_session: Session | None = None
-    for root in roots:
-        listing = read_storage(
-            root if root.endswith("/") else root + "/",
-            session=session,
-            settings=settings,
-            **kwargs,
-        )
-        campaign = _load_campaign(root, listing)
-        if campaign.source.uri in campaigns:
+    for root, listing in listings:
+        listing._query.resolve_all_listings()
+        loaded = _load_campaign(root, listing)
+        if loaded.spec.source.uri in loaded_campaigns:
             continue
-        campaigns[campaign.source.uri] = campaign
+        loaded_campaigns[loaded.spec.source.uri] = loaded
         configs.update(listing.session.catalog.source_client_configs)
-        if result_session is None:
-            result_session = listing.session
 
-    assert result_session is not None
-    result_session.catalog.source_client_configs.update(configs)
-
-    meta_schema = _unify_schemas([c.meta_schema for c in campaigns.values()])
+    meta_schema = _unify_schemas([c.meta_schema for c in loaded_campaigns.values()])
     meta_out, meta_names = schema_to_output(meta_schema)
-    keys = sorted({k for c in campaigns.values() for k in c.video_keys})
+    keys = sorted({k for c in loaded_campaigns.values() for k in c.spec.video_keys})
     videos_model = _videos_model(keys)
     if videos_model is not None:
         aliases = videos_model._model_fields_by_aliases()
-        for campaign in campaigns.values():
-            mapping = {k: aliases[k][0] for k in campaign.video_keys}
-            campaign.source = campaign.source.model_copy(
+        for loaded in loaded_campaigns.values():
+            mapping = {k: aliases[k][0] for k in loaded.spec.video_keys}
+            loaded.spec.source = loaded.spec.source.model_copy(
                 update={"video_fields_json": json.dumps(mapping, sort_keys=True)}
             )
 
@@ -787,8 +449,7 @@ def read_lerobot(
         output["videos"] = videos_model
     output["issues"] = list[str]
     reserved = set(output) | {"sys"}
-    col_map: list[tuple[str, str]] = []
-    normalized_anns: list[Any] = []
+    meta_cols: dict[str, str] = {}
     for norm_name, orig_name in zip(meta_out, meta_names, strict=True):
         col = (
             unique_name(norm_name, reserved | meta_out.keys())
@@ -796,22 +457,46 @@ def read_lerobot(
             else norm_name
         )
         reserved.add(col)
-        ann = _make_models_optional(meta_out[norm_name], wrap_top=True)
-        output[col] = ann
-        col_map.append((col, orig_name))
-        normalized_anns.append(ann)
+        output[col] = _make_models_optional(meta_out[norm_name], wrap_top=True)
+        meta_cols[col] = orig_name
 
-    validators = _model_validators(meta_names, normalized_anns)
-    records = [
-        rec
-        for campaign in campaigns.values()
-        for rec in _campaign_records(
-            campaign, meta_schema, col_map, validators, videos_model, missing
-        )
+    sig = SignalSchema(output)
+    assert_unique_export_columns(
+        [c.split(DEFAULT_DELIMITER) for c in sig.db_signals()], DEFAULT_DELIMITER
+    )
+
+    campaigns = {uri: c.spec for uri, c in loaded_campaigns.items()}
+    shard_campaigns: dict[tuple[str, str], str] = {}
+    shard_meta: dict[tuple[Any, ...], bytes] = {}
+    shard_row_offsets: dict[tuple[str, str], int] = {}
+    for uri, loaded in loaded_campaigns.items():
+        for shard in loaded.shards:
+            shard_campaigns[(shard.source, shard.path)] = uri
+        shard_meta.update(loaded.shard_meta)
+        shard_row_offsets.update(loaded.row_offsets)
+
+    gen = LeRobotGenerator(
+        meta_schema,
+        meta_cols,
+        tuple(keys),
+        campaigns,
+        shard_campaigns,
+        shard_meta,
+        shard_row_offsets,
+        missing=missing,
+    )
+    shard_chains = [
+        _select_shards(c.listing, c.shards) for c in loaded_campaigns.values()
     ]
-    return read_records(
-        records,
-        output,
-        session=result_session,
-        settings=settings,
+    shards_chain = (
+        shard_chains[0]
+        if len(shard_chains) == 1
+        else reduce(lambda a, b: a.union(b), shard_chains)
+    )
+    shards_chain.session.catalog.source_client_configs.update(configs)
+    return (
+        shards_chain.order_by("file.source", "file.path")
+        .settings(prefetch=0)
+        .gen(gen, params="file", output=output)
+        ._evolve(settings=shards_chain._settings)
     )

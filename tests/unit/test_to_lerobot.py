@@ -154,8 +154,10 @@ def test_to_pytorch_lerobot_missing_frames_and_empty_frames(
     (uid, task, frames, source) = camp_empty.filter(dc.C("episode_index") == 0).to_list(
         "uid", "task", "frames", "source"
     )[0]
-    empty_frames = frames.model_copy(update={"end": frames.start})
-    neg_frames = frames.model_copy(update={"start": -1})
+    empty_frames = frames.model_copy(
+        update={"dataset_to_index": frames.dataset_from_index}
+    )
+    neg_frames = frames.model_copy(update={"start": -1, "end": 1})
     synth = dc.read_values(
         uid=[f"{uid}:empty", f"{uid}:neg", f"{uid}:ok"],
         episode_index=[0, 1, 2],

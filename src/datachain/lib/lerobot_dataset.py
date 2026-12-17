@@ -292,6 +292,34 @@ def _row_cameras(
     return _extract_cameras(videos, fields, uid, missing)
 
 
+def _check_episode_frames(
+    frames: "LeRobotFrames | None", uid: str, missing: Literal["raise", "skip"]
+) -> str | None:
+    """Return skip reason if frames are invalid, or raise under missing='raise'."""
+    if frames is not None:
+        try:
+            if frames.length > 0:
+                return None
+        except ValueError:
+            pass
+    if missing == "raise":
+        if frames is None:
+            reason = "Missing frames"
+        elif frames.start is not None or frames.end is not None:
+            reason = f"Empty or invalid frames [{frames.start}, {frames.end})"
+        else:
+            reason = (
+                "Empty or invalid frames "
+                f"[{frames.dataset_from_index}, {frames.dataset_to_index})"
+            )
+        raise ValueError(
+            f"{reason} for episode {uid}; "
+            "filter dc.func.array.length('issues') == 0 "
+            "or pass missing='skip'"
+        )
+    return "missing_frames" if frames is None else "empty_frames"
+
+
 def _read_episodes(
     chain: "DataChain",
     missing: Literal["raise", "skip"] = "raise",
@@ -334,20 +362,10 @@ def _read_episodes(
                     row,
                 )
                 videos = None
-            if frames is None or frames.start < 0 or frames.end <= frames.start:
-                if missing == "raise":
-                    reason = (
-                        "Missing frames"
-                        if frames is None
-                        else f"Empty or invalid frames [{frames.start}, {frames.end})"
-                    )
-                    raise ValueError(
-                        f"{reason} for episode {uid}; "
-                        "filter dc.func.array.length('issues') == 0 "
-                        "or pass missing='skip'"
-                    )
-                skipped["missing_frames" if frames is None else "empty_frames"] += 1
+            if (frame_err := _check_episode_frames(frames, uid, missing)) is not None:
+                skipped[frame_err] += 1
                 continue
+            assert frames is not None
 
             cached = features_cache.get(source.features_json)
             if cached is None:
@@ -515,9 +533,7 @@ class LeRobotDataset(Dataset):
             uri: {i: self.task_indices[t] for i, t in ts.items()}
             for uri, ts in local.items()
         }
-        self.ends = list(
-            accumulate(ep.frames.end - ep.frames.start for ep in self.episodes)
-        )
+        self.ends = list(accumulate(ep.frames.length for ep in self.episodes))
 
         file_sources = {ep.frames.file.source for ep in self.episodes}
         file_sources.update(

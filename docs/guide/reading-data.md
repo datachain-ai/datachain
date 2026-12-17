@@ -295,7 +295,7 @@ windows = (
 
 ## LeRobot Datasets
 
-`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v3 datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only `meta/` files are read upfront; videos and frame data are loaded lazily on access. Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
+`dc.read_lerobot()` reads [LeRobot](https://github.com/huggingface/lerobot) v3 datasets as one row per episode: episode metadata (`episode_index`, `length`, `task`, ...), campaign metadata (`source`: [`LeRobotSource`](../references/data-types/lerobot.md)), lazy per-frame data (`frames`: [`LeRobotFrames`](../references/data-types/lerobot.md)), a `VideoFragment` per camera under `videos`, and any missing-file diagnostics in `issues`. Only `meta/info.json`, `meta/tasks.parquet`, and `meta/episodes/*.parquet` footers are read upfront; `meta/episodes/*.parquet` shards are read lazily on execution so `.filter()` and `.select()` push down and skip untouched shards, and videos and frame data are loaded lazily on access. Names are normalized like `read_parquet` columns (e.g. `observation.image` → `videos.observation_image`).
 
 **Filter episodes and combine campaigns without touching videos or frame data:**
 
