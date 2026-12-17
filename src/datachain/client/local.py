@@ -269,7 +269,14 @@ class FileClient(Client):
         )
 
     async def ls_dir(self, path):
-        return self.fs.ls(path, detail=True)
+        return [
+            i
+            for i in self.fs.ls(path, detail=True)
+            if not any(
+                p.startswith(".datachain-staging-")
+                for p in i["name"].replace("\\", "/").split("/")
+            )
+        ]
 
     def rel_path(self, path):
         return posixpath.relpath(path, self.name)

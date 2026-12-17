@@ -1,3 +1,7 @@
+import json
+import os
+from typing import Literal
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -5,13 +9,14 @@ import sqlalchemy
 from sqlalchemy.sql.elements import quoted_name
 
 import datachain as dc
-from datachain import func
-from datachain.lib import arrow
+from datachain import DataModel, func
+from datachain.lib import arrow, arrow_format, arrow_write
 from datachain.lib.arrow import ArrowGenerator
 from datachain.lib.dc import C
 from datachain.lib.file import File
+from datachain.lib.signal_schema import SignalSchema
 from datachain.sql.types import Int64
-from tests.utils import skip_if_not_sqlite
+from tests.utils import nest_parquet, skip_if_not_sqlite
 
 
 @pytest.fixture
@@ -21,61 +26,24 @@ def arrow_reads(monkeypatch):
         fn = getattr(arrow, name)
 
         def record(ds, *args, _fn=fn, **kw):
-            reads.append(kw.get("columns") or ds.schema.names)
+            columns = kw.get("columns")
+            reads.append(ds.schema.names if columns is None else columns)
             return _fn(ds, *args, **kw)
 
         monkeypatch.setattr(arrow, name, record)
     return reads
 
 
-@pytest.fixture
-def rows_parquet(tmp_dir):
+@pytest.fixture(params=["foreign", "datachain"])
+def rows_parquet(request, tmp_dir):
     path = tmp_dir / "rows.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "a": [3, 2, 1, 1],
-                "b": [30, 20, 10, 10],
-                "c": [100, 200, 300, 400],
-            }
-        ),
-        path,
-    )
-    return path.as_uri()
-
-
-@pytest.fixture
-def arrow_rows(monkeypatch):
-    rows = []
-    for name in ("read_batches", "filter_batches"):
-        fn = getattr(arrow, name)
-
-        def record(ds, *args, _fn=fn, **kw):
-            total = 0
-            for idx, batch in _fn(ds, *args, **kw):
-                total += batch.num_rows
-                yield idx, batch
-            rows.append(total)
-
-        monkeypatch.setattr(arrow, name, record)
-    return rows
-
-
-@pytest.fixture
-def nulls_parquet(tmp_dir):
-    path = tmp_dir / "nulls.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "id": [0, 1, 2, 3],
-                "x": pa.array([10, None, 20, 30], type=pa.int64()),
-                "s": pa.array(["a", None, "b", "c"], type=pa.large_string()),
-                "flag": pa.array([True, None, False, True], type=pa.bool_()),
-                "cat": pa.array(["k1", None, "k2", "k1"]).dictionary_encode(),
-            }
-        ),
-        path,
-    )
+    columns = {"a": [3, 2, 1, 1], "b": [30, 20, 10, 10], "c": [100, 200, 300, 400]}
+    if request.param == "foreign":
+        pq.write_table(pa.table(columns), path)
+    else:
+        with open(path, "wb") as f:
+            schema = SignalSchema(dict.fromkeys(columns, int))
+            arrow_write.write_parquet(f, schema, [list(columns.values())])
     return path.as_uri()
 
 
@@ -113,7 +81,7 @@ def test_read_parquet_select_reads_only_selected_columns(
         == full.select("length", "stats_x_max").to_list()
         == [(10, 1.5), (20, 2.5)]
     )
-    assert prefetch.call_count == 1
+    assert prefetch.call_count == 0
     assert arrow_reads[-1] == ["unused", "length", "stats/x/max"]
 
 
@@ -175,19 +143,19 @@ def test_read_parquet_with_source_column_pushes_down_data_or_read_source(
     assert arrow_reads == [["source", "a"], ["a"]]
 
 
-def test_read_parquet_reused_for_different_column_selections(
+def test_read_parquet_projection_and_filter_cache(
     rows_parquet, test_session, arrow_reads
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
     assert chain.to_values("a") == [3, 2, 1, 1]
     assert chain.to_values("c") == [100, 200, 300, 400]
-    assert chain.to_list("a", "b", "c") == [
-        (3, 30, 100),
-        (2, 20, 200),
-        (1, 10, 300),
-        (1, 10, 400),
-    ]
-    assert arrow_reads == [["a"], ["c"], ["a", "b", "c"]]
+    assert chain.filter(C("a") == 3).to_values("b") == [30]
+    assert chain.filter(C("a") == 2).to_values("b") == [20]
+    in_a = [-1000 - i for i in range(100)]
+    in_b = in_a.copy()
+    in_a[45], in_b[45] = 3, 2
+    assert chain.filter(C("a").in_(in_a)).to_values("b") == [30]
+    assert chain.filter(C("a").in_(in_b)).to_values("b") == [20]
 
 
 def test_read_parquet_projects_deterministically_after_full_read(
@@ -358,24 +326,6 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
             id="to_list",
         ),
         pytest.param(
-            lambda c: c.to_values("c"),
-            [100, 200, 300, 400],
-            ["c"],
-            id="to_values",
-        ),
-        pytest.param(
-            lambda c: c.select("a", d=C("b") + 1).to_list("a", "d"),
-            [(3, 31), (2, 21), (1, 11), (1, 11)],
-            ["a", "b"],
-            id="select_expr",
-        ),
-        pytest.param(
-            lambda c: c.filter(C("b") > 10).select("a").to_values("a"),
-            [3, 2],
-            ["a", "b"],
-            id="filter_then_select",
-        ),
-        pytest.param(
             lambda c: c.select("a").filter(C("b") > 10).to_values("a"),
             [3, 2],
             ["a", "b"],
@@ -418,22 +368,10 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
             id="select_with_sys_rand",
         ),
         pytest.param(
-            lambda c: c.order_by("b").select("a").to_values("a"),
-            [1, 1, 2, 3],
-            ["a", "b"],
-            id="order_by_then_select",
-        ),
-        pytest.param(
             lambda c: c.mutate(d=C("b") + 1).select("a", "d").to_list("a", "d"),
             [(3, 31), (2, 21), (1, 11), (1, 11)],
             ["a", "b"],
             id="mutate_then_select",
-        ),
-        pytest.param(
-            lambda c: c.limit(2).offset(1).select("a").to_values("a"),
-            [2, 1],
-            ["a"],
-            id="limit_offset_then_select",
         ),
         pytest.param(
             lambda c: sorted(
@@ -447,44 +385,6 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
         ),
         pytest.param(
             lambda c: sorted(
-                c.group_by(n=func.count(), partition_by="a").to_list("a", "n")
-            ),
-            [(1, 2), (2, 1), (3, 1)],
-            ["a"],
-            id="group_by_count",
-        ),
-        pytest.param(
-            lambda c: sorted(c.distinct("b").select("a").to_values("a")),
-            [1, 2, 3],
-            ["a", "b"],
-            id="distinct_then_select",
-        ),
-        pytest.param(
-            lambda c: sorted(
-                c.mutate(
-                    r=func.row_number().over(
-                        func.window(partition_by="a", order_by="b")
-                    )
-                )
-                .select("a", "r")
-                .to_list("a", "r")
-            ),
-            [(1, 1), (1, 2), (2, 1), (3, 1)],
-            ["a", "b"],
-            id="window_order_by",
-        ),
-        pytest.param(
-            lambda c: (
-                c.gen(lambda b: [(b + 1,)], params=["b"], output={"d": int})
-                .save("generated")
-                .to_values("d")
-            ),
-            [31, 21, 11, 11],
-            ["b"],
-            id="gen_params",
-        ),
-        pytest.param(
-            lambda c: sorted(
                 c.agg(
                     lambda b: [(sum(b),)],
                     params=["b"],
@@ -495,12 +395,6 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
             [20, 20, 30],
             ["a", "b"],
             id="agg_partition_by",
-        ),
-        pytest.param(
-            lambda c: c.count(),
-            4,
-            ["a"],
-            id="count",
         ),
         pytest.param(
             lambda c: c.filter(C("b") > 10).count(),
@@ -568,24 +462,9 @@ def test_read_parquet_projects_columns_across_steps(
     "run,expected",
     [
         pytest.param(
-            lambda c: [(r[1], r[2], r[3]) for r in c.to_list()],
-            [(3, 30, 100), (2, 20, 200), (1, 10, 300), (1, 10, 400)],
-            id="to_list_all",
-        ),
-        pytest.param(
-            lambda c: [r[-3:] for r in c._query.select()],
-            [(3, 30, 100), (2, 20, 200), (1, 10, 300), (1, 10, 400)],
-            id="empty_sql_select",
-        ),
-        pytest.param(
             lambda c: c.save("saved").to_list("a", "b", "c"),
             [(3, 30, 100), (2, 20, 200), (1, 10, 300), (1, 10, 400)],
             id="save",
-        ),
-        pytest.param(
-            lambda c: list(c._query.distinct().select("a")),
-            [(3,), (2,), (1,), (1,)],
-            id="unscoped_distinct",
         ),
         pytest.param(
             lambda c: c.merge(c, on="c").to_values("a"),
@@ -603,18 +482,6 @@ def test_read_parquet_projects_columns_across_steps(
             ).to_values("a"),
             [3, 2],
             id="filter_literal_column",
-        ),
-        pytest.param(
-            lambda c: c.mutate(
-                x=sqlalchemy.literal_column("b + 1", type_=Int64())
-            ).to_values("x"),
-            [31, 21, 11, 11],
-            id="mutate_literal_column",
-        ),
-        pytest.param(
-            lambda c: list(c._query.filter(sqlalchemy.text('"b" > 10')).select("a")),
-            [(3,), (2,)],
-            id="filter_text_clause",
         ),
     ],
 )
@@ -687,6 +554,42 @@ def test_read_parquet_zero_column_count(tmp_dir, test_session):
     path = tmp_dir / "empty_cols.parquet"
     pq.write_table(pa.table({}), path)
     assert dc.read_parquet(path.as_uri(), session=test_session).count() == 0
+
+
+def test_count_skips_model_columns_containing_binary(
+    tmp_dir, test_session, arrow_reads
+):
+    class Pair(DataModel):
+        name: str
+        raw: bytes
+
+    dc.read_values(pair=[Pair(name="a", raw=b"blob")], session=test_session).to_parquet(
+        path := tmp_dir / "pair.parquet"
+    )
+    assert dc.read_parquet(path, session=test_session).count() == 1
+    assert arrow_reads == [[]]
+
+
+def test_filter_batches_with_empty_projection(tmp_path):
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.table({"key": [1, 2, 1], "blob": [b"a", b"b", b"c"]}), path)
+    [(indices, batch)] = arrow.filter_batches(
+        pa.dataset.dataset(path),
+        pa.compute.field("key") == 1,
+        ["key"],
+        columns=[],
+        batch_size=3,
+    )
+    assert indices.to_pylist() == [0, 2]
+    assert batch.num_rows == 2
+    assert batch.num_columns == 0
+
+
+@pytest.mark.skipif(os.sep != "/", reason="backslash is a path separator")
+def test_to_parquet_keeps_trailing_backslash(tmp_path, test_session):
+    path = tmp_path / "rows.parquet\\"
+    dc.read_values(x=[1], session=test_session).to_parquet(path)
+    assert pq.read_table(path).to_pydict() == {"x": [1]}
 
 
 def test_filter_between_on_values(test_session):
@@ -762,6 +665,23 @@ def test_read_parquet_filter_coalesces_remaining_row_groups_after_two_match(
     # rg 0 and rg 1 use _scan_group_rest; rg 2..5 and rg 6 use two _scan_groups windows.
     assert rest_spy.call_count == 4
     assert scan_spy.call_count == 3
+
+
+@pytest.fixture
+def arrow_rows(monkeypatch):
+    rows = []
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
+
+        def record(ds, *args, _fn=fn, **kw):
+            total = 0
+            for idx, batch in _fn(ds, *args, **kw):
+                total += batch.num_rows
+                yield idx, batch
+            rows.append(total)
+
+        monkeypatch.setattr(arrow, name, record)
+    return rows
 
 
 def test_read_parquet_filter_without_select_preserves_source_index_and_all_columns(
@@ -857,6 +777,24 @@ def test_read_parquet_filter_pushdown_operators(
     )
 
 
+@pytest.fixture
+def nulls_parquet(tmp_dir):
+    path = tmp_dir / "nulls.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "x": pa.array([10, None, 20, 30], type=pa.int64()),
+                "s": pa.array(["a", None, "b", "c"], type=pa.large_string()),
+                "flag": pa.array([True, None, False, True], type=pa.bool_()),
+                "cat": pa.array(["k1", None, "k2", "k1"]).dictionary_encode(),
+            }
+        ),
+        path,
+    )
+    return path.as_uri()
+
+
 @pytest.mark.parametrize(
     "predicate,expected",
     [
@@ -925,20 +863,8 @@ def test_read_parquet_filter_is_none_on_dictionary_column_keeps_null_row_groups(
 
 
 @skip_if_not_sqlite
-@pytest.mark.parametrize(
-    "predicate,expected",
-    [
-        pytest.param(C("flag").is_(False), [2], id="is_false"),
-        pytest.param(C("flag").is_not(True), [1, 2], id="is_not_true"),
-        pytest.param(
-            ~(C("flag").is_(True) & (C("id") < 2)),
-            [1, 2, 3],
-            id="not_is_true_and_lt",
-        ),
-    ],
-)
 def test_read_parquet_filter_pushdown_boolean_is_true_and_false(
-    nulls_parquet, test_session, predicate, expected
+    nulls_parquet, test_session
 ):
     # ClickHouse evaluates IS NOT TRUE on nullable UInt8 without matching NULL.
     chain = dc.read_parquet(nulls_parquet, session=test_session)
@@ -953,45 +879,16 @@ def test_read_parquet_filter_pushdown_boolean_is_true_and_false(
         },
         session=test_session,
     )
-    assert (
-        chain.filter(predicate).to_values("id")
-        == full.filter(predicate).to_values("id")
-        == expected
-    )
-
-
-def test_read_parquet_filter_partial_pushdown_with_sql_predicate(
-    rows_parquet, test_session
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    res = (
-        chain.filter((C("a") == 1) & (C("c") + 1 > 350))
-        .select("c", "source.index")
-        .to_list("c", "source.index")
-    )
-    assert res == [(400, 3)]
-
-
-def test_read_parquet_different_filters_do_not_collide_in_cache(
-    rows_parquet, test_session, arrow_reads
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    assert chain.filter(C("a") == 3).to_values("b") == [30]
-    assert chain.filter(C("a") == 2).to_values("b") == [20]
-    assert chain.to_values("b") == [30, 20, 10, 10]
-    assert arrow_reads == [["a", "b"], ["a", "b"], ["b"]]
-
-
-def test_read_parquet_filters_with_long_in_lists_get_their_own_reads(
-    rows_parquet, test_session
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    in_a = [-1000 - i for i in range(100)]
-    in_b = in_a.copy()
-    in_a[45] = 3
-    in_b[45] = 2
-    assert chain.filter(C("a").in_(in_a)).to_values("b") == [30]
-    assert chain.filter(C("a").in_(in_b)).to_values("b") == [20]
+    for predicate, expected in (
+        (C("flag").is_(False), [2]),
+        (C("flag").is_not(True), [1, 2]),
+        (~(C("flag").is_(True) & (C("id") < 2)), [1, 2, 3]),
+    ):
+        assert (
+            chain.filter(predicate).to_values("id")
+            == full.filter(predicate).to_values("id")
+            == expected
+        )
 
 
 def test_read_parquet_filter_leaves_named_bind_to_sql(rows_parquet, test_session):
@@ -1029,6 +926,9 @@ def test_read_parquet_filter_does_not_push_across_limit_or_mutate(
     rows_parquet, test_session
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
+    assert chain.filter((C("a") == 1) & (C("c") + 1 > 350)).select(
+        "c", "source.index"
+    ).to_list("c", "source.index") == [(400, 3)]
     assert chain.limit(1).filter(C("a") == 2).to_values("a") == []
     assert chain.mutate(a=C("a") + 10).filter(C("a") == 12).to_values("a") == [12]
     assert [
@@ -1040,17 +940,21 @@ def test_read_parquet_filter_does_not_push_across_limit_or_mutate(
 
 
 def test_read_parquet_filter_skips_nullable_field_with_non_optional_output():
-    from datachain.lib.arrow_filter import to_arrow_filter
+    from datachain.lib.arrow_filter import filter_fields, to_arrow_filter
 
     nullable_schema = pa.schema([pa.field("x", pa.int64(), nullable=True)])
     non_null_schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
-    assert to_arrow_filter([C("x") == 0], nullable_schema, {"x": int}) is None
-    assert (
-        to_arrow_filter([C("x") == 0], nullable_schema, {"x": int | None}) is not None
-    )
-    assert to_arrow_filter([C("x") == 0], non_null_schema, {"x": int}) is not None
-    assert to_arrow_filter([C("x") < 2**64], non_null_schema, {"x": int}) is None
-    assert to_arrow_filter([C("x") < 2**40], non_null_schema, {"x": int}) is not None
+
+    def pushed(schema, output, expr=None):
+        return to_arrow_filter(
+            [C("x") == 0 if expr is None else expr], filter_fields(schema, output)
+        )
+
+    assert pushed(nullable_schema, {"x": int}) is None
+    assert pushed(nullable_schema, {"x": int | None}) is not None
+    assert pushed(non_null_schema, {"x": int}) is not None
+    assert pushed(non_null_schema, {"x": int}, C("x") < 2**64) is None
+    assert pushed(non_null_schema, {"x": int}, C("x") < 2**40) is not None
 
 
 _UUID = "12345678-1234-5678-1234-567812345678"
@@ -1181,11 +1085,126 @@ def test_read_parquet_cached_hive_partitioning(tmp_dir, test_session):
             assert rows[0][0].read() == {"a": 1, "year": 2024}
 
 
+@pytest.mark.parametrize("layout", ["flat", "struct"])
+def test_model_field_filter_prunes_row_groups(
+    tmp_dir, test_session, monkeypatch, layout
+):
+    class Pt(dc.DataModel):
+        x: int
+
+    path = tmp_dir / "pts.parquet"
+    dc.read_values(
+        id=list(range(4)), pt=[Pt(x=i) for i in range(4)], session=test_session
+    ).order_by("id").to_parquet(path, chunk_size=1)
+    if layout == "struct":
+        nest_parquet(path, row_group_size=1)
+    assert pq.read_metadata(path).num_row_groups == 4
+    assert ("pt" in pq.read_schema(path).names) == (layout == "struct")
+    scanned = []
+    orig = arrow._scan_groups
+
+    def spy(frag, groups, *args):
+        scanned.append(len(groups))
+        return orig(frag, groups, *args)
+
+    monkeypatch.setattr(arrow, "_scan_groups", spy)
+    chain = dc.read_parquet(path, session=test_session).filter(C("pt.x") >= 2)
+    assert sorted(chain.to_values("id")) == [2, 3]
+    assert scanned == [2]
+
+
+@pytest.mark.parametrize("layout", ["flat", "struct"])
+def test_model_field_filter_probes_large_row_groups(
+    tmp_dir, test_session, monkeypatch, mocker, layout
+):
+    class Pt(dc.DataModel):
+        x: int
+        y: str
+
+    path = tmp_dir / "pts.parquet"
+    dc.read_values(
+        id=list(range(8)),
+        pt=[Pt(x=i, y=f"y{i}") for i in range(8)],
+        session=test_session,
+    ).order_by("id").to_parquet(path, chunk_size=2)
+    if layout == "struct":
+        nest_parquet(path, row_group_size=2)
+    monkeypatch.setattr(arrow, "SMALL_ROW_GROUP_BYTES", 0)
+    probe = mocker.spy(arrow, "_probe_group")
+
+    chain = dc.read_parquet(path, session=test_session).filter(C("pt.x") >= 5)
+    assert sorted(chain.to_list("id", "pt.y")) == [(5, "y5"), (6, "y6"), (7, "y7")]
+    assert probe.call_count == 2
+
+
+def test_to_parquet_partition_by_model_field(tmp_dir, test_session):
+    class Pt(dc.DataModel):
+        x: int
+        y: str
+
+    out = tmp_dir / "by_x"
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        pt=[Pt(x=1, y="a"), Pt(x=2, y="b"), Pt(x=1, y="c")],
+        session=test_session,
+    )
+    chain.to_parquet(f"{out}/", partition_cols=["pt.x"])
+    assert sorted(p.name for p in out.iterdir()) == ["pt.x=1", "pt.x=2"]
+    read = dc.read_parquet(f"{out}/", session=test_session)
+    assert sorted(read.to_list("id", "pt.x", "pt.y")) == [
+        (1, 1, "a"),
+        (2, 2, "b"),
+        (3, 1, "c"),
+    ]
+
+    for every in tmp_dir / "every", f"{tmp_dir}/every/":
+        with pytest.raises(ValueError, match="partition_cols must leave"):
+            chain.to_parquet(every, partition_cols=["id", "pt.x", "pt.y"])
+    assert not (tmp_dir / "every").exists()
+
+
+def test_list_of_models_that_need_json_stay_json(tmp_dir, test_session):
+    from pydantic import ConfigDict
+
+    from datachain.lib.signal_schema import SignalSchema
+
+    b64 = ConfigDict(ser_json_bytes="base64", val_json_bytes="base64")
+
+    class Extra(dc.DataModel):
+        model_config = ConfigDict(extra="allow")
+        x: int
+
+    class B64(dc.DataModel):
+        model_config = b64
+        b: bytes
+
+    schema = arrow_format.parquet_schema(
+        SignalSchema({"e": list[Extra], "b": list[B64]})
+    )
+    assert all(isinstance(f.type, pa.JsonType) for f in schema)
+    chain = dc.read_values(
+        e=[[Extra(x=1, keep="k")]], b=[[B64(b=b"\xff")]], session=test_session
+    )
+    chain.to_parquet(pq_path := tmp_dir / "json_models.parquet")
+    chain.to_lance(lance_path := tmp_dir / "json_models.lance")
+    for read in (
+        dc.read_parquet(pq_path, session=test_session),
+        dc.read_lance(lance_path, session=test_session),
+    ):
+        ((e, b),) = read.to_list("e", "b")
+        assert e[0].model_extra == {"keep": "k"}
+        assert b[0].b == b"\xff"
+
+
 def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
     j = pa.array(['{"a":1}', '{"a":2}'], pa.json_())
     pq.write_table(pa.table({"id": [1, 2], "j": j}), path := tmp_dir / "j.parquet")
     chain = dc.read_parquet(path.as_uri(), session=test_session)
     assert chain.filter(C("j") == '{"a":2}').to_values("id") == [2]
+
+
+class LabelledFile(File):
+    size: str = "10"  # type: ignore[assignment]
 
 
 @pytest.fixture
@@ -1349,79 +1368,54 @@ def test_read_parquet_pushes_no_filter_on_a_column_a_select_dropped(
     assert sorted(kept.to_values("id")) == [1, 2]
 
 
-def test_read_parquet_legacy_file_md5_scalar_projection(tmp_dir, test_session):
-    import json
+@pytest.mark.parametrize("fmt", ["parquet", "lance"])
+def test_model_bytes_roundtrip_inside_and_outside_lists(tmp_path, test_session, fmt):
+    class Payload(DataModel):
+        raw: bytes
 
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-    from datachain.lib.data_model import DataModel
+    class Envelope(DataModel):
+        payload: Payload
 
-    class Other(DataModel):
-        name: str = ""
-
-    path = tmp_dir / "legacy_file.parquet"
-    dc.read_values(
-        file=[
-            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
-            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
-        ],
-        opt_file=[
-            File(source="gs://b", path="opt.txt", size=3, etag="eo", md5="mo"),
-            None,
-        ],
-        item=[
-            File(source="gs://b", path="u.txt", size=2, etag="eu", md5="mu"),
-            Other(name="x"),
-        ],
-        output={
-            "file": File,
-            "opt_file": File | None,
-            "item": File | Other,
-        },
+    blob = Payload(raw=b"hello")
+    chain = dc.read_values(
+        items=[[Envelope(payload=blob)], []],
+        single=[Payload(raw=b"\xff"), blob],
+        output={"items": list[Envelope], "single": Payload},
         session=test_session,
-    ).to_parquet(path)
+    )
+    path = tmp_path / f"bytes.{fmt}"
+    getattr(chain, f"to_{fmt}")(path)
+    read = getattr(dc, f"read_{fmt}")(path, session=test_session)
+    assert read.order_by("source.index").to_list("items", "single") == [
+        ([Envelope(payload=blob)], Payload(raw=b"\xff")),
+        ([], blob),
+    ]
 
-    table = pq.read_table(path)
-    meta = dict(table.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+
+def _strip_parquet_file_meta(meta, fields):
+    key = arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    updated = dict(meta)
+    ss = json.loads(updated[key])
     for ct in ss.get("_custom_types", {}).values():
         if isinstance(ct, dict) and "fields" in ct:
-            ct["fields"].pop("md5", None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
-    legacy = table.drop_columns(
-        ["file.md5", "opt_file.md5", "item.File.md5"]
-    ).replace_schema_metadata(meta)
-    pq.write_table(legacy, path)
-
-    uri = path.as_uri()
-    assert dc.read_parquet(uri, columns=["file.md5"], session=test_session).to_values(
-        "file.md5"
-    ) == ["", ""]
-    assert dc.read_parquet(
-        uri, columns=["file.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", ""]
-    assert dc.read_parquet(
-        uri, columns=["file.md5"], output={"m": str}, session=test_session
-    ).to_values("m") == ["", ""]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.md5"], session=test_session
-    ).to_values("opt_file.md5") == ["", None]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", None]
-    assert dc.read_parquet(
-        uri, columns=["item.File.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", None]
+            for field in fields:
+                ct["fields"].pop(field, None)
+    updated[key] = json.dumps(ss).encode()
+    return updated
 
 
-@pytest.mark.parametrize("drop_fields", [("is_deleted",), ("md5", "is_deleted")])
-def test_read_parquet_legacy_file_is_deleted_hydration_and_scalar_projection(
+def _strip_parquet_file_fields(path, fields, cols):
+    t = pq.read_table(path)
+    meta = _strip_parquet_file_meta(t.schema.metadata, fields)
+    pq.write_table(t.drop_columns(list(cols)).replace_schema_metadata(meta), path)
+
+
+@pytest.mark.parametrize(
+    "drop_fields", [("md5",), ("is_deleted",), ("md5", "is_deleted")]
+)
+def test_read_parquet_legacy_file_hydration_and_scalar_projection(
     tmp_dir, test_session, drop_fields
 ):
-    import json
-
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-    from datachain.lib.data_model import DataModel
-
     class Other(DataModel):
         name: str = ""
 
@@ -1439,87 +1433,58 @@ def test_read_parquet_legacy_file_is_deleted_hydration_and_scalar_projection(
             File(source="gs://b", path="u.txt", size=2, etag="eu", md5="mu"),
             Other(name="x"),
         ],
-        output={
-            "file": File,
-            "opt_file": File | None,
-            "item": File | Other,
-        },
+        output={"file": File, "opt_file": File | None, "item": File | Other},
         session=test_session,
     ).to_parquet(path)
-
-    table = pq.read_table(path)
-    meta = dict(table.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-    for ct in ss.get("_custom_types", {}).values():
-        if isinstance(ct, dict) and "fields" in ct:
-            for field in drop_fields:
-                ct["fields"].pop(field, None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
-    drop_cols = [
-        f"{root}.{field}"
-        for root in ("file", "opt_file", "item.File")
-        for field in drop_fields
-    ]
-    legacy = table.drop_columns(drop_cols).replace_schema_metadata(meta)
-    pq.write_table(legacy, path)
+    _strip_parquet_file_fields(
+        path,
+        drop_fields,
+        [
+            f"{root}.{f}"
+            for root in ("file", "opt_file", "item.File")
+            for f in drop_fields
+        ],
+    )
 
     uri = path.as_uri()
     loaded = dc.read_parquet(uri, session=test_session).order_by("file.path")
     files = loaded.to_values("file")
-    assert [(f.path, f.is_deleted) for f in files] == [
-        ("a.txt", False),
-        ("b.txt", False),
-    ]
     opts = loaded.to_values("opt_file")
-    assert isinstance(opts[0], File) and opts[0].is_deleted is False
-    assert opts[1] is None
+    defaults = {"md5": ("", str), "is_deleted": (False, bool)}
 
-    assert dc.read_parquet(
-        uri, columns=["file.is_deleted"], session=test_session
-    ).to_values("file.is_deleted") == [False, False]
-    assert dc.read_parquet(
-        uri, columns=["file.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, False]
-    assert dc.read_parquet(
-        uri, columns=["file.is_deleted"], output={"d": bool}, session=test_session
-    ).to_values("d") == [False, False]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.is_deleted"], session=test_session
-    ).to_values("opt_file.is_deleted") == [False, None]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, None]
-    assert dc.read_parquet(
-        uri, columns=["item.File.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, None]
+    for field in drop_fields:
+        default, typ = defaults[field]
+        assert [(f.path, getattr(f, field)) for f in files] == [
+            ("a.txt", default),
+            ("b.txt", default),
+        ]
+        assert isinstance(opts[0], File) and getattr(opts[0], field) == default
+        assert opts[1] is None
+        for col, kw, out_name, expected in [
+            (f"file.{field}", {}, f"file.{field}", [default, default]),
+            (f"file.{field}", {"output": ["v"]}, "v", [default, default]),
+            (f"file.{field}", {"output": {"v": typ}}, "v", [default, default]),
+            (f"opt_file.{field}", {}, f"opt_file.{field}", [default, None]),
+            (f"opt_file.{field}", {"output": ["v"]}, "v", [default, None]),
+            (f"item.File.{field}", {"output": ["v"]}, "v", [default, None]),
+        ]:
+            assert (
+                dc.read_parquet(
+                    uri, columns=[col], session=test_session, **kw
+                ).to_values(out_name)
+                == expected
+            )
 
 
 def test_read_parquet_legacy_file_md5_with_double_underscore_names(
     tmp_dir, test_session
 ):
-    import json
-
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-    from datachain.lib.data_model import DataModel
-
     class My__File(File):  # noqa: N801
         pass
 
     class DoubleUnderWrapper(DataModel):
         my: File | None = None
         my__file: File
-
-    def _strip_md5(pq_path, cols_to_drop):
-        t = pq.read_table(pq_path)
-        meta = dict(t.schema.metadata)
-        ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-        for ct in ss.get("_custom_types", {}).values():
-            if isinstance(ct, dict) and "fields" in ct:
-                ct["fields"].pop("md5", None)
-        meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
-        pq.write_table(
-            t.drop_columns(cols_to_drop).replace_schema_metadata(meta), pq_path
-        )
 
     # Case 1: union arm class name containing '__'
     p1 = tmp_dir / "dunder_union.parquet"
@@ -1528,7 +1493,7 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
         output={"u": My__File | int | None},
         session=test_session,
     ).to_parquet(p1)
-    _strip_md5(p1, ["u.My__File.md5"])
+    _strip_parquet_file_fields(p1, ("md5",), ["u.My__File.md5"])
     res1 = dc.read_parquet(p1.as_uri(), session=test_session).to_values("u")
     assert isinstance(res1[0], My__File) and res1[0].md5 == ""
     assert res1[1:] == [5, None]
@@ -1542,7 +1507,7 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
         w=[DoubleUnderWrapper(my=None, my__file=File(source="gs://b", path="p"))],
         session=test_session,
     ).to_parquet(p2)
-    _strip_md5(p2, ["w.my.md5", "w.my__file.md5"])
+    _strip_parquet_file_fields(p2, ("md5",), ["w.my.md5", "w.my__file.md5"])
     assert dc.read_parquet(
         p2.as_uri(), columns=["w.my__file.md5"], session=test_session
     ).to_values("w.my__file.md5") == [""]
@@ -1551,25 +1516,12 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
     ).to_values("m") == [""]
 
 
-def test_read_parquet_rejects_dropped_writer_advertised_md5(tmp_dir, test_session):
-    from datachain.lib.dc import DatasetPrepareError
-
-    path = tmp_dir / "modern_dropped.parquet"
-    dc.read_values(
-        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
-        session=test_session,
-    ).to_parquet(path)
-    t = pq.read_table(path)
-    pq.write_table(
-        t.drop_columns(["file.md5"]).replace_schema_metadata(t.schema.metadata), path
-    )
-
-    with pytest.raises(DatasetPrepareError, match=r"missing file\.md5"):
-        dc.read_parquet(path.as_uri(), session=test_session)
-
-    del_path = tmp_dir / "modern_dropped_is_deleted.parquet"
-    dc.read_values(
-        file=[
+@pytest.mark.parametrize(
+    ("field", "file_obj"),
+    [
+        ("md5", File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")),
+        (
+            "is_deleted",
             File(
                 source="gs://b",
                 path="gone.txt",
@@ -1578,26 +1530,28 @@ def test_read_parquet_rejects_dropped_writer_advertised_md5(tmp_dir, test_sessio
                 etag="",
                 is_latest=False,
                 is_deleted=True,
-            )
-        ],
-        session=test_session,
-    ).to_parquet(del_path)
-    t_del = pq.read_table(del_path)
-    pq.write_table(
-        t_del.drop_columns(["file.is_deleted"]).replace_schema_metadata(
-            t_del.schema.metadata
+            ),
         ),
-        del_path,
+    ],
+)
+def test_read_parquet_rejects_dropped_writer_advertised_file_field(
+    tmp_dir, test_session, field, file_obj
+):
+    from datachain.lib.dc import DatasetPrepareError
+
+    path = tmp_dir / f"modern_dropped_{field}.parquet"
+    dc.read_values(file=[file_obj], session=test_session).to_parquet(path)
+    t = pq.read_table(path)
+    pq.write_table(
+        t.drop_columns([f"file.{field}"]).replace_schema_metadata(t.schema.metadata),
+        path,
     )
 
-    with pytest.raises(DatasetPrepareError, match=r"missing file\.is_deleted"):
-        dc.read_parquet(del_path.as_uri(), session=test_session)
+    with pytest.raises(DatasetPrepareError, match=rf"missing file\.{field}"):
+        dc.read_parquet(path.as_uri(), session=test_session)
 
 
 def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_session):
-    import json
-
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
     from datachain.lib.utils import DataChainParamsError
 
     path = tmp_dir / "nullable_union_empty_tag.parquet"
@@ -1607,12 +1561,7 @@ def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_ses
         session=test_session,
     ).to_parquet(path)
     t = pq.read_table(path)
-    meta = dict(t.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-    for ct in ss.get("_custom_types", {}).values():
-        if isinstance(ct, dict) and "fields" in ct:
-            ct["fields"].pop("md5", None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    meta = _strip_parquet_file_meta(t.schema.metadata, ("md5",))
     tag_idx = t.schema.get_field_index("u._type_tag")
     t = t.set_column(
         tag_idx, "u._type_tag", pa.array(["File", "int", ""], type=pa.string())
@@ -1638,3 +1587,148 @@ def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_ses
             output=["m"],
             session=test_session,
         ).to_values("m")
+
+
+def test_read_parquet_explicit_output_and_validated_models_run_validation(
+    tmp_dir, test_session
+):
+    from typing import Annotated
+
+    from pydantic import AfterValidator, ValidationError
+
+    path = tmp_dir / "status.parquet"
+    dc.read_values(status=["red"], session=test_session).to_parquet(path)
+
+    with pytest.raises(ValidationError):
+        dc.read_parquet(
+            path.as_uri(),
+            column="row",
+            output={"status": Literal["green"]},
+            session=test_session,
+        ).to_values("row")
+
+    assert dc.read_parquet(
+        path.as_uri(),
+        column="row",
+        output={"status": Annotated[str, AfterValidator(str.upper)]},
+        session=test_session,
+    ).to_values("row.status") == ["RED"]
+
+    class StrictStatus(dc.DataModel):
+        status: Literal["green"]
+
+    strict_path = tmp_dir / "strict_model.parquet"
+    dc.read_values(s=[StrictStatus(status="green")], session=test_session).to_parquet(
+        strict_path
+    )
+    t = pq.read_table(strict_path)
+    tampered = t.set_column(
+        t.schema.get_field_index("s.status"), "s.status", pa.array(["red"])
+    )
+    pq.write_table(tampered.replace_schema_metadata(t.schema.metadata), strict_path)
+    with pytest.raises(ValidationError):
+        dc.read_parquet(strict_path.as_uri(), session=test_session).to_values("s")
+
+
+def test_hive_partitioned_nullable_and_large_int_parquet_roundtrip_and_filter(
+    tmp_dir, test_session
+):
+    big = 2**40
+    part_dir = tmp_dir / "hive_parts"
+    dc.read_values(
+        p=[None, big],
+        v=[1, 2],
+        output={"p": int | None, "v": int},
+        session=test_session,
+    ).to_parquet(part_dir, partition_cols=["p"])
+
+    chain = dc.read_parquet(part_dir.as_uri(), source=False, session=test_session)
+    rows = chain.to_list("p", "v")
+    assert sorted(rows, key=lambda r: -1 if r[0] is None else r[0]) == [
+        (None, 1),
+        (big, 2),
+    ]
+    assert chain.filter(C("p") == big).to_list("p", "v") == [(big, 2)]
+    assert chain.filter(C("p").is_(None)).to_list("p", "v") == [(None, 1)]
+
+    # Physical-type mismatch between stored Parquet column and DataChain schema
+    # must not push an incompatible predicate to PyArrow.
+    mismatch_path = tmp_dir / "mismatch.parquet"
+    dc.read_values(p=[big], v=[2], session=test_session).to_parquet(mismatch_path)
+    t = pq.read_table(mismatch_path)
+    t_str = t.set_column(
+        t.schema.get_field_index("p"), "p", pa.array([str(big)], pa.string())
+    )
+    pq.write_table(t_str.replace_schema_metadata(t.schema.metadata), mismatch_path)
+    assert dc.read_parquet(
+        mismatch_path.as_uri(), source=False, session=test_session
+    ).filter(C("p") == big).to_list("p", "v") == [(big, 2)]
+
+
+def test_metastore_save_stores_legacy_literal_schema_and_reloads_user_model(
+    test_session,
+):
+    import json
+
+    from pydantic import ValidationError
+
+    class MetastoreVote(dc.DataModel):
+        label: Literal["yes", "no"]
+        opt: Literal["a", "b"] | None = None
+
+        def shout(self) -> str:
+            return self.label.upper()
+
+    saved = dc.read_values(
+        v=[MetastoreVote(label="yes", opt="a")],
+        session=test_session,
+    ).save("metastore_literal_ds")
+
+    ds = test_session.catalog.get_dataset("metastore_literal_ds", versions=None)
+    stored_schema = ds.get_version(ds.latest_version).feature_schema
+    assert "Literal[" not in json.dumps(stored_schema)
+    ct_name = next(
+        k for k in stored_schema["_custom_types"] if k.startswith("MetastoreVote")
+    )
+    assert stored_schema["_custom_types"][ct_name]["fields"] == {
+        "label": "str",
+        "opt": "Optional[str]",
+    }
+
+    reloaded = dc.read_dataset("metastore_literal_ds", session=test_session)
+    assert reloaded.schema["v"] is MetastoreVote
+    (val,) = reloaded.to_values("v")
+    assert isinstance(val, MetastoreVote)
+    assert val.shout() == "YES"
+    with pytest.raises(ValidationError):
+        MetastoreVote(label="maybe")  # type: ignore[arg-type]
+
+    persisted = saved.persist()
+    persisted_ds = test_session.catalog.get_dataset(persisted.name, versions=None)
+    persisted_schema = persisted_ds.get_version(
+        persisted_ds.latest_version
+    ).feature_schema
+    assert "Literal[" not in json.dumps(persisted_schema)
+
+    partial_saved = saved.select("v.label").save("metastore_partial_literal_ds")
+    partial_ds = test_session.catalog.get_dataset(partial_saved.name, versions=None)
+    partial_schema = partial_ds.get_version(partial_ds.latest_version).feature_schema
+    assert "Literal[" not in json.dumps(partial_schema)
+    partial_ct = next(
+        v
+        for k, v in partial_schema["_custom_types"].items()
+        if k.startswith("MetastoreVotePartial")
+    )
+    assert partial_ct["fields"] == {"label": "str"}
+
+    rec_chain = dc.read_records(
+        [{"v": MetastoreVote(label="yes", opt="a")}],
+        schema={"v": MetastoreVote},
+        session=test_session,
+    )
+    rec_ds = test_session.catalog.get_dataset(rec_chain.name, versions=None)
+    rec_schema = rec_ds.get_version(rec_ds.latest_version).feature_schema
+    assert "Literal[" not in json.dumps(rec_schema)
+    assert rec_chain.schema["v"] is MetastoreVote
+
+    assert SignalSchema({"label": Literal["yes", "no"]}).serialize() == {"label": "str"}

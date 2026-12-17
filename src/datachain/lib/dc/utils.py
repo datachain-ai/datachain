@@ -1,7 +1,9 @@
+import secrets
 from collections.abc import Sequence
-from functools import wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING, NoReturn, TypeVar, cast
 
+from pydantic import Field
 from sqlalchemy import BindParameter
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
@@ -142,3 +144,11 @@ class Sys(DataModel):
 
     id: int
     rand: int
+
+
+class SysRand(DataModel):
+    """`sys` as a read of files written by DataChain outputs it: their stored
+    `rand`, random for a file without one. `id` is assigned on write.
+    """
+
+    rand: int = Field(default_factory=partial(secrets.randbits, 63))

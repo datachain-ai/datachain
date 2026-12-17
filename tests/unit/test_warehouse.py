@@ -18,6 +18,7 @@ from datachain.data_storage.codec import (
     RowEncodeError,
     TypeCodec,
     check_value,
+    to_json_text,
 )
 from datachain.data_storage.serializer import deserialize
 from datachain.data_storage.sqlite import SQLiteWarehouse
@@ -500,6 +501,23 @@ def test_encode_arrow_keeps_arrow_batch_when_all_columns_support_it():
     encoded_short = RowCodec(codecs).encode_arrow(short)
     assert isinstance(encoded_short, pa.RecordBatch)
     assert [c.to_pylist() for c in encoded_short.columns] == [[1, 0], ["", ""]]
+
+
+def test_encode_arrow_takes_json_text_as_the_value_it_holds(test_session):
+    codec = test_session.catalog.warehouse.row_codec([JSON(), Array(JSON())])
+    rows = [({"a": [1, None]}, [{"b": None}, {"c": 1.5}]), ({}, []), (None, None)]
+    batch = pa.record_batch(
+        [
+            pa.array([None if v is None else to_json_text(v) for v in col], pa.json_())
+            for col in zip(*rows, strict=True)
+        ],
+        names=["d", "l"],
+    )
+    encoded = codec.encode_arrow(batch)
+    if isinstance(encoded, pa.RecordBatch):
+        columns = [c.to_pylist() for c in encoded.columns]
+        encoded = list(zip(*columns, strict=True))
+    assert encoded == [codec.encode(row) for row in rows]
 
 
 @skip_if_not_sqlite

@@ -118,22 +118,32 @@ class RowCodec:
         if not self.codecs:
             return [()] * n
         for i, codec in enumerate(self.codecs):
+            kept, values = self._kept[i], None
             if i >= batch.num_columns:
                 column = pa.nulls(n)
             else:
                 column = batch.column(i)
                 if hasattr(column, "dictionary_decode"):
                     column = column.dictionary_decode()
-            values = codec.encode_column(column) if codec.encode_column else None
-            if values is not None:
+                if isinstance(column.type, pa.JsonType):
+                    # JSON text, kept as text where the codec keeps str, else parsed
+                    column = column.storage
+                    if kept is not None and str not in kept:
+                        values = [
+                            None if v is None else json.loads(v)
+                            for v in column.to_pylist()
+                        ]
+            if values is None and codec.encode_column:
+                values = codec.encode_column(column)
+            if isinstance(values, pa.Array):
                 if values.null_count and codec.default is not None:
                     default = self._encode_one(i, codec, codec.default)
                     values = pc.fill_null(values, pa.scalar(default).cast(values.type))
             elif i >= batch.num_columns:
                 values = [codec.default] * n
             else:
-                values = column.to_pylist()
-                kept = self._kept[i]
+                if values is None:
+                    values = column.to_pylist()
                 if kept is not None and not set(map(type, values)) <= kept:
                     values = [self._encode_one(i, codec, v) for v in values]
             columns.append(values)

@@ -735,7 +735,7 @@ def test_arrow_row_and_file_dataset_reject_deleted_parquet_and_lance(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from datachain.lib.arrow import _file_dataset
+    from datachain.lib.arrow import file_dataset
     from datachain.lib.file import ArrowRow
 
     tbl = pa.table({"x": [10, 20]})
@@ -760,9 +760,9 @@ def test_arrow_row_and_file_dataset_reject_deleted_parquet_and_lance(
     with pytest.raises(FileError, match="object was deleted"):
         ArrowRow(file=deleted_pq, index=0, kwargs={"format": "parquet"}).read()
     with pytest.raises(FileError, match="object was deleted"):
-        _file_dataset(deleted_pq, {"format": "parquet"})
+        file_dataset(deleted_pq, {"format": "parquet"})
     with pytest.raises(FileError, match="object was deleted"):
-        _file_dataset(deleted_pq, {"format": "parquet"}, metadata_only=True)
+        file_dataset(deleted_pq, {"format": "parquet"}, metadata_only=True)
 
     deleted_lf = File(
         source=tmp_path.as_uri(),
@@ -774,7 +774,7 @@ def test_arrow_row_and_file_dataset_reject_deleted_parquet_and_lance(
     with pytest.raises(FileError, match="object was deleted"):
         ArrowRow(file=deleted_lf, index=0, kwargs={"format": "lance"}).read()
     with pytest.raises(FileError, match="object was deleted"):
-        _file_dataset(deleted_lf, {"format": "lance"}, metadata_only=True)
+        file_dataset(deleted_lf, {"format": "lance"}, metadata_only=True)
 
     deleted_lt = File(source=tmp_path.as_uri(), path="tbl.lance", is_deleted=True)
     deleted_lt._set_stream(test_session.catalog)

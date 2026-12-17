@@ -2665,17 +2665,13 @@ class ArrowRow(DataModel):
         from pyarrow.csv import ParseOptions, ReadOptions
         from pyarrow.dataset import CsvFileFormat
 
-        from datachain.lib.arrow import (
-            _file_dataset,
-            _LanceTableDataset,
-            _open_lance_dataset,
-            fix_pyarrow_format,
-        )
+        from datachain.lib.arrow import file_dataset, fix_pyarrow_format
+        from datachain.lib.lance_io import LanceTableDataset, open_lance_dataset
         from datachain.utils import safe_closing
 
         kwargs = dict(self.kwargs)
         if tbl := kwargs.pop("lance_table", None):
-            ds: Any = _LanceTableDataset(_open_lance_dataset(self.file, tbl))
+            ds: Any = LanceTableDataset(open_lance_dataset(self.file, tbl))
             yield next(ds.take([self.index]).to_reader())
             return
         if csv := kwargs.pop("csv", None):
@@ -2690,9 +2686,9 @@ class ArrowRow(DataModel):
                 parse,
             )
 
-        if self.file._caching_enabled:
+        if self.file._caching_enabled and not self.file.location:
             self.file.ensure_cached()
-        with safe_closing(_file_dataset(self.file, kwargs)) as ds:
+        with safe_closing(file_dataset(self.file, kwargs)) as ds:
             yield next(ds.take([self.index]).to_reader())
 
     def read(self):

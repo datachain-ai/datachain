@@ -25,11 +25,8 @@ def _open_lance_table(
     session: Session,
     opts: dict[str, Any] | None,
 ) -> tuple[File, Any, Any] | None:
-    from datachain.lib.arrow import (
-        _decode_lance_schema,
-        _has_lance_versions,
-        _open_lance_dataset,
-    )
+    from datachain.lib.arrow_format import decode_struct_schema
+    from datachain.lib.lance_io import has_lance_versions, open_lance_dataset
 
     scheme = urlsplit(target.source).scheme.lower()
     has_ver = False
@@ -37,14 +34,14 @@ def _open_lance_table(
         client = session.catalog.get_client(target.source)
         if scheme in ("http", "https", "hf"):
             # an HTTP server can't list a table; the Hub shows its versions
-            has_ver = scheme == "hf" and _has_lance_versions(target, client)
+            has_ver = scheme == "hf" and has_lance_versions(target, client)
             if version is None and not has_ver:
                 return None
             raise ValueError(f"Lance tables are not supported for '{scheme}://' URIs")
         # options may hold the only working credentials; a local path is probed
         remote = scheme not in ("", "file")
         has_ver = bool(
-            target.path and ((opts and remote) or _has_lance_versions(target, client))
+            target.path and ((opts and remote) or has_lance_versions(target, client))
         )
         if not has_ver:
             if version is None:
@@ -57,8 +54,8 @@ def _open_lance_table(
         }
         if opts:
             tbl["storage_options"] = opts
-        ds = _open_lance_dataset(target, tbl)
-        return target, ds, _decode_lance_schema(ds.schema)
+        ds = open_lance_dataset(target, tbl)
+        return target, ds, decode_struct_schema(ds.schema, validate_metadata=True)
     except (OSError, ValueError, OverflowError) as exc:
         if version is None and not has_ver:
             return None
@@ -100,8 +97,7 @@ def read_lance(
 ) -> "DataChain":
     """Generate chain from Lance tables or standalone Lance v2 data files.
 
-    Reads only the columns and rows the chain needs, unless DataChain wrote the
-    table.
+    Reads only the columns and rows the chain needs.
 
     Parameters:
         path: Local path or storage URI (`s3://`, `gs://`, `az://`, or
@@ -123,7 +119,8 @@ def read_lance(
         kwargs: Parameters passed to `read_storage` (`client_config` uses fsspec
             key names).
     """
-    from datachain.lib.arrow import _lance_commit_time, _tabular_generator
+    from datachain.lib.arrow import null_free_columns, tabular_generator
+    from datachain.lib.lance_io import LanceTableDataset, lance_commit_time
 
     from .records import read_records
     from .storage import read_storage
@@ -177,7 +174,12 @@ def read_lance(
         return read_storage(
             path, session=session, settings=settings, **kwargs
         ).parse_tabular(
-            output, column, model_name, source, columns=columns, format="lance"
+            output,
+            column,
+            model_name,
+            source,
+            columns=columns,
+            format="lance",
         )
     if len(tables) != len(uris):
         raise DatasetPrepareError(
@@ -191,7 +193,7 @@ def read_lance(
     table_records: list[dict[str, Any]] = []
     table_schemas: list[tuple[str, Any]] = []
     for t, ds, schema in tables:
-        ts = _lance_commit_time(ds)
+        ts = lance_commit_time(ds)
         frags = [
             (f.fragment_id, next(iter(f.data_files()), None))
             for f in ds.get_fragments()
@@ -214,7 +216,7 @@ def read_lance(
     gen_opts: dict[str, Any] = (
         {"storage_options": storage_options} if storage_options else {}
     )
-    gen, out = _tabular_generator(
+    gen, out = tabular_generator(
         None,
         output,
         column,
@@ -223,6 +225,9 @@ def read_lance(
         columns,
         schemas=ordered,
         name=uris[0],
+        schemas_null_free=set.intersection(
+            *(null_free_columns(LanceTableDataset(ds)) for _, ds, _ in tables)
+        ),
         **gen_opts,
     )
     tbl_chain = read_records(
