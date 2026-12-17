@@ -415,6 +415,29 @@ def studio_login(
             conf["studio"] = studio
 
 
+def nest_parquet(path, **kwargs) -> None:
+    # Rewrites a flat DataChain Parquet file in format 3: each model as a struct.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    def nest(columns: dict) -> pa.Table:
+        groups: dict[str, dict] = {}
+        for name, column in columns.items():
+            head, _, rest = name.partition(".")
+            groups.setdefault(head, {})[rest] = column
+        return pa.table(
+            {
+                head: group[""] if "" in group else nest(group).to_struct_array()
+                for head, group in groups.items()
+            }
+        )
+
+    table = pq.read_table(path)
+    metadata = {**table.schema.metadata, b"DataChain format version": b"3"}
+    nested = nest({n: table[n] for n in table.column_names})
+    pq.write_table(nested.replace_schema_metadata(metadata), path, **kwargs)
+
+
 def clickhouse_dialect() -> DefaultDialect:
     """Return the real ClickHouse SQLAlchemy dialect when installed, else a stub."""
     try:

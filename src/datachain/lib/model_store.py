@@ -35,6 +35,7 @@ BUILTIN_MODELS = {
     "Score": "datachain.evals.types",
     "Segment": "datachain.model.segment",
     "Sys": "datachain.lib.dc.utils",
+    "SysRand": "datachain.lib.dc.utils",
     "TextFile": "datachain.lib.file",
     "TreeFile": "datachain.lib.tree_file",
     "Usage": "datachain.llm.types",

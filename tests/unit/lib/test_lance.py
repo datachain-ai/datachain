@@ -17,12 +17,12 @@ import pyarrow as pa
 import pytest
 import sqlalchemy as sa
 from lance.file import LanceFileWriter
-from pydantic import ConfigDict
 
 import datachain as dc
 from datachain.catalog import Catalog
+from datachain.client import publish
 from datachain.client.http import HTTPClient
-from datachain.lib import arrow
+from datachain.lib import arrow, arrow_format, arrow_write, lance_io
 from datachain.lib.dc import C, DatasetPrepareError
 from datachain.lib.file import ArrowRow, File
 from datachain.lib.signal_schema import SignalSchema
@@ -44,7 +44,7 @@ def test_read_lance_select_and_filter_pushdown(
     with monkeypatch.context() as mp:
         mp.setitem(sys.modules, "lance.file", None)
         with pytest.raises(ImportError, match="datachain\\[lance\\]"):
-            arrow._lance_file_reader()
+            lance_io.lance_file_reader()
 
     path = tmp_dir / "rows.lance"
     _write_lance(
@@ -57,7 +57,7 @@ def test_read_lance_select_and_filter_pushdown(
     chain = rl(path.as_uri())
 
     assert chain.select("b").to_values("b") == [30, 20, 10, 10]
-    assert prefetch.call_count == 1
+    assert prefetch.call_count == 0
     picked = rl(path.as_uri(), columns=["payload", "a"], output={"p": str, "x": int})
     assert picked.to_list("p", "x") == [("p0", 3), ("p1", 2), ("p2", 1), ("p3", 1)]
 
@@ -69,7 +69,7 @@ def test_read_lance_select_and_filter_pushdown(
         file=[source.file], lance_fragment=["chapter-1"], session=test_session
     )
     assert rv.parse_tabular(format="lance").to_values("b") == [30, 20, 10, 10]
-    with safe_closing(arrow._LanceDataset(source.file)) as ds:
+    with safe_closing(lance_io.LanceDataset(source.file)) as ds:
         assert ds.take([2, 0, 2]).to_pydict()["payload"] == ["p2", "p0", "p2"]
         assert ds._take_columns(["payload"], [1]).to_pydict() == {"payload": ["p1"]}
         assert ds._readers
@@ -267,7 +267,7 @@ def test_read_lance_directory_schema_drift(tmp_dir, test_session):
 
 
 def test_read_lance_table_pushed_not_in_keeps_null_rows(tmp_dir):
-    from datachain.lib.arrow_filter import to_arrow_filter
+    from datachain.lib.arrow_filter import filter_fields, to_arrow_filter
 
     ds = lance.write_dataset(pa.table({"x": [1, None, 3]}), tmp_dir / "t.lance")
     output = {"x": int | None}
@@ -276,7 +276,7 @@ def test_read_lance_table_pushed_not_in_keeps_null_rows(tmp_dir):
         (C("x").not_in([1, 2]), lambda x: x not in (1, 2)),  # ClickHouse keeps NULL
         (C("x").in_([1, 2]), lambda x: x in (1, 2)),
     ):
-        pushed, _, _ = to_arrow_filter([expr], ds.schema, output)
+        pushed, _, _ = to_arrow_filter([expr], filter_fields(ds.schema, output))
         hits = ds.scanner(filter=pushed).to_table()["x"].to_pylist()
         assert hits == [x for x in rows if keep(x)]
 
@@ -298,7 +298,7 @@ def test_read_lance_filter_on_file_missing_every_read_column(
     _write_lance(d / "b.lance", {"z": [7, 8]})
     chain = dc.read_lance(f"{d.as_uri()}/", session=test_session)
     exprs = (C("x") == 1, C("x").is_(None), C("x") == 0)
-    filtered = mocker.spy(arrow._LanceDataset, "filtered_batches")
+    filtered = mocker.spy(lance_io.LanceDataset, "filtered_batches")
     pushed = [chain.filter(e).order_by("x").to_list("x", "day") for e in exprs]
     assert filtered.call_count == len(exprs)  # file b is read unfiltered
     monkeypatch.setattr(arrow, "to_arrow_filter", lambda *a, **k: None)
@@ -340,9 +340,13 @@ def test_read_lance_http_without_ranges(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="no sparse metadata copy on Windows")
-def test_read_lance_remote_metadata_and_cache(tmp_dir, test_session, monkeypatch):
+def test_read_lance_remote_metadata_and_cache(
+    tmp_dir, tmp_path, test_session, monkeypatch, http_server
+):
+    from tests.conftest import _RangeHandler
+
     path = tmp_dir / "wide.lance"
-    b0, b1 = os.urandom(100_000), os.urandom(100_000)
+    b0, b1 = os.urandom(150_000), os.urandom(150_000)
     emb = pa.array(
         [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], pa.list_(pa.float32(), 4)
     )
@@ -408,6 +412,30 @@ def test_read_lance_remote_metadata_and_cache(tmp_dir, test_session, monkeypatch
     f3 = File(source="http://mock", path="wide3.lance", size=len(raw_bytes))
     rv(file=[f3], settings={"cache": True}).parse_tabular(format="lance")
     assert (downloads, cache.get_total_size()) == (6, 2 * len(raw_bytes))
+    (tmp_path / "b").mkdir(exist_ok=True)
+    shutil.copy(path, tmp_path / "b" / "wide.lance")
+    served_bytes = 0
+    orig_send_head = _RangeHandler.send_head
+
+    def tracked_send_head(self):
+        nonlocal served_bytes
+        body = orig_send_head(self)
+        if self.command == "GET" and isinstance(body, io.BytesIO):
+            served_bytes += len(body.getvalue())
+        return body
+
+    monkeypatch.setattr(_RangeHandler, "send_head", tracked_send_head)
+    s3_session = session_for(
+        test_session, {"aws_endpoint_url": http_server, "anon": True}, False
+    )
+    before_cache = s3_session.catalog.cache.get_total_size()
+    s3_file = s3_session.catalog.get_client("s3://b").get_file_info("wide.lance")
+    s3_chain = dc.read_values(file=[s3_file], session=s3_session).parse_tabular(
+        format="lance"
+    )
+    assert s3_chain.select("id").to_values("id") == [1, 2]
+    assert 0 < served_bytes < len(raw_bytes)
+    assert s3_session.catalog.cache.get_total_size() == before_cache
 
 
 @pytest.mark.skipif(os.name == "nt", reason="no sparse metadata copy on Windows")
@@ -435,7 +463,6 @@ def test_read_lance_remote_wide_file_reads_only_its_metadata(tmp_path, test_sess
 
 
 class Item(dc.DataModel):
-    model_config = ConfigDict(extra="allow")
     a: int
     b: str | None = None
     dt: datetime | None = None
@@ -467,7 +494,7 @@ IT7 = Item(a=7, b="ok")
 NESTED_ROWS = [
     Outer(
         inner=Inner(tag="x", foo__bar=91),
-        items=[Item.model_validate({"a": 1, "extra_k": "e1"})],
+        items=[Item(a=1)],
     ),
     Alt(code=42),
     Outer(
@@ -563,9 +590,33 @@ def test_to_lance_table_struct_layout(tmp_dir, nested_chain):
 
     ds = lance.dataset(path)
     assert [f.count_rows() for f in ds.get_fragments()] == [2, 2]
-    schema = ds.to_table(columns=["o.Outer.inner.foo__bar", "o.Outer.dts"]).schema
+    schema = ds.to_table(
+        columns=["o.Outer.inner.foo__bar", "o.Outer.dts", "o.Outer.items"]
+    ).schema
     assert schema.field("o.Outer.inner.foo__bar").type == pa.int64()
     assert schema.field("o.Outer.dts").type == pa.list_(pa.timestamp("us", tz="UTC"))
+    items = schema.field("o.Outer.items").type
+    assert pa.types.is_list(items) and pa.types.is_struct(items.value_type)
+
+
+@pytest.mark.parametrize("table", [True, False], ids=["table", "file"])
+def test_to_lance_marks_a_column_with_nulls_optional(tmp_dir, test_session, table):
+    path = tmp_dir / "null_mark.lance"
+    arrow_write.write_lance(
+        File.at(path, session=test_session),
+        SignalSchema({"id": int, "w": int}),
+        [[[1], [None]], [[2], [2]]],
+        table=table,
+    )
+
+    meta = (
+        lance.dataset(path).schema.metadata
+        if table
+        else lance_io.lance_file_reader()(str(path)).metadata().schema.metadata
+    )
+    assert SignalSchema.deserialize(
+        dc.json.loads(meta[arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    ).values == {"id": int, "w": int | None}
 
 
 def test_read_lance_shard_without_metadata_reads_optional_as_none(
@@ -671,7 +722,7 @@ def test_to_lance_table_external_mutations_and_error_cleanup(tmp_dir, test_sessi
     fail_path = tmp_dir / "failed_create.lance"
     f_fail = File.at(fail_path, session=test_session)
     with pytest.raises((pa.ArrowInvalid, pa.ArrowTypeError)):
-        arrow.write_lance(
+        arrow_write.write_lance(
             f_fail,
             SignalSchema({"w": int}),
             iter([[[1]], [[1.75]]]),
@@ -687,7 +738,7 @@ def test_to_lance_table_external_mutations_and_error_cleanup(tmp_dir, test_sessi
         if lance.write_dataset(pa.table({"w": [99]}), race_path) or True
     )
     with pytest.raises(FileExistsError, match="Lance table already exists"):
-        arrow.write_lance(f_race, SignalSchema({"w": int}), race_chunks)
+        arrow_write.write_lance(f_race, SignalSchema({"w": int}), race_chunks)
     assert rl(race_path).to_values("w") == [99]
 
 
@@ -699,7 +750,7 @@ def test_lance_s3_and_storage_options(
     ctc = cloud_test_catalog
     rv = partial(dc.read_values, session=ctc.session)
     uri, s_uri = f"{ctc.src_uri}/events.lance", f"{ctc.src_uri}/shards/s.lance"
-    lance_opts = arrow._lance_storage_options(ctc.src_uri, ctc.client_config)
+    lance_opts = lance_io.lance_storage_options(ctc.src_uri, ctc.client_config)
     rv(id=[1, 2, 3], v=[10, 20, 30]).to_lance(
         uri,
         max_rows_per_file=2,
@@ -763,12 +814,21 @@ def test_lance_s3_and_storage_options(
         "endpoint_url": "http://h/a",
         "sas_token": "?sv=1",
     }
+    conn = (
+        "DefaultEndpointsProtocol=http;AccountName=a;"
+        "AccountKey=k1;BlobEndpoint=http://h/a;SharedAccessSignature=?sv=0"
+    )
     az_exp = {
         "azure_storage_account_name": "a",
         "azure_storage_endpoint": "http://h/a",
         "azure_storage_sas_key": "sv=1",
         "allow_http": "true",
         "timeout": "30s",
+    }
+    az_conn_exp = {
+        **az_exp,
+        "azure_storage_account_key": "k1",
+        "azure_storage_sas_key": "sv=0",
     }
     for u, cfg, so, expected in (
         ("s3://b", None, None, None),
@@ -807,6 +867,18 @@ def test_lance_s3_and_storage_options(
         ),
         (
             "az://b",
+            {"connection_string": conn, "sas_token": "?sv=1"},
+            {"timeout": "30s"},
+            az_conn_exp,
+        ),
+        (
+            "az://b",
+            {"connection_string": conn},
+            {"timeout": "30s", "azure_storage_sas_key": "sv=1"},
+            {**az_conn_exp, "azure_storage_sas_key": "sv=1"},
+        ),
+        (
+            "az://b",
             {"client_id": "c", "client_secret": "s", "tenant_id": "t"},
             None,
             {
@@ -829,11 +901,27 @@ def test_lance_s3_and_storage_options(
             },
         ),
     ):
-        assert arrow._lance_storage_options(u, cfg, so) == expected
+        assert lance_io.lance_storage_options(u, cfg, so) == expected
     monkeypatch.delenv("DATACHAIN_GCP_CREDENTIALS")
     for tok, expected in (("google_default", None), ("/k.json", "/k.json")):
-        opts = arrow._lance_storage_options("gs://b", {"token": tok})
+        opts = lance_io.lance_storage_options("gs://b", {"token": tok})
         assert (opts or {}).get("google_service_account") == expected
+    with monkeypatch.context() as mp:
+        mp.setenv("AZURE_STORAGE_CONNECTION_STRING", conn)
+        assert (
+            lance_io.lance_storage_options("az://b", None, {"timeout": "30s"})
+            == az_conn_exp
+        )
+    with pytest.raises(ValueError, match="Azure OIDC"):
+        lance_io.lance_storage_options("az://b", {"credential": object()})
+    with monkeypatch.context() as mp:
+        mp.setenv("AZ_OIDC_CREDENTIAL", '{"client_id":"c"}')
+        with pytest.raises(ValueError, match="Azure OIDC"):
+            lance_io.lance_storage_options("az://b", None)
+        assert lance_io.lance_storage_options("az://b", az_cfg) is not None
+    sfx = "AccountName=a;AccountKey=k;EndpointSuffix=core.chinacloudapi.cn"
+    opts = lance_io.lance_storage_options("az://b", {"connection_string": sfx})
+    assert opts["azure_storage_endpoint"] == "https://a.blob.core.chinacloudapi.cn"
     for scheme in ("http", "https", "hf"):
         with pytest.raises(DatasetPrepareError, match="not supported"):
             dc.read_lance(f"{scheme}://h/t.lance", version=1, session=test_session)
@@ -847,16 +935,28 @@ def test_lance_commit_time_is_timezone_independent(tmp_dir, monkeypatch):
     for tz in ("America/Los_Angeles", "Asia/Tokyo"):
         monkeypatch.setenv("TZ", tz)
         time.tzset()
-        stamps.append(arrow._lance_commit_time(lance.dataset(path)))
+        stamps.append(lance_io.lance_commit_time(lance.dataset(path)))
     monkeypatch.undo()
     time.tzset()
     assert stamps[0] == stamps[1]
 
 
+@pytest.mark.parametrize("table", [True, False])
+def test_read_lance_keeps_required_types(tmp_dir, test_session, table):
+    path = tmp_dir / "req.lance"
+    dc.read_records(
+        [{"id": 1, "s": "a"}, {"id": 2, "s": None}],
+        schema={"id": int, "s": str | None},
+        session=test_session,
+    ).to_lance(path, table=table)
+    vals = dc.read_lance(path, session=test_session).signals_schema.values
+    assert (vals["id"], vals["s"]) == (int, str | None)
+
+
 def test_to_lance_writes_a_file_when_the_buffer_fills(
     tmp_dir, test_session, monkeypatch
 ):
-    monkeypatch.setattr(arrow, "LANCE_WRITE_BUFFER_BYTES", 1)
+    monkeypatch.setattr(arrow_write, "LANCE_WRITE_BUFFER_BYTES", 1)
     path = tmp_dir / "buffered.lance"
     dc.read_values(x=list(range(6)), session=test_session).to_lance(path, chunk_size=2)
 
@@ -888,7 +988,7 @@ def test_read_lance_file_filter_reads_kept_rows_of_other_columns(
     )
     monkeypatch.setattr(arrow.ArrowGenerator, "DEFAULT_BATCH_SIZE", 4)
     chain = dc.read_lance(path.as_uri(), session=test_session)
-    filtered = mocker.spy(arrow._LanceDataset, "filtered_batches")
+    filtered = mocker.spy(lance_io.LanceDataset, "filtered_batches")
 
     def read():
         return (
@@ -963,9 +1063,9 @@ def test_a_failed_copy_removes_only_its_own_file(tmp_path, monkeypatch, replaced
             os.replace(tmp_path / "other", dst)
         raise OSError("no space left")
 
-    monkeypatch.setattr(arrow.shutil, "copyfileobj", fail)
+    monkeypatch.setattr(publish.shutil, "copyfileobj", fail)
     with pytest.raises(OSError, match="no space"):
-        arrow._copy_new(str(src), str(dst))
+        publish._copy_new(str(src), str(dst))
 
     assert (dst.read_bytes() == b"theirs") if replaced else not dst.exists()
 
@@ -996,7 +1096,9 @@ class _LanceExt(pa.ExtensionType):
     ],
 )
 def test_lance_extension_types_read_as_storage_when_nested(make, expected):
-    assert arrow._storage_field(pa.field("a", make(_LanceExt()))).type == expected
+    assert (
+        arrow_format._storage_field(pa.field("a", make(_LanceExt()))).type == expected
+    )
 
 
 def test_read_lance_table_with_nested_lance_extension(tmp_dir, test_session):
@@ -1083,20 +1185,26 @@ def test_read_lance_columns_skip_a_nested_arrow_extension(tmp_dir, test_session)
             None,
             {"azure_storage_account_name": "a"},
         ),
+        (
+            "az://b",
+            {"connection_string": "DefaultEndpointsProtocol=http;AccountName=a"},
+            None,
+            {"azure_storage_account_name": "a", "allow_http": "true"},
+        ),
     ],
 )
 def test_lance_storage_options_merge_the_given_options(uri, cfg, so, expected):
-    assert arrow._lance_storage_options(uri, cfg, so) == expected
+    assert lance_io.lance_storage_options(uri, cfg, so) == expected
 
 
 def test_lance_storage_options_applies_fsspec_gcs_anon_config(monkeypatch):
     from fsspec.config import conf
 
     monkeypatch.setitem(conf, "gs", {"anon": True})
-    assert arrow._lance_storage_options("gs://public/a.lance", {}) == {
+    assert lance_io.lance_storage_options("gs://public/a.lance", {}) == {
         "google_skip_signature": "true"
     }
-    assert arrow._lance_storage_options(
+    assert lance_io.lance_storage_options(
         "gs://public/a.lance", {}, {"google_service_account": "/sa.json"}
     ) == {"google_service_account": "/sa.json"}
 
@@ -1113,7 +1221,7 @@ def test_lance_azure_connection_string_overrides_conf_account_and_key(monkeypatc
             "sas_token": "defaultsas",
         },
     )
-    opts = arrow._lance_storage_options(
+    opts = lance_io.lance_storage_options(
         "az://container/tbl.lance",
         {"connection_string": "AccountName=callaccount;AccountKey=callkey"},
     )
@@ -1131,7 +1239,7 @@ def test_lance_s3_explicit_storage_options_strip_inherited_session_token(monkeyp
         "s3",
         {"key": "OLD-KEY", "secret": "OLD-SECRET", "token": "OLD-TOKEN"},
     )
-    opts = arrow._lance_storage_options(
+    opts = lance_io.lance_storage_options(
         "s3://bucket/tbl.lance",
         {},
         {"AWS_ACCESS_KEY_ID": "NEW-KEY", "AWS_SECRET_ACCESS_KEY": "NEW-SECRET"},
@@ -1146,7 +1254,7 @@ def test_lance_s3_explicit_config_credentials_override_conf_anon_true(monkeypatc
     from fsspec.config import conf
 
     monkeypatch.setitem(conf, "s3", {"anon": True})
-    opts = arrow._lance_storage_options(
+    opts = lance_io.lance_storage_options(
         "s3://bucket/tbl.lance", {"key": "EK", "secret": "ES"}
     )
     assert opts == {"aws_access_key_id": "EK", "aws_secret_access_key": "ES"}
@@ -1155,7 +1263,7 @@ def test_lance_s3_explicit_config_credentials_override_conf_anon_true(monkeypatc
 def test_lance_azure_connection_string_sdk_semantics_and_ini_bool(monkeypatch):
     from fsspec.config import conf
 
-    assert arrow._lance_storage_options(
+    assert lance_io.lance_storage_options(
         "az://c/tbl.lance",
         {"connection_string": "accountname=callacct;accountkey=callkey"},
     ) == {
@@ -1163,7 +1271,7 @@ def test_lance_azure_connection_string_sdk_semantics_and_ini_bool(monkeypatch):
         "azure_storage_account_key": "callkey",
     }
 
-    assert arrow._lance_storage_options(
+    assert lance_io.lance_storage_options(
         "az://c/tbl.lance",
         {
             "connection_string": (
@@ -1177,11 +1285,11 @@ def test_lance_azure_connection_string_sdk_semantics_and_ini_bool(monkeypatch):
         "azure_storage_endpoint": "https://govacct.blob.core.usgovcloudapi.net",
     }
 
-    assert arrow._lance_storage_options(
+    assert lance_io.lance_storage_options(
         "az://c/tbl.lance", {"connection_string": "UseDevelopmentStorage=true"}
     ) == {"azure_storage_use_emulator": "true"}
 
-    assert arrow._lance_storage_options(
+    assert lance_io.lance_storage_options(
         "az://c/tbl.lance",
         {
             "connection_string": (
@@ -1194,7 +1302,7 @@ def test_lance_azure_connection_string_sdk_semantics_and_ini_bool(monkeypatch):
     }
 
     monkeypatch.setitem(conf, "az", {"anon": "false", "account_name": "acct"})
-    assert arrow._lance_storage_options("az://c/tbl.lance", {}) == {
+    assert lance_io.lance_storage_options("az://c/tbl.lance", {}) == {
         "azure_storage_account_name": "acct"
     }
 
@@ -1207,14 +1315,14 @@ def test_lance_s3_short_aliases_and_single_field_override(monkeypatch):
         "s3",
         {"key": "OLDK", "secret": "OLDS", "token": "OLDT"},
     )
-    assert arrow._lance_storage_options(
+    assert lance_io.lance_storage_options(
         "s3://b/tbl.lance",
         {},
         {"access_key_id": "NK", "secret_access_key": "NS"},
     ) == {"access_key_id": "NK", "secret_access_key": "NS"}
 
     monkeypatch.setitem(conf, "s3", {"key": "OLDK", "secret": "OLDS"})
-    assert arrow._lance_storage_options(
+    assert lance_io.lance_storage_options(
         "s3://b/tbl.lance",
         {},
         {"aws_secret_access_key": "NS"},
@@ -1287,14 +1395,32 @@ def test_read_lance_counts_blob_rows_without_reading_blobs(
 
 def test_decode_lance_schema_keeps_nullability():
     schema = pa.schema([pa.field("a", pa.int64(), nullable=False)])
-    assert not arrow._decode_lance_schema(schema, dc_read=True).field("a").nullable
+    assert (
+        not arrow_format.decode_struct_schema(schema, dc_read=True).field("a").nullable
+    )
 
 
-def test_to_lance_file_names_an_existing_file(tmp_dir, test_session):
+def test_to_lance_file_names_an_existing_file(tmp_dir, test_session, mocker):
     chain = dc.read_values(a=[1], session=test_session)
     chain.to_lance(path := tmp_dir / "a.lance", table=False)
+    write = mocker.spy(arrow_write, "write_single_file")
     with pytest.raises(FileExistsError, match="File already exists"):
         chain.to_lance(path, table=False)
+    write.assert_not_called()
+
+
+def test_read_lance_legacy_file_with_null_in_required_column(tmp_path, test_session):
+    schema = pa.schema(
+        [("x", pa.int64())],
+        metadata={
+            arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY: dc.json.dumps(
+                SignalSchema({"x": int}).serialize()
+            ).encode()
+        },
+    )
+    path = tmp_path / "legacy.lance"
+    _write_lance(path, {"x": [1, None]}, schema)
+    assert dc.read_lance(path, session=test_session).to_values("x") == [1, None]
 
 
 def test_read_lance_ignores_datachain_metadata_a_table_outgrew(tmp_dir, test_session):
@@ -1326,11 +1452,34 @@ def test_read_lance_probes_a_bucket_once(tmp_dir, test_session, mocker):
     assert probe.call_count == 1
 
 
-@pytest.mark.parametrize("as_table", [False, True])
-def test_read_lance_hydrates_legacy_file_without_md5(tmp_dir, test_session, as_table):
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+def test_read_lance_legacy_table_with_model_list_as_json(tmp_path, test_session):
+    schema = SignalSchema({"items": list[Item]})
+    physical = pa.schema(
+        [pa.field("items", pa.string(), metadata={b"datachain:json": b"true"})],
+        metadata={
+            arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY: dc.json.dumps(
+                schema.serialize()
+            ).encode()
+        },
+    )
+    path = tmp_path / "legacy.lance"
+    lance.write_dataset(
+        pa.table({"items": ['[{"a":7,"b":"ok"}]']}, schema=physical), path
+    )
+    assert dc.read_lance(path, session=test_session).to_values("items") == [[IT7]]
 
-    chain = dc.read_values(
+
+@pytest.mark.parametrize("as_table", [False, True])
+@pytest.mark.parametrize(
+    "drop_fields", [("md5",), ("is_deleted",), ("md5", "is_deleted")]
+)
+def test_read_lance_hydrates_legacy_file_missing_added_fields(
+    tmp_dir, test_session, as_table, drop_fields
+):
+    key = arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+
+    src = tmp_dir / f"current_{'_'.join(drop_fields)}.lance"
+    dc.read_values(
         file=[
             File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
             File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
@@ -1341,117 +1490,7 @@ def test_read_lance_hydrates_legacy_file_without_md5(tmp_dir, test_session, as_t
         ],
         output={"file": File, "opt_file": File | None},
         session=test_session,
-    )
-    src = tmp_dir / "current.lance"
-    chain.to_lance(src, table=False)
-
-    raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
-    new_fields, new_cols = [], []
-    for f, col in zip(raw.schema, raw.columns, strict=True):
-        if pa.types.is_struct(f.type):
-            sub_fields = [sf for sf in f.type if sf.name != "md5"]
-            sub_arrs = [col.combine_chunks().field(sf.name) for sf in sub_fields]
-            new_fields.append(pa.field(f.name, pa.struct(sub_fields)))
-            new_cols.append(pa.StructArray.from_arrays(sub_arrs, fields=sub_fields))
-        else:
-            new_fields.append(f)
-            new_cols.append(col)
-
-    meta = dict(raw.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-    for ct in ss.get("_custom_types", {}).values():
-        if isinstance(ct, dict) and "fields" in ct:
-            ct["fields"].pop("md5", None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
-    legacy_schema = pa.schema(new_fields, metadata=meta)
-    legacy_table = pa.Table.from_arrays(new_cols, schema=legacy_schema)
-
-    target = tmp_dir / ("legacy_table.lance" if as_table else "legacy_file.lance")
-    if as_table:
-        lance.write_dataset(legacy_table, target)
-    else:
-        with LanceFileWriter(str(target), legacy_schema) as w:
-            for b in legacy_table.to_batches():
-                w.write_batch(b)
-            w.add_schema_metadata(
-                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
-                meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
-            )
-
-    loaded = dc.read_lance(target, session=test_session).order_by("file.path")
-    files = loaded.to_values("file")
-    assert all(isinstance(f, File) for f in files)
-    assert [(f.path, f.md5) for f in files] == [("a.txt", ""), ("b.txt", "")]
-    opts = loaded.to_values("opt_file")
-    assert isinstance(opts[0], File) and opts[0].md5 == ""
-    assert opts[1] is None
-
-    assert dc.read_lance(target, columns=["file.md5"], session=test_session).to_values(
-        "file.md5"
-    ) == ["", ""]
-    assert dc.read_lance(
-        target, columns=["file.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", ""]
-    assert dc.read_lance(
-        target, columns=["opt_file.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", None]
-
-    # Externally dropping a real File column still strips stale DataChain metadata.
-    broken_fields = [
-        pa.field(
-            f.name,
-            pa.struct([sf for sf in f.type if sf.name != "path"]),
-        )
-        if f.name == "file"
-        else f
-        for f in legacy_schema
-    ]
-    decoded = arrow._decode_lance_schema(pa.schema(broken_fields, metadata=meta))
-    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
-
-
-@pytest.mark.parametrize("as_table", [False, True])
-@pytest.mark.parametrize("drop_fields", [("is_deleted",), ("md5", "is_deleted")])
-def test_read_lance_hydrates_legacy_file_without_is_deleted(
-    tmp_dir, test_session, as_table, drop_fields
-):
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-
-    chain = dc.read_values(
-        file=[
-            File(
-                source="gs://b",
-                path="a.txt",
-                size=5,
-                etag="e1",
-                md5="m1",
-                is_deleted=False,
-            ),
-            File(
-                source="gs://b",
-                path="b.txt",
-                size=6,
-                etag="e2",
-                md5="m2",
-                is_deleted=False,
-            ),
-        ],
-        opt_file=[
-            File(
-                source="gs://b",
-                path="opt.txt",
-                size=3,
-                etag="eo",
-                md5="mo",
-                is_deleted=False,
-            ),
-            None,
-        ],
-        output={"file": File, "opt_file": File | None},
-        session=test_session,
-    )
-    src = tmp_dir / "current_del.lance"
-    chain.to_lance(src, table=False)
+    ).to_lance(src, table=False)
 
     raw = lance.file.LanceFileReader(str(src)).read_all().to_table()
     drop_set = set(drop_fields)
@@ -1467,17 +1506,17 @@ def test_read_lance_hydrates_legacy_file_without_is_deleted(
             new_cols.append(col)
 
     meta = dict(raw.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+    ss = json.loads(meta[key])
     for ct in ss.get("_custom_types", {}).values():
         if isinstance(ct, dict) and "fields" in ct:
             for field in drop_set:
                 ct["fields"].pop(field, None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    meta[key] = json.dumps(ss).encode()
     legacy_schema = pa.schema(new_fields, metadata=meta)
     legacy_table = pa.Table.from_arrays(new_cols, schema=legacy_schema)
 
-    decoded = arrow._decode_lance_schema(legacy_schema)
-    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY in (decoded.metadata or {})
+    decoded = arrow_format.decode_struct_schema(legacy_schema, validate_metadata=True)
+    assert key in (decoded.metadata or {})
 
     suffix = "_".join(drop_fields)
     target = tmp_dir / (
@@ -1489,58 +1528,92 @@ def test_read_lance_hydrates_legacy_file_without_is_deleted(
         with LanceFileWriter(str(target), legacy_schema) as w:
             for b in legacy_table.to_batches():
                 w.write_batch(b)
-            w.add_schema_metadata(
-                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
-                meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
-            )
+            w.add_schema_metadata(key.decode(), meta[key].decode())
 
     loaded = dc.read_lance(target, session=test_session).order_by("file.path")
     files = loaded.to_values("file")
-    assert all(isinstance(f, File) for f in files)
-    assert [(f.path, f.is_deleted) for f in files] == [
-        ("a.txt", False),
-        ("b.txt", False),
-    ]
     opts = loaded.to_values("opt_file")
-    assert isinstance(opts[0], File) and opts[0].is_deleted is False
-    assert opts[1] is None
+    assert all(isinstance(f, File) for f in files)
+    defaults = {"md5": "", "is_deleted": False}
+    for field in drop_fields:
+        default = defaults[field]
+        assert [(f.path, getattr(f, field)) for f in files] == [
+            ("a.txt", default),
+            ("b.txt", default),
+        ]
+        assert isinstance(opts[0], File) and getattr(opts[0], field) == default
+        assert opts[1] is None
+        assert dc.read_lance(
+            target, columns=[f"file.{field}"], session=test_session
+        ).to_values(f"file.{field}") == [default, default]
+        assert dc.read_lance(
+            target, columns=[f"file.{field}"], output=["v"], session=test_session
+        ).to_values("v") == [default, default]
+        assert dc.read_lance(
+            target, columns=[f"opt_file.{field}"], output=["v"], session=test_session
+        ).to_values("v") == [default, None]
 
-    assert dc.read_lance(
-        target, columns=["file.is_deleted"], session=test_session
-    ).to_values("file.is_deleted") == [False, False]
-    assert dc.read_lance(
-        target, columns=["file.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, False]
-    assert dc.read_lance(
-        target, columns=["opt_file.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, None]
+    # Externally dropping a real File column still strips stale DataChain metadata.
+    broken_fields = [
+        pa.field(f.name, pa.struct([sf for sf in f.type if sf.name != "path"]))
+        if f.name == "file"
+        else f
+        for f in legacy_schema
+    ]
+    broken = arrow_format.decode_struct_schema(
+        pa.schema(broken_fields, metadata=meta), validate_metadata=True
+    )
+    assert key not in (broken.metadata or {})
 
 
-def test_read_lance_strips_metadata_when_writer_advertised_md5_is_dropped(
-    tmp_dir, test_session
+_WRITER_DROPPED_FILE_CASES = [
+    ("md5", File(source="gs://b", path="a.txt", size=5, etag="e1", md5="abc123")),
+    (
+        "is_deleted",
+        File(
+            source="gs://b",
+            path="gone.txt",
+            size=0,
+            version="deleted:2",
+            etag="",
+            is_latest=False,
+            is_deleted=True,
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("as_table", [False, True])
+@pytest.mark.parametrize(("field", "file_obj"), _WRITER_DROPPED_FILE_CASES)
+def test_read_lance_strips_metadata_when_writer_advertised_file_field_is_dropped(
+    tmp_dir, test_session, as_table, field, file_obj
 ):
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    key = arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
 
-    path = tmp_dir / "modern_table.lance"
-    dc.read_values(
-        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="abc123")],
-        session=test_session,
-    ).to_lance(path)
+    path = tmp_dir / f"modern_{field}_table.lance"
+    dc.read_values(file=[file_obj], session=test_session).to_lance(path)
     ds = lance.dataset(path)
-    ds.drop_columns(["file.md5"])
+    ds.drop_columns([f"file.{field}"])
+    raw_schema = ds.schema
+    if not as_table:
+        path = tmp_dir / f"modern_{field}_file.lance"
+        _write_lance(path, ds.to_table())
+        raw_schema = lance_io.lance_file_reader()(str(path)).metadata().schema
 
-    decoded = arrow._decode_lance_schema(lance.dataset(path).schema)
-    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
+    assert key in raw_schema.metadata
+    decoded = arrow_format.decode_struct_schema(raw_schema, validate_metadata=True)
+    assert key not in (decoded.metadata or {})
     loaded = dc.read_lance(path, session=test_session)
-    assert "file.md5" not in loaded.signals_schema.values
+    assert f"file.{field}" not in loaded.signals_schema.values
     (row_file,) = loaded.to_values("file")
     assert not isinstance(row_file, File)
+    assert not hasattr(row_file, field)
 
 
 def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
     tmp_dir, test_session
 ):
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    key = arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
 
     class OwnedFile(File):
         label: int = 42
@@ -1572,10 +1645,7 @@ def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
     with LanceFileWriter(str(target), reordered_schema) as w:
         for b in reordered_table.to_batches():
             w.write_batch(b)
-        w.add_schema_metadata(
-            DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode(),
-            raw.schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY].decode(),
-        )
+        w.add_schema_metadata(key.decode(), raw.schema.metadata[key].decode())
 
     loaded = dc.read_lance(target, session=test_session)
     (obj,) = loaded.to_values("f")
@@ -1584,79 +1654,78 @@ def test_read_lance_preserves_datachain_type_for_reordered_file_subclass(
     assert obj.md5 == "prior-checksum"
 
 
-def test_read_lance_strips_metadata_when_writer_advertised_is_deleted_is_dropped(
-    tmp_dir, test_session
+@pytest.mark.parametrize(("field", "altered_file"), _WRITER_DROPPED_FILE_CASES)
+def test_read_lance_multi_table_rejects_dropped_writer_file_field(
+    tmp_dir, test_session, field, altered_file
 ):
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-
-    path = tmp_dir / "modern_deleted_table.lance"
-    dc.read_values(
-        file=[
-            File(
-                source="gs://b",
-                path="gone.txt",
-                size=0,
-                version="deleted:2",
-                etag="",
-                is_latest=False,
-                is_deleted=True,
-            )
-        ],
-        session=test_session,
-    ).to_lance(path)
-    ds = lance.dataset(path)
-    ds.drop_columns(["file.is_deleted"])
-
-    decoded = arrow._decode_lance_schema(lance.dataset(path).schema)
-    assert DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY not in (decoded.metadata or {})
-    loaded = dc.read_lance(path, session=test_session)
-    assert "file.is_deleted" not in loaded.signals_schema.values
-    (row_file,) = loaded.to_values("file")
-    assert not isinstance(row_file, File)
-    assert not hasattr(row_file, "is_deleted")
-
-
-def test_read_lance_multi_table_rejects_dropped_writer_md5(tmp_dir, test_session):
-    t1 = tmp_dir / "a_intact.lance"
-    t2 = tmp_dir / "b_altered.lance"
+    t1 = tmp_dir / f"a_intact_{field}.lance"
+    t2 = tmp_dir / f"b_altered_{field}.lance"
     dc.read_values(
         file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
         session=test_session,
     ).to_lance(t1)
-    dc.read_values(
-        file=[File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2")],
-        session=test_session,
-    ).to_lance(t2)
-    lance.dataset(t2).drop_columns(["file.md5"])
+    dc.read_values(file=[altered_file], session=test_session).to_lance(t2)
+    lance.dataset(t2).drop_columns([f"file.{field}"])
 
-    with pytest.raises(ValueError, match=r"missing file\.md5"):
+    with pytest.raises(ValueError, match=rf"missing file\.{field}"):
         dc.read_lance([t1, t2], session=test_session).to_values("file")
 
 
-def test_read_lance_multi_table_rejects_dropped_writer_is_deleted(
+def test_failed_lance_writer_preserves_concurrent_uncommitted_fragment(
     tmp_dir, test_session
 ):
-    t1 = tmp_dir / "a_intact_del.lance"
-    t2 = tmp_dir / "b_altered_del.lance"
-    dc.read_values(
-        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
-        session=test_session,
-    ).to_lance(t1)
-    dc.read_values(
-        file=[
-            File(
-                source="gs://b",
-                path="gone.txt",
-                size=0,
-                version="deleted:2",
-                etag="",
-                is_latest=False,
-                is_deleted=True,
-            )
-        ],
-        session=test_session,
-    ).to_lance(t2)
-    lance.dataset(t2).drop_columns(["file.is_deleted"])
+    shared = tmp_dir / "concurrent.lance"
+    other_frag_path = None
 
-    with pytest.raises(ValueError, match=r"missing file\.is_deleted"):
-        dc.read_lance([t1, t2], session=test_session).to_values("file")
+    def chunks():
+        nonlocal other_frag_path
+        yield [[1]]
+        # Concurrent writer creates an uncommitted fragment before _versions exists.
+        other_frags = lance.fragment.write_fragments(pa.table({"w": [42]}), str(shared))
+        other_frag_path = shared / "data" / str(other_frags[0].files[0].path)
+        assert other_frag_path.exists()
+        yield [[1.75]]
+
+    target = File.at(shared, session=test_session)
+    with pytest.raises((pa.ArrowInvalid, pa.ArrowTypeError)):
+        arrow_write.write_lance(
+            target, SignalSchema({"w": int}), chunks(), max_rows_per_file=1
+        )
+
+    assert other_frag_path is not None and other_frag_path.exists()
+    assert [p.name for p in (shared / "data").iterdir()] == [other_frag_path.name]
+
+
+def test_interrupt_after_lance_commit_preserves_committed_fragments(
+    tmp_dir, test_session, monkeypatch
+):
+    dst = tmp_dir / "interrupted_after_commit.lance"
+    real_commit = lance.LanceDataset.commit
+
+    def commit_then_interrupt(*args, **kwargs):
+        real_commit(*args, **kwargs)
+        raise KeyboardInterrupt("simulated interrupt right after commit")
+
+    monkeypatch.setattr(lance.LanceDataset, "commit", commit_then_interrupt)
+
+    target = File.at(dst, session=test_session)
+    with pytest.raises(KeyboardInterrupt):
+        arrow_write.write_lance(
+            target, SignalSchema({"a": int}), [[[1, 2, 3]]], max_rows_per_file=2
+        )
+
+    committed = lance.dataset(dst)
+    assert committed.to_table().to_pydict() == {"a": [1, 2, 3]}
+    assert sorted(dc.read_lance(dst, session=test_session).to_values("a")) == [1, 2, 3]
+    for frag in committed.get_fragments():
+        for df in frag.data_files():
+            assert (dst / "data" / str(df.path)).exists()
+
+    with pytest.raises(KeyboardInterrupt):
+        arrow_write.write_lance(
+            target, SignalSchema({"a": int}), [[[10, 20]]], mode="overwrite"
+        )
+
+    overwritten = lance.dataset(dst)
+    assert overwritten.to_table().to_pydict() == {"a": [10, 20]}
+    assert dc.read_lance(dst, session=test_session).to_values("a") == [10, 20]

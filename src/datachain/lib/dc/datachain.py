@@ -4,7 +4,6 @@ import inspect
 import io
 import logging
 import os
-import os.path
 import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1775,7 +1774,9 @@ class DataChain:
                 input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
-            signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
+            # A read's sys output sets stored sys columns, not the sys signal.
+            signal_schema=SignalSchema({"sys": Sys})
+            | udf_obj.output.clone_without_sys_signals(),
         )
 
     def _delta_key_specs(self) -> list[tuple[list[str], list[str]]]:
@@ -3274,8 +3275,7 @@ class DataChain:
             columns: Input columns to read, in order. Accepts original or normalized
                 names, e.g. "ZIP Code" or "zip_code". For Parquet or Lance exported by
                 DataChain, it picks signals as `select()` does, e.g. "p.x". Omit to read
-                only the columns the chain uses; all are read with `output` or `column`,
-                or for Parquet or Lance exported by DataChain.
+                only the columns the chain uses; all are read with `output` or `column`.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3297,7 +3297,7 @@ class DataChain:
         """
         from pyarrow.dataset import CsvFileFormat, JsonFileFormat
 
-        from datachain.lib.arrow import _tabular_generator, fix_pyarrow_format
+        from datachain.lib.arrow import fix_pyarrow_format, tabular_generator
 
         # pyarrow reads Parquet when no format is given.
         format = kwargs["format"] = fix_pyarrow_format(
@@ -3318,7 +3318,7 @@ class DataChain:
         if "file" not in self.schema or not self.count():
             raise DatasetPrepareError(self.name, "no files to parse.")
 
-        gen, out = _tabular_generator(
+        gen, out = tabular_generator(
             self, output, column, model_name, source, columns, nrows, **kwargs
         )
         return self.gen(gen, params="file", output=out)  # type: ignore[arg-type]
@@ -3336,95 +3336,39 @@ class DataChain:
         Parameters:
             path: Path or a file-like binary object to save the file. This supports
                 local paths as well as remote paths, such as s3:// or hf:// with fsspec.
-            partition_cols: Column names by which to partition the dataset.
+            partition_cols: Column names by which to partition the dataset. They
+                can't be all of the columns.
             chunk_size: The chunk size of results to read and convert to columnar
                 data, to avoid running out of memory.
             fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
                 when writing (e.g., s3://, gs://, hf://), fsspec-specific options
                 are supported.
 
+        Column types follow the signal types. A `DataModel` signal is written as
+        one column per field, named by its path (`file.path`), `list[Model]` as
+        `list<struct>`, and `dict` as JSON text.
+
         A `Union` signal is written with its `_type_tag` column, which names the arm
         each value holds. Dropping that column loses the arm types on read-back.
         """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        from datachain.lib.arrow_write import write_parquet
 
-        from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-
-        fsspec_fs = None
-
-        if isinstance(path, str) and "://" in path:
-            from datachain.client.fsspec import Client
-
-            client = Client.get_implementation(path)
-            storage = client.storage_uri(client.split_url(path)[0])
-            fs_kwargs = {
-                **self._query.catalog.client_config_for(storage),
-                **(fs_kwargs or {}),
-            }
-
-            if path.startswith("file://"):
-                # pyarrow does not handle file:// uris, and needs a direct path instead.
-                from urllib.parse import urlparse
-
-                path = urlparse(path).path
-                if sys.platform == "win32":
-                    path = os.path.normpath(path.lstrip("/"))
-
-            fsspec_fs = client.create_fs(**fs_kwargs)
-
-        _partition_cols = list(partition_cols) if partition_cols else None
-        signal_schema_metadata = json.dumps(
-            self._effective_signals_schema.serialize(), ensure_ascii=False
-        ).encode("utf-8")
-
-        column_names, column_chunks = self.to_columnar_data_with_names(
+        target = (
+            path
+            if hasattr(path, "write")
+            else File.at(os.fspath(path).rstrip("/" + os.sep), session=self.session)
+        )
+        _, column_chunks = self.to_columnar_data_with_names(
             chunk_size, include_sentinels=True
         )
-
-        parquet_schema = None
-        parquet_writer = None
-        first_chunk = True
-
-        for chunk in column_chunks:
-            # pyarrow infers the best parquet schema from the python types of
-            # the input data.
-            table = pa.Table.from_pydict(
-                dict(zip(column_names, chunk, strict=False)),
-                schema=parquet_schema,
-            )
-
-            # Preserve any existing metadata, and add the DataChain SignalSchema.
-            existing_metadata = table.schema.metadata or {}
-            merged_metadata = {
-                **existing_metadata,
-                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY: signal_schema_metadata,
-            }
-            table = table.replace_schema_metadata(merged_metadata)
-            parquet_schema = table.schema
-
-            if _partition_cols:
-                # Write to a partitioned parquet dataset.
-                pq.write_to_dataset(
-                    table,
-                    root_path=path,
-                    partition_cols=_partition_cols,
-                    filesystem=fsspec_fs,
-                    **kwargs,
-                )
-            else:
-                if first_chunk:
-                    # Write to a single parquet file.
-                    parquet_writer = pq.ParquetWriter(
-                        path, parquet_schema, filesystem=fsspec_fs, **kwargs
-                    )
-                    first_chunk = False
-
-                assert parquet_writer
-                parquet_writer.write_table(table)
-
-        if parquet_writer:
-            parquet_writer.close()
+        write_parquet(
+            target,  # type: ignore[arg-type]
+            self._effective_signals_schema,
+            column_chunks,
+            fs_kwargs=fs_kwargs,
+            partition_cols=list(partition_cols) if partition_cols else None,
+            **kwargs,
+        )
 
     def to_lance(
         self,
@@ -3457,7 +3401,7 @@ class DataChain:
                 merged over translated `fs_kwargs`.
             kwargs: Forwarded to `write_fragments` or `LanceFileWriter`.
         """
-        from datachain.lib.arrow import write_lance
+        from datachain.lib.arrow_write import write_lance
 
         # a backslash ends a name on POSIX
         target = File.at(os.fspath(path).rstrip("/" + os.sep), session=self.session)

@@ -81,12 +81,11 @@ All columns are read when:
 
 - you pass `output`, or `column` to a CSV, Parquet or Lance read (`columns` reads exactly the columns you list);
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
-- the file was written by DataChain;
 - the read is a delta update (`delta=True`, without `delta_unsafe=True`).
 
 Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
-If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and categorical columns; a Lance table also reads every row when Lance can't apply the filter to a column's type). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. It doesn't apply when you pass `columns`, `output` or `column`, to files written by DataChain, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
+If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and categorical columns; a Lance table also reads every row when Lance can't apply the filter to a column's type). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. It doesn't apply when you pass `columns`, `output` or `column`, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 
 For `read_csv()`, `read_parquet()`, `read_lance()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
 
@@ -137,7 +136,7 @@ With `header=False` and no `columns`, `output` is required and supplies names fo
 
 #### Parquet and Lance written by DataChain
 
-A Parquet or Lance file written by `to_parquet()` or `to_lance()` keeps its DataChain schema, so it reads back with the same signals and models. Automatic column projection and filter pushdown do not apply to files written by DataChain; use `columns=` to pick signals as `select()` does:
+A Parquet or Lance file written by `to_parquet()` or `to_lance()` keeps its DataChain schema, so it reads back with the same signals and models. Values are read as stored: model validators, such as `File`'s, don't run on them. For these files, `columns=` picks signals as `select()` does:
 
 ```python
 class Point(dc.DataModel):
@@ -171,6 +170,8 @@ dc.read_parquet("docs.parquet", columns=["value.Text"], output={"t": Text | None
 # t is None where value holds an Image or is None
 ```
 
+A file written by a newer DataChain, in a format this version doesn't read, raises an error that asks to upgrade `datachain` instead of reading wrong values.
+
 With `columns=` or `output=`, one read can't mix these files with ordinary Parquet files. With `source=True`, the default, the reader adds its own `source`, which replaces a `source` stored by an earlier read. A stored `source` you pick with `columns=` is kept instead, and if the name `source` is taken, the reader's is named `c0_source`.
 
 #### Lance tables
@@ -183,7 +184,7 @@ tagged = dc.read_lance("s3://bucket/events.lance", version="v1_release")
 ```
 
 - Pass one path per table; a glob reads every file it matches as a standalone `.lance` file, so use `*.lance`. A single `read_lance()` call cannot mix tables and standalone files — read each and `union()` them.
-- Lance tables are read via range reads and are never cached. Remote standalone `.lance` files are downloaded in full, or cached with `settings(cache=True)`.
+- Lance tables are read via range reads and are never cached. Standalone `.lance` files on S3, GCS, and Azure use range reads, or are cached with `settings(cache=True)`.
 - For table rows, `source.index` is Lance's row id and `source.file` is the fragment file under `data/`.
 - `client_config` takes fsspec option names; `storage_options` takes Lance option names and overrides translated keys.
 

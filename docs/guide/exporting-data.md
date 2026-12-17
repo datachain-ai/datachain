@@ -28,9 +28,15 @@ chain.to_json("output/results.json")
 chain.to_storage("s3://bucket/output/", signal="file")
 ```
 
+### Column layout
+
+- `to_parquet()` stores a `DataModel` signal as one column per field, named by its path, such as `file.path` or `p.x`. Older DataChain versions read this layout too, except values stored as JSON text: a non-null `dict` signal or `DataModel` field, and a `list[Model]` whose model has a `dict` field. Those need a current version; older ones raise an error.
+- `to_lance()` stores `DataModel` signals as Arrow `struct` columns.
+- Both store `list[Model]` as `list<struct>` and `dict` as JSON text.
+
 ### Lance tables
 
-`to_lance()` requires `pip install 'datachain[lance]'`. It writes a versioned Lance table directory by default (`table=True`), storing `DataModel` signals as Arrow `struct` columns so nested fields such as `p.x` work natively in Lance, LanceDB, and DuckDB:
+`to_lance()` requires `pip install 'datachain[lance]'`. It writes a versioned Lance table directory by default (`table=True`); nested fields such as `p.x` work natively as Arrow struct columns:
 
 ```python
 chain.to_lance("s3://bucket/results.lance", mode="overwrite")
