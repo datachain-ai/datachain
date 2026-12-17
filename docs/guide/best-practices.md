@@ -95,6 +95,24 @@ chain.map(emb=compute_embedding).filter(dc.C("file.size") > 10_000).save("large"
 chain.map(emb=compute_embedding).filter(dc.C("file.size") <= 10_000).save("small")
 ```
 
+## Choose Dataset DB vs File-Backed Datasets
+
+- **Dataset DB (`save("name")`)**: use for intermediate stages, iterative exploration, fast repeated SQL queries (`filter`, `group_by`, `merge`, `diff`), and centralized team collaboration.
+- **Your own files (`save("name", to=...)`)**: use for open-format deliverables (Parquet, Lance, CSV/TSV) consumed by external tools (PyTorch, DuckDB, Polars, LanceDB) or large outputs you want directly in your own bucket — instead of calling `save()` followed by `to_parquet()`.
+- **Existing files (`dc.register_dataset(...)`)**: use to version and track existing Parquet, Lance, or CSV files without copying them.
+
+For multi-version or `delta=True` pipelines using `to=`, pass a directory path (`to="s3://bucket/runs"`) or Lance table (`to="s3://bucket/runs.lance"`) rather than a single-file path (`to="out.parquet"`), which is write-once and raises `FileExistsError` on the next version.
+
+```python
+# GOOD -- intermediate in DB for fast re-querying, deliverable in open Parquet files
+scored = chain.map(score=score_item).save("scored_items")
+scored.filter(dc.C("score") >= 0.8).save("training_items", to="s3://bucket/training")
+
+# UNNECESSARY -- duplicates rows and loses lineage on the Parquet file
+training = scored.filter(dc.C("score") >= 0.8).save("training_items")
+training.to_parquet("s3://bucket/training/1.0.0.parquet")
+```
+
 ## Use settings(parallel=True) for Expensive Operations
 
 Always parallelize ML inference, LLM calls, and heavy I/O. Omit for lightweight operations.

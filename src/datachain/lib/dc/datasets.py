@@ -150,10 +150,14 @@ def read_dataset(
         update: If True always checks for newer versions available on Studio, even if
             some version of the dataset exists locally already. If False (default), it
             will only fetch the dataset from Studio if it is not found locally.
-        delta_unsafe: Allow restricted ops in delta: merge, union, subtract,
-            diff, file_diff, agg, group_by, distinct. When multiple delta
-            sources participate in one composed query, this must be enabled on
-            every participating delta source.
+        delta_unsafe: Allow restricted ops inside a delta chain: merge, union,
+            subtract, diff, file_diff, agg, group_by, distinct, unnest,
+            group_runs, sample, and window functions. To run these safely on
+            the full dataset, call `.save()` first — `.save()` executes the
+            delta update and returns a normal (non-delta) DataChain. When
+            multiple delta sources participate in one composed query,
+            `delta_unsafe=True` must be enabled on every participating delta
+            source.
         in_memory: If True, reads from the in-memory session, where chains
             created with `in_memory=True` save. Defaults to False.
 

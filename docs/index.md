@@ -29,7 +29,8 @@
 Prepare training and evaluation datasets for Physical AI, robotics and multimodal models from images,
 video, audio and sensor recordings in S3, GCS, Azure or local storage. Write Python or give your coding
 agent a task; DataChain handles parallel workers, download overlap and checkpoints, and saves typed,
-versioned results for the next question.
+versioned results — either in your own open Parquet, Lance, or CSV files (`save(..., to=...)`), or in
+the Dataset DB (`save(...)`) for fast repeated queries and centralized team collaboration.
 
 Use metadata and model outputs to curate selections, investigate failures and find gaps in data coverage.
 Inventory millions or billions of objects using storage metadata before reading file contents.

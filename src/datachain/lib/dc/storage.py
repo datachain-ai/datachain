@@ -126,11 +126,14 @@ def read_storage(
               (error mode)
             - True: Reprocess records missing from the result dataset (missing mode)
             - None: No retry processing (default)
-        delta_unsafe: Allow restricted ops in delta: merge, union, subtract,
-            diff, file_diff, agg, group_by, distinct. When multiple delta
-            sources participate in one composed query, this must be enabled on
-            every participating delta source. Caller must ensure datasets are
-            consistent and not partially updated.
+        delta_unsafe: Allow restricted ops inside a delta chain: merge, union,
+            subtract, diff, file_diff, agg, group_by, distinct, unnest,
+            group_runs, sample, and window functions. To run these safely on
+            the full dataset, call `.save()` first — `.save()` executes the
+            delta update and returns a normal (non-delta) DataChain. When
+            multiple delta sources participate in one composed query,
+            `delta_unsafe=True` must be enabled on every participating delta
+            source, and the caller must ensure datasets are consistent.
 
     Returns:
         DataChain: A DataChain object containing the file information.

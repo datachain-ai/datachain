@@ -5,10 +5,10 @@
 [![Tests](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml/badge.svg)](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml)
 
 DataChain is a Python library for processing large file collections in S3, GCS, Azure and local storage.
-Run your readers and models over images, video, audio and sensor recordings, then save the results as typed, versioned datasets.
+Run your readers and models over images, video, audio and sensor recordings, then save the results as typed, versioned datasets — either in your own open Parquet, Lance, or CSV files (`save(..., to=...)`) or in DataChain's Dataset DB (`save(...)`) for fast repeated queries and team collaboration.
 
 Query saved metadata to find relevant files, episodes and clips. Build new training selections from existing
-labels, embeddings and features without repeating the original processing. Your coding agent can inspect
+labels, embeddings and features without repeating the original processing. Register existing Parquet, Lance, or CSV lakes with zero copy via `register_dataset()`. Your coding agent can inspect
 the saved results and producing code, then continue the work in a new session.
 
 - **Training and evaluation:** combine metadata and model outputs, select useful examples, and export datasets to training tools.
@@ -106,20 +106,23 @@ episodes = dc.read_lerobot("s3://robolake/droid/droid_100/", anon=True)
 scored = (
     episodes.settings(parallel=4, prefetch=0)
     .map(motion=motion, params=["videos.observation_images_wrist_image_left"])
-    .save("robot_episodes")
+    .save("robot_episodes")  # in Dataset DB for fast follow-up queries
 )
-training = scored.filter(dc.C("motion") >= 10).save("training_episodes")
-training.to_parquet("training_manifest.parquet")
+training = scored.filter(dc.C("motion") >= 10).save(
+    "training_episodes", to="training_manifest"
+)  # open Parquet file per version: training_manifest/1.0.0.parquet
 ```
 
 This [DROID](https://droid-dataset.github.io/) sample records at 15 fps. Each episode keeps the
 camera files and time windows as references; no video repacking, model download or GPU is needed.
+`robot_episodes` stays in the local Dataset DB so follow-up queries run in SQL without re-reading
+files, while `training_episodes` writes a versioned Parquet file (`training_manifest/1.0.0.parquet`)
+you own directly — readable by DataChain, DuckDB, Polars, or PyTorch with full provenance attached.
 A reference run produced:
 
 ```text
 robot_episodes@1.0.0      100 rows
-training_episodes@1.0.0   63 rows
-training_manifest.parquet
+training_episodes@1.0.0   63 rows   -> training_manifest/1.0.0.parquet
 ```
 
 For MCAP sensor logs, create time windows with the same API:
@@ -164,7 +167,12 @@ See the [walkthrough](https://www.datachain.ai/docs/guide/file-pipelines/) for v
 
 ## Where it runs
 
-Locally, dataset rows and provenance live in `.datachain/db` (SQLite); downloaded files use `.datachain/cache`.
+DataChain separates the **dataset registry** (names, versions, schemas, lineage) from **where rows live**:
+
+- **Your own files (`save(..., to=...)` / `register_dataset()`):** store dataset versions as open Parquet, Lance, or CSV/TSV files in your bucket or project with zero vendor lock-in.
+- **Dataset DB (`save(...)`):** store rows in `.datachain/db` (SQLite locally, ClickHouse in Studio) for faster repeated SQL queries, zero storage-path setup, and centralized team collaboration.
+
+Locally, the registry and DB-backed datasets live in `.datachain/db` and downloaded files use `.datachain/cache`.
 Keep that project state for later sessions. Local use needs no DataChain account or server.
 
 Optional [DataChain Studio](https://datachain.ai) adds shared datasets, versions and jobs, with AI-generated descriptions.
