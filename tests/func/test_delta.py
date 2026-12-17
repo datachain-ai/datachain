@@ -16,7 +16,7 @@ from datachain.lib.dc.storage import DEFAULT_DELTA_ON, _delta_keys
 from datachain.lib.file import File, FileRow, ImageFile
 from datachain.lib.utils import DataChainParamsError
 from datachain.toolkit import train_test_split
-from tests.utils import reset_session_job_state
+from tests.utils import reset_session_job_state, skip_if_not_sqlite
 
 
 class DeltaKey(DataModel):
@@ -438,7 +438,7 @@ def test_delta_update_metastore_calls(test_session, mocker):
 
     result = delta_update()
 
-    assert get_dataset.call_count == 13
+    assert get_dataset.call_count == 10
     assert get_project.call_count == 0
     assert record_access.call_count == 7
     assert result.version == "1.0.1"
@@ -2792,3 +2792,39 @@ def test_delta_missing_default_key_names_delta_on_in_error(test_session):
         dc.read_dataset("delta_nofile_src", delta=True, session=test_session).save(
             "delta_nofile_out"
         )
+
+
+@skip_if_not_sqlite
+def test_delta_no_change_recomputes_when_external_output_deleted(
+    tmp_dir, test_session, monkeypatch
+):
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: False)
+    dc.read_values(id=[1, 2], val=["a", "b"], session=test_session).save(
+        "delta_ext_del_src"
+    )
+    out_dir = tmp_dir / "delta_runs"
+
+    def run_delta():
+        reset_session_job_state()
+        return dc.read_dataset(
+            "delta_ext_del_src",
+            session=test_session,
+            delta=True,
+            delta_on="id",
+            delta_compare="val",
+        ).save("delta_ext_del_out", to=out_dir)
+
+    first = run_delta()
+    assert first.version == "1.0.0"
+    backing = out_dir / "1.0.0.parquet"
+    assert backing.exists()
+
+    # Delete the backing external file while leaving the source dataset unchanged.
+    backing.unlink()
+
+    second = run_delta()
+    assert second.version == "1.0.1"
+    assert (out_dir / "1.0.1.parquet").exists()
+    assert sorted(
+        dc.read_dataset("delta_ext_del_out", session=test_session).to_list("id", "val")
+    ) == [(1, "a"), (2, "b")]

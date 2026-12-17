@@ -33,6 +33,7 @@ Never use: `from datachain import File, C, func`
 - `dc.read_lerobot("hf://datasets/lerobot/pusht")` -- LeRobot v3 robotics dataset, one row per episode with lazy `frames` and camera `VideoFragment`s
 - `dc.read_database(query, connection_string)` -- relational databases
 - `dc.read_dataset("name", version="1.0.0")` -- an explicit saved version
+- `dc.register_dataset("logs", "s3://bucket/logs/*.parquet")` -- existing files as a dataset version, without copying
 - `datachain dataset describe NAME --json` -- recorded schema, versions, lineage and code; metadata only
 - `dc.read_pandas(df)`, `dc.read_hf("dataset")` -- in-memory sources
 
@@ -54,6 +55,7 @@ Never use: `from datachain import File, C, func`
 
 ### Save and export
 - `.save("dataset_name")` -- versioned, named dataset (PREFERRED terminal operation)
+- `.save("dataset_name", to="s3://bucket/results.parquet")` or `.save("dataset_name", to="data/results.csv")` -- write a versioned dataset to a Parquet or CSV/TSV file (an extensionless directory such as `to="s3://bucket/runs"` writes one file per version, `runs/1.0.0.parquet`; `.lance` or `format="lance"` writes a versioned Lance table directory)
 - `.persist()` -- anonymous cache for branching
 - `.to_pandas()`, `.to_parquet()`, `.to_lance()`, `.to_csv()`, `.to_json()` -- export formats
 - `.to_pytorch(transform=..., tokenizer=...)` -- iterable PyTorch Dataset for a DataLoader

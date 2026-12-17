@@ -362,34 +362,52 @@ def delta_params_hash(delta_sources: Sequence["DatasetQuery"]) -> str | None:
     return hashlib.sha256("|".join(hashes).encode("utf-8")).hexdigest()
 
 
-def saved_dataset_event(
+def find_save_event(
     metastore,
     job_id: str | None,
     namespace_name: str,
     project_name: str,
     name: str,
-    version: str,
-) -> CheckpointEvent | None:
-    """Return the recorded `DATASET_SAVE_COMPLETED` event for a version, if any."""
+    *,
+    version: str | None = None,
+    chain_hash: str | None = None,
+    include_skipped: bool = False,
+    events_cache: dict[str, list[CheckpointEvent] | None] | None = None,
+) -> tuple[CheckpointEvent | None, bool]:
+    """Return ``(event, events_supported)`` for the latest matching save event."""
     if not job_id:
-        return None
-    full_name = create_dataset_full_name(namespace_name, project_name, name, version)
-    try:
-        events = list(metastore.get_checkpoint_events(job_id=job_id))
-    except NotImplementedError:
-        logger.debug(
-            "Metastore does not support get_checkpoint_events(); "
-            "skipping saved checkpoint metadata lookup for %s",
-            full_name,
-        )
-        return None
+        return None, True
+    if events_cache is not None and job_id in events_cache:
+        events = events_cache[job_id]
+    elif (get_events := getattr(metastore, "get_checkpoint_events", None)) is None:
+        events = None
+    else:
+        try:
+            events = list(get_events(job_id=job_id))
+        except NotImplementedError:
+            events = None
+        if events_cache is not None:
+            events_cache[job_id] = events
+    if events is None:
+        return None, False
+    allowed = (
+        CheckpointEventType.DATASET_SAVE_COMPLETED,
+        *((CheckpointEventType.DATASET_SAVE_SKIPPED,) if include_skipped else ()),
+    )
+    prefix = create_dataset_full_name(namespace_name, project_name, name, version or "")
     for event in reversed(events):
         if (
-            event.event_type == CheckpointEventType.DATASET_SAVE_COMPLETED
-            and event.dataset_name == full_name
+            event.event_type in allowed
+            and event.dataset_name
+            and (
+                event.dataset_name == prefix
+                if version is not None
+                else event.dataset_name.startswith(prefix)
+            )
+            and (chain_hash is None or event.checkpoint_hash == chain_hash)
         ):
-            return event
-    return None
+            return event, True
+    return None, True
 
 
 def saved_delta_params_hash(
@@ -401,43 +419,11 @@ def saved_delta_params_hash(
     version: str,
 ) -> str | None:
     """Return the recorded `delta_params_hash` for a saved dataset version, if any."""
-    event = saved_dataset_event(
-        metastore, job_id, namespace_name, project_name, name, version
+    event, _ = find_save_event(
+        metastore, job_id, namespace_name, project_name, name, version=version
     )
-    if event is None:
-        return None
-    val = (event.details or {}).get("delta_params_hash")
+    val = (event.details or {}).get("delta_params_hash") if event else None
     return val if isinstance(val, str) else None
-
-
-def checkpoint_version_matches(
-    metastore,
-    job_id: str | None,
-    namespace_name: str,
-    project_name: str,
-    name: str,
-    version: str,
-    chain_hash: str,
-    params_hash: str | None,
-) -> bool:
-    """Return False if a candidate checkpoint version disagrees with the request."""
-    event = saved_dataset_event(
-        metastore, job_id, namespace_name, project_name, name, version
-    )
-    if (
-        event is not None
-        and event.checkpoint_hash is not None
-        and event.checkpoint_hash != chain_hash
-    ):
-        return False
-    if params_hash is not None:
-        saved_params = (
-            (event.details or {}).get("delta_params_hash")
-            if event is not None
-            else None
-        )
-        return saved_params == params_hash
-    return True
 
 
 def _sources_match_dependencies(

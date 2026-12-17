@@ -32,7 +32,7 @@ from huggingface_hub.utils import _http, get_session
 
 from datachain.asyn import get_loop
 from datachain.cache import Cache
-from datachain.client.hf import HfClient
+from datachain.client.hf import HfClient, _hf_path
 from datachain.client.hf_file_system import HubListing, PinnedHfFileSystem
 from datachain.lib.file import File
 
@@ -327,8 +327,18 @@ def test_get_file_info_requests_expanded_info():
     client._fs._info.assert_awaited_once_with(
         "hf://datasets/org/repo/path/to/file.parquet", expand_info=True, refresh=True
     )
-    assert file.version == "commit123"
-    assert file.last_modified == commit_date
+    assert (file.version, file.etag, file.last_modified) == (
+        "commit123",
+        "abc123",
+        commit_date,
+    )
+    client.get_file_info("path/to/file.parquet", version_id="commit123")
+    client._fs._info.assert_awaited_with(
+        "hf://datasets/org/repo@commit123/path/to/file.parquet",
+        revision="commit123",
+        expand_info=True,
+        refresh=True,
+    )
 
 
 def test_upload_requests_expanded_info_for_returned_file():
@@ -414,6 +424,26 @@ def test_open_object_huggingface_block_size_zero_reads_only_asked_bytes(
     assert [(start, end) for _, start, end in requests] == [
         (len(raw) - 10, len(raw) - 5)
     ]
+
+
+def test_hf_path_normalizes_the_uri_and_pins_the_revision(monkeypatch):
+    import huggingface_hub.utils as hf_utils
+
+    monkeypatch.setattr(
+        hf_utils,
+        "parse_hf_uri",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected")),
+        raising=False,
+    )
+    c1 = "1" * 40
+    assert _hf_path("hf://datasets/org/repo@main/data/a@b.pq") == (
+        "hf://datasets/org/repo/data/a@b.pq"
+    )
+    assert _hf_path("hf://models/org/repo@main/a.pq") == "hf://org/repo/a.pq"
+    assert (
+        _hf_path("hf://datasets/org/repo@refs/convert/parquet/default/0.pq", c1)
+        == f"hf://datasets/org/repo@{c1}/default/0.pq"
+    )
 
 
 @pytest.mark.parametrize("block_size", [None, 0])

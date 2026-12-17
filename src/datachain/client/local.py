@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from fsspec.implementations.local import LocalFileSystem
 
 from datachain.fs.utils import path_to_fsspec_uri
+from datachain.lib.external_storage import blob_sha1
 from datachain.lib.file import File
 
 from .fsspec import Client
@@ -150,6 +151,16 @@ class FileClient(Client):
     async def _get_current_file(self, file: "File") -> "File":
         info = self.fs.info(file.get_fs_path())
         return self.info_to_file(info, file.path)
+
+    async def get_current_etag(self, file: "File") -> str:
+        current = await self._get_current_file(file)
+        if not file.etag.startswith("git:"):
+            return current.etag
+        if current.etag == file.version and (
+            file.size < 0 or current.size == file.size
+        ):
+            return file.etag
+        return f"git:{blob_sha1(file.get_fs_path())}"
 
     @staticmethod
     def validate_file_path(path: str) -> None:

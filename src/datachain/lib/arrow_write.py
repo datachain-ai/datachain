@@ -5,7 +5,7 @@ import errno
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
@@ -26,32 +26,43 @@ from datachain.client.publish import (
     written_file_info,
 )
 from datachain.client.s3 import ClientS3
+from datachain.dataset import DatasetStatus
 from datachain.lib.arrow_format import (
     DATACHAIN_FORMAT_VERSION,
+    DATACHAIN_LANCE_OWNER_KEY,
     DATACHAIN_TABLE_VERSION_KEY,
     PARQUET_FORMAT_VERSION,
+    add_leaves,
+    leaf_batch,
     optional_unless_null_free,
     parquet_metadata,
     parquet_schema,
     to_arrow,
 )
+from datachain.lib.data_model import union_layout
+from datachain.lib.external_storage import HIVE_NULL
 from datachain.lib.file import File
 from datachain.lib.lance_io import (
     has_lance_versions,
     holds_non_lance,
+    lance_commit_time,
     lance_storage_options,
     lance_table_version,
     nest_lance,
+    open_lance_dataset,
     require_lance,
 )
+from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
 from datachain.utils import _validate_positive_int, safe_closing
 
 if TYPE_CHECKING:
+    from datachain.lib.arrow_format import Leaf
     from datachain.lib.dc.datachain import DataChain
+    from datachain.lib.external import ExternalDatasetWrite
 
-# A Hive directory's value for null, as Hive, Spark and pyarrow write it.
-HIVE_NULL = "__HIVE_DEFAULT_PARTITION__"
+
+_COMPLETE_LANCE_STATUSES = (DatasetStatus.COMPLETE, DatasetStatus.REMOVED)
 _DEFAULT_MAX_ROWS_PER_FILE = 1024 * 1024
 DEFAULT_SHARD_ROW_GROUP_BYTES = 32 * 2**20
 # Rows buffered for one Lance data file, at most; Lance reads a stream on its own
@@ -64,22 +75,42 @@ def _write_parquet_tables(
     signal_schema: SignalSchema,
     schema: pa.Schema,
     tables: Iterable[pa.Table],
+    *,
+    target: File | None = None,
     **kwargs: Any,
-) -> None:
+) -> SignalSchema:
     null_free = set(schema.names)
     with (
         pa.OSFile(sink, "wb") if isinstance(sink, str) else nullcontext(sink) as out,
         pq.ParquetWriter(out, schema, **kwargs) as writer,
     ):
-        for table in tables:
-            null_free &= _null_free(table)
+        for table in _checked_tables(tables, signal_schema, null_free, target):
             writer.write_table(table)
         marked = _marked_signal_schema(signal_schema, null_free)
-        meta = parquet_metadata(marked, PARQUET_FORMAT_VERSION)
-        arrow_schema = base64.b64encode(
-            schema.with_metadata(meta).serialize().to_pybytes()
-        )
-        writer.add_key_value_metadata({**meta, b"ARROW:schema": arrow_schema})
+        _write_parquet_metadata(writer, schema, marked)
+    return marked
+
+
+def _write_parquet_metadata(
+    writer: pq.ParquetWriter, schema: pa.Schema, marked: SignalSchema
+) -> None:
+    meta = parquet_metadata(marked, PARQUET_FORMAT_VERSION)
+    arrow_schema = base64.b64encode(schema.with_metadata(meta).serialize().to_pybytes())
+    writer.add_key_value_metadata({**meta, b"ARROW:schema": arrow_schema})
+
+
+def _checked_tables(
+    tables: Iterable[pa.Table],
+    signal_schema: SignalSchema,
+    null_free: set[str],
+    target: File | None,
+) -> Iterator[pa.Table]:
+    leaves = _required_nested_leaves(signal_schema) if target is not None else []
+    for table in tables:
+        if leaves and target is not None and table.num_rows:
+            leaf_batch(target, leaves, table)
+        null_free.intersection_update(_null_free(table))
+        yield table
 
 
 def write_single_file(
@@ -89,6 +120,7 @@ def write_single_file(
     *,
     fs_kwargs: dict[str, Any] | None = None,
     mode: str = "overwrite",
+    save: "ExternalDatasetWrite | None" = None,
     **kwargs: Any,
 ) -> File | None:
     if not isinstance(target, File) and mode != "overwrite":
@@ -96,14 +128,21 @@ def write_single_file(
     schema = parquet_schema(signal_schema)
     committed: list[File] = []
     stage_cm = (
-        staged_file(target, fs_kwargs, mode=mode, committed=committed)
+        staged_file(target, fs_kwargs, mode=mode, committed=committed, save=save)
         if isinstance(target, File)
         else staged_stream(target)
     )
     with safe_closing(column_chunks), stage_cm as sink:
-        _write_parquet_tables(
-            sink, signal_schema, schema, _tables(schema, column_chunks), **kwargs
+        marked = _write_parquet_tables(
+            sink,
+            signal_schema,
+            schema,
+            _tables(schema, column_chunks),
+            target=target if save is not None and isinstance(target, File) else None,
+            **kwargs,
         )
+        if save is not None:
+            save.signal_schema = marked
     return committed[0] if isinstance(target, File) else None
 
 
@@ -142,7 +181,56 @@ def to_lance(
     )
 
 
-def write_lance(
+def _lance_owner(ds: Any) -> str | None:
+    raw = (ds.schema.metadata or {}).get(DATACHAIN_LANCE_OWNER_KEY)
+    return raw.decode("utf-8") if isinstance(raw, bytes) else None
+
+
+def _can_rebase_orphan_lance(
+    target: File,
+    storage_options: dict[str, Any] | None,
+    head_ds: Any,
+    expected_head: dict[str, Any] | None,
+    owners: Mapping[str, int] | None,
+) -> bool:
+    """Whether ``head_ds`` is an unfinalized commit of this dataset with no later
+    commits."""
+    head_meta = head_ds.schema.metadata or {}
+    head_ver = int(head_ds.version)
+    head_owner = _lance_owner(head_ds)
+    if (
+        head_meta.get(DATACHAIN_TABLE_VERSION_KEY) != str(head_ver).encode()
+        or head_owner is None
+        or (
+            owners is not None
+            and head_owner in owners
+            and owners[head_owner] != DatasetStatus.FAILED
+        )
+    ):
+        return False
+    if expected_head is None:
+        return (
+            head_ver == 1
+            and owners is not None
+            and owners.get(head_owner) == DatasetStatus.FAILED
+        )
+    if head_ver != int(expected_head["version"]) + 1 or owners is None:
+        return False
+    pin = {
+        "source": target.source,
+        "path": target.path,
+        **expected_head,
+        "storage_options": storage_options,
+    }
+    try:
+        prev_ds = open_lance_dataset(target, pin)
+    except (OSError, ValueError):
+        return False
+    prev_owner = _lance_owner(prev_ds)
+    return prev_owner is not None and owners.get(prev_owner) in _COMPLETE_LANCE_STATUSES
+
+
+def write_lance(  # noqa: C901, PLR0912, PLR0915
     target: File,
     signal_schema: SignalSchema,
     column_chunks: Iterable[Sequence[list[Any]]],
@@ -151,8 +239,17 @@ def write_lance(
     table: bool = True,
     fs_kwargs: dict[str, Any] | None = None,
     storage_options: dict[str, Any] | None = None,
+    save: "ExternalDatasetWrite | None" = None,
+    expected_head: dict[str, Any] | None = None,
+    owner: str | None = None,
+    history: Callable[[], Mapping[str, int]] | None = None,
     **kwargs: Any,
 ) -> File | None:
+    """`expected_head`, a table's recorded `version` and `timestamp`, makes an
+    overwrite require that the table's current head still holds that commit.
+    `owner`, when provided, records the committing version's immutable identity;
+    `history` returns ``{owner_uuid: status}`` for this dataset's other versions
+    to validate overwrite ownership and safe orphan recovery."""
     with safe_closing(column_chunks):
         if mode not in ("create", "overwrite"):
             raise ValueError(f"Unsupported mode {mode!r}")
@@ -176,7 +273,7 @@ def write_lance(
         )
         client.fs.invalidate_cache(dst_path)
         uri = client.get_uri(target.path)
-        if has_table and (not table or mode == "create"):
+        if has_table and not table:
             raise FileExistsError(errno.EEXIST, "Lance table already exists", uri)
         if not table:
             exists = False
@@ -195,9 +292,53 @@ def write_lance(
             raise FileExistsError(
                 errno.EEXIST, "Not a Lance table, already exists", uri
             )
-        if has_table and version is None:
-            version = lance.dataset(dst_path, storage_options=opts).version
+        rebased = False
         read_ver = version or 0
+        if has_table:
+            head_ds = lance.dataset(dst_path, storage_options=opts)
+            owners = history() if history is not None else None
+            read_ver = int(head_ds.version)
+            # Verify the current head matches the expected version, timestamp, and
+            # writer owner so an intervening commit or registered table cannot be
+            # silently overwritten. Allow rebasing only onto an unfinalized orphan
+            # commit of this dataset with no commits on top of it.
+            if mode == "create" or (
+                expected_head is not None and read_ver > int(expected_head["version"])
+            ):
+                if not _can_rebase_orphan_lance(
+                    target, storage_options, head_ds, expected_head, owners
+                ):
+                    raise FileExistsError(
+                        errno.EEXIST, "Lance table already exists", uri
+                    )
+                rebased = True
+            elif expected_head is not None:
+                if read_ver != int(expected_head["version"]):
+                    raise FileExistsError(
+                        errno.EEXIST, "Lance table already exists", uri
+                    )
+                pin = {"source": target.source, "path": target.path, **expected_head}
+                try:
+                    pinned_ds = open_lance_dataset(
+                        target, pin | {"storage_options": storage_options}
+                    )
+                except (OSError, ValueError) as exc:
+                    raise FileExistsError(
+                        errno.EEXIST, "Lance table already exists", uri
+                    ) from exc
+                head_owner = _lance_owner(pinned_ds)
+                owned = (
+                    head_owner is not None
+                    and owners.get(head_owner) in _COMPLETE_LANCE_STATUSES
+                    if owners is not None
+                    else owner is None or head_owner == owner
+                )
+                if not owned:
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        "Lance table is not owned by this dataset",
+                        uri,
+                    )
         lance_meta = parquet_metadata(signal_schema, DATACHAIN_FORMAT_VERSION)
         raw_schema = pa.schema(nest_lance(s)[0], metadata=lance_meta)
         created_dir = isinstance(client.fs, LocalFileSystem) and not os.path.exists(
@@ -208,17 +349,22 @@ def write_lance(
         buf: list[pa.RecordBatch] = []
         null_free = set(s.names)
         rows = size = 0
+        write_mode = "overwrite" if rebased else mode
         write_frags = partial(
             lance.fragment.write_fragments,
             dataset_uri=dst_path,
             schema=raw_schema,
-            mode=mode,
+            mode=write_mode,
             storage_options=opts,
             **kwargs,
         )
         try:
-            for tbl in _tables(s, column_chunks):
-                null_free &= _null_free(tbl)
+            for tbl in _checked_tables(
+                _tables(s, column_chunks),
+                signal_schema,
+                null_free,
+                target if save is not None else None,
+            ):
                 buf.append(
                     pa.RecordBatch.from_arrays(
                         nest_lance(s, tbl.columns)[1], schema=raw_schema
@@ -235,13 +381,15 @@ def write_lance(
             if buf:
                 fragments.extend(write_frags(buf))
             marked = _marked_signal_schema(signal_schema, null_free)
-            lance.LanceDataset.commit(
+            commit_meta = parquet_metadata(marked, DATACHAIN_FORMAT_VERSION) | {
+                DATACHAIN_TABLE_VERSION_KEY: str(read_ver + 1).encode()
+            }
+            if owner is not None:
+                commit_meta[DATACHAIN_LANCE_OWNER_KEY] = owner.encode("utf-8")
+            committed_ds = lance.LanceDataset.commit(
                 dst_path,
                 lance.LanceOperation.Overwrite(
-                    raw_schema.with_metadata(
-                        parquet_metadata(marked, DATACHAIN_FORMAT_VERSION)
-                        | {DATACHAIN_TABLE_VERSION_KEY: str(read_ver + 1).encode()}
-                    ),
+                    raw_schema.with_metadata(commit_meta),
                     fragments,
                 ),
                 read_version=read_ver,
@@ -249,18 +397,29 @@ def write_lance(
                 storage_options=opts,
                 enable_stable_row_ids=kwargs.get("enable_stable_row_ids"),
             )
+            if save is not None:
+                save.published_uri = uri
         except BaseException as exc:
             if isinstance(client.fs, LocalFileSystem):
                 _cleanup_local_lance_fragments(dst_path, fragments, created_dir)
             msg = str(exc).lower()
-            if mode == "create" and (
+            # A table replaced under a bound overwrite conflicts or lacks read_ver.
+            bound = expected_head is not None or rebased
+            if (mode == "create" or bound) and (
                 isinstance(exc, lance.commit.CommitConflictError)
                 or "already exists" in msg
+                or (bound and "was not found" in msg)
             ):
                 raise FileExistsError(
                     errno.EEXIST, "Lance table already exists", uri
                 ) from exc
             raise
+        if save is not None:
+            save.signal_schema = marked
+            save.table = {
+                "version": int(committed_ds.version),
+                "timestamp": lance_commit_time(committed_ds),
+            }
         return None
 
 
@@ -693,6 +852,21 @@ def _marked_signal_schema(
 ) -> SignalSchema:
     """The signal schema with each signal holding a null optional."""
     return SignalSchema(optional_unless_null_free(signal_schema.values, null_free))
+
+
+def _required_nested_leaves(signal_schema: SignalSchema) -> list["Leaf"]:
+    leaves: list[Leaf] = []
+    for name, anno in signal_schema.values.items():
+        if name != "sys" and (
+            ModelStore.is_pydantic(anno) or union_layout(anno) is not None
+        ):
+            add_leaves(
+                leaves,
+                anno if ModelStore.is_pydantic(anno) else anno | None,
+                name,
+                None,
+            )
+    return leaves
 
 
 def _partition_parts(

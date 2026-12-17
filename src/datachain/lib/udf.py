@@ -400,6 +400,7 @@ class UDFBase(AbstractUDF):
         ```
     """
 
+    _is_external: bool = False
     is_input_batched = False
     is_output_batched = False
     udf_kind = "map"  # named in output errors: map, gen or agg
@@ -416,6 +417,10 @@ class UDFBase(AbstractUDF):
         self.params: SignalSchema | None = None
         self.output = None
         self._func = None
+
+    @property
+    def is_external(self) -> bool:
+        return self._is_external
 
     def project(
         self, names: set[str] | None, filters: Sequence[Any] = ()

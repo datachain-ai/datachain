@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         read_values,
         read_webdataset,
         read_zarr,
+        register_dataset,
         skip_execution,
     )
 
@@ -163,6 +164,7 @@ _LAZY = {
     "read_values": "datachain.lib.dc:read_values",
     "read_webdataset": "datachain.lib.dc:read_webdataset",
     "read_zarr": "datachain.lib.dc:read_zarr",
+    "register_dataset": "datachain.lib.dc:register_dataset",
     "skip_execution": "datachain.lib.dc:skip_execution",
 }
 
@@ -245,6 +247,7 @@ __all__ = [
     "read_values",
     "read_webdataset",
     "read_zarr",
+    "register_dataset",
     "skip_execution",
 ]
 

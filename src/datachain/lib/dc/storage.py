@@ -484,16 +484,25 @@ class Listing:
 
     def __iter__(self) -> Iterator[FileRow]:
         """List the storage, yielding `dc.FileRow` rows."""
-        return itertools.chain.from_iterable(self._pages())  # type: ignore[arg-type]
+        return itertools.chain.from_iterable(self._pages())
 
-    def _pages(self) -> Iterator[Sequence[tuple]]:
+    def _pages(self, *, exclude_hidden: bool = False) -> Iterator[Sequence[FileRow]]:
         session = self._session or Session.active()
         cache = session.catalog.cache if session else None
         config = _listing_config(self.uris, self.client_config, self.versions)
         for source in self._sources(cache):
+            root = ""
+            if exclude_hidden:
+                if any(
+                    p.startswith(".datachain-staging-")
+                    for p in source.uri.replace("\\", "/").split("/")
+                ):
+                    continue
+                root = Client.parse_url(source.uri)[1].rstrip("/") + "/"
             if isinstance(source, _Object):
                 info = listing_lib.get_file_info(source.uri, cache, self.client_config)
-                yield [listing_lib.file_row(info)]
+                if not exclude_hidden or not info.name.startswith((".", "_")):
+                    yield [listing_lib.file_row(info)]
                 continue
             if source.scope is None:
                 pages = listing_lib.list_pages(source.uri, cache, config)
@@ -504,7 +513,11 @@ class Listing:
             # current objects, as read_storage's chain: a listing with versions
             # holds old ones too, listed for the version ids of current ones
             latest = self.versions is True
-            if source.filters == (listing_lib.PathFilter(),) and not latest:
+            if (
+                not exclude_hidden
+                and source.filters == (listing_lib.PathFilter(),)
+                and not latest
+            ):
                 yield from pages
                 continue
             matchers = [f.matcher() for f in source.filters]
@@ -513,6 +526,11 @@ class Listing:
                     r
                     for r in page
                     if not latest or r[_IS_LATEST]
+                    if not exclude_hidden
+                    or not any(
+                        part.startswith((".", "_"))
+                        for part in r[_PATH].removeprefix(root).split("/")
+                    )
                     for match in matchers
                     if match(r[_PATH])
                 ]

@@ -452,6 +452,8 @@ def _lance_source(  # noqa: PLR0911
     tmp: list[Cache],
     metadata_only: bool,
     storage_options: dict[str, Any] | None = None,
+    *,
+    use_cache: bool = True,
 ) -> tuple[str, dict[str, str] | None]:
     assert file._catalog is not None
     client = file._catalog.get_client(file.source)
@@ -466,7 +468,7 @@ def _lance_source(  # noqa: PLR0911
             f"'{file.path}' is inside a Lance table directory; "
             "pass the table path to read_lance (one path per table)"
         )
-    if path := file.get_local_path():
+    if use_cache and (path := file.get_local_path()):
         return path, None
     if isinstance(client.fs, LocalFileSystem):
         client.check_unchanged(file)
@@ -605,6 +607,7 @@ class LanceTableDataset:
             columns=raw_cols,
             batch_size=step,
             with_row_id=True,
+            limit=kw.get("limit"),
             blob_handling="all_binary",
         )
         batches: Iterable[pa.RecordBatch] | None = None
@@ -658,6 +661,7 @@ class LanceDataset:
         schema: pa.Schema | None = None,
         *,
         datachain_read: bool = False,
+        use_cache: bool = True,
         metadata_only: bool = False,
         storage_options: dict[str, Any] | None = None,
     ):
@@ -667,7 +671,7 @@ class LanceDataset:
         try:
             reader_cls = lance_file_reader()
             self._path, self._storage_options = _lance_source(
-                file, self._tmp, metadata_only, storage_options
+                file, self._tmp, metadata_only, storage_options, use_cache=use_cache
             )
             if (
                 file.size == 0
@@ -697,19 +701,25 @@ class LanceDataset:
             raise
 
     def _read_batches(
-        self, columns: Sequence[str], step: int
+        self, columns: Sequence[str], step: int, limit: int | None = None
     ) -> Iterator[pa.RecordBatch]:
-        if not self.num_rows:
+        nrows = self.num_rows if limit is None else min(limit, self.num_rows)
+        if not nrows:
             return
         cols = [c for c in columns if c in self._physical_schema.names]
         if not cols:
-            for start in range(0, self.num_rows, step):
-                n = min(step, self.num_rows - start)
+            for start in range(0, nrows, step):
+                n = min(step, nrows - start)
                 empty = pa.RecordBatch.from_arrays([pa.nulls(n)], names=["_"])
                 yield _align_lance(empty.select([]), self.schema, columns, self._dc)
             return
         reader = self._reader(cols)
-        for b in reader.read_all(batch_size=step).to_batches():
+        batches = (
+            reader.read_all(batch_size=step)
+            if limit is None
+            else reader.read_range(0, nrows, batch_size=step)
+        )
+        for b in batches.to_batches():
             yield _align_lance(b, self.schema, columns, self._dc)
 
     def _reader(self, cols: list[str]) -> Any:
@@ -742,7 +752,7 @@ class LanceDataset:
     def to_batches(self, **kw: Any) -> Iterator[pa.RecordBatch]:
         columns = list(self.schema.names if (c := kw.get("columns")) is None else c)
         step = kw.get("batch_size") or DEFAULT_BATCH_SIZE
-        return self._read_batches(columns, step)
+        return self._read_batches(columns, step, kw.get("limit"))
 
     def filtered_batches(
         self,

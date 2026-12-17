@@ -34,6 +34,7 @@ from sqlalchemy.sql.selectable import (
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
+from datachain import json
 from datachain.catalog import catalog as _catalog
 from datachain.checkpoint import Checkpoint, CheckpointStatus
 from datachain.checkpoint_event import (
@@ -48,11 +49,12 @@ from datachain.data_storage.schema import (
     partition_columns,
     parts_table_name,
 )
-from datachain.dataset import DatasetDependency
+from datachain.dataset import DatasetDependency, DatasetStatus
 from datachain.error import (
     DataChainError,
     DatasetInvalidVersionError,
     DatasetNotFoundError,
+    DatasetVersionNotFoundError,
     QueryScriptAbortError,
     QueryScriptCancelError,
     TableMissingError,
@@ -110,7 +112,7 @@ if TYPE_CHECKING:
     from datachain.catalog import Catalog
     from datachain.data_storage import AbstractWarehouse
     from datachain.data_storage.warehouse import UnnestColumnSpec
-    from datachain.dataset import DatasetRecord
+    from datachain.dataset import DatasetRecord, DatasetVersion
     from datachain.lib.udf import UDFAdapter, UDFPart, UDFResult
     from datachain.query.pair_by import SQLPairBy
 
@@ -124,13 +126,7 @@ DatasetDependencyType = tuple["DatasetRecord", str]
 
 
 def _apply_child_query(dq: "DatasetQuery", temp_tables: list[str]) -> sa.Select:
-    before = len(dq.temp_table_names)
-    try:
-        return dq.apply_steps(_use_env_chunk=False).select()
-    finally:
-        transferred = dq.temp_table_names[before:]
-        del dq.temp_table_names[before:]
-        temp_tables.extend(transferred)
+    return dq.apply_steps(temp_tables=temp_tables, _use_env_chunk=False).select()
 
 
 logger = logging.getLogger("datachain")
@@ -434,6 +430,14 @@ class QueryStep:
     dataset: "DatasetRecord"
     dataset_version: str
 
+    @property
+    def version_obj(self) -> "DatasetVersion":
+        return self.dataset.get_version(self.dataset_version)
+
+    @property
+    def is_external(self) -> bool:
+        return self.version_obj.is_external
+
     def _record_access(self) -> None:
         self.catalog.metastore.record_dataset_version_access(
             self.dataset,
@@ -482,14 +486,66 @@ class QueryStep:
         ds_id = dr.table.name.rsplit("_", 1)[-1]
         return self._step_result(dr.table, f"__ds_t_{ds_id}")
 
+    def _resolve_complete_external(self) -> "DatasetVersion":
+        version = self.version_obj
+        proj = self.dataset.project
+        try:
+            ds = self.catalog.metastore.get_dataset(
+                self.dataset.name,
+                namespace_name=proj.namespace.name,
+                project_name=proj.name,
+                versions=[self.dataset_version],
+                include_incomplete=False,
+            )
+            current = ds.get_version(self.dataset_version)
+            if current.uuid != version.uuid or current.status != DatasetStatus.COMPLETE:
+                raise DatasetVersionNotFoundError
+        except (DatasetNotFoundError, DatasetVersionNotFoundError) as exc:
+            tbl = self.catalog.warehouse.dataset_table_name(
+                self.dataset, self.dataset_version
+            )
+            raise TableMissingError(f"Table {tbl} not found") from exc
+        return current
+
+    def external_count(self, session: Session) -> int | None:
+        """Return the verified row count of an external version without
+        materializing its rows, or None when row count is unknown."""
+        from datachain.lib.arrow import verify_external_storage
+
+        self._record_access()
+        current = self._resolve_complete_external()
+        verify_external_storage(current, session)
+        return current.num_objects
+
+    def apply_external(
+        self,
+        temp_tables: list[str],
+        session: Session,
+        settings: dict[str, Any],
+    ) -> "tuple[StepResult, RowGenerator]":
+        from datachain.lib.external import apply_external_query_step
+
+        return apply_external_query_step(self, temp_tables, session, settings)
+
     def hash(self) -> str:
-        version = self.dataset.get_version(self.dataset_version)
-        anchor = (
-            version.content_hash
-            if version.content_hash is not None
-            and not is_listing_dataset(self.dataset.name)
-            else version.uuid
-        )
+        v = self.version_obj
+        if v.storage is not None:
+            sql_schema = {
+                k: t.to_dict() if isinstance(t, SQLType) else str(t)
+                for k, t in (v.schema or {}).items()
+            }
+            items = [
+                v.uuid,
+                v.content_hash,
+                v.storage,
+                v.feature_schema or {},
+                sql_schema,
+            ]
+            anchor = json.dumps(items, sort_keys=True)
+        elif v.content_hash is not None and not is_listing_dataset(self.dataset.name):
+            anchor = v.content_hash
+        else:
+            anchor = v.uuid
         return hashlib.sha256(anchor.encode()).hexdigest()
 
 
@@ -842,7 +898,9 @@ class UDFStep(Step, ABC):
             get_udf_distributor_class,
         )
 
+        is_external = self.udf.inner.is_external
         workers, processes = self._workers_and_processes(catalog, rows_to_process)
+        workers = False if is_external else workers
         logger.debug(
             "UDF(%s): Processing %d rows (workers=%s, processes=%s, batch_size=%s)",
             self._udf_name,
@@ -855,7 +913,7 @@ class UDFStep(Step, ABC):
         use_partitioning = self.partition_by is not None
         batching = self.udf.get_batching(use_partitioning)
         udf_fields = [str(c.name) for c in query.selected_columns]
-        udf_distributor_class = get_udf_distributor_class()
+        udf_distributor_class = None if is_external else get_udf_distributor_class()
 
         prefetch = self.udf.prefetch
         with _get_cache(catalog.cache, prefetch, use_cache=self.cache) as _cache:
@@ -1163,7 +1221,11 @@ class UDFStep(Step, ABC):
         return self.session.catalog.warehouse
 
     def get_or_create_input_table(
-        self, query: Select, _hash: str, job: "Job | None"
+        self,
+        query: Select,
+        _hash: str,
+        job: "Job | None",
+        temp_tables: list[str] | None = None,
     ) -> "Table":
         """
         Get or create input table for the given hash.
@@ -1180,6 +1242,8 @@ class UDFStep(Step, ABC):
         if self.warehouse.db.has_table(input_table_name):
             return self.warehouse.get_table(input_table_name)
 
+        if temp_tables is not None and input_table_name not in temp_tables:
+            temp_tables.append(input_table_name)
         # Create input table from original query
         return self.warehouse.create_pre_udf_table(query, input_table_name)
 
@@ -1225,6 +1289,8 @@ class UDFStep(Step, ABC):
         to creating a fresh one.
         """
         input_table = self.get_or_create_input_table(query, hash_input, job)
+        if not job:
+            temp_tables.append(input_table.name)
         query = self.get_input_query(input_table.name, query)
 
         if _continue:
@@ -1318,10 +1384,8 @@ class UDFStep(Step, ABC):
                 query,
                 None,
                 checkpoints_enabled=False,
+                temp_tables=temp_tables,
             )
-            # No checkpoints — tables won't be reused, register for cleanup
-            temp_tables.append(output_table.name)
-            temp_tables.append(input_table.name)
         else:
             job = self.session.get_or_create_job()
 
@@ -1473,6 +1537,7 @@ class UDFStep(Step, ABC):
         query,
         job: "Job | None",
         checkpoints_enabled: bool = True,
+        temp_tables: list[str] | None = None,
     ) -> tuple["Table", "Table"]:
         """Execute UDF from scratch. Returns (output_table, input_table)."""
         run_id = job.id if job else str(uuid4())  # unique ID for table naming
@@ -1497,9 +1562,17 @@ class UDFStep(Step, ABC):
                 partial_hash[:8],
             )
 
-        input_table = self.get_or_create_input_table(query, hash_input, job)
+        input_table = self.get_or_create_input_table(
+            query,
+            hash_input,
+            job,
+            temp_tables=temp_tables if not checkpoints_enabled else None,
+        )
 
         partial_table_name = Checkpoint.partial_output_table_name(run_id, partial_hash)
+        output_table_name = Checkpoint.output_table_name(run_id, hash_output)
+        if not checkpoints_enabled and temp_tables is not None:
+            temp_tables.extend((partial_table_name, output_table_name))
         parts_name = parts_table_name(partial_table_name)
         # Drop stale partial tables from earlier chain with same hash in this job
         for name in (partial_table_name, parts_name):
@@ -1519,7 +1592,7 @@ class UDFStep(Step, ABC):
         output_table = self._promote_partial(
             partial_output_table,
             parts,
-            Checkpoint.output_table_name(run_id, hash_output),
+            output_table_name,
         )
 
         if checkpoints_enabled and job:
@@ -2617,10 +2690,9 @@ class SQLJoin(Step):
             query = query.add_columns(
                 query.selected_columns["sys__id"].label(orig_sys_id_col)
             )
-        table = warehouse.create_dataset_rows_table(
-            warehouse.temp_table_name(), columns=columns
-        )
-        temp_tables.append(table.name)
+        temp_name = warehouse.temp_table_name()
+        temp_tables.append(temp_name)
+        table = warehouse.create_dataset_rows_table(temp_name, columns=columns)
         warehouse.insert_into(table, query)
         if orig_sys_id_col is not None:
             projected = [
@@ -2969,24 +3041,47 @@ def _read_filters(steps: Sequence[Step]) -> list[Any]:
     return filters
 
 
+def _read_limit(steps: Sequence[Step]) -> int | None:
+    """Return a safe global row limit for an external scan, or None."""
+    limit: int | None = None
+    for step in steps:
+        if isinstance(step, SQLLimit):
+            if step.n < 0:
+                return None
+            limit = step.n if limit is None else min(limit, step.n)
+        elif isinstance(step, SQLSelectExcept):
+            continue
+        elif isinstance(step, SQLSelect):
+            if not all(isinstance(a, str) or plain_column(a) for a in step.args):
+                break
+        elif isinstance(step, SQLOffset):
+            # OFFSET after LIMIT combines into LIMIT N OFFSET M in SQL.
+            return None
+        else:
+            break
+    return limit
+
+
 def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
     if (
         isinstance(step, RowGenerator)
         and step.bounds_columns
         and step.udf.inner.projectable
-        and (
-            projected := step.udf.inner.project(
-                _used_columns(later_steps),
-                _read_filters(later_steps),
-            )
-        )
-        is not None
     ):
-        assert projected.output is not None
-        udf = attrs.evolve(
-            step.udf, inner=projected, output=projected.output.to_udf_spec()
+        proj_kw: dict[str, Any] = (
+            {"limit": _read_limit(later_steps)} if step.udf.inner.is_external else {}
         )
-        return attrs.evolve(step, udf=udf)
+        projected = step.udf.inner.project(
+            _used_columns(later_steps),
+            _read_filters(later_steps),
+            **proj_kw,
+        )
+        if projected is not None:
+            assert projected.output is not None
+            udf = attrs.evolve(
+                step.udf, inner=projected, output=projected.output.to_udf_spec()
+            )
+            return attrs.evolve(step, udf=udf)
     return step
 
 
@@ -3028,6 +3123,7 @@ class DatasetQuery:
         self.require_complete_listing = False
         self.update = update
         self.checkpoints_enabled = checkpoints_enabled
+        self.ext_settings: dict[str, Any] = {}  # chain settings for external reads
 
         self.list_ds_name: str | None = None
         self.listing_ds: list[DatasetRecord] = []  # shared with clones
@@ -3093,10 +3189,12 @@ class DatasetQuery:
         self.starting_step = QueryStep(self.catalog, ds, self.version)
 
         # at this point we know our starting dataset so setting up schemas
-        self.feature_schema = ds.get_version(self.version).feature_schema
-        self.column_types = copy(ds.schema)
-        if "sys__id" in self.column_types:
-            self.column_types.pop("sys__id")
+        version = ds.get_version(self.version)
+        self.feature_schema = version.feature_schema
+        self.column_types = copy(version.schema or ds.schema)
+        self.column_types.pop("sys__id", None)
+        if version.is_external:
+            self.column_types.pop("sys__rand", None)
         self.project = ds.project
 
     @property
@@ -3197,21 +3295,9 @@ class DatasetQuery:
             for sub_query in step.sub_queries:
                 sub_query.resolve_all_listings()
 
-    def apply_steps(self, *, _use_env_chunk: bool = True) -> QueryGenerator:
-        """
-        Apply the steps in the query and return the resulting
-        sqlalchemy.SelectBase.
-        """
-        self.resolve_all_listings()
-
-        hasher = hashlib.sha256()
-        hasher.update(self._starting_step_hash.encode("utf-8"))
-        if self.delta_spec is not None:
-            pin = ":pinned" if self._explicit_version else ""
-            hasher.update(f"{self.delta_spec.hash()}{pin}".encode())
-
-        query = self.clone()
-
+    def _apply_chunk_steps(
+        self, query: "DatasetQuery", *, _use_env_chunk: bool
+    ) -> None:
         index = (
             os.getenv("DATACHAIN_QUERY_CHUNK_INDEX", self._chunk_index)
             if _use_env_chunk
@@ -3222,76 +3308,95 @@ class DatasetQuery:
             if _use_env_chunk
             else self._chunk_total
         )
+        if index is None or total is None:
+            return
+        index, total = int(index), int(total)  # os.getenv returns str
+        if not (0 <= index < total):
+            raise ValueError("chunk index must be between 0 and total")
 
-        if index is not None and total is not None:
-            index, total = int(index), int(total)  # os.getenv returns str
-
-            if not (0 <= index < total):
-                raise ValueError("chunk index must be between 0 and total")
-
-            for i in range(len(query.steps) - 1, -1, -1):
-                chunked = query.steps[i].with_chunk(index, total)
-                if chunked is not None:
-                    suffix = query.steps[i + 1 :]
-                    rand_idx = self._first_random_order_idx(suffix)
-                    last_lim = max(
-                        (
-                            j
-                            for j, s in enumerate(suffix[:rand_idx])
-                            if isinstance(s, (SQLLimit, SQLOffset))
-                        ),
-                        default=-1,
-                    )
-                    if last_lim >= 0:
-                        from .sample import SQLChunk
-
-                        split = i + 2 + last_lim
-                        tail = self._chunk_limit(query.steps[split:], index, total)
-                        query.steps = [
-                            *query.steps[:split],
-                            SQLChunk(index, total),
-                            *tail,
-                        ]
-                    else:
-                        suffix = self._chunk_limit(suffix, index, total)
-                        query.steps = [*query.steps[:i], chunked, *suffix]
-                    break
-            else:
-                rand_idx = self._first_random_order_idx(query.steps)
-                prior_lim = max(
+        for i in range(len(query.steps) - 1, -1, -1):
+            chunked = query.steps[i].with_chunk(index, total)
+            if chunked is not None:
+                suffix = query.steps[i + 1 :]
+                rand_idx = self._first_random_order_idx(suffix)
+                last_lim = max(
                     (
                         j
-                        for j, s in enumerate(
-                            query.steps[: min(rand_idx, len(query.steps) - 1)]
-                        )
+                        for j, s in enumerate(suffix[:rand_idx])
                         if isinstance(s, (SQLLimit, SQLOffset))
                     ),
                     default=-1,
                 )
-                if prior_lim >= 0:
+                if last_lim >= 0:
                     from .sample import SQLChunk
 
-                    split = prior_lim + 1
-                    if split < len(query.steps) and isinstance(
-                        query.steps[split], SQLOffset
-                    ):
-                        split += 1
-                    suffix = self._chunk_limit(query.steps[split:], index, total)
+                    split = i + 2 + last_lim
+                    tail = self._chunk_limit(query.steps[split:], index, total)
                     query.steps = [
                         *query.steps[:split],
                         SQLChunk(index, total),
-                        *suffix,
+                        *tail,
                     ]
                 else:
-                    # Respect limit in chunks
-                    query.steps = self._chunk_limit(query.steps, index, total)
+                    suffix = self._chunk_limit(suffix, index, total)
+                    query.steps = [*query.steps[:i], chunked, *suffix]
+                return
 
-                    # Prepend the chunk filter to the step chain without merging into
-                    # a trailing SQLFilter (which may reference post-sample/map cols).
-                    query.steps.insert(0, SQLFilter((C.sys__rand % total == index,)))
+        rand_idx = self._first_random_order_idx(query.steps)
+        prior_lim = max(
+            (
+                j
+                for j, s in enumerate(
+                    query.steps[: min(rand_idx, len(query.steps) - 1)]
+                )
+                if isinstance(s, (SQLLimit, SQLOffset))
+            ),
+            default=-1,
+        )
+        if prior_lim >= 0:
+            from .sample import SQLChunk
 
+            split = prior_lim + 1
+            if split < len(query.steps) and isinstance(query.steps[split], SQLOffset):
+                split += 1
+            suffix = self._chunk_limit(query.steps[split:], index, total)
+            query.steps = [*query.steps[:split], SQLChunk(index, total), *suffix]
+        else:
+            # Respect limit in chunks
+            query.steps = self._chunk_limit(query.steps, index, total)
+            # Prepend the chunk filter to the step chain without merging into
+            # a trailing SQLFilter (which may reference post-sample/map cols).
+            query.steps.insert(0, SQLFilter((C.sys__rand % total == index,)))
+
+    def apply_steps(
+        self, temp_tables: list[str] | None = None, *, _use_env_chunk: bool = True
+    ) -> QueryGenerator:
+        """
+        Apply the steps in the query and return the resulting
+        sqlalchemy.SelectBase.
+        """
+        if temp_tables is None:
+            temp_tables = self.temp_table_names
+        self.resolve_all_listings()
+
+        hasher = hashlib.sha256()
+        hasher.update(self._starting_step_hash.encode("utf-8"))
+        if self.delta_spec is not None:
+            pin = ":pinned" if self._explicit_version else ""
+            hasher.update(f"{self.delta_spec.hash()}{pin}".encode())
+
+        query = self.clone()
+        self._apply_chunk_steps(query, _use_env_chunk=_use_env_chunk)
+
+        external_reader: RowGenerator | None = None
         if query.starting_step is not None:
-            result = query.starting_step.apply()
+            if query.starting_step.is_external:
+                result, external_reader = query.starting_step.apply_external(
+                    temp_tables, self.session, self.ext_settings
+                )
+                query.steps.insert(0, external_reader)
+            else:
+                result = query.starting_step.apply()
             self.dependencies.update(result.dependencies)
         elif query.steps:
 
@@ -3307,19 +3412,27 @@ class DatasetQuery:
         # describe the in-flight query under construction here.
         state = QueryState(self.catalog.warehouse)
         for i, step in enumerate(query.steps):
+            is_external_reader = step is external_reader
+            step_checkpoints = self.checkpoints_enabled and not is_external_reader
             hash_input = _hash
             step = _project_step(step, query.steps[i + 1 :])
-            hasher.update(step.hash().encode("utf-8"))
-            _hash = hasher.hexdigest()
+            if is_external_reader:
+                assert isinstance(step, RowGenerator)
+                scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()
+                hasher.update(scan_hash.encode("utf-8"))
+                _hash = hasher.hexdigest()
+            else:
+                hasher.update(step.hash().encode("utf-8"))
+                _hash = hasher.hexdigest()
             hash_output = _hash
 
             result = step.apply(
                 result.query_generator,
-                self.temp_table_names,
+                temp_tables,
                 state,
                 hash_input=hash_input,
                 hash_output=hash_output,
-                checkpoints_enabled=self.checkpoints_enabled,
+                checkpoints_enabled=step_checkpoints,
             )  # a chain of steps linked by results
             self.dependencies.update(result.dependencies)
             # Most non-SQLClause steps materialize a fresh relation, so any
@@ -3609,6 +3722,21 @@ class DatasetQuery:
         return row[0]
 
     def count(self) -> int:
+        if (
+            self.starting_step is not None
+            and self.starting_step.is_external
+            and not self.steps
+            and self.delta_spec is None
+            and self._chunk_index is None
+            and self._chunk_total is None
+            and os.getenv("DATACHAIN_QUERY_CHUNK_INDEX") is None
+            and os.getenv("DATACHAIN_QUERY_CHUNK_TOTAL") is None
+            and (n := self.starting_step.external_count(self.session)) is not None
+        ):
+            self.dependencies.add(
+                (self.starting_step.dataset, self.starting_step.dataset_version)
+            )
+            return n
         query = self.clone()
         query.steps.append(SQLCount())
         return query.as_scalar()
@@ -3707,7 +3835,7 @@ class DatasetQuery:
         """DB column names synthesized from ``File._ADDED_COLUMNS`` for a legacy
         stored table that physically lacked them."""
         cols: set[str] = set()
-        if (step := self.starting_step) is not None:
+        if (step := self.starting_step) is not None and not step.is_external:
             version = step.dataset.get_version(step.dataset_version)
             schema_dict = version.feature_schema
             if not schema_dict and is_listing_dataset(step.dataset.name):
@@ -3939,6 +4067,21 @@ class DatasetQuery:
         )
         return query
 
+    def _link_saved_version(
+        self,
+        dataset: "DatasetRecord",
+        version: str,
+        job_id: str | None,
+        dependencies: list[DatasetDependency] | None,
+    ) -> None:
+        if dependencies:
+            self._set_dependencies(dependencies)
+        if job_id:
+            self.catalog.metastore.link_dataset_version_to_job(
+                dataset.get_version(version).id, job_id, is_creator=True
+            )
+        self._add_dependencies(dataset, version)
+
     def _add_dependencies(self, dataset: "DatasetRecord", version: str):
         dependencies: set[DatasetDependencyType] = set()
         for dep_dataset, dep_dataset_version in self.dependencies:
@@ -3946,17 +4089,16 @@ class DatasetQuery:
                 # temp dataset are created for optimization and they will be removed
                 # afterwards. Therefore, we should not put them as dependencies, but
                 # their own direct dependencies
-                for dep in self.catalog.get_dataset_dependencies(
-                    dep_dataset.name,
-                    dep_dataset_version,
-                    namespace_name=dep_dataset.project.namespace.name,
-                    project_name=dep_dataset.project.name,
-                    indirect=False,
+                for dep in (
+                    self.catalog.metastore.get_direct_dataset_dependencies(
+                        dep_dataset, dep_dataset_version
+                    )
+                    or ()
                 ):
                     if dep:
                         dependencies.add(
                             (
-                                self.catalog.get_dataset(
+                                self.catalog.metastore.get_dataset(
                                     dep.name,
                                     namespace_name=dep.namespace,
                                     project_name=dep.project,
@@ -4035,10 +4177,10 @@ class DatasetQuery:
 
             warehouse = self.catalog.warehouse
             temp_table_name = warehouse.temp_table_name()
+            self.temp_table_names.append(temp_table_name)
             temp_table = warehouse.create_dataset_rows_table(
                 temp_table_name, columns=columns
             )
-            self.temp_table_names.append(temp_table_name)
             warehouse.insert_into(temp_table, query.select())
 
             dataset = self.catalog.create_dataset(
@@ -4056,19 +4198,12 @@ class DatasetQuery:
             )
             version = dataset.versions[0].version
             try:
+                self._link_saved_version(dataset, version, job_id, dependencies)
+
                 warehouse.rename_table(
                     temp_table, warehouse.dataset_table_name(dataset, version)
                 )
                 self.temp_table_names.remove(temp_table_name)
-
-                # Link this dataset version to the job that created it
-                if job_id:
-                    self.catalog.metastore.link_dataset_version_to_job(
-                        dataset.get_version(version).id, job_id, is_creator=True
-                    )
-                if dependencies:
-                    self._set_dependencies(dependencies)
-                self._add_dependencies(dataset, version)  # type: ignore [arg-type]
 
                 # Mark as COMPLETE only after all operations succeed.
                 self.catalog.complete_dataset_version(

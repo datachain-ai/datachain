@@ -100,6 +100,23 @@ class DataChainDir:
         os.makedirs(osp.split(self.config)[0], exist_ok=True)
 
     @classmethod
+    def project_root(
+        cls, root: str | None = None, db: str | None = None, *, check_db: bool = True
+    ) -> str | None:
+        from datachain.fs.utils import is_subpath
+
+        r = osp.abspath(root) if root else None
+        for d in () if r else (cwd := Path(os.getcwd()), *cwd.parents):
+            if osp.exists(d / ".git"):
+                r = str(d)
+                break
+        if not (r and check_db):
+            return r
+        p = cls().db if db is None else db
+        ok = p not in ("", ":memory:") and is_subpath(osp.realpath(r), osp.realpath(p))
+        return r if ok else None
+
+    @classmethod
     def default_root(cls) -> str:
         try:
             root_dir = os.environ[cls.ENV_VAR_DATACHAIN_ROOT]

@@ -104,7 +104,7 @@ def list_pages(
 
 def list_scope_pages(
     uri: str, scope: "ListScope", cache, client_config=None
-) -> Iterator[Sequence[tuple]]:
+) -> Iterator[Sequence[FileRow]]:
     """Pages of ``FileRow`` rows of the keys ``scope`` holds in the storage of
     ``uri``, whose client lists parts of a folder (S3, GCS, Azure)."""
     config = client_config or {}
@@ -113,7 +113,9 @@ def list_scope_pages(
     return _scope_pages(client, scope, method)
 
 
-def _scope_pages(client, scope: "ListScope", method: str) -> Iterator[Sequence[tuple]]:
+def _scope_pages(
+    client, scope: "ListScope", method: str
+) -> Iterator[Sequence[FileRow]]:
     pages = client.scandir(scope.prefix, method=method)
     try:
         yield from iter_over_async(pages, get_loop())

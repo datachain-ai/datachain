@@ -115,20 +115,30 @@ class FileError(DataChainError):
 class FileChangedError(FileError, FileNotFoundError):
     """Raised when a file in storage changed since the dataset recorded it."""
 
-    def __init__(self, source: str, path: str, change: str):
+    _DEFAULT_HINT = (
+        "Re-run the original dc.read_storage(...) call "
+        "with update=True to refresh the listing."
+    )
+
+    def __init__(
+        self,
+        source: str,
+        path: str,
+        change: str,
+        hint: str | None = None,
+    ):
         self.change = change
-        msg = (
-            f"{source}/{path} changed in storage since it was recorded ({change}). "
-            "Re-run the original dc.read_storage(...) call "
-            "with update=True to refresh the listing."
-        )
+        self.hint = self._DEFAULT_HINT if hint is None else hint
+        msg = f"{source}/{path} changed in storage since it was recorded ({change})."
+        if self.hint:
+            msg = f"{msg} {self.hint}"
         self.message = msg
         self.source = source
         self.path = path
         FileNotFoundError.__init__(self, msg)
 
     def __reduce__(self):
-        return self.__class__, (self.source, self.path, self.change)
+        return self.__class__, (self.source, self.path, self.change, self.hint)
 
 
 class VFile(ABC):
