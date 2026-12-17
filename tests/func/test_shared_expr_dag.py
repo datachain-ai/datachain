@@ -11,7 +11,6 @@ from datachain import C, DataModel, func
 
 
 def test_shared_dag_end_to_end_execution(test_session):
-    """Shared-subexpression DAG expressions (depth 4) evaluate and persist cleanly."""
     chain = dc.read_values(x=[1, 2], y=[1, 2], session=test_session)
     expr = C("x") + 1
     for _ in range(4):
@@ -60,7 +59,6 @@ _DAG_SPECS: dict[str, tuple[Callable[[], Any], Callable[[Any], Any]]] = {
 
 
 def _build_dag_family(family: str):
-    """Build a depth-64 shared-subexpression DAG for one operator family."""
     init, step = _DAG_SPECS[family]
     e = init()
     for _ in range(64):
@@ -134,7 +132,6 @@ def test_shared_dag_depth_64_schema_build(test_session, family, mode, expected_t
 
 
 def test_flat_multi_operand_arithmetic_preserves_type_and_nullability(test_session):
-    """Flat multi-operand ``+`` preserves inferred type, promotion, and nullability."""
     chain = dc.read_values(
         x=[1, 2],
         f=[0.5, 0.5],

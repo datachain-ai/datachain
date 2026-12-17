@@ -7,7 +7,7 @@ import datachain as dc
 from datachain import C, DataModel, func
 from datachain.lib.dc import DatasetMergeError
 from datachain.lib.file import File
-from datachain.lib.signal_schema import SignalResolvingError
+from datachain.lib.signal_schema import SignalRemoveError, SignalResolvingError
 from datachain.lib.utils import DataChainColumnError, DataChainError
 
 
@@ -33,7 +33,6 @@ class _PetHolder(DataModel):
 
 
 def test_ambiguous_union_field_names_arms(test_session):
-    """Short path on an ambiguous union field lists matching arm paths in the error."""
     chain = dc.read_values(
         pet=[_Cat(name="tom")], output={"pet": _Cat | _Dog}, session=test_session
     )
@@ -49,7 +48,6 @@ def test_ambiguous_union_field_names_arms(test_session):
 def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(
     test_session,
 ):
-    """Dotted paths read nested fields; ``__`` writes via ``mutate`` and ``C``."""
     chain = dc.read_values(m=[_Foo(a=1)], session=test_session)
     assert chain.to_values("m.a") == [1]
     assert chain.select("m.a").to_values("m.a") == [1]
@@ -123,14 +121,12 @@ def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(
     ],
 )
 def test_double_underscore_rejected_in_read_apis(test_session, tmp_path, op, msg):
-    """String read, merge, func, window, and export APIs reject ``m__a`` DB names."""
     chain = dc.read_values(m=[_Foo(a=1)], session=test_session)
     with pytest.raises(DataChainError, match=msg):
         op(chain, tmp_path)
 
 
 def test_column_rejects_double_underscore_nested_name(test_session):
-    """``chain.column('m__a')`` rejects DB-name strings for nested fields."""
     chain = dc.read_values(m=[_Foo(a=1)], session=test_session)
     with pytest.raises(ValueError, match="not found"):
         chain.column("m__a")
@@ -146,7 +142,6 @@ def test_column_rejects_double_underscore_nested_name(test_session):
     ids=["select", "group_by", "distinct"],
 )
 def test_union_arm_double_underscore_rejected_in_select_and_group_by(test_session, op):
-    """Union arm DB names like ``v__a`` are rejected across read and group APIs."""
     chain = dc.read_values(
         id=[1, 2],
         v=[_Foo(a=1), _Bar(x=2.0)],
@@ -158,7 +153,6 @@ def test_union_arm_double_underscore_rejected_in_select_and_group_by(test_sessio
 
 
 def test_isnone_nested_union_short_path(test_session):
-    """``func.isnone`` resolves nested union paths like ``holder.pet`` across arms."""
     chain = dc.read_values(
         id=[1, 2],
         holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
@@ -197,7 +191,6 @@ def test_isnone_nested_union_short_path(test_session):
 
 
 def test_count_nested_union_short_path(test_session):
-    """``func.count`` counts present rows for a nested union short path."""
     chain = dc.read_values(
         id=[1, 2],
         holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
@@ -228,7 +221,6 @@ def test_count_nested_union_short_path(test_session):
 
 @pytest.fixture
 def trailing_underscore_union_chain(test_session):
-    """Dataset with sibling plain ``file`` and trailing-underscore union ``file_``."""
     return dc.read_values(
         id=[1, 2],
         file=[_Foo(a=1, b="f"), _Foo(a=2, b="f2")],
@@ -239,7 +231,6 @@ def trailing_underscore_union_chain(test_session):
 
 
 def test_union_signal_with_trailing_underscore_ops(trailing_underscore_union_chain):
-    """Select, group_by, and mutate keep ``file`` isolated from ``file_``."""
     chain = trailing_underscore_union_chain
     assert dict(chain.select("file").schema) == {"file": _Foo}
     assert chain.group_by(n=func.count(), partition_by="file").order_by(
@@ -254,7 +245,6 @@ def test_union_signal_with_trailing_underscore_ops(trailing_underscore_union_cha
 def test_union_signal_with_trailing_underscore_read_records(
     test_session, trailing_underscore_union_chain
 ):
-    """Reading back records preserves a trailing-underscore union ``file_``."""
     roundtrip = dc.read_records(
         trailing_underscore_union_chain.select("id", "file_")
         .order_by("id")
@@ -271,14 +261,12 @@ def test_union_signal_with_trailing_underscore_read_records(
 def test_union_signal_with_trailing_underscore_filter(
     trailing_underscore_union_chain,
 ):
-    """Filtering a field on trailing-underscore union ``file_`` resolves ``file_.a``."""
     assert trailing_underscore_union_chain.filter(C("file_.a") == 1).to_values(
         "id"
     ) == [1]
 
 
 def test_merge_plain_model_right_key_rejected(test_session):
-    """Merging on a right-side plain ``DataModel`` raises ``DatasetMergeError``."""
     left = dc.read_values(id=[1, 2], k=[1, 2], session=test_session)
     right = dc.read_values(id=[1], k=[_Foo(a=1)], session=test_session)
     with pytest.raises(DatasetMergeError, match="Cannot merge on"):
@@ -287,7 +275,6 @@ def test_merge_plain_model_right_key_rejected(test_session):
 
 @pytest.mark.parametrize("bad", ["file._a", "my.x"])
 def test_nonexistent_dotted_paths_rejected(test_session, bad):
-    """Nonexistent dotted paths are rejected by ``column()`` and ``merge(on=...)``."""
     trail = dc.read_values(
         id=[1],
         file=[_Foo(a=1, b="f")],
@@ -302,8 +289,6 @@ def test_nonexistent_dotted_paths_rejected(test_session, bad):
 
 
 def test_group_by_optional_model_root_keeps_three_groups(test_session):
-    """Grouping by optional model root ``o`` keeps ``None`` and ``inner=None`` apart."""
-
     class _Inner(DataModel):
         x: int = 0
 
@@ -330,8 +315,6 @@ def test_group_by_optional_model_root_keeps_three_groups(test_session):
 
 @pytest.mark.parametrize("key", ["o.inner", "o.inner.x"])
 def test_group_by_nested_optional_model_groups(test_session, key):
-    """Grouping by ``o.inner`` or ``o.inner.x`` merges missing nested keys into 2."""
-
     class _Inner(DataModel):
         x: int = 0
 
@@ -350,7 +333,6 @@ def test_group_by_nested_optional_model_groups(test_session, key):
 
 
 def test_group_by_union_arm_field_keeps_other_arms_separate(test_session):
-    """Partitioning by a single-arm field keeps distinct ``_Bar`` rows separate."""
     grouped = dc.read_values(
         id=[1, 2, 3],
         v=[_Foo(a=1), _Bar(x=2.0), _Bar(x=3.0)],
@@ -363,7 +345,6 @@ def test_group_by_union_arm_field_keeps_other_arms_separate(test_session):
 
 
 def test_order_by_optional_model_root(test_session):
-    """Ordering by an optional model returns expected values without exposing tags."""
     chain = dc.read_values(
         id=[1, 2],
         m=[_Foo(a=2), None],
@@ -376,7 +357,6 @@ def test_order_by_optional_model_root(test_session):
 
 @pytest.mark.parametrize("part", ["v.a", C("v.a")], ids=["str", "col"])
 def test_window_partition_over_union_column_ref(test_session, part):
-    """Window ``partition_by`` accepts union arm paths as strings or ``C(...)``."""
     union_chain = dc.read_values(
         id=[1, 2, 3],
         v=[_Foo(a=5), _Bar(x=1.0), _Bar(x=2.0)],
@@ -390,8 +370,6 @@ def test_window_partition_over_union_column_ref(test_session, part):
 
 
 def test_union_shorthand_mixed_scalar_and_model_rejected(test_session):
-    """Shorthand ``u.v`` is ambiguous when one arm is scalar and another is a model."""
-
     class _ScalarA(DataModel):
         v: int = 0
 
@@ -410,8 +388,6 @@ def test_union_shorthand_mixed_scalar_and_model_rejected(test_session):
 
 @pytest.mark.parametrize("inner", [False, True], ids=["outer", "inner"])
 def test_merge_hides_nested_hidden_fields_in_pandas(test_session, inner):
-    """Inner and outer merges keep nested ``_hidden_fields`` and tags hidden."""
-
     class _WithHiddenOpt(DataModel):
         _hidden_fields = ["priv"]  # noqa: RUF012
         visible: int = 1
@@ -450,8 +426,6 @@ def test_merge_hides_nested_hidden_fields_in_pandas(test_session, inner):
     ],
 )
 def test_type_tag_columns_rejected_in_select(test_session, op):
-    """Internal type-tag columns cannot be selected or excluded via ``select``."""
-
     class _ScalarA(DataModel):
         v: int = 0
 
@@ -469,8 +443,6 @@ def test_type_tag_columns_rejected_in_select(test_session, op):
 
 
 def test_group_by_nested_union_under_optional_model(test_session):
-    """``group_by`` on nested union under optional model merges missing groups."""
-
     class _Outer(DataModel):
         v: int | str | None = None
 
@@ -488,8 +460,6 @@ def test_group_by_nested_union_under_optional_model(test_session):
 
 
 def test_group_by_nested_union_under_optional_model_reads_outer(test_session):
-    """Reading outer optional model after grouping by nested union preserves tags."""
-
     class _Outer(DataModel):
         v: int | str | None = None
 
@@ -506,7 +476,6 @@ def test_group_by_nested_union_under_optional_model_reads_outer(test_session):
 
 
 def test_agg_partition_by_union_column_ref(test_session):
-    """``agg(partition_by=C(...))`` groups rows by union arm field value."""
     chain = dc.read_values(
         id=[1, 2, 3, 4],
         v=[_Foo(a=1), _Foo(a=1), _Bar(x=2.0), _Bar(x=3.0)],
@@ -522,7 +491,6 @@ def test_agg_partition_by_union_column_ref(test_session):
 
 
 def test_window_partition_by_union_column_expr(test_session):
-    """Window accepts union-arm expressions and rejects multi-arm root refs."""
     chain = dc.read_values(
         id=[1, 2, 3],
         v=[_Foo(a=5), _Bar(x=1.0), _Bar(x=2.0)],
@@ -541,7 +509,6 @@ def test_window_partition_by_union_column_expr(test_session):
 
 
 def test_filter_double_underscore_col_ref_on_trailing_underscore_union(test_session):
-    """``C(...)`` double-underscore shorthand resolves trailing-underscore unions."""
     trailing = dc.read_values(
         id=[1, 2],
         file_=[_Foo(a=1), _Bar(x=2.0)],
@@ -552,8 +519,6 @@ def test_filter_double_underscore_col_ref_on_trailing_underscore_union(test_sess
 
 
 def test_filter_double_underscore_col_ref_on_dunder_model_field(test_session):
-    """``C(...)`` double-underscore shorthand resolves ``__`` model field names."""
-
     class _Rec(DataModel):
         user__id: int = 0
 
@@ -567,7 +532,6 @@ def test_filter_double_underscore_col_ref_on_dunder_model_field(test_session):
 
 
 def test_map_params_resolves_union_arm_shorthand(test_session):
-    """``map(params=['u.a'])`` resolves a unique union arm shorthand path."""
     chain = dc.read_values(
         id=[1, 2],
         u=[_Foo(a=7), 3],
@@ -585,7 +549,6 @@ def test_map_params_resolves_union_arm_shorthand(test_session):
 def test_map_params_union_shorthand_does_not_read_double_underscore_sibling(
     test_session,
 ):
-    """``map(params=['u.a'])`` reads the union arm, not sibling ``u__a``."""
     chain = dc.read_values(
         id=[1, 2],
         u=[_Foo(a=7), 3],
@@ -605,3 +568,82 @@ def test_map_params_union_shorthand_does_not_read_double_underscore_sibling(
     )
     assert from_union.order_by("id").to_values("out") == [7, -1]
     assert from_sibling.order_by("id").to_values("out") == [100, 200]
+
+
+def test_double_underscore_column_ref_allowed_in_read_apis(test_session):
+    chain = dc.read_values(m=[_Foo(a=2), _Foo(a=1), _Foo(a=1)], session=test_session)
+    assert chain.select(C("m__a")).order_by(C("m__a")).to_values("m.a") == [1, 1, 2]
+    assert sorted(chain.distinct(C("m__a")).to_values(C("m__a"))) == [1, 2]
+    assert sorted(chain.distinct(C("m__a")).to_list(C("m__a"))) == [(1,), (2,)]
+
+
+def test_window_range_over_nested_model_field(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        m=[_Foo(a=1), _Foo(a=2), _Foo(a=5)],
+        x=[10, 20, 30],
+        session=test_session,
+    )
+    w = func.window(order_by="m.a", range_=(-1, 0))
+    assert chain.mutate(s=func.sum("x").over(w)).order_by("id").to_values("s") == [
+        10,
+        30,
+        30,
+    ]
+
+
+def test_group_runs_with_isnone_and_count_on_optional_model(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3, 4],
+        o=[None, None, _Foo(a=1), None],
+        output={"id": int, "o": _Foo | None},
+        session=test_session,
+    )
+    missing_runs = chain.group_runs(func.isnone("o"), time="id").order_by("start")
+    assert missing_runs.to_list("start", "end", "count") == [(1, 2, 2), (4, 4, 1)]
+
+    counted = chain.group_runs(C("id") > 0, time="id", n=func.count("o"))
+    assert counted.to_list("start", "end", "n") == [(1, 4, 1)]
+
+
+@pytest.mark.parametrize("bad", ["file._a", "my.x"])
+def test_nonexistent_dotted_col_ref_in_expr_rejected(test_session, bad):
+    trail = dc.read_values(
+        id=[1],
+        file=[_Foo(a=1, b="f")],
+        file_=[_Foo(a=2, b="x")],
+        my__x=[10],
+        session=test_session,
+    )
+    with pytest.raises(SignalResolvingError, match="not found"):
+        trail.mutate(out=C(bad) + 1)
+
+
+def test_select_except_ambiguous_nested_union_field_raises(test_session):
+    class _ArmA(DataModel):
+        v: int
+
+    class _ArmB(DataModel):
+        v: int
+
+    class _Box(DataModel):
+        field: _ArmA | _ArmB
+        keep: int
+
+    chain = dc.read_values(
+        id=[1],
+        box=[_Box(field=_ArmA(v=1), keep=42)],
+        session=test_session,
+    )
+    with pytest.raises(SignalRemoveError, match=r"box\.field"):
+        chain.select_except("box.field.v")
+
+
+def test_trailing_dot_union_path_rejected(test_session):
+    chain = dc.read_values(
+        v=[_Foo(a=1), _Bar(x=2.0)],
+        output={"v": _Foo | _Bar},
+        session=test_session,
+    )
+    with pytest.raises(SignalResolvingError, match="not found"):
+        chain.to_values("v.a.")

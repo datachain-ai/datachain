@@ -55,7 +55,6 @@ class AllDefaults(DataModel):
 
 @pytest.fixture
 def double_underscore_union_rows(test_session):
-    """Dataset with a nested union field ``o.v`` and sibling top-level ``o__v``."""
     return dc.read_values(
         id=[1, 2, 3, 4],
         o=[
@@ -72,7 +71,6 @@ def double_underscore_union_rows(test_session):
 
 @pytest.fixture
 def trailing_underscore_rows(test_session):
-    """Dataset with sibling signals ``file``, ``file_``, ``my``, and ``my__file``."""
     return dc.read_values(
         id=[1, 2],
         file=[Item(name="a", val=1), Item(name="b", val=2)],
@@ -86,7 +84,6 @@ def trailing_underscore_rows(test_session):
 def test_double_underscore_and_nested_union_isnone_and_exprs(
     double_underscore_union_rows,
 ):
-    """``isnone`` and scalar expressions resolve ``o.v`` and ``o__v`` independently."""
     assert (
         double_underscore_union_rows.mutate(
             v_missing=func.isnone("o.v"),
@@ -119,7 +116,6 @@ def test_double_underscore_and_nested_union_isnone_and_exprs(
 
 
 def test_double_underscore_and_nested_union_group_by(double_underscore_union_rows):
-    """``group_by`` and ``sum`` resolve ``o.v`` and ``o__v`` without collision."""
     assert (
         double_underscore_union_rows.group_by(
             n_v=func.count("o.v"),
@@ -145,7 +141,6 @@ def test_double_underscore_and_nested_union_group_by(double_underscore_union_row
 def test_double_underscore_and_nested_union_selection(
     double_underscore_union_rows, ref
 ):
-    """``distinct``, ``select``, and ``select_except`` on ``o__v`` keep ``o`` intact."""
     assert sorted(
         v or -1 for v in double_underscore_union_rows.distinct(ref).to_values("o__v")
     ) == [-1, 100, 200]
@@ -158,7 +153,6 @@ def test_double_underscore_and_nested_union_selection(
 def test_double_underscore_and_nested_union_diff(
     double_underscore_union_rows, test_session
 ):
-    """``diff(on='o__v')`` compares top-level ``o__v`` without reading ``o.v``."""
     other = dc.read_values(
         id=[1, 2],
         o=[ValueUnionOuter(v="diff"), ValueUnionOuter(v=None)],
@@ -180,7 +174,6 @@ def test_double_underscore_and_nested_union_diff(
 
 
 def test_double_underscore_union_alongside_model_field(test_session):
-    """Top-level ``o__inner`` union stays isolated from ``o.inner`` on a union."""
     rows = dc.read_values(
         id=[1, 2],
         o=[ScalarInner(inner=20), ScalarInner(inner=10)],
@@ -194,7 +187,6 @@ def test_double_underscore_union_alongside_model_field(test_session):
 
 
 def test_double_underscore_scalar_alongside_optional_model_subtree(test_session):
-    """Scalar ``o__v`` and optional nested ``o.v`` coexist across round-trips."""
     rows = dc.read_values(
         id=[1, 2],
         o=[InnerUnionOuter(v=Inner(x=7)), None],
@@ -234,7 +226,6 @@ def test_double_underscore_scalar_alongside_optional_model_subtree(test_session)
 def test_read_records_optional_all_defaults_with_colliding_double_underscore(
     test_session,
 ):
-    """Reading back records keeps ``None`` for an all-defaults optional model."""
     defaults_rows = dc.read_values(
         id=[1, 2],
         o=[AllDefaults(x=1), None],
@@ -254,7 +245,6 @@ def test_read_records_optional_all_defaults_with_colliding_double_underscore(
 
 
 def test_merge_with_colliding_double_underscore_column(test_session):
-    """``merge`` keeps nested key ``k`` distinct from colliding ``k__inner``."""
     left = dc.read_values(
         id=[1, 2],
         k=[NullableInnerOuter(inner=Inner(x=1)), NullableInnerOuter(inner=None)],
@@ -284,7 +274,6 @@ def test_merge_with_colliding_double_underscore_column(test_session):
 
 
 def test_trailing_underscore_selection(trailing_underscore_rows):
-    """``select``, ``distinct``, ``select_except`` work on ``file_`` / ``my__file``."""
     assert trailing_underscore_rows.order_by("id").select(C("file_.name")).to_list(
         "file_.name"
     ) == [("x",), ("x",)]
@@ -322,14 +311,12 @@ def test_trailing_underscore_selection(trailing_underscore_rows):
     ids=["str", "col"],
 )
 def test_trailing_underscore_group_by(trailing_underscore_rows, total_expr, part_expr):
-    """``group_by`` accepts string and ``C(...)`` paths ending with ``_``."""
     assert trailing_underscore_rows.group_by(
         total=total_expr, partition_by=part_expr
     ).to_list("file_.name", "total") == [("x", 30)]
 
 
 def test_trailing_underscore_order_and_mutate(trailing_underscore_rows):
-    """``order_by`` and ``mutate`` resolve fields under trailing-underscore signals."""
     assert trailing_underscore_rows.order_by("file_.val", descending=True).to_values(
         "id"
     ) == [2, 1]
@@ -339,7 +326,6 @@ def test_trailing_underscore_order_and_mutate(trailing_underscore_rows):
 
 
 def test_trailing_underscore_merge_with_base_root(test_session):
-    """Merging datasets with ``file`` and ``file_`` does not collide on DB columns."""
     left_trail = dc.read_values(
         id=[1], file=[Item(name="a", val=1)], session=test_session
     )
@@ -351,7 +337,6 @@ def test_trailing_underscore_merge_with_base_root(test_session):
 
 
 def test_trailing_underscore_json_spec_read(tmp_path, test_session):
-    """Reading JSONL with a spec containing ``a`` and ``a_`` keeps both fields."""
     json_path = tmp_path / "data.jsonl"
     json_path.write_text(
         json.dumps({"a": 1, "a_": {"x": 42}})
@@ -368,7 +353,6 @@ def test_trailing_underscore_json_spec_read(tmp_path, test_session):
 
 
 def test_merge_outer_double_underscore_collision_on_right_root(test_session):
-    """Outer merge renames colliding right-hand ``o__v__x`` column under ``right_``."""
     left = dc.read_values(
         id=[1, 2],
         o=[InnerUnionOuter(v=Inner(x=7)), InnerUnionOuter(v=Inner(x=8))],
@@ -388,7 +372,6 @@ def test_merge_outer_double_underscore_collision_on_right_root(test_session):
 
 
 def test_file_path_column_attr_access(test_session):
-    """``C.file.path`` attribute access works in filter, select, and mutate."""
     files = dc.read_values(
         id=[1, 2],
         file=[File(path="a.jpg"), File(path="b.jpg")],
@@ -441,7 +424,6 @@ def _read_values_with_name(s, name: str):
 def test_top_level_signal_rejects_dots_and_reserved_type_tag(
     test_session, create, bad_name
 ):
-    """Top-level signal creation rejects dots and reserved ``___type_tag`` suffixes."""
     with pytest.raises(DataChainColumnError) as exc:
         create(test_session, bad_name)
     assert bad_name in str(exc.value)
@@ -450,7 +432,6 @@ def test_top_level_signal_rejects_dots_and_reserved_type_tag(
 def test_double_underscore_column_alongside_nested_model_mutate_keeps_both(
     test_session,
 ):
-    """Copying nested ``o.v`` via ``mutate`` preserves an existing ``o__v`` signal."""
     with_flat_col = dc.read_values(
         id=[1, 2],
         o=[InnerUnionOuter(v=Inner(x=5)), InnerUnionOuter(v=Inner(x=6))],
@@ -487,7 +468,6 @@ def test_merge_outer_nested_optional_with_double_underscore_sibling(test_session
 
 
 def test_subtract_optional_required_nested_key(test_session):
-    """``subtract`` matches nested models with optional vs required ``inner``."""
     left = dc.read_values(
         id=[1, 2],
         k=[
@@ -512,7 +492,6 @@ def test_subtract_optional_required_nested_key(test_session):
 
 
 def test_diff_required_nested_key_with_double_underscore_sibling(test_session):
-    """``diff`` matches nested model keys alongside a colliding ``k__inner``."""
     left = dc.read_values(
         id=[1, 2],
         k=[
@@ -543,8 +522,6 @@ def test_diff_required_nested_key_with_double_underscore_sibling(test_session):
 
 
 def test_model_field_with_double_underscore_roundtrip(test_session):
-    """A ``DataModel`` field named ``user__id`` works across reads, mutate, and save."""
-
     class _Rec(DataModel):
         user__id: int = 0
 
@@ -562,7 +539,6 @@ def test_model_field_with_double_underscore_roundtrip(test_session):
 def test_top_level_double_underscore_colliding_with_nested_leaf_names_both(
     test_session,
 ):
-    """Collision between ``o.x`` and ``o__x`` raises naming both signals."""
     with pytest.raises(DataChainColumnError) as exc_info:
         dc.read_values(o=[Inner(x=1)], o__x=[5], session=test_session)
     msg = str(exc_info.value)
@@ -570,7 +546,6 @@ def test_top_level_double_underscore_colliding_with_nested_leaf_names_both(
 
 
 def test_merge_rname_and_diff_status_col_reject_dots(test_session):
-    """``merge(rname=...)`` and ``diff(status_col=...)`` reject dotted signal names."""
     left = dc.read_values(id=[1], val=[10], session=test_session)
     right = dc.read_values(id=[1], val=[20], session=test_session)
     with pytest.raises(DataChainColumnError) as exc:
@@ -596,7 +571,6 @@ def test_merge_rname_and_diff_status_col_reject_dots(test_session):
 def test_mutate_overwrites_top_level_double_underscore_column(
     test_session, extra, expected_schema, save_name
 ):
-    """Overwriting ``o__v`` in ``mutate()`` keeps it in schema and saved datasets."""
     chain = dc.read_values(id=[1, 2], o__v=[1, 2], session=test_session, **extra)
     updated = chain.mutate(o__v=C("o__v") + 1)
     assert set(updated.schema) == expected_schema
@@ -613,7 +587,6 @@ def test_mutate_overwrites_top_level_double_underscore_column(
     ids=["without_model", "with_model"],
 )
 def test_mutate_rejects_creating_new_double_underscore_column(test_session, extra):
-    """``mutate(o__v=1)`` cannot create a new nested or ``__`` column directly."""
     chain = dc.read_values(id=[1], session=test_session, **extra)
     with pytest.raises(
         ValueError, match="Creating new nested columns directly is not allowed: o__v"
@@ -622,13 +595,11 @@ def test_mutate_rejects_creating_new_double_underscore_column(test_session, extr
 
 
 def test_ordinary_type_tag_suffix_allowed(test_session):
-    """Non-reserved ``_type_tag`` column names like ``kind_type_tag`` stay valid."""
     chain = dc.read_values(id=[1], kind_type_tag=["ok"], session=test_session)
     assert chain.to_values("kind_type_tag") == ["ok"]
 
 
 def test_mutate_colliding_model_and_double_underscore_raises(test_session):
-    """Mutating a model whose leaf collides with existing ``a__x`` raises."""
     chain = dc.read_values(
         id=[1, 2],
         a__x=[10, 20],
@@ -656,7 +627,6 @@ def test_mutate_colliding_model_and_double_underscore_raises(test_session):
     ids=["map", "gen", "agg", "group_by"],
 )
 def test_signal_creation_ops_reject_colliding_double_underscore(test_session, op):
-    """Signal-creating ops reject ``o__x`` colliding with existing ``o.x``."""
     chain = dc.read_values(id=[1, 2], o=[Inner(x=7), Inner(x=9)], session=test_session)
     with pytest.raises(DataChainColumnError) as exc:
         op(chain)
@@ -673,7 +643,6 @@ def test_signal_creation_ops_reject_colliding_double_underscore(test_session, op
     ids=["gen", "agg"],
 )
 def test_gen_and_agg_reject_sys_column_collision(test_session, op):
-    """``gen`` and ``agg`` reject user outputs colliding with ``sys.id``."""
     chain = dc.read_values(id=[1], session=test_session)
     with pytest.raises(DataChainColumnError) as exc:
         op(chain)
@@ -682,7 +651,6 @@ def test_gen_and_agg_reject_sys_column_collision(test_session, op):
 
 
 def test_map_coexists_with_non_colliding_double_underscore_sibling(test_session):
-    """``map()`` can add non-colliding ``o`` alongside ``o__v`` and vice versa."""
     with_dunder = dc.read_values(id=[1], o__v=[10], session=test_session).map(
         o=lambda id: Inner(x=id), output={"o": Inner}
     )
@@ -695,7 +663,6 @@ def test_map_coexists_with_non_colliding_double_underscore_sibling(test_session)
 
 
 def test_diff_optional_and_required_nested_model_keys(test_session):
-    """``diff`` matches required vs optional nested model keys cleanly."""
     left = dc.read_values(
         id=[1, 2],
         k=[RequiredInnerOuter(inner=Inner(x=1)), RequiredInnerOuter(inner=Inner(x=2))],
@@ -719,7 +686,6 @@ def test_diff_optional_and_required_nested_model_keys(test_session):
 
 
 def test_read_records_rejects_sys_column_collision(test_session):
-    """``read_records()`` rejects user schemas colliding with ``sys.id``."""
     with pytest.raises(DataChainColumnError) as exc:
         dc.read_records([{"sys__id": 1}], schema={"sys__id": int}, session=test_session)
     msg = str(exc.value)
@@ -739,14 +705,12 @@ def test_read_records_rejects_sys_column_collision(test_session):
     ids=["gen", "agg"],
 )
 def test_user_schema_rejects_reserved_sys_signal(test_session, op):
-    """``gen`` and ``agg`` reject user-declared ``sys`` output signals."""
     with pytest.raises(DataChainColumnError) as exc:
         op(test_session)
     assert "sys" in str(exc.value)
 
 
 def test_diff_rejects_nested_multiarm_union_key(test_session):
-    """``diff()`` rejects keys containing a nested multi-arm union field."""
     left = dc.read_values(
         id=[1],
         k=[ValueUnionOuter(v=1)],
@@ -767,7 +731,6 @@ def test_diff_rejects_nested_multiarm_union_key(test_session):
 def test_diff_preserves_deleted_key_model_when_left_is_optional_and_right_is_required(
     test_session,
 ):
-    """``diff`` reconstructs deleted key models when left is ``Optional[Model]``."""
     left = dc.read_values(
         id=[1, 2],
         k=[Inner(x=1), Inner(x=3)],
@@ -786,4 +749,94 @@ def test_diff_preserves_deleted_key_model_when_left_is_optional_and_right_is_req
         ("A", Inner(x=3)),
         ("D", Inner(x=2)),
         ("S", Inner(x=1)),
+    ]
+
+
+def test_nested_leaf_coexists_with_double_underscore_model_across_ops(test_session):
+    chain = dc.read_values(
+        k=[Inner(x=1)],
+        k__x=[Inner(x=30)],
+        session=test_session,
+    )
+    assert chain.to_values("k.x") == [1]
+    assert chain.merge(chain, on="k.x", inner=True).to_values("k.x") == [1]
+    assert chain.subtract(chain, on="k.x").count() == 0
+    assert chain.group_by(n=func.count(), partition_by="k.x").to_list("k.x", "n") == [
+        (1, 1)
+    ]
+    assert chain.diff(chain, on="k.x", same=True, status_col="diff").to_list(
+        "diff", "k", "k__x"
+    ) == [("S", Inner(x=1), Inner(x=30))]
+
+
+def test_diff_preserves_deleted_nested_key_under_optional_ancestor(test_session):
+    left = dc.read_values(
+        id=[1, 2],
+        k=[NullableInnerOuter(inner=Inner(x=1)), NullableInnerOuter(inner=Inner(x=3))],
+        output={"id": int, "k": NullableInnerOuter | None},
+        session=test_session,
+    )
+    right = dc.read_values(
+        id=[1, 2],
+        k=[RequiredInnerOuter(inner=Inner(x=1)), RequiredInnerOuter(inner=Inner(x=2))],
+        output={"id": int, "k": RequiredInnerOuter},
+        session=test_session,
+    )
+    diff = left.diff(right, on="k.inner", same=True, status_col="diff").order_by("diff")
+    expected = [
+        ("A", NullableInnerOuter(inner=Inner(x=3))),
+        ("D", NullableInnerOuter(inner=Inner(x=2))),
+        ("S", NullableInnerOuter(inner=Inner(x=1))),
+    ]
+    assert diff.to_list("diff", "k") == expected
+    assert [r["k__inner__x"] for r in diff.to_records()] == [3, 2, 1]
+    diff.save("diff_deleted_nested_opt_key")
+    reloaded = dc.read_dataset("diff_deleted_nested_opt_key", session=test_session)
+    assert reloaded.order_by("diff").to_list("diff", "k") == expected
+
+
+def test_diff_compare_model_detects_double_underscore_field_with_nested_sibling(
+    test_session,
+):
+    class _Mid(DataModel):
+        x: Inner
+
+    class _Outer(DataModel):
+        z__x: int
+        z: _Mid
+
+    left = dc.read_values(
+        id=[1],
+        o=[_Outer(z__x=1, z=_Mid(x=Inner(x=10)))],
+        session=test_session,
+    )
+    right = dc.read_values(
+        id=[1],
+        o=[_Outer(z__x=2, z=_Mid(x=Inner(x=10)))],
+        session=test_session,
+    )
+    assert left.diff(right, on="id", compare="o", same=True, status_col="diff").to_list(
+        "diff", "id"
+    ) == [("M", 1)]
+
+
+def test_group_by_partition_label_collisions(test_session):
+    chain = dc.read_values(x=[1, 2], z=["a", "bb"], session=test_session)
+    with pytest.raises(DataChainColumnError, match="k"):
+        chain.group_by(
+            n=func.count(),
+            partition_by=[
+                func.string.length("z").label("k"),
+                func.cast("x", int).label("k"),
+            ],
+        )
+
+    grouped = chain.group_by(
+        n=func.count(),
+        partition_by=[func.string.length("z").label("gr_0"), C("x") + 10],
+    )
+    assert set(grouped.schema) == {"gr_0", "gr_1", "n"}
+    assert grouped.order_by("gr_0").to_list("gr_0", "gr_1", "n") == [
+        (1, 11, 1),
+        (2, 12, 1),
     ]

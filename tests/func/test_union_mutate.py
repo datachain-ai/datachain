@@ -23,7 +23,6 @@ class _Holder(DataModel):
 
 
 def test_mutate_copying_union_arm_leaf_is_optional(test_session):
-    """Copying a single arm field from a union produces an ``Optional`` signal."""
     chain = dc.read_values(
         id=[1, 2, 3],
         v=[1, "a", None],
@@ -34,7 +33,6 @@ def test_mutate_copying_union_arm_leaf_is_optional(test_session):
 
 
 def test_mutate_union_arms(test_session):
-    """Mutating individual union arms ``v__int`` and ``v__str`` updates active rows."""
     chain = dc.read_values(
         id=[1, 2, 3],
         v=[1, "a", None],
@@ -53,8 +51,6 @@ def test_mutate_union_arms(test_session):
 
 
 def test_mutate_optional_model_leaves_none_rows(test_session):
-    """Mutating nested fields of an optional model leaves ``None`` rows unchanged."""
-
     class _WithTags(DataModel):
         b: str = ""
         tags: list[str] = Field(default_factory=list)
@@ -76,7 +72,6 @@ def test_mutate_optional_model_leaves_none_rows(test_session):
 
 
 def test_mutate_union_field_short_path(test_session):
-    """Mutating via unique field shorthand ``v__a=5`` updates matching ``_Foo`` rows."""
     chain = dc.read_values(
         id=[1, 2],
         v=[_Foo(a=1), _Bar(x=2.0)],
@@ -96,7 +91,6 @@ class _Opt(DataModel):
 
 @pytest.fixture
 def optional_model_chain(test_session):
-    """Dataset with an optional model ``foo`` and optional sibling ``other``."""
     return dc.read_values(
         id=[1, 2],
         g=[1, 1],
@@ -110,7 +104,6 @@ def optional_model_chain(test_session):
 def test_mutate_required_fields_on_optional_model_same_parent(
     test_session, optional_model_chain
 ):
-    """Nested ``mutate`` updates required fields from same-parent expressions."""
     optional_model_chain.mutate(
         foo__a=C("foo.a") + 1,
         foo__b=func.string.replace("foo.b", "o", "O"),
@@ -123,7 +116,6 @@ def test_mutate_required_fields_on_optional_model_same_parent(
 
 
 def test_mutate_optional_field_from_same_parent_expressions(optional_model_chain):
-    """Nested ``mutate`` writes same-parent expressions into an optional field."""
     assert optional_model_chain.mutate(foo__opt=C("foo.a") + 1).order_by(
         "id"
     ).to_values("foo.opt") == [None, 11]
@@ -133,7 +125,6 @@ def test_mutate_optional_field_from_same_parent_expressions(optional_model_chain
 
 
 def test_mutate_optional_field_with_window_first(test_session, optional_model_chain):
-    """Nested ``mutate`` accepts nullable ``window first()`` into an optional field."""
     w = func.window(partition_by="g", order_by="id")
     win = optional_model_chain.mutate(foo__opt=func.first("foo.a").over(w))
     win.save("u_mutate_opt_win")
@@ -142,10 +133,22 @@ def test_mutate_optional_field_with_window_first(test_session, optional_model_ch
     ).to_values("foo") == [None, _Opt(a=10, b="old", opt=None)]
 
 
+def test_mutate_optional_field_window_over_cast_preserves_nullability(
+    test_session, optional_model_chain
+):
+    w = func.window(partition_by="g", order_by="id")
+    win = optional_model_chain.mutate(
+        foo__opt=func.first(func.cast("foo.a", int)).over(w)
+    )
+    win.save("u_mutate_opt_win_cast")
+    assert dc.read_dataset("u_mutate_opt_win_cast", session=test_session).order_by(
+        "id"
+    ).to_values("foo") == [None, _Opt(a=10, b="old", opt=None)]
+
+
 def test_mutate_optional_field_accepts_non_null_literal(
     test_session, optional_model_chain
 ):
-    """Nested ``mutate`` allows assigning an ``int`` literal into ``int | None``."""
     plain = dc.read_values(
         id=[1],
         foo=[_Opt(a=10, b="old", opt=1)],
@@ -172,7 +175,6 @@ def test_mutate_optional_field_accepts_non_null_literal(
 def test_mutate_optional_model_rejects_nullable_write_to_required_field(
     test_session, bad_call
 ):
-    """Writing potentially nullable expressions into required nested fields raises."""
     chain = dc.read_values(
         id=[1, 2],
         g=[1, 1],
@@ -187,7 +189,6 @@ def test_mutate_optional_model_rejects_nullable_write_to_required_field(
 
 
 def test_mutate_optional_model_rejects_incompatible_scalar_type(test_session):
-    """Writing an incompatible string into ``Optional[int]`` nested field raises."""
     plain = dc.read_values(
         id=[1], foo=[_Opt(opt=1)], output={"id": int, "foo": _Opt}, session=test_session
     )
@@ -209,8 +210,6 @@ def test_mutate_optional_model_rejects_incompatible_scalar_type(test_session):
 def test_mutate_rejects_overlapping_parent_and_field(
     test_session, bad_call, signal_name
 ):
-    """Single ``mutate()`` rejects modifying both a parent signal and its field."""
-
     class _Outer(DataModel):
         inner: _Foo | None = None
 
@@ -228,7 +227,6 @@ def test_mutate_rejects_overlapping_parent_and_field(
 
 
 def test_mutate_chained_parent_then_field_succeeds(test_session):
-    """Chaining two ``mutate()`` calls to update a parent and its field succeeds."""
     chain = dc.read_values(
         id=[1, 2],
         v=[1, "x"],
@@ -250,8 +248,6 @@ def test_mutate_chained_parent_then_field_succeeds(test_session):
 def test_mutate_rejects_copying_model_or_union_out_of_tagged_parent(
     test_session, copy_path
 ):
-    """Extracting a model or union out of an optional or union parent raises."""
-
     class _Outer(DataModel):
         inner: _Foo = Field(default_factory=_Foo)
 
@@ -280,8 +276,6 @@ def test_mutate_rejects_copying_model_or_union_out_of_tagged_parent(
 
 
 def test_mutate_allows_copying_nested_model_out_of_plain_parent(test_session):
-    """Copying a plain nested model out of a non-optional parent succeeds."""
-
     class _Outer(DataModel):
         inner: _Foo = Field(default_factory=_Foo)
 
@@ -300,8 +294,6 @@ def test_mutate_allows_copying_nested_model_out_of_plain_parent(test_session):
     ids=["union_tag", "opt_tag"],
 )
 def test_mutate_rejects_type_tag_columns(test_session, tag_target):
-    """Mutating internal ``___type_tag`` columns is rejected."""
-
     class _Leaf(DataModel):
         a: int
         b: str = "x"
@@ -327,8 +319,6 @@ def test_mutate_rejects_type_tag_columns(test_session, tag_target):
 
 
 def test_mutate_cross_arm_expressions_keep_nullable_types(test_session):
-    """Expressions over union-arm or optional fields keep nullable result types."""
-
     class _Leaf(DataModel):
         a: int
         b: str = "x"
@@ -366,8 +356,6 @@ def test_mutate_cross_arm_expressions_keep_nullable_types(test_session):
     ids=["direct", "two_step"],
 )
 def test_mutate_rejects_incompatible_nested_container(test_session, copy_fn):
-    """Copying a container from an optional parent into a required field raises."""
-
     class _Doc(DataModel):
         title: str = ""
         tags: list[str] = Field(default_factory=list)
@@ -410,8 +398,6 @@ def test_mutate_rejects_incompatible_nested_container(test_session, copy_fn):
     ],
 )
 def test_mutate_array_get_element_rejected_for_required_field(test_session, bad_call):
-    """Writing nullable ``array.get_element`` into a required string field raises."""
-
     class _Doc(DataModel):
         title: str = ""
         tags: list[str] = Field(default_factory=list)
@@ -443,8 +429,6 @@ def test_mutate_array_get_element_rejected_for_required_field(test_session, bad_
 
 
 def test_mutate_array_get_element_allowed_for_optional_field(test_session):
-    """Writing nullable ``array.get_element`` into ``str | None`` fields succeeds."""
-
     class _Doc(DataModel):
         title: str = ""
         opt_title: str | None = None
@@ -493,14 +477,12 @@ def test_mutate_array_get_element_allowed_for_optional_field(test_session):
 
 
 def test_mutate_rejects_duplicate_source_rename(test_session):
-    """Renaming the same source column into two targets in one ``mutate()`` raises."""
     scalar_pair = dc.read_values(id=[1, 2], a=[10, 20], session=test_session)
     with pytest.raises(DataChainColumnError, match=r"rename|already"):
         scalar_pair.mutate(b=C("a"), c=C("a"))
 
 
 def test_mutate_union_signal_with_trailing_underscore(test_session):
-    """Mutating a field inside trailing-underscore union ``file_`` isolates ``file``."""
     chain = dc.read_values(
         id=[1, 2],
         file=[_Foo(a=1, b="f"), _Foo(a=2, b="f2")],
@@ -515,8 +497,6 @@ def test_mutate_union_signal_with_trailing_underscore(test_session):
 
 
 def test_mutate_copying_list_from_optional_model_is_optional(test_session):
-    """Copying a list field from an ``Optional`` model yields ``list[str] | None``."""
-
     class _Doc(DataModel):
         tags: list[str] = Field(default_factory=list)
 
@@ -533,7 +513,6 @@ def test_mutate_copying_list_from_optional_model_is_optional(test_session):
 
 
 def test_mutate_column_rename_and_copy_rules(test_session):
-    """Top-level ``C(...)`` renames drop source; nested ``C(...)`` preserves model."""
     chain = dc.read_values(
         id=[1, 2],
         y=[10, 20],
@@ -555,7 +534,6 @@ def test_mutate_column_rename_and_copy_rules(test_session):
 
 
 def test_mutate_rejects_duplicate_resolved_union_arm_targets(test_session):
-    """Conflicting aliases for one union-arm leaf in ``mutate()`` raise."""
     chain = dc.read_values(
         id=[1, 2],
         v=[_Foo(a=1, b="a"), _Bar(x=2.0)],
@@ -569,7 +547,6 @@ def test_mutate_rejects_duplicate_resolved_union_arm_targets(test_session):
 
 
 def test_mutate_optional_model_twelve_steps_save_roundtrip(test_session):
-    """Twelve chained writes into an optional model materialize and save cleanly."""
     chain = dc.read_values(
         id=[1, 2],
         m=[_Foo(a=0, b="x"), None],
@@ -589,7 +566,6 @@ def test_mutate_optional_model_twelve_steps_save_roundtrip(test_session):
 def test_mutate_nested_int_with_length_and_literal_else_matching_nullable_col(
     test_session,
 ):
-    """Nested ``int`` accepts ``string.length``; literal else ignores column ``y``."""
     chain = dc.read_values(
         id=[1, 2],
         y=[None, "z"],

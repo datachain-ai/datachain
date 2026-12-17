@@ -10,7 +10,6 @@ from datachain.lib.utils import DataChainParamsError
 
 @pytest.fixture
 def nullable_rows(test_session):
-    """Dataset with nullable string, int, float, array, and boolean inputs."""
     return dc.read_values(
         id=[1, 2],
         text=["a b", None],
@@ -85,15 +84,12 @@ def nullable_rows(test_session):
 def test_func_nullability_propagates_scalar_exprs(
     nullable_rows, expr, expected_type, expected
 ):
-    """Scalar, array, cast, and conditional funcs propagate nullability accurately."""
     out = nullable_rows.mutate(out=expr())
     assert out.schema["out"] == expected_type
     assert out.save("func_nullable_prop").order_by("id").to_values("out") == expected
 
 
 def test_func_window_first_over_optional_model_nullability(test_session):
-    """Window ``first()`` over an optional model field yields nullable results."""
-
     class _Doc(DataModel):
         title: str = ""
         tags: list[str] = Field(default_factory=list)
@@ -116,8 +112,6 @@ def test_func_window_first_over_optional_model_nullability(test_session):
 
 
 def test_func_collect_preserves_element_nullability(test_session):
-    """``func.collect`` preserves element nullability and ``get_element`` unwraps it."""
-
     class _Doc(DataModel):
         title: str = ""
 
@@ -155,7 +149,6 @@ def test_func_collect_preserves_element_nullability(test_session):
 
 
 def test_func_boolean_nullability_and_is_none(test_session):
-    """``is_(None)`` and ``isnot(None)`` return ``bool``; ``not_`` stays nullable."""
     bool_chain = dc.read_values(
         id=[1, 2, 3],
         flag=[True, False, None],
@@ -177,7 +170,6 @@ def test_func_boolean_nullability_and_is_none(test_session):
 
 
 def test_group_by_nullable_arith_expr_preserves_nullability(test_session):
-    """Grouping by a nullable arithmetic expression preserves ``int | None``."""
     chain = dc.read_values(
         id=[1, 2],
         x=[1, None],
@@ -195,7 +187,6 @@ def test_group_by_nullable_arith_expr_preserves_nullability(test_session):
 
 
 def test_group_by_split_expr_preserves_list_type(test_session):
-    """Grouping by a ``string.split`` expression preserves ``list[str]``."""
     chain = dc.read_values(
         id=[1, 2],
         text=["a b", None],
@@ -210,7 +201,6 @@ def test_group_by_split_expr_preserves_list_type(test_session):
 
 
 def test_arithmetic_three_operands_infers_type(test_session):
-    """Chained 3-operand ``+`` and ``*`` infer required vs nullable numeric types."""
     chain = dc.read_values(
         id=[1, 2],
         x=[2, 3],
@@ -244,7 +234,6 @@ def test_arithmetic_three_operands_infers_type(test_session):
     ids=["required_and_opt_elem", "opt_list_and_opt_elem"],
 )
 def test_union_widens_optional_list_elements(test_session, left_type, expected_type):
-    """Dataset ``union()`` widens ``list[int]`` and ``list[int | None]`` cleanly."""
     left = dc.read_values(
         id=[1], xs=[[1, 2]], output={"id": int, "xs": left_type}, session=test_session
     )
@@ -265,7 +254,6 @@ def test_union_widens_optional_list_elements(test_session, left_type, expected_t
 
 
 def test_unary_expressions_preserve_type_and_nullability(test_session):
-    """Unary ``-`` and ``~`` preserve scalar types and nullability."""
     out = (
         dc.read_values(
             id=[1, 2, 3],
@@ -306,14 +294,12 @@ def test_unary_expressions_preserve_type_and_nullability(test_session):
 
 
 def test_case_rejects_mixed_literal_and_column_expr(test_session):
-    """``func.case`` rejects mismatched literal and column expression branches."""
     chain = dc.read_values(id=[1, 2], score=[10, 20], session=test_session)
     with pytest.raises(DataChainParamsError, match="same type"):
         chain.mutate(res=func.case((C("id") > 0, "ok"), else_=C("score")))
 
 
 def test_ifelse_with_string_greatest_preserves_str_type(test_session):
-    """``func.ifelse`` with string ``greatest()`` keeps ``str`` type and values."""
     chain = dc.read_values(
         id=[1, 2],
         s1=["alpha", "gamma"],
@@ -334,7 +320,6 @@ def test_ifelse_with_string_greatest_preserves_str_type(test_session):
 
 
 def test_func_get_element_over_non_optional_list_is_nullable(test_session):
-    """Out-of-bounds ``array.get_element`` over ``list[T]`` yields ``T | None``."""
     out = (
         dc.read_values(
             id=[1, 2],
@@ -368,4 +353,34 @@ def test_func_get_element_over_non_optional_list_is_nullable(test_session):
     assert reloaded.order_by("id").to_list("w0", "n0", "f0", "p0") == [
         ("hi", 10, 1.5, "a"),
         (None, None, None, None),
+    ]
+
+
+def test_func_window_first_over_optional_list_preserves_optional_type(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        t=[[1], None],
+        output={"id": int, "t": list[int] | None},
+        session=test_session,
+    )
+    w = func.window(order_by=C("id").desc())
+    out = chain.mutate(res=func.first("t").over(w))
+    assert out.schema["res"] == list[int] | None
+
+
+def test_func_binop_with_float_literal_promotes_to_float(nullable_rows):
+    out = nullable_rows.mutate(
+        req_rhs=func.greatest("id", 0) + 0.5,
+        req_lhs=0.5 + func.greatest("id", 0),
+        opt_rhs=func.greatest("score", 0) + 0.5,
+        opt_lhs=0.5 + func.greatest("score", 0),
+    )
+    assert out.schema["req_rhs"] is float
+    assert out.schema["req_lhs"] is float
+    assert out.schema["opt_rhs"] == float | None
+    assert out.schema["opt_lhs"] == float | None
+    saved = out.save("func_binop_float_lit")
+    assert saved.order_by("id").to_list("req_rhs", "req_lhs", "opt_rhs", "opt_lhs") == [
+        (1.5, 1.5, 5.5, 5.5),
+        (2.5, 2.5, None, None),
     ]

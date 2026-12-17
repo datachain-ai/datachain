@@ -32,7 +32,6 @@ class UnionHolder(DataModel):
     ids=["union_root", "short_arm", "qualified_arm", "model_with_union"],
 )
 def test_delta_on_rejects_union_keys(test_session, key, expected_col):
-    """``delta_on`` fails fast when the key is, lies inside, or contains a union."""
     dc.read_values(
         v=[DeltaKey(a=1, b="x"), 2],
         outer=[UnionHolder(v=DeltaKey(a=1, b="x")), UnionHolder(v=2)],
@@ -47,7 +46,6 @@ def test_delta_on_rejects_union_keys(test_session, key, expected_col):
 
 
 def test_delta_result_on_rejects_union_key(test_session):
-    """``delta_result_on`` mapped into a union fails fast on the first save."""
     dc.read_values(id=[1, 2], session=test_session).save("union_result_key_source")
     chain = dc.read_dataset(
         "union_result_key_source",
@@ -63,7 +61,6 @@ def test_delta_result_on_rejects_union_key(test_session):
 
 @pytest.fixture
 def trailing_delta_key_chain(test_session):
-    """Delta chain keyed on ``file_.b`` alongside an unrelated ``file`` column."""
     dc.read_values(
         id=[1, 2],
         file=[DeltaKey(a=1, b="f1"), DeltaKey(a=2, b="f2")],
@@ -76,7 +73,6 @@ def trailing_delta_key_chain(test_session):
 
 
 def test_delta_trailing_underscore_protects_key_and_parent(trailing_delta_key_chain):
-    """Delta key ``file_.b`` rejects mutating ``file_`` or ``file___b``."""
     with pytest.raises(DataChainParamsError, match="change delta key"):
         trailing_delta_key_chain.mutate(file_="bad")
     with pytest.raises(DataChainParamsError, match="change delta key"):
@@ -84,14 +80,12 @@ def test_delta_trailing_underscore_protects_key_and_parent(trailing_delta_key_ch
 
 
 def test_delta_trailing_underscore_key_allows_base_write(trailing_delta_key_chain):
-    """Delta key ``file_.b`` allows overwriting the separate ``file`` signal."""
     assert trailing_delta_key_chain.mutate(file="ok").order_by("id").to_values(
         "file"
     ) == ["ok", "ok"]
 
 
 def test_delta_trailing_underscore_prefix_copy_allows_base_write(test_session):
-    """Copying ``a_`` to ``out`` satisfies ``a_.b`` delta while freeing ``a``."""
     dc.read_values(
         a=[DeltaKey(a=1, b="x")], a_=[DeltaKey(a=2, b="y")], session=test_session
     ).save("edge_trail_src")
@@ -107,7 +101,6 @@ def test_delta_trailing_underscore_prefix_copy_allows_base_write(test_session):
 
 
 def test_delta_gen_rejects_mismatched_key_shape(test_session):
-    """Emitting a scalar ``file`` or ``out_key`` when delta expects a model raises."""
     dc.read_values(file=[File(path="a")], session=test_session).save("edge_file_src")
     f_chain = dc.read_dataset(
         "edge_file_src", delta=True, delta_on="file", session=test_session
@@ -142,7 +135,6 @@ def test_delta_gen_rejects_mismatched_key_shape(test_session):
     ids=["parent_signal", "nested_field"],
 )
 def test_delta_parent_model_overwrite_protects_nested_key(test_session, change):
-    """Overwriting ``file`` or ``file__path`` protects nested ``delta_on`` key."""
     dc.read_values(
         file=[File(path="orig")], other=[File(path="evil")], session=test_session
     ).save("parent_key_src")
@@ -158,8 +150,6 @@ def test_delta_parent_model_overwrite_protects_nested_key(test_session, change):
 
 @pytest.mark.parametrize("key", ["m__a", "nope"])
 def test_delta_on_rejects_missing_or_double_underscore_key(test_session, key):
-    """``delta_on`` rejects both ``m__a`` DB-name strings and missing columns."""
-
     class _Foo(DataModel):
         a: int = 1
 
@@ -173,8 +163,6 @@ def test_delta_on_rejects_missing_or_double_underscore_key(test_session, key):
 def test_delta_trailing_underscore_key_removes_deleted_rows_across_versions(
     test_session,
 ):
-    """Incremental delta with trailing-underscore key drops deleted source rows."""
-
     class _Item(DataModel):
         b: int
 
@@ -211,3 +199,15 @@ def test_delta_trailing_underscore_key_removes_deleted_rows_across_versions(
         .save("trailing_inc_res")
     )
     assert v2.order_by("file").to_values("file") == [2, 3]
+
+
+def test_delta_result_on_rejects_duplicate_keys(test_session):
+    dc.read_values(a=[1, 2], b=[10, 20], session=test_session).save("dup_res_key_src")
+    with pytest.raises(DataChainParamsError, match="out"):
+        dc.read_dataset(
+            "dup_res_key_src",
+            delta=True,
+            delta_on=("a", "b"),
+            delta_result_on=("out", "out"),
+            session=test_session,
+        )

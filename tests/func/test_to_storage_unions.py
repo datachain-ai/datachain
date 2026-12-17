@@ -39,7 +39,6 @@ class MediaItem(DataModel):
 def test_to_storage_rejects_a_signal_without_files(
     test_session, tmp_path, signal, expected_suggestions
 ):
-    """Non-file signals suggest nested file subpaths when available."""
     file = VideoFile(source=tmp_path.as_uri(), path="v.mp4")
     fragment = VideoFragment(video=file, start=0, end=1)
     output = {
@@ -63,7 +62,6 @@ def test_to_storage_rejects_a_signal_without_files(
 
 
 def test_to_storage_rejects_non_file_union_without_suggestions(test_session, tmp_path):
-    """Scalar unions without nested files raise ``is not a file`` without hints."""
     chain = dc.read_values(mixed=[1], output={"mixed": int | str}, session=test_session)
     with pytest.raises(DataChainParamsError) as exc:
         chain.to_storage(tmp_path / "out", signal="mixed")
@@ -85,7 +83,6 @@ def test_to_storage_rejects_non_file_union_without_suggestions(test_session, tmp
 def test_to_storage_exports_files_and_skips_non_file_union_rows(
     test_session, tmp_path, values, exported
 ):
-    """``File | str | None`` exports present files and no-ops when zero files match."""
     (tmp_path / "a.txt").write_text("content")
     file = File(source=tmp_path.as_uri(), path="a.txt")
     resolved = [file if v == "file" else v for v in values]
@@ -101,7 +98,6 @@ def test_to_storage_exports_files_and_skips_non_file_union_rows(
 def test_to_storage_reads_paths_only_from_the_file_types_of_a_union(
     test_session, tmp_path, other
 ):
-    """Non-File models with a ``path`` field are skipped rather than read as files."""
     (tmp_path / "a.txt").write_text("content")
     file = File(source=tmp_path.as_uri(), path="a.txt")
     chain = dc.read_values(
@@ -122,7 +118,6 @@ def test_to_storage_reads_paths_only_from_the_file_types_of_a_union(
 def test_to_storage_exports_union_arms_with_filename_placement(
     test_session, tmp_path, signal, second, exported
 ):
-    """Filename export writes all active union arms or a single selected arm."""
     for path, data in (("left/a.bin", b"image"), (f"right/{second}", b"video")):
         (tmp_path / path).parent.mkdir()
         (tmp_path / path).write_bytes(data)
@@ -140,7 +135,6 @@ def test_to_storage_exports_union_arms_with_filename_placement(
 
 
 def test_to_storage_union_duplicate_filename_raises(test_session, tmp_path):
-    """Filename collisions across two arms of a file union raise ``ValueError``."""
     for path, data in (("left/a.bin", b"image"), ("right/a.bin", b"video")):
         (tmp_path / path).parent.mkdir()
         (tmp_path / path).write_bytes(data)
@@ -157,7 +151,6 @@ def test_to_storage_union_duplicate_filename_raises(test_session, tmp_path):
 
 
 def test_to_storage_file_union_with_no_file_rows_is_noop(test_session, tmp_path):
-    """File-capable unions whose rows hold no active ``File`` arm no-op cleanly."""
     (tmp_path / "b.mp4").write_bytes(b"vid")
     vid = VideoFile(source=tmp_path.as_uri(), path="b.mp4")
 
@@ -181,7 +174,6 @@ def test_to_storage_file_union_with_no_file_rows_is_noop(test_session, tmp_path)
 
 @pytest.fixture
 def media_files(tmp_path):
-    """Create sample ``ImageFile`` and ``VideoFile`` assets on local storage."""
     (tmp_path / "a.bin").write_bytes(b"img")
     (tmp_path / "b.mp4").write_bytes(b"vid")
     return (
@@ -193,7 +185,6 @@ def media_files(tmp_path):
 def test_to_storage_accepts_column_ref_for_plain_file(
     test_session, tmp_path, media_files
 ):
-    """``to_storage`` accepts a ``C('file')`` reference for a plain file signal."""
     img, _ = media_files
     dc.read_values(file=[img], session=test_session).to_storage(
         tmp_path / "col_ref", signal=C("file"), placement="filename"
@@ -204,7 +195,6 @@ def test_to_storage_accepts_column_ref_for_plain_file(
 def test_to_storage_exports_saved_optional_and_nested_file_unions(
     test_session, tmp_path, media_files
 ):
-    """Saved optional models and unions export via string and ``C(...)`` refs."""
     img, vid = media_files
     chain = dc.read_values(
         outer=[MediaItem(media=img), None, MediaItem(media=vid)],
@@ -232,7 +222,6 @@ def test_to_storage_exports_saved_optional_and_nested_file_unions(
 def test_to_storage_exports_nested_file_from_union_and_optional_model(
     test_session, tmp_path, media_files, signal
 ):
-    """Exporting a nested ``.video`` field works for union and optional parents."""
     img, vid = media_files
     mixed = dc.read_values(
         v=[img, VideoFragment(video=vid, start=0, end=1)],
@@ -246,7 +235,6 @@ def test_to_storage_exports_nested_file_from_union_and_optional_model(
 
 
 def test_to_storage_absent_union_arm_is_noop(test_session, tmp_path, media_files):
-    """Selecting a union file arm with zero rows on disk produces no exported files."""
     img, _ = media_files
     dc.read_values(
         media=[img], output={"media": ImageFile | VideoFile}, session=test_session
@@ -259,7 +247,6 @@ def test_to_storage_absent_union_arm_is_noop(test_session, tmp_path, media_files
 def test_to_storage_union_of_file_and_optional_file_exports_present_rows(
     test_session, tmp_path
 ):
-    """Unioning a ``File`` chain with a ``File | None`` chain exports present files."""
     (tmp_path / "a.txt").write_text("hello")
     plain_file = dc.read_values(
         file=[File(source=tmp_path.as_uri(), path="a.txt")],
@@ -272,3 +259,20 @@ def test_to_storage_union_of_file_and_optional_file_exports_present_rows(
     out = tmp_path / "union_opt"
     plain_file.union(none_file).to_storage(out, placement="filename")
     assert {p.name: p.read_text() for p in out.iterdir()} == {"a.txt": "hello"}
+
+
+def test_to_storage_multi_file_arm_union_skips_non_file_rows(
+    test_session, tmp_path, media_files
+):
+    img, vid = media_files
+    chain = dc.read_values(
+        value=[img, 1, 2, vid, None],
+        output={"value": ImageFile | VideoFile | int | None},
+        session=test_session,
+    )
+    out = tmp_path / "out"
+    chain.to_storage(out, signal="value", placement="filename")
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == {
+        "a.bin": b"img",
+        "b.mp4": b"vid",
+    }
