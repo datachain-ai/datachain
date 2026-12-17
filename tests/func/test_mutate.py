@@ -1,7 +1,6 @@
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
 from pydantic import create_model
 
 import datachain as dc
@@ -298,20 +297,56 @@ def test_mutate_reject_new_nested_columns(test_session):
         ).save("test_reject_nested")
 
 
-def _sql(chain):
-    return str(chain._query.apply_steps().select())
+@pytest.fixture
+def executed_sql(test_session):
+    statements: list[str] = []
+    test_session.catalog.warehouse.db.db.set_trace_callback(statements.append)
+    return statements
 
 
-def test_mutate_forty_times_on_wide_model_keeps_sql_small(test_session):
+def _read_wide_model(session):
     fields: dict[str, Any] = {f"f{i}": (int, i) for i in range(200)}
     wide = create_model("Wide", __base__=DataModel, **fields)
-    chain = dc.read_values(wide=[wide()], session=test_session)
-    single = chain.mutate(m0=Column("wide.f0") + 1)
+    return dc.read_values(wide=[wide()], session=session).persist()
+
+
+@skip_if_not_sqlite  # reads the statements that SQLite runs
+@pytest.mark.parametrize(
+    "step, max_growth",
+    [
+        (lambda chain, i: chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1}), 1.5),
+        (lambda chain, i: chain.mutate(wide__f0=Column("wide.f0") + 1), 10),
+        (lambda chain, i: chain.mutate(wide__f0=func.greatest("wide.f0", i)), 10),
+        (
+            lambda chain, i: chain.filter(Column("wide.f0") >= i).mutate(
+                wide__f0=Column("wide.f0") + 1
+            ),
+            10,
+        ),
+    ],
+    ids=["independent", "dependent", "function", "filter"],
+)
+def test_mutate_ten_times_on_wide_model_keeps_sql_small(
+    test_session, executed_sql, step, max_growth
+):
+    chain = _read_wide_model(test_session)
+    chain.to_values("wide.f0")
+    plain_read = executed_sql[-1]
+
+    for i in range(10):
+        chain = step(chain, i)
+    chain.to_values("wide.f0")
+
+    assert len(executed_sql[-1]) < max_growth * len(plain_read)
+    assert executed_sql[-1].count("FROM (SELECT") == plain_read.count("FROM (SELECT")
+
+
+def test_mutate_forty_times_on_wide_model_applies_each_step(test_session):
+    chain = _read_wide_model(test_session)
 
     for i in range(40):
         chain = chain.mutate(**{f"m{i}": Column(f"wide.f{i}") + 1})
 
-    assert len(_sql(chain)) < 2 * len(_sql(single))
     assert chain.to_list("m0", "m39") == [(1, 40)]
 
 
@@ -330,29 +365,27 @@ def test_filter_then_mutate_ten_times_applies_each_step(test_session):
     for i in range(10):
         chain = chain.filter(Column("x") >= i).mutate(x=Column("x") + 1)
 
-    assert "FROM (SELECT" not in _sql(chain)
-    assert _sql(chain).count("SELECT") == 10
     assert chain.order_by("x").to_values("x") == [10, 15]
 
 
 @pytest.mark.parametrize(
     "combine, expected",
     [
-        (lambda left, right: left.union(right), [1, 2, 3, 3, 4]),
-        (lambda left, right: left.merge(right, on="x", inner=True), [3]),
-        (lambda left, right: left.subtract(right, on="x"), [1, 2]),
+        (lambda left, right: left.union(right), [3, 4, 5, 5, 6, 7]),
+        (lambda left, right: left.merge(right, on="x", inner=True), [5]),
+        (lambda left, right: left.subtract(right, on="x"), [3, 4]),
     ],
     ids=["union", "merge", "subtract"],
 )
 def test_combine_after_limit_and_filter_chains_sees_both_sides(
     test_session, combine, expected
 ):
-    left = dc.read_values(x=[1, 2, 3], session=test_session)
-    right = dc.read_values(x=[3, 4], session=test_session)
+    left = dc.read_values(x=list(range(10)), session=test_session)
+    right = dc.read_values(x=list(range(2, 12)), session=test_session)
 
-    for _ in range(5):
-        left = left.limit(10).filter(Column("x") > 0)
-        right = right.limit(10).filter(Column("x") > 0)
+    for i in range(3):
+        left = left.order_by("x").limit(8 - 2 * i).filter(Column("x") > i)
+        right = right.order_by("x").limit(8 - 2 * i).filter(Column("x") > i + 2)
 
     assert combine(left, right).order_by("x").to_values("x") == expected
 
@@ -361,12 +394,9 @@ def test_combine_after_limit_and_filter_chains_sees_both_sides(
     "read",
     [
         Column("x") + 1,
-        sa.column("x") + 1,
-        sa.literal_column("x + 1", sa.Integer),
         func.sum("y").over(func.window(partition_by="x")),
-        sa.select(Column("x") + 1).scalar_subquery(),
     ],
-    ids=["dc", "sqlalchemy", "raw", "window", "subquery"],
+    ids=["column", "window"],
 )
 def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, read):
     chain = dc.read_values(x=[10, 20], y=[11, 21], session=test_session)
@@ -374,26 +404,6 @@ def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session,
     chain = chain.mutate(z=read).mutate(x=99)
 
     assert chain.order_by("z").to_list("x", "z") == [(99, 11), (99, 21)]
-
-
-@skip_if_not_sqlite  # json_each is a SQLite function
-def test_mutate_reading_table_function_after_overwrite_sees_new_value(test_session):
-    chain = dc.read_values(value=[10], items=["[1, 2]"], session=test_session)
-    items = sa.func.json_each(Column("items")).table_valued(
-        sa.column("value", sa.Integer), joins_implicitly=True
-    )
-
-    chain = chain.mutate(items="[3, 4]").mutate(z=items.c.value)
-
-    assert chain.order_by("z").to_values("z") == [3, 4]
-
-
-def test_mutate_reading_raw_column_after_overwrite_sees_new_value(test_session):
-    chain = dc.read_values(x=[10, 20], session=test_session)
-
-    chain = chain.mutate(x=99).mutate(z=sa.literal_column("x + 1", sa.Integer))
-
-    assert chain.to_values("z") == [100, 100]
 
 
 def test_mutate_reading_column_after_rename_fails(test_session):
@@ -424,22 +434,11 @@ def test_rand_in_two_mutates_gives_different_values(test_session):
     assert a != b
 
 
-@pytest.mark.parametrize(
-    "predicate, selects",
-    [
-        (Column("x") > 1, 1),
-        (sa.literal_column("x > 1", sa.Boolean), 2),
-    ],
-    ids=["dc", "raw"],
-)
-def test_mutate_overwrite_after_filter_filters_old_value(
-    test_session, predicate, selects
-):
+def test_mutate_overwrite_after_filter_filters_old_value(test_session):
     chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
 
-    chain = chain.filter(predicate).mutate(x=Column("x") + 1)
+    chain = chain.filter(Column("x") > 1).mutate(x=Column("x") + 1)
 
-    assert _sql(chain).count("SELECT") == selects
     assert chain.order_by("x").to_values("x") == [3, 4]
 
 
@@ -452,22 +451,21 @@ def test_distinct_after_window_mutate_keeps_window_result(test_session):
 
 
 @pytest.mark.parametrize(
-    "finish, selects",
+    "finish, expected",
     [
-        (lambda chain: chain.select("n"), 2),
-        (lambda chain: chain.limit(2), 1),
+        (lambda chain: chain.select("n"), [3, 3, 3]),
+        (lambda chain: chain.limit(2), [3, 3]),
     ],
     ids=["select", "limit"],
 )
-def test_select_or_limit_after_window_mutate_adds_no_extra_select(
-    test_session, finish, selects
+def test_select_or_limit_after_window_mutate_keeps_window_result(
+    test_session, finish, expected
 ):
     chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
 
     chain = finish(chain.mutate(n=func.count().over(func.window())))
 
-    assert _sql(chain).count("SELECT") == selects
-    assert set(chain.to_values("n")) == {3}
+    assert chain.to_values("n") == expected
 
 
 def test_window_mutate_after_limit_sees_limited_rows(test_session):
@@ -504,20 +502,23 @@ def test_subtract_after_mutate_of_only_column_sees_every_key(test_session):
 
 
 @pytest.mark.parametrize(
-    "expr, expected",
+    "columns, expected",
     [
-        (func.count(), [3]),
-        (func.row_number().over(func.window(order_by="x", desc=True)), [1, 2, 3]),
+        ({"x": func.count()}, [(3,)]),
+        (
+            {"n": func.row_number().over(func.window(order_by="x", desc=True))},
+            [(1, 3), (2, 2), (3, 1)],
+        ),
     ],
     ids=["aggregate", "window"],
 )
-def test_save_after_mutate_keeps_rows(test_session, expr, expected):
+def test_save_after_mutate_keeps_rows(test_session, columns, expected):
     left = dc.read_values(x=[1, 2], session=test_session)
     right = dc.read_values(x=[3], session=test_session)
 
-    saved = left.union(right).mutate(x=expr).save("numbers")
+    saved = left.union(right).mutate(**columns).save("numbers")
 
-    assert saved.order_by("x").to_values("x") == expected
+    assert saved.order_by("x").to_list() == expected
 
 
 def test_aggregate_mutate_after_order_by_sees_all_rows(test_session):

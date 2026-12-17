@@ -268,8 +268,13 @@ class QueryState:
         """True if a prior clause finalized the current row set."""
         return self.grouped or self.limited or self.offset_applied or self.distinct
 
+    @property
+    def has_derived_output(self) -> bool:
+        """True if the SELECT computes columns or finalizes its output."""
+        return self.scope.computed or self.has_finalizing_clause
+
     def emit_boundary(self, query_generator: "QueryGenerator") -> "QueryGenerator":
-        """Materialize the in-flight query as a CTE and reset flags.
+        """Wrap the in-flight query in a CTE and reset flags.
 
         After this call, the returned generator represents a fresh state:
         any prior ``LIMIT``/``OFFSET``/``GROUP BY``/``DISTINCT`` is folded
@@ -315,7 +320,7 @@ class Step(ABC):
 
         ``state`` carries the in-flight query-state flags. SQL clauses
         that finalize output (``filter`` after ``GROUP BY``/``LIMIT``, etc.)
-        inspect and update it via ``state.emit_boundary`` to materialize
+        inspect and update it via ``state.emit_boundary`` to add
         a CTE boundary when needed. Steps that don't care may
         ignore it.
         """
@@ -2279,12 +2284,12 @@ class SQLFilter(SQLClause):
         # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT would filter
         # the underlying rows, not the materialized state output. After MUTATE it
         # would change the rows a window function sees.
-        return state.scope.computed or state.has_finalizing_clause
+        return state.has_derived_output
 
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        state.scope.add_filter(self.parse_cols(self.expressions))
+        state.scope.add_filter(self.expressions)
 
 
 @frozen
@@ -2397,7 +2402,7 @@ class SQLDistinct(SQLClause):
         # DISTINCT after GROUP BY / LIMIT / OFFSET should de-duplicate the
         # materialized rows, not the underlying ones. Re-distinct also needs
         # a boundary.
-        return state.scope.computed or state.has_finalizing_clause
+        return state.has_derived_output
 
     def update_query_state(self, state: "QueryState") -> None:
         state.distinct = True

@@ -6,8 +6,8 @@ from sqlalchemy.sql.visitors import iterate
 
 from datachain.query.schema import C
 
-# Expressions that give the same result next to any other columns. Functions are
-# not among them: aggregates, window functions and rand() depend on the SELECT.
+# Expressions that give the same result next to any other columns. Functions and
+# unary operators are not listed: count(), rand() and DISTINCT depend on the SELECT.
 _ROW_BY_ROW = (
     elements.BindParameter,
     elements.Case,
@@ -20,7 +20,6 @@ _ROW_BY_ROW = (
     elements.True_,
     elements.TypeClause,
     elements.TypeCoerce,
-    elements.UnaryExpression,
 )
 
 
