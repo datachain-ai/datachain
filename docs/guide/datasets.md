@@ -41,6 +41,35 @@ large = base.filter(dc.C("file.size") > 10_000).save("large_images")
 small = base.filter(dc.C("file.size") <= 10_000).save("small_images")
 ```
 
+## Datasets in your files
+
+`save(name, to=...)` writes a dataset version to Parquet, CSV, TSV, or Lance in your storage or project instead of the warehouse. `dc.register_dataset()` records existing files (a file, a directory, or a glob) as a dataset without copying data to the warehouse. The dataset schema is auto-detected from the files or specified directly with `schema=`.
+
+```python
+chain.save("cats", to="s3://bucket/cats.parquet")  # single file
+chain.save("runs", to="s3://bucket/runs")  # runs/1.0.0.parquet, ...
+dc.register_dataset("logs", "s3://bucket/logs/*.parquet")  # zero-copy
+dc.read_dataset("runs", version="1.0.0")
+```
+
+The final component of `to` determines how each version is stored (same rules for strings, local `Path` objects, and cloud URIs):
+
+| Target | What each save writes |
+| --- | --- |
+| `archive.parquet`, `archive.pq`, `out.csv`, `out.tsv` | One file. Saving to the same path again raises `FileExistsError`. |
+| `runs`, `runs/2026.12` | A directory with one Parquet file per version (`runs/1.0.0.parquet`, `runs/1.0.1.parquet`, ...). |
+| `runs`, `runs/2026.12` with `format="csv"` or `format="tsv"` | A directory with one CSV or TSV file per version (`runs/1.0.0.csv`, `runs/1.0.1.csv`, ...). |
+| `cats.lance`, or `data/emb` with `format="lance"` | A Lance table directory (`cats.lance/` or `data/emb/`) with one table commit per dataset version. Earlier versions read their original commits. |
+
+Extensions (`.parquet`, `.pq`, `.csv`, `.tsv`, `.lance`) are case-insensitive; numeric suffixes such as `2026.12` are treated as directory names, not extensions. If you pass `format=`, it must match the extension.
+
+- **Register existing files by name:** `register_dataset()` registers Parquet, CSV, or TSV files anywhere in your data lake as a named, versioned dataset (`dc.read_dataset("logs")`) without copying data.
+- **Subfolder partitioning (Hive layout):** When Parquet files are organized in `key=value/` subfolders (such as `year=2025/month=01/part-0.parquet`), `register_dataset()` exposes those folder keys as columns and skips non-matching files when you filter on them.
+- **Lance tables:** `register_dataset()` records a Lance table directory at its current version; pass `lance_version=` (a number or tag) to pin an older version. Standalone `.lance` files register like regular files.
+- **Lazy, pinned reads:** `read_dataset()` reads backing files lazily and pins their content versions/ETags so reading fails if an unversioned file changes.
+- **Safe deletes:** Deleting a dataset version keeps your files.
+- **Remote metastores:** Show only the stored preview for external versions and reject local paths.
+
 ## Versioning
 
 Every `save()` auto-increments the version:

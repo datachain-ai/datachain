@@ -25,6 +25,63 @@ class classproperty:  # noqa: N801
         return self.fget(owner)
 
 
+_HF_TYPES = {
+    "datasets": ("dataset", "datasets/"),
+    "spaces": ("space", "spaces/"),
+    "models": ("model", ""),
+}
+
+
+def _hf_path(
+    path: str,
+    revision: str | None = None,
+    *,
+    catalog: Any = None,
+    refs: dict[tuple[str, str, str], str] | None = None,
+) -> str:
+    if catalog is not None and not path.startswith(HfClient.PREFIX):
+        return path
+    has_prefix = path.startswith(HfClient.PREFIX)
+    body = path[len(HfClient.PREFIX) :] if has_prefix else path.lstrip("/")
+    head, sep, rest = body.partition("/")
+    if not sep or head == "buckets":
+        return path
+    repo_type, prefix = _HF_TYPES.get(head, ("model", ""))
+    org, sep, tail = (rest if head in _HF_TYPES else body).partition("/")
+    if not (org and sep and tail):
+        return path
+    first, _, path_in_repo = tail.partition("/")
+    if "@" in first:
+        repo, _, after_at = tail.partition("@")
+        if after_at.startswith(("refs/convert/", "refs/pr/")):
+            parts = after_at.split("/", 3)
+            rev_in_path = "/".join(parts[:3])
+            path_in_repo = parts[3] if len(parts) > 3 else ""
+        else:
+            rev_in_path, _, path_in_repo = after_at.partition("/")
+    else:
+        repo, rev_in_path = first, ""
+    if not repo:
+        return path
+    repo_id = f"{org}/{repo}"
+    if catalog is not None and refs is not None:
+        key = (repo_type, repo_id, rev_in_path or "main")
+        if key not in refs:
+            fs = getattr(catalog.get_client(path).fs, "sync_fs", None)
+            if fs is None or not hasattr(fs, "_api"):
+                return path
+            fs.resolve_path(path)
+            refs[key] = fs._api.repo_info(
+                repo_id, revision=rev_in_path or None, repo_type=repo_type
+            ).sha
+        revision = refs[key]
+    rev = f"@{revision}" if revision else ""
+    out = f"{prefix}{repo_id}{rev}/{path_in_repo}".rstrip("/") + (
+        "/" if path.endswith("/") else ""
+    )
+    return f"{HfClient.PREFIX}{out}" if has_prefix else out
+
+
 def _wrap_class(sync_fs_class):
     """
     Analog of `AsyncFileSystemWrapper.wrap_class` from fsspec, but sets
@@ -48,6 +105,9 @@ def _wrap_class(sync_fs_class):
             # wrapping open() explicitly but also doesn't redirect it to
             # sync filesystem.
             return self.sync_fs.open(path, mode, **kwargs)
+
+        def invalidate_cache(self, path=None):
+            return self.sync_fs.invalidate_cache()
 
     GeneratedAsyncFileSystemWrapper.__name__ = f"Async{sync_fs_class.__name__}Wrapper"
     return GeneratedAsyncFileSystemWrapper
@@ -79,6 +139,7 @@ class HfClient(Client):
     PREFIX = "hf://"
     protocol = "hf"
     CREDENTIAL_KEYS = frozenset({"token"})
+    PINNED_VERSION_IS_IMMUTABLE = True
     EXPAND_REQUESTS = 4  # paths-info requests in flight
 
     @classproperty
@@ -90,6 +151,10 @@ class HfClient(Client):
         if kwargs.pop("anon", False):
             kwargs["token"] = False
         return super().create_fs(**kwargs)
+
+    @staticmethod
+    def _path_with_version(path: str, version_id: str | None) -> str:
+        return _hf_path(path, version_id) if version_id else path
 
     def _version_kwargs(self, version_id: str | None) -> dict[str, Any]:
         return {"revision": version_id} if version_id else {}

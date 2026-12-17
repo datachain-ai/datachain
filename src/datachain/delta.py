@@ -278,8 +278,9 @@ def _validate_result_keys(dc: "DataChain", sources: Sequence["DatasetQuery"]) ->
             )
         except SignalResolvingError as exc:
             raise DataChainParamsError(
-                "Delta keys must be present in the source (delta_on) and result "
-                "(delta_result_on). Keep the source key when processing records."
+                f"Delta keys must be present in the source (delta_on={on!r}) and "
+                f"result (delta_result_on={right_on!r}). Pass delta_on=... with a "
+                "unique key column and keep it in the result."
             ) from exc
 
 
@@ -301,15 +302,19 @@ def _build_source_replay_input(
     if source_info is None:
         return None
     source_ds, version = source_info
-    latest_version = source_ds.latest_version
+    target_version = (
+        source_query.starting_step.dataset_version
+        if source_query._explicit_version
+        else source_ds.latest_version
+    )
 
     from datachain.diff import CompareStatus, _compare
     from datachain.lib.dc import C
 
     current_only = source_query.listing_fn is not None
-    source = _read_source(source_ds, latest_version, current_only, source_query.session)
+    source = _read_source(source_ds, target_version, current_only, source_query.session)
     changes = replay = None
-    if version != latest_version:
+    if version != target_version:
         previous = _read_source(source_ds, version, current_only, source_query.session)
         status_col = "dc_delta_status"
         names = {name.casefold() for name in source.signals_schema.values}
@@ -339,7 +344,7 @@ def _build_source_replay_input(
     return (
         replay if replay is not None else source.limit(0),
         changed,
-        latest_version,
+        target_version,
     )
 
 
@@ -357,34 +362,52 @@ def delta_params_hash(delta_sources: Sequence["DatasetQuery"]) -> str | None:
     return hashlib.sha256("|".join(hashes).encode("utf-8")).hexdigest()
 
 
-def saved_dataset_event(
+def find_save_event(
     metastore,
     job_id: str | None,
     namespace_name: str,
     project_name: str,
     name: str,
-    version: str,
-) -> CheckpointEvent | None:
-    """Return the recorded `DATASET_SAVE_COMPLETED` event for a version, if any."""
+    *,
+    version: str | None = None,
+    chain_hash: str | None = None,
+    include_skipped: bool = False,
+    events_cache: dict[str, list[CheckpointEvent] | None] | None = None,
+) -> tuple[CheckpointEvent | None, bool]:
+    """Return ``(event, events_supported)`` for the latest matching save event."""
     if not job_id:
-        return None
-    full_name = create_dataset_full_name(namespace_name, project_name, name, version)
-    try:
-        events = list(metastore.get_checkpoint_events(job_id=job_id))
-    except NotImplementedError:
-        logger.debug(
-            "Metastore does not support get_checkpoint_events(); "
-            "skipping saved checkpoint metadata lookup for %s",
-            full_name,
-        )
-        return None
+        return None, True
+    if events_cache is not None and job_id in events_cache:
+        events = events_cache[job_id]
+    elif (get_events := getattr(metastore, "get_checkpoint_events", None)) is None:
+        events = None
+    else:
+        try:
+            events = list(get_events(job_id=job_id))
+        except NotImplementedError:
+            events = None
+        if events_cache is not None:
+            events_cache[job_id] = events
+    if events is None:
+        return None, False
+    allowed = (
+        CheckpointEventType.DATASET_SAVE_COMPLETED,
+        *((CheckpointEventType.DATASET_SAVE_SKIPPED,) if include_skipped else ()),
+    )
+    prefix = create_dataset_full_name(namespace_name, project_name, name, version or "")
     for event in reversed(events):
         if (
-            event.event_type == CheckpointEventType.DATASET_SAVE_COMPLETED
-            and event.dataset_name == full_name
+            event.event_type in allowed
+            and event.dataset_name
+            and (
+                event.dataset_name == prefix
+                if version is not None
+                else event.dataset_name.startswith(prefix)
+            )
+            and (chain_hash is None or event.checkpoint_hash == chain_hash)
         ):
-            return event
-    return None
+            return event, True
+    return None, True
 
 
 def saved_delta_params_hash(
@@ -396,61 +419,52 @@ def saved_delta_params_hash(
     version: str,
 ) -> str | None:
     """Return the recorded `delta_params_hash` for a saved dataset version, if any."""
-    event = saved_dataset_event(
-        metastore, job_id, namespace_name, project_name, name, version
+    event, _ = find_save_event(
+        metastore, job_id, namespace_name, project_name, name, version=version
     )
-    if event is None:
-        return None
-    val = (event.details or {}).get("delta_params_hash")
+    val = (event.details or {}).get("delta_params_hash") if event else None
     return val if isinstance(val, str) else None
 
 
-def checkpoint_version_matches(
-    metastore,
-    job_id: str | None,
-    namespace_name: str,
-    project_name: str,
-    name: str,
-    version: str,
-    chain_hash: str,
-    params_hash: str | None,
-) -> bool:
-    """Return False if a candidate checkpoint version disagrees with the request."""
-    event = saved_dataset_event(
-        metastore, job_id, namespace_name, project_name, name, version
-    )
-    if (
-        event is not None
-        and event.checkpoint_hash is not None
-        and event.checkpoint_hash != chain_hash
-    ):
-        return False
-    if params_hash is not None:
-        saved_params = (
-            (event.details or {}).get("delta_params_hash")
-            if event is not None
-            else None
-        )
-        return saved_params == params_hash
-    return True
-
-
-def _all_sources_in_dependencies(
+def _sources_match_dependencies(
     delta_sources: Sequence["DatasetQuery"],
-    dependencies: list[DatasetDependency | None],
+    dependencies: Sequence[DatasetDependency | None],
 ) -> bool:
+    """Whether every delta source maps unambiguously to one dependency version
+    and one requested pin."""
+    dep_versions: dict[tuple[str, str, str], set[str]] = {}
+    for dep in dependencies:
+        if dep is not None:
+            dep_versions.setdefault((dep.namespace, dep.project, dep.name), set()).add(
+                dep.version
+            )
+    seen_pins: dict[tuple[str, str, str], set[str | None]] = {}
     for source in delta_sources:
         assert source.starting_step is not None
-        ds = source.starting_step.dataset
-        if not any(
-            d
-            and d.name == ds.name
-            and d.project == ds.project.name
-            and d.namespace == ds.project.namespace.name
-            for d in dependencies
-        ):
+        ident = _dataset_identity(source.starting_step.dataset)
+        if len(dep_versions.get(ident, ())) != 1:
             return False
+        pin = source.starting_step.dataset_version if source._explicit_version else None
+        if len(seen_pins.setdefault(ident, set()) | {pin}) > 1:
+            return False
+        seen_pins[ident].add(pin)
     return True
+
+
+def _widened_empty_result(
+    existing: "DataChain",
+    candidate: "DataChain",
+    dependencies: list[DatasetDependency | None],
+    updated_versions: dict[tuple[str, str, str], str],
+    context: str,
+) -> tuple["DataChain | None", list[DatasetDependency] | None, bool]:
+    widened = _safe_union(existing, candidate, context=context)
+    if (
+        widened.signals_schema.clone_without_sys_signals().serialize()
+        != existing.signals_schema.clone_without_sys_signals().serialize()
+    ):
+        return widened, _normalize_dependencies(dependencies, updated_versions), True
+    return None, None, False
 
 
 def delta_retry_update(  # noqa: PLR0911
@@ -502,7 +516,7 @@ def delta_retry_update(  # noqa: PLR0911
         if d is None or not d.removed
     ]
     latest_dataset = read_dataset_record(dataset, latest_version, dc.session)
-    if not _all_sources_in_dependencies(delta_sources, dependencies):
+    if not _sources_match_dependencies(delta_sources, dependencies):
         _validate_result_keys(dc, delta_sources)
         return None, None, True
     if (current_params_hash := delta_params_hash(delta_sources)) is not None:
@@ -549,28 +563,37 @@ def delta_retry_update(  # noqa: PLR0911
                 return None, None, True
             prepared[key] = replay_input
             changed_rows.extend((spec, rows) for rows in replay_input[1])
-        replay_rows, _, latest_source_version = prepared[key]
-        updated_versions[identity] = latest_source_version
+        replay_rows, _, target_source_version = prepared[key]
+        updated_versions[identity] = target_source_version
         replacements[id(source)] = replay_rows._query
 
     merge_context = "merging the delta output with the existing dataset version"
+    replayed = dc._evolve(query=dc._query.replace_sources(replacements))
     if not changed_rows:
-        _safe_union(latest_dataset, dc, context=merge_context)
-        return None, None, False
+        return _widened_empty_result(
+            latest_dataset,
+            replayed.limit(0),
+            dependencies,
+            updated_versions,
+            merge_context,
+        )
 
     retained_chain = latest_dataset
     for spec, rows in changed_rows:
         retained_chain = retained_chain.subtract(rows, on=result_key, right_on=spec.on)
 
-    replayed_delta_chain = dc._evolve(
-        query=dc._query.replace_sources(replacements)
-    ).persist()
+    replayed_delta_chain = replayed.persist()
     if (
         _persisted_empty(replayed_delta_chain)
         and retained_chain.count() == latest_dataset.count()
     ):
-        _safe_union(retained_chain, replayed_delta_chain, context=merge_context)
-        return None, None, False
+        return _widened_empty_result(
+            retained_chain,
+            replayed_delta_chain,
+            dependencies,
+            updated_versions,
+            merge_context,
+        )
     normalized_dependencies = _normalize_dependencies(dependencies, updated_versions)
 
     retained_chain = retained_chain.subtract(replayed_delta_chain, on=result_key)

@@ -1202,3 +1202,117 @@ def test_resolve_unpinned_no_etag_parent_size_change(catalog, monkeypatch):
     changed = member.resolve()
     assert changed.size == 0
     assert changed.location is None
+
+
+def test_zip_vfile_parse_tabular_parquet_and_lance(tmp_path, test_session):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import datachain as dc
+
+    pq_store = tmp_path / "store.parquet"
+    pq_deflate = tmp_path / "deflate.parquet"
+    pq.write_table(pa.table({"a": [1, 2], "b": ["x", "y"]}), pq_store)
+    pq.write_table(pa.table({"a": [3, 4], "b": ["z", "w"]}), pq_deflate)
+
+    lance_src = tmp_path / "member.lance"
+    dc.read_values(a=[10, 20], b=["p", "q"], session=test_session).to_lance(
+        lance_src, table=False
+    )
+
+    archive_path = tmp_path / "tabular.zip"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.write(pq_store, "store.parquet", compress_type=zipfile.ZIP_STORED)
+        zf.write(pq_deflate, "deflate.parquet", compress_type=zipfile.ZIP_DEFLATED)
+        zf.write(lance_src, "member.lance", compress_type=zipfile.ZIP_DEFLATED)
+
+    members = (
+        dc.read_storage(archive_path.as_uri(), session=test_session)
+        .settings(prefetch=0)
+        .gen(file=process_zip)
+    )
+    pq_members = members.filter(dc.C("file.path").glob("*.parquet"))
+    parsed = pq_members.parse_tabular(format="parquet", source=False)
+    assert sorted(parsed.to_list("a", "b")) == [
+        (1, "x"),
+        (2, "y"),
+        (3, "z"),
+        (4, "w"),
+    ]
+    assert sorted(
+        pq_members.parse_tabular(
+            format="parquet", columns=["a"], source=False
+        ).to_values("a")
+    ) == [1, 2, 3, 4]
+
+    lance_members = members.filter(dc.C("file.path").glob("*.lance"))
+    parsed_lance = lance_members.parse_tabular(format="lance", source=False)
+    assert sorted(parsed_lance.to_list("a", "b")) == [(10, "p"), (20, "q")]
+
+
+def test_zip_vfile_deflate_parquet_spools_without_seeking_zipextfile(
+    tmp_path, test_session, monkeypatch
+):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import datachain as dc
+    from datachain.lib import arrow as arrow_mod
+
+    pq_path = tmp_path / "multi_rg.parquet"
+    pq.write_table(
+        pa.table({"a": list(range(60)), "b": [f"v{i}" for i in range(60)]}),
+        pq_path,
+        row_group_size=20,
+    )
+    archive_path = tmp_path / "deflate_pq.zip"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.write(pq_path, "multi_rg.parquet", compress_type=zipfile.ZIP_DEFLATED)
+
+    spool_calls = 0
+    orig_spool = arrow_mod._spool_to_tempfile
+
+    def spy_spool(*args, **kwargs):
+        nonlocal spool_calls
+        spool_calls += 1
+        return orig_spool(*args, **kwargs)
+
+    def forbid_seek(self, *args, **kwargs):
+        raise AssertionError("ZipExtFile.seek must not be called")
+
+    monkeypatch.setattr(arrow_mod, "_spool_to_tempfile", spy_spool)
+    monkeypatch.setattr(zipfile.ZipExtFile, "seek", forbid_seek)
+
+    parsed = (
+        dc.read_storage(archive_path.as_uri(), session=test_session)
+        .settings(prefetch=0)
+        .gen(file=process_zip)
+        .parse_tabular(format="parquet", columns=["a"], source=False)
+    )
+    assert sorted(parsed.to_values("a")) == list(range(60))
+    assert spool_calls > 0
+
+
+def test_zip_vfile_parse_tabular_parquet_source_read_with_cache(tmp_path, test_session):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import datachain as dc
+
+    pq_path = tmp_path / "cached.parquet"
+    pq.write_table(pa.table({"a": [1, 2], "b": ["x", "y"]}), pq_path)
+    archive_path = tmp_path / "cached_pq.zip"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.write(pq_path, "cached.parquet", compress_type=zipfile.ZIP_DEFLATED)
+
+    parsed = (
+        dc.read_storage(archive_path.as_uri(), session=test_session)
+        .settings(cache=True, prefetch=0)
+        .gen(file=process_zip)
+        .parse_tabular(format="parquet", source=True)
+    )
+    rows = [src.read() for src in parsed.to_values("source")]
+    assert sorted(rows, key=lambda r: r["a"]) == [
+        {"a": 1, "b": "x"},
+        {"a": 2, "b": "y"},
+    ]

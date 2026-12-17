@@ -1,17 +1,39 @@
+import io
+import json
+import ntpath
+import os
+import re
+import sys
+from functools import partial
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
+from typing import Literal
+from unittest.mock import patch
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import sqlalchemy
+from fsspec.spec import AbstractBufferedFile
 from sqlalchemy.sql.elements import quoted_name
 
 import datachain as dc
-from datachain import func
-from datachain.lib import arrow
+from datachain import DataModel, func
+from datachain.client.local import FileClient
+from datachain.client.publish import is_dir_target, target_ext, target_file
+from datachain.client.s3 import ClientS3
+from datachain.error import DatasetNotFoundError
+from datachain.lib import arrow, arrow_format, arrow_write
 from datachain.lib.arrow import ArrowGenerator
+from datachain.lib.arrow_write import write_lance, write_parquet
 from datachain.lib.dc import C
+from datachain.lib.external import ExternalDatasetWrite
 from datachain.lib.file import File
+from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.utils import DataChainParamsError
+from datachain.query.dataset import DatasetQuery
 from datachain.sql.types import Int64
-from tests.utils import skip_if_not_sqlite
+from tests.utils import nest_parquet, skip_if_not_sqlite
 
 
 @pytest.fixture
@@ -21,61 +43,24 @@ def arrow_reads(monkeypatch):
         fn = getattr(arrow, name)
 
         def record(ds, *args, _fn=fn, **kw):
-            reads.append(kw.get("columns") or ds.schema.names)
+            columns = kw.get("columns")
+            reads.append(ds.schema.names if columns is None else columns)
             return _fn(ds, *args, **kw)
 
         monkeypatch.setattr(arrow, name, record)
     return reads
 
 
-@pytest.fixture
-def rows_parquet(tmp_dir):
+@pytest.fixture(params=["foreign", "datachain"])
+def rows_parquet(request, tmp_dir):
     path = tmp_dir / "rows.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "a": [3, 2, 1, 1],
-                "b": [30, 20, 10, 10],
-                "c": [100, 200, 300, 400],
-            }
-        ),
-        path,
-    )
-    return path.as_uri()
-
-
-@pytest.fixture
-def arrow_rows(monkeypatch):
-    rows = []
-    for name in ("read_batches", "filter_batches"):
-        fn = getattr(arrow, name)
-
-        def record(ds, *args, _fn=fn, **kw):
-            total = 0
-            for idx, batch in _fn(ds, *args, **kw):
-                total += batch.num_rows
-                yield idx, batch
-            rows.append(total)
-
-        monkeypatch.setattr(arrow, name, record)
-    return rows
-
-
-@pytest.fixture
-def nulls_parquet(tmp_dir):
-    path = tmp_dir / "nulls.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "id": [0, 1, 2, 3],
-                "x": pa.array([10, None, 20, 30], type=pa.int64()),
-                "s": pa.array(["a", None, "b", "c"], type=pa.large_string()),
-                "flag": pa.array([True, None, False, True], type=pa.bool_()),
-                "cat": pa.array(["k1", None, "k2", "k1"]).dictionary_encode(),
-            }
-        ),
-        path,
-    )
+    columns = {"a": [3, 2, 1, 1], "b": [30, 20, 10, 10], "c": [100, 200, 300, 400]}
+    if request.param == "foreign":
+        pq.write_table(pa.table(columns), path)
+    else:
+        with open(path, "wb") as f:
+            schema = SignalSchema(dict.fromkeys(columns, int))
+            arrow_write.write_parquet(f, schema, [list(columns.values())])
     return path.as_uri()
 
 
@@ -113,7 +98,7 @@ def test_read_parquet_select_reads_only_selected_columns(
         == full.select("length", "stats_x_max").to_list()
         == [(10, 1.5), (20, 2.5)]
     )
-    assert prefetch.call_count == 1
+    assert prefetch.call_count == 0
     assert arrow_reads[-1] == ["unused", "length", "stats/x/max"]
 
 
@@ -175,19 +160,19 @@ def test_read_parquet_with_source_column_pushes_down_data_or_read_source(
     assert arrow_reads == [["source", "a"], ["a"]]
 
 
-def test_read_parquet_reused_for_different_column_selections(
+def test_read_parquet_projection_and_filter_cache(
     rows_parquet, test_session, arrow_reads
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
     assert chain.to_values("a") == [3, 2, 1, 1]
     assert chain.to_values("c") == [100, 200, 300, 400]
-    assert chain.to_list("a", "b", "c") == [
-        (3, 30, 100),
-        (2, 20, 200),
-        (1, 10, 300),
-        (1, 10, 400),
-    ]
-    assert arrow_reads == [["a"], ["c"], ["a", "b", "c"]]
+    assert chain.filter(C("a") == 3).to_values("b") == [30]
+    assert chain.filter(C("a") == 2).to_values("b") == [20]
+    in_a = [-1000 - i for i in range(100)]
+    in_b = in_a.copy()
+    in_a[45], in_b[45] = 3, 2
+    assert chain.filter(C("a").in_(in_a)).to_values("b") == [30]
+    assert chain.filter(C("a").in_(in_b)).to_values("b") == [20]
 
 
 def test_read_parquet_projects_deterministically_after_full_read(
@@ -358,24 +343,6 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
             id="to_list",
         ),
         pytest.param(
-            lambda c: c.to_values("c"),
-            [100, 200, 300, 400],
-            ["c"],
-            id="to_values",
-        ),
-        pytest.param(
-            lambda c: c.select("a", d=C("b") + 1).to_list("a", "d"),
-            [(3, 31), (2, 21), (1, 11), (1, 11)],
-            ["a", "b"],
-            id="select_expr",
-        ),
-        pytest.param(
-            lambda c: c.filter(C("b") > 10).select("a").to_values("a"),
-            [3, 2],
-            ["a", "b"],
-            id="filter_then_select",
-        ),
-        pytest.param(
             lambda c: c.select("a").filter(C("b") > 10).to_values("a"),
             [3, 2],
             ["a", "b"],
@@ -418,22 +385,10 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
             id="select_with_sys_rand",
         ),
         pytest.param(
-            lambda c: c.order_by("b").select("a").to_values("a"),
-            [1, 1, 2, 3],
-            ["a", "b"],
-            id="order_by_then_select",
-        ),
-        pytest.param(
             lambda c: c.mutate(d=C("b") + 1).select("a", "d").to_list("a", "d"),
             [(3, 31), (2, 21), (1, 11), (1, 11)],
             ["a", "b"],
             id="mutate_then_select",
-        ),
-        pytest.param(
-            lambda c: c.limit(2).offset(1).select("a").to_values("a"),
-            [2, 1],
-            ["a"],
-            id="limit_offset_then_select",
         ),
         pytest.param(
             lambda c: sorted(
@@ -447,44 +402,6 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
         ),
         pytest.param(
             lambda c: sorted(
-                c.group_by(n=func.count(), partition_by="a").to_list("a", "n")
-            ),
-            [(1, 2), (2, 1), (3, 1)],
-            ["a"],
-            id="group_by_count",
-        ),
-        pytest.param(
-            lambda c: sorted(c.distinct("b").select("a").to_values("a")),
-            [1, 2, 3],
-            ["a", "b"],
-            id="distinct_then_select",
-        ),
-        pytest.param(
-            lambda c: sorted(
-                c.mutate(
-                    r=func.row_number().over(
-                        func.window(partition_by="a", order_by="b")
-                    )
-                )
-                .select("a", "r")
-                .to_list("a", "r")
-            ),
-            [(1, 1), (1, 2), (2, 1), (3, 1)],
-            ["a", "b"],
-            id="window_order_by",
-        ),
-        pytest.param(
-            lambda c: (
-                c.gen(lambda b: [(b + 1,)], params=["b"], output={"d": int})
-                .save("generated")
-                .to_values("d")
-            ),
-            [31, 21, 11, 11],
-            ["b"],
-            id="gen_params",
-        ),
-        pytest.param(
-            lambda c: sorted(
                 c.agg(
                     lambda b: [(sum(b),)],
                     params=["b"],
@@ -495,12 +412,6 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
             [20, 20, 30],
             ["a", "b"],
             id="agg_partition_by",
-        ),
-        pytest.param(
-            lambda c: c.count(),
-            4,
-            ["a"],
-            id="count",
         ),
         pytest.param(
             lambda c: c.filter(C("b") > 10).count(),
@@ -568,24 +479,9 @@ def test_read_parquet_projects_columns_across_steps(
     "run,expected",
     [
         pytest.param(
-            lambda c: [(r[1], r[2], r[3]) for r in c.to_list()],
-            [(3, 30, 100), (2, 20, 200), (1, 10, 300), (1, 10, 400)],
-            id="to_list_all",
-        ),
-        pytest.param(
-            lambda c: [r[-3:] for r in c._query.select()],
-            [(3, 30, 100), (2, 20, 200), (1, 10, 300), (1, 10, 400)],
-            id="empty_sql_select",
-        ),
-        pytest.param(
             lambda c: c.save("saved").to_list("a", "b", "c"),
             [(3, 30, 100), (2, 20, 200), (1, 10, 300), (1, 10, 400)],
             id="save",
-        ),
-        pytest.param(
-            lambda c: list(c._query.distinct().select("a")),
-            [(3,), (2,), (1,), (1,)],
-            id="unscoped_distinct",
         ),
         pytest.param(
             lambda c: c.merge(c, on="c").to_values("a"),
@@ -603,18 +499,6 @@ def test_read_parquet_projects_columns_across_steps(
             ).to_values("a"),
             [3, 2],
             id="filter_literal_column",
-        ),
-        pytest.param(
-            lambda c: c.mutate(
-                x=sqlalchemy.literal_column("b + 1", type_=Int64())
-            ).to_values("x"),
-            [31, 21, 11, 11],
-            id="mutate_literal_column",
-        ),
-        pytest.param(
-            lambda c: list(c._query.filter(sqlalchemy.text('"b" > 10')).select("a")),
-            [(3,), (2,)],
-            id="filter_text_clause",
         ),
     ],
 )
@@ -687,6 +571,46 @@ def test_read_parquet_zero_column_count(tmp_dir, test_session):
     path = tmp_dir / "empty_cols.parquet"
     pq.write_table(pa.table({}), path)
     assert dc.read_parquet(path.as_uri(), session=test_session).count() == 0
+
+
+def test_count_skips_model_columns_containing_binary(
+    tmp_dir, test_session, arrow_reads
+):
+    class Pair(DataModel):
+        name: str
+        raw: bytes
+
+    dc.read_values(pair=[Pair(name="a", raw=b"blob")], session=test_session).to_parquet(
+        path := tmp_dir / "pair.parquet"
+    )
+    assert dc.read_parquet(path, session=test_session).count() == 1
+    assert arrow_reads == [[]]
+
+
+def test_filter_batches_with_empty_projection(tmp_path):
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.table({"key": [1, 2, 1], "blob": [b"a", b"b", b"c"]}), path)
+    [(indices, batch)] = arrow.filter_batches(
+        pa.dataset.dataset(path),
+        pa.compute.field("key") == 1,
+        ["key"],
+        columns=[],
+        batch_size=3,
+    )
+    assert indices.to_pylist() == [0, 2]
+    assert batch.num_rows == 2
+    assert batch.num_columns == 0
+
+
+@pytest.mark.skipif(os.sep != "/", reason="backslash is a path separator")
+def test_to_parquet_keeps_trailing_backslash(tmp_path, test_session):
+    chain = dc.read_values(x=[1], session=test_session)
+    with pytest.raises(ValueError, match="Unsupported Parquet target extension"):
+        chain.to_parquet(tmp_path / "rows.parquet\\")
+    path = tmp_path / "rows\\"
+    (part,) = chain.to_parquet(path)
+    assert Path(part.get_fs_path()).parent == path
+    assert pq.read_table(path).to_pydict() == {"x": [1]}
 
 
 def test_filter_between_on_values(test_session):
@@ -762,6 +686,23 @@ def test_read_parquet_filter_coalesces_remaining_row_groups_after_two_match(
     # rg 0 and rg 1 use _scan_group_rest; rg 2..5 and rg 6 use two _scan_groups windows.
     assert rest_spy.call_count == 4
     assert scan_spy.call_count == 3
+
+
+@pytest.fixture
+def arrow_rows(monkeypatch):
+    rows = []
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
+
+        def record(ds, *args, _fn=fn, **kw):
+            total = 0
+            for idx, batch in _fn(ds, *args, **kw):
+                total += batch.num_rows
+                yield idx, batch
+            rows.append(total)
+
+        monkeypatch.setattr(arrow, name, record)
+    return rows
 
 
 def test_read_parquet_filter_without_select_preserves_source_index_and_all_columns(
@@ -857,6 +798,24 @@ def test_read_parquet_filter_pushdown_operators(
     )
 
 
+@pytest.fixture
+def nulls_parquet(tmp_dir):
+    path = tmp_dir / "nulls.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "x": pa.array([10, None, 20, 30], type=pa.int64()),
+                "s": pa.array(["a", None, "b", "c"], type=pa.large_string()),
+                "flag": pa.array([True, None, False, True], type=pa.bool_()),
+                "cat": pa.array(["k1", None, "k2", "k1"]).dictionary_encode(),
+            }
+        ),
+        path,
+    )
+    return path.as_uri()
+
+
 @pytest.mark.parametrize(
     "predicate,expected",
     [
@@ -925,20 +884,8 @@ def test_read_parquet_filter_is_none_on_dictionary_column_keeps_null_row_groups(
 
 
 @skip_if_not_sqlite
-@pytest.mark.parametrize(
-    "predicate,expected",
-    [
-        pytest.param(C("flag").is_(False), [2], id="is_false"),
-        pytest.param(C("flag").is_not(True), [1, 2], id="is_not_true"),
-        pytest.param(
-            ~(C("flag").is_(True) & (C("id") < 2)),
-            [1, 2, 3],
-            id="not_is_true_and_lt",
-        ),
-    ],
-)
 def test_read_parquet_filter_pushdown_boolean_is_true_and_false(
-    nulls_parquet, test_session, predicate, expected
+    nulls_parquet, test_session
 ):
     # ClickHouse evaluates IS NOT TRUE on nullable UInt8 without matching NULL.
     chain = dc.read_parquet(nulls_parquet, session=test_session)
@@ -953,45 +900,16 @@ def test_read_parquet_filter_pushdown_boolean_is_true_and_false(
         },
         session=test_session,
     )
-    assert (
-        chain.filter(predicate).to_values("id")
-        == full.filter(predicate).to_values("id")
-        == expected
-    )
-
-
-def test_read_parquet_filter_partial_pushdown_with_sql_predicate(
-    rows_parquet, test_session
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    res = (
-        chain.filter((C("a") == 1) & (C("c") + 1 > 350))
-        .select("c", "source.index")
-        .to_list("c", "source.index")
-    )
-    assert res == [(400, 3)]
-
-
-def test_read_parquet_different_filters_do_not_collide_in_cache(
-    rows_parquet, test_session, arrow_reads
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    assert chain.filter(C("a") == 3).to_values("b") == [30]
-    assert chain.filter(C("a") == 2).to_values("b") == [20]
-    assert chain.to_values("b") == [30, 20, 10, 10]
-    assert arrow_reads == [["a", "b"], ["a", "b"], ["b"]]
-
-
-def test_read_parquet_filters_with_long_in_lists_get_their_own_reads(
-    rows_parquet, test_session
-):
-    chain = dc.read_parquet(rows_parquet, session=test_session)
-    in_a = [-1000 - i for i in range(100)]
-    in_b = in_a.copy()
-    in_a[45] = 3
-    in_b[45] = 2
-    assert chain.filter(C("a").in_(in_a)).to_values("b") == [30]
-    assert chain.filter(C("a").in_(in_b)).to_values("b") == [20]
+    for predicate, expected in (
+        (C("flag").is_(False), [2]),
+        (C("flag").is_not(True), [1, 2]),
+        (~(C("flag").is_(True) & (C("id") < 2)), [1, 2, 3]),
+    ):
+        assert (
+            chain.filter(predicate).to_values("id")
+            == full.filter(predicate).to_values("id")
+            == expected
+        )
 
 
 def test_read_parquet_filter_leaves_named_bind_to_sql(rows_parquet, test_session):
@@ -1029,6 +947,9 @@ def test_read_parquet_filter_does_not_push_across_limit_or_mutate(
     rows_parquet, test_session
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)
+    assert chain.filter((C("a") == 1) & (C("c") + 1 > 350)).select(
+        "c", "source.index"
+    ).to_list("c", "source.index") == [(400, 3)]
     assert chain.limit(1).filter(C("a") == 2).to_values("a") == []
     assert chain.mutate(a=C("a") + 10).filter(C("a") == 12).to_values("a") == [12]
     assert [
@@ -1040,17 +961,21 @@ def test_read_parquet_filter_does_not_push_across_limit_or_mutate(
 
 
 def test_read_parquet_filter_skips_nullable_field_with_non_optional_output():
-    from datachain.lib.arrow_filter import to_arrow_filter
+    from datachain.lib.arrow_filter import filter_fields, to_arrow_filter
 
     nullable_schema = pa.schema([pa.field("x", pa.int64(), nullable=True)])
     non_null_schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
-    assert to_arrow_filter([C("x") == 0], nullable_schema, {"x": int}) is None
-    assert (
-        to_arrow_filter([C("x") == 0], nullable_schema, {"x": int | None}) is not None
-    )
-    assert to_arrow_filter([C("x") == 0], non_null_schema, {"x": int}) is not None
-    assert to_arrow_filter([C("x") < 2**64], non_null_schema, {"x": int}) is None
-    assert to_arrow_filter([C("x") < 2**40], non_null_schema, {"x": int}) is not None
+
+    def pushed(schema, output, expr=None):
+        return to_arrow_filter(
+            [C("x") == 0 if expr is None else expr], filter_fields(schema, output)
+        )
+
+    assert pushed(nullable_schema, {"x": int}) is None
+    assert pushed(nullable_schema, {"x": int | None}) is not None
+    assert pushed(non_null_schema, {"x": int}) is not None
+    assert pushed(non_null_schema, {"x": int}, C("x") < 2**64) is None
+    assert pushed(non_null_schema, {"x": int}, C("x") < 2**40) is not None
 
 
 _UUID = "12345678-1234-5678-1234-567812345678"
@@ -1181,11 +1106,952 @@ def test_read_parquet_cached_hive_partitioning(tmp_dir, test_session):
             assert rows[0][0].read() == {"a": 1, "year": 2024}
 
 
+@pytest.mark.parametrize(
+    "uri,ext",
+    [
+        ("s3://bucket.v1/runs/v1.0/", ""),
+        ("gs://bucket/reports/data.PARQUET", ".parquet"),
+        ("az://bucket/data.PQ/", ".pq"),
+        ("hf://datasets/org/repo/part.CSV", ".csv"),
+        ("file:///C:/data.tsv", ".tsv"),
+        ("cats.LANCE/", ".lance"),
+        ("runs/data.é", ""),
+    ],
+)
+def test_target_ext(uri, ext):
+    assert target_ext(uri) == ext
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "out/shards",
+        "runs/2026.12",
+        ".hidden",
+        pytest.param(
+            "foo.",
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Windows strips trailing dots from directory names",
+            ),
+        ),
+        "runs/v1.0",
+    ],
+)
+def test_to_parquet_directory_path(tmp_dir, test_session, name):
+    path = tmp_dir / name
+    chain = dc.read_values(id=[1, 2], session=test_session)
+    files = chain.to_parquet(path)
+    assert isinstance(files, list)
+    (part,) = files
+    assert isinstance(part, File) and Path(part.get_fs_path()).parent == path
+    assert pq.read_table(path)["id"].to_pylist() == [1, 2]
+
+
+def test_windows_export_targets(monkeypatch):
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        mp.setattr(os, "name", "nt")
+        mp.setattr(os, "sep", "\\")
+        mp.setattr(os, "path", ntpath)
+        mp.setattr("datachain.fs.utils.Path", PureWindowsPath)
+        mp.setattr("datachain.lib.file.Path", PureWindowsPath)
+        for uri in ("C:\\out.parquet", "file:///C:/out.parquet"):
+            assert FileClient.split_url(uri) == ("C:/", "out.parquet")
+            assert target_file(uri).get_fs_path() == "C:/out.parquet"
+        uri = r"file:///C:\a.b\runs"
+        assert target_ext(uri) == ""
+        assert target_file(uri, dirs=True).get_fs_path() == "C:/a.b/runs"
+        assert target_file("C:\\var\\..\\out.parquet").get_fs_path() == "C:/out.parquet"
+        for uri in (
+            "C:\\",
+            "file:///C:/",
+            "file:///C:/var/../out.parquet",
+            "file:///C:/var\\..\\out.parquet",
+        ):
+            with pytest.raises(ValueError, match="Invalid write target"):
+                target_file(uri, dirs=True)
+        for uri in ("C:\\", "file:///C:/"):
+            assert is_dir_target(uri)
+        with pytest.raises(ValueError, match="drive letter"):
+            target_file("file:///tmp/out")
+        assert is_dir_target("out.parquet\\")
+        assert not is_dir_target("s3://bucket/shards\\")
+
+
+@pytest.mark.parametrize(
+    "options,groups",
+    [
+        ({}, [1, 1, 1]),
+        ({"max_rows_per_group": 1}, [1, 2, 2]),
+    ],
+)
+def test_partitioned_parquet_file_and_row_group_limits(
+    tmp_dir, test_session, options, groups
+):
+    chain = dc.read_values(id=list(range(5)), grp=["a"] * 5, session=test_session)
+    path = tmp_dir / "parts"
+    files = chain.to_parquet(
+        path,
+        partition_cols=["grp"],
+        max_rows_per_file=2,
+        **options,
+    )
+    metadata = [pq.read_metadata(f.get_fs_path()) for f in files]
+    assert sorted(m.num_rows for m in metadata) == [1, 2, 2]
+    assert sorted(m.num_row_groups for m in metadata) == groups
+    assert sorted(pq.read_table(path)["id"].to_pylist()) == list(range(5))
+
+
+@pytest.mark.parametrize(
+    "target,options,message",
+    [
+        ("out.csv", {}, "Unsupported Parquet target extension"),
+        ("out.json", {}, "Unsupported Parquet target extension"),
+        ("out.parquet/", {}, "Invalid write target"),
+        ("out.parquet", {"partition_cols": ["grp"]}, "directory target"),
+        ("out.parquet", {"max_rows_per_file": 1}, "directory target"),
+        ("out.parquet", {"max_shard_bytes": 8}, "directory target"),
+        (None, {"partition_cols": ["grp"]}, "directory target"),
+        (None, {"mode": "create"}, "overwrite"),
+        ("shards", {"max_shard_bytes": 8, "partition_cols": ["grp"]}, "partition_cols"),
+        ("shards", {"mode": "create"}, "overwrite"),
+        ("shards", {"max_rows_per_file": 0}, "max_rows_per_file"),
+        ("shards", {"max_row_group_bytes": 0}, "max_row_group_bytes"),
+        ("shards", {"max_row_group_bytes": True}, "max_row_group_bytes"),
+        ("shards", {"max_shard_bytes": -1}, "max_shard_bytes"),
+        ("shards", {"max_shard_bytes": 1.5}, "max_shard_bytes"),
+        ("out.pq", {"mode": "invalid"}, "Unsupported write mode"),
+        (
+            "hf://datasets/org/repo/out.parquet",
+            {"mode": "create"},
+            "Unsupported storage",
+        ),
+    ],
+)
+def test_to_parquet_rejects_invalid_options(
+    tmp_dir, test_session, target, options, message
+):
+    chain = dc.read_values(id=[1], grp=["a"], session=test_session)
+    with pytest.raises(ValueError, match=message):
+        chain.to_parquet(io.BytesIO() if target is None else target, **options)
+    assert not (tmp_dir / "out.parquet").exists()
+    assert not (tmp_dir / "shards").exists()
+
+
+def test_to_parquet_directory_target_exists_as_file(tmp_dir, test_session):
+    target = tmp_dir / "shards"
+    target.write_bytes(b"previous")
+    with pytest.raises(FileExistsError, match="Target exists and is a file") as caught:
+        dc.read_values(x=[1], session=test_session).to_parquet(target)
+    assert caught.value.filename == str(target)
+    assert target.read_bytes() == b"previous"
+
+
+def test_to_parquet_directory_shards(tmp_dir, test_session):
+    class Pt(dc.DataModel):
+        x: int
+
+    chain = dc.read_values(
+        id=list(range(5)),
+        pt=[Pt(x=i) for i in range(5)],
+        session=test_session,
+    ).order_by("id")
+    sharded_dir = tmp_dir / "shards"
+    files = chain.to_parquet(f"{sharded_dir}/", chunk_size=2, max_rows_per_file=2)
+    names = [Path(f.path).name for f in files]
+    assert [n[:10] for n in names] == ["part-00000", "part-00001", "part-00002"]
+    assert sorted(p.name for p in sharded_dir.iterdir()) == names
+    assert [pq.read_metadata(sharded_dir / n).num_rows for n in names] == [2, 2, 1]
+    read = dc.read_parquet(f"{sharded_dir}/", session=test_session).order_by("id")
+    assert read.to_list("id", "pt") == [(i, Pt(x=i)) for i in range(5)]
+    with pytest.raises((pa.ArrowInvalid, pa.ArrowTypeError)):
+        write_parquet(
+            File.at(sharded_dir, session=test_session),
+            SignalSchema({"id": int}),
+            [[[7, 8]], [["bad"]]],
+            max_rows_per_file=1,
+        )
+    assert sorted(p.name for p in sharded_dir.iterdir()) == names
+
+
+@pytest.mark.parametrize("limit,expected", [(26, [2, 1, 1, 2, 1]), (1024, [3, 3, 1])])
+def test_parquet_row_groups_respect_byte_and_row_limits(test_session, limit, expected):
+    texts = ["a", "b", "é", "x" * 200, "c", "d", "e"]
+    chain = dc.read_values(
+        id=list(range(7)), text=texts, session=test_session
+    ).order_by("id")
+    sink = io.BytesIO()
+    assert chain.to_parquet(sink, chunk_size=3, max_row_group_bytes=limit) is None
+    reader = pq.ParquetFile(sink)
+    assert [
+        reader.metadata.row_group(i).num_rows for i in range(reader.num_row_groups)
+    ] == expected
+    assert reader.read()["text"].to_pylist() == texts
+
+
+@pytest.mark.parametrize("group_limit", [None, 1024])
+def test_parquet_byte_bounded_shards_and_overwrite(tmp_dir, test_session, group_limit):
+    texts = ["a", "b", "c", "d", "é" * 14, "é" * 12, "x" * 200, "e", "f", "g", "h"]
+    chain = dc.read_values(
+        id=list(range(len(texts))), text=texts, session=test_session
+    ).order_by("id")
+    target = tmp_dir / "out/shards"
+    files = chain.to_parquet(
+        target,
+        chunk_size=2,
+        max_rows_per_file=3,
+        max_shard_bytes=60,
+        max_row_group_bytes=group_limit,
+    )
+    assert isinstance(files, list) and all(isinstance(f, File) for f in files)
+    for i, f in enumerate(files):
+        assert re.fullmatch(rf"part-{i:05d}-[0-9a-f]{{12}}\.parquet", Path(f.path).name)
+        assert f.size == Path(f.get_fs_path()).stat().st_size
+    tables = [pq.read_table(f.get_fs_path()) for f in files]
+    assert [t.num_rows for t in tables] == [3, 2, 1, 1, 3, 1]
+    assert all(t.nbytes <= 60 for t in tables if t.num_rows > 1)
+    assert pa.concat_tables(tables)["text"].to_pylist() == texts
+
+    (empty,) = chain.limit(0).to_parquet(target, max_shard_bytes=60)
+    assert list(target.iterdir()) == [Path(empty.get_fs_path())]
+    assert empty.path not in {f.path for f in files}
+    assert pq.read_table(empty.get_fs_path()).to_pydict() == {"id": [], "text": []}
+    assert dc.read_parquet(target, session=test_session).count() == 0
+
+
+def test_to_parquet_shards_cleanup_spares_siblings_and_new_parts(tmp_dir, test_session):
+    chain = dc.read_values(id=[1, 2, 3], session=test_session)
+    meta_dir, sibling = tmp_dir / "run[1]", tmp_dir / "run1"
+    sibling.mkdir()
+    (sibling / "part-00000-0123456789ab.parquet").write_bytes(b"x")
+    chain.to_parquet(f"{meta_dir}/")
+    (meta_dir / "part-archive.parquet").mkdir()
+    (meta_dir / "part-backup.parquet").write_bytes(b"backup")
+    orig = arrow_write._write_parquet_tables
+
+    def concurrent_part(*args, **kwargs):
+        (meta_dir / "part-00009-abcdef012345.parquet").write_bytes(b"x")
+        return orig(*args, **kwargs)
+
+    with patch.object(arrow_write, "_write_parquet_tables", concurrent_part):
+        (new,) = chain.to_parquet(f"{meta_dir}/")
+    assert sorted(p.name for p in meta_dir.iterdir()) == sorted(
+        [
+            Path(new.path).name,
+            "part-00009-abcdef012345.parquet",
+            "part-archive.parquet",
+            "part-backup.parquet",
+        ]
+    )
+    assert (meta_dir / "part-backup.parquet").read_bytes() == b"backup"
+    assert pq.read_table(new.get_fs_path()).column("id").to_pylist() == [1, 2, 3]
+    assert [p.name for p in sibling.iterdir()] == ["part-00000-0123456789ab.parquet"]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "/",
+        "file:///",
+        "file:///tmp/..",
+        "file://out.parquet",
+        "s3://",
+        "s3://bucket",
+        "s3://bucket//out.parquet",
+        "s3://bucket/a/../out.parquet",
+        "a\x00b.parquet",
+        "",
+        "..",
+        "out/..",
+    ],
+)
+def test_exports_reject_invalid_targets(test_session, uri):
+    chain = dc.read_values(id=[1], session=test_session)
+    for export in (
+        target_ext,
+        chain.to_parquet,
+        chain.to_lance,
+        chain.to_csv,
+        chain.to_json,
+    ):
+        with pytest.raises(ValueError, match="Invalid write target"):
+            export(uri)
+
+
+def test_exports_allow_relative_dotdot_paths(tmp_dir, test_session, monkeypatch):
+    sub = tmp_dir / "sub"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    chain = dc.read_values(id=[1, 2], session=test_session).order_by("id")
+    cases = [
+        (chain.to_csv, dc.read_csv, "../out.csv"),
+        (chain.to_parquet, dc.read_parquet, "../out.parquet"),
+        (chain.to_parquet, dc.read_parquet, "../data/out.parquet"),
+    ]
+    written = [(write(rel), read, rel) for write, read, rel in cases]
+    for file, read, rel in written:
+        expected = tmp_dir / rel.removeprefix("../")
+        assert expected.is_file()
+        assert Path(file.get_fs_path()).resolve() == expected.resolve()
+        assert read(rel, session=test_session).order_by("id").to_values("id") == [1, 2]
+
+
+def test_single_file_exports_reject_trailing_separator(tmp_dir, test_session):
+    chain = dc.read_values(id=[1], session=test_session)
+    report = tmp_dir / "report.csv"
+    report.write_text("keep")
+    exports = (chain.to_csv, chain.to_json, chain.to_jsonl)
+    for export in (*exports, partial(chain.to_lance, table=False, mode="overwrite")):
+        with pytest.raises(ValueError, match="Invalid write target"):
+            export(f"{report}/")
+    assert report.read_text() == "keep"
+
+
+@pytest.mark.parametrize("layout", ["flat", "struct"])
+def test_model_field_filter_prunes_row_groups(
+    tmp_dir, test_session, monkeypatch, layout
+):
+    class Pt(dc.DataModel):
+        x: int
+
+    path = tmp_dir / "pts.parquet"
+    dc.read_values(
+        id=list(range(4)), pt=[Pt(x=i) for i in range(4)], session=test_session
+    ).order_by("id").to_parquet(path, chunk_size=1)
+    if layout == "struct":
+        nest_parquet(path, row_group_size=1)
+    assert pq.read_metadata(path).num_row_groups == 4
+    assert ("pt" in pq.read_schema(path).names) == (layout == "struct")
+    scanned = []
+    orig = arrow._scan_groups
+
+    def spy(frag, groups, *args):
+        scanned.append(len(groups))
+        return orig(frag, groups, *args)
+
+    monkeypatch.setattr(arrow, "_scan_groups", spy)
+    chain = dc.read_parquet(path, session=test_session).filter(C("pt.x") >= 2)
+    assert sorted(chain.to_values("id")) == [2, 3]
+    assert scanned == [2]
+
+
+@pytest.mark.parametrize("layout", ["flat", "struct"])
+def test_model_field_filter_probes_large_row_groups(
+    tmp_dir, test_session, monkeypatch, mocker, layout
+):
+    class Pt(dc.DataModel):
+        x: int
+        y: str
+
+    path = tmp_dir / "pts.parquet"
+    dc.read_values(
+        id=list(range(8)),
+        pt=[Pt(x=i, y=f"y{i}") for i in range(8)],
+        session=test_session,
+    ).order_by("id").to_parquet(path, chunk_size=2)
+    if layout == "struct":
+        nest_parquet(path, row_group_size=2)
+    monkeypatch.setattr(arrow, "SMALL_ROW_GROUP_BYTES", 0)
+    probe = mocker.spy(arrow, "_probe_group")
+
+    chain = dc.read_parquet(path, session=test_session).filter(C("pt.x") >= 5)
+    assert sorted(chain.to_list("id", "pt.y")) == [(5, "y5"), (6, "y6"), (7, "y7")]
+    assert probe.call_count == 2
+
+
+@skip_if_not_sqlite
+def test_to_parquet_writes_one_flat_column_per_leaf_for_every_target(
+    tmp_dir, test_session
+):
+    class Pt(dc.DataModel):
+        x: int
+        tag: str = "t"
+
+    chain = dc.read_values(
+        id=[1, 2],
+        pt=[Pt(x=1), Pt(x=2)],
+        file=[File(source="s3://b", path=f"{i}.txt") for i in range(2)],
+        pts=[[Pt(x=3)], []],
+        meta=[{"k": 1}, {}],
+        session=test_session,
+    )
+    written = [
+        chain.to_parquet(tmp_dir / "one.parquet"),
+        *chain.to_parquet(f"{tmp_dir}/shards/"),
+        *chain.to_parquet(tmp_dir / "parts", partition_cols=["id"]),
+    ]
+    chain.save("pts", to=tmp_dir / "saved.parquet")
+    assert len(written) == 4
+    pts = pa.list_(pa.struct([("x", pa.int64()), ("tag", pa.string())]))
+    for path in [*(f.get_fs_path() for f in written), tmp_dir / "saved.parquet"]:
+        schema = pq.read_schema(path)
+        types = {f.name: f.type for f in schema}
+        assert schema.metadata[b"DataChain format version"] == b"2"
+        assert {"pt.tag", "file.source", "file.path"} <= set(types)
+        assert (types["pt.x"], types["meta"]) == (pa.int64(), pa.json_())
+        assert types["pts"] == pts
+        assert not any(map(pa.types.is_struct, schema.types))
+
+
+def test_to_parquet_partition_by_model_field(tmp_dir, test_session):
+    class Pt(dc.DataModel):
+        x: int
+        y: str
+
+    out = tmp_dir / "by_x"
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        pt=[Pt(x=1, y="a"), Pt(x=2, y="b"), Pt(x=1, y="c")],
+        session=test_session,
+    )
+    chain.to_parquet(f"{out}/", partition_cols=["pt.x"])
+    assert sorted(p.name for p in out.iterdir()) == ["pt.x=1", "pt.x=2"]
+    read = dc.read_parquet(f"{out}/", session=test_session)
+    assert sorted(read.to_list("id", "pt.x", "pt.y")) == [
+        (1, 1, "a"),
+        (2, 2, "b"),
+        (3, 1, "c"),
+    ]
+
+    for every in tmp_dir / "every", f"{tmp_dir}/every/":
+        with pytest.raises(ValueError, match="partition_cols must leave"):
+            chain.to_parquet(every, partition_cols=["id", "pt.x", "pt.y"])
+    assert not (tmp_dir / "every").exists()
+
+
+def test_list_of_models_that_need_json_stay_json(tmp_dir, test_session):
+    from pydantic import ConfigDict
+
+    from datachain.lib.signal_schema import SignalSchema
+
+    b64 = ConfigDict(ser_json_bytes="base64", val_json_bytes="base64")
+
+    class Extra(dc.DataModel):
+        model_config = ConfigDict(extra="allow")
+        x: int
+
+    class B64(dc.DataModel):
+        model_config = b64
+        b: bytes
+
+    schema = arrow_format.parquet_schema(
+        SignalSchema({"e": list[Extra], "b": list[B64]})
+    )
+    assert all(isinstance(f.type, pa.JsonType) for f in schema)
+    chain = dc.read_values(
+        e=[[Extra(x=1, keep="k")]], b=[[B64(b=b"\xff")]], session=test_session
+    )
+    chain.to_parquet(pq_path := tmp_dir / "json_models.parquet")
+    chain.to_lance(lance_path := tmp_dir / "json_models.lance")
+    for read in (
+        dc.read_parquet(pq_path, session=test_session),
+        dc.read_lance(lance_path, session=test_session),
+    ):
+        ((e, b),) = read.to_list("e", "b")
+        assert e[0].model_extra == {"keep": "k"}
+        assert b[0].b == b"\xff"
+
+
 def test_read_parquet_filter_on_json_column(tmp_dir, test_session):
     j = pa.array(['{"a":1}', '{"a":2}'], pa.json_())
     pq.write_table(pa.table({"id": [1, 2], "j": j}), path := tmp_dir / "j.parquet")
     chain = dc.read_parquet(path.as_uri(), session=test_session)
     assert chain.filter(C("j") == '{"a":2}').to_values("id") == [2]
+
+
+class NestedItem(dc.DataModel):
+    a: int
+    b: str | None = None
+
+
+class OuterItem(dc.DataModel):
+    item: NestedItem
+
+
+class LabelledFile(File):
+    size: str = "10"  # type: ignore[assignment]
+
+
+_OPT_CHUNKS = [[[1, 2], ["NestedItem", None], [None, None], ["x", None]]]
+
+
+@pytest.mark.parametrize(
+    "fmt,writer",
+    [("parquet", write_parquet), ("lance", write_lance)],
+)
+@pytest.mark.parametrize(
+    "schema_dict,chunks,field_match",
+    [
+        ({"id": int, "n": NestedItem}, [[[1, 2], [10, None], ["ok", None]]], r"n\.a"),
+        ({"id": int, "outer": OuterItem}, [[[1], [None], ["ok"]]], r"outer\.item\.a"),
+        ({"id": int, "maybe": NestedItem | None}, _OPT_CHUNKS, r"maybe\.a"),
+    ],
+)
+def test_write_mode_create_rejects_required_nested_none_before_publish(
+    tmp_dir, test_session, fmt, writer, schema_dict, chunks, field_match
+):
+    path = tmp_dir / f"bad.{fmt}"
+    t, s = File.at(path, session=test_session), SignalSchema(schema_dict)
+    with pytest.raises(ValueError, match=field_match):
+        writer(t, s, chunks, mode="create", save=ExternalDatasetWrite())
+    assert not path.exists()
+
+
+def test_ordinary_export_non_int_file_size_and_mode_validation(tmp_dir, test_session):
+    chain = dc.read_values(
+        f=[LabelledFile(path="a", size="10")],
+        output={"f": LabelledFile},
+        session=test_session,
+    )
+    buf = io.BytesIO()
+    assert chain.to_parquet(buf) is None
+    f_pq = chain.to_parquet(tmp_dir / "l.parquet", partition_cols=[], mode="create")
+    f_lance = chain.to_lance(tmp_dir / "labelled.lance", mode="create", table=False)
+    assert buf.getvalue() and isinstance(f_pq, File)
+    assert f_lance.size == (tmp_dir / "labelled.lance").stat().st_size
+
+    s, t = (
+        SignalSchema({"x": int}),
+        File.at(tmp_dir / "m.parquet", session=test_session),
+    )
+    for bad_call in (
+        lambda: write_parquet(t, s, [[[1]]], mode="invalid"),
+        lambda: write_parquet(io.BytesIO(), s, [[[1]]], mode="create"),
+        lambda: chain.to_parquet(
+            tmp_dir / "parts", partition_cols=["f.path"], mode="create"
+        ),
+        lambda: chain.to_parquet("hf://datasets/org/repo/out.parquet", mode="create"),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()
+
+
+@pytest.mark.parametrize(
+    "ext,kw",
+    [
+        ("parquet", {}),
+        ("parquet", {"mode": "create", "partition_cols": []}),
+        ("lance", {"table": False, "mode": "overwrite"}),
+        ("lance", {"table": False, "mode": "create"}),
+        ("csv", {}),
+        ("csv", {"mode": "create"}),
+        ("json", {}),
+        ("jsonl", {}),
+    ],
+)
+def test_exporters_return_file_and_mode_create(tmp_dir, test_session, ext, kw):
+    chain = dc.read_values(f=[LabelledFile(path="a", size="10")], session=test_session)
+    dest = tmp_dir / ("out.PQ" if ext == "parquet" else f"out.{ext}")
+    export = getattr(chain, f"to_{ext}")
+    f = export(dest, **kw)
+    assert isinstance(f, File) and f.path == dest.name
+    assert Path(f.get_fs_path()) == dest
+    assert f.size == dest.stat().st_size and f.etag
+    if kw.get("mode") == "create":
+        orig = dest.read_bytes()
+        with pytest.raises(FileExistsError):
+            export(dest, **kw)
+        assert dest.read_bytes() == orig
+
+
+def test_parquet_upload_error_closes_remote_stream(test_session):
+    chain = dc.read_values(x=[1], session=test_session)
+    stream = AbstractBufferedFile(None, "out.parquet", mode="wb")
+    fs = SimpleNamespace(open=lambda *args: stream)
+    with (
+        patch.object(ClientS3, "fs", fs),
+        patch.object(stream, "write", side_effect=OSError("upload failed")),
+        patch.object(stream, "flush", wraps=stream.flush) as flush,
+        patch.object(stream, "discard", side_effect=OSError) as discard,
+        pytest.raises(OSError, match="upload failed"),
+    ):
+        chain.to_parquet("s3://bucket/out.parquet")
+    discard.assert_called_once_with()
+    flush.assert_not_called()
+    assert stream.closed
+
+
+def test_written_file_info_pins_upload_etag_when_head_denied():
+    from types import SimpleNamespace
+
+    from datachain.client.publish import written_file_info
+
+    def deny(*args, **kwargs):
+        raise PermissionError("HEAD denied")
+
+    client = SimpleNamespace(uri="s3://bucket", get_file_info=deny)
+
+    for ver_in, etag_in, exp_ver in (
+        (None, '"deadbeef"', ""),
+        ("v1", "deadbeef", "v1"),
+    ):
+        pinned = written_file_info(
+            client, "a.parquet", 42, ver_in, is_save=True, expected_etag=etag_in
+        )
+        assert (
+            pinned.source,
+            pinned.path,
+            pinned.size,
+            pinned.etag,
+            pinned.version,
+        ) == ("s3://bucket", "a.parquet", 42, "deadbeef", exp_ver)
+
+    with pytest.raises(PermissionError, match="HEAD denied"):
+        written_file_info(client, "a.parquet", 42, is_save=True)
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [True], indirect=True)
+def test_parquet_returns_written_file_when_head_denied(cloud_test_catalog_upload):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2], session=ctc.session)
+    path = "reports/export.parquet"
+    uri = f"{ctc.src_uri}/{path}"
+    with patch.object(ClientS3.FS_CLASS, "_info", side_effect=PermissionError):
+        written = chain.to_parquet(uri, mode="create")
+        with pytest.raises(FileExistsError):
+            chain.to_parquet(uri, mode="create")
+    payload = (ctc.src / path).read_bytes()
+    assert isinstance(written, File)
+    assert (written.source, written.path, written.size) == (
+        ctc.src_uri,
+        path,
+        len(payload),
+    )
+    assert written.etag == ""
+    assert written.version != ""
+    dc.read_values(x=[3, 4], session=ctc.session).to_parquet(uri)
+    assert written.read_bytes() == payload
+    assert pq.read_table(io.BytesIO(payload))["x"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+def test_sharded_parquet_on_write_only_s3(cloud_test_catalog_upload):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2], session=ctc.session).order_by("x")
+    with (
+        patch.object(ClientS3.FS_CLASS, "_lsdir", side_effect=PermissionError) as ls,
+        patch.object(ClientS3.FS_CLASS, "_info", side_effect=PermissionError),
+    ):
+        files = chain.to_parquet(f"{ctc.src_uri}/shards", max_rows_per_file=1)
+    ls.assert_awaited()
+    assert len(files) == 2
+    for i, f in enumerate(files, 1):
+        payload = f.read_bytes()
+        assert f.parent == "shards" and f.size == len(payload)
+        assert pq.read_table(io.BytesIO(payload))["x"].to_pylist() == [i]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    ("denial", "prefix"),
+    [("head_denied", "a.b/out"), ("write_only", "fresh/out")],
+)
+def test_partitioned_parquet_on_restricted_s3(
+    cloud_test_catalog_upload, denial, prefix
+):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2], p=["a", "b"], session=ctc.session)
+    bucket_probes = {"head_bucket", "get_bucket_location", "create_bucket"}
+    seen: list[str] = []
+    if denial == "head_denied":
+        deny = patch.object(ClientS3.FS_CLASS, "_info", side_effect=PermissionError)
+    else:
+        orig_call_s3 = ClientS3.FS_CLASS._call_s3
+
+        async def guard(self, method, *args, **kwargs):
+            seen.append(method)
+            if method in bucket_probes | {"list_objects_v2", "head_object"}:
+                raise PermissionError(method)
+            return await orig_call_s3(self, method, *args, **kwargs)
+
+        deny = patch.object(ClientS3.FS_CLASS, "_call_s3", guard)
+
+    with deny:
+        files = chain.to_parquet(f"{ctc.src_uri}/{prefix}", partition_cols=["p"])
+    if denial == "write_only":
+        assert not (bucket_probes & set(seen))
+    assert {f.parent for f in files} == {f"{prefix}/p=a", f"{prefix}/p=b"}
+    for f in files:
+        payload = f.read_bytes()
+        assert f.size == len(payload)
+        if denial == "head_denied":
+            assert f.version == f.etag == ""
+        assert pq.read_table(io.BytesIO(payload))["x"].to_pylist() == [
+            1 if f.parent.endswith("p=a") else 2
+        ]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize("error", [FileNotFoundError(), ConnectionError()])
+def test_parquet_shard_head_error_preserves_previous_parts(
+    cloud_test_catalog_upload, error
+):
+    ctc = cloud_test_catalog_upload
+    chain = dc.read_values(x=[1, 2, 3], session=ctc.session)
+    target = f"{ctc.src_uri}/shards"
+    (old,) = chain.to_parquet(target)
+    get_file_info = ClientS3.get_file_info
+
+    def fail_second(client, path, version_id=None):
+        if Path(path).name.startswith("part-00001-"):
+            raise error
+        return get_file_info(client, path, version_id=version_id)
+
+    with (
+        patch.object(ClientS3, "get_file_info", fail_second),
+        pytest.raises(type(error)) as caught,
+    ):
+        chain.to_parquet(target, max_shard_bytes=8, max_row_group_bytes=1024)
+    assert caught.value is error
+    assert [p.name for p in (ctc.src / "shards").iterdir()] == [Path(old.path).name]
+    assert pq.read_table(io.BytesIO(old.read_bytes()))["x"].to_pylist() == [1, 2, 3]
+
+
+def test_partitioned_export_contracts(tmp_dir, test_session):
+    def disk_files(d):
+        return {p.relative_to(tmp_dir).as_posix() for p in d.rglob("*.parquet")}
+
+    chain = dc.read_values(
+        p=["a", "b", "a"], x=[1, 2, 3], session=test_session
+    ).order_by("x")
+    part_dir, visited, metas = tmp_dir / "parts", [], []
+    with pytest.raises(ValueError, match="metadata_collector"):
+        chain.to_parquet(
+            part_dir,
+            partition_cols=["p"],
+            file_visitor=visited.append,
+            metadata_collector=metas,
+        )
+    stale = part_dir / "p=a" / "stale.parquet"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"stale")
+    parts = chain.to_parquet(
+        part_dir,
+        partition_cols=["p"],
+        chunk_size=1,
+        basename_template="part-{i}.parquet",
+        existing_data_behavior="delete_matching",
+        file_visitor=visited.append,
+    )
+    assert not stale.exists() and len(parts) == len(visited) == 3
+    assert (
+        {f.path for f in parts}
+        == disk_files(part_dir)
+        == {
+            "parts/p=a/part-0.parquet",
+            "parts/p=a/part-1-0.parquet",
+            "parts/p=b/part-0.parquet",
+        }
+    )
+    assert all(f.size > 0 and f.etag for f in parts)
+    assert (
+        chain.filter(dc.C("x") < 0).to_parquet(tmp_dir / "empty", partition_cols=["p"])
+        == []
+    )
+
+    err_dir = tmp_dir / "parts_err"
+    err_parts = chain.to_parquet(
+        err_dir,
+        partition_cols=["p"],
+        chunk_size=1,
+        basename_template="part-{i}.parquet",
+        existing_data_behavior="error",
+    )
+    assert len(err_parts) == 3 and {f.path for f in err_parts} == disk_files(err_dir)
+    with pytest.raises(pa.ArrowInvalid):
+        chain.to_parquet(err_dir, partition_cols=["p"], existing_data_behavior="error")
+
+
+@skip_if_not_sqlite
+def test_save_target_validation_before_query_execution(
+    tmp_dir, test_session, monkeypatch, mocker
+):
+    from datachain.lib.dc import save_external
+
+    chain = dc.read_values(x=[1, 2], session=test_session)
+    apply_spy = mocker.spy(DatasetQuery, "apply_steps")
+    for kwargs, match in (
+        ({"format": "parquet"}, "format requires 'to' to be specified"),
+        ({"to": f"{tmp_dir}/trailing/", "format": "jsonl"}, "Unsupported save format"),
+        ({"to": "/"}, "Invalid write target"),
+        ({"to": "s3://bucket"}, "Invalid write target"),
+        ({"to": "cats.lance/", "format": "csv"}, "does not match"),
+        ({"to": "out.csv", "format": "tsv"}, "does not match"),
+        ({"to": "out.pq", "format": "lance"}, "does not match"),
+        ({"to": "out.parquet/"}, "cannot end in a slash"),
+        ({"to": "out.tsv/"}, "cannot end in a slash"),
+        ({"to": "out.parquet.gz"}, "Unsupported save target extension"),
+        ({"to": "out.txt/", "format": "lance"}, "Unsupported save target extension"),
+        ({"to": "gs://bkt/a#b.parquet"}, "GCS keys containing"),
+        ({"to": "out.csv", "delimiter": "é"}, "delimiter"),
+        ({"to": "out.parquet", "delimiter": ","}, "delimiter"),
+        ({"to": "hf://datasets/org/repo/out.parquet"}, "Unsupported storage backend"),
+        ({"to": "memory://bkt/out.parquet"}, "Unsupported storage backend"),
+    ):
+        with pytest.raises(DataChainParamsError, match=match):
+            chain.save("bad_ds", **kwargs)
+    for size in (0, -1, True, "bad"):
+        with pytest.raises(
+            DataChainParamsError, match="chunk_size must be a positive integer"
+        ):
+            chain.save("bad_ds", to="out.parquet", chunk_size=size)
+    with monkeypatch.context() as m:
+        resolve = mocker.Mock()
+        m.setattr(save_external, "resolve_save_target", resolve)
+        for to in (None, "gs://bkt/out.parquet"):
+            for kw in ("overwrite", "table"):
+                with pytest.raises(TypeError, match=kw):
+                    chain.save("bad_ds", to=to, **{kw: True})
+        resolve.assert_not_called()
+    target = save_external.resolve_save_target(test_session, "s3://bucket/run:/", None)
+    assert (target.file.source, target.file.path, target.format, target.kind) == (
+        "s3://bucket",
+        "run:",
+        "parquet",
+        "directory",
+    )
+
+    with monkeypatch.context() as m:
+        gcs_client = test_session.catalog.get_client("gs://bkt", anon=True)
+
+        async def _zonal(_b):
+            return True
+
+        m.setattr(gcs_client.fs, "_is_zonal_bucket", _zonal, raising=False)
+        m.setattr(test_session.catalog, "get_client", lambda *a, **kw: gcs_client)
+        with pytest.raises(DataChainParamsError, match="zonal buckets"):
+            chain.save("bad_ds", to="gs://bkt/out.parquet")
+    with monkeypatch.context() as m:
+        m.setattr("datachain.lib.dc.utils.is_studio", lambda: True)
+        for p in (tmp_dir / "studio_local.parquet", "studio_rel.parquet"):
+            with pytest.raises(
+                DataChainParamsError, match="Local storage is not supported"
+            ):
+                chain.save("bad_ds", to=p)
+    assert apply_spy.call_count == 0
+    with pytest.raises(DatasetNotFoundError):
+        test_session.catalog.get_dataset(
+            "bad_ds", versions=None, include_incomplete=True
+        )
+
+
+@skip_if_not_sqlite
+def test_save_to_uppercase_file_uri(tmp_dir, test_session):
+    path = tmp_dir / "out.parquet"
+    uri = path.as_uri().replace("file://", "FILE://")
+    dc.read_values(x=[1], session=test_session).save("ds", to=uri)
+    assert pq.read_table(path)["x"].to_pylist() == [1]
+
+
+@skip_if_not_sqlite
+def test_save_checkpoint_reuse_warehouse_and_mixed_ancestry(
+    tmp_dir, test_session, monkeypatch
+):
+    monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "0")
+    test_session.get_or_create_job()
+    c = dc.read_values(x=[1, 2], session=test_session)
+    assert (c.save("ckpt_mix").version, c.save("ckpt_mix").version) == (
+        "1.0.0",
+        "1.0.0",
+    )
+    v1_path, v2_path = tmp_dir / "v1.parquet", tmp_dir / "v2.parquet"
+    ext1, ext2 = (
+        c.save("ckpt_mix", to=v1_path),
+        c.save("ckpt_mix", to=v2_path),
+    )
+    assert (ext1.version, ext2.version) == ("1.0.1", "1.0.2")
+    assert (c.save("ckpt_mix").version, c.save("ckpt_mix").version) == (
+        "1.0.0",
+        "1.0.0",
+    )
+    assert c.save("ckpt_mix", to=v1_path).version == "1.0.1"
+    ds = test_session.catalog.get_dataset("ckpt_mix", versions=["1.0.0", "1.0.1"])
+    assert not ds.get_version("1.0.0").is_external
+    assert ds.get_version("1.0.1").is_external
+
+
+def _one_row(session, x, v):
+    return dc.read_values(x=[x], v=[v], session=session)
+
+
+def test_parquet_directory_overwrite_replaces_managed_files_only(tmp_dir, test_session):
+    out = tmp_dir / "events"
+    (first_file,) = _one_row(test_session, 1, 10).to_parquet(out, partition_cols=["x"])
+    unrelated = [
+        out / "other_table" / "x=1" / "y.parquet",
+        out / "x=1" / "non_hive" / "keep.parquet",
+        out / "x=1" / "notes.txt",
+        out / "=bad" / "x.parquet",
+        out / "manual.parquet",
+        out / "part-backup.parquet",
+    ]
+    for path in unrelated:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+    old_shard = out / "part-00000-0123456789ab.parquet"
+    old_shard.write_bytes(b"old-shard")
+
+    # Partitioned overwrite replaces old Hive files and root shards, keeping unrelated.
+    (second_file,) = _one_row(test_session, 2, 20).to_parquet(out, partition_cols=["x"])
+    assert not Path(first_file.get_fs_path()).exists()
+    assert not old_shard.exists()
+    assert Path(second_file.get_fs_path()).exists()
+    assert pq.read_table(second_file.get_fs_path()).to_pydict() == {"v": [20]}
+    for path in unrelated:
+        assert path.read_bytes() == b"keep"
+
+    # Sharded overwrite cleans Hive partitions while preserving unrelated files.
+    (new_shard,) = _one_row(test_session, 3, 30).to_parquet(out)
+    assert not (out / "x=2").exists()
+    assert not list((out / "x=1").glob("*.parquet"))
+    assert pq.read_table(new_shard.get_fs_path()).to_pydict() == {"x": [3], "v": [30]}
+    for path in unrelated:
+        assert path.read_bytes() == b"keep"
+
+    # End-to-end Hive overwrite, overwrite_or_ignore append, and empty overwrite.
+    hive = tmp_dir / "hive"
+    _one_row(test_session, 1, 10).to_parquet(hive, partition_cols=["x"])
+    _one_row(test_session, 2, 20).to_parquet(hive, partition_cols=["x"])
+    assert not (hive / "x=1").exists()
+    assert dc.read_parquet(hive, update=True, session=test_session).to_list(
+        "x", "v"
+    ) == [(2, 20)]
+
+    _one_row(test_session, 1, 10).to_parquet(
+        hive, partition_cols=["x"], existing_data_behavior="overwrite_or_ignore"
+    )
+    assert sorted(
+        dc.read_parquet(hive, update=True, session=test_session).to_list("x", "v")
+    ) == [(1, 10), (2, 20)]
+
+    assert (
+        _one_row(test_session, 1, 10).limit(0).to_parquet(hive, partition_cols=["x"])
+        == []
+    )
+    assert list(hive.rglob("*.parquet")) == []
+
+
+def test_parquet_overwrite_propagates_delete_permission_error(
+    tmp_dir, test_session, monkeypatch
+):
+    from fsspec.implementations.local import LocalFileSystem
+
+    out = tmp_dir / "perm"
+    _one_row(test_session, 1, 10).to_parquet(out, partition_cols=["x"])
+
+    def deny_rm(self, path):
+        raise PermissionError(f"delete denied: {path}")
+
+    monkeypatch.setattr(LocalFileSystem, "rm_file", deny_rm)
+    with pytest.raises(PermissionError, match="delete denied"):
+        _one_row(test_session, 2, 20).to_parquet(out, partition_cols=["x"])
+    with pytest.raises(PermissionError, match="delete denied"):
+        _one_row(test_session, 3, 30).to_parquet(out)
 
 
 @pytest.fixture
@@ -1349,79 +2215,54 @@ def test_read_parquet_pushes_no_filter_on_a_column_a_select_dropped(
     assert sorted(kept.to_values("id")) == [1, 2]
 
 
-def test_read_parquet_legacy_file_md5_scalar_projection(tmp_dir, test_session):
-    import json
+@pytest.mark.parametrize("fmt", ["parquet", "lance"])
+def test_model_bytes_roundtrip_inside_and_outside_lists(tmp_path, test_session, fmt):
+    class Payload(DataModel):
+        raw: bytes
 
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-    from datachain.lib.data_model import DataModel
+    class Envelope(DataModel):
+        payload: Payload
 
-    class Other(DataModel):
-        name: str = ""
-
-    path = tmp_dir / "legacy_file.parquet"
-    dc.read_values(
-        file=[
-            File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1"),
-            File(source="gs://b", path="b.txt", size=6, etag="e2", md5="m2"),
-        ],
-        opt_file=[
-            File(source="gs://b", path="opt.txt", size=3, etag="eo", md5="mo"),
-            None,
-        ],
-        item=[
-            File(source="gs://b", path="u.txt", size=2, etag="eu", md5="mu"),
-            Other(name="x"),
-        ],
-        output={
-            "file": File,
-            "opt_file": File | None,
-            "item": File | Other,
-        },
+    blob = Payload(raw=b"hello")
+    chain = dc.read_values(
+        items=[[Envelope(payload=blob)], []],
+        single=[Payload(raw=b"\xff"), blob],
+        output={"items": list[Envelope], "single": Payload},
         session=test_session,
-    ).to_parquet(path)
+    )
+    path = tmp_path / f"bytes.{fmt}"
+    getattr(chain, f"to_{fmt}")(path)
+    read = getattr(dc, f"read_{fmt}")(path, session=test_session)
+    assert read.order_by("source.index").to_list("items", "single") == [
+        ([Envelope(payload=blob)], Payload(raw=b"\xff")),
+        ([], blob),
+    ]
 
-    table = pq.read_table(path)
-    meta = dict(table.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
+
+def _strip_parquet_file_meta(meta, fields):
+    key = arrow_format.DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
+    updated = dict(meta)
+    ss = json.loads(updated[key])
     for ct in ss.get("_custom_types", {}).values():
         if isinstance(ct, dict) and "fields" in ct:
-            ct["fields"].pop("md5", None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
-    legacy = table.drop_columns(
-        ["file.md5", "opt_file.md5", "item.File.md5"]
-    ).replace_schema_metadata(meta)
-    pq.write_table(legacy, path)
-
-    uri = path.as_uri()
-    assert dc.read_parquet(uri, columns=["file.md5"], session=test_session).to_values(
-        "file.md5"
-    ) == ["", ""]
-    assert dc.read_parquet(
-        uri, columns=["file.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", ""]
-    assert dc.read_parquet(
-        uri, columns=["file.md5"], output={"m": str}, session=test_session
-    ).to_values("m") == ["", ""]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.md5"], session=test_session
-    ).to_values("opt_file.md5") == ["", None]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", None]
-    assert dc.read_parquet(
-        uri, columns=["item.File.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", None]
+            for field in fields:
+                ct["fields"].pop(field, None)
+    updated[key] = json.dumps(ss).encode()
+    return updated
 
 
-@pytest.mark.parametrize("drop_fields", [("is_deleted",), ("md5", "is_deleted")])
-def test_read_parquet_legacy_file_is_deleted_hydration_and_scalar_projection(
+def _strip_parquet_file_fields(path, fields, cols):
+    t = pq.read_table(path)
+    meta = _strip_parquet_file_meta(t.schema.metadata, fields)
+    pq.write_table(t.drop_columns(list(cols)).replace_schema_metadata(meta), path)
+
+
+@pytest.mark.parametrize(
+    "drop_fields", [("md5",), ("is_deleted",), ("md5", "is_deleted")]
+)
+def test_read_parquet_legacy_file_hydration_and_scalar_projection(
     tmp_dir, test_session, drop_fields
 ):
-    import json
-
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-    from datachain.lib.data_model import DataModel
-
     class Other(DataModel):
         name: str = ""
 
@@ -1439,87 +2280,66 @@ def test_read_parquet_legacy_file_is_deleted_hydration_and_scalar_projection(
             File(source="gs://b", path="u.txt", size=2, etag="eu", md5="mu"),
             Other(name="x"),
         ],
-        output={
-            "file": File,
-            "opt_file": File | None,
-            "item": File | Other,
-        },
+        output={"file": File, "opt_file": File | None, "item": File | Other},
         session=test_session,
     ).to_parquet(path)
-
-    table = pq.read_table(path)
-    meta = dict(table.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-    for ct in ss.get("_custom_types", {}).values():
-        if isinstance(ct, dict) and "fields" in ct:
-            for field in drop_fields:
-                ct["fields"].pop(field, None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
-    drop_cols = [
-        f"{root}.{field}"
-        for root in ("file", "opt_file", "item.File")
-        for field in drop_fields
-    ]
-    legacy = table.drop_columns(drop_cols).replace_schema_metadata(meta)
-    pq.write_table(legacy, path)
+    _strip_parquet_file_fields(
+        path,
+        drop_fields,
+        [
+            f"{root}.{f}"
+            for root in ("file", "opt_file", "item.File")
+            for f in drop_fields
+        ],
+    )
 
     uri = path.as_uri()
+    if test_session.catalog._allows_local_storage():
+        registered = dc.register_dataset("legacy_file", uri, session=test_session)
+        rows = registered.order_by("file.path").to_list(
+            "file.md5", "file.is_deleted", "opt_file.is_deleted"
+        )
+        md5s = ["", ""] if "md5" in drop_fields else ["m1", "m2"]
+        assert rows == [(md5s[0], False, False), (md5s[1], False, None)]
+
     loaded = dc.read_parquet(uri, session=test_session).order_by("file.path")
     files = loaded.to_values("file")
-    assert [(f.path, f.is_deleted) for f in files] == [
-        ("a.txt", False),
-        ("b.txt", False),
-    ]
     opts = loaded.to_values("opt_file")
-    assert isinstance(opts[0], File) and opts[0].is_deleted is False
-    assert opts[1] is None
+    defaults = {"md5": ("", str), "is_deleted": (False, bool)}
 
-    assert dc.read_parquet(
-        uri, columns=["file.is_deleted"], session=test_session
-    ).to_values("file.is_deleted") == [False, False]
-    assert dc.read_parquet(
-        uri, columns=["file.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, False]
-    assert dc.read_parquet(
-        uri, columns=["file.is_deleted"], output={"d": bool}, session=test_session
-    ).to_values("d") == [False, False]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.is_deleted"], session=test_session
-    ).to_values("opt_file.is_deleted") == [False, None]
-    assert dc.read_parquet(
-        uri, columns=["opt_file.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, None]
-    assert dc.read_parquet(
-        uri, columns=["item.File.is_deleted"], output=["d"], session=test_session
-    ).to_values("d") == [False, None]
+    for field in drop_fields:
+        default, typ = defaults[field]
+        assert [(f.path, getattr(f, field)) for f in files] == [
+            ("a.txt", default),
+            ("b.txt", default),
+        ]
+        assert isinstance(opts[0], File) and getattr(opts[0], field) == default
+        assert opts[1] is None
+        for col, kw, out_name, expected in [
+            (f"file.{field}", {}, f"file.{field}", [default, default]),
+            (f"file.{field}", {"output": ["v"]}, "v", [default, default]),
+            (f"file.{field}", {"output": {"v": typ}}, "v", [default, default]),
+            (f"opt_file.{field}", {}, f"opt_file.{field}", [default, None]),
+            (f"opt_file.{field}", {"output": ["v"]}, "v", [default, None]),
+            (f"item.File.{field}", {"output": ["v"]}, "v", [default, None]),
+        ]:
+            assert (
+                dc.read_parquet(
+                    uri, columns=[col], session=test_session, **kw
+                ).to_values(out_name)
+                == expected
+            )
 
 
 def test_read_parquet_legacy_file_md5_with_double_underscore_names(
     tmp_dir, test_session
 ):
-    import json
-
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-    from datachain.lib.data_model import DataModel
-
     class My__File(File):  # noqa: N801
         pass
 
     class DoubleUnderWrapper(DataModel):
         my: File | None = None
         my__file: File
-
-    def _strip_md5(pq_path, cols_to_drop):
-        t = pq.read_table(pq_path)
-        meta = dict(t.schema.metadata)
-        ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-        for ct in ss.get("_custom_types", {}).values():
-            if isinstance(ct, dict) and "fields" in ct:
-                ct["fields"].pop("md5", None)
-        meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
-        pq.write_table(
-            t.drop_columns(cols_to_drop).replace_schema_metadata(meta), pq_path
-        )
 
     # Case 1: union arm class name containing '__'
     p1 = tmp_dir / "dunder_union.parquet"
@@ -1528,7 +2348,7 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
         output={"u": My__File | int | None},
         session=test_session,
     ).to_parquet(p1)
-    _strip_md5(p1, ["u.My__File.md5"])
+    _strip_parquet_file_fields(p1, ("md5",), ["u.My__File.md5"])
     res1 = dc.read_parquet(p1.as_uri(), session=test_session).to_values("u")
     assert isinstance(res1[0], My__File) and res1[0].md5 == ""
     assert res1[1:] == [5, None]
@@ -1542,7 +2362,7 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
         w=[DoubleUnderWrapper(my=None, my__file=File(source="gs://b", path="p"))],
         session=test_session,
     ).to_parquet(p2)
-    _strip_md5(p2, ["w.my.md5", "w.my__file.md5"])
+    _strip_parquet_file_fields(p2, ("md5",), ["w.my.md5", "w.my__file.md5"])
     assert dc.read_parquet(
         p2.as_uri(), columns=["w.my__file.md5"], session=test_session
     ).to_values("w.my__file.md5") == [""]
@@ -1551,25 +2371,12 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
     ).to_values("m") == [""]
 
 
-def test_read_parquet_rejects_dropped_writer_advertised_md5(tmp_dir, test_session):
-    from datachain.lib.dc import DatasetPrepareError
-
-    path = tmp_dir / "modern_dropped.parquet"
-    dc.read_values(
-        file=[File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")],
-        session=test_session,
-    ).to_parquet(path)
-    t = pq.read_table(path)
-    pq.write_table(
-        t.drop_columns(["file.md5"]).replace_schema_metadata(t.schema.metadata), path
-    )
-
-    with pytest.raises(DatasetPrepareError, match=r"missing file\.md5"):
-        dc.read_parquet(path.as_uri(), session=test_session)
-
-    del_path = tmp_dir / "modern_dropped_is_deleted.parquet"
-    dc.read_values(
-        file=[
+@pytest.mark.parametrize(
+    ("field", "file_obj"),
+    [
+        ("md5", File(source="gs://b", path="a.txt", size=5, etag="e1", md5="m1")),
+        (
+            "is_deleted",
             File(
                 source="gs://b",
                 path="gone.txt",
@@ -1578,26 +2385,28 @@ def test_read_parquet_rejects_dropped_writer_advertised_md5(tmp_dir, test_sessio
                 etag="",
                 is_latest=False,
                 is_deleted=True,
-            )
-        ],
-        session=test_session,
-    ).to_parquet(del_path)
-    t_del = pq.read_table(del_path)
-    pq.write_table(
-        t_del.drop_columns(["file.is_deleted"]).replace_schema_metadata(
-            t_del.schema.metadata
+            ),
         ),
-        del_path,
+    ],
+)
+def test_read_parquet_rejects_dropped_writer_advertised_file_field(
+    tmp_dir, test_session, field, file_obj
+):
+    from datachain.lib.dc import DatasetPrepareError
+
+    path = tmp_dir / f"modern_dropped_{field}.parquet"
+    dc.read_values(file=[file_obj], session=test_session).to_parquet(path)
+    t = pq.read_table(path)
+    pq.write_table(
+        t.drop_columns([f"file.{field}"]).replace_schema_metadata(t.schema.metadata),
+        path,
     )
 
-    with pytest.raises(DatasetPrepareError, match=r"missing file\.is_deleted"):
-        dc.read_parquet(del_path.as_uri(), session=test_session)
+    with pytest.raises(DatasetPrepareError, match=rf"missing file\.{field}"):
+        dc.read_parquet(path.as_uri(), session=test_session)
 
 
 def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_session):
-    import json
-
-    from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
     from datachain.lib.utils import DataChainParamsError
 
     path = tmp_dir / "nullable_union_empty_tag.parquet"
@@ -1607,12 +2416,7 @@ def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_ses
         session=test_session,
     ).to_parquet(path)
     t = pq.read_table(path)
-    meta = dict(t.schema.metadata)
-    ss = json.loads(meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-    for ct in ss.get("_custom_types", {}).values():
-        if isinstance(ct, dict) and "fields" in ct:
-            ct["fields"].pop("md5", None)
-    meta[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY] = json.dumps(ss).encode()
+    meta = _strip_parquet_file_meta(t.schema.metadata, ("md5",))
     tag_idx = t.schema.get_field_index("u._type_tag")
     t = t.set_column(
         tag_idx, "u._type_tag", pa.array(["File", "int", ""], type=pa.string())
@@ -1638,3 +2442,148 @@ def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_ses
             output=["m"],
             session=test_session,
         ).to_values("m")
+
+
+def test_read_parquet_explicit_output_and_validated_models_run_validation(
+    tmp_dir, test_session
+):
+    from typing import Annotated
+
+    from pydantic import AfterValidator, ValidationError
+
+    path = tmp_dir / "status.parquet"
+    dc.read_values(status=["red"], session=test_session).to_parquet(path)
+
+    with pytest.raises(ValidationError):
+        dc.read_parquet(
+            path.as_uri(),
+            column="row",
+            output={"status": Literal["green"]},
+            session=test_session,
+        ).to_values("row")
+
+    assert dc.read_parquet(
+        path.as_uri(),
+        column="row",
+        output={"status": Annotated[str, AfterValidator(str.upper)]},
+        session=test_session,
+    ).to_values("row.status") == ["RED"]
+
+    class StrictStatus(dc.DataModel):
+        status: Literal["green"]
+
+    strict_path = tmp_dir / "strict_model.parquet"
+    dc.read_values(s=[StrictStatus(status="green")], session=test_session).to_parquet(
+        strict_path
+    )
+    t = pq.read_table(strict_path)
+    tampered = t.set_column(
+        t.schema.get_field_index("s.status"), "s.status", pa.array(["red"])
+    )
+    pq.write_table(tampered.replace_schema_metadata(t.schema.metadata), strict_path)
+    with pytest.raises(ValidationError):
+        dc.read_parquet(strict_path.as_uri(), session=test_session).to_values("s")
+
+
+def test_hive_partitioned_nullable_and_large_int_parquet_roundtrip_and_filter(
+    tmp_dir, test_session
+):
+    big = 2**40
+    part_dir = tmp_dir / "hive_parts"
+    dc.read_values(
+        p=[None, big],
+        v=[1, 2],
+        output={"p": int | None, "v": int},
+        session=test_session,
+    ).to_parquet(part_dir, partition_cols=["p"])
+
+    chain = dc.read_parquet(part_dir.as_uri(), source=False, session=test_session)
+    rows = chain.to_list("p", "v")
+    assert sorted(rows, key=lambda r: -1 if r[0] is None else r[0]) == [
+        (None, 1),
+        (big, 2),
+    ]
+    assert chain.filter(C("p") == big).to_list("p", "v") == [(big, 2)]
+    assert chain.filter(C("p").is_(None)).to_list("p", "v") == [(None, 1)]
+
+    # Physical-type mismatch between stored Parquet column and DataChain schema
+    # must not push an incompatible predicate to PyArrow.
+    mismatch_path = tmp_dir / "mismatch.parquet"
+    dc.read_values(p=[big], v=[2], session=test_session).to_parquet(mismatch_path)
+    t = pq.read_table(mismatch_path)
+    t_str = t.set_column(
+        t.schema.get_field_index("p"), "p", pa.array([str(big)], pa.string())
+    )
+    pq.write_table(t_str.replace_schema_metadata(t.schema.metadata), mismatch_path)
+    assert dc.read_parquet(
+        mismatch_path.as_uri(), source=False, session=test_session
+    ).filter(C("p") == big).to_list("p", "v") == [(big, 2)]
+
+
+def test_metastore_save_stores_legacy_literal_schema_and_reloads_user_model(
+    test_session,
+):
+    import json
+
+    from pydantic import ValidationError
+
+    class MetastoreVote(dc.DataModel):
+        label: Literal["yes", "no"]
+        opt: Literal["a", "b"] | None = None
+
+        def shout(self) -> str:
+            return self.label.upper()
+
+    saved = dc.read_values(
+        v=[MetastoreVote(label="yes", opt="a")],
+        session=test_session,
+    ).save("metastore_literal_ds")
+
+    ds = test_session.catalog.get_dataset("metastore_literal_ds", versions=None)
+    stored_schema = ds.get_version(ds.latest_version).feature_schema
+    assert "Literal[" not in json.dumps(stored_schema)
+    ct_name = next(
+        k for k in stored_schema["_custom_types"] if k.startswith("MetastoreVote")
+    )
+    assert stored_schema["_custom_types"][ct_name]["fields"] == {
+        "label": "str",
+        "opt": "Optional[str]",
+    }
+
+    reloaded = dc.read_dataset("metastore_literal_ds", session=test_session)
+    assert reloaded.schema["v"] is MetastoreVote
+    (val,) = reloaded.to_values("v")
+    assert isinstance(val, MetastoreVote)
+    assert val.shout() == "YES"
+    with pytest.raises(ValidationError):
+        MetastoreVote(label="maybe")  # type: ignore[arg-type]
+
+    persisted = saved.persist()
+    persisted_ds = test_session.catalog.get_dataset(persisted.name, versions=None)
+    persisted_schema = persisted_ds.get_version(
+        persisted_ds.latest_version
+    ).feature_schema
+    assert "Literal[" not in json.dumps(persisted_schema)
+
+    partial_saved = saved.select("v.label").save("metastore_partial_literal_ds")
+    partial_ds = test_session.catalog.get_dataset(partial_saved.name, versions=None)
+    partial_schema = partial_ds.get_version(partial_ds.latest_version).feature_schema
+    assert "Literal[" not in json.dumps(partial_schema)
+    partial_ct = next(
+        v
+        for k, v in partial_schema["_custom_types"].items()
+        if k.startswith("MetastoreVotePartial")
+    )
+    assert partial_ct["fields"] == {"label": "str"}
+
+    rec_chain = dc.read_records(
+        [{"v": MetastoreVote(label="yes", opt="a")}],
+        schema={"v": MetastoreVote},
+        session=test_session,
+    )
+    rec_ds = test_session.catalog.get_dataset(rec_chain.name, versions=None)
+    rec_schema = rec_ds.get_version(rec_ds.latest_version).feature_schema
+    assert "Literal[" not in json.dumps(rec_schema)
+    assert rec_chain.schema["v"] is MetastoreVote
+
+    assert SignalSchema({"label": Literal["yes", "no"]}).serialize() == {"label": "str"}

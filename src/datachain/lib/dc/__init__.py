@@ -19,6 +19,7 @@ from .mcap import read_mcap
 from .pandas import read_pandas
 from .parquet import read_parquet
 from .records import read_records
+from .register import register_dataset
 from .storage import Listing, list_storage, read_storage
 from .utils import (
     DatasetMergeError,
@@ -65,5 +66,6 @@ __all__ = [
     "read_values",
     "read_webdataset",
     "read_zarr",
+    "register_dataset",
     "skip_execution",
 ]

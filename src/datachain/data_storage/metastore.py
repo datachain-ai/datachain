@@ -64,6 +64,7 @@ from datachain.error import (
     TableMissingError,
 )
 from datachain.job import Job
+from datachain.lib.external_storage import validate_storage
 from datachain.namespace import Namespace
 from datachain.project import Project
 
@@ -107,6 +108,12 @@ class AbstractMetastore(ABC, Serializable):
     job_class: type[Job] = Job
     checkpoint_class: type[Checkpoint] = Checkpoint
     checkpoint_event_class: type[CheckpointEvent] = CheckpointEvent
+    allows_local_storage: bool = False
+
+    def _validate_storage(self, storage: Any, *, complete: bool = False) -> None:
+        validate_storage(
+            storage, complete=complete, allow_local=self.allows_local_storage
+        )
 
     def __enter__(self) -> Self:
         """Returns self upon entering context manager."""
@@ -297,6 +304,7 @@ class AbstractMetastore(ABC, Serializable):
         job_id: str | None = None,
         uuid: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> tuple[DatasetRecord, bool]:
         """Creates new dataset version.
 
@@ -910,6 +918,7 @@ class AbstractDBMetastore(AbstractMetastore):
             Column("content_hash", Text, nullable=True),
             Column("removed_at", DateTime(timezone=True), nullable=True),
             Column("pending_metadata_drop", Boolean, nullable=False, default=False),
+            Column("storage", JSON(none_as_null=True), nullable=True),
             UniqueConstraint("dataset_id", "version"),
         ]
 
@@ -1354,6 +1363,7 @@ class AbstractDBMetastore(AbstractMetastore):
         job_id: str | None = None,
         uuid: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> tuple[DatasetRecord, bool]:
         """Creates new dataset version.
 
@@ -1362,6 +1372,10 @@ class AbstractDBMetastore(AbstractMetastore):
             is True if this call actually created the version, False if the
             version already existed (only possible when ignore_if_exists=True).
         """
+        if storage is not None:
+            if status != DatasetStatus.CREATED:
+                raise ValueError("Invalid dataset version storage descriptor")
+            self._validate_storage(storage)
         if status in [DatasetStatus.COMPLETE, DatasetStatus.FAILED]:
             finished_at = finished_at or datetime.now(UTC)
         else:
@@ -1389,6 +1403,7 @@ class AbstractDBMetastore(AbstractMetastore):
             job_id=job_id or os.getenv("DATACHAIN_JOB_ID"),
             content_hash=content_hash,
             pending_metadata_drop=False,
+            storage=storage,
         )
         if ignore_if_exists:
             query = query.on_conflict_do_nothing(  # type: ignore[attr-defined]
@@ -1470,6 +1485,41 @@ class AbstractDBMetastore(AbstractMetastore):
         result_ds.update(**dataset_values)
         return result_ds
 
+    def _guard_external_version_update(
+        self,
+        version_obj: DatasetVersion,
+        expected_status: int | None,
+        kwargs: dict[str, Any],
+    ) -> int | None:
+        target_status = kwargs.get("status")
+        if "storage" in kwargs:
+            if (
+                not version_obj.is_external
+                or target_status != DatasetStatus.COMPLETE
+                or expected_status not in (None, DatasetStatus.CREATED)
+                or (
+                    expected_status is None
+                    and version_obj.status != DatasetStatus.CREATED
+                )
+            ):
+                raise ValueError(
+                    "Cannot update storage outside CREATED -> COMPLETE transition"
+                )
+            self._validate_storage(kwargs["storage"], complete=True)
+            return DatasetStatus.CREATED
+        if not version_obj.is_external:
+            return expected_status
+        if target_status == DatasetStatus.CREATED:
+            if version_obj.status != DatasetStatus.CREATED or expected_status not in (
+                None,
+                DatasetStatus.CREATED,
+            ):
+                raise ValueError("Cannot reopen external dataset version to CREATED")
+            return DatasetStatus.CREATED
+        if target_status == DatasetStatus.COMPLETE:
+            raise ValueError("Cannot complete external dataset version without storage")
+        return expected_status
+
     def update_dataset_version(
         self,
         dataset: DatasetRecord,
@@ -1492,6 +1542,11 @@ class AbstractDBMetastore(AbstractMetastore):
             else None,
             list(kwargs.keys()),
         )
+        version_obj = dataset.get_version(version)
+        expected_status = self._guard_external_version_update(
+            version_obj, expected_status, kwargs
+        )
+
         values: dict[str, Any] = {}
         version_values: dict[str, Any] = {}
         for field, value in kwargs.items():
@@ -1517,21 +1572,20 @@ class AbstractDBMetastore(AbstractMetastore):
                 values[field] = json.dumps(value) if value is not None else None
                 version_values[field] = value
             elif field == "preview":
-                if value is None:
-                    values[field] = None
-                elif not isinstance(value, list):
+                if value is not None and not isinstance(value, list):
                     raise ValueError(
                         f"Field '{field}' must be a list, got {type(value).__name__}"
                     )
-                else:
-                    values[field] = json.dumps(value, serialize_bytes=True)
+                values[field] = (
+                    json.dumps(value, serialize_bytes=True)
+                    if value is not None
+                    else None
+                )
                 version_values["_preview_data"] = value
                 version_values["_preview_loaded"] = True
             else:
                 values[field] = value
                 version_values[field] = value
-
-        version_obj = dataset.get_version(version)
 
         if not values:
             return version_obj
@@ -1569,6 +1623,15 @@ class AbstractDBMetastore(AbstractMetastore):
             update_stmt = update_stmt.where(dv.c.job_id == expected_job_id)
         result = self.db.execute(update_stmt.values(values))  # type: ignore [attr-defined]
         if result.rowcount == 0:  # type: ignore [attr-defined]
+            if (
+                expected_status == DatasetStatus.CREATED
+                and "storage" in kwargs
+                and version_obj.is_external
+                and version_obj.status == DatasetStatus.COMPLETE
+                and (expected_job_id is None or version_obj.job_id == expected_job_id)
+                and version_obj.storage == kwargs["storage"]
+            ):
+                return version_obj
             return None
 
         version_obj.update(**version_values)

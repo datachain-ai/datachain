@@ -50,6 +50,7 @@ def test_git_root_bounds_project_discovery(
     monkeypatch.chdir(nested)
 
     assert DataChainDir.find().root == str(repo / ".datachain")
+    assert DataChainDir.project_root() == str(repo)
     assert (repo / ".datachain").is_dir()
     assert not (nested / ".datachain").exists()
 
@@ -62,6 +63,7 @@ def test_outside_git_uses_cwd(tmp_path, monkeypatch, marker):
     monkeypatch.chdir(cwd)
 
     assert DataChainDir.find().root == str(cwd / ".datachain")
+    assert DataChainDir.project_root() is None
     assert (cwd / ".datachain").is_dir()
 
 
@@ -100,12 +102,20 @@ def test_nested_git_project_does_not_reuse_outer_state(
     [("DATACHAIN_ROOT_DIR", "override/.datachain"), ("DATACHAIN_DIR", "override")],
 )
 def test_env_var_overrides_project_state(tmp_path, monkeypatch, env_var, expected):
-    (tmp_path / ".git").mkdir()
-    make_state(tmp_path)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv(env_var, str(tmp_path / "override"))
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    make_state(repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv(env_var, str(repo / "override"))
 
+    assert DataChainDir.find().root == str(repo / expected)
+    assert DataChainDir.project_root() == str(repo)
+    assert DataChainDir.project_root(str(repo)) == str(repo)
+
+    monkeypatch.setenv(env_var, str(tmp_path / "override"))
     assert DataChainDir.find().root == str(tmp_path / expected)
+    assert DataChainDir.project_root() is None
+    assert DataChainDir.project_root(str(repo)) is None
 
 
 def test_explicit_directory_and_env_precedence(tmp_path, monkeypatch):
@@ -141,15 +151,35 @@ def test_read_saved_dataset_from_nested_directory(tmp_path, monkeypatch):
 @pytest.mark.parametrize("env_var", ["DATACHAIN_DIR", "DATACHAIN_ROOT_DIR"])
 def test_session_cache_and_tmp_follow_state_directory(tmp_path, monkeypatch, env_var):
     cwd = tmp_path / "work"
-    cwd.mkdir()
+    (cwd / ".git").mkdir(parents=True)
     monkeypatch.chdir(cwd)
     destination = tmp_path / "custom"
     monkeypatch.setenv(env_var, str(destination))
     root = destination if env_var == "DATACHAIN_DIR" else destination / ".datachain"
 
     with Session() as session:
-        dc.read_values(x=[1, 2], session=session).save("saved")
+        dc.read_values(x=[1, 2], session=session).save("saved", to="saved.parquet")
+        v = session.catalog.get_dataset("saved", versions=["1.0.0"]).versions[0]
+        assert session.catalog.project_root == str(destination)
+        assert v.storage["files"][0]["uri"].startswith("file://")
         assert dc.read_dataset("saved", session=session).to_values("x") == [1, 2]
         assert session.catalog.cache.cache_dir == str(root / "cache")
         assert session.catalog.cache.tmp_dir == str(root / "tmp")
     assert not (cwd / ".datachain").exists()
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    repo_db = str(cwd / ".datachain" / "db")
+    (cwd / ".datachain").mkdir()
+    from datachain.catalog import Catalog
+    from datachain.data_storage.sqlite import SQLiteMetastore, SQLiteWarehouse
+
+    ms, wh = SQLiteMetastore(db_file=repo_db), SQLiteWarehouse(db_file=repo_db)
+    with Catalog(ms, wh) as cat, Session("out", catalog=cat) as s_out:
+        assert cat.project_root == str(cwd)
+        monkeypatch.chdir(cwd)
+        dc.read_values(x=[7], session=s_out).save("chdir_ds", to=cwd / "out.csv")
+        v_ch = cat.get_dataset("chdir_ds", versions=["1.0.0"]).versions[0]
+        assert v_ch.storage["files"][0]["uri"] == "out.csv"
+        assert dc.read_dataset("chdir_ds", session=s_out).to_values("x") == [7]

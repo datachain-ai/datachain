@@ -1,6 +1,6 @@
 from collections.abc import Callable, Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Annotated, Literal, cast, get_args, get_origin
 
 import sqlalchemy as sa
 
@@ -49,64 +49,98 @@ def _check_status_col(name: str | None, schema: SignalSchema) -> None:
         )
 
 
+def _normalize_leaf_type(typ: object) -> object:
+    from datachain.lib.data_model import unwrap_optional
+
+    while get_origin(typ) is Annotated:
+        typ = get_args(typ)[0]
+    inner, _ = unwrap_optional(typ)
+    while get_origin(inner) is Annotated:
+        inner = get_args(inner)[0]
+    if get_origin(inner) is Literal:
+        arg_types = {type(v) for v in get_args(inner)}
+        if len(arg_types) == 1:
+            return next(iter(arg_types))
+    return inner
+
+
+def _same_leaf_type(left: object, right: object) -> bool:
+    from datachain.lib.dc.schema_widening import _same_type
+
+    return _same_type(_normalize_leaf_type(left), _normalize_leaf_type(right))
+
+
 def _default_compare(
     left: SignalSchema, right: SignalSchema, on: list[str], right_on: list[str]
 ) -> list[str] | None:
     """Non-key columns to compare; None when the schemas differ, which makes
     every matched row modified."""
 
-    def nodes(schema: SignalSchema, keys: list[str]) -> list[tuple[str, bool]]:
+    def nodes(schema: SignalSchema, keys: list[str]) -> dict[str, tuple[bool, object]]:
         paths = [schema.to_db_col(k) for k in keys]
         tree = schema.get_flat_tree(include_sys=False)
-        names = [(DEFAULT_DELIMITER.join(p), sub) for p, _, sub, _ in tree]
+        items = [(DEFAULT_DELIMITER.join(p), sub, typ) for p, typ, sub, _ in tree]
         # Skip keys with their fields and parent models; the parents' other
         # fields stay.
-        return [
-            (n, sub)
-            for n, sub in names
+        return {
+            n: (sub, typ)
+            for n, sub, typ in items
             if not any(
                 k == n
                 or k.startswith(n + DEFAULT_DELIMITER)
                 or n.startswith(k + DEFAULT_DELIMITER)
                 for k in paths
             )
-        ]
+        }
 
     left_nodes = nodes(left, on)
-    if set(left_nodes) != set(nodes(right, right_on)):
+    right_nodes = nodes(right, right_on)
+    if left_nodes.keys() != right_nodes.keys():
         return None
-    return [n for n, sub in left_nodes if not sub]
+    for n, (l_sub, l_typ) in left_nodes.items():
+        r_sub, r_typ = right_nodes[n]
+        if l_sub != r_sub or (not l_sub and not _same_leaf_type(l_typ, r_typ)):
+            return None
+    return [n for n, (sub, _) in left_nodes.items() if not sub]
 
 
-def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool]]:
-    """Each node under ``name`` by its DB path relative to ``name``: its DB name
-    and whether it is a model node."""
+def _paths(schema: SignalSchema, name: str) -> dict[str, tuple[str, bool, object]]:
+    """Each node under ``name`` by its DB path relative to ``name``: its DB name,
+    whether it is a model node, and its type."""
     prefix = schema.to_db_col(name)
     nodes = (
-        (DEFAULT_DELIMITER.join(path), sub)
-        for path, _, sub, _ in schema.resolve(name).get_flat_tree(include_sys=False)
+        (DEFAULT_DELIMITER.join(path), sub, typ)
+        for path, typ, sub, _ in schema.resolve(name).get_flat_tree(include_sys=False)
     )
-    return {db.removeprefix(prefix): (db, sub) for db, sub in nodes}
+    return {db.removeprefix(prefix): (db, sub, typ) for db, sub, typ in nodes}
 
 
 def _pair_leaves(
-    left: SignalSchema, right: SignalSchema, names: list[str], right_names: list[str]
+    left: SignalSchema,
+    right: SignalSchema,
+    names: list[str],
+    right_names: list[str],
+    *,
+    check_types: bool = False,
 ) -> tuple[list[str] | None, list[str] | None]:
     """DB columns of each compared pair, matched by their path under it; None when
-    the shapes differ."""
+    the shapes (or leaf types, if ``check_types`` is set) differ."""
     lpaths = [_paths(left, name) for name in names]
     rpaths = [_paths(right, name) for name in right_names]
     lcols: list[str] = []
     rcols: list[str] = []
     for lp, rp in zip(lpaths, rpaths, strict=True):
-        if {(k, sub) for k, (_, sub) in lp.items()} != {
-            (k, sub) for k, (_, sub) in rp.items()
-        }:
+        if lp.keys() != rp.keys():
             return None, None
-        for path, (col, sub) in lp.items():
+        for path, (col, sub, l_typ) in lp.items():
+            r_col, r_sub, r_typ = rp[path]
+            if sub != r_sub:
+                return None, None
             if not sub:
+                if check_types and not _same_leaf_type(l_typ, r_typ):
+                    return None, None
                 lcols.append(col)
-                rcols.append(rp[path][0])
+                rcols.append(r_col)
     return lcols, rcols
 
 
@@ -183,7 +217,7 @@ def _compare(  # noqa: C901
     default_compare = not compare
     if compare:
         compare, right_compare = _pair_leaves(
-            schema, right_schema, compare, right_compare or compare
+            schema, right_schema, compare, right_compare or compare, check_types=True
         )
     else:
         compare = right_compare = _default_compare(

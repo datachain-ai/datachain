@@ -51,7 +51,9 @@ def read_csv(
         column_types: CSV parsing types keyed by input name, before normalization
             or output renaming. Accepts Arrow type names or data types; e.g.
             `{"ZIP Code": "string"}` preserves leading zeros. Does not select columns.
-        parse_options: Tells the parser how to process lines.
+        parse_options: Tells the parser how to process lines. Blank lines are
+            skipped by default; pass ``{"ignore_empty_lines": False}`` to
+            preserve null rows in single-column CSVs.
             See https://arrow.apache.org/docs/python/generated/pyarrow.csv.ParseOptions.html
         columns: Input columns to read, in order. Accepts original or normalized
             names, e.g. "ZIP Code" or "zip_code". If omitted, the columns the
@@ -84,9 +86,8 @@ def read_csv(
 
     from .storage import read_storage
 
-    parse_options = parse_options or {}
-    if "delimiter" not in parse_options:
-        parse_options["delimiter"] = ","
+    parse_options = dict(parse_options or {})
+    parse_options.setdefault("delimiter", ",")
     if delimiter:
         parse_options["delimiter"] = delimiter
 

@@ -4,8 +4,6 @@ import inspect
 import io
 import logging
 import os
-import os.path
-import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
@@ -27,16 +25,22 @@ import sqlalchemy
 from pydantic import BaseModel
 
 from datachain import json, semver
-from datachain.checkpoint import CheckpointStatus
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
-from datachain.dataset import DatasetRecord, create_dataset_full_name
+from datachain.dataset import (
+    DatasetDependency,
+    DatasetRecord,
+    DatasetStatus,
+    create_dataset_full_name,
+)
 from datachain.delta import (
-    checkpoint_version_matches,
     delta_disabled,
     delta_key_changed_error,
     delta_params_hash,
+    find_save_event,
 )
 from datachain.error import (
+    DatasetNotFoundError,
+    DatasetVersionNotFoundError,
     JobAncestryDepthExceededError,
     ProjectCreateNotAllowedError,
     ProjectNotFoundError,
@@ -98,11 +102,11 @@ from datachain.query.dataset import (
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.types import SQLType
 from datachain.utils import (
-    batched,
     checkpoints_enabled,
     env2bool,
     inside_notebook,
     internal,
+    row_batcher,
     safe_closing,
 )
 
@@ -139,6 +143,7 @@ if TYPE_CHECKING:
     from typing_extensions import ParamSpec
 
     from datachain.checkpoint import Checkpoint
+    from datachain.dataset import DatasetVersion
     from datachain.lib.lerobot_dataset import LeRobotDataset
     from datachain.lib.settings import LLMParams
 
@@ -368,6 +373,7 @@ class DataChain:
         self._settings = settings
         self._query = query
         self._query.checkpoints_enabled = self._checkpoints_enabled
+        self._query.ext_settings = settings.to_dict() if settings else {}
         self.signals_schema = signal_schema
         self._setup: dict = setup or {}
         self._sys = _sys
@@ -651,6 +657,7 @@ class DataChain:
     def reset_settings(self, settings: Settings | None = None) -> "Self":
         """Reset all chain settings to default values."""
         self._settings = settings or Settings()
+        self._query.ext_settings = self._settings.to_dict()
         return self
 
     def explode(
@@ -908,7 +915,10 @@ class DataChain:
         description: str | None = None,
         attrs: list[str] | None = None,
         update_version: str | None = "patch",
-        **kwargs,
+        *,
+        to: str | os.PathLike[str] | None = None,
+        format: str | None = None,
+        **kwargs: Any,
     ) -> "DataChain":
         """Save to a Dataset. It returns the chain itself.
 
@@ -924,6 +934,16 @@ class DataChain:
                 or with a value, e.g "location=US".
             update_version: which part of the dataset version to automatically increase.
                 Available values: `major`, `minor` or `patch`. Default is `patch`.
+            to: destination path or URI for saving directly to open files instead of
+                the warehouse (e.g. `"out.parquet"`, `"out.csv"`, a directory
+                `"s3://bucket/runs"` for one file per version, or `"data/emb.lance"`
+                for a Lance table directory). Existing files raise `FileExistsError`.
+            format: file format (`"parquet"`, `"csv"`, `"tsv"`, or `"lance"`).
+                Inferred from the path extension; defaults to `"parquet"` for
+                directories.
+            kwargs: format-specific save options when `to` is set: `delimiter`
+                for CSV/TSV; `partition_cols`, `max_rows_per_file`, or
+                `max_shard_bytes` for multi-file Parquet directories.
         """
         if self._settings.ephemeral:
             raise RuntimeError(
@@ -931,104 +951,21 @@ class DataChain:
                 "Remove .settings(ephemeral=True) to save datasets."
             )
 
-        catalog = self.session.catalog
+        from .save import save_dataset
 
-        result = None  # result chain that will be returned at the end
-
-        # Version validation
         self._validate_version(version)
         self._validate_update_version(update_version)
-
-        namespace_name, project_name, name = catalog.get_full_dataset_name(
+        return save_dataset(
+            self,
             name,
-            namespace_name=self._settings.namespace,
-            project_name=self._settings.project,
+            version,
+            description,
+            attrs,
+            update_version,
+            kwargs,
+            to=to,
+            format=format,
         )
-        project = self._get_or_create_project(namespace_name, project_name)
-
-        # Resolve all listings (including sub-queries in union/join) before hashing
-        self._query.resolve_all_listings()
-
-        # Calculate hash including dataset name and job context to avoid conflicts
-
-        base_hash = self._query.hash()
-        name_salt = f"{namespace_name}/{project_name}/{name}"
-        if version is not None:
-            name_salt += f"/{version}"
-        _hash = hashlib.sha256((base_hash + name_salt).encode("utf-8")).hexdigest()
-
-        retry_attempt = None
-        result = self._resolve_checkpoint(name, project, _hash, kwargs)
-        if result:
-            print(
-                f"Reusing dataset '{result.name}@{result.version}' "
-                "(skipping recompute)",
-                file=sys.stderr,
-            )
-
-        params_hash = delta_params_hash(self._query.delta_sources())
-
-        # Handle retry and delta functionality
-        if not result:
-            retry_attempt = self._start_delta_retry_attempt(
-                f"{namespace_name}/{project_name}/{name}"
-            )
-            result = self._handle_delta(
-                name=name,
-                version=version,
-                project=project,
-                description=description,
-                attrs=attrs,
-                update_version=update_version,
-                kwargs=kwargs,
-                retry_salt=retry_attempt.created_at.isoformat()
-                if retry_attempt
-                else "",
-                chain_hash=_hash,
-                params_hash=params_hash,
-            )
-
-        if not result:
-            # calculate chain if we already don't have result from checkpoint or delta
-            schema = self.signals_schema.clone_without_sys_signals().serialize()
-            result = self._evolve(
-                query=self._query.save(
-                    name=name,
-                    version=version,
-                    project=project,
-                    description=description,
-                    attrs=attrs,
-                    feature_schema=schema,
-                    update_version=update_version,
-                    **kwargs,
-                )
-            )
-
-            # Log checkpoint event for new dataset save
-            assert result.version is not None
-            full_dataset_name = create_dataset_full_name(
-                namespace_name, project_name, name, result.version
-            )
-            details = (
-                {"delta_params_hash": params_hash} if params_hash is not None else None
-            )
-            catalog.metastore.log_checkpoint_event(
-                job_id=self.job.id,
-                event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
-                step_type=CheckpointStepType.DATASET_SAVE,
-                run_group_id=self.job.run_group_id,
-                dataset_name=full_dataset_name,
-                checkpoint_hash=_hash,
-                details=details,
-            )
-
-        if self._checkpoints_enabled:
-            catalog.metastore.get_or_create_checkpoint(self.job.id, _hash)
-        if retry_attempt is not None:
-            catalog.metastore.update_checkpoints(
-                [retry_attempt.id], status=CheckpointStatus.DELETED
-            )
-        return result
 
     def _validate_version(self, version: str | None) -> None:
         """Validate dataset version if provided."""
@@ -1086,12 +1023,33 @@ class DataChain:
             )
             metastore.record_dataset_version_access(source_dataset, dependency.version)
 
+    def _is_external_checkpoint_valid(
+        self, name: str, dataset_version: "DatasetVersion"
+    ) -> bool:
+        from datachain.lib.arrow import verify_external_storage
+
+        try:
+            verify_external_storage(dataset_version, self.session)
+        except Exception:
+            logger.debug(
+                "External checkpoint storage pin invalid for '%s' v%s "
+                "(job_id=%s). Creating new version.",
+                name,
+                dataset_version.version,
+                self.job.id,
+                exc_info=True,
+            )
+            return False
+        return True
+
     def _resolve_checkpoint(
         self,
         name: str,
         project: Project,
         chain_hash: str,
         kwargs: dict,
+        *,
+        is_external: bool = False,
     ) -> "DataChain | None":
         """Check if checkpoint exists and return cached dataset if possible."""
         from .datasets import read_dataset
@@ -1115,16 +1073,16 @@ class DataChain:
 
         # Search current job first, then previous job — "done" save checkpoints
         # act as a cache keyed by hash.
-        found = any(
-            metastore.find_checkpoint(j, chain_hash)
-            for j in (self.job.id, self.job.rerun_from_job_id)
-            if j
+        matched_job_id = next(
+            (
+                j
+                for j in (self.job.id, self.job.rerun_from_job_id)
+                if j and metastore.find_checkpoint(j, chain_hash)
+            ),
+            None,
         )
 
-        if found:
-            # checkpoint found → find which dataset version to reuse
-
-            # Find dataset version that was created by any ancestor job
+        if matched_job_id is not None:
             try:
                 dataset_version = metastore.get_dataset_version_for_job_ancestry(
                     name,
@@ -1139,7 +1097,42 @@ class DataChain:
                     "parent job."
                 ) from None
 
-            if not dataset_version:
+            events_cache: dict[str, Any] = {}
+            if not getattr(self, "delta", False):
+                prefix = create_dataset_full_name(
+                    project.namespace.name, project.name, name, ""
+                )
+                save_event, events_supported = find_save_event(
+                    metastore,
+                    matched_job_id,
+                    project.namespace.name,
+                    project.name,
+                    name,
+                    chain_hash=chain_hash,
+                    include_skipped=True,
+                    events_cache=events_cache,
+                )
+                if save_event and save_event.dataset_name:
+                    event_version = save_event.dataset_name[len(prefix) :]
+                    try:
+                        ds = metastore.get_dataset(
+                            name,
+                            namespace_name=project.namespace.name,
+                            project_name=project.name,
+                            versions=[event_version],
+                        )
+                        dataset_version = ds.get_version(event_version)
+                        if dataset_version.status != DatasetStatus.COMPLETE:
+                            dataset_version = None
+                    except (DatasetNotFoundError, DatasetVersionNotFoundError):
+                        dataset_version = None
+                elif events_supported:
+                    # Non-delta saves always emit DATASET_SAVE_COMPLETED/SKIPPED;
+                    # do not fall back to an unattributed version (e.g.
+                    # register_dataset).
+                    dataset_version = None
+
+            if not dataset_version or dataset_version.is_external != is_external:
                 logger.debug(
                     "Checkpoint found but no dataset version for '%s' "
                     "in job ancestry (job_id=%s). Creating new version.",
@@ -1150,15 +1143,35 @@ class DataChain:
                 # checkpoint and recreate
                 return None
 
-            if not checkpoint_version_matches(
+            ver_event, _ = find_save_event(
                 metastore,
                 dataset_version.job_id,
                 project.namespace.name,
                 project.name,
                 name,
-                dataset_version.version,
-                chain_hash,
-                delta_params_hash(self._query.delta_sources()),
+                version=dataset_version.version,
+                events_cache=events_cache,
+            )
+            params_hash = delta_params_hash(self._query.delta_sources())
+            if (
+                (
+                    ver_event is not None
+                    and ver_event.checkpoint_hash is not None
+                    and ver_event.checkpoint_hash != chain_hash
+                )
+                or (
+                    params_hash is not None
+                    and (
+                        (ver_event.details or {}).get("delta_params_hash")
+                        if ver_event is not None
+                        else None
+                    )
+                    != params_hash
+                )
+                or (
+                    is_external
+                    and not self._is_external_checkpoint_valid(name, dataset_version)
+                )
             ):
                 return None
 
@@ -1172,12 +1185,13 @@ class DataChain:
             )
 
             # Read the specific version from ancestry
+            read_kwargs = {k: v for k, v in kwargs.items() if k != "query_script"}
             chain = read_dataset(
                 name,
                 namespace=project.namespace.name,
                 project=project.name,
                 version=dataset_version.version,
-                **{"session": self.session, **kwargs},
+                **{"session": self.session, **read_kwargs},
             )
 
             # Reusing a completed save checkpoint skips QueryStep.apply(), so mark
@@ -1232,15 +1246,10 @@ class DataChain:
     def _handle_delta(
         self,
         name: str,
-        version: str | None,
         project: Project,
-        description: str | None,
-        attrs: list[str] | None,
-        update_version: str | None,
-        kwargs: dict,
+        save_fn: Callable[["DataChain", list[DatasetDependency] | None], "DataChain"],
         retry_salt: str = "",
-        chain_hash: str | None = None,
-        params_hash: str | None = None,
+        matches_version: Callable[[Any], bool] | None = None,
     ) -> "DataChain | None":
         """Try to save as a delta dataset.
 
@@ -1265,43 +1274,7 @@ class DataChain:
 
         # Case 1: delta produced a new dataset
         if result_ds:
-            result_schema = result_ds.signals_schema.clone_without_sys_signals()
-            saved_schema = (
-                SignalSchema(
-                    {"sys": self.signals_schema.values["sys"]} | result_schema.values
-                )
-                if "sys" in self.signals_schema.values
-                else result_schema
-            )
-            saved = self._evolve(
-                query=result_ds._query.save(
-                    name=name,
-                    version=version,
-                    project=project,
-                    feature_schema=result_schema.serialize(),
-                    dependencies=dependencies,
-                    description=description,
-                    attrs=attrs,
-                    update_version=update_version,
-                    **kwargs,
-                ),
-                signal_schema=saved_schema,
-            )
-            if params_hash is not None:
-                assert saved.version is not None
-                full_dataset_name = create_dataset_full_name(
-                    project.namespace.name, project.name, name, saved.version
-                )
-                self.session.catalog.metastore.log_checkpoint_event(
-                    job_id=self.job.id,
-                    event_type=CheckpointEventType.DATASET_SAVE_COMPLETED,
-                    step_type=CheckpointStepType.DATASET_SAVE,
-                    run_group_id=self.job.run_group_id,
-                    dataset_name=full_dataset_name,
-                    checkpoint_hash=chain_hash,
-                    details={"delta_params_hash": params_hash},
-                )
-            return saved
+            return save_fn(result_ds, dependencies)
 
         # Case 2: no changes → reuse last version
         if not has_changes:
@@ -1313,21 +1286,32 @@ class DataChain:
                 name,
                 namespace=project.namespace.name,
                 project=project.name,
-                **{"session": self.session, **kwargs},
+                session=self.session,
             )
             starting_step = result._query.starting_step
             if starting_step is not None:
+                prev_version = starting_step.dataset.get_version(
+                    starting_step.dataset_version
+                )
+                if matches_version is not None and not matches_version(prev_version):
+                    return None
+                if prev_version.is_external and not self._is_external_checkpoint_valid(
+                    name, prev_version
+                ):
+                    return None
                 metastore = self.session.catalog.metastore
                 metastore.record_dataset_version_access(
                     starting_step.dataset,
                     starting_step.dataset_version,
                 )
                 metastore.link_dataset_version_to_job(
-                    starting_step.dataset.get_version(starting_step.dataset_version).id,
+                    prev_version.id,
                     self.job.id,
                     is_creator=False,
                 )
-            return result
+            return self._evolve(
+                query=result._query, signal_schema=result.signals_schema
+            )
 
         # Case 3: first creation of dataset
         return None
@@ -1775,7 +1759,9 @@ class DataChain:
                 input_schema=self.signals_schema,
                 **self._settings.to_dict(),
             ),
-            signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
+            # A read's sys output sets stored sys columns, not the sys signal.
+            signal_schema=SignalSchema({"sys": Sys})
+            | udf_obj.output.clone_without_sys_signals(),
         )
 
     def _delta_key_specs(self) -> list[tuple[list[str], list[str]]]:
@@ -2600,15 +2586,14 @@ class DataChain:
         self,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         include_sentinels: bool = False,
+        max_batch_bytes: int | None = None,
     ) -> tuple[list[str], Iterator[list[list[Any]]]]:
-        """Returns column names and the results as an iterator that provides chunks,
-        with each chunk containing a list of columns, where each column contains a
-        list of the row values for that column in that chunk. Useful for columnar data
-        formats, such as parquet or other OLAP databases.
+        """Return column names and batches of column values.
 
-        ``include_sentinels`` keeps the ``_type_tag`` discriminator, which round-trip
-        formats (parquet) need to reconstruct a multi-arm union.
+        Set `include_sentinels` to keep union type tags. Each batch has at most
+        `chunk_size` rows. A row exceeding `max_batch_bytes` gets its own batch.
         """
+        batch_rows = row_batcher(chunk_size, max_batch_bytes)
         headers, _ = self._effective_signals_schema.get_headers_with_length(
             include_sentinels=include_sentinels
         )
@@ -2618,7 +2603,7 @@ class DataChain:
             with safe_closing(
                 self._leaf_values(include_sentinels=include_sentinels)
             ) as results_iter:
-                for chunk in batched(results_iter, chunk_size):
+                for chunk in batch_rows(results_iter):
                     yield (
                         [list(col) for col in zip(*chunk, strict=True)]
                         if column_names
@@ -3274,8 +3259,7 @@ class DataChain:
             columns: Input columns to read, in order. Accepts original or normalized
                 names, e.g. "ZIP Code" or "zip_code". For Parquet or Lance exported by
                 DataChain, it picks signals as `select()` does, e.g. "p.x". Omit to read
-                only the columns the chain uses; all are read with `output` or `column`,
-                or for Parquet or Lance exported by DataChain.
+                only the columns the chain uses; all are read with `output` or `column`.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3297,7 +3281,7 @@ class DataChain:
         """
         from pyarrow.dataset import CsvFileFormat, JsonFileFormat
 
-        from datachain.lib.arrow import _tabular_generator, fix_pyarrow_format
+        from datachain.lib.arrow import fix_pyarrow_format, tabular_generator
 
         # pyarrow reads Parquet when no format is given.
         format = kwargs["format"] = fix_pyarrow_format(
@@ -3318,7 +3302,7 @@ class DataChain:
         if "file" not in self.schema or not self.count():
             raise DatasetPrepareError(self.name, "no files to parse.")
 
-        gen, out = _tabular_generator(
+        gen, out = tabular_generator(
             self, output, column, model_name, source, columns, nrows, **kwargs
         )
         return self.gen(gen, params="file", output=out)  # type: ignore[arg-type]
@@ -3329,102 +3313,47 @@ class DataChain:
         partition_cols: Sequence[str] | None = None,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         fs_kwargs: dict[str, Any] | None = None,
-        **kwargs,
-    ) -> None:
-        """Save chain to parquet file with SignalSchema metadata.
+        *,
+        mode: Literal["overwrite", "create"] = "overwrite",
+        max_rows_per_file: int | None = None,
+        max_row_group_bytes: int | None = None,
+        max_shard_bytes: int | None = None,
+        **kwargs: Any,
+    ) -> File | list[File] | None:
+        """Export rows to Parquet, preserving DataChain's column types.
 
-        Parameters:
-            path: Path or a file-like binary object to save the file. This supports
-                local paths as well as remote paths, such as s3:// or hf:// with fsspec.
-            partition_cols: Column names by which to partition the dataset.
-            chunk_size: The chunk size of results to read and convert to columnar
-                data, to avoid running out of memory.
-            fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
-                when writing (e.g., s3://, gs://, hf://), fsspec-specific options
-                are supported.
+        Preserves Pydantic models, lists of objects, nullable fields, and dicts
+        so `read_parquet()` restores them automatically.
 
-        A `Union` signal is written with its `_type_tag` column, which names the arm
-        each value holds. Dropping that column loses the arm types on read-back.
+        - A `.parquet` or `.pq` path writes one file and returns a `File`
+          populated with storage metadata (`size`, `etag`, `version`,
+          `last_modified`).
+        - A path without an extension (such as `logs_2026_01` or `runs/2026.12`)
+          writes a directory of Parquet files and always returns a `list[File]`,
+          even if only one file was written.
+        - Pass `partition_cols` with a directory path to organize files into
+          subfolders by column value (for example, `year=2025/part-0.parquet`).
+        - Directory exports require `mode="overwrite"` and replace previous
+          DataChain-written Parquet files in that folder while leaving unrelated
+          files untouched; pass `existing_data_behavior="overwrite_or_ignore"`
+          with `partition_cols` to keep existing files.
+        - Passing a writable binary buffer (such as `io.BytesIO()`) writes one
+          Parquet file to it and returns `None`.
         """
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        from datachain.lib.arrow_write import to_parquet
 
-        from datachain.lib.arrow import DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-
-        fsspec_fs = None
-
-        if isinstance(path, str) and "://" in path:
-            from datachain.client.fsspec import Client
-
-            client = Client.get_implementation(path)
-            storage = client.storage_uri(client.split_url(path)[0])
-            fs_kwargs = {
-                **self._query.catalog.client_config_for(storage),
-                **(fs_kwargs or {}),
-            }
-
-            if path.startswith("file://"):
-                # pyarrow does not handle file:// uris, and needs a direct path instead.
-                from urllib.parse import urlparse
-
-                path = urlparse(path).path
-                if sys.platform == "win32":
-                    path = os.path.normpath(path.lstrip("/"))
-
-            fsspec_fs = client.create_fs(**fs_kwargs)
-
-        _partition_cols = list(partition_cols) if partition_cols else None
-        signal_schema_metadata = json.dumps(
-            self._effective_signals_schema.serialize(), ensure_ascii=False
-        ).encode("utf-8")
-
-        column_names, column_chunks = self.to_columnar_data_with_names(
-            chunk_size, include_sentinels=True
+        return to_parquet(
+            self,
+            path,
+            partition_cols=partition_cols,
+            chunk_size=chunk_size,
+            fs_kwargs=fs_kwargs,
+            mode=mode,
+            max_rows_per_file=max_rows_per_file,
+            max_row_group_bytes=max_row_group_bytes,
+            max_shard_bytes=max_shard_bytes,
+            **kwargs,
         )
-
-        parquet_schema = None
-        parquet_writer = None
-        first_chunk = True
-
-        for chunk in column_chunks:
-            # pyarrow infers the best parquet schema from the python types of
-            # the input data.
-            table = pa.Table.from_pydict(
-                dict(zip(column_names, chunk, strict=False)),
-                schema=parquet_schema,
-            )
-
-            # Preserve any existing metadata, and add the DataChain SignalSchema.
-            existing_metadata = table.schema.metadata or {}
-            merged_metadata = {
-                **existing_metadata,
-                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY: signal_schema_metadata,
-            }
-            table = table.replace_schema_metadata(merged_metadata)
-            parquet_schema = table.schema
-
-            if _partition_cols:
-                # Write to a partitioned parquet dataset.
-                pq.write_to_dataset(
-                    table,
-                    root_path=path,
-                    partition_cols=_partition_cols,
-                    filesystem=fsspec_fs,
-                    **kwargs,
-                )
-            else:
-                if first_chunk:
-                    # Write to a single parquet file.
-                    parquet_writer = pq.ParquetWriter(
-                        path, parquet_schema, filesystem=fsspec_fs, **kwargs
-                    )
-                    first_chunk = False
-
-                assert parquet_writer
-                parquet_writer.write_table(table)
-
-        if parquet_writer:
-            parquet_writer.close()
 
     def to_lance(
         self,
@@ -3432,45 +3361,27 @@ class DataChain:
         *,
         chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
         fs_kwargs: dict[str, Any] | None = None,
-        mode: Literal["create", "overwrite"] = "create",
+        mode: Literal["create", "overwrite"] = "overwrite",
         table: bool = True,
         storage_options: dict[str, Any] | None = None,
         **kwargs: Any,
-    ) -> None:
-        """Save chain to a Lance table or standalone `.lance` data file.
+    ) -> File | None:
+        """Write a versioned Lance table and return `None`.
 
-        `DataModel` signals are stored as Arrow `struct` columns so field paths
-        such as `p.x` work natively in Lance, LanceDB, and DuckDB.
-
-        Parameters:
-            path: Target path or storage URI (`s3://`, `gs://`, `az://`, or `hf://`
-                with `table=False`).
-            chunk_size: Rows per chunk to bound memory while reading the chain.
-            fs_kwargs: Storage configuration (fsspec key names) forwarded to
-                fsspec or translated for Lance.
-            mode: `"create"` (default, fails with `FileExistsError` if target
-                exists) or `"overwrite"` (commits a new table version or replaces
-                the standalone file).
-            table: If `True` (default), write a versioned Lance table directory;
-                if `False`, write a single standalone `.lance` v2 file via fsspec.
-            storage_options: Lance storage options for tables (Lance key names),
-                merged over translated `fs_kwargs`.
-            kwargs: Forwarded to `write_fragments` or `LanceFileWriter`.
+        The default `mode="overwrite"` commits a new table version. With
+        `table=False`, writes one standalone `.lance` file and returns a `File`
+        populated with storage metadata (`size`, `etag`, `version`,
+        `last_modified`).
         """
-        from datachain.lib.arrow import write_lance
+        from datachain.lib.arrow_write import to_lance
 
-        # a backslash ends a name on POSIX
-        target = File.at(os.fspath(path).rstrip("/" + os.sep), session=self.session)
-        _, column_chunks = self.to_columnar_data_with_names(
-            chunk_size, include_sentinels=True
-        )
-        write_lance(
-            target,
-            self._effective_signals_schema,
-            column_chunks,
+        return to_lance(
+            self,
+            path,
+            chunk_size=chunk_size,
+            fs_kwargs=fs_kwargs,
             mode=mode,
             table=table,
-            fs_kwargs=fs_kwargs,
             storage_options=storage_options,
             **kwargs,
         )
@@ -3480,35 +3391,31 @@ class DataChain:
         path: str | os.PathLike[str],
         delimiter: str = ",",
         fs_kwargs: dict[str, Any] | None = None,
-        **kwargs,
+        *,
+        chunk_size: int = DEFAULT_PARQUET_CHUNK_SIZE,
+        mode: Literal["overwrite", "create"] = "overwrite",
+        **kwargs: Any,
     ) -> File:
-        """Save chain to a csv (comma-separated values) file and return the stored
-        `File`.
+        """Export rows to a CSV file.
 
-        Parameters:
-            path: Path to save the file. This supports local paths as well as
-                remote paths, such as s3:// or hf:// with fsspec.
-            delimiter: Delimiter to use for the resulting file.
-            fs_kwargs: Optional kwargs forwarded to the underlying fsspec filesystem
-                when writing (e.g., s3://, gs://, hf://), fsspec-specific options
-                are supported.
+        Nested fields become dotted columns (such as `p.x` or `user.name`);
+        lists and dicts are written as JSON and bytes as base64.
 
-        Returns:
-            File: The stored file with refreshed metadata (version, etag, size).
+        Returns a `File` populated with storage metadata (`size`, `etag`,
+        `version`, `last_modified`). To round-trip nulls in a single-column CSV
+        with `read_csv()`, pass `parse_options={"ignore_empty_lines": False}`.
         """
-        import csv
+        from datachain.lib.csv_io import to_csv
 
-        target = File.at(path, session=self.session)
-
-        headers, _ = self._effective_signals_schema.get_headers_with_length()
-        column_names = [".".join(filter(None, header)) for header in headers]
-
-        with target.open("w", newline="", client_config=fs_kwargs) as f:
-            writer = csv.writer(f, delimiter=delimiter, **kwargs)
-            writer.writerow(column_names)
-            writer.writerows(self._leaf_values())
-
-        return target
+        return to_csv(
+            self,
+            path,
+            delimiter=delimiter,
+            fs_kwargs=fs_kwargs,
+            chunk_size=chunk_size,
+            mode=mode,
+            **kwargs,
+        )
 
     def to_json(
         self,
@@ -3529,9 +3436,11 @@ class DataChain:
                 writes in the JSON lines format.
 
         Returns:
-            File: The stored file with refreshed metadata (version, etag, size).
+            File: The stored file.
         """
-        target = File.at(path, session=self.session)
+        from datachain.client.publish import write_target
+
+        target = write_target(path, self.session)
         with target.open("wb", client_config=fs_kwargs) as f:
             self._write_json_stream(f, include_outer_list)
         return target
@@ -3569,7 +3478,7 @@ class DataChain:
                 are supported.
 
         Returns:
-            File: The stored file with refreshed metadata (version, etag, size).
+            File: The stored file.
         """
         return self.to_json(path, fs_kwargs, include_outer_list=False)
 

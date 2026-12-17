@@ -28,16 +28,74 @@ chain.to_json("output/results.json")
 chain.to_storage("s3://bucket/output/", signal="file")
 ```
 
-### Lance tables
+### Saving a named dataset
 
-`to_lance()` requires `pip install 'datachain[lance]'`. It writes a versioned Lance table directory by default (`table=True`), storing `DataModel` signals as Arrow `struct` columns so nested fields such as `p.x` work natively in Lance, LanceDB, and DuckDB:
+Use `save(name, to=...)` to write directly to open files while registering the output as a versioned dataset. A `.parquet`, `.pq`, `.csv`, or `.tsv` target writes a single file (saving to the same path again raises `FileExistsError`). A path without an extension (such as `runs` or `runs/2026.12`) writes a directory with one file per version (Parquet by default, or CSV/TSV with `format=`). A `.lance` target — or an extensionless path with `format="lance"` — creates a Lance table directory and commits a new table version on each save.
 
 ```python
-chain.to_lance("s3://bucket/results.lance", mode="overwrite")
+chain.save("results", to="output/results.parquet")  # single file
+chain.save("metrics", to="output/metrics.csv")  # single file
+chain.save("runs", to="s3://bucket/runs")  # dir: runs/1.0.0.parquet
+chain.save("embeddings", to="data/emb", format="lance")  # Lance table dir
+```
+
+Single-file paths must not end with `/`; directories and Lance tables accept an optional trailing `/`. See [Datasets in your files](datasets.md#datasets-in-your-files) for all target rules.
+
+### Parquet
+
+`to_parquet()` preserves DataChain's column types — including Pydantic models, lists of objects, nullable fields, and dicts — so `read_parquet()` restores them automatically.
+
+- A `.parquet` or `.pq` path writes one file and returns a `File` populated with storage metadata (`size`, `etag`, `version`, `last_modified`).
+- A path without an extension (such as `logs_2026_01` or `runs/2026.12`) writes a directory of Parquet shard files and always returns a `list[File]`, even if only one file was written. Other alphabetic extensions such as `.csv` raise `ValueError`.
+
+```python
+written = chain.to_parquet("output/results.parquet")
+print(written.size, written.etag)
+
+restored = dc.read_parquet("output/results.parquet")
+```
+
+Directory exports write shards named `part-00000-<id>.parquet`, `part-00001-<id>.parquet`, and so on. Limit shard sizes with `max_rows_per_file` (default 1,048,576), `max_shard_bytes` (estimated uncompressed Arrow bytes), or `max_row_group_bytes`.
+
+```python
+shards = chain.to_parquet("s3://bucket/shards", max_shard_bytes=256 * 1024**2)
+```
+
+To organize exported files into subfolders by column value (Hive-style folders such as `year=2025/month=01/part-0.parquet`), pass `partition_cols` with a directory path (without `max_shard_bytes`). When you register the directory with `register_dataset()`, the partition values become columns:
+
+```python
+parts = chain.to_parquet("s3://bucket/events", partition_cols=["year", "month"])
+```
+
+- **Directory overwrites:** Directory exports replace previous DataChain-written Parquet files in that folder while leaving unrelated files untouched. Pass `existing_data_behavior="overwrite_or_ignore"` with `partition_cols` to keep existing files instead.
+- **Single-file creation guard:** Single-file paths also accept `mode="create"` to raise `FileExistsError` if the file already exists.
+- **Writable binary buffers:** Passing an open writable binary buffer (such as `io.BytesIO()`) writes one Parquet file to it and returns `None`.
+
+### Column layout
+
+- `to_parquet()` stores a `DataModel` signal as one column per field, named by its path, such as `file.path` or `p.x`. Older DataChain versions read this layout too, except values stored as JSON text: a non-null `dict` signal or `DataModel` field, and a `list[Model]` whose model has a `dict` field. Those need a current version; older ones raise an error.
+- `to_lance()` stores `DataModel` signals as Arrow `struct` columns.
+- Both store `list[Model]` as `list<struct>` and `dict` as JSON text.
+
+### CSV formatting
+
+`to_csv()` flattens nested fields into dotted columns (such as `p.x` or `user.name`), encodes lists and dicts as JSON, and bytes as base64. It accepts a single-character ASCII delimiter. The default line ending is `\n`. Custom `lineterminator` values require a PyArrow version with the CSV `eol` option.
+
+- The default `csv.QUOTE_MINIMAL` quotes headers and every string cell. An empty string appears as `""` and `None` as an empty cell. Single-column nullable CSVs need `parse_options={"ignore_empty_lines": False}` in `read_csv()` so empty lines are read as `None` instead of skipped.
+- Booleans appear as lowercase `true` and `false`.
+- Datetimes use a space between the date and time, with six fractional digits and a `Z` suffix for UTC, for example `2023-01-01 00:00:00.000000Z`.
+- `quoting` also accepts `csv.QUOTE_ALL` and `csv.QUOTE_NONE`. Passing `csv.QUOTE_NONNUMERIC` or any of the options `quotechar`, `escapechar`, or `dialect` raises `ValueError`.
+
+### Lance tables
+
+`to_lance()` requires `pip install 'datachain[lance]'`. It writes a versioned Lance table directory by default (`table=True`). Table names such as `cats.lance` and `data/emb` accept an optional trailing slash. A standalone file (`table=False`) requires a path without a trailing slash. Both forms require a name below the filesystem or bucket root. Nested fields such as `p.x` work natively as Arrow struct columns.
+
+```python
+chain.to_lance("s3://bucket/results.lance")
 chain.to_lance("output/shard.lance", table=False)  # single standalone .lance file
 ```
 
-- `mode="create"` (default) raises `FileExistsError` if the target table or file already exists; `mode="overwrite"` commits a new table version (or replaces a standalone file).
+- `mode="overwrite"` (default) commits a new table version or replaces a standalone file. Use `mode="create"` to raise `FileExistsError` if the target table or file already exists.
 - `fs_kwargs` accepts fsspec option names; `storage_options` accepts Lance option names and overrides translated keys.
 
 ## Export Placement Strategies

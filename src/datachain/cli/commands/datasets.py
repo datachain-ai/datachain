@@ -3,7 +3,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from tabulate import tabulate
 
@@ -14,7 +14,7 @@ from datachain.data_storage import JobStatus
 from datachain.error import DatasetNotFoundError
 from datachain.lib.dataset_description import DatasetDescription
 from datachain.lib.dataset_info import DatasetInfo
-from datachain.lib.dc import describe
+from datachain.lib.dc import describe, register_dataset
 from datachain.lib.listing_info import ListingInfo
 from datachain.remote.studio import StudioClient, is_token_set
 from datachain.studio import list_datasets as list_datasets_studio
@@ -293,7 +293,8 @@ def print_dataset_description(
             labels[entry.name] = f"{label} ({kind})"
 
     print(f"Name: {_dataset_label(selected, default_namespace, default_project)}")
-    print(f"Rows: {selected.num_objects}")
+    rows = "unknown" if selected.num_objects is None else selected.num_objects
+    print(f"Rows: {rows}")
     print(f"Source: {info.source}")
     print("Created: " + _timestamp(selected.created_at))
     if info.description:
@@ -349,3 +350,47 @@ def describe_dataset_cmd(
             default_namespace=catalog.metastore.default_namespace_name,
             default_project=catalog.metastore.default_project_name,
         )
+
+
+def register_dataset_cmd(
+    catalog: "Catalog",
+    name: str,
+    uris: list[str],
+    *,
+    version: str | None = None,
+    format: str | None = None,
+    description: str | None = None,
+    attrs: list[str] | None = None,
+    update_version: str = "patch",
+    delimiter: str | None = None,
+    lance_version: int | str | None = None,
+    recursive: bool = True,
+    anon: bool = False,
+) -> None:
+    read_options: dict[str, Any] = {"recursive": recursive}
+    if anon:
+        read_options["anon"] = True
+    if delimiter is not None:
+        read_options["delimiter"] = delimiter
+    if lance_version is not None:
+        if isinstance(lance_version, int) and lance_version < 1:
+            from datachain.lib.utils import DataChainParamsError
+
+            raise DataChainParamsError("--lance-version must be a positive integer")
+        read_options["lance_version"] = lance_version
+    chain = register_dataset(
+        name,
+        uris,
+        version=version,
+        format=format,
+        description=description,
+        attrs=attrs,
+        update_version=update_version,
+        session=catalog.session,
+        **read_options,
+    )
+    ver = chain.version
+    assert chain.dataset is not None and ver is not None
+    ds_ver = chain.dataset.get_version(ver)
+    suffix = f" ({ds_ver.num_objects} rows)" if ds_ver.num_objects is not None else ""
+    print(f"Registered {chain.dataset.name}@{ver}{suffix}")

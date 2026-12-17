@@ -349,7 +349,7 @@ class Client(ABC):
         return self.fs.sign(self.get_uri(path), expiration=expires, **kwargs)
 
     async def _get_current_file(self, file: "File") -> "File":
-        full_path = file.get_fs_path()
+        full_path = self._path_with_version(file.get_fs_path(), file.version)
         fs = await self._get_fs()
         info = await fs._info(full_path, **self._file_info_kwargs(file.version))
         return self.info_to_file(info, file.path)
@@ -359,7 +359,7 @@ class Client(ABC):
 
     def get_file_info(self, path: str, version_id: str | None = None) -> "File":
         self.validate_file_path(path)
-        full_path = self.get_uri(path)
+        full_path = self._path_with_version(self.get_uri(path), version_id)
         info = sync(
             get_loop(),
             self.fs._info,
@@ -369,7 +369,7 @@ class Client(ABC):
         return self.info_to_file(info, path)
 
     async def get_size(self, file: "File") -> int:
-        full_path = file.get_fs_path()
+        full_path = self._path_with_version(file.get_fs_path(), file.version)
         fs = await self._get_fs()
         info = await fs._info(full_path, **self._version_kwargs(file.version))
         size = info.get("size")
@@ -387,7 +387,7 @@ class Client(ABC):
     ):
         fs = await self._get_fs()
         return await fs._get_file(
-            lpath,
+            self._path_with_version(lpath, version_id),
             rpath,
             callback=callback,
             **self._version_kwargs(version_id),
@@ -501,6 +501,10 @@ class Client(ABC):
             return False
         return getattr(self.fs, "version_aware", False)
 
+    @staticmethod
+    def _path_with_version(path: str, version_id: str | None) -> str:
+        return path
+
     def _deleted_row(self, path: str, version: str, last_modified: datetime) -> tuple:
         """A row for a deleted object: ``path`` was deleted at ``last_modified``."""
         from datachain.lib.file import FileRow
@@ -601,7 +605,7 @@ class Client(ABC):
     def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
         self.check_unchanged(file)
         return self.fs.open(
-            file.get_fs_path(),
+            self._path_with_version(file.get_fs_path(), file.version),
             **self._block_size_kwargs(block_size),
             **self._version_kwargs(file.version),
         )

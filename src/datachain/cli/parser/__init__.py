@@ -289,6 +289,66 @@ def get_parser() -> ArgumentParser:  # noqa: PLR0915
         "--json", action="store_true", dest="json_output", help="Print structured JSON"
     )
 
+    register_parser = datasets_subparser.add_parser(
+        "register",
+        parents=[parent_parser],
+        description=(
+            "Register existing files or a Lance table as a dataset without copying."
+        ),
+        help="Register existing files as a dataset without copying",
+        formatter_class=CustomHelpFormatter,
+    )
+    register_parser.add_argument("name", help="Dataset name, optionally name@version")
+    register_parser.add_argument(
+        "uris",
+        nargs="+",
+        metavar="URI",
+        help="File, directory, glob, or Lance table path/URI to register",
+    )
+    register_parser.add_argument(
+        "--version", help="Explicit dataset version (e.g. 1.0.0)"
+    )
+    register_parser.add_argument(
+        "--format",
+        choices=["parquet", "lance", "csv", "tsv"],
+        help="File format (inferred from extensions when omitted)",
+    )
+    register_parser.add_argument("--description", help="Dataset description")
+    register_parser.add_argument("--attrs", nargs="+", help="Dataset attributes")
+    register_parser.add_argument(
+        "--update-version",
+        default="patch",
+        choices=["major", "minor", "patch"],
+        help="Version bump when --version is not set (default: patch)",
+    )
+    register_parser.add_argument(
+        "--delimiter", help="Field delimiter for CSV/TSV files"
+    )
+    lance_pin = register_parser.add_mutually_exclusive_group()
+    lance_pin.add_argument(
+        "--lance-version",
+        type=int,
+        dest="lance_version",
+        help="Pin a specific Lance table version number",
+    )
+    lance_pin.add_argument(
+        "--lance-tag",
+        dest="lance_version",
+        help="Pin a specific Lance table tag",
+    )
+    register_parser.add_argument(
+        "--recursive",
+        default=True,
+        action=BooleanOptionalAction,
+        help="Search directories recursively (default: true)",
+    )
+    register_parser.add_argument(
+        "--anon",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Use anonymous access to storage",
+    )
+
     rm_dataset_parser = datasets_subparser.add_parser(
         "rm",
         parents=[parent_parser],

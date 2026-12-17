@@ -1,23 +1,32 @@
 import asyncio
 import copy
-import errno
 import hashlib
 import io
 import itertools
-import os
-import posixpath
+import re
 import shutil
-import struct
 import sys
+import tempfile
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import types
+import weakref
+import zipfile
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
-from datetime import UTC, datetime
-from functools import partial
-from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
-from urllib.parse import urlsplit
+from contextlib import closing, contextmanager, suppress
+from datetime import datetime
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    TypeAlias,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+)
+from urllib.parse import unquote
 
 import numpy as np
 import pyarrow as pa
@@ -27,56 +36,102 @@ from pyarrow._csv import ParseOptions
 from pyarrow.dataset import (
     CsvFileFormat,
     Dataset,
+    FileSystemDataset,
+    HivePartitioning,
     ParquetFileFormat,
+    ParquetFileFragment,
     dataset,
     get_partition_keys,
 )
 from pyarrow.fs import FileInfo, FileType, FSSpecHandler, PyFileSystem
+from pydantic import BaseModel
 
 from datachain import json
-from datachain.cache import Cache, get_temp_cache
 from datachain.data_storage.codec import to_json_text
+from datachain.data_storage.schema import DataTable
+from datachain.data_storage.writer import ID_BITS, MAX_ID
+from datachain.dataset import DATASET_PREVIEW_ROWS
+from datachain.error import DataChainError
 from datachain.fs.reference import ReferenceFileSystem
+from datachain.lib import external_storage as _ext_storage
 from datachain.lib import parquet_ranges
-from datachain.lib.arrow_filter import to_arrow_filter
+from datachain.lib.arrow_filter import (
+    filter_fields,
+    filter_type_compatible,
+    to_arrow_filter,
+)
+from datachain.lib.arrow_format import (
+    DATASET_FORMATS,
+    DEFAULT_BATCH_SIZE,
+    add_leaves,
+    align_arrow,
+    check_format_version,
+    col_name_map,
+    decode_struct_schema,
+    flatten_structs,
+    format_version,
+    get_datachain_schema,
+    has_struct,
+    is_written_by_datachain,
+    leaf_batch,
+    missing_file_columns,
+    optional_unless_null_free,
+    parquet_schema,
+)
 from datachain.lib.convert.flatten import classify_field, flatten, iter_field_columns
-from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.unflatten import ABSENT, unflatten_to_json_pos
+from datachain.lib.csv_io import CsvDataset, csv_dataset_kwargs
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
     TYPE_TAG_FIELD,
+    DataModel,
     arm_for_tag,
     arm_selector,
     dict_to_data_model,
+    is_mapping_annotation,
+    is_sequence_annotation,
+    is_tuple_annotation,
     union_layout,
     unwrap_optional,
 )
-from datachain.lib.file import ArrowRow, File
+from datachain.lib.dc.utils import DatasetPrepareError, Sys, SysRand
+from datachain.lib.external import decode_storage_file
+from datachain.lib.file import ArrowRow, File, FileChangedError
+from datachain.lib.lance_io import (
+    LanceDataset,
+    LanceTableDataset,
+    open_lance_dataset,
+)
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema, SignalSchemaError
-from datachain.lib.udf import Generator
-from datachain.lib.utils import normalize_col_names, unique_name
+from datachain.lib.udf import Generator, OutputRows
+from datachain.lib.udf_signature import UdfSignature
+from datachain.lib.utils import DataChainParamsError, normalize_col_names, unique_name
 from datachain.progress import tqdm
-from datachain.sql.types import Array, Binary, Boolean, DateTime, Float, Int64, String
+from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.utils import safe_closing
 
-SCHEMA_READ_THREADS = 32
-
 if TYPE_CHECKING:
+    import pyarrow.parquet as pq
     from datasets.features.features import Features
     from fsspec import Callback
-    from pydantic import BaseModel
 
     from datachain.client import Client
+    from datachain.dataset import DatasetVersion
+    from datachain.lib.arrow_format import Leaf, ParentTag
     from datachain.lib.data_model import DataType, UnionLayout
     from datachain.lib.dc import DataChain
-
-    # A parent's tag column, its layout, and the arm holding the path read.
-    ParentTag = tuple[str, UnionLayout, Any]
+    from datachain.query.session import Session
 
 
-DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY = b"DataChain SignalSchema"
+SCHEMA_READ_THREADS = 32
+_MAX_ROWS_PER_FILE = 1 << ID_BITS
 
+
+_SYS_RAND = "sys.rand"
+
+
+_HIVE_INT = re.compile(rb"0|-?[1-9][0-9]*")
 _MIXED_FILES = (
     "With columns or output, files written by DataChain can't be read with other files"
 )
@@ -98,10 +153,6 @@ def is_parquet(format) -> bool:
     return format == "parquet" or isinstance(format, ParquetFileFormat)
 
 
-def is_lance(format) -> bool:
-    return format == "lance"
-
-
 # CSV options that decide where a file's rows and columns start.
 _CSV_READ_OPTIONS = (
     "column_names",
@@ -119,14 +170,44 @@ _CSV_PARSE_OPTIONS = (
 )
 
 
-# Rows buffered for one Lance data file, at most; Lance reads a stream on its own
-# thread, where the warehouse connection can't be used.
-LANCE_WRITE_BUFFER_BYTES = 256 * 2**20
 # A partial read prefetches files up to this size and reads larger ones in parts.
 PARTIAL_READ_PREFETCH_MAX_SIZE = 8 * 1024 * 1024
 # Row groups smaller than this on average are scanned in one pass rather than
 # reading filter columns and rest columns separately per group.
 SMALL_ROW_GROUP_BYTES = 16 * 2**20
+
+
+_SPOOL_CHUNK_SIZE = 1024 * 1024
+
+
+class _ManagedStream:
+    """Keeps a context-managed stream open until closed by PyArrow."""
+
+    def __init__(self, cm: Any):
+        self._stream = cm.__enter__()
+        self._finalizer = weakref.finalize(self, cm.__exit__, None, None, None)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    @property
+    def closed(self) -> bool:
+        return not self._finalizer.alive or getattr(self._stream, "closed", False)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
+def _spool_to_tempfile(stream: Any, chunk_size: int = _SPOOL_CHUNK_SIZE) -> Any:
+    tmp = tempfile.TemporaryFile()  # noqa: SIM115
+    try:
+        with closing(stream):
+            shutil.copyfileobj(stream, tmp, length=chunk_size)
+        tmp.seek(0)
+        return _ManagedStream(tmp)
+    except BaseException:
+        tmp.close()
+        raise
 
 
 class _PartialReadHandler(FSSpecHandler):
@@ -159,1031 +240,116 @@ class _PartialReadHandler(FSSpecHandler):
         # versioned bucket may have deleted since.
         return [FileInfo(path, FileType.File) for path in paths]
 
+    def open_input_stream(self, path):
+        return self.open_input_file(path)
+
     def open_input_file(self, path):
         if self.parts is not None:
             f: Any = parquet_ranges.ParquetBufferedFile(
                 self.client, self.file, *self.parts
             )
         else:
-            f = self.client.open_object(
-                self.file,
-                use_cache=False,
-                cb=self.file._download_cb,
-                block_size=self.block_size,
-            )
-        return pa.PythonFile(f, mode="r")
+            if self.file.location:
+                f = _ManagedStream(self.file.open("rb", block_size=self.block_size))
+                raw = f._stream
+            else:
+                raw = self.client.open_object(
+                    self.file,
+                    use_cache=False,
+                    cb=self.file._download_cb,
+                    block_size=self.block_size,
+                )
+                f = raw
+            if self.block_size == 0:
+                if isinstance(raw, zipfile.ZipExtFile):
+                    f = _spool_to_tempfile(f)
+                else:
+                    try:
+                        if hasattr(f, "seekable") and not f.seekable():
+                            raise ValueError("stream is not seekable")
+                        f.seek(0, io.SEEK_END)
+                        f.seek(0)
+                    except ValueError:
+                        f = _spool_to_tempfile(f)
+                    except BaseException:
+                        f.close()
+                        raise
+        try:
+            return pa.PythonFile(f, mode="r")
+        except BaseException:
+            f.close()
+            raise
 
 
 def pyarrow_fs(
     file: File,
     format,
     parts: tuple[int, list[tuple[int, bytes]]] | None = None,
+    bounded: bool = False,
 ):
     file._raise_if_deleted()
     client = file._catalog.get_client(file.source)  # type: ignore[union-attr]
-    if isinstance(client.fs, LocalFileSystem):
+    if isinstance(client.fs, LocalFileSystem) and not file.location:
         client.check_unchanged(file)
         return client.fs
-    block_size = 0 if is_parquet(format) else None
+    block_size = 0 if bounded or is_parquet(format) else None
     return PyFileSystem(
         _PartialReadHandler(client, file, block_size=block_size, parts=parts)
     )
 
 
-_LANCE_TABLE_DIRS = frozenset(
-    ("data", "_versions", "_transactions", "_deletions", "_indices", "_refs")
-)
+def _frag_cols(raw_schema: pa.Schema, columns: Sequence[str]) -> Any:
+    raw = set(raw_schema.names)
+    if set(columns) <= raw:
+        return list(columns)
+    return {c: pc.field(c) if c in raw else pc.field(*c.split(".")) for c in columns}
 
 
-def _is_lance_table_file(file: File, client: "Client") -> bool:
-    fs_path = file.get_fs_path().replace("\\", "/").rstrip("/")
-    parts, stop = fs_path.split("/"), (2 if "://" in fs_path else 0)
-    for i in range(len(parts) - 2, stop, -1):
-        if parts[i] in _LANCE_TABLE_DIRS:
-            p = f"{'/'.join(parts[:i])}/"
-            if client.fs.isdir(f"{p}_versions") and (
-                parts[i] == "data" or client.fs.isdir(f"{p}data")
-            ):
-                return True
-    return False
-
-
-def _has_lance_versions(target: File, client: "Client") -> bool:
-    path = f"{target.get_fs_path().rstrip('/')}/_versions"
-    client.fs.invalidate_cache(path)
-    with suppress(Exception):
-        return bool(client.fs.isdir(path))
-    return False
-
-
-def _lance_table_version(
-    path: str, storage_options: dict[str, str] | None
-) -> int | None:
-    """The table's latest version, or None if there is no table."""
-    try:
-        return _require_lance().dataset(path, storage_options=storage_options).version
-    except ValueError as exc:
-        if "was not found" in str(exc):
-            return None
-        raise
-
-
-def _holds_non_lance(client: "Client", path: str) -> bool:
-    """A file, or a directory with entries other than a Lance table's own."""
-    return client.fs.isfile(path) or any(
-        posixpath.basename(p.rstrip("/")) not in _LANCE_TABLE_DIRS
-        for p in client.fs.ls(path, detail=False)
-    )
-
-
-def _binary(t: pa.DataType) -> bool:
-    return (
-        pa.types.is_binary(t)
-        or pa.types.is_large_binary(t)
-        or pa.types.is_binary_view(t)
-    )
-
-
-def _is_lance_blob(f: pa.Field) -> bool:
-    return (f.metadata or {}).get(b"lance-encoding:blob") == b"true" or getattr(
-        f.type, "extension_name", ""
-    ).startswith("lance.blob")
-
-
-def _holds_lance_blob(fields: Iterable[pa.Field]) -> bool:
-    return any(
-        _is_lance_blob(f)
-        or _holds_lance_blob(f.type.field(i) for i in range(f.type.num_fields))
-        for f in fields
-    )
-
-
-def _require_lance():
-    try:
-        import lance
-        import lance.commit  # noqa: F401
-        import lance.file  # noqa: F401
-    except ImportError as exc:
-        raise ImportError(
-            f"Missing dependency for Lance files: {exc}\n"
-            "To install run:\n\n  pip install 'datachain[lance]'\n"
-        ) from exc
-    return lance
-
-
-def _lance_file_reader():
-    return _require_lance().file.LanceFileReader
-
-
-_LANCE_SECRETS = (
-    "access_key_id",
-    "secret_access_key",
-    "session_token",
-    "service_account",
-    "service_account_key",
-    "account_key",
-    "sas_key",
-    "sas_token",
-    "client_secret",
-    "bearer_token",
-    "service_account_path",
-    "application_credentials",
-    "web_identity_token_file",
-    "profile",
-)
-_LANCE_PREFIX = {"s3": "aws_", "gs": "google_", "az": "azure_storage_"}
-_LANCE_ALIASES = {
-    "s3": {
-        "username": "aws_access_key_id",  # s3fs aliases, below its own names
-        "password": "aws_secret_access_key",
-        "key": "aws_access_key_id",
-        "secret": "aws_secret_access_key",
-        "token": "aws_session_token",
-        "endpoint_url": "aws_endpoint",
-        "region": "aws_region",
-        "region_name": "aws_region",
-    },
-    "gs": {"endpoint_url": "google_base_url"},
-    "az": {
-        "account_name": "azure_storage_account_name",
-        "account_key": "azure_storage_account_key",
-        "sas_token": "azure_storage_sas_key",
-        "account_url": "azure_storage_endpoint",
-        "endpoint_url": "azure_storage_endpoint",
-        "client_id": "azure_storage_client_id",
-        "client_secret": "azure_storage_client_secret",
-        "tenant_id": "azure_storage_tenant_id",
-    },
-}
-# gcsfs token values that name a login method rather than a key file
-_GCSFS_TOKEN_MODES = frozenset(("anon", "google_default", "cloud", "cache", "browser"))
-_AZURE_CONFLICTING_FIELDS = frozenset(
-    {
-        "account_name",
-        "account_key",
-        "account_url",
-        "endpoint_url",
-        "sas_token",
-        "client_id",
-        "client_secret",
-        "tenant_id",
-        "credential",
-    }
-)
-_LANCE_S3_CRED_ALIASES = {
-    "access_key_id": "aws_access_key_id",
-    "aws_access_key_id": "aws_access_key_id",
-    "secret_access_key": "aws_secret_access_key",
-    "aws_secret_access_key": "aws_secret_access_key",
-    "session_token": "aws_session_token",
-    "token": "aws_session_token",
-    "aws_token": "aws_session_token",
-    "aws_session_token": "aws_session_token",
-}
-
-
-def _parse_azure_connection_string(conn: str) -> dict[str, str]:
-    parts: dict[str, str] = {}
-    for segment in conn.strip().rstrip(";").split(";"):
-        if "=" not in segment:
-            continue
-        key, val = segment.split("=", 1)
-        if key := key.strip().lower():
-            parts[key] = val.strip()
-    return parts
-
-
-def _apply_azure_connection_string(
-    src: dict[str, Any], explicit_config: dict[str, Any] | None
-) -> None:
-    if not (conn := src.get("connection_string")):
-        return
-    from datachain.client.fsspec import _parse_bool_option
-
-    parts = _parse_azure_connection_string(conn)
-    for field in list(src):
-        if field in _AZURE_CONFLICTING_FIELDS or field.startswith("azure_storage_"):
-            src.pop(field, None)
-
-    blob_ep = parts.get("blobendpoint")
-    ep_query = ""
-    if blob_ep:
-        ep_base, _, ep_query = blob_ep.partition("?")
-        src["account_url"] = ep_base
-
-    use_dev = (
-        _parse_bool_option(
-            parts.get("usedevelopmentstorage"), name="UseDevelopmentStorage"
-        )
-        is True
-    )
-    if use_dev:
-        src["azure_storage_use_emulator"] = "true"
-    if account := parts.get("accountname"):
-        src["account_name"] = account
-    if key := parts.get("accountkey"):
-        src["account_key"] = key
-    if sas := parts.get("sharedaccesssignature") or ep_query:
-        src["sas_token"] = sas
-    if not blob_ep and (suffix := parts.get("endpointsuffix")) and account:
-        protocol = parts.get("defaultendpointsprotocol") or "https"
-        src["account_url"] = f"{protocol}://{account}.blob.{suffix}"
-
-    has_auth = bool(
-        parts.get("accountkey")
-        or parts.get("sharedaccesssignature")
-        or ep_query
-        or use_dev
-    )
-    if has_auth and "anon" not in (explicit_config or {}):
-        src.pop("anon", None)
-
-
-def _resolve_lance_source_config(
-    scheme: str, config: dict[str, Any] | None
-) -> tuple[dict[str, Any], dict[str, str]]:
-    src, opts = dict(config or {}), {}
-    if scheme == "s3":
-        from datachain.client.s3 import ClientS3
-
-        src = ClientS3._apply_config(src)
-        src |= (src.get("config_kwargs") or {}) | (src.get("client_kwargs") or {})
-    elif scheme == "gs":
-        from datachain.client.gcs import GCSClient
-
-        src = GCSClient._apply_config(src)
-        if isinstance(tok := src.get("token"), dict):
-            opts["google_service_account_key"] = json.dumps(tok)
-        elif isinstance(tok, str) and tok not in _GCSFS_TOKEN_MODES:
-            opts["google_service_account"] = tok
-    elif scheme == "az":
-        from datachain.client.azure import AzureClient
-
-        src = AzureClient._apply_config(src)
-        _apply_azure_connection_string(src, config)
-    return src, opts
-
-
-def _merge_lance_overrides(
-    scheme: str,
-    prefix: str,
-    opts: dict[str, str],
-    storage_options: dict[str, Any],
-) -> dict[str, str]:
-    if any(
-        k.lower().endswith(_LANCE_SECRETS) and v not in (None, "")
-        for k, v in storage_options.items()
-    ):
-        # requests signed with credentials of their own, even on a public bucket
-        opts.pop(f"{prefix.removesuffix('storage_')}skip_signature", None)
-    if scheme == "s3":
-        supplied_canon = {
-            canon
-            for k, v in storage_options.items()
-            if v not in (None, "")
-            and (canon := _LANCE_S3_CRED_ALIASES.get(k.lower())) is not None
-        }
-        if {"aws_access_key_id", "aws_secret_access_key"} <= supplied_canon:
-            opts = {
-                k: v for k, v in opts.items() if k.lower() not in _LANCE_S3_CRED_ALIASES
-            }
-        elif supplied_canon:
-            opts = {
-                k: v
-                for k, v in opts.items()
-                if _LANCE_S3_CRED_ALIASES.get(k.lower()) not in supplied_canon
-            }
-    given = {k.lower() for k, v in storage_options.items() if v is not None}
-    opts = {k: v for k, v in opts.items() if k.lower() not in given}
-    opts |= {k: str(v) for k, v in storage_options.items() if v is not None}
-    return opts
-
-
-def _lance_storage_options(
-    uri: str,
-    config: dict[str, Any] | None,
-    storage_options: dict[str, Any] | None = None,
-) -> dict[str, str] | None:
-    from datachain.client.fsspec import _parse_bool_option
-
-    scheme = urlsplit(uri).scheme.lower()
-    scheme = "gs" if scheme == "gcs" else scheme
-    if scheme in ("http", "https", "hf"):
-        raise ValueError(
-            f"Lance tables are not supported for '{scheme}://' URIs; "
-            "use table=False to write a single .lance file"
-        )
-    if scheme not in _LANCE_ALIASES:
-        return (
-            {k: str(v) for k, v in storage_options.items() if v is not None}
-            if storage_options
-            else None
-        )
-    src, opts = _resolve_lance_source_config(scheme, config)
-    prefix, aliases = _LANCE_PREFIX[scheme], _LANCE_ALIASES[scheme]
-    opts |= {
-        k: str(v) for k, v in src.items() if k.startswith(prefix) and v is not None
-    }
-    opts |= {d: str(src[k]) for k, d in aliases.items() if src.get(k) is not None}
-    if sas := opts.get("azure_storage_sas_key"):
-        opts["azure_storage_sas_key"] = sas.lstrip("?")
-    if (
-        _parse_bool_option(src.get("anon"), name="anon") is True
-        or src.get("token") == "anon"
-    ):
-        opts[f"{prefix.removesuffix('storage_')}skip_signature"] = "true"
-    if storage_options:
-        opts = _merge_lance_overrides(scheme, prefix, opts, storage_options)
-    lower = {k.lower(): v for k, v in opts.items()}
-    ep = (
-        lower.get("aws_endpoint")
-        or lower.get("google_base_url")
-        or lower.get("azure_storage_endpoint")
-        or ""
-    )
-    if ep.startswith("http://") and "allow_http" not in lower:
-        opts["allow_http"] = "true"
-    return opts or None
-
-
-def _lance_commit_time(ds: Any) -> str:
-    """The checked-out version's commit time in UTC (Lance gives local time)."""
-    return ds.get_version()["timestamp"].astimezone(UTC).isoformat()
-
-
-def _open_lance_dataset(file: File, table: dict[str, Any]) -> Any:
-    if (catalog := file._catalog) is None:
-        raise ValueError("Cannot open Lance table without a catalog")
-    lance, src = _require_lance(), table.get("source") or file.source
-    cfg = catalog.client_config_for(src)
-    so = table.get("storage_options") or catalog.lance_storage_options.get(
-        (src, table["path"])
-    )
-    opts = _lance_storage_options(src, cfg, so)
-    fs_path = File(source=src, path=table["path"]).get_fs_path()
-    ver = table.get("version")
-    try:
-        ds = lance.dataset(fs_path, version=ver, storage_options=opts)
-    except ValueError as exc:
-        if isinstance(ver, str) and f"tag {ver} does not exist" in str(exc):
-            raise ValueError(
-                f"Lance tag {ver!r} not found; pass an int for a version number"
-            ) from exc
-        raise
-    ts = _lance_commit_time(ds)
-    if (expected_ts := table.get("timestamp")) is not None and ts != expected_ts:
-        raise FileNotFoundError(
-            f"Lance table '{fs_path}' version {ds.version} changed on the source"
-        )
-    if ds.base_paths():
-        raise ValueError(f"Lance shallow-cloned table '{fs_path}' is not supported")
-    for col in ds.schema.names:
-        if not col or "`" in col:
-            raise ValueError(f"Lance table column {col!r} is not supported")
-    return ds
-
-
-_LANCE_TAIL_BYTES = 64 * 1024
-
-
-def _lance_metadata_copy(file: File, client: "Client", tmp: list[Cache]) -> str | None:
-    """A sparse copy holding only what a Lance v2 reader needs for the schema: the
-    schema buffer and everything from the column metadata to the end."""
-    if os.name == "nt":
-        return None
-    try:
-        with client.open_object(
-            file, use_cache=False, cb=file._download_cb, block_size=0
-        ) as f:
-            size = f.seek(0, io.SEEK_END)
-            lo, tail = size, b""
-
-            def extend(start: int) -> None:
-                nonlocal lo, tail
-                if start < lo:
-                    f.seek(start)
-                    head = f.read(lo - start)  # a sized read stays a range read on HF
-                    if len(head) != lo - start:
-                        raise ValueError("short read")
-                    lo, tail = start, head + tail
-
-            extend(max(0, size - _LANCE_TAIL_BYTES))
-            if size < 40 or tail[-4:] != b"LANC":
-                return None
-            # Footer: column metadata start, _, global buffer table, buffer count.
-            meta, _, table, n = struct.unpack_from("<QQQI", tail, len(tail) - 40)
-            if not (n and meta < size and table <= size - 16):
-                return None
-            extend(table)  # wide files hold more metadata than the tail
-            pos, length = struct.unpack_from("<QQ", tail, table - lo)
-            if pos + length > size:
-                return None
-            extend(min(meta, pos))
-    except (ValueError, struct.error):  # no range reads or not a Lance v2 file
-        return None
-    tmp.append(get_temp_cache(client.cache.tmp_dir, prefix="lance-"))
-    path = os.path.join(tmp[-1].cache_dir, "metadata.lance")
-    with open(path, "wb") as out:
-        out.truncate(size)
-        out.seek(lo)
-        out.write(tail)
-    return path
-
-
-def _local_lance_path(file: File, tmp: list[Cache], metadata_only: bool) -> str:
-    assert file._catalog is not None
-    client = file._catalog.get_client(file.source)
-    if _is_lance_table_file(file, client):
-        raise ValueError(
-            f"'{file.path}' is inside a Lance table directory; "
-            "pass the table path to read_lance (one path per table)"
-        )
-    if path := file.get_local_path():
-        return path
-    if isinstance(client.fs, LocalFileSystem):
-        client.check_unchanged(file)
-        return file.get_fs_path()
-    if metadata_only and (path := _lance_metadata_copy(file, client, tmp)):
-        return path
-    if not file._caching_enabled:
-        tmp.append(get_temp_cache(client.cache.tmp_dir, prefix="lance-"))
-        client.cache = tmp[-1]
-        client.download(file, callback=file._download_cb)
-        return tmp[-1].get_path(file)  # type: ignore[return-value]
-    file.ensure_cached()
-    return file.get_local_path()  # type: ignore[return-value]
-
-
-_LANCE_JSON_META = {b"datachain:json": b"true"}
-
-
-def _flatten_structs(t: pa.Table) -> pa.Table:
-    while any(pa.types.is_struct(f.type) for f in t.schema):
-        t = t.flatten()
-    return t
-
-
-def _nest_lance(
-    fields: Iterable[pa.Field], arrays: Sequence[pa.Array] = ()
-) -> tuple[list[pa.Field], list[pa.Array]]:
-    groups: dict[str, list[tuple[list[str], pa.Field, pa.Array | None]]] = {}
-    for f, a in itertools.zip_longest(fields, arrays):
-        head, *tail = f.name.split(".")
-        groups.setdefault(head, []).append((tail, f, a))
-    out_fields: list[pa.Field] = []
-    out_arrays: list[pa.Array] = []
-    for name, items in groups.items():
-        if not items[0][0]:
-            _, f, a = items[0]
-            out_fields.append(
-                pa.field(name, pa.string(), metadata=_LANCE_JSON_META)
-                if isinstance(f.type, pa.JsonType)
-                else f.with_name(name)
-            )
-            if a is not None:
-                out_arrays.append(getattr(a, "storage", a))
-        else:
-            c_fields, c_arrays = _nest_lance(
-                [f.with_name(".".join(t)) for t, f, _ in items],
-                [a for _, _, a in items if a is not None],
-            )
-            out_fields.append(pa.field(name, pa.struct(c_fields)))
-            if c_arrays:
-                out_arrays.append(pa.StructArray.from_arrays(c_arrays, fields=c_fields))
-    return out_fields, out_arrays
-
-
-def _storage_field(f: pa.Field) -> pa.Field:
-    """The field with Lance extension types as their storage, and blobs as the
-    bytes a table scan reads."""
-    if (ext := getattr(f.type, "extension_name", "")).startswith("lance."):
-        blob = ext.startswith("lance.blob")
-        return f.with_type(pa.large_binary() if blob else f.type.storage_type)
-    t = f.type
-    if pa.types.is_struct(t):
-        children = [_storage_field(t.field(i)) for i in range(t.num_fields)]
-        return f.with_type(pa.struct(children))
-    if pa.types.is_fixed_size_list(t):
-        return f.with_type(pa.list_(_storage_field(t.value_field), t.list_size))
-    if pa.types.is_list(t) or pa.types.is_large_list(t):
-        make = pa.large_list if pa.types.is_large_list(t) else pa.list_
-        return f.with_type(make(_storage_field(t.value_field)))
-    if pa.types.is_map(t):
-        key, item = _storage_field(t.key_field), _storage_field(t.item_field)
-        return f.with_type(pa.map_(key, item, t.keys_sorted))
-    return f
-
-
-def _flat_fields(
-    fields: Iterable[pa.Field], prefix: str = "", nullable: bool = False
-) -> Iterator[pa.Field]:
-    """The leaf fields of nested structs, as Table.flatten makes them."""
-    for f in fields:
-        if pa.types.is_struct(f.type):
-            yield from _flat_fields(
-                f.type, f"{prefix}{f.name}.", nullable or f.nullable
-            )
-        else:
-            yield f.with_name(prefix + f.name).with_nullable(nullable or f.nullable)
-
-
-def _serialized_custom_types(schema: pa.Schema | None) -> dict[str, Any]:
-    if not _written_by_datachain(schema):
-        return {}
-    raw = json.loads(schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY])
-    custom_types = raw.get("_custom_types")
-    return custom_types if isinstance(custom_types, dict) else {}
-
-
-def _writer_lacked_field(custom_types: dict[str, Any], owner: type, field: str) -> bool:
-    entry = custom_types.get(ModelStore.get_name(owner))
-    if not isinstance(entry, dict):
-        return True
-    raw_fields = entry.get("fields")
-    fields = raw_fields if isinstance(raw_fields, dict) else entry
-    return field not in fields
-
-
-def _decode_lance_schema(schema: pa.Schema, dc_read: bool = False) -> pa.Schema:
-    schema = pa.schema(map(_storage_field, schema), metadata=schema.metadata)
-    flat = pa.schema(
-        [
-            f.with_type(pa.json_())
-            if (f.metadata or {}).get(b"datachain:json") == b"true"
-            else f
-            for f in _flat_fields(schema)
-        ],
-        metadata=schema.metadata,
-    )
-    if (signal_schema := _get_datachain_schema(schema)) is not None:
-        # a table changed since DataChain wrote it keeps the old metadata
-        written = export_schema(signal_schema)
-        present = {f.name for f in flat}
-        custom_types = _serialized_custom_types(schema)
-        added = {
-            ".".join(info.path)
-            for info in signal_schema.added_file_columns()
-            if _writer_lacked_field(custom_types, info.owner, info.field)
-            and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
-        }
-        expected = [
-            (f.name, f.type)
-            for f in written
-            if f.name in present or f.name not in added
-        ]
-        if not dc_read and (
-            len(flat) != len(expected)
-            or {f.name: f.type for f in flat} != dict(expected)
-        ):
-            meta = {
-                k: v
-                for k, v in (schema.metadata or {}).items()
-                if k != DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY
-            }
-            return schema.with_metadata(meta or None)
-    elif not dc_read:
-        return schema
-    return flat
-
-
-def _write_lance_file(
-    client: Any, dst: str, mode: str, s: pa.Schema, batches: Any, meta: str, **kw: Any
-) -> None:
-    local = isinstance(client.fs, LocalFileSystem)
-    staging = os.path.dirname(os.path.abspath(dst)) if local else client.cache.tmp_dir
-    os.makedirs(staging, exist_ok=True)
-    with TemporaryDirectory(dir=staging) as tmp_dir:
-        staged = os.path.join(tmp_dir, "data.lance")
-        with _require_lance().file.LanceFileWriter(staged, s, **kw) as w:
-            for b in batches:
-                w.write_batch(b)
-            w.add_schema_metadata(
-                DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY.decode("utf-8"), meta
-            )
-        if not local:
-            client.fs.put_file(staged, dst, mode=mode)
-        elif mode != "create":
-            os.replace(staged, dst)
-        else:
-            try:
-                os.link(staged, dst)
-            except OSError as exc:
-                if exc.errno not in (
-                    errno.EPERM,
-                    errno.ENOTSUP,
-                    errno.EOPNOTSUPP,
-                    errno.EXDEV,
-                ):
-                    raise
-                _copy_new(staged, dst)
-
-
-def _copy_new(src_path: str, dst: str) -> None:
-    """Copy to a new file, removing it if the copy fails: only while it is still
-    this copy's file, not one a concurrent overwrite put there."""
-    with open(src_path, "rb") as src:
-        out = open(dst, "xb")  # noqa: SIM115
-        stat = os.fstat(out.fileno())
-        try:
-            with out:
-                shutil.copyfileobj(src, out)
-        except BaseException:
-            with suppress(OSError):
-                if os.path.samestat(stat, os.stat(dst)):
-                    os.remove(dst)
-            raise
-
-
-def write_lance(
-    target: File,
-    signal_schema: SignalSchema,
-    column_chunks: Iterable[Sequence[list[Any]]],
-    *,
-    mode: Literal["create", "overwrite"] = "create",
-    table: bool = True,
-    fs_kwargs: dict[str, Any] | None = None,
-    storage_options: dict[str, Any] | None = None,
-    **kwargs: Any,
-) -> None:
-    with safe_closing(column_chunks):
-        if mode not in ("create", "overwrite"):
-            raise ValueError(f"Unsupported mode {mode!r}")
-        if storage_options and not table:
-            raise TypeError("storage_options apply to Lance tables only")
-        lance, s = _require_lance(), export_schema(signal_schema)
-        catalog, dst_path = target._catalog, target.get_fs_path()
-        assert catalog is not None
-        cfg = catalog.client_config_for(target.source) | (fs_kwargs or {})
-        client = catalog.get_client(target.source, client_config=cfg)
-        opts = (
-            _lance_storage_options(target.source, cfg, storage_options)
-            if table
-            else None
-        )
-        version = _lance_table_version(dst_path, opts) if storage_options else None
-        has_table = (
-            version is not None
-            if storage_options
-            else _has_lance_versions(target, client)
-        )
-        client.fs.invalidate_cache(dst_path)
-        if has_table and (not table or mode == "create"):
-            raise FileExistsError(f"Lance table already exists: {dst_path}")
-        has_file = False
-        if not has_table:
-            with suppress(Exception):
-                has_file = bool(
-                    _holds_non_lance(client, dst_path)
-                    if table
-                    else mode == "create" and client.fs.exists(dst_path)
-                )
-        if has_file:
-            raise FileExistsError(
-                f"Not a Lance table, already exists: {dst_path}"
-                if table
-                else f"File already exists: {dst_path}"
-            )
-        meta = json.dumps(signal_schema.serialize(), ensure_ascii=False)
-        raw_schema = pa.schema(
-            _nest_lance(s)[0],
-            metadata={DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY: meta.encode("utf-8")},
-        )
-
-        def _batch(chunk: Sequence[list[Any]]) -> pa.RecordBatch:
-            cols = [_to_arrow(v, f.type) for v, f in zip(chunk, s, strict=True)]
-            return pa.RecordBatch.from_arrays(
-                _nest_lance(s, cols)[1], schema=raw_schema
-            )
-
-        if not table:
-            _write_lance_file(
-                client,
-                dst_path,
-                mode,
-                raw_schema,
-                map(_batch, column_chunks),
-                meta,
-                **kwargs,
-            )
-            return
-
-        if has_table and version is None:
-            version = lance.dataset(dst_path, storage_options=opts).version
-        read_ver = version or 0
-        created_dir = isinstance(client.fs, LocalFileSystem) and not os.path.exists(
-            dst_path
-        )
-        limit = kwargs.get("max_rows_per_file") or 1024 * 1024
-        fragments: list[Any] = []
-        buf: list[pa.RecordBatch] = []
-        rows = size = 0
-        write_frags = partial(
-            lance.fragment.write_fragments,
-            dataset_uri=dst_path,
-            schema=raw_schema,
-            mode=mode,
-            storage_options=opts,
-            **kwargs,
-        )
-        try:
-            for batch in map(_batch, column_chunks):
-                buf.append(batch)
-                rows += batch.num_rows
-                size += batch.nbytes
-                if rows >= limit or size >= LANCE_WRITE_BUFFER_BYTES:
-                    # whole files of `limit` rows; the rest starts the next one
-                    cut = rows - rows % limit if rows >= limit else rows
-                    done, buf = _split_batches(buf, cut, rows)
-                    fragments.extend(write_frags(done))
-                    rows, size = rows - cut, sum(b.nbytes for b in buf)
-            if buf:
-                fragments.extend(write_frags(buf))
-            lance.LanceDataset.commit(
-                dst_path,
-                lance.LanceOperation.Overwrite(raw_schema, fragments),
-                read_version=read_ver,
-                max_retries=0,
-                storage_options=opts,
-                enable_stable_row_ids=kwargs.get("enable_stable_row_ids"),
-            )
-        except BaseException as exc:
-            if created_dir and not _has_lance_versions(target, client):
-                shutil.rmtree(dst_path, ignore_errors=True)
-            if mode == "create" and (
-                isinstance(exc, lance.commit.CommitConflictError)
-                or "already exists" in str(exc).lower()
-            ):
-                raise FileExistsError(
-                    f"Lance table already exists: {dst_path}"
-                ) from exc
-            raise
-
-
-def _split_batches(
-    batches: list[pa.RecordBatch], cut: int, rows: int
-) -> tuple[list[pa.RecordBatch], list[pa.RecordBatch]]:
-    """The batches' first `cut` of `rows` rows, and the rest."""
-    if cut == rows:
-        return batches, []
-    full = pa.Table.from_batches(batches)
-    return full.slice(0, cut).to_batches(), full.slice(cut).to_batches()
-
-
-def _cast(col: Any, to: pa.DataType) -> Any:
-    return col if col.type == to else col.cast(to)
-
-
-def _align_lance(
-    raw: pa.RecordBatch | pa.Table | None,
-    schema: pa.Schema,
-    columns: Sequence[str],
-    dc: bool,
-    rows: int = 0,
-) -> Any:
-    is_batch = isinstance(raw, pa.RecordBatch)
-    if raw is not None and dc and any(pa.types.is_struct(f.type) for f in raw.schema):
-        raw = _flatten_structs(pa.Table.from_batches([raw]) if is_batch else raw)
-    present = set(raw.schema.names) if raw is not None else set()
-    n = raw.num_rows if raw is not None else rows
-    fields = [schema.field(c) for c in columns]
-    cls = pa.RecordBatch if is_batch else pa.Table
-    if not fields:  # from_arrays([]) would drop the row count
-        return cls.from_arrays([pa.nulls(n)], names=["_"]).select([])
-    arrays = [
-        _cast(
-            raw.column(f.name).combine_chunks()
-            if isinstance(raw, pa.Table) and is_batch
-            else raw.column(f.name),
-            f.type,
-        )
-        if raw is not None and f.name in present
-        else pa.nulls(n, f.type)
-        for f in fields
-    ]
-    return cls.from_arrays(arrays, schema=pa.schema(fields, metadata=schema.metadata))
-
-
-class _LanceTableDataset:
-    """Adapter reading a Lance table (or one fragment of it) via `lance.dataset`."""
-
+class _StructParquetDataset:
     def __init__(
         self,
-        ds: Any,
-        schema: pa.Schema | None = None,
-        *,
-        datachain_read: bool = False,
-        fragment: int | None = None,
+        ds: Dataset,
+        decoded: pa.Schema,
+        target: pa.Schema | None = None,
     ):
         self._ds = ds
-        self._frag = ds.get_fragment(int(fragment)) if fragment is not None else None
-        self.raw_schema = ds.schema
-        self._physical_schema = _decode_lance_schema(ds.schema, datachain_read)
-        self._dc = datachain_read or _written_by_datachain(self._physical_schema)
-        self.schema = schema or self._physical_schema
+        self._decoded = decoded
+        self.schema = target if target is not None else decoded
 
-    def scan_batches(
-        self,
-        filter_expr: pc.Expression | None = None,
-        **kw: Any,
-    ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
-        if self._frag is None:
-            return
-        columns = list(self.schema.names if (c := kw.get("columns")) is None else c)
-        step = kw.get("batch_size") or ArrowGenerator.DEFAULT_BATCH_SIZE
-        present = set(self._physical_schema.names)
-        raw_cols = [c for c in columns if c in present]
-        scan = partial(
-            self._frag.scanner,
-            columns=raw_cols,
-            batch_size=step,
-            with_row_id=True,
-            blob_handling="all_binary",
-        )
-        batches: Iterable[pa.RecordBatch] | None = None
-        if filter_expr is not None:
-            with suppress(pa.ArrowException, ValueError):
-                it = iter(scan(filter=filter_expr).to_batches())
-                first = next(it, None)
-                batches = () if first is None else itertools.chain((first,), it)
-        if batches is None:
-            batches = scan().to_batches()
-        with (
-            tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar,
-            safe_closing(batches),
-        ):
-            for b in batches:
-                pbar.update(b.num_rows)
-                yield (
-                    b.column("_rowid").cast(pa.int64()),
-                    _align_lance(b, self.schema, columns, self._dc),
-                )
-
-    def take(self, indices: Sequence[int]) -> pa.Table:
-        try:
-            raw = None if min(indices) < 0 else self._take_rows(list(indices))
-        except OSError as exc:
-            raise IndexError(str(exc)) from exc
-        if raw is None or raw.num_rows != len(indices):
-            raise IndexError("Row index out of range")
-        return _align_lance(raw, self.schema, self.schema.names, self._dc)
-
-    def _take_rows(self, ids: list[int]) -> pa.Table:
-        if not _holds_lance_blob(self.raw_schema):
-            return self._ds._take_rows(ids)
-        # _take_rows reads a blob's position, not its bytes
-        found = self._ds.scanner(
-            filter=f"_rowid IN ({','.join(map(str, set(ids)))})",
-            with_row_id=True,
-            blob_handling="all_binary",
-        ).to_table()
-        pos = {r: i for i, r in enumerate(found.column("_rowid").to_pylist())}
-        rows = [pos[i] for i in ids if i in pos]
-        return found.take(rows).drop_columns(["_rowid"])
-
-
-class _LanceDataset:
-    """Adapter reading a single Lance v2 data file via `LanceFileReader`."""
-
-    def __init__(
-        self,
-        file: File,
-        schema: pa.Schema | None = None,
-        *,
-        datachain_read: bool = False,
-        metadata_only: bool = False,
-    ):
-        self._tmp: list[Cache] = []
-        self._base_reader: Any = None
-        self._readers: dict[tuple[str, ...], Any] = {}
-        try:
-            reader_cls = _lance_file_reader()
-            self._path = _local_lance_path(file, self._tmp, metadata_only)
-            if not os.path.getsize(self._path):
-                raise ValueError(f"Lance file '{file.path}' is 0 bytes")
-            try:
-                self._base_reader = reader_cls(self._path)
-            except OSError as exc:
-                raise ValueError(
-                    f"'{file.path}' is not a Lance v2 file: {exc}"
-                ) from exc
-            meta = self._base_reader.metadata()
-            self.num_rows: int = meta.num_rows
-            self.raw_schema = meta.schema
-            self._physical_schema = _decode_lance_schema(meta.schema, datachain_read)
-            self._dc = datachain_read or _written_by_datachain(self._physical_schema)
-            self.schema = schema or self._physical_schema
-        except BaseException:
-            self.close()
-            raise
-
-    def _read_batches(
-        self, columns: Sequence[str], step: int
-    ) -> Iterator[pa.RecordBatch]:
-        if not self.num_rows:
-            return
-        cols = [c for c in columns if c in self._physical_schema.names]
-        if not cols:
-            for start in range(0, self.num_rows, step):
-                n = min(step, self.num_rows - start)
-                empty = pa.RecordBatch.from_arrays([pa.nulls(n)], names=["_"])
-                yield _align_lance(empty.select([]), self.schema, columns, self._dc)
-            return
-        reader = self._reader(cols)
-        for b in reader.read_all(batch_size=step).to_batches():
-            yield _align_lance(b, self.schema, columns, self._dc)
-
-    def _reader(self, cols: list[str]) -> Any:
-        """A reader of the physical columns `cols`."""
-        if "" in cols or cols == self._physical_schema.names:
-            return self._base_reader
-        # one reader a column set: each one opens the file and parses its footer
-        if (reader := self._readers.get(key := tuple(cols))) is None:
-            escaped = [
-                ".".join(
-                    f"`{p.replace('`', '``')}`"
-                    for p in (c.split(".") if self._dc else (c,))
-                )
-                for c in cols
-            ]
-            reader = self._readers[key] = _lance_file_reader()(
-                self._path, columns=escaped
-            )
-        return reader
-
-    def _take_columns(self, columns: list[str], rows: list[int]) -> pa.Table:
-        cols = [c for c in columns if c in self._physical_schema.names]
-        raw = (
-            self._reader(cols).take_rows(rows, batch_size=len(rows)).to_table()
-            if cols
-            else None
-        )
-        return _align_lance(raw, self.schema, columns, self._dc, len(rows))
+    def get_fragments(self) -> Any:
+        return self._ds.get_fragments()
 
     def to_batches(self, **kw: Any) -> Iterator[pa.RecordBatch]:
-        columns = list(self.schema.names if (c := kw.get("columns")) is None else c)
-        step = kw.get("batch_size") or ArrowGenerator.DEFAULT_BATCH_SIZE
-        return self._read_batches(columns, step)
-
-    def filtered_batches(
-        self,
-        filter_expr: pc.Expression,
-        filter_columns: Sequence[str],
-        columns: Sequence[str],
-        batch_size: int,
-    ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
-        """Read the filter columns first, then the rest of the rows they keep."""
-        keys = [c for c in filter_columns if c in self.schema.names]
-        rest = [c for c in columns if c not in keys]
-        index = unique_name("index", [*columns, *keys])
-        start = 0
-        with tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar:
-            for b in self._read_batches(keys, batch_size):
-                n = b.num_rows
-                hits = b.append_column(index, pa.arange(start, start + n)).filter(
-                    filter_expr
-                )
-                start += n
-                pbar.update(n)
-                if not hits.num_rows:
-                    continue
-                data = self._take_columns(rest, hits.column(index).to_pylist())
-                table = pa.Table.from_arrays(
-                    [
-                        *(hits[c] if c in keys else data[c] for c in columns),
-                        hits[index],
-                    ],
-                    names=[*columns, index],
-                )
-                for batch in table.to_batches(batch_size):
-                    yield batch.column(index), batch.select(columns)
+        c = kw.get("columns")
+        cols = list(self.schema.names if c is None else c)
+        decoded_names = set(self._decoded.names)
+        present = [name for name in cols if name in decoded_names]
+        proj = _frag_cols(self._ds.schema, present)
+        needs_align = self.schema != self._decoded or len(present) != len(cols)
+        for batch in self._ds.to_batches(**{**kw, "columns": proj}):
+            yield align_arrow(batch, self.schema, cols) if needs_align else batch
 
     def take(self, indices: Sequence[int]) -> pa.Table:
-        if any(i < 0 or i >= self.num_rows for i in indices):
-            raise IndexError(f"Row index out of range ({self.num_rows} rows)")
-        rows = sorted(set(indices))
-        raw = (
-            self._base_reader.take_rows(rows, batch_size=len(rows)).to_table()
-            if rows
-            else None
+        return flatten_structs(self._ds.take(indices)).replace_schema_metadata(
+            self.schema.metadata
         )
-        table = _align_lance(raw, self.schema, self.schema.names, self._dc, len(rows))
-        pos = {r: i for i, r in enumerate(rows)}
-        return table.take([pos[i] for i in indices])
 
-    def close(self) -> None:
-        self._base_reader = None
-        self._readers.clear()
-        for tmp_cache in self._tmp:
-            tmp_cache.destroy()
-        self._tmp.clear()
+
+_AnyDataset: TypeAlias = (
+    Dataset | _StructParquetDataset | LanceTableDataset | LanceDataset | CsvDataset
+)
 
 
 def read_batches(
-    ds: Dataset | _LanceDataset, nrows: int | None = None, **kw: Any
+    ds: Dataset | _StructParquetDataset | LanceDataset | CsvDataset,
+    nrows: int | None = None,
+    **kw: Any,
 ) -> Iterator[tuple[int, pa.RecordBatch]]:
     """Yield the file's batches up to nrows rows, each with its first row's
     index."""
     start, remaining = 0, nrows
+    if remaining == 0:
+        return
     with (
         tqdm(desc="Parsed by pyarrow", unit="rows", total=nrows, leave=False) as pbar,
         safe_closing(ds.to_batches(**kw)) as batches,
@@ -1199,12 +365,29 @@ def read_batches(
                 break
 
 
+def _frag_batches(
+    part: Any,
+    schema: pa.Schema,
+    columns: Sequence[str],
+    batch_size: int,
+) -> Any:
+    return safe_closing(
+        part.to_batches(
+            schema=schema,
+            columns=_frag_cols(schema, columns),
+            batch_size=batch_size,
+            batch_readahead=1,
+        )
+    )
+
+
 def _scan_groups(
     frag: Any,
     groups: Sequence[Any],
     starts: np.ndarray,
     schema: pa.Schema,
     columns: list[str],
+    keys: list[str],
     filter: pc.Expression,
     batch_size: int,
     index: str,
@@ -1213,11 +396,8 @@ def _scan_groups(
     part = frag.subset(row_group_ids=[rg.id for rg in groups])
     rgs = iter(groups)
     start = left = 0
-    with safe_closing(
-        part.to_batches(
-            schema=schema, columns=columns, batch_size=batch_size, batch_readahead=1
-        )
-    ) as batches:
+    cols = list(dict.fromkeys([*columns, *keys]))
+    with _frag_batches(part, schema, cols, batch_size) as batches:
         for batch in batches:
             if not batch.num_rows:
                 continue
@@ -1231,7 +411,7 @@ def _scan_groups(
             pbar.update(batch.num_rows)
             hits = batch.append_column(index, indices).filter(filter)
             if hits.num_rows:
-                yield hits.column(index), hits.drop_columns([index])
+                yield hits.column(index), hits.select(columns)
 
 
 def _probe_group(
@@ -1244,20 +424,17 @@ def _probe_group(
 ) -> pa.Table:
     """The rows of a row group that the filter keeps, and their positions."""
     hits, offset = [], 0
-    with safe_closing(
-        part.to_batches(
-            schema=schema, columns=keys, batch_size=batch_size, batch_readahead=1
-        )
-    ) as batches:
+    with _frag_batches(part, schema, keys, batch_size) as batches:
         for batch in batches:
             n = batch.num_rows
             hits.append(
                 batch.append_column(index, pa.arange(offset, offset + n)).filter(filter)
             )
             offset += n
-    return pa.Table.from_batches(
-        hits, schema=pa.schema([*(schema.field(c) for c in keys), (index, pa.int64())])
-    )
+    if not hits:
+        fields = [*((c, pa.null()) for c in keys), (index, pa.int64())]
+        return pa.schema(fields).empty_table()
+    return pa.Table.from_batches(hits)
 
 
 def _scan_group_rest(
@@ -1272,11 +449,7 @@ def _scan_group_rest(
     index: str,
 ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
     pos = hits[index].to_numpy()
-    with safe_closing(
-        part.to_batches(
-            schema=schema, columns=rest, batch_size=batch_size, batch_readahead=1
-        )
-    ) as batches:
+    with _frag_batches(part, schema, rest, batch_size) as batches:
         offset = lo = 0
         while lo < len(pos):
             data = next(batches)
@@ -1300,32 +473,76 @@ def _scan_group_rest(
 
 
 def filter_batches(
-    ds: Dataset,
+    ds: Dataset | _StructParquetDataset | LanceDataset | LanceTableDataset,
     filter: pc.Expression,
     filter_columns: Sequence[str],
+    nested_filter: pc.Expression | None = None,
     **kw: Any,
 ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
     """Yield the rows the filter keeps. A large row group is read in two passes:
     filter columns, then the rest of the matching rows. After two groups match,
     groups are read whole, four at a time, until a window of four has no match."""
+    if isinstance(ds, LanceTableDataset):
+        yield from ds.scan_batches(filter, **kw)
+        return
+    columns = list(ds.schema.names if (c := kw.get("columns")) is None else c)
+    if isinstance(ds, LanceDataset):
+        yield from ds.filtered_batches(
+            filter, filter_columns, columns, kw["batch_size"]
+        )
+        return
     (frag,) = ds.get_fragments()
-    schema, columns = ds.schema, kw.get("columns") or ds.schema.names
-    keys = [c for c in filter_columns if c in schema.names]
-    rest = [c for c in columns if c not in keys]
+    schema = ds.schema
+    is_struct = isinstance(ds, _StructParquetDataset)
+    raw_schema = ds._ds.schema if is_struct else schema
+    decoded_schema = ds._decoded if is_struct else schema
+    needs_align = is_struct and schema != decoded_schema
+    decoded_names = set(decoded_schema.names)
+    read_columns = (
+        [c for c in columns if c in decoded_names] if needs_align else columns
+    )
+    keys = [c for c in filter_columns if c in decoded_names]
+    rest = [c for c in read_columns if c not in keys]
     batch_size = kw["batch_size"]
     starts = np.cumsum([0, *(rg.num_rows for rg in frag.row_groups)])
-    groups = frag.subset(filter, schema=schema).row_groups
+    prune = filter if raw_schema is schema else nested_filter
+    groups = frag.row_groups
+    if prune is not None:
+        with suppress(pa.ArrowException):
+            groups = frag.subset(prune, schema=raw_schema).row_groups
     if not groups:
         return
     small = sum(rg.total_byte_size for rg in groups) < SMALL_ROW_GROUP_BYTES * len(
         groups
     )
-    index = unique_name("index", schema.names)
+    index = unique_name("index", decoded_schema.names)
+
+    def _emit(
+        items: Iterator[tuple[pa.Array, pa.RecordBatch]],
+    ) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
+        for idx, batch in items:
+            yield idx, align_arrow(batch, schema, columns) if needs_align else batch
+
     with tqdm(desc="Parsed by pyarrow", unit="rows", leave=False) as pbar:
-        if not rest or small:
-            yield from _scan_groups(
-                frag, groups, starts, schema, columns, filter, batch_size, index, pbar
+
+        def _scan(rgs: Sequence[Any]) -> Iterator[tuple[pa.Array, pa.RecordBatch]]:
+            return _emit(
+                _scan_groups(
+                    frag,
+                    rgs,
+                    starts,
+                    raw_schema,
+                    read_columns,
+                    keys,
+                    filter,
+                    batch_size,
+                    index,
+                    pbar,
+                )
             )
+
+        if not rest or small:
+            yield from _scan(groups)
             return
         i = matched = 0
         while i < len(groups):
@@ -1333,49 +550,49 @@ def filter_batches(
                 window = groups[i : i + 4]
                 i += len(window)
                 matched = 0
-                for indices, batch in _scan_groups(
-                    frag,
-                    window,
-                    starts,
-                    schema,
-                    columns,
-                    filter,
-                    batch_size,
-                    index,
-                    pbar,
-                ):
+                for indices, batch in _scan(window):
                     matched = 2
                     yield indices, batch
                 continue
             rg = groups[i]
             i += 1
             part = frag.subset(row_group_ids=[rg.id])
-            hits = _probe_group(part, schema, keys, filter, batch_size, index)
+            hits = _probe_group(part, raw_schema, keys, filter, batch_size, index)
             pbar.update(rg.num_rows)
             if not hits.num_rows:
                 continue
             matched += 1
-            yield from _scan_group_rest(
-                part,
-                hits,
-                int(starts[rg.id]),
-                schema,
-                columns,
-                keys,
-                rest,
-                batch_size,
-                index,
+            yield from _emit(
+                _scan_group_rest(
+                    part,
+                    hits,
+                    int(starts[rg.id]),
+                    raw_schema,
+                    read_columns,
+                    keys,
+                    rest,
+                    batch_size,
+                    index,
+                )
             )
 
 
 class ArrowGenerator(Generator):
-    # Rows per scanned batch: small enough to bound memory over many files.
-    DEFAULT_BATCH_SIZE = 2**14
+    DEFAULT_BATCH_SIZE = DEFAULT_BATCH_SIZE
     # The Arrow predicate (a superset of the SQL filter), its columns, and the
     # SQL's hash.
     filter: pc.Expression | None = None
     filter_columns: tuple[str, ...] = ()
+    filter_types: tuple[tuple[str, type], ...] = ()
     filter_hash: str = ""
+    # The same predicate over struct children, for files written with structs.
+    nested_filter: pc.Expression | None = None
+    _file_entries: dict[tuple[str, str], int] | None = None
+    _multi_file: bool = False
+    _table_spec: dict[str, Any] | None = None
+    _table_fragments: dict[str, int] | None = None
+    _global_limit: int | None = None
+    _global_remaining: int | None = None
 
     def __init__(
         self,
@@ -1422,8 +639,8 @@ class ArrowGenerator(Generator):
         self.output_from_types = output_from_types
         # Every file of a read of DataChain files is read by its column names, even
         # one whose metadata a tool such as Polars dropped when rewriting it.
-        self.datachain_read = _written_by_datachain(input_schema)
-        self.projectable = projectable and not self.datachain_read
+        self.datachain_read = is_written_by_datachain(input_schema)
+        self.projectable = projectable
         self.parse_options = kwargs.pop("parse_options", None)
         self.kwargs = kwargs
         # By id(file); the file is held so the id stays its own until process().
@@ -1433,6 +650,7 @@ class ArrowGenerator(Generator):
         self._parts_bytes = 0
         self._parts_lock = threading.Lock()
         self._lance_tables: dict[Any, Any] = {}
+        self._lance_unique_sys_ids: dict[Any, bool] = {}
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -1440,6 +658,8 @@ class ArrowGenerator(Generator):
         state["_parts"] = {}
         state["_parts_bytes"] = 0
         state["_lance_tables"] = {}
+        state["_lance_unique_sys_ids"] = {}
+        state["_global_remaining"] = state.get("_global_limit")
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -1448,26 +668,59 @@ class ArrowGenerator(Generator):
         self._parts_bytes = 0
         self._parts_lock = threading.Lock()
         self._lance_tables = {}
+        self._lance_unique_sys_ids = {}
 
     def teardown(self) -> None:
         self._lance_tables.clear()
+        self._lance_unique_sys_ids.clear()
+        self._global_remaining = self._global_limit
         with self._parts_lock:
             for _, reserved, _ in self._parts.values():
                 self._parts_bytes = max(0, self._parts_bytes - reserved)
             self._parts.clear()
 
+    def external_scan_hash(self) -> str:
+        """Deterministic key of an external scan's effective projection, pushed
+        predicate, and pushed row limit."""
+        sig_names = list(self.output.values) if self.output is not None else []
+        payload = json.dumps(
+            [sig_names, self.columns, self.filter_hash, self.nrows],
+            sort_keys=True,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _effective_nrows(self) -> int | None:
+        if self._global_remaining is not None:
+            return max(0, self._global_remaining)
+        return self.nrows
+
     def hash(self, include_body: bool = True) -> str:
-        # The read schema, columns, row limit and pushed filter decide what is
-        # read, so reads that differ in them must not reuse each other's results.
+        # The read schema, field-to-column mapping, row limit and pushed filter
+        # decide what is read, so reads that differ in them must not reuse each
+        # other's results.
         schema = self.input_schema.to_string() if self.input_schema else ""
-        read = schema + json.dumps([self.columns, self.nrows]) + self.filter_hash
+        fields = list(self.output_schema.model_fields)
+        if self.columns is not None:
+            paths = list(self.columns)
+        elif self.input_schema is not None and not self.datachain_read:
+            paths = list(self.input_schema.names[: len(fields)])
+        else:
+            paths = fields
+        mapping = list(zip(fields, paths, strict=False))
+        read = (
+            schema + json.dumps([mapping, self.columns, self.nrows]) + self.filter_hash
+        )
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
 
     def project(
-        self, names: set[str] | None, filters: Sequence[Any] = ()
+        self,
+        names: set[str] | None,
+        filters: Sequence[Any] = (),
+        limit: int | None = None,
     ) -> "ArrowGenerator | None":
         """Return a copy reading only the top-level signals used by ``names`` (all
-        if None) and the rows ``filters`` may keep, or None if it reads the same."""
+        if None), the rows ``filters`` may keep, and at most ``limit`` rows, or
+        None if it reads the same."""
         if (
             not self.projectable
             or self.delta_key
@@ -1482,56 +735,102 @@ class ArrowGenerator(Generator):
             name: anno
             for name, anno in self.output.values.items()
             if used is None
+            or anno in (Sys, SysRand)
             or not used.isdisjoint(
                 c.lower() for c in SignalSchema({name: anno}).db_signals()
             )
         }
         data = {k: v for k, v in kept.items() if k in self.output_schema.model_fields}
-        raw = normalize_col_names(self.input_schema.names)
-        fmt = self.kwargs.get("format")
+        schema = self.input_schema
+        reads = self._field_reads()
         if not data:
-            schema = self.input_schema
-            fields = list(self.output_schema.model_fields)
-            # a column to count the rows by; a binary one may hold large blobs
-            light = [k for k in fields if not _binary(schema.field(raw[k]).type)]
-            others = [k for k in self.output.values if k not in fields]
-            if light or not others:
-                pick = min(
-                    light or fields,
-                    key=lambda k: (
-                        (0, t.bit_width)
-                        if pa.types.is_primitive(t := schema.field(raw[k]).type)
-                        else (1, 0)
-                    ),
-                )
+            pick = min(reads, key=lambda k: _read_width(schema, reads[k][1]))
+            others = {k: v for k, v in self.output.values.items() if k not in reads}
+            if _read_width(schema, reads[pick][1])[0] < 2 or not others:
                 kept[pick] = data[pick] = self.output.values[pick]
             elif not kept:
-                # a read of no columns still yields the rows; a row needs a signal
-                kept = {k: self.output.values[k] for k in others}
-        pushed = (
-            to_arrow_filter(filters, self.input_schema, data)
-            if is_parquet(fmt) or is_lance(fmt)
-            else None
+                kept = others
+        fmt = self.kwargs.get("format")
+        pushed = None
+        if is_parquet(fmt) or fmt == "lance":
+            fields = (
+                _datachain_filter_fields(schema, data)
+                if self.datachain_read
+                else filter_fields(schema, data, reads)
+            )
+            pushed = to_arrow_filter(filters, fields)
+        eff_limit = (
+            limit
+            if self.nrows is None
+            else (min(self.nrows, limit) if limit is not None else None)
         )
-        if len(kept) == len(self.output.values) and pushed is None:
+        if (
+            len(kept) == len(self.output.values)
+            and pushed is None
+            and eff_limit is None
+        ):
             return None
         projected = copy.copy(self)
-        projected.columns = [raw[k] for k in data]
-        projected.output_schema = dict_to_data_model(self.output_schema.__name__, data)
-        projected.source = len(kept) > len(data)
+        projected._parts = {}
+        projected._parts_bytes = 0
+        projected._parts_lock = threading.Lock()
+        projected._lance_tables = {}
+        projected._lance_unique_sys_ids = {}
+        projected.columns = [reads[k][0] for k in data]
+        projected.output_schema = dict_to_data_model(
+            self.output_schema.__name__,
+            data,
+            original_names=list(data),
+            optional=False,
+        )
+        projected.source = self.source and len(kept) > len(data)
         projected.output = SignalSchema(kept)
         if pushed is not None:
             projected.filter, projected.filter_columns, projected.filter_hash = pushed
+            used_cols = set(projected.filter_columns)
+            projected.filter_types = tuple(
+                (raw, kind) for raw, kind in fields.values() if raw in used_cols
+            )
+            projected.nested_filter = to_arrow_filter(filters, fields, nested=True)[0]  # type: ignore[index]
+        if eff_limit is not None:
+            projected.nrows = eff_limit
+            projected._global_limit = eff_limit
+            projected._global_remaining = eff_limit
         if is_parquet(fmt):
             projected.prefetch_max_size = PARTIAL_READ_PREFETCH_MAX_SIZE
         return projected
+
+    def _field_reads(self) -> dict[str, tuple[str, list[str]]]:
+        """Map each output field to the column, or for files written by DataChain
+        the signal, it reads, and the file columns that hold it."""
+        assert self.input_schema is not None
+        fields = self.output_schema.model_fields
+        if not self.datachain_read:
+            if self.columns is not None:
+                return {k: (c, [c]) for k, c in zip(fields, self.columns, strict=True)}
+            raw = col_name_map(self.input_schema.names)
+            return {k: (raw[k], [raw[k]]) for k in fields}
+        paths = self.columns or list(fields)
+        return {
+            name: (
+                path,
+                [".".join(c) for c in iter_field_columns(f.annotation, (path,))],
+            )
+            for (name, f), path in zip(fields.items(), paths, strict=True)
+        }
 
     async def _prefetch_file(
         self, file: File, download_cb: "Callback | None" = None
     ) -> bool:
         if self.params is not None and "lance_fragment" in self.params.values:
             return False
-        if await super()._prefetch_file(file, download_cb):
+        if self.kwargs.get("format") == "lance" and not file._caching_enabled:
+            return False
+        if (
+            not is_parquet(self.kwargs.get("format"))
+            or self.prefetch_max_size is not None
+            or 0 < file.size <= PARTIAL_READ_PREFETCH_MAX_SIZE
+        ) and await super()._prefetch_file(file, download_cb):
             return True
         if not (columns := self._parquet_columns(file)):
             return False
@@ -1551,9 +850,12 @@ class ArrowGenerator(Generator):
     def _parquet_columns(self, file: File) -> list[str] | None:
         if (
             file._is_deleted_object()
+            or file.location
             or not self.prefetch_max_size
+            or 0 < file.size <= self.prefetch_max_size
             or not is_parquet(self.kwargs.get("format"))
             or self.datachain_read
+            or self.is_external
             or file._caching_enabled
             or file.get_local_path()
         ):
@@ -1562,7 +864,10 @@ class ArrowGenerator(Generator):
         if isinstance(client.fs, LocalFileSystem):
             return None
         # Picked columns are in self.columns with output, else in self.input_schema.
-        return self.columns or self.input_schema.names  # type: ignore[union-attr]
+        if self.columns is None:
+            assert self.input_schema is not None
+            return self.input_schema.names
+        return self.columns
 
     def _read_parquet_parts(
         self,
@@ -1570,7 +875,7 @@ class ArrowGenerator(Generator):
         columns: Sequence[str],
         prefetch: bool = False,
         cancelled: threading.Event | None = None,
-    ) -> tuple[int, tuple[int, list[tuple[int, bytes]]], bool]:
+    ) -> tuple[int, tuple[int, list[tuple[int, bytes]]] | None, bool]:
         reserved = 0
 
         def reserve(n: int) -> bool:
@@ -1601,7 +906,7 @@ class ArrowGenerator(Generator):
         except BaseException:
             self._release_parts_bytes(reserved)
             raise
-        if prefetch and fit:
+        if prefetch and fit and parts is not None:
             with self._parts_lock:
                 if cancelled is not None and cancelled.is_set():
                     self._parts_bytes = max(0, self._parts_bytes - reserved)
@@ -1617,7 +922,7 @@ class ArrowGenerator(Generator):
             fragment = ParquetFileFormat().make_fragment(
                 file.get_fs_path(), filesystem=fs
             )
-            if not self._holds(fragment.physical_schema.names):
+            if not self._holds_schema(fragment.physical_schema):
                 return list(range(fragment.num_row_groups))
             subset = fragment.subset(self.filter, schema=self.input_schema)
             return [group.id for group in subset.row_groups]
@@ -1629,127 +934,301 @@ class ArrowGenerator(Generator):
             self._parts_bytes = max(0, self._parts_bytes - n)
 
     def process(self, file: File, lance_fragment: str = ""):
-        with self._parts_lock:
-            _, reserved, parts = self._parts.pop(id(file), (None, 0, None))
-        try:
-            file._raise_if_deleted()
-            if file._caching_enabled and not lance_fragment:
-                file.ensure_cached()
-            if parts is None and (columns := self._parquet_columns(file)):
-                _, parts, _ = self._read_parquet_parts(file, columns)
-            kwargs = self.kwargs
-            if format := kwargs.get("format"):
-                kwargs["format"] = fix_pyarrow_format(format, self.parse_options)
+        if self._global_remaining is not None and self._global_remaining <= 0:
+            return
+        file._raise_if_deleted()
+        client = (
+            file._catalog.get_client(file.source)
+            if self.is_external and file._catalog
+            else None
+        )
+        local = client is not None and isinstance(client.fs, LocalFileSystem)
+        t = json.loads(lance_fragment) if lance_fragment else self._table_spec
+        if file._caching_enabled and t is None and not local and not file.location:
+            file.ensure_cached()
+        kwargs = self.kwargs
+        if format := kwargs.get("format"):
+            kwargs["format"] = fix_pyarrow_format(format, self.parse_options)
 
-            # With datachain_read, each file is read with its own columns and types.
-            in_schema = None if self.datachain_read else self.input_schema
-            if lance_fragment:
-                t = json.loads(lance_fragment)
+        # With datachain_read, each file is read with its own columns and types.
+        in_schema = (
+            None if self.datachain_read or self.is_external else self.input_schema
+        )
+        with _local_scan(client, file):
+            if t is not None:
                 key = (t["source"], t["path"], t["version"], t["timestamp"])
                 if (lds := self._lance_tables.get(key)) is None:
                     so = {"storage_options": kwargs.get("storage_options")}
-                    lds = self._lance_tables[key] = _open_lance_dataset(file, t | so)
-                table_ds = _LanceTableDataset(
-                    lds,
-                    in_schema,
-                    datachain_read=self.datachain_read,
-                    fragment=t.get("fragment"),
+                    lds = self._lance_tables[key] = open_lance_dataset(file, t | so)
+                fid = (self._table_fragments or {}).get(file.path, t.get("fragment"))
+                table_ds = LanceTableDataset(
+                    lds, in_schema, datachain_read=self.datachain_read, fragment=fid
                 )
-                yield from self._rows(file, table_ds, t)
+                yield from self._rows(file, table_ds, t if lance_fragment else None)
                 return
-
             with safe_closing(
-                _file_dataset(
-                    file,
-                    kwargs,
-                    in_schema,
-                    datachain_read=self.datachain_read,
-                    parts=parts,
+                file_dataset(
+                    file, kwargs, in_schema, self.datachain_read, not local, gen=self
                 )
             ) as ds:
                 yield from self._rows(file, ds)
-        finally:
-            self._release_parts_bytes(reserved)
 
     def _rows(
         self,
         file: File,
-        ds: Dataset | _LanceTableDataset,
+        ds: _AnyDataset,
         table: dict[str, Any] | None = None,
     ):
-        if self.datachain_read:
-            _check_type_tags(file, ds.schema)
-            _check_dropped_writer_fields(
-                file,
-                ds._physical_schema
-                if isinstance(ds, (_LanceDataset, _LanceTableDataset))
-                else ds.schema,
-            )
+        with self._parts_lock:
+            _, reserved, _ = self._parts.pop(id(file), (None, 0, None))
+        try:
+            if self.datachain_read:
+                physical = (
+                    ds._physical_schema
+                    if isinstance(ds, (LanceDataset, LanceTableDataset))
+                    else ds.schema
+                )
+                check_file_schema(file, physical)
 
-        use_datachain_schema = _written_by_datachain(ds.schema)
-        if self.written_by_datachain not in (None, use_datachain_schema):
-            kind = "is" if use_datachain_schema else "isn't"
-            raise ValueError(
-                f"{_MIXED_FILES}, and '{file.path}' {kind} written by DataChain"
+            use_datachain_schema = is_written_by_datachain(
+                ds._decoded if isinstance(ds, _StructParquetDataset) else ds.schema
             )
-
-        source_kwargs = self._source_kwargs() if self.source else None
-        if source_kwargs is not None and table is not None:
-            source_kwargs = {**source_kwargs, "lance_table": table}
-        schema = ds.schema
-        kw: dict[str, Any] = {
-            "batch_size": min(self.DEFAULT_BATCH_SIZE, self.nrows or sys.maxsize),
-            "batch_readahead": 1,
-        }
-        if (names := self._flat_columns(schema)) is not None:
-            kw["columns"] = names
-            yield from self._column_batches(self._batches(ds, kw), file, source_kwargs)
-            return
-        if self.datachain_read:
-            for index, obj in self._signal_objects(ds, kw):
-                yield self._process_record(obj, file, index, source_kwargs)
-            return
-        if self.columns is not None:
-            present = set(schema.names)
-            kw["columns"] = [c for c in self.columns if c in present]
-            # Decode Hugging Face features only for the columns being read.
-            fields = [schema.field(c) for c in kw["columns"]]
-            schema = pa.schema(fields, metadata=schema.metadata)
-        hf_schema = _get_hf_schema(schema)
-        for start, batch in self._batches(ds, kw):
-            # Maps are read as dicts. Duplicate keys raise an error.
-            records = batch.to_pylist(maps_as_pydicts="strict")
-            indices = (
-                range(start, start + len(records))
-                if isinstance(start, int)
-                else start.to_pylist()
-            )
-            for index, record in zip(indices, records, strict=True):
-                obj = self._process_non_datachain_record(record, hf_schema)
-                yield self._process_record(obj, file, index, source_kwargs)
+            if self.written_by_datachain not in (None, use_datachain_schema):
+                kind = "is" if use_datachain_schema else "isn't"
+                raise ValueError(
+                    f"{_MIXED_FILES}, and '{file.path}' {kind} written by DataChain"
+                )
+            source_kwargs = self._source_kwargs() if self.source else None
+            if source_kwargs is not None and table is not None:
+                source_kwargs = {**source_kwargs, "lance_table": table}
+            schema = ds.schema
+            eff_nrows = self._effective_nrows()
+            kw: dict[str, Any] = {
+                "batch_size": min(
+                    self.DEFAULT_BATCH_SIZE,
+                    max(1, eff_nrows) if eff_nrows is not None else sys.maxsize,
+                ),
+                "batch_readahead": 1,
+            }
+            if self.datachain_read or (isinstance(ds, CsvDataset) and ds.is_typed):
+                if (leaves := self._leaves(ds)) is not None:
+                    wanted = {leaf.column for leaf in leaves}
+                    kw["columns"] = [c for c in schema.names if c in wanted]
+                    batches = (
+                        (start, leaf_batch(file, leaves, batch), ext_sys)
+                        for start, batch, ext_sys in self._ext_batches(file, ds, kw)
+                    )
+                    yield from self._column_batches(batches, file, source_kwargs)
+                    return
+                for index, obj, sys_obj in self._signal_objects(ds, kw, file):
+                    yield self._process_record(obj, file, index, source_kwargs, sys_obj)
+                return
+            if (names := self._flat_columns(schema)) is not None:
+                kw["columns"] = names
+                req_cols = (
+                    [
+                        (i, name)
+                        for i, (name, field) in enumerate(
+                            zip(
+                                names,
+                                self.output_schema.model_fields.values(),
+                                strict=True,
+                            )
+                        )
+                        if not classify_field(field.annotation).is_optional
+                    ]
+                    if self.is_external
+                    else ()
+                )
+                yield from self._column_batches(
+                    self._ext_batches(file, ds, kw),
+                    file,
+                    source_kwargs,
+                    required_cols=req_cols,
+                )
+                return
+            if self.columns is not None:
+                present = set(schema.names)
+                kw["columns"] = [c for c in self.columns if c in present]
+                # Decode Hugging Face features only for the columns being read.
+                fields = [schema.field(c) for c in kw["columns"]]
+                schema = pa.schema(fields, metadata=schema.metadata)
+            hf_schema = _get_hf_schema(schema)
+            for start, batch, ext_sys in self._ext_batches(file, ds, kw):
+                # Maps are read as dicts. Duplicate keys raise an error.
+                records = batch.to_pylist(maps_as_pydicts="strict")
+                for index, record, sys_obj in zip(
+                    _indices(start, batch),
+                    records,
+                    _sys_objs(batch.num_rows, ext_sys),
+                    strict=True,
+                ):
+                    obj = self._process_non_datachain_record(record, hf_schema, schema)
+                    yield self._process_record(obj, file, index, source_kwargs, sys_obj)
+        finally:
+            self._release_parts_bytes(reserved)
 
     def _batches(
         self,
-        ds: Dataset | _LanceTableDataset | _LanceDataset,
+        ds: _AnyDataset,
         kw: dict[str, Any],
     ) -> Iterator[tuple[int | pa.Array, pa.RecordBatch]]:
-        if isinstance(ds, _LanceTableDataset):
-            return ds.scan_batches(self.filter, **kw)
-        if self.filter is not None and self.nrows is None:
-            if not isinstance(ds, _LanceDataset):
-                if self._has_columns(ds):
-                    return filter_batches(ds, self.filter, self.filter_columns, **kw)
-            elif self._holds(ds._physical_schema.names):
-                columns = ds.schema.names if (c := kw.get("columns")) is None else c
-                return ds.filtered_batches(
-                    self.filter, self.filter_columns, columns, kw["batch_size"]
-                )
-        return read_batches(ds, self.nrows, **kw)
+        eff_nrows = self._effective_nrows()
+        if eff_nrows == 0:
+            return iter(())
+        if (
+            self.filter is not None
+            and not isinstance(ds, CsvDataset)
+            and (eff_nrows is None or isinstance(ds, LanceTableDataset))
+            and self._has_columns(ds)
+        ):
+            return filter_batches(
+                ds, self.filter, self.filter_columns, self.nested_filter, **kw
+            )
+        if isinstance(ds, LanceTableDataset):
+            return ds.scan_batches(limit=eff_nrows, **kw)
+        if isinstance(ds, LanceDataset) and eff_nrows is not None:
+            kw["limit"] = eff_nrows
+        return read_batches(ds, eff_nrows, **kw)
 
-    def _has_columns(self, ds: Dataset) -> bool:
+    def _resolve_keep_id(
+        self,
+        ds: _AnyDataset,
+        batches_iter: Iterator[tuple[int | pa.Array, pa.RecordBatch]],
+        eff_nrows: int | None,
+    ) -> tuple[bool, list[tuple[int | pa.Array, pa.RecordBatch]]]:
+        if isinstance(ds, LanceTableDataset) and bool(
+            self._table_fragments and len(self._table_fragments) > 1
+        ):
+            cache_key = id(ds._ds)
+            if cache_key not in self._lance_unique_sys_ids:
+
+                def _scan_table() -> Iterator[pa.RecordBatch]:
+                    for b in ds._ds.scanner(columns=["sys.id"]).to_batches():
+                        yield b.select(["sys.id"])
+
+                self._lance_unique_sys_ids[cache_key] = _unique_int64_column(
+                    _scan_table, "sys.id"
+                )
+            return self._lance_unique_sys_ids[cache_key], []
+
+        def _scan() -> Iterator[pa.RecordBatch]:
+            if isinstance(ds, LanceTableDataset):
+                for _, b in ds.scan_batches(columns=["sys.id"]):
+                    yield b
+                return
+            yield from ds.to_batches(columns=["sys.id"])
+
+        if self.filter is not None or eff_nrows is not None:
+            return _unique_int64_column(_scan, "sys.id"), []
+        first = next(batches_iter, None)
+        if first is None:
+            return False, []
+        if not _unique_int64_column(lambda: iter((first[1],)), "sys.id"):
+            return False, [first]
+        second = next(batches_iter, None)
+        if second is None:
+            return True, [first]
+        return _unique_int64_column(_scan, "sys.id"), [first, second]
+
+    def _ext_batches(
+        self,
+        file: File | None,
+        ds: _AnyDataset,
+        kw: dict[str, Any],
+    ) -> Iterator[tuple[int | pa.Array, pa.RecordBatch, Any]]:
+        if not self.is_external:
+            for start, batch in self._batches(ds, kw):
+                yield start, batch, None
+            return
+        eff_nrows = self._effective_nrows()
+        if eff_nrows == 0:
+            return
+        entries = self._file_entries
+        file_offset = entries[(file.source, file.path)] if entries and file else 0
+        schema = ds.schema
+        keep_rand = (
+            is_written_by_datachain(schema)
+            and "sys.rand" in schema.names
+            and pa.types.is_int64(schema.field("sys.rand").type)
+        )
+        candidate_id = (
+            keep_rand
+            and not self._multi_file
+            and "sys.id" in schema.names
+            and pa.types.is_int64(schema.field("sys.id").type)
+        )
+        sys_cols = (
+            ("sys.id", "sys.rand")
+            if candidate_id
+            else (("sys.rand",) if keep_rand else ())
+        )
+        if sys_cols:
+            cols = kw.get("columns")
+            names = [*(schema.names if cols is None else cols), *sys_cols]
+            kw = {**kw, "columns": list(dict.fromkeys(names))}
+        batches_iter = iter(self._batches(ds, kw))
+        keep_id, prefix = (
+            self._resolve_keep_id(ds, batches_iter, eff_nrows)
+            if candidate_id
+            else (False, [])
+        )
+        for start, batch in itertools.chain(prefix, batches_iter):
+            n = batch.num_rows
+            if self._global_remaining is not None:
+                self._global_remaining = max(0, self._global_remaining - n)
+            if keep_id:
+                sids = batch.column("sys.id")
+            else:
+                idx = (
+                    np.arange(start, start + n, dtype=np.int64)
+                    if isinstance(start, int)
+                    else start.to_numpy()
+                )
+                if isinstance(ds, LanceTableDataset):
+                    idx = idx & 0xFFFFFFFF
+                if n and (
+                    int(idx[-1]) >= _MAX_ROWS_PER_FILE
+                    or file_offset + int(idx[-1]) + 1 > MAX_ID
+                ):
+                    raise DataChainError(
+                        f"File {(file.path if file else '')!r} row offset "
+                        f"exceeds maximum ({_MAX_ROWS_PER_FILE})"
+                    )
+                sids = pa.array(idx + (file_offset + 1), type=pa.int64())
+            rc = batch.column("sys.rand") if keep_rand else None
+            if rc is None:
+                rc = derive_sys_rand(sids)
+            elif rc.null_count:
+                rc = pc.coalesce(rc, derive_sys_rand(sids))
+            yield start, batch, (sids, rc)
+
+    def _has_columns(
+        self, ds: Dataset | _StructParquetDataset | LanceTableDataset | LanceDataset
+    ) -> bool:
+        if isinstance(ds, (LanceTableDataset, LanceDataset)):
+            return self._holds_schema(ds._physical_schema)
         fragment = next(ds.get_fragments())
         partition = get_partition_keys(fragment.partition_expression)
-        return self._holds([*fragment.physical_schema.names, *partition])
+        physical = (
+            ds._decoded
+            if isinstance(ds, _StructParquetDataset)
+            else fragment.physical_schema
+        )
+        if not self._holds([*physical.names, *partition]):
+            return False
+        schema = ds._decoded if isinstance(ds, _StructParquetDataset) else ds.schema
+        return self._holds_types(schema)
+
+    def _holds_schema(self, schema: pa.Schema) -> bool:
+        return self._holds(schema.names) and self._holds_types(schema)
+
+    def _holds_types(self, schema: pa.Schema) -> bool:
+        return all(
+            (i := schema.get_field_index(col)) >= 0
+            and filter_type_compatible(schema.field(i).type, kind)
+            for col, kind in self.filter_types
+        )
 
     def _holds(self, names: Iterable[str]) -> bool:
         """Whether a file holds the filter's columns: Arrow reads an absent one
@@ -1783,9 +1262,6 @@ class ArrowGenerator(Generator):
         values as pyarrow gives them. Then no model is built per row. Else None."""
         if not self.output_from_types:
             return None
-        if self.datachain_read:
-            # Its columns don't follow the output fields: its own source comes first.
-            return None
         fields = list(self.output_schema.model_fields.values())
         names = (self.columns or schema.names)[: len(fields)]
         for name, field in zip(names, fields, strict=True):
@@ -1800,9 +1276,11 @@ class ArrowGenerator(Generator):
 
     def _column_batches(
         self,
-        batches: Iterator[tuple[int | pa.Array, pa.RecordBatch]],
+        batches: Iterator[tuple[int | pa.Array, pa.RecordBatch, Any]],
         file: File,
         source_kwargs: dict[str, Any] | None,
+        *,
+        required_cols: Sequence[tuple[int, str]] = (),
     ) -> Iterator[pa.RecordBatch]:
         """The batches as the output's leaf columns, with no row built in Python."""
         if source_kwargs is not None:
@@ -1810,12 +1288,17 @@ class ArrowGenerator(Generator):
             # the index, then the read options.
             source = ArrowRow(file=file, index=0, kwargs=source_kwargs)
             *file_values, _, stored_options = map(_json_text, flatten(source))
-        for start, batch in batches:
-            if not batch.num_rows:
+        for start, batch, ext_sys in batches:
+            n = batch.num_rows if ext_sys is None else len(ext_sys[0])
+            if not n:
                 continue
+            for idx, col_name in required_cols:
+                if batch.column(idx).null_count > 0:
+                    raise ValueError(f"'{file.path}' holds None in {col_name}")
             columns = [_microseconds(c) for c in batch.columns]
+            if ext_sys is not None:
+                columns = [*ext_sys, *columns]
             if source_kwargs is not None:
-                n = batch.num_rows
                 indices = (
                     pa.array(np.arange(start, start + n, dtype=np.int64))
                     if isinstance(start, int)
@@ -1831,16 +1314,59 @@ class ArrowGenerator(Generator):
                 columns, names=[str(i) for i in range(len(columns))]
             )
 
+    def _leaves(self, ds: _AnyDataset) -> list["Leaf"] | None:
+        """The output's leaf columns as the file stores them, in output order, or
+        None when its rows must be built as models: the output has a model with
+        validators, or the file lacks a leaf's column or stores it with another
+        Arrow type than the leaf's type is written with."""
+        schema = ds.schema
+        is_typed_csv = isinstance(ds, CsvDataset) and ds.is_typed
+        if not self.output_from_types or not (
+            is_written_by_datachain(schema) or is_typed_csv
+        ):
+            return None
+        fields = self.output_schema.model_fields
+        if not all(
+            not info.metadata and _is_value_preserving_anno(info.annotation)
+            for info in fields.values()
+        ):
+            return None
+        paths = list(fields) if is_typed_csv else (self.columns or list(fields))
+        parents = {}
+        if self.columns is not None and (signal_schema := get_datachain_schema(schema)):
+            parents = _parent_tags(signal_schema, schema.names, paths)
+        leaves: list[Leaf] = []
+        for info, path in zip(fields.values(), paths, strict=True):
+            add_leaves(leaves, info.annotation, path, None, parents.get(path))
+        annotations = {name: info.annotation for name, info in fields.items()}
+        types = parquet_schema(SignalSchema(annotations)).types  # type: ignore[arg-type]
+        names = set(schema.names)
+        if not leaves or any(
+            leaf.column not in names
+            or (
+                (actual := schema.field(leaf.column).type) != col_type
+                and not (isinstance(actual, pa.JsonType) and pa.types.is_list(col_type))
+            )
+            # Model serialization converts nested bytes to their JSON representation.
+            or (has_struct(actual) and _contains_binary(actual))
+            for leaf, col_type in zip(leaves, types, strict=True)
+        ):
+            return None
+        return leaves
+
     def _signal_objects(
-        self, ds: Dataset | _LanceTableDataset, kw: dict[str, Any]
-    ) -> Iterator[tuple[int, "BaseModel"]]:
+        self,
+        ds: _AnyDataset,
+        kw: dict[str, Any],
+        file: File | None = None,
+    ) -> Iterator[tuple[int, "BaseModel", Sys | None]]:
         """Read each row of a file written by DataChain into the output model by
-        column position, as rows are read from the DB. A column the file lacks
-        leaves its field out, so the field takes its default."""
+        column position, as rows are read from the DB, with its index. A column
+        the file lacks leaves its field out, so the field takes its default."""
         model, schema = self.output_schema, ds.schema
         paths = self.columns or list(model.model_fields)
         parents: dict[str, ParentTag] = {}
-        signal_schema = _get_datachain_schema(schema)
+        signal_schema = get_datachain_schema(schema)
         if self.columns is not None and signal_schema:
             parents = _parent_tags(signal_schema, schema.names, paths)
         names = [
@@ -1848,33 +1374,22 @@ class ArrowGenerator(Generator):
             for info, path in zip(model.model_fields.values(), paths, strict=True)
             for column in iter_field_columns(info.annotation, (path,))
         ]
-        added_defaults: dict[str, tuple[Any, ParentTag | None]] = {}
+        defaults: dict[str, tuple[Any, ParentTag | None]] = {}
+        wanted = {*names, *(tag for tag, _, _ in parents.values())}
         if signal_schema:
-            present = set(schema.names)
-            wanted_names = set(names)
-            custom_types = _serialized_custom_types(schema)
-            for info in signal_schema.added_file_columns():
-                col = ".".join(info.path)
-                if col in present or col not in wanted_names:
+            for col, info, writer_lacked in missing_file_columns(schema, signal_schema):
+                if col not in wanted or not writer_lacked:
                     continue
-                if not _writer_lacked_field(custom_types, info.owner, info.field):
-                    continue
-                parent_prefix = ".".join(info.path[:-1]) + "."
-                if not any(c.startswith(parent_prefix) for c in present):
-                    continue
-                parent_tag: ParentTag | None = None
+                parent = None
                 if info.tagged_parent is not None:
-                    p_parts, layout, arm = info.tagged_parent
-                    parent_tag = (f"{'.'.join(p_parts)}.{TYPE_TAG_FIELD}", layout, arm)
-                added_defaults[col] = (File._ADDED_COLUMNS[info.field], parent_tag)
-        wanted = {
-            *names,
-            *(tag for tag, _, _ in parents.values()),
-            *(tag[0] for _, tag in added_defaults.values() if tag is not None),
-        }
+                    path_parts, layout, arm = info.tagged_parent
+                    tag = ".".join([*path_parts, TYPE_TAG_FIELD])
+                    wanted.add(tag)
+                    parent = (tag, layout, arm)
+                defaults[col] = (File._ADDED_COLUMNS[info.field], parent)
         kw["columns"] = [c for c in schema.names if c in wanted]
         json_cols = json_columns(schema) or json_columns(self.input_schema)
-        for start, batch in self._batches(ds, kw):
+        for start, batch, ext_sys in self._ext_batches(file, ds, kw):
             values = {
                 name: column_values(column, name in json_cols)
                 for name, column in zip(batch.schema.names, batch.columns, strict=True)
@@ -1885,7 +1400,7 @@ class ArrowGenerator(Generator):
                 values[f"{path}.{TYPE_TAG_FIELD}"] = [
                     t if arm_for_tag(layout, t) is arm else None for t in values[tag]
                 ]
-            for col, (default, parent_tag) in added_defaults.items():
+            for col, (default, parent_tag) in defaults.items():
                 if parent_tag is None:
                     values[col] = [default] * batch.num_rows
                 else:
@@ -1897,13 +1412,15 @@ class ArrowGenerator(Generator):
             absent = [ABSENT] * batch.num_rows
             # An output with no fields still takes one object per row.
             columns = [values.get(n, absent) for n in names] or [absent]
-            idx = (
-                range(start, start + batch.num_rows)
-                if isinstance(start, int)
-                else start.to_pylist()
-            )
-            for i, row in zip(idx, zip(*columns, strict=True), strict=True):
-                yield i, model(**unflatten_to_json_pos(model, row, 0, _build_model)[0])
+            rows = zip(*columns, strict=True)
+            for index, row, sys_obj in zip(
+                _indices(start, batch),
+                rows,
+                _sys_objs(batch.num_rows, ext_sys),
+                strict=True,
+            ):
+                obj = unflatten_to_json_pos(model, row, 0, _build_model)[0]
+                yield index, model(**obj), sys_obj
 
     def _process_record(
         self,
@@ -1911,11 +1428,14 @@ class ArrowGenerator(Generator):
         file: File,
         index: int,
         source_kwargs: dict[str, Any] | None,
+        sys_obj: Sys | None = None,
     ):
-        vals = [obj]
+        vals: list[Any] = [obj]
         if source_kwargs is not None:
             arrow_file = ArrowRow(file=file, index=index, kwargs=source_kwargs)
             vals = [arrow_file, *vals]
+        if sys_obj is not None:
+            vals = [sys_obj, *vals]
 
         if self.output is not None and len(self.output.values) == 1:
             # A single output signal takes its value itself, not a list of values.
@@ -1928,6 +1448,7 @@ class ArrowGenerator(Generator):
         self,
         record: dict[str, Any],
         hf_schema: tuple["Features", dict[str, "DataType"]] | None,
+        arrow_schema: pa.Schema | None = None,
     ):
         names = self.columns or list(record)
         fields = self.output_schema.model_fields
@@ -1935,14 +1456,168 @@ class ArrowGenerator(Generator):
         for (field, field_info), name in zip(fields.items(), names, strict=False):
             value = record.get(name)
             anno = field_info.annotation
-            if hf_schema and (feat := hf_schema[0].get(name)) is not None:
+            if (
+                value is not None
+                and hf_schema
+                and (feat := hf_schema[0].get(name)) is not None
+            ):
                 from datachain.lib.hf import convert_feature
 
                 value = convert_feature(value, feat, anno)
-            elif value is not None and ModelStore.is_pydantic(anno):
-                value = anno(**value)  # type: ignore[misc]
+            elif value is not None:
+                col_type = (
+                    arrow_schema.field(name).type
+                    if arrow_schema is not None
+                    and arrow_schema.get_field_index(name) >= 0
+                    else None
+                )
+                value = _coerce_arrow_value(value, col_type, anno)
             values[field] = value
         return self.output_schema(**values)
+
+
+def _coerce_arrow_value(
+    value: Any,
+    arrow_type: pa.DataType | None,
+    anno: Any,
+) -> Any:
+    if value is None:
+        return None
+    inner = unwrap_optional(anno)[0]
+    if isinstance(value, list) and is_sequence_annotation(inner):
+        args = get_args(inner)
+        if args:
+            item_anno = args[0]
+            item_type = (
+                arrow_type.value_type
+                if arrow_type is not None
+                and (
+                    pa.types.is_list(arrow_type)
+                    or pa.types.is_large_list(arrow_type)
+                    or pa.types.is_fixed_size_list(arrow_type)
+                )
+                else None
+            )
+            if (
+                item_type is None
+                or pa.types.is_struct(item_type)
+                or pa.types.is_list(item_type)
+                or pa.types.is_large_list(item_type)
+                or pa.types.is_fixed_size_list(item_type)
+                or ModelStore.to_pydantic(unwrap_optional(item_anno)[0]) is not None
+            ):
+                return [
+                    _coerce_arrow_value(item, item_type, item_anno) for item in value
+                ]
+        return value
+    if isinstance(value, dict) and (model := ModelStore.to_pydantic(inner)) is not None:
+        mfields = model.model_fields
+        field_names = list(mfields)
+        if arrow_type is not None and pa.types.is_struct(arrow_type):
+            raw_fields = [arrow_type.field(i) for i in range(arrow_type.num_fields)]
+            raw_names = [f.name for f in raw_fields]
+            raw_types: dict[str, pa.DataType] = {f.name: f.type for f in raw_fields}
+        else:
+            raw_names = list(value)
+            raw_types = {}
+        norm_by_raw = {
+            orig: norm for norm, orig in normalize_col_names(raw_names).items()
+        }
+        aliases = (
+            model._model_fields_by_aliases()
+            if hasattr(model, "_model_fields_by_aliases")
+            else {}
+        )
+        remapped: dict[str, Any] = {}
+        for idx, raw_name in enumerate(raw_names):
+            if raw_name not in value:
+                continue
+            if raw_name in mfields:
+                target_name = raw_name
+            elif raw_name in aliases:
+                target_name = aliases[raw_name][0]
+            elif (norm := norm_by_raw.get(raw_name)) is not None and norm in mfields:
+                target_name = norm
+            elif len(raw_names) == len(field_names):
+                target_name = field_names[idx]
+            else:
+                target_name = raw_name
+            child_anno = (
+                mfields[target_name].annotation if target_name in mfields else Any
+            )
+            remapped[target_name] = _coerce_arrow_value(
+                value[raw_name], raw_types.get(raw_name), child_anno
+            )
+        return model(**remapped)
+    return value
+
+
+def _iter_limited_column(
+    scan: Callable[[], Iterator[pa.RecordBatch]], col_name: str, limit: int | None
+) -> Iterator[pa.Array]:
+    remaining = limit
+    with safe_closing(scan()) as batches:
+        for batch in batches:
+            if not batch.num_rows:
+                continue
+            if remaining is not None:
+                if remaining <= 0:
+                    break
+                batch = batch.slice(0, remaining)
+                remaining -= batch.num_rows
+            yield batch.column(col_name)
+
+
+def _unique_int64_column(
+    scan: Callable[[], Iterator[pa.RecordBatch]],
+    col_name: str,
+    limit: int | None = None,
+) -> bool:
+    """Return True iff every value in ``col_name`` (up to ``limit``) is non-null
+    and unique, using an O(1)-memory monotonic fast path."""
+    prev_max: int | None = None
+    monotonic = True
+    with safe_closing(_iter_limited_column(scan, col_name, limit)) as cols:
+        for col in cols:
+            if col.null_count:
+                return False
+            arr = col.to_numpy(zero_copy_only=False)
+            if (prev_max is not None and int(arr[0]) <= prev_max) or (
+                len(arr) > 1 and not bool(np.all(arr[1:] > arr[:-1]))
+            ):
+                if len(np.unique(arr)) != len(arr):
+                    return False
+                monotonic = prev_max is None and next(cols, None) is None
+                break
+            prev_max = int(arr[-1])
+    if monotonic:
+        return True
+    seen: set[int] = set()
+    for col in _iter_limited_column(scan, col_name, limit):
+        if col.null_count:
+            return False
+        vals = col.to_pylist()
+        before = len(seen)
+        seen.update(vals)
+        if len(seen) != before + len(vals):
+            return False
+    return True
+
+
+def derive_sys_rand(sys_ids: Any) -> pa.Array:
+    with np.errstate(over="ignore"):
+        z = np.asarray(sys_ids, dtype=np.uint64) + np.uint64(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        z = (z ^ (z >> np.uint64(31))) & np.uint64(DataTable.MAX_RANDOM)
+    return pa.array(z.astype(np.int64), type=pa.int64())
+
+
+def _sys_objs(n: int, ext_sys: tuple[pa.Array, pa.Array] | None) -> list[Sys | None]:
+    if ext_sys is None:
+        return [None] * n
+    sids, srands = ext_sys[0].to_pylist(), ext_sys[1].to_pylist()
+    return [Sys(id=i, rand=r) for i, r in zip(sids, srands, strict=True)]
 
 
 def column_values(column: pa.Array, from_json: bool) -> list[Any]:
@@ -1956,11 +1631,17 @@ def column_values(column: pa.Array, from_json: bool) -> list[Any]:
 
 def json_columns(schema: pa.Schema | None) -> set[str]:
     """The columns files written by DataChain with this schema store as JSON."""
-    signal_schema = _get_datachain_schema(schema)
+    signal_schema = get_datachain_schema(schema)
     if signal_schema is None:
         return set()
-    fields = export_schema(signal_schema)
-    return {f.name for f in fields if isinstance(f.type, pa.JsonType)}
+    fields = parquet_schema(signal_schema)
+    actual = {f.name for f in (schema or ()) if isinstance(f.type, pa.JsonType)}
+    return {
+        f.name
+        for f in fields
+        if isinstance(f.type, pa.JsonType)
+        or (f.name in actual and f.type != pa.string())
+    }
 
 
 def _dataset_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -1971,29 +1652,187 @@ def _dataset_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
-def _file_dataset(
+def _is_hive_scalar_type(t: pa.DataType) -> bool:
+    return not isinstance(t, pa.BaseExtensionType) and (
+        pa.types.is_integer(t)
+        or pa.types.is_floating(t)
+        or pa.types.is_boolean(t)
+        or pa.types.is_string(t)
+        or pa.types.is_large_string(t)
+        or pa.types.is_binary(t)
+        or pa.types.is_timestamp(t)
+    )
+
+
+def _hive_partition_keys(path: str) -> list[str]:
+    parts = path.replace("\\", "/").split("/")[:-1]
+    seen: list[str] = []
+    for seg in parts:
+        if "=" in seg:
+            key = unquote(seg.split("=", 1)[0])
+            if key and key not in seen:
+                seen.append(key)
+    return seen
+
+
+def _open_parquet_dataset(
+    fs_path: str,
+    fs: Any,
+    kwargs: dict[str, Any],
+) -> Dataset:
+    partitioning = kwargs.get("partitioning")
+    hive_keys = _hive_partition_keys(fs_path) if partitioning == "hive" else []
+    if (
+        not hive_keys
+        and set(kwargs) <= {"format", "partitioning"}
+        and partitioning
+        in (
+            None,
+            "hive",
+        )
+    ):
+        if isinstance(fs, pa.fs.FileSystem):
+            pa_fs = fs
+        elif isinstance(fs, LocalFileSystem):
+            pa_fs = pa.fs.LocalFileSystem()
+        else:
+            pa_fs = PyFileSystem(FSSpecHandler(fs))
+        fmt = (
+            kwargs["format"]
+            if isinstance(kwargs.get("format"), ParquetFileFormat)
+            else ParquetFileFormat()
+        )
+        # Keep the single fragment whose footer was read so downstream schema
+        # checks and row-group scans reuse its cached metadata instead of
+        # re-fetching the footer over the network.
+        frag = fmt.make_fragment(fs_path, pa_fs)
+        return FileSystemDataset([frag], frag.physical_schema, fmt, pa_fs)
+    if hive_keys:
+        raw_ds = dataset(fs_path, filesystem=fs, **{**kwargs, "partitioning": None})
+        if signal_schema := get_datachain_schema(raw_ds.schema):
+            pq_fields = {f.name: f for f in parquet_schema(signal_schema)}
+            existing = set(raw_ds.schema.names)
+            part_fields = [
+                f
+                for k in hive_keys
+                if k not in existing
+                and (f := pq_fields.get(k)) is not None
+                and _is_hive_scalar_type(f.type)
+            ]
+            if part_fields:
+                raw_frag = next(raw_ds.get_fragments())
+                hp = HivePartitioning(pa.schema(part_fields))
+                try:
+                    part_expr = hp.parse(raw_frag.path)
+                except pa.ArrowInvalid:
+                    pass
+                else:
+                    frag = raw_ds.format.make_fragment(
+                        raw_frag.path,
+                        raw_ds.filesystem,
+                        partition_expression=part_expr,
+                    )
+                    full_schema = pa.schema(
+                        [*raw_ds.schema, *part_fields],
+                        metadata=raw_ds.schema.metadata,
+                    )
+                    return FileSystemDataset(
+                        [frag], full_schema, raw_ds.format, raw_ds.filesystem
+                    )
+    return dataset(fs_path, filesystem=fs, **kwargs)
+
+
+def file_dataset(
     file: File,
     kwargs: dict[str, Any],
     schema: pa.Schema | None = None,
-    *,
     datachain_read: bool = False,
-    parts: tuple[int, list[tuple[int, bytes]]] | None = None,
+    use_cache: bool = True,
+    gen: ArrowGenerator | None = None,
     metadata_only: bool = False,
-) -> Dataset | _LanceDataset:
+) -> Dataset | _StructParquetDataset | LanceDataset | CsvDataset:
     file._raise_if_deleted()
-    if is_lance(kwargs.get("format")):
-        return _LanceDataset(
-            file, schema, datachain_read=datachain_read, metadata_only=metadata_only
+    if kwargs.get("format") == "lance":
+        return LanceDataset(
+            file,
+            schema,
+            datachain_read=datachain_read,
+            use_cache=use_cache,
+            metadata_only=metadata_only,
+            storage_options=kwargs.get("storage_options"),
         )
     fs_path = file.get_fs_path()
-    if cache_path := file.get_local_path():
-        fs: Any = ReferenceFileSystem({fs_path: [cache_path]})
-    else:
-        fs = pyarrow_fs(file, kwargs.get("format"), parts)
-    return dataset(fs_path, schema=schema, filesystem=fs, **kwargs)
+    reserved = 0
+    parts = None
+    if gen is not None:
+        with gen._parts_lock:
+            _, reserved, parts = gen._parts.get(id(file), (None, 0, None))
+    try:
+        limit = 1 if metadata_only else (gen._effective_nrows() if gen else None)
+        if use_cache and not file.location and (cache_path := file.get_local_path()):
+            fs: Any = ReferenceFileSystem({fs_path: [cache_path]})
+        else:
+            if (
+                parts is None
+                and gen is not None
+                and (columns := gen._parquet_columns(file))
+            ):
+                _, parts, _ = gen._read_parquet_parts(file, columns)
+            fs = pyarrow_fs(
+                file,
+                kwargs.get("format"),
+                parts,
+                bounded=limit is not None and "csv_options" in kwargs,
+            )
+        if (csv_opts := kwargs.get("csv_options")) is not None:
+            return CsvDataset(file, csv_opts, fs=fs, nrows=limit)
+        kw = {k: v for k, v in kwargs.items() if k != "hive_partitioning"}
+        if is_parquet(kw.get("format")):
+            ds = _open_parquet_dataset(fs_path, fs, kw)
+            if (hive := kwargs.get("hive_partitioning")) is not None:
+                expr = hive_expression(f"{file.source}/{file.path}", hive)
+                (raw_frag,) = ds.get_fragments()
+                frag = ds.format.make_fragment(raw_frag.path, ds.filesystem, expr)
+                ds = FileSystemDataset(
+                    [frag], with_fields(ds.schema, hive), ds.format, ds.filesystem
+                )
+            if limit is not None and not metadata_only:
+                # The scanner prebuffers column chunks across all selected row groups.
+                (frag,) = ds.get_fragments()
+                groups = []
+                remaining = limit
+                for group in frag.row_groups:
+                    if remaining <= 0:
+                        break
+                    groups.append(group.id)
+                    remaining -= group.num_rows
+                ds = FileSystemDataset(
+                    [frag.subset(row_group_ids=groups)],
+                    ds.schema,
+                    ds.format,
+                    ds.filesystem,
+                )
+            check_format_version(file.path, format_version(ds.schema))
+            decoded = decode_struct_schema(ds.schema, datachain_read)
+            if decoded != ds.schema:
+                return _StructParquetDataset(ds, decoded, target=schema)
+            if schema is not None and ds.schema != schema:
+                return FileSystemDataset(
+                    list(ds.get_fragments()), schema, ds.format, ds.filesystem
+                )
+            return ds
+        ds = dataset(fs_path, schema=schema, filesystem=fs, **kw)
+        check_format_version(file.path, format_version(ds.schema))
+        return ds
+    except BaseException:
+        if gen is not None:
+            with gen._parts_lock:
+                gen._parts.pop(id(file), None)
+            gen._release_parts_bytes(reserved)
+        raise
 
 
-def _tabular_generator(
+def tabular_generator(
     chain: "DataChain | None",
     output: Any,
     column: str,
@@ -2003,28 +1842,29 @@ def _tabular_generator(
     nrows: int | None = None,
     schemas: list[pa.Schema] | None = None,
     name: str | None = None,
+    schemas_null_free: set[str] | None = None,
     **kwargs: Any,
 ) -> tuple[ArrowGenerator, dict[str, Any]]:
     format = kwargs.setdefault("format", "lance")
     schema, read, written_by_datachain = None, None, None
     col_names = output if isinstance(output, Sequence) else None
     infer = bool(col_names) or not output
-    from_types = infer or isinstance(output, dict)
+    from_types = infer
     try:
-        ordered = (
-            schemas
-            if schemas is not None
-            else file_schemas(chain, **kwargs)  # type: ignore[arg-type]
-            if infer
-            else None
-        )
+        ordered = schemas
+        null_free: set[str] = schemas_null_free or set()
+        if infer and ordered is None:
+            ordered, null_free = file_schemas(chain, **kwargs)  # type: ignore[arg-type]
         if infer:
             assert ordered is not None
             schema, output, read = infer_output(
-                ordered, col_names, columns, source and not column
+                ordered, null_free, col_names, columns, source and not column
             )
         if isinstance(output, dict):
-            model = dict_to_data_model(model_name or column or "", output)
+            declared = infer and is_written_by_datachain(schema)
+            model = dict_to_data_model(
+                model_name or column or "", output, optional=not declared
+            )
         else:
             model = output
         if not infer:
@@ -2038,8 +1878,6 @@ def _tabular_generator(
             )
             written_by_datachain = schema is not None
     except (ValueError, pa.ArrowTypeError) as e:
-        from datachain.lib.dc.utils import DatasetPrepareError
-
         raise DatasetPrepareError(
             name if name is not None else chain.name,  # type: ignore[union-attr]
             e,
@@ -2070,31 +1908,745 @@ def _tabular_generator(
     )
 
 
-def file_schemas(chain: "DataChain", **kwargs) -> list[pa.Schema]:
-    """Return the schema of each file in the chain, by path, so the first file
-    gives the saved DataChain schema, as in `read_columns`."""
+_EXT_CHANGED_HINT = "Restore the original file or register/save a new dataset version."
+
+
+@contextmanager
+def _local_scan(client: "Client | None", file: File) -> Iterator[None]:
+    try:
+        yield
+    except FileChangedError as e:
+        if client is None:
+            raise
+        change = (
+            f"{e.change}, a git checkout or branch switch may be the cause"
+            if isinstance(client.fs, LocalFileSystem)
+            else e.change
+        )
+        raise FileChangedError(e.source, e.path, change, hint=_EXT_CHANGED_HINT) from e
+    except FileNotFoundError as e:
+        if client is None or not isinstance(client.fs, LocalFileSystem):
+            raise
+        h = "a git checkout or branch switch may be the cause"
+        m = (
+            f"{file.source}/{file.path} is missing"
+            if e.errno
+            else f"{str(e).split('. Re-run ', 1)[0]}; file changed"
+        )
+        raise (
+            FileNotFoundError(e.errno, f"{m} ({h})", e.filename)
+            if e.errno
+            else FileNotFoundError(f"{m} ({h})")
+        ) from e
+
+
+def _resolve_ext_uri(raw_uri: str, catalog: Any) -> tuple[str, bool]:
+    loc = _ext_storage.is_local_storage_uri(raw_uri)
+    try:
+        if loc and not catalog._allows_local_storage():
+            raise ValueError(
+                f"Local path ({raw_uri!r}) is not accessible with this metastore"
+            )
+        return _ext_storage.resolve_storage_uri(raw_uri, catalog.project_root), loc
+    except ValueError as exc:
+        raise DataChainError(str(exc)) from exc
+
+
+def _external_storage_format(version: "DatasetVersion") -> tuple[dict[str, Any], str]:
+    storage = version.storage
+    fmt = storage.get("format") if isinstance(storage, dict) else None
+    if not isinstance(storage, dict) or fmt not in DATASET_FORMATS:
+        raise DataChainError(
+            f"Unsupported dataset storage format {fmt!r}; please upgrade datachain"
+        )
+    try:
+        _ext_storage.validate_storage(storage, complete=True)
+    except ValueError as exc:
+        raise DataChainError(
+            "Unsupported dataset storage descriptor; please upgrade datachain"
+        ) from exc
+    return storage, fmt
+
+
+@contextmanager
+def _open_pinned_lance_table(
+    tbl: dict[str, Any], session: "Session"
+) -> Iterator[tuple[Any, File, dict[str, Any], bool]]:
+    resolved_uri, is_local = _resolve_ext_uri(tbl["uri"], session.catalog)
+    t_file = File.at(resolved_uri.rstrip("/\\"), session=session)
+    t_file._set_stream(session.catalog, caching_enabled=False)
+    client = session.catalog.get_client(t_file.source)
+    table_spec = {
+        "source": t_file.source,
+        "path": t_file.path,
+        "version": tbl["version"],
+        "timestamp": tbl["timestamp"],
+    }
+    with _local_scan(client, t_file):
+        yield open_lance_dataset(t_file, table_spec), t_file, table_spec, is_local
+
+
+def _iter_pinned_files(
+    storage: dict[str, Any], session: "Session", *, caching_enabled: bool
+) -> Iterator[tuple[File, bool]]:
+    for entry in storage["files"]:
+        resolved_uri, is_local = _resolve_ext_uri(entry["uri"], session.catalog)
+        file = decode_storage_file(entry, File.at(resolved_uri, session=session))
+        file._set_stream(session.catalog, caching_enabled=caching_enabled)
+        yield file, is_local
+
+
+def verify_external_storage(version: "DatasetVersion", session: "Session") -> None:
+    """Verify that an external dataset version's pinned storage is accessible
+    and unchanged without reading its rows."""
+    storage, _ = _external_storage_format(version)
+    if "table" in storage:
+        with _open_pinned_lance_table(storage["table"], session):
+            return
+    for file, _ in _iter_pinned_files(storage, session, caching_enabled=False):
+        client = session.catalog.get_client(file.source)
+        with _local_scan(client, file):
+            client.check_unchanged(file)
+
+
+def external_arrow_generator(
+    version: "DatasetVersion",
+    session: "Session",
+    settings: dict[str, Any],
+    *,
+    input_schema: pa.Schema | None = None,
+) -> tuple[list[File], ArrowGenerator]:
+    storage, fmt = _external_storage_format(version)
+    col_types = {
+        k: v
+        for k, v in (version.schema or {}).items()
+        if k not in ("sys__id", "sys__rand")
+    }
+    user_schema = (
+        SignalSchema.deserialize(version.feature_schema)
+        if version.feature_schema
+        else SignalSchema.from_column_types(col_types)
+    ).clone_without_sys_signals()
+    ds_kwargs = csv_dataset_kwargs(
+        fmt, storage.get("options"), signal_schema=user_schema
+    )
+    files: list[File] = []
+    file_entries: dict[tuple[str, str], int] = {}
+    table_spec: dict[str, Any] | None = None
+    table_fragments: dict[str, int] | None = None
+    any_local = False
+    if "table" in storage:
+        with _open_pinned_lance_table(storage["table"], session) as (
+            lds,
+            t_file,
+            table_spec,
+            any_local,
+        ):
+            input_schema = decode_struct_schema(lds.schema, validate_metadata=True)
+            table_fragments = {}
+            for idx, frag in enumerate(lds.get_fragments()):
+                df = frag.data_files()[0]
+                f_path = f"{t_file.path}/data/{df.path}".lstrip("/")
+                f = File(
+                    source=t_file.source, path=f_path, size=df.file_size_bytes or 0
+                )
+                f._set_stream(session.catalog, caching_enabled=False)
+                file_entries[(f.source, f.path)] = idx << ID_BITS
+                table_fragments[f.path] = frag.fragment_id
+                files.append(f)
+    else:
+        for idx, (file, loc) in enumerate(
+            _iter_pinned_files(
+                storage, session, caching_enabled=bool(settings.get("cache"))
+            )
+        ):
+            any_local = any_local or loc
+            file_entries[(file.source, file.path)] = idx << ID_BITS
+            files.append(file)
+        if input_schema is None:
+            file = files[0]
+            client = session.catalog.get_client(file.source)
+            is_local = isinstance(client.fs, LocalFileSystem)
+            with (
+                _local_scan(client, file),
+                safe_closing(
+                    file_dataset(
+                        file, ds_kwargs, use_cache=not is_local, metadata_only=True
+                    )
+                ) as ds,
+            ):
+                input_schema = ds.schema
+        if part := storage.get("partitioning"):
+            hive = hive_partitioning([e["uri"] for e in storage["files"]], input_schema)
+            if hive is None or set(hive[0].names) != set(part["fields"]):
+                raise DataChainError("Files don't match the version's partitioning")
+            ds_kwargs["hive_partitioning"] = hive[0]
+            input_schema = with_fields(input_schema, hive[0])
+
+    full_schema = SignalSchema({"sys": Sys}) | user_schema
+    is_dc = is_written_by_datachain(input_schema)
+    model = dict_to_data_model(
+        "", user_schema.values, original_names=list(user_schema.values), optional=False
+    )
+    gen = ArrowGenerator(
+        input_schema=input_schema, output_schema=model, source=False,
+        columns=None if is_dc else list(input_schema.names),
+        written_by_datachain=is_dc, output_from_types=True, projectable=True,
+        **ds_kwargs,
+    )  # fmt: skip
+    gen._is_external = True
+    gen._file_entries = file_entries
+    gen._table_spec = table_spec
+    gen._table_fragments = table_fragments
+    gen._multi_file = table_spec is None and len(files) > 1
+    if any_local or fmt == "lance":
+        gen._prefetch = 0
+    elif (prefetch := settings.get("prefetch")) is not None:
+        gen._prefetch = prefetch
+    sign = UdfSignature.parse(
+        "", {}, func=gen, params=None, output=full_schema.values, is_generator=True
+    )
+    DataModel.register(list(sign.output_schema.values.values()))
+    gen._init(sign, SignalSchema({"file": File}), None)
+    return files, gen
+
+
+def _external_preview(
+    version: "DatasetVersion", session: "Session", input_schema: pa.Schema | None
+) -> list[dict[str, Any]]:
+    files, gen = external_arrow_generator(
+        version, session, {}, input_schema=input_schema
+    )
+    output = OutputRows(gen, session.catalog.warehouse)
+    stored: list[Sequence[Any]] = []
+    with gen._teardown_on_exit():
+        for file in files:
+            gen.nrows = DATASET_PREVIEW_ROWS - len(stored)
+            with safe_closing(gen.process(file)) as results:
+                for result in results:
+                    if isinstance(result, pa.RecordBatch):
+                        batch = output.encode_batch(result)
+                        if isinstance(batch, pa.RecordBatch):
+                            stored.extend(zip(*batch.to_pydict().values(), strict=True))
+                        else:
+                            stored.extend(batch)
+                    else:
+                        stored.append(output(result))
+            if len(stored) == DATASET_PREVIEW_ROWS:
+                break
+    return [
+        dict(zip(output.names, row, strict=True))
+        for row in output.codec.decode_rows(stored)
+    ]
+
+
+def _file_datasets(chain: "DataChain", **kwargs) -> Iterator[Dataset | LanceDataset]:
     kwargs = _dataset_kwargs(kwargs)
-    files = chain.order_by("file.path").to_values("file")
+    for (file,) in chain.to_iter("file"):
+        yield file_dataset(file, kwargs, metadata_only=True)  # type: ignore[arg-type]
 
-    def file_schema(file: File) -> pa.Schema:
-        with safe_closing(_file_dataset(file, kwargs, metadata_only=True)) as ds:
-            schema = ds.schema
-        _check_type_tags(file, schema)
-        _check_dropped_writer_fields(file, schema)
-        return schema
 
-    # one remote footer read per file
+def file_schemas(chain: "DataChain", **kwargs) -> tuple[list[pa.Schema], set[str]]:
+    """Return the schema of each file in the chain, by path, so the first file
+    gives the saved DataChain schema, as in `read_columns`, and the signals and
+    columns no file written by DataChain holds a null in."""
+    files: list[File] = chain.order_by("file.path").to_values("file")  # type: ignore[assignment]
+    schemas, null_free, _ = schemas_from_files(files, **kwargs)
+    for file, schema in zip(files, schemas, strict=True):
+        check_file_schema(file, schema)
+    return schemas, null_free
+
+
+def schemas_from_files(
+    files: Sequence[File],
+    *,
+    count_rows: bool = False,
+    **kwargs: Any,
+) -> tuple[list[pa.Schema], set[str], int | None]:
+    kwargs = _dataset_kwargs(kwargs)
+    fmt = kwargs.get("format")
+
+    def file_schema(file: File) -> tuple[pa.Schema, set[str], int | None]:
+        file._raise_if_deleted()
+        use_cache = not isinstance(file.get_fs(), LocalFileSystem)
+        with safe_closing(
+            file_dataset(file, kwargs, use_cache=use_cache, metadata_only=True)
+        ) as ds:
+            schema, null_free, rows = ds.schema, null_free_columns(ds), None
+            if count_rows and isinstance(ds, LanceDataset):
+                rows = ds.num_rows
+            elif (
+                count_rows
+                and is_parquet(fmt)
+                and isinstance(ds, (Dataset, _StructParquetDataset))
+            ):
+                rows = sum(f.metadata.num_rows for f in ds.get_fragments())
+        return schema, null_free, rows
+
     with ThreadPoolExecutor(max(1, min(SCHEMA_READ_THREADS, len(files)))) as pool:
-        schemas = list(pool.map(file_schema, files))
-    if not schemas:
+        found = list(pool.map(file_schema, files))
+    if not found:
         raise ValueError(
             "Cannot infer schema (no files to process or can't access them)"
         )
-    return schemas
+    total = (
+        sum(r for _, _, r in found if r is not None)
+        if count_rows and all(r is not None for _, _, r in found)
+        else None
+    )
+    return [s for s, _, _ in found], set.intersection(*(n for _, n, _ in found)), total
+
+
+def _user_names(schema: pa.Schema) -> list[str]:
+    if is_written_by_datachain(schema):
+        return [c for c in schema.names if c not in ("sys.id", "sys.rand")]
+    return list(schema.names)
+
+
+def _norm_col(name: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "_", name.lower()).strip("_")
+
+
+def _bad_names(names: Sequence[str]) -> bool:
+    """Whether third-party column names are reserved, invalid or collide."""
+    norms = [_norm_col(c) for c in names]
+    return (
+        any(c.strip().lower().startswith(("sys.", "sys__")) for c in names)
+        or any(
+            not n.isidentifier()
+            or n in ("sys", "sys_id", "sys_rand")
+            or (n.startswith("model_") and hasattr(BaseModel, n))
+            for n in norms
+        )
+        or len(set(norms)) != len(norms)
+    )
+
+
+def parse_schema_arg(
+    schema: Any, *, header: bool = True
+) -> tuple[SignalSchema | None, list[str] | None]:
+    if not header and schema is None:
+        raise DataChainParamsError("schema is required when header=False")
+    if schema is None:
+        return None, None
+    if isinstance(schema, Sequence) and not isinstance(schema, (str, bytes, bytearray)):
+        if not schema or not all(isinstance(c, str) and c for c in schema):
+            raise DataChainParamsError(
+                "schema sequence must be a non-empty list of column names"
+            )
+        return None, list(schema)
+    if isinstance(schema, dict) and schema and all(isinstance(k, str) for k in schema):
+        return SignalSchema(schema), None
+    if ModelStore.is_pydantic(schema) and schema.model_fields:
+        annos = {k: v.annotation for k, v in schema.model_fields.items()}
+        return SignalSchema(annos), None  # type: ignore[arg-type]
+    raise DataChainParamsError(f"Invalid schema: {schema!r}")
+
+
+def _raw_header(schema: pa.Schema) -> list[str]:
+    if raw := (schema.metadata or {}).get(b"datachain:raw_cols"):
+        return json.loads(raw)
+    return _user_names(schema)
+
+
+def _missing_stored_fields(schema: pa.Schema, dc: SignalSchema) -> list[pa.Field]:
+    present = set(schema.names)
+    present.update(
+        name
+        for name, _, writer_lacked in missing_file_columns(schema, dc)
+        if writer_lacked
+    )
+    return [f for f in parquet_schema(dc) if f.name not in present]
+
+
+def _check_stored_columns(ds_name: str, schema: pa.Schema) -> None:
+    """Raise unless the file stores every column its DataChain schema declares."""
+    if (dc := get_datachain_schema(schema)) is None:
+        return
+    if missing := _missing_stored_fields(schema, dc.clone_without_sys_signals()):
+        raise DatasetPrepareError(
+            ds_name,
+            f"Columns {[f.name for f in missing]} are not stored in the files "
+            "or their Hive directories",
+        )
+
+
+def hive_partitioning(
+    uris: Sequence[str], schema: pa.Schema
+) -> tuple[pa.Schema, set[str]] | None:
+    """The Hive partition fields of the files and those no path holds a null in:
+    the columns a DataChain schema declares but the files don't store, or else
+    the keys of the directories, as int if every value is an int64, else str."""
+    dirs = [_ext_storage.hive_dirs(u) for u in uris]
+    keys = dirs[0].keys()
+    if (dc := get_datachain_schema(schema)) is not None:
+        types = {f.name: f.type for f in _missing_stored_fields(schema, dc)}
+    elif _bad_names([*schema.names, *keys]) or any(d.keys() != keys for d in dirs):
+        return None
+    else:
+        types = {k: _hive_type([d[k] for d in dirs]) for k in keys}
+    if not types or any(not types.keys() <= d.keys() for d in dirs):
+        return None
+    free = {k for k in types if all(d[k] is not None for d in dirs)}
+    return pa.schema([(k, types[k]) for k in keys if k in types]), free
+
+
+def _hive_type(values: Sequence[bytes | None]) -> pa.DataType:
+    given = [v for v in values if v is not None]
+    ints = all(_HIVE_INT.fullmatch(v) and -(1 << 63) <= int(v) < 1 << 63 for v in given)
+    return pa.int64() if given and ints else pa.string()
+
+
+def with_fields(schema: pa.Schema, fields: pa.Schema) -> pa.Schema:
+    return pa.schema([*schema, *fields], metadata=schema.metadata)
+
+
+def hive_expression(uri: str, schema: pa.Schema) -> pc.Expression:
+    """A file's values of the Hive partition fields, as the filter they meet."""
+    expr, values = pc.scalar(True), _ext_storage.hive_dirs(uri)
+    for f in schema:
+        if (v := values[f.name]) is None:
+            expr &= pc.field(f.name).is_null()
+        else:
+            s = pa.scalar(v if pa.types.is_binary(f.type) else v.decode())
+            expr &= pc.field(f.name) == s.cast(f.type)
+    return expr
+
+
+def _hf_feature_sig(s: pa.Schema, cols: list[str]) -> dict[str, Any] | None:
+    if not (s.metadata and b"huggingface" in s.metadata):
+        return None
+    from datachain.lib.hf import schema_from_arrow
+
+    feats_dict = schema_from_arrow(s).to_dict()
+    return {k: feats_dict[k] for k in cols if k in feats_dict}
+
+
+def _check_consistent_schemas(ds_name: str, schemas: list[pa.Schema]) -> None:
+    def _sig(s: pa.Schema) -> Any:
+        cols = _user_names(s)
+        dc_s = get_datachain_schema(s)
+        sigs = dc_s.clone_without_sys_signals().values.items() if dc_s else None
+        return (
+            _raw_header(s),
+            [(f.name, f.type) for f in s if f.name in cols],
+            sigs
+            and SignalSchema({k: unwrap_optional(v)[0] for k, v in sigs}).serialize(),
+            _hf_feature_sig(s, cols),
+        )
+
+    sig_0 = _sig(schemas[0])
+    for s in schemas[1:]:
+        if (got := _sig(s)) != sig_0:
+            if sig_0[:2] == got[:2] and sig_0[3] != got[3]:
+                raise DatasetPrepareError(
+                    ds_name,
+                    f"Inconsistent Hugging Face features across registered files: "
+                    f"expected {sig_0[3]}, got {got[3]}",
+                )
+            a, b = (sig_0[1], got[1]) if sig_0[0] == got[0] else (sig_0[0], got[0])
+            raise DatasetPrepareError(
+                ds_name,
+                f"Inconsistent physical columns across registered files: "
+                f"expected {a}, got {b}",
+            )
+
+
+def resolve_registered_schema(
+    ds_name: str,
+    schemas: list[pa.Schema],
+    null_free: set[str],
+    declared: SignalSchema | None,
+    col_names: list[str] | None = None,
+) -> SignalSchema:
+    if len({is_written_by_datachain(s) for s in schemas}) > 1:
+        raise DatasetPrepareError(
+            ds_name,
+            "Cannot mix files written by DataChain with other files in one dataset",
+        )
+    is_dc = is_written_by_datachain(schemas[0])
+    if not (expected := _user_names(schemas[0])):
+        raise DatasetPrepareError(ds_name, "Registered files contain no user columns")
+    _check_consistent_schemas(ds_name, schemas)
+    norms = [] if is_dc else [_norm_col(c) for c in expected]
+    if not is_dc and _bad_names(expected):
+        raise DatasetPrepareError(
+            ds_name, f"Column names {expected} are invalid or collide"
+        )
+    _check_stored_columns(ds_name, schemas[0])
+    try:
+        dc_0 = get_datachain_schema(schemas[0])
+        merged_schema = pa.unify_schemas(schemas) if len(schemas) > 1 else schemas[0]
+        inferred = SignalSchema(
+            optional_unless_null_free(
+                dc_0.clone_without_sys_signals().values, null_free
+            )
+            if dc_0 is not None
+            else schema_to_output(merged_schema, norms, external=True)[0]
+        )
+        target = list(inferred.values) if is_dc else expected
+        want = list(declared.values) if declared is not None else col_names
+        if want is not None:
+            if any(not k.isidentifier() or _norm_col(k) == "sys" for k in want):
+                raise DatasetPrepareError(ds_name, "Signal name 'sys' is reserved")
+            if not (
+                want == target
+                if is_dc
+                else len(want) == len(target)
+                and all(
+                    c in (r, n) for c, r, n in zip(want, expected, norms, strict=True)
+                )
+            ):
+                raise DatasetPrepareError(
+                    ds_name,
+                    f"Schema fields {want} do not match file columns {target}",
+                )
+        if declared is None:
+            return inferred
+        if b"datachain:raw_cols" not in (schemas[0].metadata or {}):
+            for (f, a), p, st in zip(
+                declared.values.items(),
+                target,
+                inferred.values.values(),
+                strict=True,
+            ):
+                _check_output_shape(f, a, p, st, null_free)
+        return declared
+    except (DatasetPrepareError, DataChainParamsError):
+        raise
+    except (ValueError, TypeError, pa.ArrowException) as exc:
+        raise DatasetPrepareError(ds_name, exc) from exc
+
+
+def _field_leaves(
+    fields: Iterable[pa.Field], prefix: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], int]]:
+    for f in fields:
+        p = (*prefix, f.name)
+        if pa.types.is_struct(f.type):
+            yield from _field_leaves(
+                (f.type.field(i) for i in range(f.type.num_fields)), p
+            )
+        else:
+            yield p, parquet_ranges.leaf_count(f.type)
+
+
+def _non_nullable_paths(
+    fields: Iterable[pa.Field], prefix: tuple[str, ...] = ()
+) -> set[str]:
+    """Return dot-separated field paths declared non-nullable at every level."""
+    out: set[str] = set()
+    for f in fields:
+        if f.nullable:
+            continue
+        path = (*prefix, f.name)
+        out.add(".".join(path))
+        if pa.types.is_struct(f.type):
+            out.update(
+                _non_nullable_paths(
+                    (f.type.field(i) for i in range(f.type.num_fields)), path
+                )
+            )
+    return out
+
+
+def _required_declared_paths(
+    declared: SignalSchema,
+    schemas: Sequence[pa.Schema],
+) -> dict[str, set[tuple[str, ...]]]:
+    """Map top-level physical column names to required (non-optional) nested
+    field paths requested by ``declared`` for third-party schemas."""
+    if not schemas or is_written_by_datachain(schemas[0]):
+        return {}
+    expected = _user_names(schemas[0])
+    norms = [_norm_col(c) for c in expected]
+    if len(declared.values) != len(expected):
+        return {}
+    col_paths: dict[str, set[tuple[str, ...]]] = {}
+
+    def _collect(anno: Any, root: str, sub: tuple[str, ...]) -> None:
+        kind = classify_field(anno)
+        if not kind.is_optional:
+            col_paths.setdefault(root, set()).add(sub)
+        if kind.is_model:
+            for fname, info in kind.inner.model_fields.items():
+                _collect(info.annotation, root, (*sub, fname))
+
+    for (sig_name, anno), raw, norm in zip(
+        declared.values.items(), expected, norms, strict=True
+    ):
+        if sig_name not in (raw, norm):
+            return {}
+        _collect(anno, raw, ())
+    return col_paths
+
+
+_OwnerT = TypeVar("_OwnerT")
+
+
+def _check_batch_nulls(
+    arr: pa.Array,
+    sub_paths: set[tuple[str, ...]],
+    root: str,
+    has_null: set[str],
+) -> None:
+    if () in sub_paths and arr.null_count > 0:
+        has_null.add(root)
+    if not pa.types.is_struct(arr.type):
+        return
+    base: pa.Array | None = None
+    for sub in sub_paths:
+        if not sub:
+            continue
+        if base is None:
+            base = arr.drop_null() if arr.null_count else arr
+        if len(base) == 0:
+            return
+        cur, cur_path = base, root
+        for i, part in enumerate(sub):
+            if (
+                not pa.types.is_struct(cur.type)
+                or (idx := cur.type.get_field_index(part)) < 0
+            ):
+                break
+            cur = cur.field(idx)
+            cur_path = f"{cur_path}.{part}"
+            if cur.null_count > 0 and sub[: i + 1] in sub_paths:
+                has_null.add(cur_path)
+            if i + 1 < len(sub):
+                if cur.null_count:
+                    cur = cur.drop_null()
+                if len(cur) == 0:
+                    break
+
+
+def validate_lance_null_free(
+    sources: Sequence[File] | LanceTableDataset,
+    schemas: Sequence[pa.Schema],
+    null_free: set[str],
+    declared: SignalSchema | None,
+) -> set[str]:
+    """Validate requested non-optional columns in third-party Lance files or a
+    Lance table by scanning only the requested unverified columns."""
+    if declared is None:
+        return null_free
+    needed: dict[str, set[tuple[str, ...]]] = {}
+    requested: set[str] = set()
+    for root, subs in _required_declared_paths(declared, schemas).items():
+        missing = {s for s in subs if ".".join((root, *s)) not in null_free}
+        if missing:
+            needed[root] = missing
+            requested.update(".".join((root, *s)) for s in missing)
+    if not needed:
+        return null_free
+    cols, total = list(needed), len(requested)
+    has_null: set[str] = set()
+    visited = False
+
+    def _scan_batches(batches: Iterable[pa.RecordBatch]) -> None:
+        nonlocal visited
+        for batch in batches:
+            visited = True
+            for col in cols:
+                _check_batch_nulls(batch.column(col), needed[col], col, has_null)
+            if len(has_null) >= total and requested <= has_null:
+                break
+
+    if isinstance(sources, LanceTableDataset):
+        _scan_batches(sources._ds.scanner(columns=cols).to_batches())
+    else:
+        for file in sources:
+            use_cache = not isinstance(file.get_fs(), LocalFileSystem)
+            with safe_closing(
+                LanceDataset(file, use_cache=use_cache, metadata_only=False)
+            ) as ds:
+                _scan_batches(ds.to_batches(columns=cols))
+            if len(has_null) >= total and requested <= has_null:
+                break
+    return null_free | (requested - has_null) if visited else null_free
+
+
+def _parquet_fragment(ds: _AnyDataset) -> ParquetFileFragment | None:
+    frag = (
+        next(ds.get_fragments(), None)
+        if isinstance(ds, (Dataset, _StructParquetDataset))
+        else None
+    )
+    return frag if isinstance(frag, ParquetFileFragment) else None
+
+
+def _parquet_null_free_owners(
+    md: "pq.FileMetaData", owners: Sequence[_OwnerT]
+) -> set[_OwnerT]:
+    if len(owners) != md.num_columns:
+        return set()
+    return set(owners) - {
+        owners[j]
+        for i in range(md.num_row_groups)
+        for j in range(md.num_columns)
+        if not _no_nulls(md.row_group(i).column(j).statistics)
+    }
+
+
+def _path_prefixes(paths: Iterable[tuple[str, ...]]) -> set[str]:
+    return {".".join(p[:k]) for p in paths for k in range(1, len(p) + 1)}
+
+
+def _third_party_null_free(ds: _AnyDataset) -> set[str]:
+    owners = [p for p, n in _field_leaves(ds.schema) for _ in range(n)]
+    if (frag := _parquet_fragment(ds)) is not None:
+        md = frag.metadata
+        free = _parquet_null_free_owners(md, owners) if md.num_row_groups else owners
+        return _path_prefixes(free)
+    if (isinstance(ds, LanceDataset) and ds.num_rows == 0) or (
+        isinstance(ds, LanceTableDataset) and ds._ds.count_rows() == 0
+    ):
+        return _path_prefixes(owners)
+    return _non_nullable_paths(ds.schema)
+
+
+def null_free_columns(ds: _AnyDataset) -> set[str]:
+    """Return the signals and columns of a file written by DataChain that hold no
+    nulls: from version 2, those its SignalSchema doesn't mark optional, else the
+    top-level columns that footer statistics show hold none in any leaf. A list's
+    leaf statistics also count empty lists, so they don't tell."""
+    if isinstance(ds, LanceTableDataset) and not ds.at_written_version():
+        # Another writer may have added nulls to a later version.
+        return set()
+    signal_schema = get_datachain_schema(ds.schema)
+    if signal_schema is None:
+        return _third_party_null_free(ds)
+    if format_version(ds.schema) in (2, 3):
+        return {
+            ".".join(path)
+            for path, anno, _, _ in signal_schema.get_flat_tree(include_sentinels=True)
+            if not unwrap_optional(anno)[1]
+        }
+    if (fragment := _parquet_fragment(ds)) is None:
+        return set()
+    fields = (
+        ds.schema if isinstance(ds, _StructParquetDataset) else fragment.physical_schema
+    )
+    owners = [f.name for f in fields for _ in range(parquet_ranges.leaf_count(f.type))]
+    lists = {f.name for f in fields if _is_list(f.type)}
+    return _parquet_null_free_owners(fragment.metadata, owners) - lists
+
+
+def _no_nulls(stats: "pq.Statistics | None") -> bool:
+    return stats is not None and stats.has_null_count and stats.null_count == 0
+
+
+def _is_list(col_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(col_type)
+        or pa.types.is_large_list(col_type)
+        or pa.types.is_fixed_size_list(col_type)
+    )
 
 
 def infer_output(
     schemas: list[pa.Schema],
+    null_free: set[str],
     col_names: Sequence[str] | None,
     columns: Sequence[str] | None,
     replace_source: bool,
@@ -2104,15 +2656,22 @@ def infer_output(
     take the columns read, in order).
 
     Files written by DataChain pick signals as `select()` does. With `columns` or
-    `col_names`, they can't be mixed with other files.
+    `col_names`, they can't be mixed with other files. A signal keeps its declared
+    type only where it, or its column, is in `null_free`, else it reads as optional.
     """
-    kinds = {_written_by_datachain(s) for s in schemas}
+    kinds = {is_written_by_datachain(s) for s in schemas}
     if (columns is not None or col_names) and len(kinds) > 1:
         raise ValueError(_MIXED_FILES)
-    signal_schema = _get_datachain_schema(schemas[0])
+    signal_schema = get_datachain_schema(schemas[0])
     if not signal_schema:
         schema, names = merge_schemas(schemas, columns)
         return schema, schema_to_output(schema, col_names or names)[0], None
+    values = optional_unless_null_free(signal_schema.values, null_free)
+    # Rows read get fresh ids, and keep a stored sys.rand.
+    values.pop("sys", None)
+    if any(_SYS_RAND in s.names for s in schemas):
+        values = {"sys": SysRand, **values}
+    signal_schema = SignalSchema(values)
 
     signals = _signal_paths(signal_schema, columns, replace_source)
     if columns is None:
@@ -2123,7 +2682,9 @@ def infer_output(
     if col_names:
         _check_fields_fit(len(col_names), len(signals))
         names = list(normalize_col_names(col_names))
-        return schema, dict(zip(names, signals.values(), strict=True)), list(signals)
+        # A model field read alone takes the rule its column follows.
+        types = optional_unless_null_free(signals, null_free).values()
+        return schema, dict(zip(names, types, strict=True)), list(signals)
     if columns is None:
         return schema, signals, None
     # Picked signals keep their names, as select() returns them.
@@ -2148,14 +2709,13 @@ def read_columns(
     """
     fragments = None
     if schema is None:
-        f0: Any = chain.order_by("file.path").limit(1).to_values("file")[0]
         with safe_closing(
-            _file_dataset(f0, _dataset_kwargs(kwargs), metadata_only=True)
+            next(_file_datasets(chain.order_by("file.path").limit(1), **kwargs))
         ) as ds:
             schema = ds.schema
             fragments = ds.get_fragments() if isinstance(ds, Dataset) else None
     fields = len(model.model_fields)
-    if signal_schema := _get_datachain_schema(schema):
+    if signal_schema := get_datachain_schema(schema):
         signals = _signal_paths(signal_schema, columns, replace_source)
         _check_fields_fit(fields, len(signals))
         for (field, info), (path, stored) in zip(
@@ -2199,8 +2759,7 @@ def merge_schemas(
     if columns is None:
         return pa.unify_schemas(schemas), None
     names = list(dict.fromkeys(n for s in schemas for n in s.names))
-    cleaned = normalize_col_names(names)
-    raw = {n: n for n in names} | cleaned
+    raw = col_name_map(names)
     if missing := [c for c in columns if c not in raw]:
         raise ValueError(f"Columns {missing} not found. Available columns: {names}")
     selected = [raw[c] for c in columns]
@@ -2214,7 +2773,7 @@ def merge_schemas(
     schema = pa.schema(
         [merged.field(c) for c in selected], metadata=schemas[0].metadata
     )
-    clean = {r: c for c, r in cleaned.items()}
+    clean = {r: c for c, r in normalize_col_names(names).items()}
     return schema, [clean[c] for c in selected]
 
 
@@ -2262,7 +2821,35 @@ def _is_read_source(name: str, anno: Any) -> bool:
     return name == "source" and unwrap_optional(anno)[0] is ArrowRow
 
 
-def _check_output_shape(field: str, anno: Any, path: str, stored: Any) -> None:
+def _types_match(a: Any, b: Any) -> bool:
+    a, b = unwrap_optional(a)[0], unwrap_optional(b)[0]
+    oa, ob = getattr(a, "__origin__", None), getattr(b, "__origin__", None)
+    if a == b or (a in (list, dict) and ob is a):
+        return True
+    if (ma := ModelStore.to_pydantic(a)) is not None and (
+        mb := ModelStore.to_pydantic(b)
+    ) is not None:
+        return list(ma.model_fields) == list(mb.model_fields) and all(
+            _types_match(fa.annotation, fb.annotation)
+            for fa, fb in zip(
+                ma.model_fields.values(), mb.model_fields.values(), strict=True
+            )
+        )
+    if oa is not None and oa is ob:
+        ga, gb = getattr(a, "__args__", ()), getattr(b, "__args__", ())
+        return len(ga) == len(gb) and all(
+            _types_match(x, y) for x, y in zip(ga, gb, strict=True)
+        )
+    return False
+
+
+def _check_output_shape(
+    field: str,
+    anno: Any,
+    path: str,
+    stored: Any,
+    null_free: Collection[str] | None = None,
+) -> None:
     """Raise unless the output field has the shape of the signal it reads: a model,
     optional where the signal is, a union of the same types, or a plain value,
     down through the fields it declares and the union arms' fields."""
@@ -2276,22 +2863,42 @@ def _check_output_shape(field: str, anno: Any, path: str, stored: Any) -> None:
             kind = f"a union of {arms}" if arms else "not a union"
             raise ValueError(f"output field {field} is {kind}, unlike {path}")
         if output_layout is None:
+            if null_free is not None:
+                if path not in null_free and not output_kind.is_optional:
+                    raise ValueError(
+                        f"output field {field} must be optional, as {path} can be None "
+                        "(use Optional)"
+                    )
+                if not _types_match(output_kind.inner, stored_kind.inner):
+                    raise ValueError(f"Field {field!r} type {anno} != {stored}")
             return
-    if stored_kind.is_optional and not output_kind.is_optional:
+    if (
+        path not in null_free if null_free is not None else stored_kind.is_optional
+    ) and not output_kind.is_optional:
         raise ValueError(
             f"output field {field} must be optional, as {path} can be None"
+            + (" (use Optional)" if null_free is not None else "")
         )
     # A union reads its own tag, so it may be optional where the signal isn't.
-    if output_kind.is_model and output_kind.is_optional and not stored_kind.is_optional:
+    if (
+        null_free is None
+        and output_kind.is_model
+        and output_kind.is_optional
+        and not stored_kind.is_optional
+    ):
         raise ValueError(
             f"output field {field} can't be optional, as {path} is never None"
         )
     if output_layout and stored_layout and not output_kind.is_model:
         for arm, stored_arm in zip(output_layout.arms, stored_layout.arms, strict=True):
             name = arm_selector(arm)
-            _check_output_shape(f"{field}.{name}", arm, f"{path}.{name}", stored_arm)
+            _check_output_shape(
+                f"{field}.{name}", arm, f"{path}.{name}", stored_arm, null_free
+            )
         return
     fields = stored_kind.inner.model_fields
+    if null_free is not None and list(output_kind.inner.model_fields) != list(fields):
+        raise ValueError(f"output field {field} fields do not match {path}")
     for name, info in output_kind.inner.model_fields.items():
         if name in fields:
             _check_output_shape(
@@ -2299,6 +2906,7 @@ def _check_output_shape(field: str, anno: Any, path: str, stored: Any) -> None:
                 info.annotation,
                 f"{path}.{name}",
                 fields[name].annotation,
+                null_free,
             )
 
 
@@ -2319,7 +2927,7 @@ def _picked_schema(schemas: list[pa.Schema], signals: Sequence[str]) -> pa.Schem
         pa.schema(
             [
                 f
-                for f in _decode_lance_schema(s, dc_read=True)
+                for f in decode_struct_schema(s, dc_read=True)
                 if _in_signals(f.name, signals)
             ],
             metadata=s.metadata,
@@ -2332,7 +2940,7 @@ def _picked_schema(schemas: list[pa.Schema], signals: Sequence[str]) -> pa.Schem
 def _unify_datachain_schemas(schemas: list[pa.Schema]) -> pa.Schema:
     """Unify the schemas of files written by DataChain. A column that one file
     stores as JSON text unifies as JSON, as each file is read with its own types."""
-    schemas = [_decode_lance_schema(s, dc_read=True) for s in schemas]
+    schemas = [decode_struct_schema(s, dc_read=True) for s in schemas]
     json_cols = {f.name for s in schemas for f in s if isinstance(f.type, pa.JsonType)}
     return pa.unify_schemas(
         [
@@ -2367,15 +2975,136 @@ def _parent_tags(
     return parents
 
 
+def _indices(start: int | pa.Array, batch: pa.RecordBatch) -> Iterable[int]:
+    """The file row index of each row of a batch, from its first row's index or
+    the indices themselves."""
+    if isinstance(start, int):
+        return range(start, start + batch.num_rows)
+    return start.to_pylist()
+
+
+def _contains_binary(t: pa.DataType) -> bool:
+    return (
+        pa.types.is_binary(t)
+        or pa.types.is_large_binary(t)
+        or pa.types.is_binary_view(t)
+        or any(_contains_binary(t.field(i).type) for i in range(t.num_fields))
+    )
+
+
+def _read_width(schema: pa.Schema, columns: list[str]) -> tuple[int, int]:
+    """Order reads of these columns from narrowest: one primitive column first."""
+    for name in columns:
+        i = schema.get_field_index(name)
+        if i < 0:
+            continue
+        t = schema.field(i).type
+        if len(columns) == 1 and pa.types.is_primitive(t):
+            return 0, t.bit_width
+        if _contains_binary(t):
+            return 2, len(columns)
+    return 1, len(columns)
+
+
+def _datachain_filter_fields(
+    schema: pa.Schema, signals: dict[str, Any]
+) -> dict[str, tuple[str, type]]:
+    """The columns of files written by DataChain that filters on the signals can
+    read, by DB name: leaves of a basic type outside an optional model or union,
+    as (column, python_type)."""
+    signal_schema = SignalSchema(signals)
+    names = set(schema.names)
+    fields = {}
+    for path, anno, has_subtree, _ in signal_schema.get_flat_tree():
+        db_name = DEFAULT_DELIMITER.join(path)
+        column = ".".join(path)
+        inner = unwrap_optional(anno)[0]
+        if (
+            has_subtree
+            or column not in names
+            or path[-1] == TYPE_TAG_FIELD
+            or signal_schema.enclosing_type_tag(db_name) is not None
+            or not filter_type_compatible(schema.field(column).type, inner)
+        ):
+            continue
+        fields[db_name] = (column, inner)
+    return fields
+
+
+_FILE_VALIDATORS = (
+    frozenset(File.__pydantic_decorators__.field_validators),
+    frozenset(File.__pydantic_decorators__.model_validators),
+)
+_PLAIN_SCALARS = (int, float, str, bool, bytes, datetime)
+_MUTATING_MODEL_CONFIG = (
+    "str_strip_whitespace",
+    "str_to_lower",
+    "str_to_upper",
+    "str_min_length",
+    "str_max_length",
+)
+
+
+def _is_value_preserving_model(
+    model: type["BaseModel"], visited: set[type[Any]]
+) -> bool:
+    if model in visited:
+        return True
+    dec, cfg = model.__pydantic_decorators__, model.model_config
+    if issubclass(model, File):
+        if (
+            not dec.field_validators.keys() <= _FILE_VALIDATORS[0]
+            or not dec.model_validators.keys() <= _FILE_VALIDATORS[1]
+        ):
+            return False
+    elif dec.field_validators or dec.model_validators:
+        return False
+    if any(cfg.get(k) not in (None, False) for k in _MUTATING_MODEL_CONFIG):
+        return False
+    visited.add(model)
+    return all(
+        not info.metadata and _is_value_preserving_anno(info.annotation, visited)
+        for info in model.model_fields.values()
+    )
+
+
+def _is_value_preserving_anno(anno: Any, seen: set[type[Any]] | None = None) -> bool:
+    inner, _ = unwrap_optional(anno)
+    origin = get_origin(inner)
+    if origin in (Annotated, Literal) or inner is Literal:
+        return False
+    if inner in _PLAIN_SCALARS or inner is Any:
+        return True
+    if origin in (Union, types.UnionType):
+        return all(
+            _is_value_preserving_anno(a, seen)
+            for a in get_args(inner)
+            if a is not type(None)
+        )
+    if (
+        inner in (dict, list)
+        or is_mapping_annotation(inner)
+        or (is_sequence_annotation(inner) and not is_tuple_annotation(inner))
+    ):
+        args = get_args(inner)
+        return not args or all(_is_value_preserving_anno(a, seen) for a in args)
+    if (model := ModelStore.to_pydantic(inner)) is not None:
+        return _is_value_preserving_model(model, set() if seen is None else seen)
+    return False
+
+
 def schema_to_output(
-    schema: pa.Schema, col_names: Sequence[str] | None = None
+    schema: pa.Schema,
+    col_names: Sequence[str] | None = None,
+    *,
+    external: bool = False,
 ) -> tuple[dict[str, type], list[str]]:
     """
     Generate UDF output schema from pyarrow schema.
     Returns a tuple of output schema and original column names (since they may be
     normalized in the output dict).
     """
-    signal_schema = _get_datachain_schema(schema)
+    signal_schema = get_datachain_schema(schema)
     if signal_schema:
         return signal_schema.values, list(signal_schema.values)
 
@@ -2390,21 +3119,23 @@ def schema_to_output(
     normalized_col_dict = normalize_col_names(col_names)
     col_names = list(normalized_col_dict)
 
-    hf_schema = _get_hf_schema(schema)
+    hf_schema = _get_hf_schema(schema, external=external)
     if hf_schema:
         return {
-            column: hf_type
-            for hf_type, column in zip(hf_schema[1].values(), col_names, strict=False)
+            col: t | None if external and f.nullable else t  # type: ignore[operator, misc]
+            for t, col, f in zip(hf_schema[1].values(), col_names, schema, strict=False)
         }, list(normalized_col_dict.values())
 
     output = {}
     for field, column in zip(schema, col_names, strict=False):
-        output[column] = _arrow_field_type_mapper(field, column)
+        output[column] = _arrow_field_type_mapper(field, column, external=external)
 
     return output, list(normalized_col_dict.values())
 
 
-def arrow_type_mapper(col_type: pa.DataType, column: str = "") -> type:  # noqa: PLR0911
+def arrow_type_mapper(  # noqa: PLR0911
+    col_type: pa.DataType, column: str = "", *, external: bool = False
+) -> type:
     """Convert pyarrow types to basic types."""
     if pa.types.is_timestamp(col_type):
         return datetime
@@ -2434,88 +3165,53 @@ def arrow_type_mapper(col_type: pa.DataType, column: str = "") -> type:  # noqa:
         or pa.types.is_fixed_size_list(col_type)
     ):
         item_type = _arrow_field_type_mapper(
-            col_type.value_field, column, nullable_scalars_only=True
+            col_type.value_field,
+            column,
+            nullable_scalars_only=True,
+            external=external,
         )
         return list[item_type]  # type: ignore[return-value, valid-type]
     if pa.types.is_struct(col_type):
         type_dict = {}
         for field in col_type:
-            type_dict[field.name] = _arrow_field_type_mapper(field, field.name)
-        return dict_to_data_model(f"ArrowDataModel_{column}", type_dict)
+            type_dict[field.name] = _arrow_field_type_mapper(
+                field, field.name, external=external
+            )
+        model = dict_to_data_model(
+            f"ArrowDataModel_{column}", type_dict, optional=not external
+        )
+        DataModel.register(model)
+        return model
     if pa.types.is_map(col_type):
         # JSON storage keeps these values, and the dict type restores the keys.
         if _is_scalar_type(col_type.key_type) and _is_scalar_type(col_type.item_type):
-            key_type = arrow_type_mapper(col_type.key_type, column)
-            item_type = _arrow_field_type_mapper(col_type.item_field, column)
+            key_type = arrow_type_mapper(col_type.key_type, column, external=external)
+            item_type = _arrow_field_type_mapper(
+                col_type.item_field, column, external=external
+            )
             return dict[key_type, item_type]  # type: ignore[return-value, valid-type]
         return dict
     if isinstance(col_type, pa.lib.DictionaryType):
-        return arrow_type_mapper(col_type.value_type)  # type: ignore[return-value]
+        return arrow_type_mapper(col_type.value_type, external=external)  # type: ignore[return-value]
     if pa.types.is_null(col_type):
         return str  # use strings for null columns
     raise TypeError(f"{col_type!r} datatypes not supported, column: {column}")
 
 
-# The SQL types of the signals' Python types, see `python_to_sql`.
-_ARROW_TYPES: dict[Any, pa.DataType] = {
-    String: pa.string(),
-    Boolean: pa.bool_(),
-    Int64: pa.int64(),
-    Float: pa.float64(),
-    DateTime: pa.timestamp("us", tz="UTC"),
-    Binary: pa.binary(),
-}
-
-
-def _arrow_type(sql_type: Any) -> pa.DataType:
-    """The Arrow type a column of this SQL type is written as. A column holding
-    JSON at any depth, or of a type with no Arrow type here, is JSON text, which
-    keeps any value."""
-    if isinstance(sql_type, Array):
-        item = _arrow_type(sql_type.item_type)
-        return item if isinstance(item, pa.JsonType) else pa.list_(item)
-    key = sql_type if isinstance(sql_type, type) else type(sql_type)
-    return _ARROW_TYPES.get(key, pa.json_())
-
-
-def export_schema(signal_schema: SignalSchema) -> pa.Schema:
-    """The Arrow schema of the signals' exported columns."""
-    fields = []
-    for path, anno, has_subtree, _ in signal_schema.get_flat_tree(
-        include_sentinels=True
-    ):
-        if has_subtree:
-            continue
-        try:
-            sql_type = python_to_sql(anno)
-        except TypeError:
-            sql_type = None
-        fields.append(pa.field(".".join(path), _arrow_type(sql_type)))
-    return pa.schema(fields)
-
-
-def _to_arrow(values: list[Any], arrow_type: pa.DataType) -> pa.Array:
-    """The values as an Arrow array of `arrow_type`; raises on a value of another
-    kind or a fraction for an int."""
-    if isinstance(arrow_type, pa.JsonType):
-        texts = [None if v is None else to_json_text(v) for v in values]
-        return pa.array(texts, arrow_type)
-    if (arr := pa.array(values)).type == arrow_type:
-        return arr
-    arr.cast(arrow_type)
-    return pa.array(values, arrow_type)
-
-
 def _arrow_field_type_mapper(
-    field: pa.Field, column: str = "", *, nullable_scalars_only: bool = False
+    field: pa.Field,
+    column: str = "",
+    *,
+    nullable_scalars_only: bool = False,
+    external: bool = False,
 ) -> type:
-    dtype = arrow_type_mapper(field.type, column)
+    dtype = arrow_type_mapper(field.type, column, external=external)
     if not field.nullable:
         return dtype
     if nullable_scalars_only and dtype not in NULLABLE_SCALARS:
         # https://github.com/datachain-ai/datachain/issues/1873
         return dtype
-    if ModelStore.is_pydantic(dtype):
+    if not external and ModelStore.is_pydantic(dtype):
         return dtype
     return dtype | None  # type: ignore[return-value]
 
@@ -2583,35 +3279,20 @@ def _json_text(value: Any) -> Any:
 
 def _get_hf_schema(
     schema: "pa.Schema",
+    *,
+    external: bool = False,
 ) -> tuple["Features", dict[str, "DataType"]] | None:
     if schema.metadata and b"huggingface" in schema.metadata:
         from datachain.lib.hf import get_output_schema, schema_from_arrow
 
         features = schema_from_arrow(schema)
-        return features, get_output_schema(features)[0]
+        out = get_output_schema(features, schema=schema, external=external)[0]
+        return features, out
     return None
 
 
-def _written_by_datachain(schema: "pa.Schema | None") -> TypeGuard["pa.Schema"]:
-    if schema is None or not schema.metadata:
-        return False
-    return DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY in schema.metadata
-
-
-def _get_datachain_schema(schema: "pa.Schema | None") -> SignalSchema | None:
-    """Return a restored SignalSchema from parquet metadata, if any is found."""
-    if _written_by_datachain(schema):
-        serialized_signal_schema = json.loads(
-            schema.metadata[DATACHAIN_SIGNAL_SCHEMA_PARQUET_KEY]
-        )
-        return SignalSchema.deserialize(serialized_signal_schema)
-    return None
-
-
-def _check_type_tags(file: File, schema: pa.Schema) -> None:
-    """Raise for a file written by DataChain before union types: its schema has
-    optional models or unions, but the file has no ``_type_tag`` for them."""
-    if not (signal_schema := _get_datachain_schema(schema)):
+def check_file_schema(file: File, schema: pa.Schema) -> None:
+    if not (signal_schema := get_datachain_schema(schema)):
         return
     names = set(schema.names)
     for path, *_ in signal_schema.get_flat_tree(include_sentinels=True):
@@ -2621,26 +3302,15 @@ def _check_type_tags(file: File, schema: pa.Schema) -> None:
                 "types. Export it again to read it."
             )
 
-
-def _check_dropped_writer_fields(file: File, schema: pa.Schema) -> None:
-    """Raise when a file's writer metadata advertised an added ``File`` field
-    that is missing from the file's physical columns."""
-    if (signal_schema := _get_datachain_schema(schema)) is None:
-        return
-    present = set(schema.names)
-    custom_types = _serialized_custom_types(schema)
     dropped = [
         col
-        for info in signal_schema.added_file_columns()
-        if (col := ".".join(info.path)) not in present
-        and not _writer_lacked_field(custom_types, info.owner, info.field)
-        and any(c.startswith(".".join(info.path[:-1]) + ".") for c in present)
+        for col, _, writer_lacked in missing_file_columns(schema, signal_schema)
+        if not writer_lacked
     ]
     if dropped:
-        cols = ", ".join(dropped)
         raise ValueError(
-            f"'{file.path}' is missing {cols} advertised in its DataChain "
-            "schema metadata; export or drop the stale metadata to read it."
+            f"'{file.path}' is missing {', '.join(dropped)} advertised in its "
+            "DataChain schema metadata; export or drop the stale metadata to read it."
         )
 
 

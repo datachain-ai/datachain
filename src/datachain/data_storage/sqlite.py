@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -37,6 +38,7 @@ from datachain.data_storage.codec import (
     cast_arrow_column,
     compose,
     decode_datetime,
+    decode_float,
     value_codec,
 )
 from datachain.data_storage.db_engine import DatabaseEngine
@@ -488,9 +490,14 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
     @contextmanager
     def transaction(self):
-        db = self.db
-        with db:
-            db.execute("begin")
+        # IMMEDIATE waits for the write lock here: a read lock taken first
+        # cannot be upgraded once another connection has written.
+        if self.db.in_transaction:
+            raise sqlite3.OperationalError(
+                "cannot start a transaction within a transaction"
+            )
+        with self.db as db:
+            self.execute_str("BEGIN IMMEDIATE")
             yield db
 
     def has_table(self, name: str) -> bool:
@@ -548,6 +555,7 @@ class SQLiteMetastore(AbstractDBMetastore):
     """
 
     META_TABLE = "meta"
+    allows_local_storage: bool = True
 
     db: SQLiteDatabaseEngine
 
@@ -832,6 +840,13 @@ def decode_sqlite_datetime(value: Any) -> Any:
     return None if value is None else _normalize_datetime_for_read(value)
 
 
+def _decode_nullable_float(value: Any) -> Any:
+    # sqlite3 binds a floating-point NaN as SQL NULL.
+    return (
+        None if isinstance(value, float) and math.isnan(value) else decode_float(value)
+    )
+
+
 def _decode_array(item: Callable[[Any], Any], value: Any) -> Any:
     return item(json.loads(value) if isinstance(value, str) else value)
 
@@ -987,7 +1002,6 @@ class SQLiteWarehouse(AbstractWarehouse):
                 sql = _insert_sql(quote, parts.name, LEDGER_COLUMNS)
                 self.db.executemany(sql, ledger)
 
-    @retry_sqlite_locks
     def claim_writer_no(self, parts: Table) -> int:
         # one transaction: SQLite's write lock makes the read of max() atomic
         q = quote(parts.name)
@@ -997,7 +1011,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             f"(SELECT coalesce(max(writer_no), -1) + 1 AS w FROM {q})"
         )
         with self.db.transaction() as db:
-            db.execute(sql)
+            self.db.execute_str(sql)
             (writer_no,) = db.execute(
                 f"SELECT max(writer_no) FROM {q}"  # noqa: S608
             ).fetchone()
@@ -1027,7 +1041,12 @@ class SQLiteWarehouse(AbstractWarehouse):
             int,
             float,
         ):
-            return codec._replace(encode_column=partial(_encode_scalar_column, kept))
+            return codec._replace(
+                encode_column=partial(_encode_scalar_column, kept),
+                decode=_decode_nullable_float
+                if kept is float and sql_type.dc_nullable
+                else codec.decode,
+            )
         return codec
 
     def export_dataset_table(

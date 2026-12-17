@@ -115,20 +115,30 @@ class FileError(DataChainError):
 class FileChangedError(FileError, FileNotFoundError):
     """Raised when a file in storage changed since the dataset recorded it."""
 
-    def __init__(self, source: str, path: str, change: str):
+    _DEFAULT_HINT = (
+        "Re-run the original dc.read_storage(...) call "
+        "with update=True to refresh the listing."
+    )
+
+    def __init__(
+        self,
+        source: str,
+        path: str,
+        change: str,
+        hint: str | None = None,
+    ):
         self.change = change
-        msg = (
-            f"{source}/{path} changed in storage since it was recorded ({change}). "
-            "Re-run the original dc.read_storage(...) call "
-            "with update=True to refresh the listing."
-        )
+        self.hint = self._DEFAULT_HINT if hint is None else hint
+        msg = f"{source}/{path} changed in storage since it was recorded ({change})."
+        if self.hint:
+            msg = f"{msg} {self.hint}"
         self.message = msg
         self.source = source
         self.path = path
         FileNotFoundError.__init__(self, msg)
 
     def __reduce__(self):
-        return self.__class__, (self.source, self.path, self.change)
+        return self.__class__, (self.source, self.path, self.change, self.hint)
 
 
 class VFile(ABC):
@@ -2665,17 +2675,13 @@ class ArrowRow(DataModel):
         from pyarrow.csv import ParseOptions, ReadOptions
         from pyarrow.dataset import CsvFileFormat
 
-        from datachain.lib.arrow import (
-            _file_dataset,
-            _LanceTableDataset,
-            _open_lance_dataset,
-            fix_pyarrow_format,
-        )
+        from datachain.lib.arrow import file_dataset, fix_pyarrow_format
+        from datachain.lib.lance_io import LanceTableDataset, open_lance_dataset
         from datachain.utils import safe_closing
 
         kwargs = dict(self.kwargs)
         if tbl := kwargs.pop("lance_table", None):
-            ds: Any = _LanceTableDataset(_open_lance_dataset(self.file, tbl))
+            ds: Any = LanceTableDataset(open_lance_dataset(self.file, tbl))
             yield next(ds.take([self.index]).to_reader())
             return
         if csv := kwargs.pop("csv", None):
@@ -2690,9 +2696,9 @@ class ArrowRow(DataModel):
                 parse,
             )
 
-        if self.file._caching_enabled:
+        if self.file._caching_enabled and not self.file.location:
             self.file.ensure_cached()
-        with safe_closing(_file_dataset(self.file, kwargs)) as ds:
+        with safe_closing(file_dataset(self.file, kwargs)) as ds:
             yield next(ds.take([self.index]).to_reader())
 
     def read(self):

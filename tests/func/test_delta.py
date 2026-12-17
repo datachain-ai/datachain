@@ -16,7 +16,7 @@ from datachain.lib.dc.storage import DEFAULT_DELTA_ON, _delta_keys
 from datachain.lib.file import File, FileRow, ImageFile
 from datachain.lib.utils import DataChainParamsError
 from datachain.toolkit import train_test_split
-from tests.utils import reset_session_job_state
+from tests.utils import reset_session_job_state, skip_if_not_sqlite
 
 
 class DeltaKey(DataModel):
@@ -438,7 +438,7 @@ def test_delta_update_metastore_calls(test_session, mocker):
 
     result = delta_update()
 
-    assert get_dataset.call_count == 13
+    assert get_dataset.call_count == 10
     assert get_project.call_count == 0
     assert record_access.call_count == 7
     assert result.version == "1.0.1"
@@ -2617,3 +2617,214 @@ def test_delta_no_change_links_the_job_to_the_reused_version(test_session, monke
         [(creator_id, True), (job_id, False)]
     )
     assert result.dataset.get_version("1.0.0").job_id == creator_id
+
+
+def test_delta_type_drift_replays_all_matched_rows(test_session):
+    dc.read_values(k=[1, 2], v=[10, 20], session=test_session).save("delta_td_src")
+    first = (
+        dc.read_dataset("delta_td_src", delta=True, delta_on="k", session=test_session)
+        .map(tag=lambda v: type(v).__name__, output=str)
+        .select("k", "tag")
+        .save("delta_td_out")
+    )
+    assert sorted(first.to_list("k", "tag")) == [(1, "int"), (2, "int")]
+
+    dc.read_values(k=[1, 2], v=["10", "xx"], session=test_session).save("delta_td_src")
+    second = (
+        dc.read_dataset("delta_td_src", delta=True, delta_on="k", session=test_session)
+        .map(tag=lambda v: type(v).__name__, output=str)
+        .select("k", "tag")
+        .save("delta_td_out")
+    )
+    assert sorted(second.to_list("k", "tag")) == [(1, "str"), (2, "str")]
+
+
+def test_delta_respects_pinned_source_version(test_session):
+    for val in (1, 2, 3):
+        dc.read_values(k=[1], v=[val], session=test_session).save("delta_pin_src")
+
+    first = dc.read_dataset(
+        "delta_pin_src@1.0.0", delta=True, delta_on="k", session=test_session
+    ).save("delta_pin_out")
+    second = dc.read_dataset(
+        "delta_pin_src@1.0.0", delta=True, delta_on="k", session=test_session
+    ).save("delta_pin_out")
+    assert first.to_list("k", "v") == [(1, 1)]
+    assert second.to_list("k", "v") == [(1, 1)]
+    assert second.version == "1.0.0"
+
+    third = dc.read_dataset(
+        "delta_pin_src@1.0.1", delta=True, delta_on="k", session=test_session
+    ).save("delta_pin_out")
+    assert third.to_list("k", "v") == [(1, 2)]
+    assert third.version == "1.0.1"
+
+
+def test_delta_empty_change_preserves_widened_nullable_column(test_session):
+    dc.read_values(k=[1], v=[10], session=test_session).save("delta_widen_src")
+    first = dc.read_dataset(
+        "delta_widen_src",
+        delta=True,
+        delta_on="k",
+        delta_compare="v",
+        session=test_session,
+    ).save("delta_widen_out")
+    assert first.to_list("k", "v") == [(1, 10)]
+
+    # Same row value for compared column, plus a new nullable column.
+    dc.read_values(
+        k=[1],
+        v=[10],
+        extra=[None],
+        output={"k": int, "v": int, "extra": int | None},
+        session=test_session,
+    ).save("delta_widen_src")
+    second = dc.read_dataset(
+        "delta_widen_src",
+        delta=True,
+        delta_on="k",
+        delta_compare="v",
+        session=test_session,
+    ).save("delta_widen_out")
+    assert second.version == "1.0.1"
+    assert second.to_list("k", "v", "extra") == [(1, 10, None)]
+
+
+def test_delta_widened_empty_change_with_static_union_does_not_duplicate(test_session):
+    dc.read_values(k=[1], v=[10], session=test_session).save("delta_wu_src")
+    static = dc.read_values(k=[9], v=[90], session=test_session).save("delta_wu_static")
+    first = (
+        dc.read_dataset(
+            "delta_wu_src",
+            delta=True,
+            delta_on="k",
+            delta_compare="v",
+            delta_unsafe=True,
+            session=test_session,
+        )
+        .union(static)
+        .save("delta_wu_out")
+    )
+    assert sorted(first.to_list("k", "v")) == [(1, 10), (9, 90)]
+
+    dc.read_values(
+        k=[1],
+        v=[10],
+        extra=[None],
+        output={"k": int, "v": int, "extra": int | None},
+        session=test_session,
+    ).save("delta_wu_src")
+    static2 = dc.read_values(
+        k=[9],
+        v=[90],
+        extra=[None],
+        output={"k": int, "v": int, "extra": int | None},
+        session=test_session,
+    ).save("delta_wu_static")
+    second = (
+        dc.read_dataset(
+            "delta_wu_src",
+            delta=True,
+            delta_on="k",
+            delta_compare="v",
+            delta_unsafe=True,
+            session=test_session,
+        )
+        .union(static2)
+        .save("delta_wu_out")
+    )
+    assert sorted(second.to_list("k", "v", "extra")) == [
+        (1, 10, None),
+        (9, 90, None),
+    ]
+
+
+def test_delta_unpinned_reused_chain_refreshes_to_latest(test_session):
+    dc.read_values(k=[1], v=[10], session=test_session).save("delta_unpin_src")
+    unpinned = dc.read_dataset(
+        "delta_unpin_src", delta=True, delta_on="k", session=test_session
+    )
+    unpinned.save("delta_unpin_out")
+
+    dc.read_values(k=[1, 2], v=[10, 20], session=test_session).save("delta_unpin_src")
+    dc.read_dataset(
+        "delta_unpin_src", delta=True, delta_on="k", session=test_session
+    ).save("delta_unpin_out")
+
+    # Re-saving the earlier unpinned chain must not roll back v2.
+    reused = unpinned.save("delta_unpin_out")
+    assert sorted(reused.to_list("k", "v")) == [(1, 10), (2, 20)]
+
+
+def test_delta_multiple_pins_same_source_falls_back_cleanly(test_session):
+    dc.read_values(k=[1], v=[10], session=test_session).save("delta_mpin_src")
+    dc.read_values(k=[2], v=[20], session=test_session).save("delta_mpin_src")
+
+    def run():
+        a = dc.read_dataset(
+            "delta_mpin_src@1.0.0",
+            delta=True,
+            delta_on="k",
+            delta_unsafe=True,
+            session=test_session,
+        )
+        b = dc.read_dataset(
+            "delta_mpin_src@1.0.1",
+            delta=True,
+            delta_on="k",
+            delta_unsafe=True,
+            session=test_session,
+        )
+        return a.union(b).save("delta_mpin_out")
+
+    r1 = run()
+    r2 = run()
+    assert sorted(r1.to_list("k", "v")) == [(1, 10), (2, 20)]
+    assert sorted(r2.to_list("k", "v")) == [(1, 10), (2, 20)]
+
+
+def test_delta_missing_default_key_names_delta_on_in_error(test_session):
+    dc.read_values(k=[1], v=[10], session=test_session).save("delta_nofile_src")
+    with pytest.raises(
+        DataChainParamsError,
+        match=r"delta_on=\('file\.path', 'file\.etag', 'file\.version'\)",
+    ):
+        dc.read_dataset("delta_nofile_src", delta=True, session=test_session).save(
+            "delta_nofile_out"
+        )
+
+
+@skip_if_not_sqlite
+def test_delta_no_change_recomputes_when_external_output_deleted(
+    tmp_dir, test_session, monkeypatch
+):
+    monkeypatch.setattr("datachain.query.session.is_script_run", lambda: False)
+    dc.read_values(id=[1, 2], val=["a", "b"], session=test_session).save(
+        "delta_ext_del_src"
+    )
+    out_dir = tmp_dir / "delta_runs"
+
+    def run_delta():
+        reset_session_job_state()
+        return dc.read_dataset(
+            "delta_ext_del_src",
+            session=test_session,
+            delta=True,
+            delta_on="id",
+            delta_compare="val",
+        ).save("delta_ext_del_out", to=out_dir)
+
+    first = run_delta()
+    assert first.version == "1.0.0"
+    backing = out_dir / "1.0.0.parquet"
+    assert backing.exists()
+
+    # Delete the backing external file while leaving the source dataset unchanged.
+    backing.unlink()
+
+    second = run_delta()
+    assert second.version == "1.0.1"
+    assert (out_dir / "1.0.1.parquet").exists()
+    assert sorted(
+        dc.read_dataset("delta_ext_del_out", session=test_session).to_list("id", "val")
+    ) == [(1, "a"), (2, "b")]
