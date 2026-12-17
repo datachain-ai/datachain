@@ -11,7 +11,6 @@ from datachain import C, DataModel, func
 
 
 def test_shared_dag_end_to_end_execution(test_session):
-    """Shared-subexpression DAG expressions (depth 4) evaluate and persist cleanly."""
     chain = dc.read_values(x=[1, 2], y=[1, 2], session=test_session)
     expr = C("x") + 1
     for _ in range(4):
@@ -60,7 +59,6 @@ _DAG_SPECS: dict[str, tuple[Callable[[], Any], Callable[[Any], Any]]] = {
 
 
 def _build_dag_family(family: str):
-    """Build a depth-64 shared-subexpression DAG for one operator family."""
     init, step = _DAG_SPECS[family]
     e = init()
     for _ in range(64):
@@ -74,17 +72,17 @@ def _build_dag_family(family: str):
 )
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
-    ("family", "mode", "expected_type"),
+    ("family", "mode"),
     [
-        ("greatest", "mutate", int),
-        ("ifelse", "mutate", int),
-        ("cast", "mutate", int),
-        ("sub", "mutate", int),
-        ("func_and", "filter", int),
-        ("func_or", "filter", int),
-        ("greatest", "nested_write", int),
-        ("greatest", "nested_opt_write", int),
-        ("greatest", "merge_on", int),
+        ("greatest", "mutate"),
+        ("ifelse", "mutate"),
+        ("cast", "mutate"),
+        ("sub", "mutate"),
+        ("func_and", "filter"),
+        ("func_or", "filter"),
+        ("greatest", "nested_write"),
+        ("greatest", "nested_opt_write"),
+        ("greatest", "merge_on"),
     ],
     ids=[
         "greatest",
@@ -98,9 +96,7 @@ def _build_dag_family(family: str):
         "merge_on",
     ],
 )
-def test_shared_dag_depth_64_schema_build(test_session, family, mode, expected_type):
-    """Schema type inference stays linear over depth-64 shared-subexpression DAGs."""
-
+def test_shared_dag_depth_64_schema_build(test_session, family, mode):
     class _Rec(DataModel):
         a: int = 0
 
@@ -112,29 +108,30 @@ def test_shared_dag_depth_64_schema_build(test_session, family, mode, expected_t
         output={"x": int, "y": int, "m": _Rec, "m_opt": _Rec | None},
         session=test_session,
     )
-    expr = _build_dag_family(family)
-    if mode == "filter":
-        out = chain.filter(expr)
-        assert out.schema["x"] is expected_type
-    elif mode == "nested_write":
-        out = chain.mutate(m__a=expr)
-        assert out.schema["m"] is _Rec
-    elif mode == "nested_opt_write":
+    if mode == "nested_opt_write":
         opt_expr = C("m_opt.a") + 1
         for _ in range(64):
             opt_expr = func.greatest(opt_expr, opt_expr)
         out = chain.mutate(m_opt__a=opt_expr)
         assert out.schema["m_opt"] == _Rec | None
+        return
+
+    expr = _build_dag_family(family)
+    if mode == "filter":
+        out = chain.filter(expr)
+        assert out.schema["x"] is int
+    elif mode == "nested_write":
+        out = chain.mutate(m__a=expr)
+        assert out.schema["m"] is _Rec
     elif mode == "merge_on":
         out = chain.merge(chain, on=expr)
-        assert out.schema["x"] is expected_type
+        assert out.schema["x"] is int
     else:
         out = chain.mutate(res=expr)
-        assert out.schema["res"] is expected_type
+        assert out.schema["res"] is int
 
 
 def test_flat_multi_operand_arithmetic_preserves_type_and_nullability(test_session):
-    """Flat multi-operand ``+`` preserves inferred type, promotion, and nullability."""
     chain = dc.read_values(
         x=[1, 2],
         f=[0.5, 0.5],
@@ -159,3 +156,29 @@ def test_flat_multi_operand_arithmetic_preserves_type_and_nullability(test_sessi
         (20, 20.5, 30),
         (40, 40.5, None),
     ]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="pytest-timeout cannot interrupt without killing worker on Windows",
+)
+@pytest.mark.timeout(10)
+def test_shared_dag_pair_by_and_group_runs_remain_linear(test_session):
+    chain = dc.read_values(
+        id=[1, 2],
+        g=["a", "a"],
+        x=[1, 2],
+        y=[2, 3],
+        session=test_session,
+    )
+    case_dag = func.case((C("x") > 0, C("x")), else_=C("y"))
+    for _ in range(18):
+        case_dag = func.case((C("x") > 0, case_dag), else_=case_dag)
+    paired = dc.evals.pair_by(chain, by="g", score=case_dag, value="id")
+    assert paired.schema["g"] is str
+
+    cond_dag = C("x") - C("y")
+    for _ in range(18):
+        cond_dag = cond_dag - cond_dag
+    runs = chain.group_runs(cond_dag == 0, order_by="id")
+    assert runs.schema["count"] is int

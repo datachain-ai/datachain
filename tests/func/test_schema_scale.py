@@ -14,8 +14,6 @@ def _make_wide_model(name: str = "_WideModel200") -> type[DataModel]:
 
 
 def test_deep_nested_union_schema_roundtrip(test_session):
-    """6-level nested union ``DataModel`` builds, persists, and reads back cleanly."""
-
     class _Alt(DataModel):
         y: int = 0
 
@@ -51,7 +49,6 @@ def test_deep_nested_union_schema_roundtrip(test_session):
 
 
 def test_wide_schema_filter_order_distinct_merge_iter(test_session):
-    """Running filter, order, distinct, and outer merge on a 200-field model works."""
     wide = _make_wide_model()
     chain = dc.read_values(
         id=[1, 2],
@@ -68,3 +65,46 @@ def test_wide_schema_filter_order_distinct_merge_iter(test_session):
     )
     rows = sorted(hot.to_iter("id", "extra", "w.f_0", "w.f_199"), key=lambda r: r[0])
     assert rows == [(1, "ok", 11, 99), (2, None, 22, 88)]
+
+
+def test_diff_wide_optional_model_with_optional_children_restores_deleted_row(
+    test_session,
+):
+    class _Child(DataModel):
+        v: int
+
+    n = 40
+    l_fields: dict[str, Any] = {f"r{i}": (int, 0) for i in range(n)} | {
+        f"c{i}": (_Child | None, None) for i in range(n)
+    }
+    r_fields: dict[str, Any] = {f"r{i}": (int | None, None) for i in range(n)} | {
+        f"c{i}": (_Child | None, None) for i in range(n)
+    }
+    left_cls = create_model("_WideDiffLeft", __base__=DataModel, **l_fields)
+    right_cls = create_model("_WideDiffRight", __base__=DataModel, **r_fields)
+
+    l_val = left_cls(c0=_Child(v=1))
+    r_ok = right_cls(**{f"r{i}": 1 for i in range(n)}, c0=_Child(v=7))
+    r_bad = right_cls(
+        **{f"r{i}": (None if i == 0 else 1) for i in range(n)}, c0=_Child(v=9)
+    )
+
+    left = dc.read_values(
+        k=[l_val], output={"k": left_cls | None}, session=test_session
+    )
+    right = dc.read_values(
+        k=[r_ok, r_bad], output={"k": right_cls | None}, session=test_session
+    )
+    rows = left.diff(
+        right, on="k", added=False, modified=False, deleted=True, status_col="st"
+    ).to_list("st", "k")
+    assert len(rows) == 2
+    assert any(st == "D" and k is None for st, k in rows)
+    assert any(
+        st == "D"
+        and k is not None
+        and k.r0 == 1
+        and k.c0 == _Child(v=7)
+        and k.c1 is None
+        for st, k in rows
+    )
