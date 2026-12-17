@@ -553,6 +553,7 @@ class SQLiteMetastore(AbstractDBMetastore):
     """
 
     META_TABLE = "meta"
+    allows_local_storage: bool = True
 
     db: SQLiteDatabaseEngine
 

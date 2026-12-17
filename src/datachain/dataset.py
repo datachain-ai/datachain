@@ -306,6 +306,7 @@ class DatasetVersion:
     content_hash: str | None = None
     removed_at: datetime | None = None
     pending_metadata_drop: bool = False
+    storage: dict[str, Any] | None = None
 
     @classmethod
     def parse(  # noqa: PLR0913
@@ -331,6 +332,7 @@ class DatasetVersion:
         content_hash: str | None = None,
         removed_at: datetime | None = None,
         pending_metadata_drop: bool = False,
+        storage: str | dict[str, Any] | None = None,
         *,
         preview_loaded: bool = True,
     ):
@@ -338,6 +340,11 @@ class DatasetVersion:
             schema_parsed = parse_schema(json.loads(schema) if schema else {})
         else:
             schema_parsed = schema
+        storage_parsed = (
+            (json.loads(storage) if storage else None)
+            if isinstance(storage, str)
+            else storage
+        )
 
         return cls(
             id=id,
@@ -361,6 +368,7 @@ class DatasetVersion:
             content_hash=content_hash,
             removed_at=removed_at,
             pending_metadata_drop=pending_metadata_drop,
+            storage=storage_parsed,
             _preview_loaded=preview_loaded,
         )
 
@@ -384,6 +392,11 @@ class DatasetVersion:
     @property
     def is_removed(self) -> bool:
         return self.status in (DatasetStatus.REMOVING, DatasetStatus.REMOVED)
+
+    @property
+    def is_external(self) -> bool:
+        """True when rows live outside DataChain-managed warehouse tables."""
+        return self.storage is not None
 
     def update(self, **kwargs):
         for key, value in kwargs.items():
@@ -601,6 +614,7 @@ class DatasetRecord:
         version_content_hash: str | None = None,
         version_removed_at: datetime | None = None,
         version_pending_metadata_drop: bool = False,
+        version_storage: str | dict[str, Any] | None = None,
         *,
         versions_loaded: bool = True,
         preview_loaded: bool = True,
@@ -661,6 +675,7 @@ class DatasetRecord:
                 version_content_hash,
                 version_removed_at,
                 version_pending_metadata_drop,
+                version_storage,
                 preview_loaded=preview_loaded,
             )
             versions_list = [dataset_version]

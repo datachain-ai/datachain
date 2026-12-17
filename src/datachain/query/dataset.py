@@ -4006,6 +4006,8 @@ class DatasetQuery:
         then the version is created, the table is renamed into place, and the
         version is completed.
         """
+        if "storage" in kwargs:
+            raise ValueError("DatasetQuery.save() does not accept 'storage'")
         job = self.session.get_or_create_job()
         job_id = job.id if job else None
         if query_script is None:

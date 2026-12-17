@@ -49,6 +49,7 @@ from datachain.error import (
     ProjectNotFoundError,
     TableMissingError,
 )
+from datachain.lib.external_storage import validate_storage
 from datachain.lib.listing import get_listing, is_listing_dataset
 from datachain.node import DirType, Node, NodeWithPath
 from datachain.nodes_thread_pool import NodesThreadPool
@@ -590,6 +591,22 @@ class Catalog:
         self.in_memory = in_memory
         self._owns_connections = True  # False for copies, prevents double-close
 
+    def _allows_local_storage(self) -> bool:
+        from datachain.lib.dc.utils import is_studio
+
+        return not is_studio() and self.metastore.allows_local_storage
+
+    def _validate_storage(self, storage: Any, *, complete: bool = False) -> None:
+        validate_storage(
+            storage,
+            complete=complete,
+            allow_local=self._allows_local_storage(),
+            local_error=DataChainError(
+                "Local-path external dataset versions are not supported "
+                "with this metastore"
+            ),
+        )
+
     @property
     def session(self):
         from datachain.query.session import Session
@@ -800,6 +817,11 @@ class Catalog:
                 )
                 if not ds_version:
                     ds_version = dataset.latest_version
+                if dataset.get_version(ds_version).is_external:
+                    raise DataChainError(
+                        "Instantiating external dataset versions "
+                        "with cp is not supported"
+                    )
                 dataset_sources = self.warehouse.get_dataset_sources(
                     dataset,
                     ds_version,
@@ -913,6 +935,7 @@ class Catalog:
         update_version: str | None = "patch",
         job_id: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> "DatasetRecord":
         """
         Creates new dataset of a specific version.
@@ -976,6 +999,7 @@ class Catalog:
             validate_version=validate_version,
             update_version=update_version,
             content_hash=content_hash,
+            storage=storage,
         )
 
     def _recreate_dataset(
@@ -1027,6 +1051,7 @@ class Catalog:
         validate_version: bool | None,
         update_version: str | None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> "DatasetRecord":
         """
         Try to claim a dataset version, retrying on conflict.
@@ -1067,6 +1092,7 @@ class Catalog:
                     uuid=uuid,
                     job_id=job_id,
                     content_hash=content_hash,
+                    storage=storage,
                 )
             except (
                 DatasetNotFoundError,
@@ -1136,6 +1162,7 @@ class Catalog:
         job_id: str | None = None,
         uuid: str | None = None,
         content_hash: str | None = None,
+        storage: dict[str, Any] | None = None,
     ) -> tuple[DatasetRecord, bool]:
         """
         Creates dataset version metadata (no rows table).
@@ -1146,10 +1173,13 @@ class Catalog:
             version already existed (when ignore_if_exists applies).
         """
         assert [c.name for c in columns if c.name != "sys__id"], f"got {columns=}"
+        if storage is not None:
+            self._validate_storage(storage)
         schema = {
             c.name: c.type.to_dict() for c in columns if isinstance(c.type, SQLType)
         }
 
+        extra: dict[str, Any] = {"storage": storage} if storage is not None else {}
         dataset, version_created = self.metastore.create_dataset_version(
             dataset,
             version,
@@ -1165,6 +1195,7 @@ class Catalog:
             ignore_if_exists=True,
             uuid=uuid,
             content_hash=content_hash,
+            **extra,
         )
 
         return dataset, version_created
@@ -1183,6 +1214,13 @@ class Catalog:
 
         stats_num_objects = None
         stats_size = None
+        preview_rows = None
+        if dataset_version.is_external:
+            raise ValueError(
+                "Cannot update warehouse info on an external dataset version"
+            )
+        if "storage" in values:
+            raise ValueError("Cannot set storage on a warehouse dataset version")
         if not dataset_version.num_objects:
             num_objects, size = self.warehouse.dataset_stats(dataset, version)
             stats_num_objects = num_objects
@@ -1251,6 +1289,36 @@ class Catalog:
         This refreshes warehouse-derived metadata first, then marks the version
         as COMPLETE.
         """
+        dataset_version = dataset.get_version(version)
+        if dataset_version.is_external:
+            storage = kwargs.get("storage", dataset_version.storage)
+            self._validate_storage(storage, complete=True)
+            status_fields: dict[str, Any] = {
+                "status": DatasetStatus.COMPLETE,
+                "finished_at": datetime.now(UTC),
+            }
+            if script_output:
+                status_fields["script_output"] = script_output
+            updated = self.metastore.update_dataset_version(
+                dataset,
+                version,
+                expected_status=DatasetStatus.CREATED,
+                expected_job_id=expected_job_id,
+                **{**kwargs, "storage": storage, **status_fields},
+            )
+            if updated is None:
+                raise ConcurrentDatasetModificationError(
+                    f"Could not save {dataset.name}@{version}: "
+                    "the version was removed or modified before save completed. "
+                    "This usually means it was deleted concurrently - please retry."
+                )
+            if updated.storage != storage:
+                raise DataChainError(
+                    f"Could not save {dataset.name}@{version}: "
+                    "metastore did not persist external storage metadata"
+                )
+            return self.metastore.update_dataset(dataset, **status_fields)
+
         # Guard against a concurrent remove_dataset_version (usually GC, but
         # also explicit `dataset rm` or session cleanup). Two narrow signals
         # reach here: TableMissingError (rows table dropped between save and
@@ -1315,7 +1383,6 @@ class Catalog:
         Raises ``DatasetVersionNotFoundError`` if the version does not exist.
         """
         v = dataset.get_version(version)
-
         if keep_metadata:
             if dataset.is_internal:
                 raise DataChainError(
@@ -1432,7 +1499,8 @@ class Catalog:
                 return False
 
             try:
-                self.warehouse.drop_dataset_rows_table(dataset, version)
+                if not v.is_external:
+                    self.warehouse.drop_dataset_rows_table(dataset, version)
 
                 if keep_metadata:
                     self.metastore.update_dataset_version(

@@ -328,10 +328,11 @@ def test_parse_invalid_dataset_schema(schema_dict, exc, match_error):
 
 def test_dataset_record_roundtrip_versions_loaded_true(dataset_record):
     d = dataset_record.to_dict()
-    assert d["_versions_loaded"] is True
+    assert d["_versions_loaded"] is True and d["versions"][0]["storage"] is None
     restored = DatasetRecord.from_dict(d)
     assert restored._versions_loaded is True
     assert restored.versions[0].version == "1.0.0"
+    assert restored.versions[0].storage is None and not restored.versions[0].is_external
 
 
 def test_dataset_record_roundtrip_versions_loaded_false(dataset_record):
@@ -343,14 +344,19 @@ def test_dataset_record_roundtrip_versions_loaded_false(dataset_record):
 
 
 def test_dataset_version_roundtrip_preview_loaded_true(dataset_record):
+    storage = {"format": "parquet", "files": [{"uri": "s3://b/c.parquet", "size": 10}]}
     version = replace(
-        dataset_record.versions[0], _preview_data=[{"a": 1}], _preview_loaded=True
+        dataset_record.versions[0],
+        _preview_data=[{"a": 1}],
+        _preview_loaded=True,
+        storage=storage,
     )
     d = version.to_dict()
-    assert d["_preview_loaded"] is True
+    assert d["_preview_loaded"] is True and d["storage"] == storage
     restored = DatasetVersion.from_dict(d)
     assert restored._preview_loaded is True
     assert restored.preview == [{"a": 1}]
+    assert restored.storage == storage and restored.is_external is True
 
 
 def test_dataset_version_roundtrip_preview_loaded_false(dataset_record):
@@ -706,6 +712,157 @@ def test_dataset_list_record_has_version_with_uuid(dataset_list_record):
 
     record = replace(dataset_list_record, _versions=[])
     assert record.has_version_with_uuid("anything") is False
+
+
+def test_dataset_version_parse_storage_and_validate():
+    from datachain.lib.external_storage import is_local_storage_uri, validate_storage
+    from datachain.lib.external_storage import (
+        validate_storage as external_validate_storage,
+    )
+
+    assert validate_storage is external_validate_storage
+    for local_u in (
+        "file:///cats.pq",
+        "FILE:///cats.pq",
+        "local:///cats.pq",
+        "LOCAL:///cats.pq",
+        "data/cats.pq",
+    ):
+        assert is_local_storage_uri(local_u) is True
+    for remote_u in (
+        "s3://b/a.pq",
+        "gs://b/a.pq",
+        "az://b/a.pq",
+        "hf://datasets/org/repo/a.pq",
+        "localfile://host/a.pq",
+    ):
+        assert is_local_storage_uri(remote_u) is False
+
+    now = datetime.now(UTC)
+    f_ok = {"uri": "file:///cats.lance", "etag": "e1", "size": 8}
+    f_local = {"uri": "local:///cats.parquet", "etag": "e1", "size": 8}
+    f_rel = {
+        "uri": "data/cats.parquet",
+        "etag": "0x1.5p+30",
+        "version": None,
+        "size": 8,
+    }
+    f_s3 = {"uri": "s3://b/#a.pq", "etag": "e1", "version": "v1", "size": 8}
+    storage = {"format": "lance", "files": [f_ok]}
+    args = (1, "u1", 10, "1.0.0", DatasetStatus.COMPLETE, "{}", now, now, "", "", "")
+    v = DatasetVersion.parse(*args, 5, 120, "[]", "{}", storage=json.dumps(storage))
+    assert v.storage == storage and v.is_external is True
+    validate_storage({"format": "pq", "files": []})
+    validate_storage({"format": "lance", "table": {}})
+    for valid_entry in (
+        f_ok,
+        f_local,
+        f_rel,
+        {**f_rel, "etag": f"git:{'4' * 40}"},
+        f_s3,
+    ):
+        validate_storage({"format": "parquet", "files": [valid_entry]}, complete=True)
+    hive = {"flavor": "hive", "fields": ["a", "item.name"]}
+    f_hive = {**f_rel, "uri": "data/t/item%2Ename=#%/a=1/f.pq"}
+    st_hive = {"format": "parquet", "files": [f_hive], "partitioning": hive}
+    validate_storage(st_hive, complete=True)
+    t_ok = {"uri": "data/cats.lance", "version": 1, "timestamp": "2026-11-25T00:00:00"}
+    for u in (
+        "data/cats.lance",
+        "file:///cats.lance",
+        "local:///cats.lance",
+        "LOCAL:///cats.lance",
+        "s3://b/c.lance",
+        "gs://b/c.lance",
+        "az://b/c.lance",
+    ):
+        validate_storage(
+            {"format": "lance", "table": {**t_ok, "uri": u}}, complete=True
+        )
+    for local_st in (
+        {"format": "parquet", "files": [f_ok]},
+        {"format": "parquet", "files": [f_local]},
+        {"format": "parquet", "files": [{**f_local, "uri": "LOCAL:///cats.parquet"}]},
+        {"format": "parquet", "files": [f_rel]},
+        {"format": "lance", "table": {**t_ok, "uri": "file:///cats.lance"}},
+        {"format": "lance", "table": {**t_ok, "uri": "local:///cats.lance"}},
+        {"format": "lance", "table": {**t_ok, "uri": "data/cats.lance"}},
+    ):
+        with pytest.raises(ValueError, match="Invalid dataset version storage"):
+            validate_storage(local_st, complete=True, allow_local=False)
+    for empty_st in ({"format": "pq", "files": []}, {"format": "lance", "table": {}}):
+        with pytest.raises(ValueError, match="Invalid dataset version storage"):
+            validate_storage(empty_st, complete=True)
+    for bad in (
+        None,
+        {},
+        "pq",
+        {"format": "", "files": [f_ok]},
+        {"format": "parquet", "table": t_ok},
+        {"format": "lance", "table": t_ok, "files": []},
+        {"format": "lance", "table": {**t_ok, "uri": "hf://datasets/org/repo/t.lance"}},
+        {"format": "lance", "table": {**t_ok, "uri": "http://host/t.lance"}},
+        {"format": "lance", "table": {**t_ok, "uri": "../cats.lance"}},
+        {"format": "lance", "table": {**t_ok, "uri": "file:///"}},
+        {"format": "lance", "table": {**t_ok, "uri": "local:///"}},
+        {"format": "lance", "table": {**t_ok, "uri": "s3:///"}},
+        {"format": "lance", "table": {**t_ok, "version": 0}},
+        {"format": "lance", "table": {**t_ok, "version": True}},
+        {"format": "lance", "table": {**t_ok, "version": "1"}},
+        {"format": "lance", "table": {**t_ok, "timestamp": "not-iso"}},
+        {"format": "lance", "table": {**t_ok, "timestamp": "2026-11-25"}},
+        {"format": "lance", "table": {**t_ok, "etag": "e1"}},
+        {"format": "pq", "files": [f_ok], "unknown_key": True},
+        {"format": "parquet", "files": [f_ok], "options": {"delimiter": ","}},
+        {"format": "csv", "files": [f_ok], "options": "bad"},
+        {"format": "pq", "files": [{**f_s3, "uri": "http://host/a.pq"}]},
+        {"format": "pq", "files": [{**f_s3, "uri": "https://host/a.pq"}]},
+        {"format": "pq", "files": [{**f_s3, "uri": "s3:///"}]},
+        {"format": "pq", "files": [{**f_ok, "uri": "file:///"}]},
+        {"format": "pq", "files": [{**f_local, "uri": "local:///"}]},
+        {
+            "format": "pq",
+            "files": [{"uri": "local:///a.pq", "version": "v1", "size": 8}],
+        },
+        {"format": "pq", "files": [{**f_rel, "uri": "../a.pq"}]},
+        {"format": "pq", "files": [{"uri": "s3://b/a.pq", "etag": "e1"}]},
+        {"format": "pq", "files": [f_ok, f_ok]},
+        {"format": "pq", "files": [{"uri": "s3://b/a.pq", "size": 8}]},
+        {
+            "format": "pq",
+            "files": [{"uri": "s3://b/a.pq", "version": "null", "size": 8}],
+        },
+        {"format": "pq", "files": [{"uri": "data/a.pq", "size": 8}]},
+        {
+            "format": "pq",
+            "files": [
+                {
+                    "uri": "hf://datasets/org/repo/a.pq",
+                    "etag": "e1",
+                    "version": "main",
+                    "size": 8,
+                }
+            ],
+        },
+        {"format": "pq", "files": [{**f_ok, "size": True}]},
+        {"format": "pq", "files": [{**f_ok, "size": -1}]},
+        {"format": "pq", "files": [{**f_ok, "md5": ""}]},
+        {"format": "pq", "files": [{**f_ok, "version": 0}]},
+        {**st_hive, "format": "csv"},
+        {**st_hive, "files": [f_rel]},
+        {**st_hive, "files": [{**f_s3, "uri": "s3://a=1/item.name=x/f.pq"}]},
+        *(
+            {**st_hive, "partitioning": p}
+            for p in (
+                "hive",
+                {**hive, "x": 1},
+                {**hive, "flavor": "dir"},
+                *({**hive, "fields": f} for f in ([], "a", ["a", "a"], [["a"]], [""])),
+            )
+        ),
+    ):
+        with pytest.raises(ValueError, match="Invalid dataset version storage"):
+            validate_storage(bad)
 
 
 def test_added_file_columns_restricts_to_file_models_and_compatible_annotations():
