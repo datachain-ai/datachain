@@ -23,8 +23,20 @@ def test_a_symmetric_between_is_left_to_sql():
 
 
 def test_a_column_of_another_relation_is_left_to_sql():
+    from datachain.query.pushdown import validate_terms
+
+    mine = sa.table("mine", sa.column("a"))
     other = sa.select(sa.literal(2).label("a")).subquery()
-    assert to_arrow_filter([other.c.a == 2], {"a": ("a", int)}) is None
+    fields = {"a": ("a", int)}
+
+    assert to_arrow_filter([other.c.a == 2], fields) is None
+    assert to_arrow_filter([other.c.a == 2], fields, table=mine) is None
+
+    # Own table-bound column accepted by validate_terms(..., table=mine) is pushed
+    terms = validate_terms([mine.c.a == 2], ("a",), table=mine)
+    assert len(terms) == 1
+    assert to_arrow_filter(terms, fields, table=mine) is not None
+    assert to_arrow_filter(terms, fields) is None
 
 
 def test_sql_text_is_left_to_sql():

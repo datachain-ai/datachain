@@ -848,10 +848,9 @@ def test_read_parquet_columns_falls_back_when_over_budget(
     monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", max_bytes)
     chain = dc.read_parquet(
         f"{http_server}/over.parquet",
-        columns=["a"],
         settings={"prefetch": 0},
         session=test_session,
-    )
+    ).select("a")
     http_requests.clear()
 
     values = chain.to_values("a")
@@ -895,10 +894,9 @@ def test_read_parquet_columns_shares_byte_budget_across_prefetched_files(
     )
     chain = dc.read_parquet(
         urls,
-        columns=["a"],
         settings={"prefetch": 1},
         session=test_session,
-    )
+    ).select("a")
     http_requests.clear()
 
     rows = chain.order_by("a").to_values("a")
@@ -924,10 +922,9 @@ def test_read_parquet_columns_fetches_ranges_in_process_when_prefetch_budget_ful
         monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", 70_000)
     chain = dc.read_parquet(
         urls,
-        columns=["a"],
         settings=settings,
         session=test_session,
-    )
+    ).select("a")
     http_requests.clear()
     # Hold the first file's column-chunk fetch until the second file's reserve()
     # has been rejected so the first file cannot release its budget early.
@@ -974,10 +971,9 @@ def test_read_parquet_columns_releases_budget_on_failed_range_fetch(
     monkeypatch.setattr(parquet_ranges, "PARQUET_RANGE_MAX_BYTES", file_size)
     chain = dc.read_parquet(
         urls,
-        columns=["a"],
         settings={"prefetch": 1},
         session=test_session,
-    )
+    ).select("a")
     orig_fetch = HTTPFile._fetch_range
     calls: list[tuple[str, int, int]] = []
     failed_once = False
@@ -1031,14 +1027,10 @@ def test_read_parquet_columns_after_file_without_etag_changed_reads_new_rows(
     url = f"{http_server_without_ranges}/mutable.parquet"
 
     pq.write_table(pa.table({"a": [1], "b": ["x"]}), path)
-    assert dc.read_parquet(url, columns=["a"], session=test_session).to_values("a") == [
-        1
-    ]
+    assert dc.read_parquet(url, session=test_session).select("a").to_values("a") == [1]
 
     pq.write_table(pa.table({"a": [2], "b": ["y"]}), path)
-    assert dc.read_parquet(url, columns=["a"], session=test_session).to_values("a") == [
-        2
-    ]
+    assert dc.read_parquet(url, session=test_session).select("a").to_values("a") == [2]
 
     end_headers = _QuietHandler.end_headers
 
@@ -1072,8 +1064,8 @@ def test_read_parquet_columns_merges_trailing_chunk_with_footer_sample(
         parquet_ranges, "PARQUET_FOOTER_SAMPLE_SIZE", len(raw) - (col_b_end - 64)
     )
     chain = dc.read_parquet(
-        f"{http_server}/merge.parquet", columns=["b"], session=test_session
-    )
+        f"{http_server}/merge.parquet", session=test_session
+    ).select("b")
     http_requests.clear()
 
     rows = chain.to_values("b")
@@ -1107,8 +1099,8 @@ def test_read_parquet_columns_invalid_files_fail_like_full_read(
         dc.read_parquet(urls, output={"a": int}, session=test_session).exec()
 
     with pytest.raises(type(full_exc.value)) as col_exc:
-        dc.read_parquet(
-            urls, output={"a": int}, columns=["a"], session=test_session
+        dc.read_parquet(urls, output={"a": int}, session=test_session).filter(
+            dc.C("a") >= 0
         ).exec()
 
     assert (
@@ -1154,7 +1146,7 @@ def test_read_parquet_columns_in_forked_child_after_parent_read(
     url = f"{http_server}/fork.parquet"
 
     assert sorted(
-        dc.read_parquet(url, columns=["a"], session=test_session).to_values("a")
+        dc.read_parquet(url, session=test_session).select("a").to_values("a")
     ) == [1, 2]
 
     file = File(source=http_server, path="fork.parquet", size=path.stat().st_size)
@@ -1287,10 +1279,9 @@ def test_read_parquet_columns_missing_column_fetches_footer_once(
     urls = [f"{http_server}/f0.parquet", f"{http_server}/f1.parquet"]
     chain = dc.read_parquet(
         urls,
-        columns=["b"],
         settings={"prefetch": 2},
         session=test_session,
-    )
+    ).select("b")
     http_requests.clear()
 
     values = chain.to_values("b")
@@ -1317,15 +1308,20 @@ def test_read_parquet_columns_fetches_footer_and_chunk_ranges_once_per_file(
         pq.write_table(table, path, row_group_size=8_000)
         file_size = path.stat().st_size
         urls.append(f"{http_server}/f{i}.parquet")
-    local = dc.read_parquet(
-        tmp_path.as_uri(), columns=["c1", "c8"], session=test_session
-    ).order_by("c1", "c8")
-    chain = dc.read_parquet(
-        urls,
-        columns=["c1", "c8"],
-        settings={"prefetch": prefetch},
-        session=test_session,
-    ).order_by("c1", "c8")
+    local = (
+        dc.read_parquet(tmp_path.as_uri(), session=test_session)
+        .select("c1", "c8")
+        .order_by("c1", "c8")
+    )
+    chain = (
+        dc.read_parquet(
+            urls,
+            settings={"prefetch": prefetch},
+            session=test_session,
+        )
+        .select("c1", "c8")
+        .order_by("c1", "c8")
+    )
     http_requests.clear()
 
     assert chain.to_list("c1", "c8") == local.to_list("c1", "c8")
@@ -1416,11 +1412,11 @@ def test_arrow_generator_hash_distinguishes_reordered_output_fields(
     files = dc.read_storage(path.as_uri(), session=test_session)
 
     gen_ab, out_ab = tabular_generator(
-        files, {"a": int, "b": int}, "", "", False, None, format="parquet"
+        files, {"a": int, "b": int}, "", "", False, format="parquet"
     )
     gen_ab.output = SignalSchema(out_ab)
     gen_ba, out_ba = tabular_generator(
-        files, {"b": int, "a": int}, "", "", False, None, format="parquet"
+        files, {"b": int, "a": int}, "", "", False, format="parquet"
     )
     gen_ba.output = SignalSchema(out_ba)
 
@@ -1476,16 +1472,17 @@ def test_non_seekable_parquet_over_budget_and_unknown_length_spools_to_tempfile(
         assert reserved == []
 
     assert sorted(
-        dc.read_parquet(
-            url, columns=["a"], settings={"prefetch": 0}, session=test_session
-        ).to_values("a")
+        dc.read_parquet(url, settings={"prefetch": 0}, session=test_session)
+        .select("a")
+        .to_values("a")
     ) == [1, 2, 3]
     assert sorted(
         dc.read_parquet(
             url,
-            output={"a": int},
-            columns=["a"],
+            output={"a": int, "pad": bytes},
             settings={"prefetch": 0},
             session=test_session,
-        ).to_values("a")
+        )
+        .filter(dc.C("a") >= 0)
+        .to_values("a")
     ) == [1, 2, 3]

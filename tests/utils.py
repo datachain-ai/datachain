@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import date
 from string import printable
 from tarfile import DIRTYPE, TarInfo
@@ -464,3 +465,12 @@ def clickhouse_dialect() -> DefaultDialect:
             "_ClickHouseTestDialect", (DefaultDialect,), {"name": "clickhouse"}
         )()
     return ClickHouseDialect()
+
+
+@contextmanager
+def unnarrowed():
+    from datachain.query import pushdown
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(pushdown, "build_request", lambda *_, **__: None)
+        yield

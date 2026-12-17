@@ -119,14 +119,12 @@ def check_format_version(
 class Leaf(NamedTuple):
     """A leaf column of the output in a file written by DataChain: the file column,
     whether it may hold None, and the tag leaf, by index, and arm name that must
-    match for it to hold a value. A tag has its union layout, and the parent's
-    when its file column is the parent's tag."""
+    match for it to hold a value. A tag has its union layout."""
 
     column: str
     optional: bool
     gate: tuple[int, str] | None = None
     layout: "UnionLayout | None" = None
-    parent: "ParentTag | None" = None
 
 
 def add_leaves(
@@ -134,14 +132,11 @@ def add_leaves(
     anno: Any,
     path: str,
     gate: tuple[int, str] | None,
-    parent: "ParentTag | None" = None,
 ) -> None:
     """Add the leaves of a field at `path`, in `iter_field_columns` order."""
     if (layout := union_layout(anno)) is not None:
         tag = f"{path}.{TYPE_TAG_FIELD}"
-        if parent is not None:
-            tag = parent[0]
-        leaves.append(Leaf(tag, layout.has_none, gate, layout, parent))
+        leaves.append(Leaf(tag, layout.has_none, gate, layout))
         tag_index = len(leaves) - 1
         for arm in layout.arms:
             name = arm_selector(arm)
@@ -172,7 +167,7 @@ def leaf_batch(
         col = batch.column(leaf.column)
         column = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
         if leaf.layout is not None:
-            column = _type_tags(column, leaf.layout, leaf.parent)
+            column = _type_tags(column, leaf.layout)
         present = None
         if leaf.gate is not None:
             tag, arm = leaf.gate
@@ -187,16 +182,11 @@ def leaf_batch(
     )
 
 
-def _type_tags(
-    column: pa.Array, layout: "UnionLayout", parent: "ParentTag | None"
-) -> pa.Array:
-    """Each tag as the name of the arm it selects, None where none. A parent's tag
-    selects an arm only where it selects the arm of the parent holding it."""
+def _type_tags(column: pa.Array, layout: "UnionLayout") -> pa.Array:
+    """Each tag as the name of the arm it selects, None where none."""
     encoded = column.dictionary_encode()
     names = []
     for tag in encoded.dictionary.to_pylist():
-        if parent is not None and arm_for_tag(parent[1], tag) is not parent[2]:
-            tag = None
         arm = arm_for_tag(layout, tag)
         names.append(None if arm is None else arm_selector(arm))
     return pa.array(names, pa.string()).take(encoded.indices)

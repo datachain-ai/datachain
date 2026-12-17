@@ -32,23 +32,9 @@ from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.dataset import DatasetQuery
+from datachain.query.pushdown import ReadRequest
 from datachain.sql.types import Int64
 from tests.utils import nest_parquet, skip_if_not_sqlite
-
-
-@pytest.fixture
-def arrow_reads(monkeypatch):
-    reads = []
-    for name in ("read_batches", "filter_batches"):
-        fn = getattr(arrow, name)
-
-        def record(ds, *args, _fn=fn, **kw):
-            columns = kw.get("columns")
-            reads.append(ds.schema.names if columns is None else columns)
-            return _fn(ds, *args, **kw)
-
-        monkeypatch.setattr(arrow, name, record)
-    return reads
 
 
 @pytest.fixture(params=["foreign", "datachain"])
@@ -315,15 +301,16 @@ def test_read_csv_nrows_and_full_projected_do_not_share_checkpoints(
     full = dc.read_csv(uri, source=False, session=test_session)
     full_with_source = dc.read_csv(uri, source=True, session=test_session)
 
-    p_preview = preview._query.steps[-1].udf.inner.project({"a"})
-    p_full = full._query.steps[-1].udf.inner.project({"a"})
-    p_full_src = full_with_source._query.steps[-1].udf.inner.project({"a"})
+    req = ReadRequest(frozenset({"a"}))
+    p_preview = preview._query.steps[-1].udf.inner.narrow(req)
+    p_full = full._query.steps[-1].udf.inner.narrow(req)
+    p_full_src = full_with_source._query.steps[-1].udf.inner.narrow(req)
     assert p_preview is not None
     assert p_full is not None
     assert p_full_src is not None
     for include_body in (True, False):
-        assert p_preview.hash(include_body) != p_full.hash(include_body)
-        assert p_full.hash(include_body) == p_full_src.hash(include_body)
+        assert p_preview.source.hash(include_body) != p_full.source.hash(include_body)
+        assert p_full.source.hash(include_body) == p_full_src.source.hash(include_body)
 
     if preview_first:
         assert preview.to_values("a") == [1]
@@ -984,6 +971,8 @@ _UUID = "12345678-1234-5678-1234-567812345678"
 @pytest.mark.parametrize(
     "rows,bind",
     [
+        ([2**53, 1], sqlalchemy.literal(2**53 + 1, sqlalchemy.Float())),
+        ([2**53, 1], sqlalchemy.literal(2**53 + 1, sqlalchemy.Numeric())),
         (
             [_UUID.replace("-", ""), "x"],
             sqlalchemy.literal(
@@ -2095,7 +2084,9 @@ def test_merge_on_sys_of_one_read(three_columns, join):
 def test_projected_read_has_its_own_pending_parts(rows_parquet, test_session):
     chain = dc.read_parquet(rows_parquet, session=test_session)
     reader = chain._query.steps[-1].udf.inner
-    projected = reader.project({"a"})
+    nar = reader.narrow(ReadRequest(frozenset({"a"})))
+    assert nar is not None
+    projected = nar.source
     assert projected._parts is not reader._parts
     assert projected._parts_lock is not reader._parts_lock
 
@@ -2305,28 +2296,23 @@ def test_read_parquet_legacy_file_hydration_and_scalar_projection(
     loaded = dc.read_parquet(uri, session=test_session).order_by("file.path")
     files = loaded.to_values("file")
     opts = loaded.to_values("opt_file")
-    defaults = {"md5": ("", str), "is_deleted": (False, bool)}
+    defaults = {"md5": "", "is_deleted": False}
 
     for field in drop_fields:
-        default, typ = defaults[field]
+        default = defaults[field]
         assert [(f.path, getattr(f, field)) for f in files] == [
             ("a.txt", default),
             ("b.txt", default),
         ]
         assert isinstance(opts[0], File) and getattr(opts[0], field) == default
         assert opts[1] is None
-        for col, kw, out_name, expected in [
-            (f"file.{field}", {}, f"file.{field}", [default, default]),
-            (f"file.{field}", {"output": ["v"]}, "v", [default, default]),
-            (f"file.{field}", {"output": {"v": typ}}, "v", [default, default]),
-            (f"opt_file.{field}", {}, f"opt_file.{field}", [default, None]),
-            (f"opt_file.{field}", {"output": ["v"]}, "v", [default, None]),
-            (f"item.File.{field}", {"output": ["v"]}, "v", [default, None]),
+        for col, expected in [
+            (f"file.{field}", [default, default]),
+            (f"opt_file.{field}", [default, None]),
+            (f"item.File.{field}", [default, None]),
         ]:
             assert (
-                dc.read_parquet(
-                    uri, columns=[col], session=test_session, **kw
-                ).to_values(out_name)
+                dc.read_parquet(uri, session=test_session).select(col).to_values(col)
                 == expected
             )
 
@@ -2352,9 +2338,9 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
     res1 = dc.read_parquet(p1.as_uri(), session=test_session).to_values("u")
     assert isinstance(res1[0], My__File) and res1[0].md5 == ""
     assert res1[1:] == [5, None]
-    assert dc.read_parquet(
-        p1.as_uri(), columns=["u.My__File.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", None, None]
+    assert dc.read_parquet(p1.as_uri(), session=test_session).select(
+        "u.My__File.md5"
+    ).to_values("u.My__File.md5") == ["", None, None]
 
     # Case 2: wrapper with absent 'my: File | None' and sibling 'my__file: File'
     p2 = tmp_dir / "dunder_sibling.parquet"
@@ -2363,12 +2349,9 @@ def test_read_parquet_legacy_file_md5_with_double_underscore_names(
         session=test_session,
     ).to_parquet(p2)
     _strip_parquet_file_fields(p2, ("md5",), ["w.my.md5", "w.my__file.md5"])
-    assert dc.read_parquet(
-        p2.as_uri(), columns=["w.my__file.md5"], session=test_session
+    assert dc.read_parquet(p2.as_uri(), session=test_session).select(
+        "w.my__file.md5"
     ).to_values("w.my__file.md5") == [""]
-    assert dc.read_parquet(
-        p2.as_uri(), columns=["w.my__file.md5"], output=["m"], session=test_session
-    ).to_values("m") == [""]
 
 
 @pytest.mark.parametrize(
@@ -2423,9 +2406,9 @@ def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_ses
     )
     pq.write_table(t.drop_columns(["u.File.md5"]).replace_schema_metadata(meta), path)
 
-    assert dc.read_parquet(
-        path.as_uri(), columns=["u.File.md5"], output=["m"], session=test_session
-    ).to_values("m") == ["", None, None]
+    assert dc.read_parquet(path.as_uri(), session=test_session).select(
+        "u.File.md5"
+    ).to_values("u.File.md5") == ["", None, None]
 
     # Unknown non-empty arm tags are still rejected.
     bad_path = tmp_dir / "nullable_union_bad_tag.parquet"
@@ -2436,12 +2419,9 @@ def test_read_parquet_nullable_multiarm_union_empty_string_tag(tmp_dir, test_ses
         t_bad.drop_columns(["u.File.md5"]).replace_schema_metadata(meta), bad_path
     )
     with pytest.raises(DataChainParamsError):
-        dc.read_parquet(
-            bad_path.as_uri(),
-            columns=["u.File.md5"],
-            output=["m"],
-            session=test_session,
-        ).to_values("m")
+        dc.read_parquet(bad_path.as_uri(), session=test_session).select(
+            "u.File.md5"
+        ).to_values("u.File.md5")
 
 
 def test_read_parquet_explicit_output_and_validated_models_run_validation(
@@ -2587,3 +2567,69 @@ def test_metastore_save_stores_legacy_literal_schema_and_reloads_user_model(
     assert rec_chain.schema["v"] is MetastoreVote
 
     assert SignalSchema({"label": Literal["yes", "no"]}).serialize() == {"label": "str"}
+
+
+def test_read_parquet_output_dict_order_gets_its_own_checkpoint(
+    tmp_dir, test_session, monkeypatch
+):
+    d = tmp_dir / "ab"
+    d.mkdir()
+    for name in ("01.parquet", "02.parquet"):
+        pq.write_table(pa.table({"a": [1, 9], "b": [8, 1]}), d / name)
+    uri = f"{d.as_uri()}/"
+
+    def read(*fields):
+        output = dict.fromkeys(fields, int)
+        settings = {"batch_size": 1}
+        return dc.read_parquet(
+            uri, output=output, settings=settings, session=test_session
+        )
+
+    batches, fail = arrow.filter_batches, iter((False, True))
+
+    def fail_second(*a, **kw):
+        if next(fail, False):
+            raise RuntimeError("interrupted on file 2")
+        return batches(*a, **kw)
+
+    monkeypatch.setattr(arrow, "filter_batches", fail_second)
+    with pytest.raises(RuntimeError, match="interrupted on file 2"):
+        read("x", "y").filter(C("x") > 0).to_values("y")
+    job = test_session.get_or_create_job()
+    assert any(
+        cp.partial for cp in test_session.catalog.metastore.list_checkpoints([job.id])
+    )
+    monkeypatch.setattr(arrow, "filter_batches", batches)
+    assert sorted(read("y", "x").filter(C("x") > 0).to_values("y")) == [1, 1, 9, 9]
+
+    assert read("x", "y").filter(C("x") == 1).to_values("y") == [8, 8]
+    assert read("y", "x").filter(C("x") == 1).to_values("y") == [9, 9]
+    assert read("x", "y").order_by("y").to_values("x") == [9, 9, 1, 1]
+    assert read("y", "x").order_by("y").to_values("x") == [8, 8, 1, 1]
+
+
+def test_read_output_order_gets_its_own_checkpoint_for_names_and_datachain_files(
+    tmp_dir, test_session
+):
+    path = tmp_dir / "ab.csv"
+    path.write_text("a,b\n1,8\n3,4\n")
+
+    def names(*fields):
+        output = list(fields) if fields else None
+        chain = dc.read_csv(path.as_uri(), output=output, session=test_session)
+        return chain.order_by("a" if not fields else fields[0]).to_values("x")
+
+    assert names("x", "y") == [1, 3]
+    assert names("y", "x") == [8, 4]
+
+    dc.read_values(a=[1, 3], b=[8, 4], session=test_session).to_parquet(
+        written := tmp_dir / "written.parquet"
+    )
+
+    def stored(*fields):
+        output = dict.fromkeys(fields, int)
+        chain = dc.read_parquet(written.as_uri(), output=output, session=test_session)
+        return chain.to_values("x")
+
+    assert sorted(stored("x", "y")) == [1, 3]
+    assert sorted(stored("y", "x")) == [4, 8]

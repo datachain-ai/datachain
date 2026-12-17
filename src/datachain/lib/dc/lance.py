@@ -1,6 +1,5 @@
 import inspect
 import os
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -90,7 +89,6 @@ def read_lance(
     source: bool = True,
     session: Session | None = None,
     settings: dict | None = None,
-    columns: Sequence[str] | None = None,
     version: int | str | None = None,
     storage_options: dict[str, Any] | None = None,
     **kwargs: Any,
@@ -112,7 +110,6 @@ def read_lance(
             the fragment data file under `data/`.
         session: Session to use for the chain.
         settings: Settings to use for the chain.
-        columns: Input columns (or DataChain signal paths) to read, in order.
         version: Optional Lance table version number (`int`) or tag name (`str`).
         storage_options: Lance storage options for tables (Lance key names),
             merged over translated `client_config`.
@@ -178,7 +175,6 @@ def read_lance(
             column,
             model_name,
             source,
-            columns=columns,
             format="lance",
         )
     if len(tables) != len(uris):
@@ -222,7 +218,6 @@ def read_lance(
         column,
         model_name,
         source,
-        columns,
         schemas=ordered,
         name=uris[0],
         schemas_null_free=set.intersection(

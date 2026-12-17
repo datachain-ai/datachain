@@ -1578,3 +1578,20 @@ def http_server(tmp_path):
 def http_server_without_ranges(tmp_path):
     """Serve `tmp_path` over HTTP without range support; yields its base URL."""
     yield from _serve(tmp_path, _QuietHandler)
+
+
+@pytest.fixture
+def arrow_reads(monkeypatch):
+    from datachain.lib import arrow
+
+    reads = []
+    for name in ("read_batches", "filter_batches"):
+        fn = getattr(arrow, name)
+
+        def record(ds, *args, _fn=fn, **kw):
+            columns = kw.get("columns")
+            reads.append(ds.schema.names if columns is None else columns)
+            return _fn(ds, *args, **kw)
+
+        monkeypatch.setattr(arrow, name, record)
+    return reads

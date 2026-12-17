@@ -60,8 +60,8 @@ def test_read_lance_select_and_filter_pushdown(
 
     assert chain.select("b").to_values("b") == [30, 20, 10, 10]
     assert prefetch.call_count == 0
-    picked = rl(path.as_uri(), columns=["payload", "a"], output={"p": str, "x": int})
-    assert picked.to_list("p", "x") == [("p0", 3), ("p1", 2), ("p2", 1), ("p3", 1)]
+    renamed = rl(path.as_uri(), output={"x": int, "y": int, "p": str})
+    assert renamed.to_list("p", "x") == [("p0", 3), ("p1", 2), ("p2", 1), ("p3", 1)]
 
     rows = chain.filter(C("a") == 1).to_list("source", "payload")
     assert [(s.index, p) for s, p in rows] == [(2, "p2"), (3, "p3")]
@@ -217,8 +217,10 @@ def test_read_lance_rejects_table_internals_and_clones(tmp_dir, test_session):
 
     ms, pfx = test_session.catalog.metastore, test_session.get_temp_prefix()
     n_tmp = len(list(ms.list_datasets_by_prefix(pfx)))
-    with pytest.raises(DatasetPrepareError, match=r"tagged\.lance.*missing"):
-        rl(tagged_dir, columns=["missing"])
+    with pytest.raises(
+        DatasetPrepareError, match=r"tagged\.lance.*output has 2 fields"
+    ):
+        rl(tagged_dir, output={"a": int, "extra": int})
     assert len(list(ms.list_datasets_by_prefix(pfx))) == n_tmp
 
 
@@ -247,7 +249,7 @@ def test_read_lance_tables_scan_only_wanted_columns(tmp_dir, test_session, monke
         return scanner(self, *args, **kwargs)
 
     monkeypatch.setattr(lance.LanceFragment, "scanner", spy)
-    chain = dc.read_lance([t1, t2], session=test_session, columns=["only1"])
+    chain = dc.read_lance([t1, t2], session=test_session).select("only1")
     assert sorted(map(str, chain.to_values("only1"))) == ["None", "None", "u", "v"]
     assert sorted(scanned) == [(), ("only1",)]
 
@@ -402,9 +404,11 @@ def test_read_lance_remote_metadata_and_cache(
         c_nt = rv(file=[file], settings={"prefetch": 0}).parse_tabular(format="lance")
         assert c_nt.to_values("id") == [1, 2] and downloads == 4
 
-    c_cached = rv(
-        file=[file, f2], settings={"cache": True, "prefetch": 0}
-    ).parse_tabular(format="lance", columns=["id"], output={"id": int})
+    c_cached = (
+        rv(file=[file, f2], settings={"cache": True, "prefetch": 0})
+        .parse_tabular(format="lance")
+        .select("id")
+    )
     assert sorted(c_cached.to_values("id")) == [1, 1, 2, 2]
     assert (downloads, cache.get_total_size()) == (6, 2 * len(raw_bytes))
     for _ in range(2):
@@ -567,7 +571,7 @@ def test_read_lance_nested_columns(tmp_dir, test_session, nested_chain, table):
     nested_chain.to_lance(path, table=table)
     cols = ["o.Outer.inner.tag", "o.Outer.inner.foo__bar", "u"]
 
-    chain = dc.read_lance(path.as_uri(), columns=cols, session=test_session)
+    chain = dc.read_lance(path.as_uri(), session=test_session).select(*cols)
     assert chain.to_list(*cols) == [
         ("x", 91, 100),
         (None, None, "hello"),
@@ -1164,34 +1168,10 @@ def test_read_lance_table_with_nested_lance_extension(tmp_dir, test_session):
     rl = partial(
         dc.read_lance, tmp_dir.joinpath("ext.lance").as_uri(), session=test_session
     )
-    assert rl(columns=["id"]).to_values("id") == [7]
+    assert rl().select("id").to_values("id") == [7]
     assert rl().to_list("id", "img", "imgs") == [
         (7, "file:///a.png", ["file:///a.png"])
     ]
-
-
-def test_read_lance_columns_skip_a_nested_arrow_extension(tmp_dir, test_session):
-    import lance
-
-    uuids = pa.ExtensionArray.from_storage(
-        pa.uuid(), pa.array([b"\0" * 16] * 2, pa.binary(16))
-    )
-    tensor = pa.fixed_shape_tensor(pa.int32(), [2])
-    tensors = pa.ExtensionArray.from_storage(
-        tensor, pa.array([[1, 2], [3, 4]], pa.list_(pa.int32(), 2))
-    )
-    table = pa.table(
-        {
-            "id": [1, 2],
-            "u": pa.ListArray.from_arrays([0, 1, 2], uuids),
-            "t": pa.ListArray.from_arrays([0, 1, 2], tensors),
-        }
-    )
-    lance.write_dataset(table, tmp_dir / "ext.lance")
-    chain = dc.read_lance(
-        tmp_dir.joinpath("ext.lance").as_uri(), columns=["id"], session=test_session
-    )
-    assert chain.order_by("id").to_values("id") == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -1607,15 +1587,12 @@ def test_read_lance_hydrates_legacy_file_missing_added_fields(
         ]
         assert isinstance(opts[0], File) and getattr(opts[0], field) == default
         assert opts[1] is None
-        assert dc.read_lance(
-            target, columns=[f"file.{field}"], session=test_session
+        assert dc.read_lance(target, session=test_session).select(
+            f"file.{field}"
         ).to_values(f"file.{field}") == [default, default]
-        assert dc.read_lance(
-            target, columns=[f"file.{field}"], output=["v"], session=test_session
-        ).to_values("v") == [default, default]
-        assert dc.read_lance(
-            target, columns=[f"opt_file.{field}"], output=["v"], session=test_session
-        ).to_values("v") == [default, None]
+        assert dc.read_lance(target, session=test_session).select(
+            f"opt_file.{field}"
+        ).to_values(f"opt_file.{field}") == [default, None]
 
     # Externally dropping a real File column still strips stale DataChain metadata.
     broken_fields = [

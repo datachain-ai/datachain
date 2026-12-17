@@ -133,7 +133,7 @@ def _rows(chain, *order):
 
 def _model_path(monkeypatch):
     monkeypatch.setattr(ArrowGenerator, "_leaves", lambda self, ds: None)
-    monkeypatch.setattr(ArrowGenerator, "project", lambda self, *a, **kw: None)
+    monkeypatch.setattr(ArrowGenerator, "narrow", lambda self, *a, **kw: None)
 
 
 def _leaf_path(monkeypatch):
@@ -201,19 +201,19 @@ def test_datachain_file_reads_leaf_by_leaf_as_models(
             )
         out["index"] = chain.filter(C("id") == 2).to_values("source.index")
         out["count"] = chain.select("pet", "id").count()
-        picked = _read(path, fmt, test_session, columns=["id", "pet.Pet", "maybe.a"])
+        picked = _read(path, fmt, test_session).select("id", "pet.Pet", "maybe.a")
         out["picked"] = picked.signals_schema.serialize(), _rows(picked)
-        renamed = _read(
-            path, fmt, test_session, columns=["id", "maybe"], output=["id", "m"]
-        )
-        out["renamed"] = renamed.signals_schema.serialize(), _rows(renamed)
+        renamed = _read(path, fmt, test_session, output=[f"r_{k}" for k in RICH])
+        out["renamed"] = renamed.signals_schema.serialize(), _rows(renamed, "r_id")
         nested = _read(path, fmt, test_session, column="row").order_by("row.id")
         out["nested"] = nested.signals_schema.serialize(), repr(nested.to_list())
         return out
 
     leaf = _both_ways(monkeypatch, results)
     assert (leaf["index"], leaf["count"]) == ([2], 4)
-    cast = _read(path, fmt, test_session, columns=["id"], output={"x": float})
+    id_only = tmp_dir / f"id_only.{fmt}"
+    _write(_rich_chain(test_session).select("id"), id_only, fmt)
+    cast = _read(id_only, fmt, test_session, output={"x": float})
     assert cast.order_by("x").to_values("x") == [0.0, 1.0, 2.0, 3.0]
 
 
@@ -480,3 +480,44 @@ def test_mixed_flat_ordinary_and_struct_datachain_parquet_directory(
     chain = dc.read_parquet(f"{mix}/", source=False, session=test_session)
     assert sorted(chain.to_list("p_x", "y")) == [(11, "flat"), (22, None)]
     assert chain.filter(C("p_x") == 22).to_list("p_x", "y") == [(22, None)]
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "lance"])
+def test_save_to_file_reads_with_output_dict_and_list(tmp_dir, test_session, fmt):
+    if not test_session.catalog._allows_local_storage():
+        pytest.skip("local storage disabled")
+    path = tmp_dir / f"saved.{fmt}"
+    saved = dc.read_values(x=[1, 2], y=["a", "b"], session=test_session).save(
+        f"saved_{fmt}", to=path
+    )
+    expected_rands = sorted(saved.settings(sys=True).to_list("x", "sys.rand"))
+    read = dc.read_parquet if fmt == "parquet" else dc.read_lance
+
+    inferred = read(str(path), session=test_session)
+    assert sorted(inferred.to_list("x", "y")) == [(1, "a"), (2, "b")]
+    assert (
+        sorted(inferred.settings(sys=True).to_list("x", "sys.rand")) == expected_rands
+    )
+
+    by_dict = read(str(path), output={"x": int, "y": str}, session=test_session)
+    assert sorted(by_dict.to_list("x", "y")) == [(1, "a"), (2, "b")]
+
+    renamed_dict = read(str(path), output={"nx": int, "ny": str}, session=test_session)
+    assert sorted(renamed_dict.to_list("nx", "ny")) == [(1, "a"), (2, "b")]
+
+    by_list = read(str(path), output=["x", "y"], session=test_session)
+    assert sorted(by_list.to_list("x", "y")) == [(1, "a"), (2, "b")]
+    assert sorted(by_list.settings(sys=True).to_list("x", "sys.rand")) == expected_rands
+
+    renamed_list = read(str(path), output=["nx", "ny"], session=test_session)
+    assert sorted(renamed_list.to_list("nx", "ny")) == [(1, "a"), (2, "b")]
+    assert (
+        sorted(renamed_list.settings(sys=True).to_list("nx", "sys.rand"))
+        == expected_rands
+    )
+
+    for bad in (["a", "b", "c"], {"a": int, "b": str, "c": int}):
+        with pytest.raises(
+            DatasetPrepareError, match="output has 3 fields but 2 columns"
+        ):
+            read(str(path), output=bad, session=test_session)
