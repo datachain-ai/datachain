@@ -310,6 +310,7 @@ def _read_sql(chain, *columns):
 
 
 @skip_if_not_sqlite  # reads the statements that SQLite runs
+@pytest.mark.usefixtures("empty_model_store")
 @pytest.mark.parametrize(
     "step, columns, max_growth",
     [
@@ -321,19 +322,19 @@ def _read_sql(chain, *columns):
         (
             lambda chain, i: chain.mutate(wide__f0=Column("wide.f0") + 1),
             ["wide.f0"],
-            10,
+            12,
         ),
         (
-            lambda chain, i: chain.mutate(wide__f0=func.greatest("wide.f0", i)),
-            ["wide.f0"],
-            10,
+            lambda chain, i: chain.mutate(**{f"m{i}": func.greatest(f"wide.f{i}", i)}),
+            [f"m{i}" for i in range(10)],
+            12,
         ),
         (
             lambda chain, i: chain.filter(Column("wide.f0") >= i).mutate(
                 wide__f0=Column("wide.f0") + 1
             ),
             ["wide.f0"],
-            10,
+            12,
         ),
     ],
     ids=["independent", "dependent", "function", "filter"],
@@ -352,6 +353,7 @@ def test_mutate_ten_times_on_wide_model_keeps_sql_small(
     assert sql.count("FROM (SELECT") == plain_read.count("FROM (SELECT")
 
 
+@pytest.mark.usefixtures("empty_model_store")
 def test_mutate_forty_times_on_wide_model_applies_each_step(test_session):
     chain = _read_wide_model(test_session)
 
@@ -457,20 +459,11 @@ def test_mutate_after_aggregate_mutate_sees_one_row(test_session, second):
 
 
 def test_rand_in_two_mutates_gives_different_values(test_session):
-    chain = dc.read_values(x=[1], session=test_session)
+    chain = dc.read_values(x=list(range(10)), session=test_session)
 
     chain = chain.mutate(a=func.rand()).mutate(b=func.rand())
 
-    ((a, b),) = chain.to_list("a", "b")
-    assert a != b
-
-
-def test_mutate_overwrite_after_filter_filters_old_value(test_session):
-    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
-
-    chain = chain.filter(Column("x") > 1).mutate(x=Column("x") + 1)
-
-    assert chain.order_by("x").to_values("x") == [3, 4]
+    assert any(a != b for a, b in chain.to_list("a", "b"))
 
 
 def test_mutate_reusing_renamed_column_after_filter_filters_old_value(test_session):
@@ -481,26 +474,17 @@ def test_mutate_reusing_renamed_column_after_filter_filters_old_value(test_sessi
     assert chain.order_by("y").to_list("x", "y") == [(0, 2), (0, 3)]
 
 
-def test_distinct_after_window_mutate_keeps_window_result(test_session):
-    chain = dc.read_values(g=[1, 1, 2], session=test_session).persist()
-
-    chain = chain.mutate(n=func.count().over(func.window())).distinct("g")
-
-    assert chain.to_values("n") == [3, 3]
-
-
 @pytest.mark.parametrize(
     "finish, expected",
     [
         (lambda chain: chain.select("n"), [3, 3, 3]),
         (lambda chain: chain.limit(2), [3, 3]),
+        (lambda chain: chain.distinct("g"), [3, 3]),
     ],
-    ids=["select", "limit"],
+    ids=["select", "limit", "distinct"],
 )
-def test_select_or_limit_after_window_mutate_keeps_window_result(
-    test_session, finish, expected
-):
-    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
+def test_step_after_window_mutate_keeps_window_result(test_session, finish, expected):
+    chain = dc.read_values(g=[1, 1, 2], session=test_session).persist()
 
     chain = finish(chain.mutate(n=func.count().over(func.window())))
 

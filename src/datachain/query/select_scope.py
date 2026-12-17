@@ -18,7 +18,6 @@ _ROW_BY_ROW = (
     elements.Null,
     elements.OperatorExpression,
     elements.True_,
-    elements.TypeClause,
     elements.TypeCoerce,
 )
 
@@ -27,9 +26,9 @@ class SelectScope:
     """Tells whether a ``mutate()`` can add its columns to the current SELECT or
     needs a new one."""
 
-    def __init__(self, columns: Iterable[str] = (), closed: bool = False) -> None:
-        self.columns = set(columns)
-        self.closed = closed
+    def __init__(self, columns: Iterable[str] | None = None) -> None:
+        self.columns = set(columns or ())
+        self.closed = columns is None
         self.computed = False
 
     def _row_by_row(self, exprs: Iterable[Any]) -> bool:

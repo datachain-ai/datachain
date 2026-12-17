@@ -244,15 +244,14 @@ class QueryState:
 
     def __init__(self, warehouse: "AbstractWarehouse", columns: Iterable[str]) -> None:
         self.warehouse = warehouse
-        self.reset()
-        self.scope = SelectScope(columns)
+        self.reset(columns)
 
-    def reset(self) -> None:
+    def reset(self, columns: Iterable[str] | None = None) -> None:
         self.grouped = False
         self.limited = False
         self.offset_applied = False
         self.distinct = False
-        self.scope = SelectScope(closed=True)
+        self.scope = SelectScope(columns)
 
     @property
     def has_finalizing_clause(self) -> bool:
@@ -283,8 +282,7 @@ class QueryState:
         def q(*columns):
             return new_query.with_only_columns(*columns)
 
-        self.reset()
-        self.scope = SelectScope(c.name for c in sub.c)
+        self.reset(c.name for c in sub.c)
         return QueryGenerator(func=q, columns=tuple(new_query.selected_columns))
 
 
@@ -2306,6 +2304,20 @@ class SQLMutate(SQLClause):
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
+    def apply(
+        self,
+        query_generator: QueryGenerator,
+        temp_tables: list[str],
+        state: "QueryState",
+        **kwargs,
+    ) -> StepResult:
+        result = super().apply(query_generator, temp_tables, state, **kwargs)
+        if not state.scope.closed:
+            return result
+        # Saving and reading add sys__id or WHERE to the last SELECT.
+        query_generator = state.emit_boundary(result.query_generator)
+        return step_result(query_generator.func, query_generator.columns)
+
     def requires_boundary(self, state: "QueryState") -> bool:
         return state.has_finalizing_clause or not state.scope.accepts(self.args)
 
@@ -2380,13 +2392,13 @@ class SQLFilter(SQLClause):
     def requires_boundary(self, state: "QueryState") -> bool:
         # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT would filter
         # the underlying rows, not the materialized state output. After MUTATE it
-        # would change the rows a window function sees.
+        # would read the values from before it.
         return state.has_derived_output
 
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        state.scope.add_filter(self.expressions)
+        state.scope.add_filter(self.parse_cols(self.expressions))
 
 
 @frozen
