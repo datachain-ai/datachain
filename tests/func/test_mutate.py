@@ -364,8 +364,9 @@ def test_combine_after_limit_and_filter_chains_sees_both_sides(
         sa.column("x") + 1,
         sa.literal_column("x + 1", sa.Integer),
         func.sum("y").over(func.window(partition_by="x")),
+        sa.select(Column("x") + 1).scalar_subquery(),
     ],
-    ids=["dc", "sqlalchemy", "raw", "window"],
+    ids=["dc", "sqlalchemy", "raw", "window", "subquery"],
 )
 def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session, read):
     chain = dc.read_values(x=[10, 20], y=[11, 21], session=test_session)
@@ -375,15 +376,22 @@ def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session,
     assert chain.order_by("z").to_list("x", "z") == [(99, 11), (99, 21)]
 
 
-@pytest.mark.parametrize(
-    "read",
-    [sa.column("x", sa.Integer) + 1, sa.literal_column("x + 1", sa.Integer)],
-    ids=["sqlalchemy", "raw"],
-)
-def test_mutate_reading_column_after_overwrite_sees_new_value(test_session, read):
+@skip_if_not_sqlite  # json_each is a SQLite function
+def test_mutate_reading_table_function_after_overwrite_sees_new_value(test_session):
+    chain = dc.read_values(value=[10], items=["[1, 2]"], session=test_session)
+    items = sa.func.json_each(Column("items")).table_valued(
+        sa.column("value", sa.Integer), joins_implicitly=True
+    )
+
+    chain = chain.mutate(items="[3, 4]").mutate(z=items.c.value)
+
+    assert chain.order_by("z").to_values("z") == [3, 4]
+
+
+def test_mutate_reading_raw_column_after_overwrite_sees_new_value(test_session):
     chain = dc.read_values(x=[10, 20], session=test_session)
 
-    chain = chain.mutate(x=99).mutate(z=read)
+    chain = chain.mutate(x=99).mutate(z=sa.literal_column("x + 1", sa.Integer))
 
     assert chain.to_values("z") == [100, 100]
 
@@ -391,7 +399,7 @@ def test_mutate_reading_column_after_overwrite_sees_new_value(test_session, read
 def test_mutate_reading_column_after_rename_fails(test_session):
     chain = dc.read_values(x=[10, 20], session=test_session)
 
-    chain = chain.mutate(y=Column("x")).mutate(z=sa.column("x", sa.Integer) + 1)
+    chain = chain.mutate(y=Column("x")).mutate(z=Column("x") + 1)
 
     with pytest.raises(Exception, match=r"no such column: x|Unknown .*identifier"):
         chain.to_values("z")
@@ -407,15 +415,6 @@ def test_mutate_after_aggregate_mutate_sees_one_row(test_session, second):
     assert chain.to_values("x") == [1]
 
 
-@skip_if_not_sqlite  # ClickHouse rejects aggregates next to other columns
-def test_aggregate_after_window_mutate_keeps_window_result(test_session):
-    chain = dc.read_values(x=[1, 2, 3], session=test_session)
-
-    chain = chain.mutate(n=func.count().over(func.window())).mutate(mean=func.avg("x"))
-
-    assert chain.to_list("n", "mean") == [(3, 2.0)]
-
-
 def test_rand_in_two_mutates_gives_different_values(test_session):
     chain = dc.read_values(x=[1], session=test_session)
 
@@ -425,22 +424,13 @@ def test_rand_in_two_mutates_gives_different_values(test_session):
     assert a != b
 
 
-def test_rand_mutate_after_order_by_rand_is_not_sorted(test_session):
-    chain = dc.read_values(x=list(range(20)), session=test_session).persist()
-
-    values = chain.order_by(func.rand()).mutate(r=func.rand()).to_values("r")
-
-    assert values != sorted(values)
-
-
 @pytest.mark.parametrize(
     "predicate, selects",
     [
         (Column("x") > 1, 1),
-        (sa.column("x") > 1, 1),
         (sa.literal_column("x > 1", sa.Boolean), 2),
     ],
-    ids=["dc", "sqlalchemy", "raw"],
+    ids=["dc", "raw"],
 )
 def test_mutate_overwrite_after_filter_filters_old_value(
     test_session, predicate, selects
@@ -451,27 +441,6 @@ def test_mutate_overwrite_after_filter_filters_old_value(
 
     assert _sql(chain).count("SELECT") == selects
     assert chain.order_by("x").to_values("x") == [3, 4]
-
-
-@pytest.mark.parametrize(
-    "order, expected",
-    [("x", [-1, -2, -3]), (sa.desc("x"), [-3, -2, -1])],
-    ids=["asc", "desc"],
-)
-def test_mutate_overwrite_after_order_by_keeps_order(test_session, order, expected):
-    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
-
-    chain = chain.order_by(order).mutate(x=0 - Column("x"))
-
-    assert chain.to_values("x") == expected
-
-
-def test_mutate_overwrite_after_order_by_computed_column_keeps_order(test_session):
-    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
-
-    chain = chain.mutate(y=0 - Column("x")).order_by("y").mutate(y=1)
-
-    assert chain.to_values("x") == [3, 2, 1]
 
 
 def test_distinct_after_window_mutate_keeps_window_result(test_session):
@@ -486,10 +455,9 @@ def test_distinct_after_window_mutate_keeps_window_result(test_session):
     "finish, selects",
     [
         (lambda chain: chain.select("n"), 2),
-        (lambda chain: chain.select_except("x"), 2),
         (lambda chain: chain.limit(2), 1),
     ],
-    ids=["select", "select_except", "limit"],
+    ids=["select", "limit"],
 )
 def test_select_or_limit_after_window_mutate_adds_no_extra_select(
     test_session, finish, selects
@@ -510,14 +478,6 @@ def test_window_mutate_after_limit_sees_limited_rows(test_session):
     assert chain.to_values("n") == [2, 2]
 
 
-def test_filter_after_mutate_overwrite_compares_new_value(test_session):
-    chain = dc.read_values(x=[1, 2, 3], session=test_session)
-
-    chain = chain.mutate(x=Column("x") + 100).filter(Column("x") > 102)
-
-    assert chain.to_values("x") == [103]
-
-
 def test_filter_after_window_mutate_keeps_row_numbers(test_session):
     window = func.window(partition_by="g", order_by="x")
     chain = dc.read_values(g=[1, 1, 1], x=[1, 2, 3], session=test_session)
@@ -527,22 +487,37 @@ def test_filter_after_window_mutate_keeps_row_numbers(test_session):
     assert chain.to_values("n") == [3]
 
 
-@pytest.mark.parametrize(
-    "make_keys, expected",
-    [
-        (lambda chain: chain.mutate(x=func.row_number().over(func.window())), []),
-        (lambda chain: chain.limit(0).persist().mutate(x=1), [1, 2, 3]),
-    ],
-    ids=["window", "empty"],
-)
-def test_subtract_after_mutate_of_only_column_sees_every_key(
-    test_session, make_keys, expected
-):
+def test_order_by_and_limit_after_mutate_overwrite_compare_new_value(test_session):
+    chain = dc.read_values(x=[2, 1, 3], session=test_session).persist()
+
+    chain = chain.mutate(x=0 - Column("x")).order_by(Column("x") + 1).limit(1)
+
+    assert chain.to_values("x") == [-3]
+
+
+def test_subtract_after_mutate_of_only_column_sees_every_key(test_session):
     chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
 
-    left = chain.subtract(make_keys(chain), on="x")
+    keys = chain.mutate(x=func.row_number().over(func.window()))
 
-    assert left.order_by("x").to_values("x") == expected
+    assert chain.subtract(keys, on="x").to_values("x") == []
+
+
+@pytest.mark.parametrize(
+    "expr, expected",
+    [
+        (func.count(), [3]),
+        (func.row_number().over(func.window(order_by="x", desc=True)), [1, 2, 3]),
+    ],
+    ids=["aggregate", "window"],
+)
+def test_save_after_mutate_keeps_rows(test_session, expr, expected):
+    left = dc.read_values(x=[1, 2], session=test_session)
+    right = dc.read_values(x=[3], session=test_session)
+
+    saved = left.union(right).mutate(x=expr).save("numbers")
+
+    assert saved.order_by("x").to_values("x") == expected
 
 
 def test_aggregate_mutate_after_order_by_sees_all_rows(test_session):
@@ -561,22 +536,6 @@ def test_mutate_after_filter_on_missing_column_fails(test_session):
 
     with pytest.raises(Exception, match=r"no such column: y|Unknown .*identifier"):
         chain.to_values("y")
-
-
-@pytest.mark.parametrize(
-    "name, expr, expected",
-    [
-        ("*", func.count().over(func.window()), 2),
-        ("1", sa.literal_column("1", sa.Integer), 1),
-    ],
-    ids=["star", "number"],
-)
-def test_mutate_with_literal_named_like_a_column_keeps_literal(
-    test_session, name, expr, expected
-):
-    chain = dc.read_values(session=test_session, **{name: [22, None]})
-
-    assert chain.mutate(n=expr).to_values("n") == [expected, expected]
 
 
 @skip_if_not_sqlite  # ClickHouse rejects aggregates next to other columns

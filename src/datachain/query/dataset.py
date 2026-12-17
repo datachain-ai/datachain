@@ -221,11 +221,7 @@ def _bind_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
         # now: only hand-written SQLAlchemy puts one in these clauses.
         if isinstance(element, SelectBase):
             return element
-        if (
-            isinstance(element, ColumnClause)
-            and element.table is None
-            and not element.is_literal
-        ):
+        if isinstance(element, C) and element.table is None:
             col = names.get(element.name)
             if (
                 col is None
@@ -2238,14 +2234,10 @@ class SQLMutate(SQLClause):
         return _expr_columns(self.args)
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        return state.has_finalizing_clause or not state.scope.accepts(
-            self.used_columns()
-        )
+        return state.has_finalizing_clause or not state.scope.accepts(self.args)
 
     def update_query_state(self, state: "QueryState") -> None:
-        state.scope.add_columns(
-            self.args, self.used_columns(), self.new_schema.db_signals()
-        )
+        state.scope.add_mutate(self.args, self.new_schema.db_signals())
 
     def apply_sql_clause(self, query: Select) -> Select:
         to_mutate = {c.name for c in self.args}
@@ -2292,7 +2284,7 @@ class SQLFilter(SQLClause):
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        state.scope.add_clause(self.parse_cols(self.expressions), self.used_columns())
+        state.scope.add_filter(self.parse_cols(self.expressions))
 
 
 @frozen

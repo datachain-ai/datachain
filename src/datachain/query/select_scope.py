@@ -1,8 +1,27 @@
 from collections.abc import Iterable
 from typing import Any
 
-from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.sql import elements
 from sqlalchemy.sql.visitors import iterate
+
+from datachain.query.schema import C
+
+# Expressions that give the same result next to any other columns. Functions are
+# not among them: aggregates, window functions and rand() depend on the SELECT.
+_ROW_BY_ROW = (
+    elements.BindParameter,
+    elements.Case,
+    elements.Cast,
+    elements.False_,
+    elements.Grouping,
+    elements.Label,
+    elements.Null,
+    elements.OperatorExpression,
+    elements.True_,
+    elements.TypeClause,
+    elements.TypeCoerce,
+    elements.UnaryExpression,
+)
 
 
 class SelectScope:
@@ -10,25 +29,25 @@ class SelectScope:
     needs a new one."""
 
     def __init__(self, columns: Iterable[str] = (), closed: bool = False) -> None:
-        self.passthrough = set(columns)
+        self.columns = set(columns)
         self.closed = closed
         self.computed = False
 
-    def accepts(self, reads: set[str] | None) -> bool:
-        return not self.closed and reads is not None and reads <= self.passthrough
-
-    def add_clause(self, exprs: Iterable[Any], reads: set[str] | None) -> None:
-        # Aggregates, window functions and rand() can change their result when
-        # columns are added next to them.
-        self.closed = not self.accepts(reads) or any(
-            isinstance(element, FunctionElement)
+    def _row_by_row(self, exprs: Iterable[Any]) -> bool:
+        return all(
+            isinstance(element, _ROW_BY_ROW)
+            or (isinstance(element, C) and element.name in self.columns)
             for expr in exprs
             for element in iterate(expr)
         )
 
-    def add_columns(
-        self, args: Iterable[Any], reads: set[str] | None, output: Iterable[Any]
-    ) -> None:
-        self.add_clause(args, reads)
+    def accepts(self, exprs: Iterable[Any]) -> bool:
+        return not self.closed and (not self.computed or self._row_by_row(exprs))
+
+    def add_filter(self, exprs: Iterable[Any]) -> None:
+        self.closed = self.closed or not self._row_by_row(exprs)
+
+    def add_mutate(self, exprs: Iterable[Any], output: Iterable[Any]) -> None:
+        self.closed = not self._row_by_row(exprs)
+        self.columns = self.columns & set(output) - {expr.name for expr in exprs}
         self.computed = True
-        self.passthrough = self.passthrough & set(output) - {arg.name for arg in args}
