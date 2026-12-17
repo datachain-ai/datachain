@@ -9,9 +9,11 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
+from urllib.parse import quote
 from uuid import uuid4
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from fsspec.implementations.local import LocalFileSystem
 
@@ -77,6 +79,8 @@ def _write_parquet_tables(
     tables: Iterable[pa.Table],
     *,
     target: File | None = None,
+    null_free_out: set[str] | None = None,
+    extra_null_free: set[str] | None = None,
     **kwargs: Any,
 ) -> SignalSchema:
     null_free = set(schema.names)
@@ -86,8 +90,13 @@ def _write_parquet_tables(
     ):
         for table in _checked_tables(tables, signal_schema, null_free, target):
             writer.write_table(table)
-        marked = _marked_signal_schema(signal_schema, null_free)
+        marked = _marked_signal_schema(
+            signal_schema,
+            null_free | extra_null_free if extra_null_free else null_free,
+        )
         _write_parquet_metadata(writer, schema, marked)
+    if null_free_out is not None:
+        null_free_out.intersection_update(null_free)
     return marked
 
 
@@ -500,6 +509,57 @@ def _parquet_shards(
             return
 
 
+def is_dir_occupied(client: Client, target: File) -> bool:
+    """Whether target already exists as a file or non-empty directory."""
+    fs_path = target.get_fs_path()
+    client.fs.invalidate_cache(fs_path)
+    try:
+        if not client.fs.exists(fs_path):
+            return False
+        if client.fs.isfile(fs_path):
+            return True
+        return bool(client.fs.ls(fs_path, detail=False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _rollback_published_shards(
+    client: Client,
+    target: File,
+    published: Sequence[File],
+    save: "ExternalDatasetWrite | None",
+    *,
+    remove_root: bool,
+    attempted_paths: Sequence[str] = (),
+    exc: BaseException | None = None,
+) -> None:
+    """Remove files created by this call; clear ``save.published_uri`` only
+    when every created file was removed cleanly."""
+    all_removed = True
+    paths = [f.get_fs_path() for f in published]
+    for p in attempted_paths:
+        if p not in paths and (
+            not isinstance(exc, FileExistsError) or p != attempted_paths[-1]
+        ):
+            paths.append(p)
+    for path in paths:
+        try:
+            client.fs.rm_file(path)
+        except FileNotFoundError:
+            pass
+        except Exception:  # noqa: BLE001
+            all_removed = False
+    if remove_root and isinstance(client.fs, LocalFileSystem):
+        root = client.fs._strip_protocol(target.get_fs_path())
+        prune_candidates = list(dict.fromkeys([*paths, *attempted_paths]))
+        if prune_candidates:
+            _prune_empty_dirs(root, prune_candidates, client.fs)
+        with suppress(OSError):
+            os.rmdir(root)
+    if save is not None:
+        save.published_uri = None if all_removed else client.get_uri(target.path)
+
+
 def _write_parquet_shards(
     target: File,
     signal_schema: SignalSchema,
@@ -508,12 +568,23 @@ def _write_parquet_shards(
     *,
     max_shard_bytes: int | None = None,
     fs_kwargs: dict[str, Any] | None = None,
+    mode: str = "overwrite",
+    save: "ExternalDatasetWrite | None" = None,
     **kwargs: Any,
 ) -> list[File]:
     """Publish at least one shard and replace the previous parts on success."""
     base, tag = target.path.rstrip("/"), uuid4().hex[:12]
     client = target_client(target, fs_kwargs)
-    old = _parquet_parts(client, target)
+    if mode == "create":
+        if is_dir_occupied(client, target):
+            raise FileExistsError(
+                errno.EEXIST,
+                "Directory already exists",
+                client.get_uri(target.path),
+            )
+        old: list[str] = []
+    else:
+        old = _parquet_parts(client, target)
 
     def part(idx: int) -> File:
         rel = f"{base}/part-{idx:05d}-{tag}.parquet".lstrip("/")
@@ -522,21 +593,41 @@ def _write_parquet_shards(
         return f
 
     shards: list[File] = []
-    attempted: list[str] = []
+    attempted_paths: list[str] = []
+    schema = parquet_schema(signal_schema)
+    overall_null_free = set(schema.names)
     try:
         with safe_closing(column_chunks):
-            schema = parquet_schema(signal_schema)
             tables = _tables(schema, column_chunks)
             for shard in _parquet_shards(tables, limit, max_shard_bytes):
                 file = part(len(shards))
-                attempted.append(file.get_fs_path())
-                with staged_file(file, fs_kwargs, committed=shards) as sink:
-                    _write_parquet_tables(sink, signal_schema, schema, shard, **kwargs)
-    except BaseException:
-        for path in attempted:
-            with suppress(Exception):
-                client.fs.rm_file(path)
+                attempted_paths.append(file.get_fs_path())
+                with staged_file(
+                    file, fs_kwargs, mode=mode, save=save, committed=shards
+                ) as sink:
+                    _write_parquet_tables(
+                        sink,
+                        signal_schema,
+                        schema,
+                        shard,
+                        target=file if save is not None else None,
+                        null_free_out=overall_null_free,
+                        **kwargs,
+                    )
+    except BaseException as exc:
+        _rollback_published_shards(
+            client,
+            target,
+            shards,
+            save,
+            remove_root=mode == "create",
+            attempted_paths=attempted_paths,
+            exc=exc,
+        )
         raise
+    if save is not None:
+        save.signal_schema = _marked_signal_schema(signal_schema, overall_null_free)
+        save.published_uri = client.get_uri(target.path)
     if old:
         _remove_partition_files(
             client, target.get_fs_path(), old, keep_rels={f.path for f in shards}
@@ -730,6 +821,190 @@ def write_parquet(
         column_chunks,
         partition_cols=partition_cols,
         max_rows_per_file=max_rows_per_file,
+        fs_kwargs=fs_kwargs,
+        **kwargs,
+    )
+
+
+def _hive_segment_value(val: Any, col_type: pa.DataType) -> str:
+    if val is None:
+        return HIVE_NULL
+    if isinstance(val, str) and val == HIVE_NULL:
+        raise ValueError(
+            f"Partition value {HIVE_NULL!r} is reserved for Hive NULL partitions"
+        )
+    if pa.types.is_boolean(col_type):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        return quote(val, safe="")
+    formatted = pc.cast(pa.scalar(val, type=col_type), pa.string()).as_py()
+    return quote(str(formatted), safe="")
+
+
+def _write_partitioned_save(
+    target: File,
+    signal_schema: SignalSchema,
+    column_chunks: Iterable[Sequence[list[Any]]],
+    *,
+    partition_cols: Sequence[str],
+    max_rows_per_file: int | None,
+    save: "ExternalDatasetWrite",
+    fs_kwargs: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> list[File]:
+    """Publish Hive-partitioned Parquet files through ``staged_file(mode="create")``
+    so write-only cloud buckets, local pins, case-insensitive filesystems, and
+    atomic rollback work identically to single-file and sharded saves."""
+    client = target_client(target, fs_kwargs)
+    if is_dir_occupied(client, target):
+        raise FileExistsError(
+            errno.EEXIST, "Directory already exists", client.get_uri(target.path)
+        )
+    schema = parquet_schema(signal_schema)
+    part_list = list(partition_cols)
+    part_set = set(part_list)
+    if set(schema.names) <= part_set:
+        raise ValueError("partition_cols must leave at least one column in the files")
+    body_schema = pa.schema([f for f in schema if f.name not in part_set])
+    col_types = [schema.field(c).type for c in part_list]
+    encoded_cols = [quote(c, safe="") for c in part_list]
+    base, tag = target.path.rstrip("/"), uuid4().hex[:12]
+    overall_null_free = set(schema.names)
+    leaves = _required_nested_leaves(signal_schema)
+    out: list[File] = []
+    attempted_paths: list[str] = []
+    seg_cache: list[dict[Any, str]] = [{} for _ in part_list]
+    local_root = (
+        client.fs._strip_protocol(target.get_fs_path())
+        if isinstance(client.fs, LocalFileSystem)
+        else None
+    )
+    seen_prefixes: set[tuple[str, ...]] = set()
+
+    try:
+        with safe_closing(column_chunks):
+            for table in _tables(schema, column_chunks):
+                if not table.num_rows:
+                    continue
+                groups: dict[tuple[str, ...], list[int]] = {}
+                key_rows = zip(
+                    *(table.column(c).to_pylist() for c in part_list), strict=True
+                )
+                for row_idx, raw_vals in enumerate(key_rows):
+                    segs = tuple(
+                        cache.get(v)
+                        or cache.setdefault(v, f"{ec}={_hive_segment_value(v, ct)}")
+                        for ec, v, ct, cache in zip(
+                            encoded_cols, raw_vals, col_types, seg_cache, strict=True
+                        )
+                    )
+                    groups.setdefault(segs, []).append(row_idx)
+                for segs, indices in groups.items():
+                    if local_root is not None:
+                        for depth in range(1, len(segs) + 1):
+                            prefix = segs[:depth]
+                            if prefix not in seen_prefixes:
+                                if os.path.exists(os.path.join(local_root, *prefix)):
+                                    raise ValueError(
+                                        f"Hive partition {segs[depth - 1]!r} conflicts "
+                                        "with another partition on this filesystem"
+                                    )
+                                seen_prefixes.add(prefix)
+                    part = table.take(indices)
+                    step = max_rows_per_file or part.num_rows
+                    for start in range(0, part.num_rows, step):
+                        sub = part.slice(start, step)
+                        if leaves and sub.num_rows:
+                            leaf_batch(target, leaves, sub)
+                        sub_nf = _null_free(sub)
+                        overall_null_free.intersection_update(sub_nf)
+                        rel = (
+                            f"{base}/{'/'.join(segs)}/part-{len(out):05d}-{tag}.parquet"
+                        ).lstrip("/")
+                        part_file = File(source=target.source, path=rel)
+                        part_file._set_stream(target._catalog)  # type: ignore[arg-type]
+                        attempted_paths.append(part_file.get_fs_path())
+                        body = sub.drop_columns(part_list)
+                        with staged_file(
+                            part_file,
+                            fs_kwargs,
+                            mode="create",
+                            save=save,
+                            committed=out,
+                        ) as sink:
+                            _write_parquet_tables(
+                                sink,
+                                signal_schema,
+                                body_schema,
+                                (body,),
+                                extra_null_free=sub_nf & part_set,
+                                **kwargs,
+                            )
+        if not out:
+            rel = f"{base}/part-00000-{tag}.parquet".lstrip("/")
+            empty_target = File(source=target.source, path=rel)
+            empty_target._set_stream(target._catalog)  # type: ignore[arg-type]
+            attempted_paths.append(empty_target.get_fs_path())
+            written = write_single_file(
+                empty_target,
+                signal_schema,
+                (),
+                fs_kwargs=fs_kwargs,
+                mode="create",
+                save=save,
+            )
+            assert written is not None
+            return [written]
+    except BaseException as exc:
+        _rollback_published_shards(
+            client,
+            target,
+            out,
+            save,
+            remove_root=True,
+            attempted_paths=attempted_paths,
+            exc=exc,
+        )
+        raise
+    save.signal_schema = _marked_signal_schema(signal_schema, overall_null_free)
+    save.published_uri = client.get_uri(target.path)
+    return out
+
+
+def write_parquet_directory(
+    target: File,
+    signal_schema: SignalSchema,
+    column_chunks: Iterable[Sequence[list[Any]]],
+    *,
+    partition_cols: Sequence[str] = (),
+    max_rows_per_file: int | None = None,
+    max_shard_bytes: int | None = None,
+    save: "ExternalDatasetWrite",
+    fs_kwargs: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> list[File]:
+    """Write a new versioned Parquet directory (sharded or Hive-partitioned)
+    for ``save(to=)`` without overwriting existing files."""
+    if not partition_cols:
+        limit = max_rows_per_file or _DEFAULT_MAX_ROWS_PER_FILE
+        return _write_parquet_shards(
+            target,
+            signal_schema,
+            column_chunks,
+            limit,
+            max_shard_bytes=max_shard_bytes,
+            fs_kwargs=fs_kwargs,
+            mode="create",
+            save=save,
+            **kwargs,
+        )
+    return _write_partitioned_save(
+        target,
+        signal_schema,
+        column_chunks,
+        partition_cols=partition_cols,
+        max_rows_per_file=max_rows_per_file,
+        save=save,
         fs_kwargs=fs_kwargs,
         **kwargs,
     )

@@ -1205,3 +1205,282 @@ def test_save_to_fails_fast_before_running_udf_when_target_exists(
     )
     assert r2.version == r1.version == "1.0.0"
     assert calls == []
+
+
+@skip_if_not_sqlite
+def test_save_to_sharded_parquet_max_rows_and_max_shard_bytes(tmp_dir, test_session):
+    runs = tmp_dir / "sharded_runs"
+    # Only the last row has None in note; dataset-wide schema must mark note Optional.
+    notes = ["a"] * 9 + [None]
+    ds1 = rv(
+        k=list(range(10)),
+        note=notes,
+        output={"k": int, "note": str | None},
+        session=test_session,
+    ).save("sharded_ds", to=runs, max_rows_per_file=3)
+    assert ds1.version == "1.0.0"
+    ver1 = test_session.catalog.get_dataset(
+        "sharded_ds", versions=["1.0.0"]
+    ).get_version("1.0.0")
+    assert len(ver1.storage["files"]) == 4
+    assert "partitioning" not in ver1.storage
+    assert len(list((runs / "1.0.0").glob("part-*.parquet"))) == 4
+    assert sorted(
+        rd("sharded_ds@1.0.0", session=test_session).to_list("k", "note")
+    ) == list(zip(range(10), notes, strict=True))
+
+    # Second version lands in runs/1.0.1/ without disturbing 1.0.0.
+    ds2 = rv(k=[100, 101], note=["x", "y"], session=test_session).save(
+        "sharded_ds", to=runs, max_rows_per_file=1
+    )
+    assert ds2.version == "1.0.1"
+    assert sorted(
+        rd("sharded_ds@1.0.1", session=test_session).to_list("k", "note")
+    ) == [
+        (100, "x"),
+        (101, "y"),
+    ]
+    assert rd("sharded_ds@1.0.0", session=test_session).count() == 10
+
+    # Byte-bounded sharding splits large strings into multiple shards.
+    byte_runs = tmp_dir / "byte_runs"
+    payloads = ["x" * 2048 for _ in range(8)]
+    ds_bytes = rv(k=list(range(8)), payload=payloads, session=test_session).save(
+        "byte_sharded", to=byte_runs, max_shard_bytes=4096
+    )
+    ver_b = test_session.catalog.get_dataset(
+        "byte_sharded", versions=["1.0.0"]
+    ).get_version("1.0.0")
+    assert len(ver_b.storage["files"]) > 1
+    assert sorted(ds_bytes.to_values("k")) == list(range(8))
+
+    # Empty sharded save writes one empty shard and preserves schema.
+    empty_runs = tmp_dir / "empty_sharded"
+    empty = (
+        rv(k=[1], v=["a"], session=test_session)
+        .filter(C("k") < 0)
+        .save("empty_sharded", to=empty_runs, max_rows_per_file=5)
+    )
+    assert empty.count() == 0
+    assert rd("empty_sharded", session=test_session).to_list("k", "v") == []
+
+
+@skip_if_not_sqlite
+def test_save_to_hive_partitioned_parquet(tmp_dir, test_session):
+    runs = tmp_dir / "hive_runs"
+    ds = rv(
+        dt=["2026-01", "2026-01", "2026-02", None],
+        region=["us", "eu", "us", "eu"],
+        val=[1, 2, 3, 4],
+        output={"dt": str | None, "region": str, "val": int},
+        session=test_session,
+    ).save("hive_ds", to=runs, partition_cols=["dt", "region"], max_rows_per_file=1)
+    assert ds.version == "1.0.0"
+    ver = test_session.catalog.get_dataset("hive_ds", versions=["1.0.0"]).get_version(
+        "1.0.0"
+    )
+    assert ver.storage["partitioning"] == {"flavor": "hive", "fields": ["dt", "region"]}
+    assert len(ver.storage["files"]) == 4
+
+    read_back = rd("hive_ds", session=test_session)
+    assert sorted(read_back.to_list("dt", "region", "val"), key=lambda r: r[2]) == [
+        ("2026-01", "us", 1),
+        ("2026-01", "eu", 2),
+        ("2026-02", "us", 3),
+        (None, "eu", 4),
+    ]
+    assert read_back.filter(C("dt") == "2026-02").to_list("region", "val") == [
+        ("us", 3)
+    ]
+
+    # Bool and special-char partition values round-trip cleanly on all platforms.
+    special_runs = tmp_dir / "hive_special"
+    ds_special = rv(
+        grp=["alpha", "x/y", "k=v"],
+        flag=[True, False, True],
+        val=[1, 2, 3],
+        session=test_session,
+    ).save("hive_special_ds", to=special_runs, partition_cols=["grp", "flag"])
+    assert sorted(ds_special.to_list("grp", "flag", "val"), key=lambda r: r[2]) == [
+        ("alpha", True, 1),
+        ("x/y", False, 2),
+        ("k=v", True, 3),
+    ]
+
+    # Case-distinct partitions: succeed on case-sensitive FS, fail cleanly on
+    # case-insensitive FS (e.g. macOS APFS, Windows NTFS) instead of corrupting.
+    probe = tmp_dir / "CaseProbe"
+    probe.mkdir()
+    case_insensitive = (tmp_dir / "caseprobe").exists()
+    case_runs = tmp_dir / "hive_case"
+    case_chain = rv(grp=["A", "a"], val=[1, 2], session=test_session)
+    if case_insensitive:
+        with pytest.raises(ValueError, match="conflicts with another partition"):
+            case_chain.save("hive_case_ds", to=case_runs, partition_cols=["grp"])
+        assert not (case_runs / "1.0.0").exists()
+    else:
+        ds_case = case_chain.save("hive_case_ds", to=case_runs, partition_cols=["grp"])
+        assert sorted(ds_case.to_list("grp", "val"), key=lambda r: r[1]) == [
+            ("A", 1),
+            ("a", 2),
+        ]
+
+    # Literal Hive null sentinel is rejected rather than silently becoming None.
+    with pytest.raises(ValueError, match="reserved for Hive NULL"):
+        rv(
+            dt=["__HIVE_DEFAULT_PARTITION__", "ok"],
+            val=[1, 2],
+            session=test_session,
+        ).save("hive_bad_sentinel", to=tmp_dir / "hive_sentinel", partition_cols=["dt"])
+
+    # Single string partition_cols works the same as a 1-element sequence.
+    ds_single = rv(dt=[2025, 2026], val=[10, 20], session=test_session).save(
+        "hive_str_col", to=tmp_dir / "hive_str", partition_cols="dt"
+    )
+    assert sorted(ds_single.to_list("dt", "val")) == [(2025, 10), (2026, 20)]
+
+    # Empty partitioned save writes one empty shard and preserves full schema.
+    empty = (
+        rv(dt=["2026-01"], val=[1], session=test_session)
+        .filter(C("val") < 0)
+        .save("hive_empty", to=tmp_dir / "hive_empty", partition_cols=["dt"])
+    )
+    ver_e = test_session.catalog.get_dataset(
+        "hive_empty", versions=["1.0.0"]
+    ).get_version("1.0.0")
+    assert "partitioning" not in ver_e.storage
+    assert len(ver_e.storage["files"]) == 1
+    assert empty.count() == 0
+    assert rd("hive_empty", session=test_session).to_list("dt", "val") == []
+
+
+@skip_if_not_sqlite
+def test_save_to_multi_file_validation_and_fail_fast(tmp_dir, test_session):
+    base = rv(k=[1, 2], tags=[[1], [2]], session=test_session)
+
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        base.save("bad_no_to", partition_cols=["k"])
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        base.save("bad_no_to2", max_rows_per_file=5)
+    with pytest.raises(DataChainParamsError, match="Parquet directory target"):
+        base.save("bad_file", to=tmp_dir / "one.parquet", max_rows_per_file=1)
+    with pytest.raises(DataChainParamsError, match="Parquet directory target"):
+        base.save("bad_csv", to=tmp_dir / "csv_dir", format="csv", max_rows_per_file=1)
+    with pytest.raises(DataChainParamsError, match="cannot be combined"):
+        base.save(
+            "bad_combo",
+            to=tmp_dir / "combo",
+            partition_cols=["k"],
+            max_shard_bytes=1024,
+        )
+    with pytest.raises(DataChainParamsError, match="not a scalar column"):
+        base.save("bad_missing", to=tmp_dir / "missing", partition_cols=["nope"])
+    with pytest.raises(DataChainParamsError, match="unsupported Hive type"):
+        base.save("bad_list", to=tmp_dir / "badlist", partition_cols=["tags"])
+    with pytest.raises(DataChainParamsError, match="unsupported Hive type"):
+        rv(k=[1], raw=[b"abc"], session=test_session).save(
+            "bad_bytes", to=tmp_dir / "badbytes", partition_cols=["raw"]
+        )
+    with pytest.raises(DataChainParamsError, match="leave at least one column"):
+        rv(k=[1], session=test_session).save(
+            "bad_all", to=tmp_dir / "allcols", partition_cols=["k"]
+        )
+
+    # Pre-existing version directory with a file fails fast before running mapper.
+    calls: list[int] = []
+    runs = tmp_dir / "occupied_runs"
+    (runs / "1.0.0").mkdir(parents=True)
+    (runs / "1.0.0" / "existing.parquet").write_bytes(b"taken")
+    with pytest.raises(FileExistsError, match="pass version="):
+        (
+            rv(k=[1, 2], session=test_session)
+            .map(y=lambda k: calls.append(k) or k, params=["k"], output=int)
+            .save("ff_sharded", to=runs, max_rows_per_file=1)
+        )
+    assert calls == []
+
+
+@skip_if_not_sqlite
+def test_save_to_multi_file_delta_and_checkpoints(tmp_dir, test_session, monkeypatch):
+    monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "0")
+    test_session.get_or_create_job()
+    rv(k=[1, 2], dt=["2026-01", "2026-02"], v=[10, 20], session=test_session).save(
+        "mf_delta_src"
+    )
+    runs = tmp_dir / "mf_delta_runs"
+
+    def run(part_cols):
+        return (
+            rd("mf_delta_src", delta=True, delta_on="k", session=test_session)
+            .map(y=lambda v: v * 2, params=["v"], output=int)
+            .save("mf_delta_out", to=runs, partition_cols=part_cols)
+        )
+
+    r1 = run(["dt"])
+    r2 = run(["dt"])
+    assert (r1.version, r2.version) == ("1.0.0", "1.0.0")
+
+    # Source update creates 1.0.1 under runs/1.0.1/dt=.../.
+    rv(
+        k=[1, 2, 3],
+        dt=["2026-01", "2026-02", "2026-02"],
+        v=[10, 25, 30],
+        session=test_session,
+    ).save("mf_delta_src")
+    r3 = run(["dt"])
+    assert r3.version == "1.0.1"
+    assert sorted(r3.to_list("k", "dt", "y")) == [
+        (1, "2026-01", 20),
+        (2, "2026-02", 50),
+        (3, "2026-02", 60),
+    ]
+
+    # Tightening max_rows_per_file under delta no-change writes a new version.
+    sh_runs = tmp_dir / "mf_delta_sharded"
+    s1 = rd("mf_delta_src", delta=True, delta_on="k", session=test_session).save(
+        "mf_delta_sh_out", to=sh_runs, max_rows_per_file=10
+    )
+    s2 = rd("mf_delta_src", delta=True, delta_on="k", session=test_session).save(
+        "mf_delta_sh_out", to=sh_runs, max_rows_per_file=1
+    )
+    assert (s1.version, s2.version) == ("1.0.0", "1.0.1")
+    ver2 = test_session.catalog.get_dataset(
+        "mf_delta_sh_out", versions=["1.0.1"]
+    ).get_version("1.0.1")
+    assert len(ver2.storage["files"]) == 3
+
+
+@skip_if_not_sqlite
+@pytest.mark.parametrize(
+    "layout_kw",
+    [{"max_rows_per_file": 2}, {"partition_cols": ["grp"]}],
+)
+def test_save_to_sharded_partial_failure_rolls_back_and_releases_version(
+    tmp_dir, test_session, monkeypatch, layout_kw
+):
+    from datachain.lib import arrow_write
+
+    orig = arrow_write._write_parquet_tables
+    seen = 0
+
+    def fail_on_second(*args, **kwargs):
+        nonlocal seen
+        seen += 1
+        if seen == 2:
+            raise OSError("simulated disk full")
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(arrow_write, "_write_parquet_tables", fail_on_second)
+    runs = tmp_dir / "rollback_runs"
+    with pytest.raises(OSError, match="simulated disk full"):
+        rv(k=[1, 2, 3, 4], grp=["a", "a", "b", "b"], session=test_session).save(
+            "rb_sharded", to=runs, **layout_kw
+        )
+    # Committed shard 0 & empty partition dirs were removed and 1.0.0 was released.
+    assert not (runs / "1.0.0").exists()
+    monkeypatch.setattr(arrow_write, "_write_parquet_tables", orig)
+    recovered = rv(k=[1, 2, 3, 4], grp=["a", "a", "b", "b"], session=test_session).save(
+        "rb_sharded", to=runs, **layout_kw
+    )
+    assert recovered.version == "1.0.0"
+    assert sorted(recovered.to_values("k")) == [1, 2, 3, 4]
