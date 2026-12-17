@@ -3020,6 +3020,7 @@ class DatasetQuery:
         self.delta_spec: DeltaSpec | None = None
         self.name: str | None = None
         self.version: str | None = None
+        self._explicit_version: bool = bool(version)
         self.feature_schema: dict | None = None
         self.column_types: dict[str, Any] | None = None
         self.before_steps: list[Callable] = []
@@ -3124,7 +3125,8 @@ class DatasetQuery:
 
         hasher.update(self._starting_step_hash.encode("utf-8"))
         if self.delta_spec is not None:
-            hasher.update(self.delta_spec.hash().encode("utf-8"))
+            pin = ":pinned" if self._explicit_version else ""
+            hasher.update(f"{self.delta_spec.hash()}{pin}".encode())
 
         for step in self.steps:
             hasher.update(step.hash().encode("utf-8"))
@@ -3205,7 +3207,8 @@ class DatasetQuery:
         hasher = hashlib.sha256()
         hasher.update(self._starting_step_hash.encode("utf-8"))
         if self.delta_spec is not None:
-            hasher.update(self.delta_spec.hash().encode("utf-8"))
+            pin = ":pinned" if self._explicit_version else ""
+            hasher.update(f"{self.delta_spec.hash()}{pin}".encode())
 
         query = self.clone()
 
