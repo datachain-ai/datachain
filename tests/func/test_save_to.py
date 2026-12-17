@@ -671,9 +671,14 @@ def test_save_to_project_relative_paths_move_symlinks_md5_and_studio_rejection(
 
         with monkeypatch.context() as m:
             m.setenv("DATACHAIN_IS_STUDIO", "True")
+            assert "project_root" not in cat_b.get_init_params()
             for name in (f"rel_{fmt}", f"via_{fmt}"):
                 with pytest.raises(DataChainError, match="with this metastore"):
                     rd(name, session=s_b).to_list()
+
+        with monkeypatch.context() as m:
+            m.setattr(type(ms_b), "allows_local_storage", False)
+            assert "project_root" not in cat_b.get_init_params()
 
 
 def test_lance_ownership_after_git_init(tmp_dir, monkeypatch):
