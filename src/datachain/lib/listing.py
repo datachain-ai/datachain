@@ -1,12 +1,16 @@
+import asyncio
+import atexit
 import functools
 import glob
+import itertools
 import logging
 import os
 import pickle
 import re
+import sys
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import AsyncGenerator, Iterable, Iterator, Sequence
+from contextlib import ExitStack, aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
@@ -20,6 +24,8 @@ from sqlalchemy.sql.functions import FunctionElement
 import datachain.fs.utils as fsutils
 from datachain.asyn import iter_over_async
 from datachain.client import Client
+from datachain.client.fsspec import _SCAN_STATE, ScanState
+from datachain.client.ranges import LIST_WORKERS
 from datachain.error import (
     ClientError,
     ConcurrentDatasetModificationError,
@@ -30,9 +36,11 @@ from datachain.lib.file import File, FileRow
 from datachain.query.schema import Column
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import Boolean
-from datachain.utils import parent_path, safe_closing, uses_glob
+from datachain.utils import TIME_ZERO, parent_path, safe_closing, uses_glob
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy import BindParameter, ColumnElement
 
     from datachain.catalog import Catalog
@@ -41,6 +49,7 @@ if TYPE_CHECKING:
     from datachain.dataset import DatasetRecord, DatasetVersion
     from datachain.lib.dc import DataChain
     from datachain.project import Project
+    from datachain.query.dataset import DatasetQuery
     from datachain.query.session import Session
 
 LISTING_TTL = 4 * 60 * 60  # cached listing lasts 4 hours
@@ -48,12 +57,16 @@ LISTING_PREFIX = "lst__"  # listing datasets start with this name
 LISTING_BATCH_SIZE = 50_000  # rows per insert: listing rows are small
 RESERVATION_TOUCH_INTERVAL = 300
 # a listing version's content_hash: this prefix, its row count and rows_digest sum
-LISTING_DIGEST = "listing-v1"
+LISTING_DIGEST = "listing-v2"
+NAIVE_TIME_ZERO = TIME_ZERO.replace(tzinfo=None)
 VERSIONS_COMPLETE = ":versions-complete"
 # listing of current objects only, read_storage(versions=False)
 CURRENT_LISTING_PREFIX = f"{LISTING_PREFIX}current__"
 
 Versions = bool | Literal["all"]
+
+_PageT = TypeVar("_PageT")
+MAX_CONCURRENT_SCANS = 2 * LIST_WORKERS
 
 D = TypeVar("D", bound="DataChain")
 
@@ -78,58 +91,207 @@ def list_pages(
     client_config=None,
     encode: "PageEncoder | None" = None,
     *,
+    scope: "ListScope | None" = None,
     client: "Client | None" = None,
+    scan_state: "ScanState | None" = None,
 ) -> Iterator:
     """Pages of ``FileRow`` rows of every object under the ``uri`` prefix, or
     with ``encode``, ``StoredPage``s: listing children encode the pages they
     parse, and this process the rest."""
-    config = client_config or {}
     if client is None:
-        client = Client.get_client(uri, cache, **config)  # type: ignore[arg-type]
+        client = Client.get_client(uri, cache, **(client_config or {}))  # type: ignore[arg-type]
     client.encode_page = encode
-    _, path = Client.parse_url(uri)
-    # a child's pages are StoredPages already
     with safe_closing(
-        iter_over_async(client.scandir(path.removesuffix("/")), get_loop())
+        iter_over_async(
+            scan_pages(client, uri, scope, scan_state=scan_state), get_loop()
+        )
     ) as pages:
         for page in pages:
-            if isinstance(page, StoredPage):
+            yield listing_page(page, encode)
+
+
+def listing_page(page, encode=None):
+    if isinstance(page, StoredPage):
+        return page
+    if isinstance(page, list) and page and isinstance(page[0], File):
+        page = [*map(file_row, page)]
+    return encode(page) if encode else page
+
+
+def scan_pages(
+    client: Client,
+    uri: str,
+    scope: "ListScope | None" = None,
+    *,
+    scan_state: "ScanState | None" = None,
+    **kwargs,
+) -> AsyncGenerator:
+    if scope is None:
+        _, path = Client.parse_url(uri)
+        pages = client.scandir(path.removesuffix("/"), **kwargs)
+    else:
+        ranged = cast("RangeListedClient", client)
+        method = "level" if scope.one_level and ranged.LISTS_LEVELS else "prefix"
+
+        async def scoped():
+            try:
+                async with aclosing(
+                    ranged.scandir(scope.prefix, method=method, **kwargs)
+                ) as inner:
+                    async for page in inner:
+                        yield page
+            except FileNotFoundError:
+                # An empty scoped scan is valid if its containing folder exists.
+                if not await ranged.has_keys(scope.folder) and scope.folder:
+                    raise FileNotFoundError(
+                        f"Unable to resolve remote path: {scope.folder}"
+                    ) from None
+
+        pages = scoped()
+
+    if scan_state is None:
+        return pages
+
+    async def tracked():
+        async with aclosing(pages) as inner:
+            ait = inner.__aiter__()
+            while True:
+                token = _SCAN_STATE.set(scan_state)
+                try:
+                    page = await ait.__anext__()
+                except StopAsyncIteration:
+                    return
+                finally:
+                    _SCAN_STATE.reset(token)
                 yield page
-                continue
-            rows = (
-                [*map(file_row, page)] if page and isinstance(page[0], File) else page
-            )
-            yield encode(rows) if encode else rows
+
+    return tracked()
 
 
-def list_scope_pages(
-    uri: str, scope: "ListScope", cache, client_config=None
-) -> Iterator[Sequence[FileRow]]:
-    """Pages of ``FileRow`` rows of the keys ``scope`` holds in the storage of
-    ``uri``, whose client lists parts of a folder (S3, GCS, Azure)."""
-    config = client_config or {}
-    client = cast("RangeListedClient", Client.get_client(uri, cache, **config))  # type: ignore[arg-type]
-    method = "level" if scope.one_level and client.LISTS_LEVELS else "prefix"
-    return _scope_pages(client, scope, method)
+class ListingClients:
+    def __init__(self):
+        self._clients: dict[str, list[tuple[dict, PageEncoder | None, Client]]] = {}
+
+    def get(
+        self,
+        uri: str,
+        cache,
+        config: dict,
+        encode: "PageEncoder | None" = None,
+    ) -> Client:
+        storage, _ = Client.parse_url(uri)
+        group = self._clients.setdefault(storage, [])
+        for existing, existing_encode, client in group:
+            if (
+                existing == config
+                and client.cache is cache
+                and existing_encode == encode
+            ):
+                return client
+        client = Client.get_client(uri, cache, **config)  # type: ignore[arg-type]
+        if encode is not None:
+            client.encode_page = encode
+        group.append((config, encode, client))
+        return client
 
 
-def _scope_pages(
-    client, scope: "ListScope", method: str
-) -> Iterator[Sequence[FileRow]]:
-    pages = client.scandir(scope.prefix, method=method)
+def _stop_scans(loop, stop):
+    if sys.is_finalizing() or not loop.is_running():
+        return
+    stopped = asyncio.run_coroutine_threadsafe(stop(), loop)
     try:
-        yield from iter_over_async(pages, get_loop())
-    except FileNotFoundError:  # nothing under the prefix: fine in a folder
-        _check_folder(client, scope.folder)
+        on_loop = asyncio.get_running_loop() is loop
+    except RuntimeError:
+        on_loop = False
+    if not on_loop:
+        stopped.result()
 
 
-def _check_folder(client, folder: str) -> None:
-    """Raise, as a listing of ``folder`` would, when it holds no keys. The probe
-    also raises the backend's error for a missing bucket, when ``folder`` is
-    its root."""
-    has_keys = sync(get_loop(), client.has_keys, folder)  # a missing bucket raises
-    if folder and not has_keys:
-        raise FileNotFoundError(f"Unable to resolve remote path: {folder}")
+async def _produce_scan(
+    index: int,
+    stream: AsyncGenerator[_PageT, None],
+    queue: asyncio.Queue,
+    tasks: dict[int, asyncio.Task],
+    end: object,
+) -> None:
+    try:
+        async with aclosing(stream):
+            async for page in stream:
+                await queue.put((index, page))
+    except GeneratorExit:
+        raise
+    except BaseException as exc:
+        task = asyncio.current_task()
+        if isinstance(exc, asyncio.CancelledError) and task and task.cancelling():
+            raise
+        await queue.put((index, exc))
+    else:
+        await queue.put((index, end))
+    finally:
+        tasks.pop(index, None)
+
+
+def list_many_pages(
+    streams: Iterable[AsyncGenerator[_PageT, None]],
+    *,
+    emit_end: bool = False,
+) -> Iterator[tuple[int, _PageT | None]]:
+    """Merge bounded prefix scans, opening each stream on the caller's thread."""
+    pending = enumerate(streams)
+    first = list(itertools.islice(pending, MAX_CONCURRENT_SCANS))
+    if not first:
+        return
+    queue: asyncio.Queue = asyncio.Queue(len(first))
+    # Owned exclusively by ``loop`` (iothread[0]).
+    tasks: dict[int, asyncio.Task] = {}
+    closed = False
+    active = len(first)
+    end = object()
+    loop = get_loop()
+
+    async def start(entries):
+        if closed:
+            for _, stream in entries:
+                await stream.aclose()
+            return
+        for index, stream in entries:
+            tasks[index] = asyncio.create_task(
+                _produce_scan(index, stream, queue, tasks, end)
+            )
+
+    async def stop():
+        nonlocal closed
+        closed = True
+        running = list(tasks.values())
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.gather(*running, return_exceptions=True)
+
+    close = functools.partial(_stop_scans, loop, stop)
+    atexit.register(close)
+    try:
+        sync(loop, start, first)
+        while active:
+            fetch = asyncio.run_coroutine_threadsafe(queue.get(), loop)
+            try:
+                index, page = fetch.result()
+            finally:
+                fetch.cancel()
+            if isinstance(page, BaseException):
+                raise page
+            if page is end:
+                active -= 1
+                if emit_end:
+                    yield index, None
+                if entry := next(pending, None):
+                    active += 1
+                    sync(loop, start, [entry])
+            else:
+                yield index, page
+    finally:
+        atexit.unregister(close)
+        close()
 
 
 @dataclass(frozen=True)
@@ -144,15 +306,6 @@ class ListScope:
 
 def file_row(file: File) -> FileRow:
     return FileRow(*flatten(file))
-
-
-def get_file_info(uri: str, cache, client_config=None) -> File:
-    """
-    Wrapper to return File object by its URI
-    """
-    client = Client.get_client(uri, cache, **(client_config or {}))  # type: ignore[arg-type]
-    _, path = Client.parse_url(uri)
-    return client.get_file_info(path)
 
 
 def ls(
@@ -594,35 +747,48 @@ def get_listing(
 
 
 def ensure_listing(
-    name: str, catalog: "Catalog", write: Callable | None, *, update: bool = False
+    name: str,
+    catalog: "Catalog",
+    write: "ListingWrite | Callable | None",
+    *,
+    update: bool = False,
 ) -> "DatasetRecord":
     """Create or refresh the selected snapshot only when needed."""
-    dataset = None
+    if dataset := cached_listing(name, catalog, update=update):
+        return dataset
+    assert write is not None
+    return write() or catalog.get_dataset(name, versions=None, include_incomplete=False)
+
+
+def cached_listing(
+    name: str, catalog: "Catalog", *, update: bool
+) -> "DatasetRecord | None":
     if not update:
         try:
             dataset = catalog.get_dataset(name, versions=None, include_incomplete=False)
         except DatasetNotFoundError:
-            pass
-    if dataset is None or listing_dataset_expired(dataset):
-        assert write is not None
-        dataset = write() or catalog.get_dataset(
-            name, versions=None, include_incomplete=False
-        )
-    return dataset
+            return None
+        if not listing_dataset_expired(dataset):
+            return dataset
+    return None
 
 
 def rows_digest(rows: Iterable[tuple], with_etag: bool) -> int:
-    """The sum of a 128-bit hash of each ``FileRow`` row's identity: its source,
-    path, version id (or, without one, its delete time or etag), size, whether
-    it is the latest version, MD5 when available, and its etag when ``with_etag``.
-    A sum, not XOR, so a file listed twice counts twice; row order does not matter."""
+    """The order-independent sum of a 128-bit hash per ``FileRow`` row: its
+    source, path, version id (or, without one, its etag and ``last_modified``
+    in microseconds), size, whether it is the latest version, MD5 when
+    available, and its etag when ``with_etag``."""
     total = 0
-    for row in rows:
-        source, path, size, version, etag, is_latest, modified, _, md5, deleted = row
-        if version in ("", "null"):
+    for source, path, size, version, etag, is_latest, modified, _, md5, deleted in rows:
+        if not version:
+            zero = NAIVE_TIME_ZERO if modified.tzinfo is None else TIME_ZERO
+            version = f"{etag}\0{(modified - zero) // timedelta.resolution}"
+        elif version == "null":
             identity = str(modified) if deleted else etag
-            version = f"null\0{identity}" if version == "null" else identity
+            version = f"null\0{identity}"
         key = f"{source}\0{path}\0{version}\0{size}\0{is_latest:d}"
+        if deleted:
+            key += "\0d"
         if md5:
             key += f"\0{md5}"
         if with_etag:
@@ -669,26 +835,200 @@ class PageEncoder:
         return StoredPage(stored, rows_digest(rows, self.with_etag))
 
 
+@dataclass(frozen=True)
+class ListingWrite:
+    uri: str
+    name: str
+    session: "Session"
+    config: dict
+
+    def __call__(self) -> "DatasetRecord | None":
+        return write_listing(self.uri, self.name, self.session, self.config)
+
+
 def write_listing(
     uri: str, ds_name: str, session: "Session", client_config: dict
 ) -> "DatasetRecord | None":
-    """Store the listing of the prefix ``uri`` as the next version of ``ds_name``.
-    An unchanged listing drops that version and restarts the latest one's TTL."""
+    """Store the prefix as a snapshot, renewing the TTL if its content is unchanged."""
+    client = Client.get_client(uri, session.catalog.cache, **client_config)
+    scan_state = ScanState()
+    with _listing_writer(
+        uri, ds_name, session, client=client, scan_state=scan_state
+    ) as (encode, insert, result):
+        with safe_closing(
+            list_pages(
+                uri,
+                session.catalog.cache,
+                client_config,
+                encode,
+                client=client,
+                scan_state=scan_state,
+            )
+        ) as pages:
+            insert(pages)
+    return result()
+
+
+def write_listings(
+    writes: Sequence[ListingWrite],
+) -> Iterator[tuple[ListingWrite, "DatasetRecord | None"]]:
+    if len(writes) < 2:
+        for write in writes:
+            yield write, write()
+        return
+
+    clients = ListingClients()
+    encoders: dict[tuple[int, bool], PageEncoder] = {}
+    writers = min(len(writes), MAX_CONCURRENT_SCANS)
+    sinks = {}
+    with ExitStack() as stack:
+
+        def streams():
+            for index, write in enumerate(writes):
+                warehouse = write.session.catalog.warehouse
+                with_etag = not Client.get_implementation(
+                    write.uri
+                ).PINNED_VERSION_IS_IMMUTABLE
+                enc_key = (id(warehouse), with_etag)
+                if (encode := encoders.get(enc_key)) is None:
+                    columns = warehouse.dataset_row_cls.listing_columns()
+                    encode = encoders[enc_key] = PageEncoder(
+                        warehouse.row_codec(columns), with_etag
+                    )
+                client = clients.get(
+                    write.uri, write.session.catalog.cache, write.config, encode=encode
+                )
+                scan_state = ScanState()
+                reservation = stack.enter_context(ExitStack())
+                encode, insert, result = reservation.enter_context(
+                    _listing_writer(
+                        write.uri,
+                        write.name,
+                        write.session,
+                        writers,
+                        client=client,
+                        encode=encode,
+                        scan_state=scan_state,
+                    )
+                )
+                sinks[index] = reservation, encode, insert, result
+                yield scan_pages(client, write.uri, queue_size=2, scan_state=scan_state)
+
+        with safe_closing(list_many_pages(streams(), emit_end=True)) as pages:
+            for index, page in pages:
+                reservation, encode, insert, result = sinks[index]
+                if page is not None:
+                    insert((listing_page(page, encode),))
+                    continue
+                reservation.close()
+                del sinks[index]
+                yield writes[index], result()
+
+
+def resolve_listings(nodes: Iterable["DatasetQuery"]) -> None:
+    """Resolve query leaves once per snapshot before compiling their SQL."""
+    waiting: dict[tuple[int, str], list[DatasetQuery]] = {}
+    writes: list[ListingWrite] = []
+    write_index: dict[tuple[int, str], int] = {}
+    for node in nodes:
+        if node.starting_step is not None:
+            node.resolve_listing()
+            continue
+        assert node.list_ds_name
+        key = (id(node.catalog.metastore), node.list_ds_name)
+        if (
+            not node.listing_ds
+            and key in waiting
+            and isinstance(node.listing_fn, ListingWrite)
+        ):
+            waiting[key].append(node)
+            if node.require_complete_listing:
+                writes[write_index[key]] = node.listing_fn
+            continue
+        if node.listing_ds or not isinstance(node.listing_fn, ListingWrite):
+            node.resolve_listing()
+        elif dataset := cached_listing(
+            node.list_ds_name, node.catalog, update=node.update
+        ):
+            node.resolve_listing(dataset)
+        else:
+            waiting[key] = [node]
+            write_index[key] = len(writes)
+            writes.append(node.listing_fn)
+
+    with safe_closing(write_listings(writes)) as results:
+        for write, result in results:
+            catalog = write.session.catalog
+            dataset = result or catalog.get_dataset(
+                write.name, versions=None, include_incomplete=False
+            )
+            for node in waiting[id(catalog.metastore), write.name]:
+                node.resolve_listing(dataset)
+
+
+@contextmanager
+def _listing_batches(warehouse, table, columns, writers):
+    names = [c.name for c in columns]
+    store = functools.partial(warehouse.insert_stored_rows, table, names)
+    if not writers:
+        yield lambda rows: store(rows, LISTING_BATCH_SIZE)
+        return
+
+    size = min(LISTING_BATCH_SIZE, max(10_000, LISTING_BATCH_SIZE // writers))
+    names.append("sys__id")
+    block: list[tuple] = []
+    next_id = itertools.count(1)
+
+    def insert(rows):
+        for row in rows:
+            block.append((*row, next(next_id)))
+            if len(block) == size:
+                store(block, size)
+                block.clear()
+
+    yield insert
+    if block:
+        store(block, size)
+
+
+def _listing_encoder(uri: str, warehouse, columns) -> PageEncoder:
+    with_etag = not Client.get_implementation(uri).PINNED_VERSION_IS_IMMUTABLE
+    return PageEncoder(warehouse.row_codec(columns), with_etag)
+
+
+def _scan_versions_complete(
+    client: "Client | None", scan_state: "ScanState | None"
+) -> bool:
+    if scan_state is not None and scan_state.versions_complete is not None:
+        return scan_state.versions_complete
+    return bool(getattr(client, "_versions_complete", False))
+
+
+@contextmanager
+def _listing_writer(
+    uri: str,
+    ds_name: str,
+    session: "Session",
+    writers: int = 0,
+    *,
+    client: "Client | None" = None,
+    encode: "PageEncoder | None" = None,
+    scan_state: "ScanState | None" = None,
+):
     from datachain import semver
     from datachain.dataset import DEFAULT_DATASET_VERSION, DatasetStatus
     from datachain.lib.signal_schema import SignalSchema
 
     catalog = session.catalog
-    client = Client.get_client(uri, catalog.cache, **client_config)
     metastore, warehouse = catalog.metastore, catalog.warehouse
     project = metastore.get_project(
         metastore.listing_project_name, metastore.system_namespace_name, create=True
     )
     columns = warehouse.dataset_row_cls.listing_columns()
-    with_etag = not Client.get_implementation(uri).PINNED_VERSION_IS_IMMUTABLE
-    encode = PageEncoder(warehouse.row_codec(columns), with_etag)
+    encode = encode or _listing_encoder(uri, warehouse, columns)
     job = session.get_job()
     job_id = job.id if job else None
+    touched = time.monotonic()
     dataset = catalog.create_dataset(
         ds_name,
         project,
@@ -702,9 +1042,8 @@ def write_listing(
     version = dataset.versions[0].version
     count = total = 0
 
-    def rows(pages: Iterator[StoredPage]) -> Iterator[tuple]:
-        nonlocal count, total
-        touched = time.monotonic()
+    def rows(pages: Iterable[StoredPage]) -> Iterator[tuple]:
+        nonlocal count, total, touched
         for page in pages:
             count += len(page)
             total += page.digest
@@ -735,22 +1074,19 @@ def write_listing(
         table = warehouse.create_dataset_rows_table(
             f"{table_name}__{dataset.versions[0].uuid[:8]}", columns=columns
         )
-        with safe_closing(
-            list_pages(uri, catalog.cache, client_config, encode, client=client)
-        ) as pages:
-            try:
-                warehouse.insert_stored_rows(
-                    table, [c.name for c in columns], rows(pages), LISTING_BATCH_SIZE
-                )
-            except Exception as e:
-                if not warehouse.db.has_table(table.name):
-                    raise ConcurrentDatasetModificationError(
-                        f"Listing {dataset.name}@{version} was removed while running"
-                    ) from e
-                raise
-        content_hash = f"{LISTING_DIGEST}:{count}:{total % (1 << 128):032x}"
-        if getattr(client, "_versions_complete", False):
-            content_hash += VERSIONS_COMPLETE
+        result = None
+        try:
+            with _listing_batches(warehouse, table, columns, writers) as insert:
+                yield encode, lambda pages: insert(rows(pages)), lambda: result
+        except Exception as e:
+            if not warehouse.db.has_table(table.name):
+                raise ConcurrentDatasetModificationError(
+                    f"Listing {dataset.name}@{version} was removed while running"
+                ) from e
+            raise
+        content_hash = _listing_content_hash(
+            count, total, _scan_versions_complete(client, scan_state)
+        )
         latest = _latest_version(catalog, ds_name, project)
         if latest:
             prev_ds, prev_ver = latest
@@ -781,7 +1117,7 @@ def write_listing(
                         sources=version,
                         content_hash=content_hash,
                     )
-                return None
+                return
         if (
             metastore.update_dataset_version(
                 dataset,
@@ -800,7 +1136,8 @@ def write_listing(
         completed = catalog.complete_dataset_version(
             dataset, version, expected_job_id=job_id
         )
-        return completed if version == DEFAULT_DATASET_VERSION else None
+        if version == DEFAULT_DATASET_VERSION:
+            result = completed
     except BaseException:
         with suppress(Exception):
             catalog.release_reservation(dataset, version, job_id)
@@ -808,6 +1145,13 @@ def write_listing(
     finally:
         if table is not None:
             warehouse.db.drop_table(table, if_exists=True)
+
+
+def _listing_content_hash(count: int, total: int, versions_complete: bool) -> str:
+    digest = f"{LISTING_DIGEST}:{count}:{total % (1 << 128):032x}"
+    if versions_complete:
+        return f"{digest}{VERSIONS_COMPLETE}"
+    return digest
 
 
 def _latest_version(

@@ -70,7 +70,12 @@ from datachain.lib.data_model import (
     unwrap_optional,
 )
 from datachain.lib.file import File
-from datachain.lib.listing import VERSIONS_COMPLETE, ensure_listing, is_listing_dataset
+from datachain.lib.listing import (
+    VERSIONS_COMPLETE,
+    ensure_listing,
+    is_listing_dataset,
+    resolve_listings,
+)
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import (
     KeyPresence,
@@ -3176,12 +3181,13 @@ class DatasetQuery:
         """Setting listing function to be run if needed"""
         self.listing_fn = fn
 
-    def resolve_listing(self) -> None:
+    def resolve_listing(self, dataset: "DatasetRecord | None" = None) -> None:
         """Runs listing pre-step if needed"""
         if self.list_ds_name and not self.starting_step:
             if not self.listing_ds:
                 self.listing_ds.append(
-                    ensure_listing(
+                    dataset
+                    or ensure_listing(
                         self.list_ds_name,
                         self.catalog,
                         self.listing_fn,
@@ -3201,12 +3207,18 @@ class DatasetQuery:
                     "with versions='all' to refresh it"
                 )
 
-    def resolve_all_listings(self) -> None:
-        """Recursively resolve listings for this query and all sub-queries."""
-        self.resolve_listing()
+    def _unresolved_listings(self) -> Iterator["DatasetQuery"]:
+        if (self.list_ds_name and not self.starting_step) or (
+            self.require_complete_listing and self.starting_step is not None
+        ):
+            yield self
         for step in self.steps:
             for sub_query in step.sub_queries:
-                sub_query.resolve_all_listings()
+                yield from sub_query._unresolved_listings()
+
+    def resolve_all_listings(self) -> None:
+        """Resolve query leaves once per snapshot before compiling their SQL."""
+        resolve_listings(self._unresolved_listings())
 
     def _apply_chunk_steps(
         self, query: "DatasetQuery", *, _use_env_chunk: bool

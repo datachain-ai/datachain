@@ -1,9 +1,13 @@
+import asyncio
 import itertools
 import json
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
-from functools import reduce
+from functools import partial
+from operator import call
 from typing import TYPE_CHECKING
 
 from attrs import evolve
@@ -23,6 +27,7 @@ from datachain.lib.storage_config import (
     session_for,
 )
 from datachain.query import Session
+from datachain.utils import safe_closing
 
 
 class _DefaultDeltaOn(tuple[str, ...]):
@@ -294,7 +299,7 @@ def _read_storage(
     file_type = get_file_type(type)
     cache = session.catalog.cache
     chains = []
-    file_values = []
+    object_uris = []
     prepared_listings: set[str] = set()
 
     for list_uri_to_use, patterns in storage_sources(uris, recursive):
@@ -319,9 +324,7 @@ def _read_storage(
         source = Client.parse_url(list_uri)[0]
         session.catalog.source_client_configs[source] = session.catalog.client_config
         if dc is None:
-            file_values.append(
-                listing_lib.get_file_info(list_uri, cache, client_config=client_config)
-            )
+            object_uris.append(list_uri)
             continue
 
         chains.append(
@@ -332,9 +335,17 @@ def _read_storage(
             )
         )
 
-    storage_chain = None if not chains else reduce(lambda x, y: x.union(y), chains)
-
-    if file_values:
+    if object_uris:
+        clients = listing_lib.ListingClients()
+        lookups = [
+            _file_lookup(clients.get(uri, cache, client_config), uri)
+            for uri in object_uris
+        ]
+        if len(lookups) == 1:
+            file_values = [lookups[0]()]
+        else:
+            with ThreadPoolExecutor(listing_lib.MAX_CONCURRENT_SCANS) as pool:
+                file_values = list(pool.map(call, lookups))
         # Use read_records directly (not read_values) so the chain hash is
         # derived from the flattened File records (deterministic across runs) —
         # needed for checkpoint reuse on single-file read_storage /
@@ -346,11 +357,16 @@ def _read_storage(
             settings=settings,
             in_memory=in_memory,
         )
-        storage_chain = storage_chain.union(file_chain) if storage_chain else file_chain
+        chains.append(file_chain)
 
-    assert storage_chain is not None
+    def union(group: Sequence["DataChain"]) -> "DataChain":
+        if len(group) == 1:
+            return group[0]
+        mid = (len(group) + 1) // 2
+        return union(group[:mid]).union(union(group[mid:]))
 
-    return storage_chain
+    assert chains
+    return union(chains)
 
 
 def list_storage(
@@ -368,6 +384,8 @@ def list_storage(
     Unlike `read_storage`, this returns no chain and saves nothing: it lists
     the storage each time you use the result. Use it to count, sum or check
     files; use `read_storage` to process them.
+
+    Rows of several URIs come in no fixed order.
 
     Each row is a `dc.FileRow` with the columns of `File` (`path`, `size`,
     `etag`, `last_modified`, ...) and its path helpers (`name`, `parent`,
@@ -428,9 +446,8 @@ def list_storage(
 
 @dataclass(frozen=True)
 class _Object:
-    """A URI of a single object: read its info, not a listing."""
-
     uri: str
+    lookup: Callable[[], File]
 
 
 @dataclass(frozen=True)
@@ -443,6 +460,11 @@ class _Scan:
     uri: str
     filters: "tuple[listing_lib.PathFilter, ...]"
     scope: "ListScope | None" = None
+
+
+def _file_lookup(client: Client, uri: str) -> Callable[[], File]:
+    _ = client.fs  # Initialize on the caller before dispatch to the executor.
+    return partial(client.get_file_info, Client.parse_url(uri)[1])
 
 
 class Listing:
@@ -493,69 +515,117 @@ class Listing:
         session = self._session or Session.active()
         cache = session.catalog.cache if session else None
         config = _listing_config(self.uris, self.client_config, self.versions)
-        for source in self._sources(cache):
-            root = ""
-            if exclude_hidden:
-                if any(
+        client_for = partial(
+            listing_lib.ListingClients().get, cache=cache, config=config
+        )
+        sources = self._sources(client_for)
+        if exclude_hidden:
+            sources = [
+                s
+                for s in sources
+                if not any(
                     p.startswith(".datachain-staging-")
-                    for p in source.uri.replace("\\", "/").split("/")
-                ):
-                    continue
-                root = Client.parse_url(source.uri)[1].rstrip("/") + "/"
-            if isinstance(source, _Object):
-                info = listing_lib.get_file_info(source.uri, cache, self.client_config)
-                if not exclude_hidden or not info.name.startswith((".", "_")):
-                    yield [listing_lib.file_row(info)]
-                continue
-            if source.scope is None:
-                pages = listing_lib.list_pages(source.uri, cache, config)
-            else:
-                pages = listing_lib.list_scope_pages(
-                    source.uri, source.scope, cache, config
+                    for p in s.uri.replace("\\", "/").split("/")
                 )
-            # current objects, as read_storage's chain: a listing with versions
-            # holds old ones too, listed for the version ids of current ones
-            latest = self.versions is True
-            if (
-                not exclude_hidden
-                and source.filters == (listing_lib.PathFilter(),)
-                and not latest
-            ):
-                yield from pages
-                continue
-            matchers = [f.matcher() for f in source.filters]
-            for page in pages:
-                yield [
-                    r
-                    for r in page
-                    if not latest or r[_IS_LATEST]
-                    if not exclude_hidden
-                    or not any(
-                        part.startswith((".", "_"))
-                        for part in r[_PATH].removeprefix(root).split("/")
-                    )
-                    for match in matchers
-                    if match(r[_PATH])
-                ]
+            ]
+            if not sources:
+                return
+        roots = [
+            Client.parse_url(s.uri)[1].rstrip("/") + "/"
+            if exclude_hidden and isinstance(s, _Scan)
+            else ""
+            for s in sources
+        ]
 
-    def _sources(self, cache) -> "list[_Object | _Scan]":
-        """What to list: one scan per part of a listing that a client can list
-        alone (S3, GCS, Azure), or one whole scan when a URI needs all of it.
-        URIs of single objects come last, as ``read_storage`` unions them.
-        """
+        # current objects, as read_storage's chain: a listing with versions
+        # holds old ones too, listed for the version ids of current ones
+        latest = self.versions is True
+        matchers = [
+            [f.matcher() for f in source.filters]
+            if isinstance(source, _Scan)
+            and (latest or source.filters != (listing_lib.PathFilter(),))
+            else []
+            for source in sources
+        ]
+        indexed: Iterator
+        with ExitStack() as stack:
+            if len(sources) == 1:
+                source = sources[0]
+                if isinstance(source, _Object):
+                    info = source.lookup()
+                    if not exclude_hidden or not info.name.startswith((".", "_")):
+                        yield [listing_lib.file_row(info)]
+                    return
+                pages = listing_lib.list_pages(
+                    source.uri,
+                    cache,
+                    config,
+                    scope=source.scope,
+                    client=client_for(source.uri),
+                )
+                stack.enter_context(safe_closing(pages))
+                indexed = ((0, page) for page in pages)
+            else:
+                if any(isinstance(source, _Object) for source in sources):
+                    pool = stack.enter_context(
+                        ThreadPoolExecutor(listing_lib.MAX_CONCURRENT_SCANS)
+                    )
+
+                async def object_info(obj: _Object):
+                    info = await asyncio.get_running_loop().run_in_executor(
+                        pool, obj.lookup
+                    )
+                    if not exclude_hidden or not info.name.startswith((".", "_")):
+                        yield [listing_lib.file_row(info)]
+
+                def stream(source):
+                    if isinstance(source, _Scan):
+                        return listing_lib.scan_pages(
+                            client_for(source.uri),
+                            source.uri,
+                            source.scope,
+                            queue_size=2,
+                        )
+                    return object_info(source)
+
+                indexed = stack.enter_context(
+                    safe_closing(listing_lib.list_many_pages(map(stream, sources)))
+                )
+            for index, page in indexed:
+                page = listing_lib.listing_page(page)
+                filters = matchers[index]
+                root = roots[index]
+                if filters or (exclude_hidden and isinstance(sources[index], _Scan)):
+                    yield [
+                        r
+                        for r in page
+                        if not latest or r[_IS_LATEST]
+                        if not exclude_hidden
+                        or not any(
+                            part.startswith((".", "_"))
+                            for part in r[_PATH].removeprefix(root).split("/")
+                        )
+                        for match in (filters or (lambda _: True,))
+                        if match(r[_PATH])
+                    ]
+                else:
+                    yield page
+
+    def _sources(self, client_for) -> "list[_Object | _Scan]":
+        """One scan per scope and listing, plus individual objects."""
         from datachain.client.fsspec import RangeListedClient
 
         scans: dict[str, dict[ListScope | None, list[listing_lib.PathFilter]]] = {}
         objects: list[_Object | _Scan] = []
         described: dict[str, tuple[str, str, str] | None] = {}
         for uri, patterns in storage_sources(self.uris, self.recursive):
-            client = Client.get_client(uri, cache, **self.client_config)  # type: ignore[arg-type]
+            client = client_for(uri)
             if uri not in described:  # URIs and braces can share a base
                 described[uri] = listing_lib.describe_listing(
                     client, uri, bool(self.versions)
                 )
             if (listing := described[uri]) is None:
-                objects.append(_Object(uri))
+                objects.append(_Object(uri, _file_lookup(client, uri)))
                 continue
             _, list_uri, list_path = listing
             # the listing of a prefix holds only paths under it, so a recursive
@@ -753,12 +823,7 @@ def _prepare_listing(
     # A reused snapshot can cover a parent: always refresh its whole prefix.
     snapshot_uri = listing_lib.listing_uri_from_name(name)
     chain._query.set_listing_fn(
-        lambda: listing_lib.write_listing(
-            snapshot_uri,
-            name,
-            session,
-            client_config,
-        )
+        listing_lib.ListingWrite(snapshot_uri, name, session, client_config)
     )
     chain._query.require_complete_listing = (
         versions == "all"

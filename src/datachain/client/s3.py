@@ -30,7 +30,12 @@ from s3fs.core import _coalesce_version_id, _error_wrapper, version_id_kw
 
 from datachain.lib.file import File, FileRow, as_file_row
 
-from .fsspec import BucketStatus, RangeListedClient, _parse_bool_option
+from .fsspec import (
+    _SCAN_UNVERSIONED,
+    BucketStatus,
+    RangeListedClient,
+    _parse_bool_option,
+)
 from .ranges import PROCESS_LIST_WORKERS, Keep, Page
 
 if TYPE_CHECKING:
@@ -41,6 +46,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("datachain")
 
 _CREDENTIAL_CHECKS: dict[tuple, tuple[float, bool]] = {}
+_BUCKET_VERSIONING_UNSET = object()
 
 
 _PROFILE_CREDENTIAL_KEYS = frozenset(
@@ -1092,41 +1098,101 @@ class ClientS3(RangeListedClient):
         endpoint = s3.meta.endpoint_url if s3 else ""
         return not (self.name.endswith("--x-s3") or "r2.cloudflarestorage" in endpoint)
 
-    async def _settle_versions(self, prefix: str) -> None:
+    _bucket_versioning: bool | object | None = _BUCKET_VERSIONING_UNSET
+    _bucket_versioning_task: asyncio.Task[bool | None] | None = None
+
+    def _reset_scan_cache(self) -> None:
+        self._bucket_versioning = _BUCKET_VERSIONING_UNSET
+        if (task := self._bucket_versioning_task) is not None:
+            self._bucket_versioning_task = None
+            if not task.done():
+                task.cancel()
+
+    async def _check_bucket_versioning(self) -> bool | None:
+        """Check bucket-level versioning once across concurrent scans.
+
+        Returns True when the bucket has no versions (or is R2/directory bucket),
+        False when bucket versioning is enabled/suspended, or None when
+        GetBucketVersioning is denied/unsupported and the caller must probe
+        ListObjectVersions for its prefix.
+        """
+        if self._bucket_versioning is not _BUCKET_VERSIONING_UNSET:
+            return self._bucket_versioning  # type: ignore[return-value]
+        task = self._bucket_versioning_task
+        if (
+            task is None
+            or task.done()
+            or task.get_loop() is not asyncio.get_running_loop()
+        ):
+
+            async def fetch() -> bool | None:
+                await self.fs.set_session()
+                s3 = await self.fs.get_s3(self.name)
+                # R2 and directory buckets keep no versions
+                if not self._lists_in_key_order():
+                    return True
+                try:
+                    return "Status" not in await s3.get_bucket_versioning(
+                        Bucket=self.name
+                    )
+                except ClientError as e:
+                    if not _denied_or_unsupported(e):  # a failing store tells nothing
+                        raise
+                    return None
+
+            def _done(t: asyncio.Task[bool | None]) -> None:
+                if self._bucket_versioning_task is t:
+                    self._bucket_versioning_task = None
+                if not t.cancelled():
+                    t.exception()
+
+            task = asyncio.create_task(fetch())
+            task.add_done_callback(_done)
+            self._bucket_versioning_task = task
+        try:
+            result = await asyncio.shield(task)
+        finally:
+            if self._bucket_versioning_task is task and task.done():
+                self._bucket_versioning_task = None
+        if self._active_scans > 0:
+            self._bucket_versioning = result
+        return result
+
+    async def _settle_versions(self, prefix: str) -> tuple[bool, bool]:
         # a bucket that never had versioning on holds no old versions, and
         # ListObjectsV2 lists the same rows as ListObjectVersions, for less
         if not self._is_version_aware():
             if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
                 raise ValueError("versions='all' requires version_aware=True")
-            self._unversioned = True
-            self._versions_complete = False
-            return
-        complete = True
+            return True, False
+        unversioned = await self._check_bucket_versioning()
+        if unversioned is not None:
+            return unversioned, True
         await self.fs.set_session()
         s3 = await self.fs.get_s3(self.name)
-        try:  # R2 and directory buckets keep no versions
-            unversioned = not self._lists_in_key_order() or (
-                "Status" not in await s3.get_bucket_versioning(Bucket=self.name)
+        try:  # a version listing tells
+            await s3.list_object_versions(
+                Bucket=self.name, Prefix=prefix, MaxKeys=1, **self.fs.req_kw
             )
-        except ClientError as e:
-            if not _denied_or_unsupported(e):  # a failing store tells nothing
+            return False, True
+        except ClientError as err:
+            if not _denied_or_unsupported(err):
                 raise
-            try:  # a version listing tells
-                await s3.list_object_versions(
-                    Bucket=self.name, Prefix=prefix, MaxKeys=1, **self.fs.req_kw
-                )
-                unversioned = False
-            except ClientError as err:
-                if not _denied_or_unsupported(err):
-                    raise
-                if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
-                    raise
-                complete = False
-                # stores without version support hold only current objects; a
-                # caller denied listing versions can list only those
-                unversioned = True
-        self._unversioned = unversioned
-        self._versions_complete = complete
+            if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
+                raise
+            # stores without version support hold only current objects; a
+            # caller denied listing versions can list only those
+            return True, False
+
+    async def _resolve_unversioned(self, prefix: str) -> bool:
+        if (unversioned := _SCAN_UNVERSIONED.get()) is not None:
+            return unversioned
+        if self._unversioned is None:  # outside a listing, such as has_keys
+            (
+                self._unversioned,
+                self._versions_complete,
+            ) = await self._settle_versions(prefix)
+        return self._unversioned
 
     async def _list_page(
         self,
@@ -1137,9 +1203,8 @@ class ClientS3(RangeListedClient):
         page_size: int | None = None,
         delimiter: str = "",
     ) -> Page:
-        if self._unversioned is None:  # outside a listing, such as has_keys
-            await self._settle_versions(prefix)
-        versions = self._is_version_aware() and not self._unversioned
+        unversioned = await self._resolve_unversioned(prefix)
+        versions = self._is_version_aware() and not unversioned
         kwargs: dict[str, Any] = {"Delimiter": delimiter} if delimiter else {}
         if versions:
             if token is not None:
