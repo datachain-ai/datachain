@@ -597,7 +597,6 @@ class Catalog:
         self._init_params = {
             "cache_dir": cache_dir,
             "tmp_dir": tmp_dir,
-            "project_root": self.project_root,
         }
         self.in_memory = in_memory
         self._owns_connections = True  # False for copies, prevents double-close
@@ -617,7 +616,11 @@ class Catalog:
     def _allows_local_storage(self) -> bool:
         from datachain.lib.dc.utils import is_studio
 
-        return not is_studio() and self.metastore.allows_local_storage
+        return (
+            not is_studio()
+            and self.metastore is not None
+            and self.metastore.allows_local_storage
+        )
 
     def _validate_storage(self, storage: Any, *, complete: bool = False) -> None:
         validate_storage(
@@ -642,6 +645,8 @@ class Catalog:
             "client_config": self.client_config,
             "source_client_configs": self.source_client_configs,
         }
+        if self._allows_local_storage() and self.project_root is not None:
+            params["project_root"] = self.project_root
         if self.lance_storage_options:
             params["lance_storage_options"] = self.lance_storage_options
         return params
