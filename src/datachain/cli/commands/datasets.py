@@ -293,7 +293,8 @@ def print_dataset_description(
             labels[entry.name] = f"{label} ({kind})"
 
     print(f"Name: {_dataset_label(selected, default_namespace, default_project)}")
-    print(f"Rows: {selected.num_objects}")
+    rows = "unknown" if selected.num_objects is None else selected.num_objects
+    print(f"Rows: {rows}")
     print(f"Source: {info.source}")
     print("Created: " + _timestamp(selected.created_at))
     if info.description:
