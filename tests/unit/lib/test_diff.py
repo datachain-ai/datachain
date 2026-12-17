@@ -1225,3 +1225,111 @@ def test_diff_scalar_type_drift_marks_rows_modified(test_session):
         1: CompareStatus.SAME,
         2: CompareStatus.MODIFIED,
     }
+
+
+def test_subtract_on_nested_model_under_optional_parent_distinguishes_absent_parent(
+    test_session,
+):
+    class Inner(dc.DataModel):
+        opt_z: int | None = None
+
+    class Outer(dc.DataModel):
+        inner: Inner
+
+    left = dc.read_values(
+        id=[1, 2],
+        o=[None, Outer(inner=Inner(opt_z=None))],
+        output={"id": int, "o": Outer | None},
+        session=test_session,
+    )
+    right = dc.read_values(
+        id=[99],
+        o=[Outer(inner=Inner(opt_z=None))],
+        output={"id": int, "o": Outer | None},
+        session=test_session,
+    )
+    assert left.subtract(right, on="o.inner").to_list("id", "o") == [(1, None)]
+
+
+def test_diff_two_level_optional_deleted_key_independent_of_on_order(test_session):
+    class Leaf(dc.DataModel):
+        z: int
+
+    class Outer(dc.DataModel):
+        inner: Leaf | None = None
+        opt_lbl: str | None = None
+
+    left = dc.read_values(
+        id=[1],
+        o=[Outer(inner=Leaf(z=1), opt_lbl="a")],
+        output={"id": int, "o": Outer | None},
+        session=test_session,
+    )
+    right = dc.read_values(
+        id=[1, 3],
+        o=[Outer(inner=Leaf(z=1), opt_lbl="a"), Outer(inner=None, opt_lbl="c")],
+        output={"id": int, "o": Outer | None},
+        session=test_session,
+    )
+    expected = [
+        (CompareStatus.SAME, 1, Outer(inner=Leaf(z=1), opt_lbl="a")),
+        (CompareStatus.DELETED, 3, Outer(inner=None, opt_lbl="c")),
+    ]
+    for on_keys in (["id", "o.opt_lbl", "o.inner.z"], ["id", "o.inner.z", "o.opt_lbl"]):
+        res = left.diff(right, on=on_keys, same=True, status_col="st")
+        assert res.order_by("id").to_list("st", "id", "o") == expected
+
+
+def test_diff_deleted_optional_subfield_with_required_sibling(test_session):
+    class _Outer(dc.DataModel):
+        z: int
+        k: int
+
+    left = dc.read_records(
+        [{"a": _Outer(z=10, k=1)}],
+        schema={"a": _Outer | None},
+        session=test_session,
+    )
+    right = dc.read_records(
+        [{"a": _Outer(z=10, k=1)}, {"a": _Outer(z=20, k=2)}],
+        schema={"a": _Outer | None},
+        session=test_session,
+    )
+    diff = left.diff(
+        right, on="a.k", added=False, modified=False, deleted=True, status_col="st"
+    )
+    assert diff.to_list("st", "a") == [(CompareStatus.DELETED, None)]
+    assert diff.to_list("st", "a.k") == [(CompareStatus.DELETED, 2)]
+
+
+def test_diff_deleted_optional_subfield_asymmetric_nesting_stays_none(test_session):
+    class _Inner(dc.DataModel):
+        k: int
+
+    class _OuterOpt(dc.DataModel):
+        z: int | None = None
+        b: _Inner | None = None
+
+    class _Wrap(dc.DataModel):
+        x: _Inner | None = None
+
+    left = dc.read_records(
+        [{"a": _OuterOpt(z=1, b=_Inner(k=1))}],
+        schema={"a": _OuterOpt | None},
+        session=test_session,
+    )
+    right = dc.read_records(
+        [{"w": _Wrap(x=_Inner(k=1))}, {"w": _Wrap(x=None)}],
+        schema={"w": _Wrap},
+        session=test_session,
+    )
+    diff = left.diff(
+        right,
+        on="a.b.k",
+        right_on="w.x.k",
+        added=False,
+        modified=False,
+        deleted=True,
+        status_col="st",
+    )
+    assert diff.to_list("st", "a") == [(CompareStatus.DELETED, None)]
