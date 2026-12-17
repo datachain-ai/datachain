@@ -488,9 +488,14 @@ class SQLiteDatabaseEngine(DatabaseEngine):
 
     @contextmanager
     def transaction(self):
-        db = self.db
-        with db:
-            db.execute("begin")
+        # IMMEDIATE waits for the write lock here: a read lock taken first
+        # cannot be upgraded once another connection has written.
+        if self.db.in_transaction:
+            raise sqlite3.OperationalError(
+                "cannot start a transaction within a transaction"
+            )
+        with self.db as db:
+            self.execute_str("BEGIN IMMEDIATE")
             yield db
 
     def has_table(self, name: str) -> bool:
@@ -987,7 +992,6 @@ class SQLiteWarehouse(AbstractWarehouse):
                 sql = _insert_sql(quote, parts.name, LEDGER_COLUMNS)
                 self.db.executemany(sql, ledger)
 
-    @retry_sqlite_locks
     def claim_writer_no(self, parts: Table) -> int:
         # one transaction: SQLite's write lock makes the read of max() atomic
         q = quote(parts.name)
@@ -997,7 +1001,7 @@ class SQLiteWarehouse(AbstractWarehouse):
             f"(SELECT coalesce(max(writer_no), -1) + 1 AS w FROM {q})"
         )
         with self.db.transaction() as db:
-            db.execute(sql)
+            self.db.execute_str(sql)
             (writer_no,) = db.execute(
                 f"SELECT max(writer_no) FROM {q}"  # noqa: S608
             ).fetchone()
