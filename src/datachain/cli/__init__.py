@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         describe_dataset_cmd,
         edit_dataset,
         list_datasets,
+        register_dataset_cmd,
         rm_dataset,
     )
     from .commands.du import du  # noqa: F401
@@ -51,6 +52,7 @@ _LAZY = {
     "process_auth_cli_args": "datachain.studio:process_auth_cli_args",
     "process_jobs_args": "datachain.studio:process_jobs_args",
     "process_pipeline_args": "datachain.studio:process_pipeline_args",
+    "register_dataset_cmd": "datachain.cli.commands.datasets:register_dataset_cmd",
     "rm_dataset": "datachain.cli.commands.datasets:rm_dataset",
     "show": "datachain.cli.commands.show:show",
     "uninstall_skills": "datachain.cli.commands.skill:uninstall_skills",
@@ -198,6 +200,20 @@ def handle_dataset_command(args, catalog):
             args.name,
             json_output=args.json_output,
             studio=args.studio,
+        ),
+        "register": lambda: _cli.register_dataset_cmd(
+            catalog,
+            args.name,
+            args.uris,
+            version=args.version,
+            format=args.format,
+            description=args.description,
+            attrs=args.attrs,
+            update_version=args.update_version,
+            delimiter=args.delimiter,
+            lance_version=args.lance_version,
+            recursive=args.recursive,
+            anon=bool(getattr(args, "anon", False)),
         ),
         "pull": lambda: catalog.pull_dataset(
             args.dataset,

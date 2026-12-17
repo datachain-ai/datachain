@@ -1,7 +1,7 @@
 import errno
 import os
 import posixpath
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from functools import partial
@@ -78,10 +78,63 @@ class _SaveRows:
             yield columns
 
 
+EXTERNAL_ONLY_SAVE_KWARGS = frozenset(
+    {
+        "delimiter",
+        "chunk_size",
+        "overwrite",
+        "table",
+        "partition_cols",
+        "max_rows_per_file",
+        "max_shard_bytes",
+    }
+)
+_EXTERNAL_ALLOWED_KWARGS = frozenset(
+    {
+        "chunk_size",
+        "delimiter",
+        "query_script",
+        "partition_cols",
+        "max_rows_per_file",
+        "max_shard_bytes",
+    }
+)
+
+
+def _optional_positive_int(name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return _validate_positive_int(name, value)
+    except ValueError as exc:
+        raise DataChainParamsError(str(exc)) from exc
+
+
 class _SaveTarget(NamedTuple):
     file: File
     format: str
     kind: Literal["file", "directory", "table"]
+    partition_cols: tuple[str, ...] = ()
+    max_rows_per_file: int | None = None
+    max_shard_bytes: int | None = None
+
+    @property
+    def multi_file(self) -> bool:
+        return bool(
+            self.partition_cols
+            or self.max_rows_per_file is not None
+            or self.max_shard_bytes is not None
+        )
+
+    def for_version(self, ver: str) -> File:
+        if self.kind != "directory":
+            return self.file
+        leaf = (
+            posixpath.join(self.file.path, ver)
+            if self.multi_file
+            else posixpath.join(self.file.path, f"{ver}.{self.format}")
+        )
+        return self.file.model_copy(update={"path": leaf})
 
     def exists_hint(self, *, bound: bool) -> str:
         if self.kind == "file":
@@ -91,6 +144,72 @@ class _SaveTarget(NamedTuple):
         if bound:
             return "check for a concurrent write or table replacement before retrying"
         return "use a new path. A Lance table takes versions of its own dataset only"
+
+
+def _parse_parquet_layout_options(
+    target: _SaveTarget,
+    user_schema: SignalSchema,
+    kwargs: dict[str, Any],
+) -> _SaveTarget:
+    raw_part = kwargs.pop("partition_cols", None)
+    raw_rows = kwargs.pop("max_rows_per_file", None)
+    raw_bytes = kwargs.pop("max_shard_bytes", None)
+    if raw_part is None and raw_rows is None and raw_bytes is None:
+        return target
+    if target.kind != "directory" or target.format != "parquet":
+        raise DataChainParamsError(
+            "partition_cols, max_rows_per_file, and max_shard_bytes require "
+            "a Parquet directory target without an extension"
+        )
+    part_cols: tuple[str, ...] = ()
+    if raw_part is not None:
+        if isinstance(raw_part, str):
+            part_cols = (raw_part,)
+        elif isinstance(raw_part, Sequence) and not isinstance(
+            raw_part, (bytes, bytearray)
+        ):
+            part_cols = tuple(raw_part)
+        else:
+            raise DataChainParamsError("partition_cols must be a sequence of names")
+        if not part_cols or not all(isinstance(c, str) and c for c in part_cols):
+            raise DataChainParamsError("partition_cols must be non-empty column names")
+        if len(set(part_cols)) != len(part_cols):
+            raise DataChainParamsError("partition_cols cannot contain duplicates")
+    max_rows = _optional_positive_int("max_rows_per_file", raw_rows)
+    max_bytes = _optional_positive_int("max_shard_bytes", raw_bytes)
+    if max_bytes is not None and part_cols:
+        raise DataChainParamsError(
+            "max_shard_bytes cannot be combined with partition_cols"
+        )
+    if part_cols:
+        import pyarrow as pa
+
+        from datachain.lib.arrow import _is_hive_scalar_type
+        from datachain.lib.arrow_format import parquet_schema
+        from datachain.lib.data_model import TYPE_TAG_FIELD
+
+        pq_schema = parquet_schema(user_schema)
+        names = {n for n in pq_schema.names if n.rsplit(".", 1)[-1] != TYPE_TAG_FIELD}
+        for col in part_cols:
+            if col not in names:
+                raise DataChainParamsError(
+                    f"partition_cols column {col!r} is not a scalar column in the chain"
+                )
+            col_type = pq_schema.field(col).type
+            if not _is_hive_scalar_type(col_type) or pa.types.is_binary(col_type):
+                raise DataChainParamsError(
+                    f"partition_cols column {col!r} has unsupported Hive type "
+                    f"{col_type}"
+                )
+        if names <= set(part_cols):
+            raise DataChainParamsError(
+                "partition_cols must leave at least one column in the files"
+            )
+    return target._replace(
+        partition_cols=part_cols,
+        max_rows_per_file=max_rows,
+        max_shard_bytes=max_bytes,
+    )
 
 
 @dataclass(frozen=True)
@@ -111,32 +230,39 @@ def prepare_external_save(
     """Validate the destination and bind the writer for this save."""
     from datachain.lib.csv_io import parse_csv_options
 
-    if bad := kwargs.keys() - {"chunk_size", "delimiter", "query_script"}:
+    if bad := kwargs.keys() - _EXTERNAL_ALLOWED_KWARGS:
         raise TypeError(f"save() got an unexpected keyword argument {min(bad)!r}")
     target = resolve_save_target(chain.session, to, format)
-    try:
-        chunk_size = _validate_positive_int(
-            "chunk_size", kwargs.pop("chunk_size", DEFAULT_PARQUET_CHUNK_SIZE)
-        )
-    except ValueError as exc:
-        raise DataChainParamsError(str(exc)) from exc
+    target = _parse_parquet_layout_options(
+        target, chain.signals_schema.clone_without_sys_signals(), kwargs
+    )
+    chunk_size = _optional_positive_int(
+        "chunk_size", kwargs.pop("chunk_size", DEFAULT_PARQUET_CHUNK_SIZE)
+    )
+    assert chunk_size is not None
     csv_opts = {"delimiter": kwargs.pop("delimiter")} if "delimiter" in kwargs else {}
     delim, _, _, storage_opts = parse_csv_options(
         target.format, csv_opts, False, True, DataChainParamsError, chain.signals_schema
     )
     client = chain.session.catalog.get_client(target.file.source)
+    salt_data: dict[str, Any] = {
+        "kind": target.kind,
+        "uri": client.get_uri(target.file.path),
+        "format": target.format,
+        "chunk_size": chunk_size,
+        "delimiter": delim,
+    }
+    if target.multi_file:
+        salt_data.update(
+            {
+                "partition_cols": list(target.partition_cols),
+                "max_rows_per_file": target.max_rows_per_file,
+                "max_shard_bytes": target.max_shard_bytes,
+            }
+        )
     return PreparedExternalSave(
         write=partial(_save_to_file, chain, target, chunk_size, delim, storage_opts),
-        checkpoint_salt=json.dumps(
-            {
-                "kind": target.kind,
-                "uri": client.get_uri(target.file.path),
-                "format": target.format,
-                "chunk_size": chunk_size,
-                "delimiter": delim,
-            },
-            sort_keys=True,
-        ),
+        checkpoint_salt=json.dumps(salt_data, sort_keys=True),
         matches_version=partial(
             _matches_saved_version, chain.session.catalog, target, delim
         ),
@@ -176,11 +302,44 @@ def _matches_saved_version(
         return _canonical_lance_uri(
             table["uri"], catalog.project_root
         ) == _canonical_lance_uri(target_uri, catalog.project_root)
+    return _matches_saved_files(destination, target_uri, st, version)
+
+
+def _matches_saved_files(
+    destination: _SaveTarget,
+    target_uri: str,
+    st: dict[str, Any],
+    version: Any,
+) -> bool:
     files = st.get("files")
-    file_uri = (
-        files[0].get("uri") if isinstance(files, list) and len(files) == 1 else None
-    )
-    if not isinstance(file_uri, str):
+    if not isinstance(files, list) or not files:
+        return False
+    saved_part = (st.get("partitioning") or {}).get("fields") or []
+    if destination.kind == "directory" and destination.multi_file:
+        ver_prefix = f"{target_uri.rstrip('/')}/{version.version}/"
+        files_match = all(
+            isinstance(e, dict)
+            and isinstance(u := e.get("uri"), str)
+            and u.startswith(ver_prefix)
+            for e in files
+        )
+        part_match = (
+            saved_part == list(destination.partition_cols)
+            or (version.num_objects == 0 and not saved_part)
+            if destination.partition_cols
+            else not saved_part
+        )
+        rows_ok = (
+            destination.max_rows_per_file is None
+            or version.num_objects is None
+            or version.num_objects <= len(files) * destination.max_rows_per_file
+        )
+        return files_match and part_match and rows_ok
+    if (
+        saved_part
+        or len(files) != 1
+        or not isinstance(file_uri := files[0].get("uri"), str)
+    ):
         return False
     if destination.kind == "file":
         return file_uri.rstrip("/") == target_uri.rstrip("/")
@@ -374,7 +533,7 @@ def _check_destination_available(
     update_version: str | None,
 ) -> None:
     """Fail fast before running upstream UDFs when the destination already exists."""
-    target, fmt, kind = destination
+    target, kind = destination.file, destination.kind
     if kind == "table":
         _check_lance_available(catalog, destination, name, project)
         return
@@ -397,9 +556,18 @@ def _check_destination_available(
         next_ver = _predict_next_version(
             catalog, name, project, version, update_version
         )
-        check_target = target.model_copy(
-            update={"path": posixpath.join(target.path, f"{next_ver}.{fmt}")}
-        )
+        check_target = destination.for_version(next_ver)
+        if destination.multi_file:
+            from datachain.lib.arrow_write import is_dir_occupied
+
+            if is_dir_occupied(client, check_target):
+                hint = destination.exists_hint(bound=False)
+                raise FileExistsError(
+                    errno.EEXIST,
+                    f"Directory already exists ({hint})",
+                    client.get_uri(check_target.path),
+                )
+            return
     fs_path = check_target.get_fs_path()
     client.fs.invalidate_cache(fs_path)
     try:
@@ -412,6 +580,35 @@ def _check_destination_available(
             f"File already exists ({destination.exists_hint(bound=False)})",
             client.get_uri(check_target.path),
         )
+
+
+def _encode_saved_storage(
+    catalog: Any,
+    destination: _SaveTarget,
+    stored: str,
+    storage_opts: dict[str, Any],
+    table_meta: dict[str, Any] | None,
+    files: list[File],
+    row_count: int,
+) -> dict[str, Any]:
+    from datachain.lib.external import encode_storage_file
+
+    from .register import stored_uri
+
+    fmt = destination.format
+    if table_meta is not None:
+        return {"format": fmt, "table": {"uri": stored, **table_meta}}
+    entries = sorted(
+        (encode_storage_file(stored_uri(catalog, f), f) for f in files),
+        key=lambda e: e["uri"],
+    )
+    storage: dict[str, Any] = {"format": fmt, "files": entries, **storage_opts}
+    if destination.partition_cols and row_count > 0:
+        storage["partitioning"] = {
+            "flavor": "hive",
+            "fields": list(destination.partition_cols),
+        }
+    return storage
 
 
 def _save_to_file(
@@ -431,11 +628,14 @@ def _save_to_file(
     dependencies: list[DatasetDependency] | None = None,
     **kwargs,
 ) -> "DataChain":
-    from datachain.lib.arrow_write import write_lance, write_single_file
+    from datachain.lib.arrow_write import (
+        write_lance,
+        write_parquet_directory,
+        write_single_file,
+    )
     from datachain.lib.csv_io import CSV_DELIMITERS, write_csv
     from datachain.lib.external import (
         complete_external_dataset,
-        encode_storage_file,
         external_dataset_write,
     )
 
@@ -449,7 +649,7 @@ def _save_to_file(
     if all(c.name == "sys__id" for c in all_cols):
         raise RuntimeError("No columns to save in the query.")
     user_schema = chain.signals_schema.clone_without_sys_signals()
-    target, fmt, kind = destination
+    target, fmt, kind = destination.file, destination.format, destination.kind
     client = catalog.get_client(target.source)
     exec_query = chain._query.clone(new_table=False)
 
@@ -472,11 +672,9 @@ def _save_to_file(
         )  # fmt: skip
         head = None
         stats = _SaveRows()
-        file: File | None = None
+        files: list[File] = []
         with external_dataset_write(catalog, dataset, claimed_version, job_id) as save:
-            if kind == "directory":
-                leaf = posixpath.join(target.path, f"{claimed_version}.{fmt}")
-                target = target.model_copy(update={"path": leaf})
+            target = destination.for_version(claimed_version)
             target_uri = client.get_uri(target.path)
             stored = stored_uri(catalog, target)
             owner_id = dataset.get_version(claimed_version).uuid
@@ -505,18 +703,32 @@ def _save_to_file(
                             )[1],
                         )
                     elif fmt in CSV_DELIMITERS:
-                        file = write_csv(
+                        files = [
+                            write_csv(
+                                target,
+                                export_schema,
+                                chunks,
+                                mode="create",
+                                save=save,
+                                delimiter=delim,
+                            )
+                        ]
+                    elif destination.multi_file:
+                        files = write_parquet_directory(
                             target,
                             export_schema,
                             chunks,
-                            mode="create",
+                            partition_cols=destination.partition_cols,
+                            max_rows_per_file=destination.max_rows_per_file,
+                            max_shard_bytes=destination.max_shard_bytes,
                             save=save,
-                            delimiter=delim,
                         )
                     else:
-                        file = write_single_file(
+                        written = write_single_file(
                             target, export_schema, chunks, mode="create", save=save
                         )
+                        assert written is not None
+                        files = [written]
             except FileExistsError as exc:
                 if exc.filename != target_uri:
                     raise
@@ -532,18 +744,15 @@ def _save_to_file(
 
             assert save.signal_schema is not None
             final_user = save.signal_schema.clone_without_sys_signals()
-            if save.table is not None:
-                storage: dict[str, Any] = {
-                    "format": fmt,
-                    "table": {"uri": stored, **save.table},
-                }
-            else:
-                assert file is not None
-                storage = {
-                    "format": fmt,
-                    "files": [encode_storage_file(stored, file)],
-                    **storage_opts,
-                }
+            storage = _encode_saved_storage(
+                catalog,
+                destination,
+                stored,
+                storage_opts,
+                save.table,
+                files,
+                stats.count,
+            )
             exec_query._link_saved_version(
                 dataset, claimed_version, job_id, dependencies
             )

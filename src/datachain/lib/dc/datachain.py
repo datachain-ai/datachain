@@ -941,8 +941,9 @@ class DataChain:
             format: file format (`"parquet"`, `"csv"`, `"tsv"`, or `"lance"`).
                 Inferred from the path extension; defaults to `"parquet"` for
                 directories.
-            kwargs: format-specific save options (e.g. `delimiter` for CSV/TSV,
-                defaulting to `","` for CSV and tab for TSV).
+            kwargs: format-specific save options when `to` is set: `delimiter`
+                for CSV/TSV; `partition_cols`, `max_rows_per_file`, or
+                `max_shard_bytes` for multi-file Parquet directories.
         """
         if self._settings.ephemeral:
             raise RuntimeError(
@@ -954,16 +955,6 @@ class DataChain:
 
         self._validate_version(version)
         self._validate_update_version(update_version)
-        write_external = None
-        if to is not None:
-            from .save_external import prepare_external_save
-
-            write_external = prepare_external_save(self, to, format, kwargs)
-        elif bad := kwargs.keys() & {"delimiter", "chunk_size", "overwrite", "table"}:
-            raise TypeError(f"save() got an unexpected keyword argument {min(bad)!r}")
-        elif format is not None:
-            raise DataChainParamsError("format requires 'to' to be specified")
-
         return save_dataset(
             self,
             name,
@@ -972,7 +963,8 @@ class DataChain:
             attrs,
             update_version,
             kwargs,
-            write_external,
+            to=to,
+            format=format,
         )
 
     def _validate_version(self, version: str | None) -> None:

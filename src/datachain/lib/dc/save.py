@@ -1,4 +1,5 @@
 import hashlib
+import os
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -7,6 +8,7 @@ from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
 from datachain.dataset import DatasetDependency, create_dataset_full_name
 from datachain.delta import delta_params_hash
 from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.utils import DataChainParamsError
 
 if TYPE_CHECKING:
     from .datachain import DataChain
@@ -21,9 +23,20 @@ def save_dataset(
     attrs: list[str] | None,
     update_version: str | None,
     kwargs: dict[str, Any],
-    external: "PreparedExternalSave | None",
+    *,
+    to: str | os.PathLike[str] | None = None,
+    format: str | None = None,
 ) -> "DataChain":
     """Save a named version and record its checkpoint and delta state."""
+    from .save_external import EXTERNAL_ONLY_SAVE_KWARGS, prepare_external_save
+
+    external: PreparedExternalSave | None = None
+    if to is not None:
+        external = prepare_external_save(owner, to, format, kwargs)
+    elif bad := kwargs.keys() & EXTERNAL_ONLY_SAVE_KWARGS:
+        raise TypeError(f"save() got an unexpected keyword argument {min(bad)!r}")
+    elif format is not None:
+        raise DataChainParamsError("format requires 'to' to be specified")
     catalog = owner.session.catalog
     result = None
     namespace_name, project_name, name = catalog.get_full_dataset_name(
