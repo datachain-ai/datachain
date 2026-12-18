@@ -1656,3 +1656,313 @@ def test_aggregate_where_compilation_and_hashing():
         expand_func_binds(c("a") == sa.bindparam("p", value=_SelfRefFunc()), None)
         is not None
     )
+
+
+def test_coalesce_unit_types_nullability_and_compilation():
+    from datetime import UTC, datetime
+
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import sqlite
+
+    from tests.utils import clickhouse_dialect
+
+    schema = SignalSchema(
+        {
+            "i": int,
+            "opt_i": int | None,
+            "opt_i2": int | None,
+            "f": float,
+            "opt_f": float | None,
+            "s": str,
+            "opt_s": str | None,
+            "opt_b": bool | None,
+            "opt_dt": datetime | None,
+            "opt_raw": bytes | None,
+            "arr": list[int],
+            "d": dict,
+        }
+    )
+    sq = sqlite.dialect()
+    ch = clickhouse_dialect()
+    tbl = sa.table("t")
+
+    # Argument validation & non-scalar rejection
+    with pytest.raises(DataChainParamsError, match="at least 2"):
+        func.coalesce()
+    with pytest.raises(DataChainParamsError, match="at least 2"):
+        func.coalesce("opt_i")
+    with pytest.raises(DataChainParamsError, match="unsupported argument type"):
+        func.coalesce("opt_i", [1, 2])
+    with pytest.raises(DataChainParamsError, match="compatible types"):
+        func.coalesce(1, func.literal("x"))
+    with pytest.raises(DataChainParamsError, match="compatible types"):
+        func.coalesce(True, 1)
+    with pytest.raises(DataChainParamsError, match="compatible types"):
+        func.coalesce("opt_i", "opt_s").get_result_type(schema)
+    with pytest.raises(DataChainParamsError, match="non-None"):
+        func.coalesce(None, sa.null()).get_result_type(schema)
+    for bad_ns in (
+        func.coalesce("arr", None),
+        func.coalesce("d", None),
+    ):
+        with pytest.raises(DataChainParamsError, match="scalar"):
+            bad_ns.get_result_type(schema)
+    with pytest.raises(DataChainParamsError, match="scalar"):
+        func.coalesce(func.collect("i"), None)
+
+    # Type & nullability inference (including signals_schema=None safety)
+    assert func.coalesce("opt_i", 0).is_nullable_result(None) is False
+    assert func.coalesce("opt_i", "opt_i2").is_nullable_result(None) is True
+
+    for expr, expected_t, expected_null in (
+        (func.coalesce("opt_i", "opt_i2"), int, True),
+        (func.coalesce("opt_i", 0), int, False),
+        (func.coalesce("opt_i", "i"), int, False),
+        (func.coalesce("opt_i", 0.5), float, False),
+        (func.coalesce("opt_i", "opt_f"), float, True),
+        (func.coalesce("opt_s", func.literal("n/a")), str, False),
+        (func.coalesce("opt_i", None), int, True),
+    ):
+        assert expr.get_result_type(schema) is expected_t
+        assert expr.is_nullable_result(schema) is expected_null
+
+    # Exact positional order, table binding, and ClickHouse float promotion
+    ordered = func.coalesce("opt_i", 0, "opt_i2").get_column(
+        schema, label="out", table=tbl
+    )
+    for dialect in (sq, ch):
+        assert _compile_sql(ordered, dialect) == "coalesce(t.opt_i, 0, t.opt_i2)"
+
+    for expr, expected_sql in (
+        (func.coalesce("opt_i", 0.5), "coalesce(opt_i * 1.0, 0.5)"),
+        (func.coalesce("opt_i", "opt_f"), "coalesce(opt_i * 1.0, opt_f)"),
+        (func.coalesce("opt_f", func.literal(0)), "coalesce(opt_f, 0.0)"),
+    ):
+        col = expr.get_column(schema, label="out")
+        assert _compile_sql(col, ch) == expected_sql
+        assert _compile_sql(col, sq) == expected_sql
+
+    # datetime (raw + func.literal) and bytes (raw + func.literal) ClickHouse safety
+    dt = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
+    for dt_arg in (dt, func.literal(dt)):
+        dt_col = func.coalesce("opt_dt", dt_arg).get_column(schema, label="out")
+        assert "dt_cast('2025-01-01 00:00:00.000000')" in _compile_sql(dt_col, sq)
+        ch_dt_sql = _compile_sql(dt_col, ch).lower()
+        assert any(
+            pat in ch_dt_sql
+            for pat in (
+                "cast('2025-01-01 00:00:00.000000' as datetime",
+                "parsedatetime64besteffort('2025-01-01 00:00:00.000000'",
+            )
+        )
+
+    b1 = func.coalesce("opt_raw", b"ab").get_column(schema, label="out")
+    b2 = func.coalesce("opt_raw", func.literal(b"cd")).get_column(schema, label="out")
+    assert _compile_sql(b1, sq) == "coalesce(opt_raw, X'6162')"
+    assert _compile_sql(b2, sq) == "coalesce(opt_raw, X'6364')"
+    assert _compile_sql(b1, ch) == "coalesce(opt_raw, unhex('6162'))"
+    assert _compile_sql(b2, ch) == "coalesce(opt_raw, unhex('6364'))"
+
+    # ifnone(): two-arg companion with bare string default as literal
+    with pytest.raises(
+        DataChainParamsError, match="ifnone\\(\\) default must not be None"
+    ):
+        func.ifnone("opt_s", None)
+    with pytest.raises(
+        DataChainParamsError, match="ifnone\\(\\) default must not be None"
+    ):
+        func.ifnone("opt_s", func.literal(None))
+    with pytest.raises(
+        DataChainParamsError, match="ifnone\\(\\) arguments must have compatible"
+    ):
+        func.ifnone("opt_i", "bad").get_result_type(schema)
+
+    s_lit = func.ifnone("opt_s", "unknown")
+    assert s_lit.get_result_type(schema) is str
+    assert s_lit.is_nullable_result(schema) is False
+    s_col = func.ifnone("opt_s", dc.C("s"))
+    assert s_col.get_result_type(schema) is str
+    assert s_col.is_nullable_result(schema) is False
+    for dialect in (sq, ch):
+        assert (
+            _compile_sql(s_lit.get_column(schema, label="out", table=tbl), dialect)
+            == "coalesce(t.opt_s, 'unknown')"
+        )
+        assert (
+            _compile_sql(s_col.get_column(schema, label="out", table=tbl), dialect)
+            == "coalesce(t.opt_s, t.s)"
+        )
+
+
+def test_safe_divide_unit_validation_nullability_and_compilation():
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import sqlite
+
+    from tests.utils import clickhouse_dialect
+
+    schema = SignalSchema(
+        {
+            "a": int,
+            "b": int,
+            "opt_a": int | None,
+            "f": float,
+            "opt_f": float | None,
+            "s": str,
+            "flag": bool,
+        }
+    )
+    sq = sqlite.dialect()
+    ch = clickhouse_dialect()
+    tbl = sa.table("t")
+
+    # Construction & schema validation
+    for bad_call in (
+        lambda: func.safe_divide(True, 2),
+        lambda: func.safe_divide(1, False),
+        lambda: func.safe_divide(1, 2, default=True),
+        lambda: func.safe_divide(1, [2]),
+        lambda: func.safe_divide("s", "b").get_column(schema),
+        lambda: func.safe_divide("a", "flag").get_column(schema),
+        lambda: func.safe_divide("a", "b", default="s").get_column(schema),
+    ):
+        with pytest.raises(DataChainParamsError, match="numeric"):
+            bad_call()
+
+    # Type & nullability (including default=sa.null() / func.literal(None))
+    for expr, expected_null in (
+        (func.safe_divide("a", "b"), True),
+        (func.safe_divide("a", "b", default=sa.null()), True),
+        (func.safe_divide("a", "b", default=func.literal(None)), True),
+        (func.safe_divide("a", "b", default=0), False),
+        (func.safe_divide("a", "b", default="opt_f"), True),
+        (func.safe_divide("opt_a", "b", default="f"), False),
+    ):
+        assert expr.get_result_type(schema) is float
+        assert expr.is_nullable_result(schema) is expected_null
+
+    # Portable SQL compilation on SQLite & ClickHouse
+    cases = [
+        (func.safe_divide("a", "b"), "divide(t.a, nullif(t.b, 0))"),
+        (func.safe_divide("a", "b", default=sa.null()), "divide(t.a, nullif(t.b, 0))"),
+        (
+            func.safe_divide("a", "b", default=func.literal(None)),
+            "divide(t.a, nullif(t.b, 0))",
+        ),
+        (
+            func.safe_divide("a", "b", default=0),
+            "coalesce(divide(t.a, nullif(t.b, 0)), 0.0)",
+        ),
+        (
+            func.safe_divide("a", "b", default="a"),
+            "coalesce(divide(t.a, nullif(t.b, 0)), t.a * 1.0)",
+        ),
+    ]
+    for expr, expected_sql in cases:
+        col = expr.get_column(schema, label="r", table=tbl)
+        for dialect in (sq, ch):
+            assert _compile_sql(col, dialect) == expected_sql
+
+
+def test_case_unit_column_expr_and_func_branches():
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import sqlite
+
+    from datachain.func.func import Func
+    from tests.utils import clickhouse_dialect
+
+    schema = SignalSchema(
+        {
+            "a": int,
+            "b": int,
+            "opt_a": int | None,
+            "f": float,
+            "s": str,
+            "flag": bool,
+            "arr": list[int],
+            "d": dict,
+        }
+    )
+    sq = sqlite.dialect()
+    ch = clickhouse_dialect()
+    tbl = sa.table("t")
+
+    # ColumnExpr, Func, None branch, Optional[T] Func, and nullable Func-in-ColumnExpr
+    opt_func = Func("opt_i", lambda x: x, cols=["a"], result_type=int | None)
+    for expr, expected_t, expected_null in (
+        (func.case((dc.C("flag"), dc.C("b") - dc.C("a"))), int, True),
+        (func.case((dc.C("flag"), dc.C("f") - dc.C("a")), else_=0), float, False),
+        (func.case((dc.C("flag"), None), else_=1), int, True),
+        (func.case((dc.C("flag"), opt_func), else_=1), int, False),
+        (
+            func.case(
+                (dc.C("flag"), dc.C("opt_a")), (dc.C("a") > 0, dc.C("a")), else_=0
+            ),
+            int,
+            True,
+        ),
+        (func.case((dc.C("flag"), 1), else_=2.5), float, False),
+        # Nullable Func embedded inside ColumnExpr (BindParameter(Func))
+        (
+            func.case(
+                (dc.C("flag"), dc.C("a") + func.sum("b", where=dc.C("flag"))),
+                else_=0,
+            ),
+            int,
+            True,
+        ),
+    ):
+        assert expr.get_result_type(schema) is expected_t
+        assert expr.is_nullable_result(schema) is expected_null
+
+    # ClickHouse float promotion + table binding
+    c3 = func.case(
+        (dc.C("flag"), dc.C("b") - dc.C("a")),
+        else_=func.coalesce("opt_a", 0) + 1,
+    ).get_column(schema, label="out", table=tbl)
+    from datachain.sql.types import Int64, SQLType
+
+    for dialect in (sq, ch):
+        int_t = SQLType.as_nullable(Int64()).compile(dialect=dialect)
+        assert _compile_sql(c3, dialect) == (
+            f"CASE WHEN t.flag THEN CAST(t.b - t.a AS {int_t}) "
+            f"ELSE CAST(coalesce(t.opt_a, 0) + 1 AS {int_t}) END"
+        )
+
+    for expr, expected_sql in (
+        (
+            func.case((dc.C("flag"), dc.C("a")), else_=0.5),
+            "CASE WHEN flag THEN a * 1.0 ELSE 0.5 END",
+        ),
+        (
+            func.case((dc.C("flag"), dc.C("f")), else_=dc.C("a")),
+            "CASE WHEN flag THEN f ELSE a * 1.0 END",
+        ),
+    ):
+        col = expr.get_column(schema, label="out")
+        assert _compile_sql(col, ch) == expected_sql
+        assert _compile_sql(col, sq) == expected_sql
+
+    c3_len = func.case(
+        (dc.C("flag"), dc.C("b") - dc.C("a")),
+        else_=func.string.length("s") + 1,
+    ).get_column(schema, label="out", table=tbl)
+    assert _compile_sql(c3_len, sq) == (
+        "CASE WHEN t.flag THEN CAST(t.b - t.a AS INTEGER) "
+        "ELSE CAST(length(t.s) + 1 AS INTEGER) END"
+    )
+
+    # Deferred incompatible else_ and non-scalar Array/JSON with None rejected
+    for bad_else in (
+        func.case((dc.C("flag"), dc.C("a")), else_="oops"),
+        func.case((dc.C("flag"), dc.C("a")), else_=dc.C("s")),
+    ):
+        with pytest.raises(DataChainParamsError, match="same type"):
+            bad_else.get_result_type(schema)
+
+    for bad_ns in (
+        func.case((dc.C("flag"), dc.C("arr"))),
+        func.case((dc.C("flag"), None), else_=dc.C("arr")),
+        func.case((dc.C("flag"), dc.C("d"))),
+    ):
+        with pytest.raises(DataChainParamsError, match="non-scalar"):
+            bad_ns.get_result_type(schema)

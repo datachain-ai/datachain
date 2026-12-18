@@ -504,6 +504,15 @@ def test_window_ranking_no_frame_nulls_first_and_rejects_filter(test_session):
         func.row_number().over(w).get_column(ds.signals_schema)
     ).scalar_subquery()
     assert contains_window(subq) is False
+    assert contains_window(sa.exists(sa.select(sa.func.row_number()))) is False
+    assert contains_window(func.row_number()) is True
+    assert contains_window(func.sum("k").over(w)) is True
+    assert contains_window(func.coalesce(func.row_number().over(w), 0)) is True
+    assert contains_window(sa.func.row_number()) is True
+    assert contains_window(sa.func.lag(C("k"))) is True
+    assert contains_window(sa.bindparam("p", func.row_number().over(w))) is True
+    assert contains_window(func.sum("k")) is False
+    assert contains_window(func.coalesce("k", 0)) is False
     with pytest.raises(DataChainParamsError, match="cannot be nested"):
         func.lag("ts", 1, func.lag("ts").over(w)).over(w)
     # Typed-NULL default yields nullable schema; nested list defaults validate.
@@ -632,3 +641,250 @@ def test_lag_lead_allow_sqlite_scalar_min_max(test_session):
         (2, 1, 1, 1),
         (3, 2, 2, 2),
     ]
+
+
+def test_window_func_in_partition_by_and_order_by(test_session):
+    from datachain.hash_utils import hash_column_elements
+
+    ds = dc.read_values(
+        id=[1, 2, 3, 4, 5],
+        path=["a/one.jpg", "a/three.jpg", "b/hi.jpg", "c/z.png", "d/longname.png"],
+        name=["one", "three", "hi", "z", "longname"],
+        val=[10, 20, 30, 40, 50],
+        opt=[None, 5, 2, None, 1],
+        output={"id": int, "path": str, "name": str, "val": int, "opt": int | None},
+        session=test_session,
+    )
+
+    # partition_by=Func and order_by=Func (ascending & descending)
+    w_asc = func.window(
+        partition_by=func.path.file_ext("path"),
+        order_by=func.string.length("name"),
+    )
+    w_desc = func.window(
+        partition_by=func.path.file_ext("path"),
+        order_by=func.string.length("name"),
+        desc=True,
+    )
+    # Mixed sequence: Func + plain column / ColumnExpr with Func embedded
+    w_mixed = func.window(
+        partition_by=[func.path.file_ext("path")],
+        order_by=[func.coalesce("opt", 0), C("id").desc()],
+    )
+    w_expr_bind = func.window(
+        partition_by=func.path.file_ext("path"),
+        order_by=(C("val") + func.string.length("name")).desc(),
+    )
+    # Framed windows: rows= and range_= with numeric Func order_by
+    w_rows = func.window(
+        partition_by=func.path.file_ext("path"),
+        order_by=func.string.length("name"),
+        rows=(-1, 0),
+    )
+    w_range = func.window(
+        partition_by=func.path.file_ext("path"),
+        order_by=func.string.length("name"),
+        range_=(-2, 0),
+    )
+
+    res = ds.mutate(
+        rn_asc=func.row_number().over(w_asc),
+        rn_desc=func.row_number().over(w_desc),
+        rn_mixed=func.row_number().over(w_mixed),
+        rn_expr=func.row_number().over(w_expr_bind),
+        roll_rows=func.sum("val").over(w_rows),
+        roll_range=func.sum("val").over(w_range),
+    )
+    # jpg lengths: hi(2, id=3, val=30), one(3, id=1, val=10), three(5, id=2, val=20)
+    # png lengths: z(1, id=4, val=40), longname(8, id=5, val=50)
+    assert res.order_by("id").to_list(
+        "id", "rn_asc", "rn_desc", "rn_mixed", "rn_expr", "roll_rows", "roll_range"
+    ) == [
+        (1, 2, 2, 1, 3, 40, 40),
+        (2, 3, 1, 3, 2, 30, 30),
+        (3, 1, 3, 2, 1, 30, 30),
+        (4, 1, 2, 1, 2, 40, 40),
+        (5, 2, 1, 2, 1, 90, 50),
+    ]
+
+    # Non-numeric Func and SQL NULL in range_ order_by must raise DataChainParamsError
+    with pytest.raises(DataChainParamsError, match=r"numeric.*got str"):
+        ds.mutate(
+            bad=func.sum("val").over(
+                func.window(order_by=func.path.file_ext("path"), range_=(-1, 0))
+            )
+        )
+    with pytest.raises(DataChainParamsError, match=r"numeric.*got bool"):
+        ds.mutate(
+            bad=func.sum("val").over(
+                func.window(order_by=func.string.length("name") > 2, range_=(-1, 0))
+            )
+        )
+    for null_order in (func.literal(None), sa.null()):
+        with pytest.raises(DataChainParamsError, match=r"numeric.*got None"):
+            ds.mutate(
+                bad=func.sum("val").over(
+                    func.window(order_by=null_order, range_=(-1, 0))
+                )
+            )
+
+    # Checkpoint / hash determinism & distinctness for Func window keys
+    h1 = hash_column_elements(
+        [func.row_number().over(w_asc).get_column(ds.signals_schema, label="rn")]
+    )
+    h1_dup = hash_column_elements(
+        [
+            func.row_number()
+            .over(
+                func.window(
+                    partition_by=func.path.file_ext("path"),
+                    order_by=func.string.length("name"),
+                )
+            )
+            .get_column(ds.signals_schema, label="rn")
+        ]
+    )
+    h2 = hash_column_elements(
+        [func.row_number().over(w_desc).get_column(ds.signals_schema, label="rn")]
+    )
+    h3 = hash_column_elements(
+        [
+            func.row_number()
+            .over(
+                func.window(
+                    partition_by=func.path.file_stem("path"),
+                    order_by=func.string.length("name"),
+                )
+            )
+            .get_column(ds.signals_schema, label="rn")
+        ]
+    )
+    assert h1 == h1_dup
+    assert len({h1, h2, h3}) == 3
+
+
+def test_window_func_clickhouse_compilation_and_validation():
+    schema = SignalSchema({"g": str, "x": int, "y": int, "opt": int | None})  # type: ignore[dict-item]
+    tbl = sa.table("t")
+
+    # ClickHouse & Postgres SQL compilation with Func in partition_by & order_by
+    w_ch = func.window(
+        partition_by=func.case((C("x") > 0, "pos"), else_="neg"),
+        order_by=[func.coalesce("opt", 0), (C("x") + func.coalesce("y", 0)).desc()],
+    )
+    w_rng = func.window(
+        partition_by=func.coalesce("opt", 0),
+        order_by=func.coalesce("x", 0),
+        range_=(-2, 0),
+    )
+    for dialect in (sqlite.dialect(), _CH, postgresql.dialect()):
+        sql = str(
+            func.row_number()
+            .over(w_ch)
+            .get_column(schema, label="rn")
+            .compile(dialect=dialect)
+        )
+        assert "PARTITION BY CASE WHEN" in sql.upper()
+        assert "COALESCE(OPT" in sql.upper()
+        assert "DESC NULLS LAST" in sql.upper()
+
+        rng_sql = str(
+            func.sum("y")
+            .over(w_rng)
+            .get_column(schema, label="rs")
+            .compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+        )
+        assert "PARTITION BY COALESCE(OPT" in rng_sql.upper()
+        assert "ORDER BY COALESCE(X" in rng_sql.upper()
+        assert "RANGE BETWEEN 2 PRECEDING AND CURRENT ROW" in rng_sql.upper()
+
+    # Table binding propagates into Func and compound ColumnElement operands
+    bound_sql = str(
+        func.row_number()
+        .over(w_ch)
+        .get_column(schema, label="rn", table=tbl)
+        .compile(dialect=_CH)
+    )
+    assert "t.x" in bound_sql and "t.opt" in bound_sql and "t.y" in bound_sql
+
+    class Nested(dc.DataModel):
+        s: str
+
+    nested_schema = SignalSchema({"a": int, "nested": Nested})
+    for win_spec, expected_tokens in (
+        (
+            func.window(order_by=func.string.length("nested.s") + (C("a") * 2)),
+            ("t.nested__s", "t.a"),
+        ),
+        (
+            func.window(order_by=func.cast(C("a") + 1, float)),
+            ("t.a",),
+        ),
+        (
+            func.window(order_by=func.isnone(C("a") + 1)),
+            ("t.a",),
+        ),
+    ):
+        sql_t = str(
+            func.row_number()
+            .over(win_spec)
+            .get_column(nested_schema, label="rn", table=tbl)
+            .compile(dialect=sqlite.dialect())
+        )
+        for tok in expected_tokens:
+            assert tok in sql_t
+
+    # Window.__eq__ structural equality (must not treat Func.__eq__ as truthy)
+    w_ext = func.window(partition_by=func.path.file_ext("path"))
+    w_ext_copy = func.window(partition_by=func.path.file_ext("path"))
+    w_par = func.window(partition_by=func.path.parent("path"))
+    assert w_ext == w_ext_copy
+    assert w_ext != w_par
+    assert (w_ext == "not-a-window") is False
+    assert func.window(order_by=func.string.length("s") + 1) == func.window(
+        order_by=func.string.length("s") + 1
+    )
+    assert func.window(order_by=func.string.length("s") + 1) != func.window(
+        order_by=func.string.length("s") + 2
+    )
+    assert func.window(order_by=func.coalesce("x", 0)) == func.window(
+        order_by=func.coalesce("x", 0)
+    )
+    assert func.window(order_by=func.coalesce("x", 0)) != func.window(
+        order_by=func.coalesce("x", 1)
+    )
+    assert func.window(C("a") + 1) == func.window(C("a") + 1)
+    assert func.window(C("a") + 1) != func.window(C("a") + 2)
+    assert func.window(order_by=C("a") + func.string.length("s")) == func.window(
+        order_by=C("a") + func.string.length("s")
+    )
+    assert func.window(order_by=C("a") + func.string.length("s")) != func.window(
+        order_by=C("a") + func.string.length("t")
+    )
+
+    # Reject aggregate and window Funcs in partition_by and order_by
+    w_inner = func.window(partition_by="g", order_by="x")
+    for bad_agg in (
+        func.sum("x"),
+        func.count(),
+        func.avg("x") + 1,
+        func.coalesce(func.max("x"), 0),
+        C("x") + func.sum("y"),
+        sa.func.sum(C("x")),
+    ):
+        with pytest.raises(DataChainParamsError, match="cannot contain aggregate"):
+            func.window(partition_by=bad_agg)
+        with pytest.raises(DataChainParamsError, match="cannot contain aggregate"):
+            func.window(order_by=bad_agg)
+
+    for bad_win in (
+        func.row_number(),
+        func.row_number().over(w_inner),
+        func.sum("x").over(w_inner),
+        func.coalesce(func.lag("x").over(w_inner), 0),
+        C("x") + func.row_number().over(w_inner),
+    ):
+        with pytest.raises(DataChainParamsError, match="cannot contain window"):
+            func.window(partition_by=bad_win)
+        with pytest.raises(DataChainParamsError, match="cannot contain window"):
+            func.window(order_by=bad_win)

@@ -479,14 +479,20 @@ def test_pair_by_score_expressions_and_int_scores(test_session):
         assert _is_integer_score_type(_p(int_expr)._query.steps[-1].score_expr.type)
 
     # Mixed numeric/non-numeric CASE expressions must be rejected, not silently flip.
-    for bad_case in (
+    for bad_sa_case in (
         sa.case((C("ir") > 2, 1.0), else_="0.5"),
-        func.case((C("ir") > 2, 1.0), else_=C("a")),
-        func.case((C("ir") > 2, 1.0), else_=C("a")) + 1,
         sa.case((C("ir") > 2, 1), else_=True),
     ):
         with pytest.raises(ValueError, match="incompatible branch types"):
-            _p(bad_case)
+            _p(bad_sa_case)
+    for bad_func_case in (
+        func.case((C("ir") > 2, 1.0), else_=C("a")),
+        func.case((C("ir") > 2, 1.0), else_=C("a")) + 1,
+    ):
+        with pytest.raises(
+            DataChainParamsError, match="Statement values must be of the same type"
+        ):
+            _p(bad_func_case)
 
     # Nullable func.cast score end-to-end.
     c_cast = _read(
