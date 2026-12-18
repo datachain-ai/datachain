@@ -1,4 +1,3 @@
-import contextlib
 import dataclasses
 import io
 import math
@@ -157,19 +156,6 @@ skip_if_not_sqlite = pytest.mark.skipif(
     or os.environ.get("DATACHAIN_WAREHOUSE") is not None,
     reason="This test is not supported on other data storages",
 )
-
-
-@contextlib.contextmanager
-def trace_sqlite_statements(session):
-    executed: list[str] = []
-    conns = {session.catalog.metastore.db.db, session.catalog.warehouse.db.db}
-    for conn in conns:
-        conn.set_trace_callback(executed.append)
-    try:
-        yield executed
-    finally:
-        for conn in conns:
-            conn.set_trace_callback(None)
 
 
 def text_embedding(text: str) -> list[float]:

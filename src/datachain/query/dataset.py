@@ -2315,8 +2315,9 @@ class SQLMutate(SQLClause):
         if not state.scope.closed:
             return result
         # Saving and reading add sys__id or WHERE to the last SELECT.
-        query_generator = state.emit_boundary(result.query_generator)
-        return step_result(query_generator.func, query_generator.columns)
+        return attrs.evolve(
+            result, query_generator=state.emit_boundary(result.query_generator)
+        )
 
     def requires_boundary(self, state: "QueryState") -> bool:
         return state.has_finalizing_clause or not state.scope.accepts(self.args)
@@ -2385,7 +2386,7 @@ class SQLFilter(SQLClause):
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        # On ClickHouse a WHERE would read a later mutate()'s column of the same name.
+        # A WHERE would read a later mutate()'s column of the same name.
         state.scope.close()
 
 
@@ -2416,7 +2417,8 @@ class SQLOrderBy(SQLClause):
 
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
-        # a boundary was emitted first. An aggregate can't join an ordered SELECT.
+        # a boundary was emitted first. ORDER BY would read a later mutate()'s
+        # column of the same name.
         state.scope.close()
 
 

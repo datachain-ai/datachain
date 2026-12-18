@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from sqlalchemy.sql import elements
@@ -31,21 +31,24 @@ class SelectScope:
         self.closed = columns is None
         self.computed = False
 
-    def _row_by_row(self, exprs: Iterable[Any]) -> bool:
+    def _reads_only(self, exprs: Iterable[Any], kinds: Any) -> bool:
         return all(
-            isinstance(element, _ROW_BY_ROW)
-            or (isinstance(element, C) and element.name in self.columns)
+            element.name in self.columns
+            if isinstance(element, C)
+            else isinstance(element, kinds)
             for expr in exprs
             for element in iterate(expr)
         )
 
     def accepts(self, exprs: Iterable[Any]) -> bool:
-        return not self.closed and (not self.computed or self._row_by_row(exprs))
+        # A table can have columns outside the dataset, such as SQLite's oid.
+        kinds = _ROW_BY_ROW if self.computed else elements.ClauseElement
+        return not self.closed and self._reads_only(exprs, kinds)
 
     def close(self) -> None:
         self.closed = True
 
-    def add_mutate(self, exprs: Iterable[Any], output: Iterable[Any]) -> None:
-        self.closed = not self._row_by_row(exprs)
+    def add_mutate(self, exprs: Sequence[Any], output: Iterable[Any]) -> None:
+        self.closed = not self._reads_only(exprs, _ROW_BY_ROW)
         self.columns = self.columns & set(output) - {expr.name for expr in exprs}
         self.computed = True

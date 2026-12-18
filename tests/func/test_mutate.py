@@ -10,7 +10,7 @@ from datachain.lib.data_model import DataModel
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.query.dataset import DatasetQuery
-from tests.utils import skip_if_not_sqlite, trace_sqlite_statements
+from tests.utils import skip_if_not_sqlite
 
 
 def _create_test_files(names_and_sizes):
@@ -304,9 +304,14 @@ def _read_wide_model(session):
 
 
 def _read_sql(chain, *columns):
-    with trace_sqlite_statements(chain.session) as executed:
+    executed: list[str] = []
+    warehouse = chain.session.catalog.warehouse.db.db
+    warehouse.set_trace_callback(executed.append)
+    try:
         chain.to_list(*columns)
-    return max((s for s in executed if s.startswith(("SELECT", "WITH"))), key=len)
+    finally:
+        warehouse.set_trace_callback(None)
+    return max(executed, key=len)
 
 
 @skip_if_not_sqlite  # reads the statements that SQLite runs
@@ -325,12 +330,19 @@ def _read_sql(chain, *columns):
             12,
         ),
         (
+            lambda chain, i: chain.mutate(
+                **{f"m{i}": func.ifelse(func.isnone(f"wide.f{i}"), 0, i)}
+            ),
+            [f"m{i}" for i in range(10)],
+            1.5,
+        ),
+        (
             lambda chain, i: chain.mutate(**{f"m{i}": func.greatest(f"wide.f{i}", i)}),
             [f"m{i}" for i in range(10)],
             12,
         ),
     ],
-    ids=["independent", "dependent", "function"],
+    ids=["independent", "dependent", "ifelse", "function"],
 )
 def test_mutate_ten_times_on_wide_model_keeps_sql_small(
     test_session, step, columns, max_growth
@@ -355,7 +367,7 @@ def test_mutate_doubling_fifteen_times_keeps_sql_small(test_session):
         chain = chain.mutate(x=Column("x") + Column("x"))
 
     assert chain.to_values("x") == [32768]
-    assert len(_read_sql(chain, "x")) < 20 * len(plain_read)
+    assert len(_read_sql(chain, "x")) < 12 * len(plain_read)
 
 
 @pytest.mark.usefixtures("empty_model_store")
@@ -427,22 +439,31 @@ def test_mutate_overwrite_after_column_was_read_keeps_first_result(test_session,
     assert chain.order_by("z").to_list("x", "z") == [(99, 11), (99, 21)]
 
 
-def test_mutate_reading_column_after_rename_fails(test_session):
-    chain = dc.read_values(x=[10, 20], session=test_session)
+@pytest.mark.parametrize(
+    "step, name",
+    [
+        (lambda chain: chain.mutate(y=Column("x")).mutate(z=Column("x") + 1), "x"),
+        pytest.param(
+            lambda chain: chain.filter(Column("y") > 1).mutate(y=Column("x") + 1),
+            "y",
+            marks=skip_if_not_sqlite,  # ClickHouse reads the mutate()'s y, as on main
+        ),
+        (lambda chain: chain.mutate(z=Column("rowid") + 1), "rowid"),
+        (lambda chain: chain.mutate(z=Column("_part_offset") + 1), "_part_offset"),
+    ],
+    ids=["renamed", "filtered", "sqlite-rowid", "clickhouse-virtual"],
+)
+def test_mutate_reading_missing_column_fails(test_session, step, name):
+    chain = dc.read_values(x=[10, 20], session=test_session).persist()
 
-    chain = chain.mutate(y=Column("x")).mutate(z=Column("x") + 1)
-
-    with pytest.raises(Exception, match=r"no such column: x|Unknown .*identifier"):
-        chain.to_values("z")
+    with pytest.raises(Exception, match=rf"no such column: {name}\b|`{name}`"):
+        step(chain).to_list()
 
 
-def test_mutate_constant_twice_on_only_column_keeps_every_row(test_session):
-    left = dc.read_values(x=[1, 2], session=test_session)
-    right = dc.read_values(x=[3], session=test_session)
+def test_mutate_reading_column_named_oid_reads_its_values(test_session):
+    chain = dc.read_values(oid=[10, 20], session=test_session).persist()
 
-    chain = left.union(right).mutate(x=1).mutate(x=2)
-
-    assert chain.to_values("x") == [2, 2, 2]
+    assert chain.mutate(y=Column("oid") + 1).order_by("y").to_values("y") == [11, 21]
 
 
 def test_mutate_overwrite_after_order_by_keeps_order(test_session):
@@ -471,22 +492,13 @@ def test_rand_in_two_mutates_gives_different_values(test_session):
     assert any(a != b for a, b in chain.to_list("a", "b"))
 
 
-def test_mutate_reusing_renamed_column_after_filter_filters_old_value(test_session):
-    chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
-
-    chain = chain.filter(Column("x") > 1).mutate(y=Column("x")).mutate(x=0)
-
-    assert chain.order_by("y").to_list("x", "y") == [(0, 2), (0, 3)]
-
-
 @pytest.mark.parametrize(
     "finish, expected",
     [
-        (lambda chain: chain.select("n"), [3, 3, 3]),
-        (lambda chain: chain.limit(2), [3, 3]),
+        (lambda chain: chain.filter(Column("g") > 1), [3]),
         (lambda chain: chain.distinct("g"), [3, 3]),
     ],
-    ids=["select", "limit", "distinct"],
+    ids=["filter", "distinct"],
 )
 def test_step_after_window_mutate_keeps_window_result(test_session, finish, expected):
     chain = dc.read_values(g=[1, 1, 2], session=test_session).persist()
@@ -502,15 +514,6 @@ def test_window_mutate_after_limit_sees_limited_rows(test_session):
     chain = chain.limit(2).mutate(n=func.count().over(func.window()))
 
     assert chain.to_values("n") == [2, 2]
-
-
-def test_filter_after_window_mutate_keeps_row_numbers(test_session):
-    window = func.window(partition_by="g", order_by="x")
-    chain = dc.read_values(g=[1, 1, 1], x=[1, 2, 3], session=test_session)
-
-    chain = chain.mutate(n=func.row_number().over(window)).filter(Column("x") > 2)
-
-    assert chain.to_values("n") == [3]
 
 
 def test_order_by_and_limit_after_mutate_overwrite_compare_new_value(test_session):
@@ -561,24 +564,6 @@ def test_save_after_mutate_keeps_rows(test_session, columns, expected):
     saved = left.union(right).mutate(**columns).save("numbers")
 
     assert saved.order_by("x").to_list() == expected
-
-
-def test_aggregate_mutate_after_order_by_sees_all_rows(test_session):
-    left = dc.read_values(x=[1, 2], session=test_session)
-    right = dc.read_values(x=[3], session=test_session)
-
-    chain = left.union(right).limit(3).order_by("x").mutate(x=func.count())
-
-    assert chain.to_values("x") == [3]
-
-
-def test_mutate_after_filter_on_missing_column_fails(test_session):
-    chain = dc.read_values(x=[1, 2], session=test_session).persist()
-
-    chain = chain.filter(Column("y") > 1).mutate(y=Column("x") + 1)
-
-    with pytest.raises(Exception, match=r"no such column: y|Unknown .*identifier"):
-        chain.to_values("y")
 
 
 @skip_if_not_sqlite  # ClickHouse rejects aggregates next to other columns

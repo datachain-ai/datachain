@@ -1,3 +1,4 @@
+import contextlib
 import datetime as dt
 import enum
 import hashlib
@@ -64,7 +65,6 @@ from tests.utils import (
     skip_if_not_sqlite,
     sort_df,
     sorted_dicts,
-    trace_sqlite_statements,
 )
 
 DF_DATA = {
@@ -1973,6 +1973,19 @@ def test_read_dataset_name_version(test_session):
     assert chain.version
 
 
+@contextlib.contextmanager
+def _trace_sqlite_statements(session):
+    executed: list[str] = []
+    conns = {session.catalog.metastore.db.db, session.catalog.warehouse.db.db}
+    for conn in conns:
+        conn.set_trace_callback(executed.append)
+    try:
+        yield executed
+    finally:
+        for conn in conns:
+            conn.set_trace_callback(None)
+
+
 @skip_if_not_sqlite
 @pytest.mark.parametrize(
     ("version", "expected"),
@@ -1984,7 +1997,7 @@ def test_read_dataset_to_list_runs_two_statements(test_session, version, expecte
     dc.read_values(num=[2], session=test_session).save("selected", version="1.10.0")
     dc.read_values(num=[3], session=test_session).save("selected", version="2.0.0")
 
-    with trace_sqlite_statements(test_session) as executed:
+    with _trace_sqlite_statements(test_session) as executed:
         rows = dc.read_dataset(
             "selected", version=version, session=test_session
         ).to_list("num")
@@ -1993,7 +2006,7 @@ def test_read_dataset_to_list_runs_two_statements(test_session, version, expecte
     assert len(executed) == 2
 
     test_session.catalog.warehouse.db.metadata.clear()
-    with trace_sqlite_statements(test_session) as cold_executed:
+    with _trace_sqlite_statements(test_session) as cold_executed:
         cold_rows = dc.read_dataset(
             "selected", version=version, session=test_session
         ).to_list("num")
@@ -2006,7 +2019,7 @@ def test_read_dataset_to_list_runs_two_statements(test_session, version, expecte
 def test_save_in_default_project_skips_projects_query(test_session):
     dc.read_values(num=[1, 2], session=test_session).save("proj_shortcut_src")
 
-    with trace_sqlite_statements(test_session) as executed:
+    with _trace_sqlite_statements(test_session) as executed:
         dc.read_dataset("proj_shortcut_src", session=test_session).filter(
             dc.C("num") == 1
         ).save("proj_shortcut_out")
