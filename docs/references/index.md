@@ -16,6 +16,9 @@ DataChain's API is organized into several modules:
     - [AudioFile](./data-types/audiofile.md) - Audio file
     - [TarVFile](./data-types/tarvfile.md) - Virtual file model for files extracted from tar archives
     - [ZipVFile](./data-types/zipvfile.md) - Virtual file reader for members inside ZIP archives
+    - [ZarrStore](./data-types/zarrstore.md) - Zarr store, array, and lazy selection models
+    - [McapFile](./data-types/mcapfile.md) - MCAP robotics recording file and slice models
+    - [LeRobot](./data-types/lerobot.md) - LeRobot v3 robotics episode source and frame models
     - [ArrowRow](./data-types/arrowrow.md) - Working with Arrow-supported file
     - [BBox](./data-types/bbox.md) - Bounding box data type
     - [Pose](./data-types/pose.md) - Pose data type

@@ -3,8 +3,9 @@ To install the required dependencies:
 
   uv pip install "datachain[examples]"
 
-HuggingFace pipeline helper model zoo demo.
-Runs various HuggingFace pipelines on images, audio, and text data.
+HuggingFace pipeline model zoo demo.
+Runs various HuggingFace pipelines on images, audio, and text data using
+`.batch_map()` and a typed Pydantic `BaseModel` output.
 """
 
 # NOTE: also need to install ffmpeg binary
@@ -13,66 +14,65 @@ import os
 import subprocess
 
 import torch
+from pydantic import BaseModel
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, Pipeline, pipeline
 
 import datachain as dc
-from datachain import C, File
 
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
 
-class Helper(dc.Mapper):
-    def __init__(self, model, device, **kwargs):
-        self.model = model
-        self.device = device
-        self.kwargs = kwargs
+class PipelineResult(BaseModel):
+    raw_json: str
+    num_items: int
 
-    def setup(self):
-        self.helper = pipeline(model=self.model, device=self.device)
 
-    def process(self, file):
-        imgs = file.read()
-        result = self.helper(
-            imgs,
-            **self.kwargs,
+def process_batch(
+    file: list[dc.File],
+    pipeline: Pipeline,
+    args: dict,
+) -> list[PipelineResult]:
+    inputs = [f.read() for f in file]
+    outputs = pipeline(inputs, **args)
+    # Given N inputs, HF pipelines return a list of N per-item outputs.
+    # Only wrap if a pipeline returns a non-list or flat multi-item list for N == 1.
+    if len(inputs) == 1 and (not isinstance(outputs, list) or len(outputs) != 1):
+        outputs = [outputs]
+    return [
+        PipelineResult(
+            raw_json=json.dumps(item),
+            num_items=len(item) if isinstance(item, list) else 1,
         )
-        return (json.dumps(result), "")
-
-
-def process(file: File, pipeline: Pipeline, args: dict) -> str:
-    result = pipeline(file.read(), **args)
-    return json.dumps(result)
+        for item in outputs
+    ]
 
 
 image_source = "gs://datachain-demo/dogs-and-cats/"
 audio_source = "gs://datachain-demo/speech-emotion-recognition-dataset/"
 text_source = "gs://datachain-demo/nlp-cnn-stories"
 
-if torch.cuda.is_available():
-    device = "cuda"
-else:
-    device = "cpu"
+device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 if __name__ == "__main__":
-    print("** HuggingFace pipeline helper model zoo demo **")
+    print("** HuggingFace pipeline model zoo demo **")
     print("\nZero-shot object detection and classification:")
     (
         dc.read_storage(image_source, anon=True, type="image")
-        .filter(C("file.path").glob("*.jpg"))
+        .filter(dc.C("file.path").glob("*.jpg"))
         .limit(1)
         .setup(
             pipeline=lambda: pipeline(model="google/owlv2-base-patch16", device=device),
             args=lambda: {"candidate_labels": ["cat", "dog", "squirrel", "unknown"]},
         )
-        .map(result=process)
+        .batch_map(result=process_batch, batch=4)
         .show()
     )
 
     print("\nNot-safe-for-work image detection:")
     (
         dc.read_storage(image_source, anon=True, type="image")
-        .filter(C("file.path").glob("*.jpg"))
+        .filter(dc.C("file.path").glob("*.jpg"))
         .limit(1)
         .setup(
             pipeline=lambda: pipeline(
@@ -80,7 +80,7 @@ if __name__ == "__main__":
             ),
             args=dict,
         )
-        .map(result=process)
+        .batch_map(result=process_batch, batch=4)
         .show()
     )
 
@@ -97,7 +97,7 @@ if __name__ == "__main__":
                 ),
                 args=dict,
             )
-            .map(result=process)
+            .batch_map(result=process_batch, batch=4)
             .show()
         )
     except FileNotFoundError:
@@ -107,7 +107,7 @@ if __name__ == "__main__":
     summarizer = "pszemraj/led-large-book-summary"
     (
         dc.read_storage(text_source, anon=True, type="text")
-        .filter(C("file.path").glob("*.story"))
+        .filter(dc.C("file.path").glob("*.story"))
         .limit(1)
         .setup(
             pipeline=lambda: pipeline(
@@ -118,6 +118,6 @@ if __name__ == "__main__":
             ),
             args=lambda: {"max_length": 150},
         )
-        .map(result=process)
+        .batch_map(result=process_batch, batch=2)
         .show()
     )

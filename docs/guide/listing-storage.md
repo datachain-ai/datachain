@@ -13,7 +13,7 @@ title: Listing Storage
 | Saves a dataset | only with `save()` | always, the snapshot |
 | Use it for | totals, inventories, checks, a table of the objects | processing files: filter, map, join, save results |
 
-Both take the same URIs: one or a list, with glob patterns (`*`, `**`, `?`, `{a,b}`, `{1..9}`) and `recursive=False` for the first level only. Always include a trailing slash in bucket and prefix URIs.
+Both take the same URIs: one or a list, with glob patterns (`*`, `**`, `?`, `{a,b}`, `{1..9}`) and `recursive=False` for the first level only. A trailing `/` is not required on bucket or prefix URIs — both `s3://bucket/dir` and `s3://bucket/dir/` list the prefix when no single object exists at that exact key. Include a trailing `/` when you want to declare a prefix unambiguously and skip the single-object check.
 
 ## Rows
 

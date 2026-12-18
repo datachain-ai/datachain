@@ -14,66 +14,60 @@ The expensive base work is already a saved dataset, and saved datasets are immut
 
 ```python
 import datachain as dc
-from pydantic import BaseModel
-from anthropic import Anthropic
-import os
 
-# yesterday's `dialog_verdicts` dataset is already saved with file references
-# and the prior verdict column
-
-
-class ClaudeVerdict(BaseModel):
-    success: bool
-    rationale: str
-
-
-def judge_with_claude(file: dc.File) -> ClaudeVerdict:
-    client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-    response = client.messages.create(
-        model="claude-opus-4-7",
-        max_tokens=200,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Was this dialog successful? Reply JSON: {success: bool, rationale: str}.",
-                    },
-                    {"type": "text", "text": file.read()},
-                ],
-            }
-        ],
-    )
-    return ClaudeVerdict.model_validate_json(response.content[0].text)
-
-
-(
+# Yesterday's `dialog_verdicts` dataset is already saved with file references
+# and the prior `verdict` (`Score`) column from `dc.evals.judge()`. Score the
+# same rows with a new judge and record per-row token usage and cost:
+claude = (
     dc.read_dataset("dialog_verdicts")
-    .settings(parallel=4, cache=True)
-    .map(claude_verdict=judge_with_claude)
+    .settings(llm="anthropic/claude-opus-4-7", parallel=4, cache=True)
+    .map(
+        claude_verdict=dc.evals.judge("file", "Was this dialog successful?"),
+        claude_cost=dc.llm.usage(),
+    )
     .save("dialog_verdicts_claude")
 )
+print(f"Known Claude spend: ${claude.sum('claude_cost.cost_usd') or 0.0:.2f}")
 ```
 
-`dialog_verdicts` is unchanged. `dialog_verdicts_claude` is a new derived dataset that carries the file references, the original `verdict` column, and the new `claude_verdict` column side by side. Lineage records that it depends on `dialog_verdicts`.
+`dialog_verdicts` is unchanged. `dialog_verdicts_claude` is a new derived dataset that carries the file references, the original `verdict` (`Score`) column, the new `claude_verdict` (`Score`) column, and `claude_cost` side by side. Lineage records that it depends on `dialog_verdicts`.
 
-Both verdict columns live on the new dataset, so comparing them is one filter, not a join:
+Compare the two judges statistically with `dc.evals.compare()` (bootstrap confidence intervals, significance tests, and `n_error` counts) and inspect key-by-key disagreements — including errors and abstentions where `change` is `None` — with `dc.evals.diff()`:
 
 ```python
 import datachain as dc
 
-(
-    dc.read_dataset("dialog_verdicts_claude")
-    .filter(dc.C("verdict.success") != dc.C("claude_verdict.success"))
-    .select(
-        "file.path",
-        "verdict.success",
-        "claude_verdict.success",
-        "claude_verdict.rationale",
+compared = dc.read_dataset("dialog_verdicts_claude")
+# Preserve full Score objects (value, status, reason) across both arms
+arms = (
+    compared.mutate(arm=dc.func.literal("prior"))
+    .select("file.path", "arm", "verdict")
+    .union(
+        compared.mutate(
+            arm=dc.func.literal("claude"),
+            verdict=dc.C("claude_verdict"),
+        ).select("file.path", "arm", "verdict")
     )
-    .show(20)
 )
+
+summary = dc.evals.compare(
+    arms, by="arm", metric="verdict", baseline="prior", on="file.path"
+)
+summary.show()
+
+diffs = (
+    dc.evals.diff(
+        arms,
+        by="arm",
+        baseline="prior",
+        candidate="claude",
+        metric="verdict",
+        on="file.path",
+    )
+    .filter(dc.C("change").is_(None) | (dc.C("change") != "same"))
+    .order_by("delta")
+)
+diffs.show(20)
 ```
 
 For an incremental run over only files added since the last save, `delta=True` skips processed rows automatically:

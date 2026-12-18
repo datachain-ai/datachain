@@ -52,8 +52,8 @@ import datachain as dc
 dc.read_storage("s3://acme-robots/runs/").save("training_runs")
 
 # Files added to the bucket later do not mutate v1.0.0
-# A new save creates v1.0.0 with full lineage of what was added
-dc.read_storage("s3://acme-robots/runs/").save("training_runs")
+# Refresh the listing with update=True and save to create v1.0.1 with full lineage
+dc.read_storage("s3://acme-robots/runs/", update=True).save("training_runs")
 ```
 
 ## Filtering on sidecar JSON metadata
@@ -66,9 +66,9 @@ DataChain reads the sidecars once into typed columns the Query Engine indexes, t
 import datachain as dc
 
 meta = dc.read_json("s3://acme-robots/runs/**/*.json", column="meta", anon=True)
-videos = dc.read_storage("s3://acme-robots/runs/**/*.mp4", anon=True, type="video").map(
-    run_id=lambda file: file.path.split("/")[-1].split(".")[0]
-)
+videos = dc.read_storage(
+    "s3://acme-robots/runs/**/*.mp4", anon=True, type="video"
+).mutate(run_id=dc.func.path.file_stem("file.path"))
 
 videos.merge(meta, on="run_id", right_on="meta.run_id").save("runs")
 
