@@ -447,3 +447,68 @@ def test_pages_with_deletes_keep_keys_in_order(client, tree, cloud_prefix):
         [(a, False), (a, True), (b, False), (b, False)],
         [(b, False)],
     ]
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    "tree",
+    [
+        {
+            "big-a": TREE["big"],
+            "big-b": TREE["big"],
+            **{f"tiny-{i}": {"file": "x"} for i in range(15)},
+        }
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("saved", [False, True], ids=["stream", "snapshot"])
+def test_skewed_prefixes_share_requests_and_listing_children(
+    client,
+    tree,
+    children,
+    remote_rows,
+    requests_in_flight,
+    test_session,
+    monkeypatch,
+    saved,
+):
+    monkeypatch.setattr("datachain.client.ranges.LIST_WORKERS", 3)
+    uris = [f"{client.uri}/{prefix}/" for prefix in tree]
+    kwargs = {
+        "client_config": client.fs_kwargs,
+        "session": test_session,
+        "versions": False,
+    }
+    if saved:
+        paths = dc.read_storage(uris, **kwargs).to_values("file.path")
+    else:
+        paths = [row.path for row in dc.list_storage(uris, **kwargs)]
+
+    assert sorted(paths) == sorted(
+        f"{prefix}/{key}" for prefix, files in tree.items() for key in files
+    )
+    assert 1 < requests_in_flight[0] <= 3
+    assert len(set(children)) == 1
+    assert remote_rows
+
+
+@pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    "tree", [dict.fromkeys(("a", "b", "c"), TREE["big"])], indirect=True
+)
+def test_small_prefixes_share_progress_without_starting_children(client, tree, mocker):
+    mocker.patch("datachain.client.ranges.POOL_ROWS", 64)
+    start = mocker.patch.object(Pool, "start")
+    bar = mocker.patch("datachain.client.ranges.tqdm")
+
+    uris = [f"{client.uri}/{prefix}/" for prefix in tree]
+    rows = dc.list_storage(uris, client_config=client.fs_kwargs, versions=False)
+
+    assert sorted(row.path for row in rows) == sorted(
+        f"{prefix}/{key}" for prefix, files in tree.items() for key in files
+    )
+    start.assert_not_called()
+    bar.assert_called_once()
+    bar.return_value.close.assert_called_once()

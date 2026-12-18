@@ -583,6 +583,57 @@ def test_each_listing_settles_its_versions_before_its_first_page():
     assert s3.list_objects_v2.call_count == s3.list_object_versions.call_count == 1
 
 
+@pytest.mark.parametrize("outcome", ["cancelled_error", "cancelled_ok", "failed"])
+def test_non_scan_bucket_versioning_failure_or_cancel_does_not_poison_scans(outcome):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def get_bucket_versioning(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if outcome == "failed":
+                raise _error("InternalError", "GetBucketVersioning")
+            started.set()
+            await release.wait()
+            if outcome == "cancelled_error":
+                raise _error("InternalError", "GetBucketVersioning")
+            return {}
+        return {"Status": "Enabled"}
+
+    s3 = MagicMock(
+        get_bucket_versioning=AsyncMock(side_effect=get_bucket_versioning),
+        list_object_versions=AsyncMock(return_value={}),
+        list_objects_v2=AsyncMock(return_value={}),
+    )
+    client = _listing_client(True, s3)
+
+    async def scenario():
+        if outcome == "failed":
+            with pytest.raises(ClientError, match="InternalError"):
+                await client._check_bucket_versioning()
+        else:
+            caller = asyncio.create_task(client._check_bucket_versioning())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            bg = client._bucket_versioning_task
+            assert bg is not None
+            release.set()
+            await asyncio.gather(bg, return_exceptions=True)
+
+        assert client._bucket_versioning_task is None
+        return [page async for page in client.scandir("", "default")]
+
+    sync(get_loop(), scenario)
+
+    assert calls == 2
+    assert s3.list_object_versions.call_count == 1
+    assert not s3.list_objects_v2.called
+
+
 @pytest.mark.parametrize("canonical", [False, True])
 def test_configured_boto3_aliases_reach_s3_credentials(monkeypatch, canonical):
     from fsspec.config import conf
@@ -782,8 +833,10 @@ def test_parent_verifies_history_before_starting_listing_workers(mocker):
     client.fs_kwargs[client._REQUIRE_VERSIONS] = True
     seen = []
 
-    def pool(parent, prefix, size):
-        seen.append((parent._versions_complete, parent._unversioned))
+    def pool(parent, prefix, size, *, unversioned=None):
+        seen.append(
+            (s3.get_bucket_versioning.call_count, unversioned, parent._unversioned)
+        )
 
     mocker.patch("datachain.client.listing_worker.LIST_PROCESSES", 1)
     mocker.patch("datachain.client.listing_worker.Pool", side_effect=pool)
@@ -791,7 +844,7 @@ def test_parent_verifies_history_before_starting_listing_workers(mocker):
         "datachain.client.fsspec.RangeListing", return_value=MagicMock(run=AsyncMock())
     )
     sync(get_loop(), client._fetch_prefix, "", MagicMock())
-    assert seen == [(True, False)]
+    assert seen == [(1, False, None)]
 
 
 WHEN = _parse_timestamp("2026-09-30T23:00:00.000Z")

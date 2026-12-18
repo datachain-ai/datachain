@@ -10,13 +10,15 @@ import re
 import shutil
 from abc import ABC, abstractmethod
 from collections.abc import (
-    AsyncIterator,
+    AsyncGenerator,
     Awaitable,
     Callable,
     Iterator,
     Sequence,
 )
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, NamedTuple
 from urllib.parse import urlparse
@@ -57,6 +59,19 @@ _CONTENT_RANGE = re.compile(r"bytes (\d+)-(-?\d+)/(\d+|\*)", re.IGNORECASE)
 _CHECKED_CACHES = {"none", "readahead", "adaptive"}
 
 ResultQueue = asyncio.Queue[Sequence[Any] | None]
+
+
+@dataclass
+class ScanState:
+    """Scan-local listing state, isolated across concurrent scans on one client."""
+
+    versions_complete: bool | None = None
+
+
+_SCAN_STATE: ContextVar[ScanState | None] = ContextVar("_SCAN_STATE", default=None)
+_SCAN_UNVERSIONED: ContextVar[bool | None] = ContextVar(
+    "_SCAN_UNVERSIONED", default=None
+)
 
 
 _BOOL_STRINGS = {
@@ -394,15 +409,19 @@ class Client(ABC):
         )
 
     async def scandir(
-        self, start_prefix: str, method: str = "default"
-    ) -> AsyncIterator[Sequence[Any]]:
+        self,
+        start_prefix: str,
+        method: str = "default",
+        *,
+        queue_size: int = 2 * LIST_WORKERS,
+    ) -> AsyncGenerator[Sequence[Any], None]:
         """Pages of entries: ``FileRow`` rows from a range listing, ``File``
         objects otherwise."""
         try:
             impl = getattr(self, f"_fetch_{method}")
         except AttributeError:
             raise ValueError(f"Unknown indexing method '{method}'") from None
-        result_queue: ResultQueue = asyncio.Queue(2 * LIST_WORKERS)
+        result_queue: ResultQueue = asyncio.Queue(queue_size)
 
         async def listing() -> None:
             try:
@@ -423,6 +442,10 @@ class Client(ABC):
         finally:
             main_task.cancel()
             await asyncio.gather(main_task, return_exceptions=True)
+
+    @functools.cached_property
+    def _dir_requests(self) -> asyncio.Semaphore:
+        return asyncio.Semaphore(FETCH_WORKERS)
 
     async def _fetch_nested(self, start_prefix: str, result_queue: ResultQueue) -> None:
         progress_bar = tqdm(desc=f"Listing {self.uri}", unit=" objects", leave=False)
@@ -469,7 +492,8 @@ class Client(ABC):
         self, prefix: str, pbar, result_queue: ResultQueue
     ) -> set[str]:
         path = f"{self.name}/{prefix}"
-        infos = await self.ls_dir(path)
+        async with self._dir_requests:
+            infos = await self.ls_dir(path)
         files = []
         subdirs = set()
         for info in infos:
@@ -988,6 +1012,14 @@ class RangeListedClient(Client):
     # holds or lists none; None until a listing settles it
     _unversioned: bool | None = None
     _versions_complete: bool = False
+    _active_scans: int = 0
+
+    @functools.cached_property
+    def _active_ranges(self) -> set[RangeListing]:
+        return set()
+
+    def _reset_scan_cache(self) -> None:
+        """Clear scan-scoped caches once no concurrent scans remain active."""
 
     def _open_remote(self, file: "File", block_size: int | None = None) -> BinaryIO:
         return self._open_checked(
@@ -1008,34 +1040,69 @@ class RangeListedClient(Client):
 
     _fetch_default = _fetch_ranges
 
-    async def _settle_versions(self, prefix: str) -> None:
-        """Sets ``_unversioned`` and ``_versions_complete`` for a listing under
+    async def _settle_versions(self, prefix: str) -> tuple[bool, bool]:
+        """Returns ``(unversioned, versions_complete)`` for a listing under
         ``prefix``, before its pages."""
         if not self._is_version_aware():
             if self.fs_kwargs.get(self._REQUIRE_VERSIONS):
                 raise ValueError("versions='all' requires version_aware=True")
-            self._unversioned = True
-            self._versions_complete = False
-            return
-        self._unversioned = False
-        self._versions_complete = True
+            return True, False
+        return False, True
+
+    async def _settle_scan(self, prefix: str) -> tuple[bool | None, bool]:
+        settled: tuple[bool, bool] | None = await self._settle_versions(prefix)
+        if settled is None:
+            unversioned, versions_complete = (
+                self._unversioned,
+                self._versions_complete,
+            )
+        else:
+            unversioned, versions_complete = settled
+        if (state := _SCAN_STATE.get()) is not None:
+            state.versions_complete = versions_complete
+        return unversioned, versions_complete
 
     async def _fetch_prefix(self, start_prefix: str, result_queue: ResultQueue) -> None:
         """Keys that start with ``start_prefix``, which needn't end a folder."""
         from .listing_worker import LIST_PROCESSES, Pool
 
         prefix = start_prefix.lstrip(DELIMITER)
-        await self._settle_versions(prefix)  # each listing: versioning can change
-        pool = Pool(self, prefix, LIST_PROCESSES) if LIST_PROCESSES else None
-        await RangeListing(self, prefix, result_queue, pool).run()
+        self._active_scans += 1
+        try:
+            unversioned, _ = await self._settle_scan(prefix)
+            pool = next(
+                (
+                    scan.pool
+                    for scan in self._active_ranges
+                    if scan.pool and scan.unversioned == unversioned
+                ),
+                None,
+            )
+            if pool is None and LIST_PROCESSES:
+                pool = Pool(self, prefix, LIST_PROCESSES, unversioned=unversioned)
+            await RangeListing(
+                self, prefix, result_queue, pool, unversioned=unversioned
+            ).run()
+        finally:
+            self._active_scans -= 1
+            if self._active_scans == 0:
+                self._reset_scan_cache()
 
     async def _fetch_level(self, start_prefix: str, result_queue: ResultQueue) -> None:
         """Keys under ``start_prefix`` with no delimiter past it, in parallel key
         ranges: nothing below the level is listed. No child processes: a level
         has few rows to parse."""
         prefix = start_prefix.lstrip(DELIMITER)
-        await self._settle_versions(prefix)
-        await RangeListing(self, prefix, result_queue, None, DELIMITER).run()
+        self._active_scans += 1
+        try:
+            unversioned, _ = await self._settle_scan(prefix)
+            await RangeListing(
+                self, prefix, result_queue, None, DELIMITER, unversioned=unversioned
+            ).run()
+        finally:
+            self._active_scans -= 1
+            if self._active_scans == 0:
+                self._reset_scan_cache()
 
     async def has_keys(self, prefix: str) -> bool:
         page = await self._list_page(prefix, "", None, page_size=1)

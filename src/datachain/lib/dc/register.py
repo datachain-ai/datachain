@@ -170,9 +170,8 @@ def _pin_files(
                 for e in (records[u][0], entry)
             ]
             if pins[0] != pins[1]:
-                raise DataChainParamsError(
-                    f"Conflicting pins of {u!r}: {pins[0]} and {pins[1]}"
-                )
+                a, b = sorted(pins)
+                raise DataChainParamsError(f"Conflicting pins of {u!r}: {a} and {b}")
             continue
         records[u] = (entry, decode_storage_file(entry, f))
 

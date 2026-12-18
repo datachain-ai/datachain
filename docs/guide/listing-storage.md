@@ -36,7 +36,7 @@ images = dc.list_storage(uri).to_objects(type="image")
 chain = dc.list_storage(uri).save()  # saved for read_storage(uri) to reuse
 ```
 
-Each use lists the storage again: iterating the same listing twice lists it twice. A listing reads only what its URI selects: with `recursive=False`, or a pattern with a fixed start such as `s3://bucket/logs/2024-*`, it reads that level or those keys, not the whole prefix (S3 and GCS). On S3, GCS and Azure, iterating holds a few pages at a time however large the storage is, while a local folder is read whole; `to_list()`, `to_arrow()`, `to_pandas()` and `to_objects()` hold every row.
+Each use lists the storage again: iterating the same listing twice lists it twice. With several URIs or prefixes, rows arrive in no fixed order. A listing reads only what its URI selects: with `recursive=False`, or a pattern with a fixed start such as `s3://bucket/logs/2024-*`, it reads that level or those keys, not the whole prefix (S3 and GCS). On S3, GCS and Azure, iterating holds a few pages per listed prefix however large the storage is, while a local folder is read whole; `to_list()`, `to_arrow()`, `to_pandas()` and `to_objects()` hold every row.
 
 ## Versioned Buckets
 
