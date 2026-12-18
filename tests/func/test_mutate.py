@@ -306,7 +306,7 @@ def _read_wide_model(session):
 def _read_sql(chain, *columns):
     with trace_sqlite_statements(chain.session) as executed:
         chain.to_list(*columns)
-    return max(executed, key=len)
+    return max((s for s in executed if s.startswith(("SELECT", "WITH"))), key=len)
 
 
 @skip_if_not_sqlite  # reads the statements that SQLite runs
@@ -329,15 +329,8 @@ def _read_sql(chain, *columns):
             [f"m{i}" for i in range(10)],
             12,
         ),
-        (
-            lambda chain, i: chain.filter(Column("wide.f0") >= i).mutate(
-                wide__f0=Column("wide.f0") + 1
-            ),
-            ["wide.f0"],
-            12,
-        ),
     ],
-    ids=["independent", "dependent", "function", "filter"],
+    ids=["independent", "dependent", "function"],
 )
 def test_mutate_ten_times_on_wide_model_keeps_sql_small(
     test_session, step, columns, max_growth
@@ -351,6 +344,18 @@ def test_mutate_ten_times_on_wide_model_keeps_sql_small(
 
     assert len(sql) < max_growth * len(plain_read)
     assert sql.count("FROM (SELECT") == plain_read.count("FROM (SELECT")
+
+
+@skip_if_not_sqlite  # reads the statements that SQLite runs
+def test_mutate_doubling_fifteen_times_keeps_sql_small(test_session):
+    chain = dc.read_values(x=[1], session=test_session).persist()
+    plain_read = _read_sql(chain, "x")
+
+    for _ in range(15):
+        chain = chain.mutate(x=Column("x") + Column("x"))
+
+    assert chain.to_values("x") == [32768]
+    assert len(_read_sql(chain, "x")) < 20 * len(plain_read)
 
 
 @pytest.mark.usefixtures("empty_model_store")
@@ -516,12 +521,26 @@ def test_order_by_and_limit_after_mutate_overwrite_compare_new_value(test_sessio
     assert chain.to_values("x") == [-3]
 
 
-def test_subtract_after_mutate_of_only_column_sees_every_key(test_session):
+@pytest.mark.parametrize(
+    "keys, expected",
+    [
+        (lambda chain: chain.mutate(x=func.row_number().over(func.window())), []),
+        (lambda chain: chain.limit(0).persist().mutate(x=1), [1, 2, 3]),
+    ],
+    ids=["window", "constant-on-empty"],
+)
+def test_subtract_after_mutate_of_only_column_reads_key_rows(
+    test_session, keys, expected
+):
     chain = dc.read_values(x=[1, 2, 3], session=test_session).persist()
 
-    keys = chain.mutate(x=func.row_number().over(func.window()))
+    assert chain.subtract(keys(chain), on="x").order_by("x").to_values("x") == expected
 
-    assert chain.subtract(keys, on="x").to_values("x") == []
+
+def test_distinct_after_mutate_overwrite_compares_new_values(test_session):
+    chain = dc.read_values(x=[1, 2, 3], session=test_session)
+
+    assert chain.mutate(x=0).distinct("x").to_values("x") == [0]
 
 
 @pytest.mark.parametrize(

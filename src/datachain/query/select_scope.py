@@ -45,9 +45,6 @@ class SelectScope:
     def close(self) -> None:
         self.closed = True
 
-    def add_filter(self, exprs: Iterable[Any]) -> None:
-        self.closed = self.closed or not self._row_by_row(exprs)
-
     def add_mutate(self, exprs: Iterable[Any], output: Iterable[Any]) -> None:
         self.closed = not self._row_by_row(exprs)
         self.columns = self.columns & set(output) - {expr.name for expr in exprs}

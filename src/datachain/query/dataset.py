@@ -2355,19 +2355,6 @@ class SQLMutate(SQLClause):
             return None
 
         cols = [*base_cols, *(replacement_traverse(a, {}, bind) for a in self.args)]
-        where = query.whereclause
-        replaced = set(columns.keys()) - {c.name for c in base_cols}
-        # ClickHouse would filter on a new column that has the name of a replaced one.
-        if (
-            where is not None
-            and replaced
-            and any(isinstance(e, C) and e.name in replaced for e in iterate(where))
-        ):
-            return (
-                sqlalchemy.select(*cols)
-                .select_from(*query.columns_clause_froms)
-                .where(replacement_traverse(where, {}, bind))
-            )
         return query.with_only_columns(*cols, maintain_column_froms=True)
 
 
@@ -2398,7 +2385,8 @@ class SQLFilter(SQLClause):
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        state.scope.add_filter(self.parse_cols(self.expressions))
+        # On ClickHouse a WHERE would read a later mutate()'s column of the same name.
+        state.scope.close()
 
 
 @frozen
@@ -2422,7 +2410,8 @@ class SQLOrderBy(SQLClause):
         return query.order_by(*_bind_shared_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        # Re-ordering after LIMIT/OFFSET would change which rows are kept.
+        # Re-ordering after LIMIT/OFFSET would change which rows are kept. After
+        # MUTATE it would read the values from before it.
         return state.scope.computed or state.limited or state.offset_applied
 
     def update_query_state(self, state: "QueryState") -> None:
@@ -2510,7 +2499,7 @@ class SQLDistinct(SQLClause):
     def requires_boundary(self, state: "QueryState") -> bool:
         # DISTINCT after GROUP BY / LIMIT / OFFSET should de-duplicate the
         # materialized rows, not the underlying ones. Re-distinct also needs
-        # a boundary.
+        # a boundary. After MUTATE it would read the values from before it.
         return state.has_derived_output
 
     def update_query_state(self, state: "QueryState") -> None:

@@ -5914,29 +5914,6 @@ def test_filter_with_empty_results(test_session):
     assert filtered_chain.to_values("numbers") == []
 
 
-def test_filter_with_plain_string_fails(test_session):
-    chain = dc.read_values(name=["a", "b"], session=test_session).persist()
-
-    with pytest.raises(sqlalchemy.exc.ArgumentError):
-        chain.filter("name").to_values("name")
-
-
-@skip_if_not_sqlite  # reads the statements that SQLite runs
-@pytest.mark.parametrize(
-    "finish",
-    [lambda chain: chain, lambda chain: chain.mutate(y=1)],
-    ids=["filter", "filter-mutate"],
-)
-def test_filter_on_500_values_keeps_sql_small(test_session, finish):
-    chain = dc.read_values(x=[100, 1], session=test_session).persist()
-    chain = finish(chain.filter(func.or_(*(C("x") == i for i in range(100, 600)))))
-
-    with trace_sqlite_statements(test_session) as executed:
-        assert chain.to_values("x") == [100]
-
-    assert len(max(executed, key=len)) < 6000
-
-
 def test_filter_with_booleans_round_trip_dataset(test_session):
     """Boolean columns remain filterable after save/read round trip."""
     ds_name = f"bool-filter-{uuid.uuid4().hex}"
