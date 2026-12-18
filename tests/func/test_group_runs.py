@@ -662,3 +662,85 @@ def test_group_runs_errors(test_session, args, kwargs, exc, match):
     )
     with pytest.raises(exc, match=match):
         chain.group_runs(*args, **kwargs)
+
+
+def test_group_runs_derived_and_sibling_columns(test_session):
+    chain = dc.read_values(
+        ep=["e1", "e1", "e1", "e1", "e1", "e2", "e2"],
+        t=[1, 2, 3, 4, 5, 1, 2],
+        active=[True, True, False, True, True, True, True],
+        failed=[True, False, True, True, True, False, False],
+        val=[10, 20, 99, 30, 50, 5, 15],
+        session=test_session,
+    )
+
+    runs = chain.group_runs(
+        "active",
+        time="t",
+        partition_by="ep",
+        index="run_idx",
+        label=func.case(
+            (C("fail_rate") >= 0.75, "critical"),
+            (C("fail_rate") > 0.0, "warn"),
+            else_="clean",
+        ),
+        fail_rate=C("n_fail") / C("count"),
+        density=C("count") / C("duration"),
+        n_fail=func.count(where=C("failed")),
+        span=C("end") - C("start"),
+        ep_len=func.string.length("ep") + C("run_idx"),
+    ).order_by("ep", "run_idx")
+
+    cols = [
+        "ep",
+        "run_idx",
+        "start",
+        "end",
+        "duration",
+        "count",
+        "label",
+        "fail_rate",
+        "density",
+        "n_fail",
+        "span",
+        "ep_len",
+    ]
+    assert list(runs.schema) == cols
+    expected = [
+        ("e1", 0, 1, 2, 1, 2, "warn", 0.5, 2.0, 1, 1, 2),
+        ("e1", 1, 4, 5, 1, 2, "critical", 1.0, 2.0, 2, 1, 3),
+        ("e2", 0, 1, 2, 1, 2, "clean", 0.0, 2.0, 0, 1, 2),
+    ]
+    assert runs.to_list(*cols) == expected
+    assert runs.persist().order_by("ep", "run_idx").to_list(*cols) == expected
+
+    # Derived-only (with time= and with order_by= only)
+    derived_only = chain.group_runs(
+        "active", time="t", partition_by="ep", rate=C("count") / C("duration")
+    ).order_by("ep", "start")
+    assert derived_only.to_list("ep", "count", "rate") == [
+        ("e1", 2, 2.0),
+        ("e1", 2, 2.0),
+        ("e2", 2, 2.0),
+    ]
+    order_only = chain.group_runs(
+        "active", order_by="t", partition_by="ep", doubled=C("count") * 2
+    ).order_by("ep", "count")
+    assert order_only.to_list("ep", "doubled") == [("e1", 4), ("e1", 4), ("e2", 4)]
+
+    w = func.window(partition_by="ep", order_by="t")
+    for kw, match in [
+        ({"time": "t", "a": C("b") + 1, "b": C("a") + 1}, r"Cyclic.*group_runs"),
+        ({"time": "t", "bad": C("val") + C("count")}, "non-aggregated input column"),
+        ({"order_by": "t", "bad": C("duration")}, "unknown column"),
+        (
+            {"time": "t", "s": func.sum("val"), "bad": func.count(where=C("s") > 0)},
+            "sibling",
+        ),
+        (
+            {"time": "t", "bad": C("count") + func.row_number().over(w)},
+            "window functions",
+        ),
+    ]:
+        with pytest.raises(DataChainParamsError, match=match):
+            chain.group_runs("active", partition_by="ep", **kw)
