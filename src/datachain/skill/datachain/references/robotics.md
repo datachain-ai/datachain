@@ -2,7 +2,7 @@
 
 ## LeRobot datasets
 
-`dc.read_lerobot(path, *, missing="raise", **kwargs)` reads one or more LeRobot v3 dataset roots as one row per episode from `meta/` only; videos and parquet frames open lazily.
+`dc.read_lerobot(path, *, missing="raise", **kwargs)` reads one or more LeRobot v3 dataset roots as one row per episode. Only `meta/info.json`, `meta/tasks.parquet`, and `meta/episodes/*.parquet` footers are read upfront; `meta/episodes/*.parquet` shards read lazily on execution so `.filter()` and `.select()` push down and skip untouched shards, and videos and parquet frames open lazily on access.
 
 - **Columns:** `uid` (`<uri>:<episode_index>` or `<uri>:row:<idx>`), `source` (`dc.LeRobotSource`: `uri`, `fps`, `robot_type`, `stats_file`, ...), `task`, `frames` (`dc.LeRobotFrames` with `.to_pandas(columns=...)` / `.to_arrow(columns=...)`), `videos.<cam>` (`dc.VideoFragment | None`, dots normalized to `_`), `issues` (`list[str]`), plus `meta/episodes/` columns (stats excluded: `dc.read_parquet(f"{root}/meta/episodes/")` has every episode and its stats).
 - **`missing=`:** `"raise"` (default — fails on missing data/video), `"keep"` (`None` + diagnostics in `issues`), `"skip"` (drops incomplete rows with a warning).

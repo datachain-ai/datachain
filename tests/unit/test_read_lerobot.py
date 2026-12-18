@@ -77,7 +77,9 @@ def test_read_lerobot_defaults_to_missing_raise(tmp_dir, test_session):
     (camp / "data" / "chunk-000" / "file-000.parquet").unlink()
 
     with pytest.raises(FileNotFoundError, match="missing_data"):
-        dc.read_lerobot(camp, session=test_session)
+        dc.read_lerobot(camp, session=test_session).to_list()
+    with pytest.raises(FileNotFoundError, match="missing_data"):
+        dc.read_lerobot(camp, session=test_session).count()
 
     kept = dc.read_lerobot(camp, session=test_session, missing="keep")
     assert kept.count() == 1

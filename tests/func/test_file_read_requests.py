@@ -14,7 +14,7 @@ from fsspec.callbacks import Callback
 from PIL import Image
 from s3fs import S3FileSystem
 
-from datachain.lib.dc import lerobot
+from datachain.lib import lerobot
 from datachain.lib.file import File
 from datachain.lib.tar import process_tar
 
@@ -387,7 +387,7 @@ def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
 ):
     file = listed("cat", pinned=pinned)
 
-    with lerobot._open(file) as stream:
+    with lerobot.open_uncached(file) as stream:
         assert stream.read() == b"meow"
 
     sent = [request[:2] for request in requests]
@@ -403,7 +403,7 @@ def test_lerobot_metadata_open_checks_the_file_in_the_requests_of_open_object(
     else:
         client.fs.pipe_file(file.get_fs_path(), b"MEOW")
     with pytest.raises(FileNotFoundError, match="changed in storage"):
-        lerobot._open(file).read()
+        lerobot.open_uncached(file).read()
 
 
 @s3_only

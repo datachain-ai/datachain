@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import importlib.util
+import json
 import uuid
 from contextlib import nullcontext
 
@@ -41,6 +42,51 @@ _TBL = pa.table(
 
 def _write_source(kind: str, tmp_dir, session, *, settings=None):
     kw = {"session": session, **({"settings": settings} if settings else {})}
+    if kind == "lerobot":
+        d = tmp_dir / "src_lerobot"
+        if not d.exists():
+            ep = d / "meta/episodes/chunk-000"
+            ep.mkdir(parents=True)
+            dpath = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+            vpath = (
+                "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+            )
+            info = {
+                "codebase_version": "v3.0",
+                "fps": 10,
+                "data_path": dpath,
+                "video_path": vpath,
+                "features": {"cam": {"dtype": "video"}},
+            }
+            (d / "meta/info.json").write_text(json.dumps(info))
+            dp = d / dpath.format(chunk_index=0, file_index=0)
+            dp.parent.mkdir(parents=True)
+            n = len(_TBL)
+            pq.write_table(
+                pa.table({"index": list(range(n)), "episode_index": list(range(n))}),
+                dp,
+            )
+            vp = d / vpath.format(video_key="cam", chunk_index=0, file_index=0)
+            vp.parent.mkdir(parents=True)
+            vp.write_bytes(b"x")
+            tbl = _TBL
+            for col_name, vals in (
+                ("episode_index", list(range(n))),
+                ("length", [1] * n),
+                ("data/chunk_index", [0] * n),
+                ("data/file_index", [0] * n),
+                ("dataset_from_index", list(range(n))),
+                ("dataset_to_index", list(range(1, n + 1))),
+                ("videos/cam/chunk_index", [0] * n),
+                ("videos/cam/file_index", [0] * n),
+                ("videos/cam/from_timestamp", [0.0] * n),
+                ("videos/cam/to_timestamp", [1.0] * n),
+            ):
+                tbl = tbl.append_column(col_name, pa.array(vals))
+            pq.write_table(tbl.slice(0, 0), ep / "file-000.parquet")
+            pq.write_table(tbl.slice(0, 3), ep / "file-001.parquet", row_group_size=2)
+            pq.write_table(tbl.slice(3, 3), ep / "file-002.parquet", row_group_size=2)
+        return dc.read_lerobot(d.as_uri(), **kw)
     if kind in ("parquet_multi", "external_parquet", "csv"):
         sub = "csv" if kind == "csv" else "parquet_multi"
         d = tmp_dir / f"src_{sub}"
@@ -82,6 +128,7 @@ def _write_source(kind: str, tmp_dir, session, *, settings=None):
     params=[
         "parquet_multi",
         "external_parquet",
+        "lerobot",
         "lance_file",
         "lance_table",
         "csv",
@@ -346,7 +393,7 @@ def test_partial_recovery_different_filter(tmp_dir, test_session, monkeypatch):
 
 
 @skip_if_not_sqlite
-@pytest.mark.parametrize("kind", ["parquet_multi", "lance_table", "csv"])
+@pytest.mark.parametrize("kind", ["parquet_multi", "lerobot", "lance_table", "csv"])
 def test_pushdown_conformance_parallel_workers(kind, tmp_dir, catalog_tmpfile):
     run = lambda c: _rows(c.filter(C("mixval") == 20), "id", "mixval")  # noqa: E731
     res = [(2, 20), (5, 20)]
