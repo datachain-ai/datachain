@@ -46,7 +46,6 @@ from datachain.error import (
     ProjectNotFoundError,
 )
 from datachain.func import literal
-from datachain.func.array import cosine_distance, euclidean_distance
 from datachain.func.base import Function
 from datachain.func.func import Func
 from datachain.func.window import contains_window, validate_window_placement
@@ -112,6 +111,7 @@ from datachain.utils import (
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
 from .merge import MergeColType, MergeValidateType, _prepare_merge_keys
+from .similarity import SIMILARITY_SCORE_COL_NAME  # noqa: F401
 from .utils import (
     DatasetPrepareError,
     OutputType,
@@ -128,10 +128,6 @@ _T = TypeVar("_T")
 UDFObjT = TypeVar("UDFObjT", bound=UDFBase)
 
 DEFAULT_PARQUET_CHUNK_SIZE = 100_000
-
-# Frozen name for the temp similarity-score column (must be deterministic
-# across runs so chain hashes stay stable for checkpoint reuse).
-SIMILARITY_SCORE_COL_NAME = "sim_a4f74e9a"
 
 
 if TYPE_CHECKING:
@@ -3968,20 +3964,38 @@ class DataChain:
         k: int | None = 10,
         metric: str = "cosine",
         score_column: str | None = None,
+        tie_break: str | Sequence[str] | None = None,
     ) -> "Self":
         """Return rows whose ``column`` embedding is closest to ``query``.
 
-        Shortcut for ``.mutate(...).order_by(...).limit(k)``.
+        Filters out rows with ``NULL``, empty, wrong-dimension, non-finite, or
+        (for ``metric="cosine"``) zero-norm embeddings before ranking by
+        ascending distance.
 
         Parameters:
             column: name of the embedding column on each row.
-            query: reference embedding (the vector to compare against).
-            k: how many closest rows to return. ``None`` skips the limit and
-                annotates/sorts every row.
+            query: reference embedding (the vector to compare against). Must be
+                a non-empty 1D sequence of finite real numbers, and have
+                non-zero norm when ``metric="cosine"``.
+            k: how many closest rows to return (must be ``>= 0``). ``None``
+                skips the limit and annotates/sorts every valid row.
             metric: ``"cosine"``, ``"euclidean"`` or ``"l2"``
                 (``"l2"`` is an alias for ``"euclidean"``).
-            score_column: name to store the distance under. If ``None``
-                (default) the score is not included in the result.
+            score_column: top-level name to store the distance under. If
+                ``None`` (default) the score is not included in the result.
+            tie_break: optional column name or sequence of column names used as
+                secondary sort keys when rows have equal distance. Defaults to
+                ``"sys.id"`` when available so ordering on a chain is
+                deterministic; pass an empty sequence (``tie_break=[]``) to
+                disable the default tie-breaker.
+
+        Raises:
+            ValueError: if ``metric`` is unsupported, ``k`` is negative or not
+                an integer, ``query`` is empty/non-finite/zero-norm (for
+                cosine), ``score_column`` is empty/nested, or ``tie_break``
+                contains an empty column name.
+            TypeError: if ``column``, ``query``, ``score_column``, or
+                ``tie_break`` has an invalid type.
 
         Example:
             ```py
@@ -3989,30 +4003,21 @@ class DataChain:
             top5 = chain.similarity_search("emb", query, k=5)
 
             with_score = chain.similarity_search(
-                "emb", query, k=5, score_column="dist"
+                "emb", query, k=5, score_column="dist", tie_break="name"
             )
             ```
         """
-        metric_funcs = {
-            "cosine": cosine_distance,
-            "euclidean": euclidean_distance,
-            "l2": euclidean_distance,
-        }
-        if metric not in metric_funcs:
-            raise ValueError(
-                f"Unsupported metric '{metric}'. Choose one of: {sorted(metric_funcs)}"
-            )
+        from .similarity import similarity_search
 
-        col_name: str = score_column or SIMILARITY_SCORE_COL_NAME
-
-        chain = self.mutate(
-            **{col_name: metric_funcs[metric](column, list(query))}
-        ).order_by(col_name)
-        if k is not None:
-            chain = chain.limit(k)
-        if score_column is None:
-            chain = chain.select_except(col_name)
-        return chain
+        return similarity_search(
+            self,
+            column,
+            query,
+            k=k,
+            metric=metric,
+            score_column=score_column,
+            tie_break=tie_break,
+        )
 
     def offset(self, offset: int) -> "Self":
         """Return the results starting with the offset row.
