@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 
+from datachain import func
 from datachain.evals.sql import (
     arm_sort_key,
     metric_sql_spec,
@@ -13,7 +14,6 @@ from datachain.evals.sql import (
     records_like,
     resolve_scalar_col,
     snapshot_cols,
-    sum_bool,
     validate_errors_and_threshold,
 )
 
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.elements import ColumnElement
 
     from datachain.evals.sql import ErrorPolicy
+    from datachain.func.func import Func
     from datachain.lib.dc import DataChain
 
 
@@ -150,7 +151,9 @@ def validate(
     )
 
     work = snapshot_cols(
-        chain, [pred, gold, *(c for c in (by,) if c is not None)], persist=False
+        chain,
+        [pred, gold, *(c for c in (by,) if c is not None)],
+        persist=chain.delta,
     )
     # Inner projection isolates internal names from output aliases (ClickHouse-safe)
     # and avoids repeating metric CASE expressions across all confusion counts.
@@ -178,66 +181,53 @@ def validate(
 
     pos, neg = (1.0, 0.0) if positive else (0.0, 1.0)
 
-    agg_specs: list[tuple[str, ColumnElement[Any], Any]] = []
-    group_by: list[ColumnElement[Any]] = []
-    if by_col is not None:
-        by_e: ColumnElement[Any] = sa.column("_ev_by")
-        agg_specs.append(("group", by_e, by_col.py_type))
-        group_by.append(by_e)
-    agg_specs.extend(
-        [
-            ("tp", sum_bool(sa.and_(has_g, has_p, gv == pos, pv == pos)), int),
-            ("fp", sum_bool(sa.and_(has_g, has_p, gv == neg, pv == pos)), int),
-            ("tn", sum_bool(sa.and_(has_g, has_p, gv == neg, pv == neg)), int),
-            ("fn", sum_bool(sa.and_(has_g, has_p, gv == pos, pv == neg)), int),
-            ("n_abstain", sum_bool(sa.and_(has_g, is_abs)), int),
-            ("n_error", sum_bool(sa.and_(has_g, is_err)), int),
-            ("n_missing_pred", sum_bool(sa.and_(has_g, is_missing_p)), int),
-            ("n_missing_gold", sum_bool(sa.not_(has_g)), int),
-            (
-                "n_bad_g",
-                sum_bool(bad_g) if g_spec.is_continuous else sa.literal(0),
-                int,
-            ),
-            (
-                "n_bad_p",
-                sum_bool(bad_p)
-                if (p_spec.is_continuous and threshold is None)
-                else sa.literal(0),
-                int,
-            ),
-        ]
+    agg_kwargs: dict[str, Func] = {
+        "tp": func.count(where=sa.and_(has_g, has_p, gv == pos, pv == pos)),
+        "fp": func.count(where=sa.and_(has_g, has_p, gv == neg, pv == pos)),
+        "tn": func.count(where=sa.and_(has_g, has_p, gv == neg, pv == neg)),
+        "fn": func.count(where=sa.and_(has_g, has_p, gv == pos, pv == neg)),
+        "n_abstain": func.count(where=sa.and_(has_g, is_abs)),
+        "n_error": func.count(where=sa.and_(has_g, is_err)),
+        "n_missing_pred": func.count(where=sa.and_(has_g, is_missing_p)),
+        "n_missing_gold": func.count(where=sa.not_(has_g)),
+    }
+    check_bad_g = g_spec.is_continuous
+    check_bad_p = p_spec.is_continuous and threshold is None
+    if check_bad_g:
+        agg_kwargs["n_bad_g"] = func.count(where=bad_g)
+    if check_bad_p:
+        agg_kwargs["n_bad_p"] = func.count(where=bad_p)
+
+    counts = inner.group_by(
+        partition_by="_ev_by" if by_col is not None else None,
+        **agg_kwargs,
     )
-    counts = project_typed(inner, agg_specs, group_by=group_by)
-    col_names = [name for name, _, _ in agg_specs]
+    col_names = [*(("_ev_by",) if by_col is not None else ()), *agg_kwargs]
 
     records: list[dict[str, Any]] = []
-    for row in counts.to_iter(*col_names):
-        offset = 1 if by_col is not None else 0
-        counts_vals: tuple[Any, ...] = row[offset:]
-        tp, fp, tn, fn, n_abs, n_err, n_mp, n_mg, n_bg, n_bp = (
-            int(v or 0) for v in counts_vals
-        )
-        if n_bg > 0:
+    offset = 1 if by_col is not None else 0
+    count_rows: list[tuple[Any, ...]] = counts.to_list(*col_names)
+    for row in count_rows:
+        c = {k: int(v or 0) for k, v in zip(agg_kwargs, row[offset:], strict=True)}
+        if c.pop("n_bad_g", 0) > 0:
             raise ValueError(f"gold column {gold!r} must contain binary (0/1) values")
-        if n_bp > 0:
+        if c.pop("n_bad_p", 0) > 0:
             raise ValueError(
                 f"threshold= is required for continuous pred column {pred!r}"
             )
-        rec: dict[str, Any] = {}
-        if by_col is not None:
-            rec["group"] = row[0]
+        rec: dict[str, Any] = {"group": row[0]} if by_col is not None else {}
         rec.update(
-            n=tp + fp + tn + fn,
-            tp=tp,
-            fp=fp,
-            tn=tn,
-            fn=fn,
-            n_abstain=n_abs,
-            n_error=n_err,
-            n_missing_pred=n_mp,
-            n_missing_gold=n_mg,
-            **_compute_metrics(tp, fp, tn, fn, n_abs, n_err, errors=errors),
+            n=c["tp"] + c["fp"] + c["tn"] + c["fn"],
+            **c,
+            **_compute_metrics(
+                c["tp"],
+                c["fp"],
+                c["tn"],
+                c["fn"],
+                c["n_abstain"],
+                c["n_error"],
+                errors=errors,
+            ),
         )
         records.append(rec)
 

@@ -630,11 +630,16 @@ def test_diff_check_partial_error_optional_model_and_errors(test_session, monkey
     dup = dc.read_values(
         arm=["a", "a", "b"],
         task=["t1", "t1", "t1"],
+        sub=[1, 1, 1],
         s=[1.0, 0.0, 1.0],
         session=test_session,
     )
-    with pytest.raises(ValueError, match="duplicate key"):
+    with pytest.raises(ValueError, match="duplicate key 't1' in arm 'a'"):
         evals.diff(dup, by="arm", baseline="a", candidate="b", metric="s", on="task")
+    with pytest.raises(ValueError, match=r"duplicate key \('t1', 1\) in arm 'a'"):
+        evals.diff(
+            dup, by="arm", baseline="a", candidate="b", metric="s", on=["task", "sub"]
+        )
     with pytest.raises(ValueError, match="different arms"):
         evals.diff(dup, by="arm", baseline="a", candidate="a", metric="s", on="task")
     with pytest.raises(ValueError, match="baseline must be finite"):
@@ -1532,3 +1537,116 @@ def test_validate_errors_policy_exclude_and_as_failure(test_session):
 
     with pytest.raises(ValueError, match="errors must be"):
         evals.validate(chain, pred="pred", gold="gold", errors="bad")  # type: ignore[arg-type]
+
+
+def test_validate_delta_dataset(test_session):
+    dc.read_values(
+        task=["t1", "t2", "t3", "t4"],
+        split=["val", "val", "test", "test"],
+        pred=[Score(value=1.0), Score(value=0.0), Score(value=1.0), Score(value=0.0)],
+        gold=[True, False, False, True],
+        session=test_session,
+    ).save("eval_validate_delta")
+    ds = dc.read_dataset(
+        "eval_validate_delta", delta=True, delta_on="task", session=test_session
+    )
+    assert ds.delta
+    overall = evals.validate(ds, pred="pred", gold="gold")
+    assert not overall.delta
+    assert overall.to_list("n", "tp", "fp", "tn", "fn") == [(4, 1, 1, 1, 1)]
+
+    grouped = evals.validate(ds, pred="pred", gold="gold", by="split")
+    assert not grouped.delta
+    assert grouped.to_list("group", "n", "tp", "fp", "tn", "fn") == [
+        ("test", 2, 0, 1, 0, 1),
+        ("val", 2, 1, 0, 1, 0),
+    ]
+
+
+def test_diff_schema_and_internal_alias_collisions(test_session):
+    expected_schema = {
+        "task": str,
+        "pairing": str,
+        "change": str | None,
+        "baseline_value": float | None,
+        "candidate_value": float | None,
+        "delta": float | None,
+        "baseline_status": str | None,
+        "candidate_status": str | None,
+        "baseline_reason": str | None,
+        "candidate_reason": str | None,
+    }
+    base = dc.read_values(
+        arm=["v1", "v1", "v2", "v2"],
+        task=["t1", "t2", "t1", "t3"],
+        grade=[
+            Score(value=1.0),
+            Score(value=0.0),
+            Score(value=0.0),
+            Score(status="error", reason="boom"),
+        ],
+        session=test_session,
+    )
+    res = evals.diff(
+        base, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
+    )
+    assert res.signals_schema.values == expected_schema
+
+    all_invalid = dc.read_values(
+        arm=["a", "b"], task=[None, ""], score=[1.0, 0.0], session=test_session
+    )
+    empty_keys = evals.diff(
+        all_invalid, by="arm", baseline="a", candidate="b", metric="score", on="task"
+    )
+    assert empty_keys.to_records() == []
+    assert empty_keys.signals_schema.values == expected_schema
+
+    # Keys matching internal temp aliases, dotted on/by overlap, and group_by kwargs.
+    tricky = dc.read_values(
+        meta_task=["a", "b"],
+        meta=[Meta(task="t1"), Meta(task="t1")],
+        _ev_b_in=["k1", "k1"],
+        _ev_val=["x1", "x1"],
+        having=["h1", "h1"],
+        partition_by=["p1", "p1"],
+        self=["s1", "s1"],
+        score=[0.2, 0.8],
+        session=test_session,
+    )
+    on_cols = ["meta.task", "_ev_b_in", "_ev_val", "having", "partition_by", "self"]
+    assert evals.diff(
+        tricky, by="meta_task", baseline="a", candidate="b", metric="score", on=on_cols
+    ).to_list(
+        "meta_task", "_ev_b_in", "_ev_val", "having", "partition_by", "self", "delta"
+    ) == [("t1", "k1", "x1", "h1", "p1", "s1", pytest.approx(0.6))]
+
+
+@pytest.mark.parametrize(
+    "arms,tasks,scores,baseline,candidate,match",
+    [
+        (
+            ["a", "a", "b", "b"],
+            ["t1"] * 4,
+            [1.0, 0.5, 0.0, 0.5],
+            "a",
+            "b",
+            "in arm 'a'",
+        ),
+        (["a", "b", "b"], ["t1"] * 3, [1.0, 0.0, 0.5], "a", "b", "in arm 'b'"),
+        ([1, 2], ["t1", "t1"], [1.0, 0.0], "1", 2, "not found"),
+        ([True, False], ["t1", "t1"], [1.0, 0.0], 1, False, "not found"),
+    ],
+)
+def test_diff_duplicate_key_and_arm_type_errors(
+    test_session, arms, tasks, scores, baseline, candidate, match
+):
+    chain = dc.read_values(arm=arms, task=tasks, score=scores, session=test_session)
+    with pytest.raises(ValueError, match=match):
+        evals.diff(
+            chain,
+            by="arm",
+            baseline=baseline,
+            candidate=candidate,
+            metric="score",
+            on="task",
+        )

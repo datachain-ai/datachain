@@ -48,10 +48,6 @@ def is_finite_sql(col: ColumnElement[Any]) -> ColumnElement[Any]:
     return sa.and_(col.is_not(None), (col - col) == 0)
 
 
-def sum_bool(cond: ColumnElement[Any]) -> ColumnElement[Any]:
-    return sa.func.coalesce(sa.func.sum(sa.case((cond, 1), else_=0)), 0)
-
-
 def datetime_sql_literal(dt: datetime) -> ColumnElement[Any]:
     """UTC literal preserving microseconds across SQLite, ClickHouse, and DuckDB."""
     utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
@@ -104,10 +100,8 @@ def _col_map(schema: SignalSchema) -> dict[str, Any]:
 def project_typed(
     chain: DataChain,
     specs: Sequence[tuple[str, ColumnElement[Any], Any]],
-    *,
-    group_by: Sequence[ColumnElement[Any]] = (),
 ) -> DataChain:
-    """Project (and optionally GROUP BY) typed expressions via DatasetQuery."""
+    """Project typed expressions via DatasetQuery."""
     out_schema = SignalSchema({name: py_t for name, _, py_t in specs})
     cols = _col_map(out_schema)
     labeled = [
@@ -116,11 +110,7 @@ def project_typed(
         else expr.label(name)
         for name, expr, _ in specs
     ]
-    q = (
-        chain._query.group_by(labeled, list(group_by)).select()
-        if group_by
-        else chain._query.select(*labeled).select()
-    )
+    q = chain._query.select(*labeled).select()
     return chain._evolve(query=q, signal_schema=out_schema, _sys=False)
 
 

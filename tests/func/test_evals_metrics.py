@@ -227,3 +227,44 @@ def test_evals_pass_k_bool_sum_column_and_expr(test_session):
     assert opt_rows["t1"]["p1"] == pytest.approx(0.5)
     assert opt_rows["t1"]["ph2"] == 0.0
     assert opt_rows["t2"]["p1"] == 1.0 and opt_rows["t2"]["ph2"] == 1.0
+
+
+def test_evals_pass_k_with_where_and_sibling_refs(test_session):
+    trials = dc.read_values(
+        task=["t_all_fail"] * 6 + ["t_frac"] * 6 + ["t_all_pass"] * 6 + ["t_under"],
+        score=[0.0, None, 0.2, 0.0, None, 0.5]
+        + [1.0, 1.0, 0.0, None, 0.4, 0.0]
+        + [1.0] * 6
+        + [1.0],
+        output={"task": str, "score": float | None},
+        session=test_session,
+    )
+    c_expr = func.count(where=dc.C("score") >= 1.0)
+    rows = {
+        r["task"]: r
+        for r in trials.group_by(
+            n=func.count(),
+            c=c_expr,
+            p3=evals.pass_at_k("n", "c", 3),
+            ph2=evals.pass_hat_k("n", "c", 2),
+            p3_inline=evals.pass_at_k(func.count(), c_expr, 3),
+            ph2_inline=evals.pass_hat_k(func.count(), c_expr, 2),
+            gap=dc.C("p3") - dc.C("ph2"),
+            partition_by="task",
+        ).to_records()
+    }
+
+    expected = {
+        "t_all_fail": (6, 0, 0.0, 0.0, 0.0),
+        "t_frac": (6, 2, 0.8, 1.0 / 15.0, 0.8 - 1.0 / 15.0),
+        "t_all_pass": (6, 6, 1.0, 1.0, 0.0),
+        "t_under": (1, 1, None, None, None),
+    }
+    for task, (n, c, p3, ph2, gap) in expected.items():
+        r = rows[task]
+        assert (r["n"], r["c"]) == (n, c)
+        assert r["p3"] == (None if p3 is None else pytest.approx(p3))
+        assert r["p3_inline"] == (None if p3 is None else pytest.approx(p3))
+        assert r["ph2"] == (None if ph2 is None else pytest.approx(ph2))
+        assert r["ph2_inline"] == (None if ph2 is None else pytest.approx(ph2))
+        assert r["gap"] == (None if gap is None else pytest.approx(gap))

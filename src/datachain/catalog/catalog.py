@@ -1680,25 +1680,49 @@ class Catalog:
             raise ValueError("Sources needs to be non empty list")
 
         from datachain import read_dataset, read_storage
+        from datachain.client.local import FileClient
         from datachain.lib.storage_config import session_for
 
         client_config = self.client_config if client_config is None else client_config
         session = session_for(self.session, client_config, in_memory=False)
         project = project or self.metastore.default_project
 
-        chains = []
+        def _storage_root(source: str) -> str | None:
+            try:
+                cls = Client.get_implementation(source)
+                if issubclass(cls, FileClient):
+                    return "file://"
+                storage_name, _ = cls.split_url(source)
+                return cls.storage_uri(storage_name)
+            except (NotImplementedError, ValueError):
+                return None
+
+        source_batches: list[str | list[str]] = []
+        storage_groups: dict[str, list[str]] = {}
         for source in sources:
             if source.startswith(DATASET_PREFIX):
-                dc = read_dataset(source[len(DATASET_PREFIX) :], session=session)
+                source_batches.append(source)
             else:
-                dc = read_storage(
-                    source,
-                    session=session,
-                    recursive=recursive,
-                    client_config=client_config,
-                )
+                root = _storage_root(source)
+                if root is not None and root in storage_groups:
+                    storage_groups[root].append(source)
+                else:
+                    group = [source]
+                    if root is not None:
+                        storage_groups[root] = group
+                    source_batches.append(group)
 
-            chains.append(dc)
+        chains = [
+            read_dataset(batch[len(DATASET_PREFIX) :], session=session)
+            if isinstance(batch, str)
+            else read_storage(
+                batch,
+                session=session,
+                recursive=recursive,
+                client_config=client_config,
+            )
+            for batch in source_batches
+        ]
 
         # create union of all dataset queries created from sources
         return (

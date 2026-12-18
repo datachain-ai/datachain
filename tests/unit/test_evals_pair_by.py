@@ -761,21 +761,24 @@ def test_pair_by_validation_errors(test_session):
 
 @pytest.mark.parametrize("param", ["score", "tie_break"])
 def test_pair_by_rejects_aggregates_and_windows(test_session, param):
-    class _AggFunc(Func):
-        pass
+    class _CustomAggFunc(Func):
+        is_agg = True
 
     ch = _read(test_session, g=["g1", "g1"], r=[1.0, 0.0], ir=[1, 2], u=["u1", "u2"])
     w = func.window(partition_by="g", order_by="u")
-    agg_with_flag = Func("custom_agg", inner=lambda c: c, cols=["r"])
-    agg_with_flag.is_aggregate = True  # type: ignore[attr-defined]
+    agg_with_flag = Func("custom_agg", inner=lambda c: c, cols=["r"], is_agg=True)
     agg_win_flag = Func("custom_win_agg", inner=lambda c: c, cols=["r"])
-    agg_win_flag.supports_window = True  # type: ignore[attr-defined]
+    agg_win_flag.supports_window = True
     win_callable = Func("custom_win", inner=lambda c: c, cols=["r"])
     win_callable.has_window = lambda: True  # type: ignore[attr-defined]
     bad = [
         func.sum("r"),
         func.count(),
         func.count("r"),
+        func.count(where=C("r") > 0),
+        func.count_distinct("r"),
+        func.stddev("r"),
+        func.arg_max("r", "u"),
         func.avg("r"),
         func.min("r"),
         func.max("r"),
@@ -796,7 +799,7 @@ def test_pair_by_rejects_aggregates_and_windows(test_session, param):
         sa.func.sum(C("r")),
         sa.func.row_number(),
         sa.func.row_number().over(partition_by=C("g"), order_by=C("u")),
-        _AggFunc("arg_max", inner=lambda c: c, cols=["r"]),
+        _CustomAggFunc("custom_sub_agg", inner=lambda c: c, cols=["r"]),
         agg_with_flag,
         agg_win_flag,
         win_callable,
