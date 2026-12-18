@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 
+from datachain import C, func
 from datachain.evals.resampling import (
     adjust_pvalues,
     bootstrap_ci,
@@ -19,8 +20,6 @@ from datachain.evals.resampling import (
     unpaired_perm_pvalue,
 )
 from datachain.evals.sql import (
-    _NULL_F64,
-    _NULL_STR,
     arm_sort_key,
     datetime_sql_literal,
     metric_sql_spec,
@@ -43,6 +42,7 @@ if TYPE_CHECKING:
 
     from datachain.evals.resampling import CorrectionMethod
     from datachain.evals.sql import ErrorPolicy, ScalarCol
+    from datachain.func.func import Func
     from datachain.lib.dc import DataChain
 
 _COMPARE_FIELDS: dict[str, Any] = {
@@ -238,6 +238,16 @@ def _validate_int_arg(val: Any, *, name: str) -> int:
     return iv
 
 
+def _unique_name(base: str, used: set[str]) -> str:
+    name = base
+    i = 0
+    while name.casefold() in used:
+        i += 1
+        name = f"{base}_{i}"
+    used.add(name.casefold())
+    return name
+
+
 def compare(
     chain: DataChain,
     *,
@@ -326,7 +336,7 @@ def compare(
     m_spec = metric_sql_spec(chain, metric, errors=errors, threshold=threshold)
 
     out_schema: dict[str, Any] = {"group": by_col.py_type, **_COMPARE_FIELDS}
-    work = snapshot_cols(chain, [by, metric, *(c.name for c in on_cols)], persist=False)
+    work = snapshot_cols(chain, [by, metric, *(c.name for c in on_cols)])
     key_aliases = [f"_ev_k_{i}" for i in range(len(on_cols))]
     proj = project_typed(
         work,
@@ -439,28 +449,6 @@ def _arm_filter(col: ScalarCol, value: Any) -> ColumnElement[Any]:
     return col.expr == sa.literal(float(value) if col.prim is float else value)
 
 
-def _check_unique_keys(
-    arm_chain: DataChain, key_aliases: Sequence[str], arm_label: Any
-) -> None:
-    s = arm_chain.signals_schema
-    k_cols: list[ColumnElement[Any]] = [sa.column(k) for k in key_aliases]
-    dup = project_typed(
-        arm_chain,
-        [
-            *[(k, sa.column(k), s.get_column_type(k)) for k in key_aliases],
-            ("_ev_cnt", sa.func.count(), int),
-        ],
-        group_by=k_cols,
-    ).filter(sa.column("_ev_cnt") > 1)
-    first = next(dup.limit(1).to_iter(*key_aliases), None)
-    if first is not None:
-        key_repr = first[0] if len(first) == 1 else first
-        raise ValueError(
-            f"duplicate key {key_repr!r} in arm {arm_label!r}; "
-            "deduplicate or aggregate upstream (e.g. with .group_by())"
-        )
-
-
 def diff(
     chain: DataChain,
     *,
@@ -565,58 +553,88 @@ def diff(
                 f"{label} {val!r} not found in {by!r}; available: {avail_s}"
             )
 
-    key_aliases = [f"_ev_k_{i}" for i in range(len(on_cols))]
-    valid = work.filter(valid_key_cond(on_cols))
-    arm_specs: list[tuple[str, ColumnElement[Any], Any]] = [
-        *[(ka, c.expr, c.prim) for ka, c in zip(key_aliases, on_cols, strict=True)],
-        ("_ev_in", sa.literal(1), int | None),
-        ("_ev_val", m_spec.val_expr, float | None),
-        ("_ev_st", m_spec.status_expr, str | None),
-        ("_ev_rsn", m_spec.reason_expr, str | None),
-    ]
-    left = project_typed(valid.filter(_arm_filter(by_col, baseline)), arm_specs)
-    right = project_typed(valid.filter(_arm_filter(by_col, candidate)), arm_specs)
-    _check_unique_keys(left, key_aliases, baseline)
-    _check_unique_keys(right, key_aliases, candidate)
+    is_b_expr = _arm_filter(by_col, baseline)
+    is_c_expr = _arm_filter(by_col, candidate)
+    both = work.filter(sa.and_(valid_key_cond(on_cols), sa.or_(is_b_expr, is_c_expr)))
 
-    joined = left.merge(right, on=key_aliases, full=True, rname="right_")
-    b_in = sa.column("_ev_in").is_not(None)
-    c_in = sa.column("right__ev_in").is_not(None)
-    b_val: ColumnElement[Any] = sa.column("_ev_val")
-    c_val: ColumnElement[Any] = sa.column("right__ev_val")
-    both_scored = sa.and_(b_in, c_in, b_val.is_not(None), c_val.is_not(None))
-
-    pairing_e = sa.case(
-        (sa.and_(b_in, sa.not_(c_in)), "baseline_only"),
-        (sa.and_(sa.not_(b_in), c_in), "candidate_only"),
-        else_="matched",
-    )
-    delta_e = sa.case((both_scored, c_val - b_val), else_=_NULL_F64)
-    change_e = sa.case(
-        (
-            both_scored,
-            sa.case(
-                (c_val > b_val, "improved"),
-                (c_val < b_val, "regressed"),
-                else_="same",
-            ),
-        ),
-        else_=_NULL_STR,
+    used_names = {n.casefold() for n in (*out_names, *both.signals_schema.values)}
+    key_aliases = [_unique_name(f"_ev_k_{i}", used_names) for i in range(len(on_cols))]
+    is_b_col, val_col, st_col, rsn_col, b_cnt_col, c_cnt_col, b_in_col, c_in_col = (
+        _unique_name(base, used_names)
+        for base in (
+            "_ev_is_b",
+            "_ev_val",
+            "_ev_st",
+            "_ev_rsn",
+            "_ev_b_cnt",
+            "_ev_c_cnt",
+            "_ev_b_in",
+            "_ev_c_in",
+        )
     )
 
-    out_specs: list[tuple[str, ColumnElement[Any], Any]] = [
-        *[
-            (kn, sa.func.coalesce(sa.column(ka), sa.column(f"right_{ka}")), c.prim)
-            for kn, ka, c in zip(key_names, key_aliases, on_cols, strict=True)
+    inner = project_typed(
+        both,
+        [
+            *[(ka, c.expr, c.prim) for ka, c in zip(key_aliases, on_cols, strict=True)],
+            (is_b_col, sa.case((is_b_expr, 1), else_=0), int),
+            (val_col, m_spec.val_expr, float | None),
+            (st_col, m_spec.status_expr, str | None),
+            (rsn_col, m_spec.reason_expr, str | None),
         ],
-        ("pairing", pairing_e, str),
-        ("change", change_e, str | None),
-        ("baseline_value", b_val, float | None),
-        ("candidate_value", c_val, float | None),
-        ("delta", delta_e, float | None),
-        ("baseline_status", sa.column("_ev_st"), str | None),
-        ("candidate_status", sa.column("right__ev_st"), str | None),
-        ("baseline_reason", sa.column("_ev_rsn"), str | None),
-        ("candidate_reason", sa.column("right__ev_rsn"), str | None),
-    ]
-    return project_typed(joined, out_specs)
+    )
+    is_b = C(is_b_col) == 1
+    is_c = C(is_b_col) == 0
+
+    dup = inner.group_by(
+        partition_by=key_aliases,
+        **{
+            b_cnt_col: func.count(where=is_b),
+            c_cnt_col: func.count(where=is_c),
+        },
+        having=(C(b_cnt_col) > 1) | (C(c_cnt_col) > 1),
+    ).limit(1)
+    dup_rows: list[tuple[Any, ...]] = dup.to_list(*key_aliases, b_cnt_col, c_cnt_col)
+    if dup_rows:
+        first = dup_rows[0]
+        key_vals = first[: len(key_aliases)]
+        b_cnt = int(first[len(key_aliases)] or 0)
+        arm_label = baseline if b_cnt > 1 else candidate
+        key_repr = key_vals[0] if len(key_vals) == 1 else key_vals
+        raise ValueError(
+            f"duplicate key {key_repr!r} in arm {arm_label!r}; "
+            "deduplicate or aggregate upstream (e.g. with .group_by())"
+        )
+
+    diff_exprs: dict[str, Func | ColumnElement[Any]] = {
+        b_in_col: func.count(where=is_b),
+        c_in_col: func.count(where=is_c),
+        "baseline_value": func.any_value(val_col, where=is_b),
+        "candidate_value": func.any_value(val_col, where=is_c),
+        "baseline_status": func.any_value(st_col, where=is_b),
+        "candidate_status": func.any_value(st_col, where=is_c),
+        "baseline_reason": func.any_value(rsn_col, where=is_b),
+        "candidate_reason": func.any_value(rsn_col, where=is_c),
+        "pairing": func.case(
+            ((C(b_in_col) > 0) & (C(c_in_col) == 0), "baseline_only"),
+            ((C(b_in_col) == 0) & (C(c_in_col) > 0), "candidate_only"),
+            else_="matched",
+        ),
+        "delta": C("candidate_value") - C("baseline_value"),
+        "change": func.case(
+            (C("candidate_value") > C("baseline_value"), "improved"),
+            (C("candidate_value") < C("baseline_value"), "regressed"),
+            (C("candidate_value") == C("baseline_value"), "same"),
+        ),
+    }
+    grouped = inner.group_by(partition_by=key_aliases, **diff_exprs)
+    return project_typed(
+        grouped,
+        [
+            *[
+                (kn, sa.column(ka), c.prim)
+                for kn, ka, c in zip(key_names, key_aliases, on_cols, strict=True)
+            ],
+            *[(col, sa.column(col), out_schema[col]) for col in _DIFF_OUT_COLS],
+        ],
+    )

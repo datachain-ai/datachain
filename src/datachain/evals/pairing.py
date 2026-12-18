@@ -22,9 +22,10 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 # Resolve the parent package before func.base to keep import-lock ordering consistent.
-import datachain.func.aggregate as _agg_mod
 from datachain.func import base
+from datachain.func.aggregate import _is_sql_aggregate
 from datachain.func.func import Func
+from datachain.func.window import _is_sql_window
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
     TYPE_TAG_FIELD,
@@ -53,34 +54,6 @@ _ORDER_OPS = (
     sa_ops.desc_op,
     sa_ops.nulls_first_op,
     sa_ops.nulls_last_op,
-)
-_WINDOW_FUNC_NAMES = {"cume_dist", "dense_rank", "first_value", "lag", "last_value"} | {
-    "lead",
-    "nth_value",
-    "ntile",
-    "percent_rank",
-    "rank",
-    "row_number",
-}
-_AGG_FUNC_NAMES = (
-    {"any_value", "arg_max", "arg_min", "argmax", "argmin", "array_agg", "avg"}
-    | {"avgif", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "collect"}
-    | {"count", "count_distinct", "countif", "every", "group_concat", "grouparray"}
-    | {"json_agg", "json_group_array", "json_object_agg", "max", "median", "min"}
-    | {"mode", "percentile_cont", "percentile_disc"}
-    | {"stddev", "stddev_pop", "stddev_samp", "string_agg", "sum", "sumif"}
-    | {"total", "uniq", "uniqexact", "var_pop", "var_samp", "variance", "xor_agg"}
-)
-
-
-_AGG_FUNC_CLASSES: tuple[type, ...] = tuple(
-    cls
-    for cls in (
-        getattr(_agg_mod, "_AggFunc", None),
-        getattr(_agg_mod, "_CountFunc", None),
-        getattr(_agg_mod, "_SumFunc", None),
-    )
-    if isinstance(cls, type)
 )
 
 
@@ -156,23 +129,11 @@ def _validate_pair_key_type(
 def _validate_pair_scalar_node(node: Any, param_name: str) -> None:
     """Reject DataChain or native SQLAlchemy window/aggregate functions."""
     if isinstance(node, Func):
-        has_win = getattr(node, "has_window", None)
-        if (
-            node.is_window
-            or node.window is not None
-            or (callable(has_win) and has_win())
-        ):
+        if node.is_window or node.window is not None or node.has_window():
             raise ValueError(
                 f"pair_by() '{param_name}' cannot contain window functions"
             )
-        if (
-            (_AGG_FUNC_CLASSES and isinstance(node, _AGG_FUNC_CLASSES))
-            or type(node).__name__ == "_AggFunc"
-            or getattr(node, "supports_window", False)
-            or getattr(node, "is_aggregate", False)
-            or node.name == "concat"
-            or node.name.lower() in _AGG_FUNC_NAMES
-        ):
+        if node.is_agg or node.supports_window:
             raise ValueError(
                 f"pair_by() '{param_name}' cannot contain aggregate functions"
             )
@@ -183,19 +144,11 @@ def _validate_pair_scalar_node(node: Any, param_name: str) -> None:
             if isinstance(el, BindParameter) and isinstance(el.value, Function):
                 _validate_pair_scalar_node(el.value, param_name)
                 continue
-            fn = (
-                (getattr(el, "name", None) or "").lower()
-                if isinstance(el, FunctionElement)
-                else ""
-            )
-            if isinstance(el, sa_el.Over) or fn in _WINDOW_FUNC_NAMES:
+            if _is_sql_window(el):
                 raise ValueError(
                     f"pair_by() '{param_name}' cannot contain window functions"
                 )
-            if (
-                isinstance(el, (sa_el.WithinGroup, sa_el.FunctionFilter))
-                or fn in _AGG_FUNC_NAMES
-            ):
+            if _is_sql_aggregate(el):
                 raise ValueError(
                     f"pair_by() '{param_name}' cannot contain aggregate functions"
                 )

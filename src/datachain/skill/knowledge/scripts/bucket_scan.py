@@ -3,7 +3,7 @@ import json
 import signal
 import sys
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from utils import dc_import, parse_uri, source_to_https, write_json
 
@@ -62,6 +62,8 @@ def get_listing_info(uri: str) -> "ListingMeta":
                         listing.finished_at.isoformat() if listing.finished_at else None
                     ),
                 }
+    except ScanTimeoutError:
+        raise
     except Exception as e:  # noqa: BLE001
         print(f"[dc-knowledge warning] listing info: {e}", file=sys.stderr)
 
@@ -83,19 +85,21 @@ def compute_extensions(chain: "DataChain") -> "list[ExtensionStat]":
     )
 
     try:
-        df = ext_chain.to_pandas()
+        rows = ext_chain.to_list("ext", "cnt", "total_bytes")
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001
         return []
 
-    total_files = int(df["cnt"].sum()) if len(df) > 0 else 0
-    total_bytes_all = int(df["total_bytes"].sum()) if len(df) > 0 else 0
+    total_files = sum(int(cast("int", cnt) or 0) for _, cnt, _ in rows)
+    total_bytes_all = sum(int(cast("int", tbytes) or 0) for _, _, tbytes in rows)
 
     results: list[ExtensionStat] = []
-    for _, row in df.iterrows():
-        raw_ext = str(row.get("ext", "") or "")
+    for raw_ext_val, cnt_val, tbytes_val in rows:
+        raw_ext = str(raw_ext_val or "")
         ext_display = f".{raw_ext}" if raw_ext else ""
-        cnt = int(row["cnt"])
-        tbytes = int(row["total_bytes"])
+        cnt = int(cast("int", cnt_val) or 0)
+        tbytes = int(cast("int", tbytes_val) or 0)
         results.append(
             {
                 "ext": ext_display,
@@ -146,21 +150,23 @@ def compute_directories(chain: "DataChain") -> "list[DirStat]":
     )
 
     try:
-        df = dir_chain.to_pandas()
+        rows = dir_chain.to_list("dir", "cnt", "total_bytes")
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001
         return []
 
     results: list[DirStat] = []
-    for _, row in df.iterrows():
-        dir_path = str(row.get("dir", "") or "")
+    for raw_dir, cnt_val, tbytes_val in rows:
+        dir_path = str(raw_dir or "")
         if dir_path and not dir_path.endswith("/"):
             dir_path += "/"
         depth = dir_path.count("/") if dir_path else 0
         results.append(
             {
                 "path": dir_path,
-                "files": int(row["cnt"]),
-                "bytes": int(row["total_bytes"]),
+                "files": int(cast("int", cnt_val) or 0),
+                "bytes": int(cast("int", tbytes_val) or 0),
                 "depth": depth,
             }
         )
@@ -188,36 +194,43 @@ def compute_directories(chain: "DataChain") -> "list[DirStat]":
     return kept
 
 
-def compute_size_distribution(chain: "DataChain") -> "SizeDistribution":
-    """Size distribution: min, max, percentiles, empty count."""
-    from datachain import C, func
-
-    try:
-        stats_df = chain.group_by(
-            min_size=func.min(C("file.size")),
-            max_size=func.max(C("file.size")),
-            total=func.count(),
-        ).to_pandas()
-        if len(stats_df) == 0:
-            return {}
-        min_bytes = int(stats_df["min_size"].iloc[0])
-        max_bytes = int(stats_df["max_size"].iloc[0])
-        total = int(stats_df["total"].iloc[0])
-    except Exception:  # noqa: BLE001
+def _format_time_range(oldest: Any, newest: Any) -> "TimeRange":
+    if oldest is None and newest is None:
         return {}
+    return {
+        "oldest": (
+            oldest.isoformat()
+            if hasattr(oldest, "isoformat")
+            else str(oldest)
+            if oldest
+            else None
+        ),
+        "newest": (
+            newest.isoformat()
+            if hasattr(newest, "isoformat")
+            else str(newest)
+            if newest
+            else None
+        ),
+    }
 
+
+def _build_size_distribution(
+    chain: "DataChain",
+    total: int,
+    min_bytes: int,
+    max_bytes: int,
+    empty_count: int,
+) -> "SizeDistribution":
     # Percentiles via Python (DataChain lacks percentile funcs)
     try:
-        if total <= 10000:
-            sizes = sorted(cast("int", v) for (v,) in chain.to_iter("file.size"))
+        if total <= 10_000:
+            raw_sizes = chain.to_values("file.size")
         else:
-            sizes = sorted(
-                cast("int", v)
-                for (v,) in chain.mutate(rnd=func.rand())
-                .order_by("rnd")
-                .limit(10000)
-                .to_iter("file.size")
-            )
+            raw_sizes = chain.sample(10_000).to_values("file.size")
+        sizes = sorted(cast("int", v) for v in raw_sizes)
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001
         sizes = []
 
@@ -229,85 +242,54 @@ def compute_size_distribution(chain: "DataChain") -> "SizeDistribution":
         result["p10_bytes"] = int(sizes[n // 10]) if n >= 10 else int(sizes[0])
         result["p90_bytes"] = int(sizes[int(n * 0.9)]) if n >= 10 else int(sizes[-1])
 
-    try:
-        empty_df = (
-            chain.filter(C("file.size") == 0).group_by(cnt=func.count()).to_pandas()
-        )
-        result["empty_count"] = int(empty_df["cnt"].iloc[0]) if len(empty_df) > 0 else 0
-    except Exception:  # noqa: BLE001
-        result["empty_count"] = 0
-
+    result["empty_count"] = empty_count
     return result
-
-
-def compute_time_range(chain: "DataChain") -> "TimeRange":
-    """Oldest and newest file timestamps."""
-    from datachain import C, func
-
-    try:
-        df = chain.group_by(
-            oldest=func.min(C("file.last_modified")),
-            newest=func.max(C("file.last_modified")),
-        ).to_pandas()
-        if len(df) == 0:
-            return {}
-        oldest = df["oldest"].iloc[0]
-        newest = df["newest"].iloc[0]
-        return {
-            "oldest": (
-                oldest.isoformat()
-                if hasattr(oldest, "isoformat")
-                else str(oldest)
-                if oldest
-                else None
-            ),
-            "newest": (
-                newest.isoformat()
-                if hasattr(newest, "isoformat")
-                else str(newest)
-                if newest
-                else None
-            ),
-        }
-    except Exception:  # noqa: BLE001
-        return {}
 
 
 def sample_files(chain: "DataChain", extensions: "list[ExtensionStat]") -> dict:
     """Sample files per extension for content type detection."""
     from datachain import C, func
 
+    ext_list = list(
+        dict.fromkeys(
+            e["ext"] for e in extensions if e["ext"] and e["ext"] != "(other)"
+        )
+    )
+    if not ext_list:
+        return {}
+
+    bare_exts = list(dict.fromkeys(ext.lstrip(".") for ext in ext_list))
+    by_ext: dict[str, list[File]] = {}
+    try:
+        sampled = (
+            chain.mutate(ext=func.path.file_ext(C("file.path")))
+            .filter(C("ext").in_(bare_exts))
+            .sample(SAMPLES_PER_EXT, strata="ext")
+        )
+        for file_obj, raw_ext in sampled.to_iter("file", "ext"):
+            by_ext.setdefault(str(raw_ext or ""), []).append(cast("File", file_obj))
+    except ScanTimeoutError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        print(f"[dc-knowledge warning] sampling: {e}", file=sys.stderr)
+        return {}
+
     samples = {}
-    ext_list = [e["ext"] for e in extensions if e["ext"] and e["ext"] != "(other)"]
-
     for ext in ext_list:
-        try:
-            ext_bare = ext.lstrip(".")
-            ext_chain = chain.filter(C("file.path").glob(f"*.{ext_bare}"))
+        ext_bare = ext.lstrip(".")
+        sample_rows = by_ext.get(ext_bare)
+        if not sample_rows:
+            continue
 
-            sample_rows: list[File] = []
-            for row in (
-                ext_chain.mutate(rnd=func.rand())
-                .order_by("rnd")
-                .limit(SAMPLES_PER_EXT)
-                .to_iter()
-            ):
-                sample_rows.append(cast("File", row[0]))
+        type_detected = _detect_type(ext_bare)
+        files_info = []
+        for file_obj in sample_rows:
+            info: dict[str, Any] = {"path": file_obj.path, "size": file_obj.size}
+            _enrich_sample(file_obj, ext_bare, type_detected, info)
+            files_info.append(info)
 
-            if not sample_rows:
-                continue
-
-            type_detected = _detect_type(ext_bare)
-            files_info = []
-            for file_obj in sample_rows:
-                info = {"path": file_obj.path, "size": file_obj.size}
-                _enrich_sample(file_obj, ext_bare, type_detected, info)
-                files_info.append(info)
-
-            if files_info:
-                samples[ext] = {"type_detected": type_detected, "files": files_info}
-        except Exception as e:  # noqa: BLE001
-            print(f"[dc-knowledge warning] sampling {ext}: {e}", file=sys.stderr)
+        if files_info:
+            samples[ext] = {"type_detected": type_detected, "files": files_info}
 
     return samples
 
@@ -339,6 +321,8 @@ def _enrich_sample(file_obj, ext: str, type_detected: str, info: dict):
             _enrich_structured(file_obj, ext, info)
         elif type_detected == "text":
             _enrich_text(file_obj, info)
+    except ScanTimeoutError:
+        raise
     except Exception as e:  # noqa: BLE001
         info["sample_error"] = str(e)
 
@@ -354,46 +338,46 @@ def _enrich_image(file_obj, info):
         info["width"] = img.width
         info["height"] = img.height
         info["format"] = img.format
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001, S110
         pass
 
 
 def _enrich_audio(file_obj, info):
     try:
-        from datachain import AudioFile
-
-        if isinstance(file_obj, AudioFile):
-            ai = file_obj.get_info()
-            info["duration"] = ai.duration
-            info["sample_rate"] = ai.sample_rate
-            info["channels"] = ai.channels
+        ai = file_obj.as_audio_file().get_info()
+        info["duration"] = ai.duration
+        info["sample_rate"] = ai.sample_rate
+        info["channels"] = ai.channels
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001, S110
         pass
 
 
 def _enrich_video(file_obj, info):
     try:
-        from datachain import VideoFile
-
-        if isinstance(file_obj, VideoFile):
-            vi = file_obj.get_info()
-            info["duration"] = vi.duration
-            info["fps"] = vi.fps
-            info["codec"] = vi.codec
+        vi = file_obj.as_video_file().get_info()
+        info["duration"] = vi.duration
+        info["fps"] = vi.fps
+        info["codec"] = vi.codec
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001, S110
         pass
 
 
 def _enrich_structured(file_obj, ext, info):
     try:
+        ext = ext.lower()
         if ext == "parquet":
-            import io
-
             import pyarrow.parquet as pq
 
-            pf = pq.ParquetFile(io.BytesIO(file_obj.read()))
-            info["columns"] = [f.name for f in pf.schema_arrow]
-            info["row_count"] = pf.metadata.num_rows
+            with file_obj.open(block_size=0) as f:
+                pf = pq.ParquetFile(f)
+                info["columns"] = [field.name for field in pf.schema_arrow]
+                info["row_count"] = pf.metadata.num_rows
         elif ext in ("csv", "tsv"):
             text = file_obj.read_text()
             lines = text.split("\n")
@@ -403,6 +387,8 @@ def _enrich_structured(file_obj, ext, info):
                 info["row_count_approx"] = len([ln for ln in lines if ln.strip()]) - 1
         elif ext in ("json", "jsonl", "ndjson"):
             info["snippet"] = file_obj.read_text()[:500]
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001, S110
         pass
 
@@ -410,6 +396,8 @@ def _enrich_structured(file_obj, ext, info):
 def _enrich_text(file_obj, info):
     try:
         info["snippet"] = file_obj.read_text()[:500]
+    except ScanTimeoutError:
+        raise
     except Exception:  # noqa: BLE001, S110
         pass
 
@@ -434,22 +422,47 @@ def compute_bucket_metadata(
     parts = parse_uri(uri)
     now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    try:
-        totals = chain.group_by(
-            total_files=func.count(),
-            total_bytes=func.sum(C("file.size")),
-        ).to_pandas()
-        total_files = int(totals["total_files"].iloc[0]) if len(totals) > 0 else 0
-        total_size_bytes = int(totals["total_bytes"].iloc[0]) if len(totals) > 0 else 0
-    except Exception as e:  # noqa: BLE001
-        print(f"[dc-knowledge error] totals: {e}", file=sys.stderr)
-        total_files = 0
-        total_size_bytes = 0
+    cols = (
+        "total_files",
+        "total_bytes",
+        "min_size",
+        "max_size",
+        "oldest",
+        "newest",
+        "empty_count",
+    )
+    rows = chain.group_by(
+        total_files=func.count(),
+        total_bytes=func.sum(C("file.size")),
+        min_size=func.min(C("file.size")),
+        max_size=func.max(C("file.size")),
+        oldest=func.min(C("file.last_modified")),
+        newest=func.max(C("file.last_modified")),
+        empty_count=func.count(where=C("file.size") == 0),
+    ).to_list(*cols)
+
+    total_files = 0
+    total_size_bytes = 0
+    size_distribution: SizeDistribution = {}
+    time_range: TimeRange = {}
+
+    if rows:
+        raw_total, raw_bytes, raw_min, raw_max, oldest, newest, raw_empty = rows[0]
+        total_files = int(cast("int", raw_total) or 0)
+        total_size_bytes = int(cast("int", raw_bytes) or 0)
+        if total_files > 0:
+            if raw_min is not None and raw_max is not None:
+                size_distribution = _build_size_distribution(
+                    chain,
+                    total_files,
+                    int(cast("int", raw_min)),
+                    int(cast("int", raw_max)),
+                    int(cast("int", raw_empty) or 0),
+                )
+            time_range = _format_time_range(oldest, newest)
 
     extensions = compute_extensions(chain)
     directories = compute_directories(chain)
-    size_distribution = compute_size_distribution(chain)
-    time_range = compute_time_range(chain)
     samples = sample_files(chain, extensions)
     url_prefix = source_to_https(uri)
 
