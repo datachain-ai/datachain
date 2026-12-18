@@ -1308,3 +1308,351 @@ def test_sqltype_as_nullable_uses_type_copy():
     assert repr(nullable.impl_instance) == "FLOAT()"
     assert t.dc_nullable is False
     assert nullable.dc_nullable is True
+
+
+def _compile_sql(col, dialect) -> str:
+    return str(
+        col.element.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    )
+
+
+def test_aggregate_where_validation():
+    import sqlalchemy as sa
+
+    c, f = dc.C, func
+
+    class Rec(dc.DataModel):
+        i: int
+
+    schema = SignalSchema(
+        {
+            "a": int,
+            "opt_a": int | None,
+            "f": float,
+            "s": str,
+            "flag": bool,
+            "opt_flag": bool | None,
+            "arr": list[int],
+            "d": dict,
+            "rec": Rec,
+        }
+    )
+    w = f.window(partition_by="a", order_by="f")
+
+    for bad_col in (
+        lambda: f.avg(None, where=c("flag")),  # type: ignore[arg-type]
+        lambda: f.count(123, where=c("flag")),  # type: ignore[arg-type]
+        lambda: f.sum(None),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(DataChainParamsError, match="column must be"):
+            bad_col()
+
+    for bad in ("a == 1", 123, 1.5, True, False, [c("a") == 1], {"a": 1}, object()):
+        with pytest.raises(DataChainParamsError, match="must be a column expression"):
+            f.count(where=bad)
+
+    # All 10 aggregates enforce type, modifier, window, aggregate, and bool checks
+    factories = (
+        lambda wh: f.count(where=wh),
+        lambda wh: f.count("a", where=wh),
+        lambda wh: f.sum("a", where=wh),
+        lambda wh: f.avg("a", where=wh),
+        lambda wh: f.min("s", where=wh),
+        lambda wh: f.max("s", where=wh),
+        lambda wh: f.any_value("s", where=wh),
+        lambda wh: f.count_distinct("s", where=wh),
+        lambda wh: f.stddev("f", where=wh),
+        lambda wh: f.stddev("f", pop=True, where=wh),
+        lambda wh: f.arg_max("s", "f", where=wh),
+        lambda wh: f.arg_min("s", "f", tie_break="a", where=wh),
+    )
+    for idx, mk in enumerate(factories):
+        for bad_wh, pat in (
+            ("flag", "must be a column expression"),
+            (c("a").desc(), "ordering modifiers"),
+            (f.row_number().over(w) == 1, "window functions"),
+            (f.count() > 1, "aggregate functions"),
+        ):
+            with pytest.raises(DataChainParamsError, match=pat):
+                mk(bad_wh)
+        with pytest.raises(DataChainParamsError, match="must evaluate to bool"):
+            mk(c("a")).get_column(schema)
+        if idx >= 6:
+            with pytest.raises(DataChainParamsError, match="doesn't support window"):
+                mk(c("flag")).over(w)
+
+    # Extra modifiers, SQL aggregates (multi-arg scalar max allowed), and windows
+    for pat, exprs in (
+        (
+            "ordering modifiers",
+            (
+                c("a").asc(),
+                c("a").nulls_first(),
+                c("a").nulls_last(),
+                sa.bindparam("x", value=c("a").desc()) == 1,
+                c("a") == f.case((c("a").desc(), 1), else_=0),
+            ),
+        ),
+        (
+            "aggregate functions",
+            (
+                c("a") == f.max("a"),
+                sa.func.sum(c("a")) > 0,
+                sa.func.sum(c("a")).filter(c("flag")) > 0,
+                sa.func.percentile_cont(0.5).within_group(c("a")) > 0,
+            ),
+        ),
+        (
+            "window functions",
+            (
+                f.sum("a").over(w) > 0,
+                f.row_number() == 1,
+                c("a") == f.row_number(),
+                f.lag("a") > 0,
+                sa.func.row_number() == 1,
+            ),
+        ),
+    ):
+        for expr in exprs:
+            with pytest.raises(DataChainParamsError, match=pat):
+                f.sum("a", where=expr)
+    assert f.count(where=sa.func.max(c("a"), 0) > 0).where is not None
+
+    # Missing cols, complex DataModel, non-bool preds, and valid bool preds
+    for m in (c("missing") == 1, f.not_(c("missing") == 1), sa.column("missing") == 1):
+        with pytest.raises(SignalResolvingError, match=r"'missing'.*is not found"):
+            f.count(where=m).get_column(schema)
+    with pytest.raises(DataChainParamsError, match="doesn't support complex object"):
+        f.count(where=c("rec") == 1).get_column(schema)
+
+    for pred in (
+        c("s"),
+        c("arr"),
+        sa.column("a"),
+        sa.literal(1),
+        sa.null(),
+        f.literal(None),
+        f.string.length("s"),
+        f.ifelse(c("flag"), 1, 0),
+    ):
+        with pytest.raises(DataChainParamsError, match="must evaluate to bool"):
+            f.count(where=pred).get_column(schema)
+
+    for pred in (
+        c("flag"),
+        c("opt_flag"),
+        sa.column("flag"),
+        sa.true(),
+        f.literal(True),
+        c("a").in_([1, 2]),
+        c("s").like("a%"),
+        c("s").glob("a*"),
+        c("s").regexp("a.*"),
+        f.isnone("opt_a"),
+        f.and_(c("flag"), c("a") == 1),
+        f.or_(c("flag"), ~c("opt_flag")),
+        f.not_(c("flag")),
+        sa.func.custom_pred(c("a")),
+    ):
+        assert f.count(where=pred).get_column(schema, label="n").name == "n"
+
+
+def _where_test_schema():
+    class Item(dc.DataModel):
+        v: int
+
+    return SignalSchema(
+        {
+            "a": int,
+            "b": int,
+            "f": float,
+            "s": str,
+            "t": str,
+            "flag": bool,
+            "opt_flag": bool | None,
+            "arr": list[int],
+            "d": dict,
+            "item": Item | None,
+        }
+    )
+
+
+def test_aggregate_where_nullability_and_table_binding():
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import sqlite
+
+    from tests.utils import clickhouse_dialect
+
+    c, f = dc.C, func
+    schema = _where_test_schema()
+    flag = c("flag")
+    tbl, other = sa.table("my_tbl"), sa.table("other_tbl")
+    sq, ch = sqlite.dialect(), clickhouse_dialect()
+
+    def _sql(fn, d, t=None):
+        return _compile_sql(fn.get_column(schema, label="x", table=t), d)
+
+    non_null = (
+        f.count(where=flag),
+        f.count("a", where=flag),
+        f.count("arr", where=flag),
+        f.sum("a"),
+        f.min("s"),
+        f.any_value("s"),
+        f.any_value("arr", where=flag),
+        f.any_value("d", where=flag),
+        f.count_distinct("s", where=flag),
+        f.arg_max("arr", "f", where=flag),
+        f.arg_min("d", "f", where=flag),
+    )
+    nullable = (
+        f.sum("a", where=flag),
+        f.avg("a", where=flag),
+        f.min("s", where=flag),
+        f.max("s", where=flag),
+        f.any_value("s", where=flag),
+        f.stddev("f", where=flag),
+        f.stddev("f", pop=True, where=flag),
+        f.arg_max("s", "f", where=flag),
+        f.arg_min("s", "f", where=flag),
+    )
+    assert all(not fn.is_nullable_result(schema) for fn in non_null)
+    assert all(fn.is_nullable_result(schema) for fn in nullable)
+
+    for col in ("arr", "d"):
+        for d in (sq, ch):
+            out = _sql(f.count(col, where=flag), d)
+            assert f"{col} IS NOT NULL" in out and "THEN 1 ELSE NULL END" in out
+            assert f"THEN {col}" not in out
+        for fn in (f.sum, f.avg, f.min, f.max, f.count_distinct, f.stddev):
+            with pytest.raises(DataChainParamsError, match="requires a scalar"):
+                fn(col, where=flag).get_column(schema)
+
+    c_other = c("a")
+    c_other.table = other
+    assert "my_tbl.a > 0" in _sql(f.count(where=(c("a") > 0) & flag), sq, tbl)
+    assert "my_tbl.a = 1" in _sql(f.count(where=sa.column("a") == 1), sq, tbl)
+    for fn in (f.count(where=(c_other > 0) & flag), f.sum(c_other + 1, where=flag)):
+        out = _sql(fn, sq, tbl)
+        assert "other_tbl.a" in out and "my_tbl.flag" in out and "my_tbl.a" not in out
+    assert "my_tbl.flag" in _sql(f.sum(c("a") + 1, where=f.not_(flag)), sq, tbl)
+    and_pred = f.and_(flag, c("a") == f.string.length("s"))
+    assert "my_tbl.a = length(my_tbl.s)" in _sql(f.count(where=and_pred), sq, tbl)
+    lvl2 = c("a") == f.ifelse(c("b") == f.string.length("s"), 1, 2)
+    assert "my_tbl.b = length(my_tbl.s)" in _sql(f.count(where=lvl2), sq, tbl)
+    ex_out = _sql(f.count(where=sa.exists(sa.select(c("a"))) & flag), sq, tbl)
+    assert "EXISTS (SELECT a)" in ex_out and "my_tbl.flag" in ex_out
+    assert "my_tbl.a" not in ex_out
+
+
+def test_aggregate_where_compilation_and_hashing():
+    import sqlalchemy as sa
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from datachain.func.base import Function
+    from datachain.func.func import expand_func_binds
+    from datachain.lib.dc.group_runs import _validate_aggregate_node
+    from datachain.query.dataset import SQLGroupBy
+    from tests.utils import clickhouse_dialect
+
+    c, f = dc.C, func
+    schema = _where_test_schema()
+    flag, opt, eq1 = c("flag"), c("opt_flag"), c("a") == 1
+    tbl = sa.table("my_tbl")
+    sq, ch, pg = sqlite.dialect(), clickhouse_dialect(), postgresql.dialect()
+
+    def _sql(fn, d, t=None):
+        return _compile_sql(fn.get_column(schema, label="x", table=t), d)
+
+    for expr, name in (
+        (f.count(where=eq1), "count"),
+        (f.count("a", where=eq1), "count"),
+        (f.count("item", where=eq1), "count"),
+        (f.sum("a", where=eq1), "sum"),
+        (f.min("s", where=eq1), "min"),
+        (f.max("s", where=eq1), "max"),
+    ):
+        for d in (sq, ch):
+            out = _sql(expr, d)
+            assert out.lower().startswith(f"{name}(case when ")
+            assert "ELSE NULL END)" in out
+
+    avg_c = f.avg("a", where=eq1).get_column(schema, label="x")
+    assert _compile_sql(avg_c, sq).lower().startswith("avg(case when ")
+    avg_ch = str(avg_c.element.clauses.clauses[0].compile(dialect=ch))
+    assert avg_ch.startswith("CASE WHEN ") and avg_ch.endswith("ELSE NULL END")
+
+    c_opt = "CASE WHEN my_tbl.opt_flag THEN my_tbl.s ELSE NULL END"
+    assert _sql(f.any_value("s", where=opt), sq, tbl) == f"max({c_opt})"
+    assert _sql(f.any_value("s", where=opt), ch, tbl) == f"any({c_opt})"
+    assert _sql(f.any_value("s", where=opt), pg, tbl) == f"any_value({c_opt})"
+    assert _sql(f.any_value("arr", where=opt), ch) == "anyIf(arr, ifNull(opt_flag, 0))"
+    assert "coalesce(max(CASE WHEN opt_flag THEN arr" in _sql(
+        f.any_value("arr", where=opt), sq
+    )
+    assert "coalesce(max(CASE WHEN opt_flag THEN d" in _sql(
+        f.any_value("d", where=opt), sq
+    )
+    assert _sql(f.any_value("d", where=opt), ch) == (
+        "if(countIf(ifNull(opt_flag, 0)) = 0, '{}', anyIf(d, ifNull(opt_flag, 0)))"
+    )
+    cd_sql = "count(DISTINCT CASE WHEN (my_tbl.a > 0) THEN my_tbl.s ELSE NULL END)"
+    for d in (sq, ch):
+        assert _sql(f.count_distinct("s", where=c("a") > 0), d, tbl) == cd_sql
+
+    c_f = "CASE WHEN my_tbl.flag THEN my_tbl.f ELSE NULL END"
+    for pop, sq_fn, ch_fn in (
+        (False, "dc_stddev_samp", "stddevSampStable"),
+        (True, "dc_stddev_pop", "stddevPopStable"),
+    ):
+        sd = f.stddev("f", pop=pop, where=flag)
+        assert _sql(sd, sq, tbl) == f"{sq_fn}({c_f})"
+        assert f"{ch_fn}({c_f})" in _sql(sd, ch, tbl)
+
+    am = f.arg_max("arr", "f", tie_break="a", where=flag)
+    assert f"dc_arg_max(my_tbl.arr, {c_f}, my_tbl.a)" in _sql(am, sq, tbl)
+    am_ch = _sql(am, ch, tbl)
+    assert "argMaxIf(tuple(my_tbl.arr)," in am_ch and f"isNaN({c_f})" in am_ch
+
+    distinct = (
+        f.count(),
+        f.count(where=eq1),
+        f.count(where=c("a") == 2),
+        f.count(where=f.string.length("s") > 3),
+        f.count(where=f.case((c("a") > 1, flag), else_=False)),
+        f.sum(c("a") + 1, where=flag),
+        f.count(where=c("a") == f.string.length("s")),
+        f.count(where=c("a") == f.string.length("t")),
+        f.any_value("s"),
+        f.any_value("s", where=eq1),
+        f.count_distinct("s", where=eq1),
+        f.stddev("f", where=eq1),
+        f.arg_max("s", "f", where=eq1),
+        f.arg_min("s", "f", where=eq1),
+    )
+    hashes = [
+        SQLGroupBy([fn.get_column(schema, label="n")], [c("a")]).hash()
+        for fn in distinct
+    ]
+    assert len(set(hashes)) == len(distinct)
+    assert (
+        hashes[1]
+        == SQLGroupBy(
+            [f.count(where=eq1).get_column(schema, label="n")], [c("a")]
+        ).hash()
+    )
+
+    w = f.window(partition_by="a", order_by=c("b").desc())
+    assert "where" in distinct[1].kwargs and distinct[0].kwargs == {}
+    assert not distinct[1].has_window() and distinct[1].over(w).has_window()
+    assert _validate_aggregate_node(distinct[1], "n", in_agg=False) is True
+    assert _validate_aggregate_node(distinct[6], "n", in_agg=False) is True
+
+    class _SelfRefFunc(Function):
+        def get_column(self, signals_schema=None, label=None, table=None):
+            return sa.bindparam("loop", value=self)
+
+    assert (
+        expand_func_binds(c("a") == sa.bindparam("p", value=_SelfRefFunc()), None)
+        is not None
+    )
