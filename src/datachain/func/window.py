@@ -11,8 +11,10 @@ from sqlalchemy.sql.elements import (
     Over,
     UnaryExpression,
 )
-from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.sql.functions import FunctionElement, _FunctionGenerator
 from sqlalchemy.sql.selectable import Exists, ScalarSelect, SelectBase, Subquery
+from sqlalchemy.sql.sqltypes import NullType as sa_NullType
+from sqlalchemy.sql.visitors import iterate
 
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import unwrap_optional
@@ -23,9 +25,11 @@ from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, Column
 from .base import Function
 
 if TYPE_CHECKING:
+    from sqlalchemy import TableClause
+
     from datachain.lib.signal_schema import SignalSchema
 
-WindowColT = str | ColumnExpr
+WindowColT = str | ColumnExpr | Function
 FrameBoundT = int | None
 FrameBoundsT = tuple[FrameBoundT, FrameBoundT]
 _MAX_INT64 = (1 << 63) - 1
@@ -34,7 +38,7 @@ _MAX_INT64 = (1 << 63) - 1
 def normalize_window_cols(cols: Any) -> list[Any] | None:
     if cols is None:
         return []
-    if isinstance(cols, (str, ColumnElement)):
+    if isinstance(cols, (str, ColumnElement, Function)):
         return [cols]
     if isinstance(cols, Sequence) and not isinstance(cols, bytes):
         return list(cols)
@@ -42,23 +46,26 @@ def normalize_window_cols(cols: Any) -> list[Any] | None:
 
 
 def _validate_window_cols(name: str, cols: Any) -> list[WindowColT]:
+    from .aggregate import _contains_unwindowed_aggregate, _has_order_modifier
+
     items = normalize_window_cols(cols)
     if items is None:
         raise DataChainParamsError(
-            f"Invalid {name} {cols!r}: expected str, ColumnExpr, or a sequence of them"
+            f"Invalid {name} {cols!r}: expected str, ColumnExpr, Func, "
+            "or a sequence of them"
         )
     for item in items:
-        if not isinstance(item, (str, ColumnElement)):
+        if not isinstance(item, (str, ColumnElement, Function)):
             raise DataChainParamsError(
-                f"Invalid {name} element {item!r}: expected str or ColumnExpr"
+                f"Invalid {name} element {item!r}: expected str, ColumnExpr, or Func"
             )
         if contains_window(item):
             raise DataChainParamsError(f"Window {name} cannot contain window functions")
-        if (
-            name == "partition_by"
-            and isinstance(item, UnaryExpression)
-            and item.modifier in _ORDER_MODIFIERS
-        ):
+        if _contains_unwindowed_aggregate(item):
+            raise DataChainParamsError(
+                f"Window {name} cannot contain aggregate functions"
+            )
+        if name == "partition_by" and _has_order_modifier(item):
             raise DataChainParamsError(
                 "Window partition_by cannot use ordering modifiers "
                 "(.asc()/.desc()/nulls_first()/nulls_last())"
@@ -95,8 +102,62 @@ def _validate_frame_bounds(name: str, bounds: Any) -> FrameBoundsT:
     return (start, end)
 
 
+def _inner_eq(a: Any, b: Any) -> bool:
+    if a == b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if hasattr(a, "__code__") and hasattr(b, "__code__"):
+        return (
+            a.__code__.co_code == b.__code__.co_code
+            and a.__code__.co_consts == b.__code__.co_consts
+            and _window_val_eq(
+                [c.cell_contents for c in (a.__closure__ or ())],
+                [c.cell_contents for c in (b.__closure__ or ())],
+            )
+        )
+    if isinstance(a, _FunctionGenerator):
+        return a.__dict__ == b.__dict__
+    return False
+
+
+def _window_val_eq(a: Any, b: Any) -> bool:  # noqa: PLR0911
+    """Structural equality safe for ``Function`` and ``ColumnElement`` values."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Function):
+        return (
+            a.name == b.name
+            and _inner_eq(getattr(a, "inner", None), getattr(b, "inner", None))
+            and _window_val_eq(a.cols, b.cols)
+            and _window_val_eq(a.args, b.args)
+            and _window_val_eq(getattr(a, "kwargs", {}), getattr(b, "kwargs", {}))
+            and getattr(a, "window", None) == getattr(b, "window", None)
+            and getattr(a, "col_label", None) == getattr(b, "col_label", None)
+            and getattr(a, "result_type", None) == getattr(b, "result_type", None)
+            and getattr(a, "is_window", False) == getattr(b, "is_window", False)
+            and getattr(a, "is_agg", False) == getattr(b, "is_agg", False)
+        )
+    if isinstance(a, ClauseElement):
+        if isinstance(a, BindParameter):
+            return _window_val_eq(a.value, b.value) and type(a.type) is type(b.type)
+        return bool(a.compare(b)) and _window_val_eq(
+            [el.value for el in iterate(a) if isinstance(el, BindParameter)],
+            [el.value for el in iterate(b) if isinstance(el, BindParameter)],
+        )
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(
+            _window_val_eq(x, y) for x, y in zip(a, b, strict=True)
+        )
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_window_val_eq(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
 @dataclass
-class Window:
+class Window:  # noqa: PLW1641
     """Represents a window specification for DataChain window functions."""
 
     partition_by: WindowColT | Sequence[WindowColT] | None = None
@@ -104,6 +165,17 @@ class Window:
     desc: bool = False
     rows: FrameBoundsT | None = None
     range_: FrameBoundsT | None = None
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Window):
+            return NotImplemented
+        return (
+            _window_val_eq(self.partition_by, other.partition_by)
+            and _window_val_eq(self.order_by, other.order_by)
+            and self.desc == other.desc
+            and self.rows == other.rows
+            and self.range_ == other.range_
+        )
 
     def __post_init__(self) -> None:
         _validate_window_cols("partition_by", self.partition_by)
@@ -138,12 +210,13 @@ class Window:
         signals_schema: "SignalSchema | None",
         *,
         use_frame: bool = True,
+        table: "TableClause | None" = None,
     ) -> dict[str, Any]:
         """Resolve window clauses into keyword arguments for SQLAlchemy ``over()``."""
         partition_by = _resolve_window_cols(
-            self.partition_by, signals_schema, expand_model=True
+            self.partition_by, signals_schema, expand_model=True, table=table
         )
-        order_by_raw = _resolve_window_cols(self.order_by, signals_schema)
+        order_by_raw = _resolve_window_cols(self.order_by, signals_schema, table=table)
         if use_frame and self.range_ is not None:
             _validate_range_order_by(order_by_raw, signals_schema)
         # NULLS LAST so window ordering matches across backends (SQLite
@@ -190,41 +263,53 @@ def _attach_order_modifiers(node: Any, modifiers: list[Any]) -> Any:
     return node
 
 
+def _bind_col_name(
+    name: str | Column, table: "TableClause | None", modifiers: list[Any]
+) -> Any:
+    if table is not None:
+        col_node = Column(name.name if isinstance(name, Column) else name)
+        col_node.table = table
+        return _attach_order_modifiers(col_node, modifiers)
+    node = Column(name) if modifiers and isinstance(name, str) else name
+    return _attach_order_modifiers(node, modifiers)
+
+
 def _resolve_window_col(
     key: Any,
     signals_schema: "SignalSchema | None",
     *,
     expand_model: bool = False,
+    table: "TableClause | None" = None,
 ) -> list[Any]:
     key, modifiers = _unwrap_order_modifiers(key)
     if isinstance(key, Column) and key.name and signals_schema is not None:
         key = key.name
     if not isinstance(key, str):
-        resolved_expr: Any = (
-            signals_schema.enrich_expr_types(key)
-            if signals_schema is not None and isinstance(key, ColumnElement)
-            else key
-        )
-        return [_attach_order_modifiers(resolved_expr, modifiers)]
+        if isinstance(key, (Function, ColumnElement)):
+            from .func import _resolve_expr_operand
+
+            resolved: Any = _resolve_expr_operand(key, signals_schema, table)
+        else:
+            resolved = key
+        return [_attach_order_modifiers(resolved, modifiers)]
     if signals_schema is None:
-        db_name = ColumnMeta.to_db_name(key)
-        node = Column(db_name) if modifiers else db_name
-        return [_attach_order_modifiers(node, modifiers)]
+        return [_bind_col_name(ColumnMeta.to_db_name(key), table, modifiers)]
     if (err := signals_schema.multiarm_root_error(key)) is not None:
         raise err
     db_col = signals_schema.to_db_col(key)
     col_type = signals_schema.get_column_type(db_col, with_subtree=True)
     if ModelStore.is_pydantic(col_type):
         if expand_model and not modifiers:
-            return list(signals_schema.db_signals(name=key))
+            return [
+                _bind_col_name(leaf, table, [])
+                for leaf in signals_schema.db_signals(name=key)
+            ]
         user_col = db_col.replace(DEFAULT_DELIMITER, ".")
         raise DataChainParamsError(
             f"Window specification cannot order by complex object "
             f"column '{user_col}'; use a scalar leaf field instead."
         )
-    if modifiers:
-        return [_attach_order_modifiers(Column(db_col), modifiers)]
-    return [db_col]
+    return [_bind_col_name(db_col, table, modifiers)]
 
 
 def _resolve_window_cols(
@@ -232,11 +317,14 @@ def _resolve_window_cols(
     signals_schema: "SignalSchema | None",
     *,
     expand_model: bool = False,
+    table: "TableClause | None" = None,
 ) -> list[Any]:
     cols: list[Any] = []
     for item in normalize_window_cols(spec) or ():
         cols.extend(
-            _resolve_window_col(item, signals_schema, expand_model=expand_model)
+            _resolve_window_col(
+                item, signals_schema, expand_model=expand_model, table=table
+            )
         )
     return cols
 
@@ -278,7 +366,14 @@ def _validate_range_order_by(
     elif isinstance(key, Column):
         order_type = signals_schema.get_column_type(key.name)
     else:
-        order_type = sql_to_python(signals_schema.enrich_expr_types(key))
+        from .func import _is_null_literal
+
+        if _is_null_literal(key) or isinstance(getattr(key, "type", None), sa_NullType):
+            raise DataChainParamsError(
+                "Window with 'range_' frame requires a numeric (int or float) "
+                "'order_by' column, got None"
+            )
+        order_type = sql_to_python(key)
     order_inner, _ = unwrap_optional(order_type)
     if order_inner not in (int, float):
         type_name = getattr(order_inner, "__name__", str(order_inner))
@@ -353,14 +448,14 @@ def window(
     set for the associated window function.
 
     Args:
-        partition_by (str | ColumnExpr | Sequence[str | ColumnExpr] | None, optional):
-            Column name(s) or expression(s) by which to partition the result set.
-            Rows with the same partition key values are grouped together. If None,
-            all rows form a single partition.
-        order_by (str | ColumnExpr | Sequence[str | ColumnExpr] | None, optional):
-            Column name(s) or expression(s) by which to order rows within each
-            partition. Individual expressions may carry explicit direction modifiers
-            such as `C("ts").desc()`.
+        partition_by (WindowColT | Sequence[WindowColT] | None, optional):
+            Column name(s), `ColumnExpr` expression(s), or scalar `Func` expression(s)
+            by which to partition the result set. Rows with the same partition key
+            values are grouped together. If None, all rows form a single partition.
+        order_by (WindowColT | Sequence[WindowColT] | None, optional):
+            Column name(s), `ColumnExpr` expression(s), or scalar `Func` expression(s)
+            by which to order rows within each partition. Individual `ColumnExpr`
+            expressions may carry explicit direction modifiers such as `C("ts").desc()`.
         desc (bool, optional): If True, order expressions without an explicit
             direction modifier are ordered descending. Defaults to False (ascending).
         rows (tuple[int | None, int | None] | None, optional): Row-offset frame

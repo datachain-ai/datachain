@@ -23,10 +23,28 @@ from .aggregate import (
     xor_agg,
 )
 from .array import contains, cosine_distance, euclidean_distance, length, sip_hash_64
-from .conditional import and_, case, greatest, ifelse, isnone, least, not_, or_
+from .conditional import (
+    and_,
+    case,
+    coalesce,
+    greatest,
+    ifelse,
+    ifnone,
+    isnone,
+    least,
+    not_,
+    or_,
+)
 from .func import cast
 from .json import extract as json_extract
-from .numeric import bit_and, bit_hamming_distance, bit_or, bit_xor, int_hash_64
+from .numeric import (
+    bit_and,
+    bit_hamming_distance,
+    bit_or,
+    bit_xor,
+    int_hash_64,
+    safe_divide,
+)
 from .path import file_ext, file_stem, name, parent
 from .random import rand
 from .string import byte_hamming_distance, string_hash
@@ -46,6 +64,7 @@ __all__ = [
     "byte_hamming_distance",
     "case",
     "cast",
+    "coalesce",
     "collect",
     "concat",
     "contains",
@@ -59,6 +78,7 @@ __all__ = [
     "first",
     "greatest",
     "ifelse",
+    "ifnone",
     "int_hash_64",
     "isnone",
     "json_extract",
@@ -78,6 +98,7 @@ __all__ = [
     "random",
     "rank",
     "row_number",
+    "safe_divide",
     "sip_hash_64",
     "stddev",
     "string",
