@@ -358,8 +358,10 @@ def test_datachain_files_with_sys_read_with_fresh_ids_and_keep_order(
         numbers.settings(sys=True).to_list("id", "sys.rand")
     )
     assert chain.shuffle().to_values("id") == numbers.shuffle().to_values("id")
-    assert [sorted(s.to_values("id")) for s in train_test_split(chain, [0.5, 0.5])] == [
-        sorted(s.to_values("id")) for s in train_test_split(numbers, [0.5, 0.5])
+    assert [
+        sorted(s.to_values("id")) for s in train_test_split(chain, [0.5, 0.5], seed=0)
+    ] == [
+        sorted(s.to_values("id")) for s in train_test_split(numbers, [0.5, 0.5], seed=0)
     ]
 
 

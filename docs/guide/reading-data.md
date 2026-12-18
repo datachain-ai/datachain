@@ -86,7 +86,7 @@ All columns are read when:
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
 - the read is a delta update (`delta=True`, without `delta_unsafe=True`).
 
-Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
+Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first.
 
 If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and categorical columns; a Lance table also reads every row when Lance can't apply the filter to a column's type). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls (including reads with a matching `output={...}` dictionary on ordinary files). It doesn't apply when you pass `column` or a list/model `output`, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 

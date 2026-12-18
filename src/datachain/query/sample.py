@@ -1,5 +1,5 @@
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 _SAMPLE_HASH_MASK_53 = (1 << 53) - 1
 _SAMPLE_HASH_SCALE_53 = float(1 << 53)
+_STRATUM_ROUND_SALT = 0x517CC1B727220A95
+_ROUND_EPS = 1e-12
 
 
 def _deterministic_u_expr(
@@ -145,6 +147,172 @@ def _stratum_eq(col: ColumnElement, val: Any) -> ColumnElement:
     return col == val
 
 
+def _ensure_row_keys(
+    base_sub: sa.Subquery, by_cols: tuple[str, ...]
+) -> tuple[sa.Subquery, tuple[str, ...]]:
+    if by_cols:
+        return base_sub, by_cols
+    if "sys__id" in base_sub.c:
+        return base_sub, ("sys__id",)
+    rid_label = _unique_label("__dc_sample_rid", set(base_sub.c.keys()))
+    order_cols = [sa.nulls_last(c) for c in base_sub.c if _is_orderable_leaf(c)] or None
+    row_id = sa.cast(f.row_number().over(order_by=order_cols), sql_types.Int64()).label(
+        rid_label
+    )
+    return (
+        sa.select(*base_sub.c, row_id).select_from(base_sub).subquery(),
+        (rid_label,),
+    )
+
+
+def _prepare_stratum_checked_query(
+    base_query: Select,
+    orig_col_names: list[str],
+    by_cols: tuple[str, ...],
+    strata_cols: tuple[str, ...],
+    materialize: bool,
+    state: "QueryState",
+    temp_tables: list[str],
+) -> Select:
+    non_by_strata = tuple(c for c in strata_cols if c not in by_cols)
+    if not (by_cols and non_by_strata):
+        return base_query
+    prepared_query = base_query
+    if materialize:
+        has_orig_sys_id = "sys__id" in orig_col_names
+        orig_sys_label = (
+            _unique_label("__dc_orig_sys_id", set(orig_col_names))
+            if has_orig_sys_id
+            else None
+        )
+        sub_cols = base_query.subquery().columns
+        insert_query = (
+            sa.select(
+                *(
+                    sub_cols[name].label(orig_sys_label)
+                    if name == "sys__id" and orig_sys_label
+                    else sub_cols[name]
+                    for name in orig_col_names
+                )
+            )
+            if has_orig_sys_id
+            else base_query
+        )
+        columns = [
+            Column(
+                orig_sys_label if c.name == "sys__id" and orig_sys_label else c.name,
+                c.type,
+            )
+            for c in sub_cols
+        ]
+        temp_table = state.warehouse.create_dataset_rows_table(
+            state.warehouse.temp_table_name(), columns=columns
+        )
+        temp_tables.append(temp_table.name)
+        # Let temp_table synthesize unique PK sys__id while keeping
+        # original (possibly duplicated) sys__id under orig_sys_label.
+        state.warehouse.insert_into(
+            temp_table,
+            insert_query,
+            preserve_sys_ids=False,
+        )
+        prepared_query = sa.select(
+            *(
+                temp_table.c[orig_sys_label].label("sys__id")
+                if name == "sys__id" and orig_sys_label
+                else temp_table.c[name]
+                for name in orig_col_names
+            )
+        )
+    _check_stratum_group_integrity(
+        state.warehouse, prepared_query.subquery(), by_cols, non_by_strata
+    )
+    return prepared_query
+
+
+def _apply_post_chunk(
+    src_sub: sa.Subquery,
+    out_cols: Sequence[ColumnElement],
+    selected_names: Sequence[str],
+    pred: ColumnElement | None,
+    u_label: str,
+    key_names: tuple[str, ...],
+    by_cols: tuple[str, ...],
+    used: set[str],
+    chunk: tuple[int, int] | None,
+) -> Select:
+    if chunk is None:
+        q = sa.select(*out_cols).select_from(src_sub)
+        return q.where(pred) if pred is not None else q
+
+    extra_cols: list[ColumnElement] = []
+    seen_ck = set(selected_names)
+    for name in (u_label, *key_names):
+        if name not in seen_ck:
+            seen_ck.add(name)
+            extra_cols.append(src_sub.c[name])
+    ck_q = sa.select(*out_cols, *extra_cols).select_from(src_sub)
+    if pred is not None:
+        ck_q = ck_q.where(pred)
+    ck_sub = ck_q.subquery()
+    ck_label = _unique_label("__dc_sample_ck", used)
+    ck_rank_fn = f.dense_rank if by_cols else f.row_number
+    order_cols: list[ColumnElement] = [
+        ck_sub.c[u_label],
+        *(sa.nulls_last(ck_sub.c[c]) for c in key_names),
+    ]
+    ck_expr = sa.cast(
+        ck_rank_fn().over(order_by=order_cols),
+        sql_types.Int64(),
+    ).label(ck_label)
+    ranked_sub = sa.select(*ck_sub.c, ck_expr).select_from(ck_sub).subquery()
+    chunk_idx, chunk_total = chunk
+    return (
+        sa.select(*(ranked_sub.c[name] for name in selected_names))
+        .select_from(ranked_sub)
+        .where((ranked_sub.c[ck_label] - 1) % chunk_total == chunk_idx)
+    )
+
+
+def _apply_step_query(
+    query_generator: "QueryGenerator",
+    temp_tables: list[str],
+    state: "QueryState",
+    by_cols: tuple[str, ...],
+    strata_cols: tuple[str, ...],
+    materialize: bool,
+    build_fn: Callable[[Select, list[str]], Select],
+) -> "StepResult":
+    if state.has_finalizing_clause:
+        query_generator = state.emit_boundary(query_generator)
+
+    base_query = cast(
+        "Select",
+        state.warehouse.normalize_limit_offset(query_generator.select()),
+    )
+    orig_col_names = [c.name for c in base_query.selected_columns]
+    prepared_query = _prepare_stratum_checked_query(
+        base_query,
+        orig_col_names,
+        by_cols,
+        strata_cols,
+        materialize,
+        state,
+        temp_tables,
+    )
+    built_query = state.warehouse.normalize_limit_offset(
+        build_fn(prepared_query, orig_col_names)
+    )
+    final_sub = built_query.subquery()
+    new_query = sa.select(*final_sub.c).select_from(final_sub)
+    state.reset()
+
+    def q(*columns):
+        return new_query.with_only_columns(*columns)
+
+    return step_result(q, new_query.selected_columns)
+
+
 @frozen
 class SQLSample(Step):
     """Deterministic, group-preserving, and stratified SQL sampling step."""
@@ -157,6 +325,8 @@ class SQLSample(Step):
     prob_col: str | None = None
     materialize: bool = False
     chunk: tuple[int, int] | None = None
+
+    _ensure_row_keys = staticmethod(_ensure_row_keys)
 
     def used_columns(self) -> set[str]:
         return (set(self.by_cols) if self.by_cols else {"sys__id"}) | set(
@@ -212,28 +382,8 @@ class SQLSample(Step):
         expr = sa.case(*whens, else_=sa.literal(zero)) if whens else sa.literal(zero)
         return sa.type_coerce(expr, col_type)
 
-    @staticmethod
-    def _ensure_row_keys(
-        base_sub: sa.Subquery, by_cols: tuple[str, ...]
-    ) -> tuple[sa.Subquery, tuple[str, ...]]:
-        if by_cols:
-            return base_sub, by_cols
-        if "sys__id" in base_sub.c:
-            return base_sub, ("sys__id",)
-        rid_label = _unique_label("__dc_sample_rid", set(base_sub.c.keys()))
-        order_cols = [
-            sa.nulls_last(c) for c in base_sub.c if _is_orderable_leaf(c)
-        ] or None
-        row_id = sa.cast(
-            f.row_number().over(order_by=order_cols), sql_types.Int64()
-        ).label(rid_label)
-        return (
-            sa.select(*base_sub.c, row_id).select_from(base_sub).subquery(),
-            (rid_label,),
-        )
-
     def _build_query(self, base_query: Select, orig_col_names: list[str]) -> Select:
-        base_sub, key_names = self._ensure_row_keys(base_query.subquery(), self.by_cols)
+        base_sub, key_names = _ensure_row_keys(base_query.subquery(), self.by_cols)
         used = set(base_sub.c.keys())
         u_label = _unique_label("__dc_sample_u", used)
         u_expr = _deterministic_u_expr(
@@ -327,33 +477,16 @@ class SQLSample(Step):
             )
             selected_names.append(self.prob_col)
 
-        if self.chunk is None:
-            return sa.select(*out_cols).select_from(src_sub).where(pred)
-
-        extra_cols: list[ColumnElement] = []
-        seen_ck = set(selected_names)
-        for name in (u_label, *key_names):
-            if name not in seen_ck:
-                seen_ck.add(name)
-                extra_cols.append(src_sub.c[name])
-        ck_sub = (
-            sa.select(*out_cols, *extra_cols)
-            .select_from(src_sub)
-            .where(pred)
-            .subquery()
-        )
-        ck_label = _unique_label("__dc_sample_ck", used)
-        ck_rank_fn = f.dense_rank if self.by_cols else f.row_number
-        ck_expr = sa.cast(
-            ck_rank_fn().over(order_by=_order_cols(ck_sub)),
-            sql_types.Int64(),
-        ).label(ck_label)
-        ranked_sub = sa.select(*ck_sub.c, ck_expr).select_from(ck_sub).subquery()
-        chunk_idx, chunk_total = self.chunk
-        return (
-            sa.select(*(ranked_sub.c[name] for name in selected_names))
-            .select_from(ranked_sub)
-            .where((ranked_sub.c[ck_label] - 1) % chunk_total == chunk_idx)
+        return _apply_post_chunk(
+            src_sub,
+            out_cols,
+            selected_names,
+            pred,
+            u_label,
+            key_names,
+            self.by_cols,
+            used,
+            self.chunk,
         )
 
     def apply(
@@ -363,85 +496,245 @@ class SQLSample(Step):
         state: "QueryState",
         **kwargs,
     ) -> "StepResult":
-        if state.has_finalizing_clause:
-            query_generator = state.emit_boundary(query_generator)
-
-        base_query = cast(
-            "Select",
-            state.warehouse.normalize_limit_offset(query_generator.select()),
+        return _apply_step_query(
+            query_generator,
+            temp_tables,
+            state,
+            self.by_cols,
+            self.strata_cols,
+            self.materialize,
+            self._build_query,
         )
-        orig_col_names = [c.name for c in base_query.selected_columns]
-        prepared_query = base_query
-        non_by_strata = tuple(c for c in self.strata_cols if c not in self.by_cols)
 
-        if self.by_cols and non_by_strata:
-            check_src: Any
-            if self.materialize:
-                has_orig_sys_id = "sys__id" in orig_col_names
-                orig_sys_label = (
-                    _unique_label("__dc_orig_sys_id", set(orig_col_names))
-                    if has_orig_sys_id
-                    else None
-                )
-                sub_cols = base_query.subquery().columns
-                insert_query = (
-                    sa.select(
-                        *(
-                            sub_cols[name].label(orig_sys_label)
-                            if name == "sys__id" and orig_sys_label
-                            else sub_cols[name]
-                            for name in orig_col_names
-                        )
-                    )
-                    if has_orig_sys_id
-                    else base_query
-                )
-                columns = [
-                    Column(
-                        orig_sys_label
-                        if c.name == "sys__id" and orig_sys_label
-                        else c.name,
-                        c.type,
-                    )
-                    for c in sub_cols
-                ]
-                temp_table = state.warehouse.create_dataset_rows_table(
-                    state.warehouse.temp_table_name(), columns=columns
-                )
-                temp_tables.append(temp_table.name)
-                # Let temp_table synthesize unique PK sys__id while keeping
-                # original (possibly duplicated) sys__id under orig_sys_label.
-                state.warehouse.insert_into(
-                    temp_table,
-                    insert_query,
-                    preserve_sys_ids=False,
-                )
-                prepared_query = sa.select(
-                    *(
-                        temp_table.c[orig_sys_label].label("sys__id")
-                        if name == "sys__id" and orig_sys_label
-                        else temp_table.c[name]
-                        for name in orig_col_names
-                    )
-                )
-                check_src = prepared_query.subquery()
-            else:
-                check_src = prepared_query.subquery()
-            _check_stratum_group_integrity(
-                state.warehouse, check_src, self.by_cols, non_by_strata
+
+@frozen
+class SQLSplit(Step):
+    """Deterministic, group-preserving, and stratified SQL dataset split step."""
+
+    seed: int
+    cum_weights: tuple[float, ...]
+    by_cols: tuple[str, ...]
+    strata_cols: tuple[str, ...]
+    exact: bool
+    split_index: int | None = None
+    split_col: str | None = None
+    labels: tuple[int, ...] | tuple[str, ...] | None = None
+    materialize: bool = False
+    chunk: tuple[int, int] | None = None
+
+    def used_columns(self) -> set[str]:
+        return (set(self.by_cols) if self.by_cols else {"sys__id"}) | set(
+            self.strata_cols
+        )
+
+    def with_chunk(self, index: int, total: int) -> "SQLSplit":
+        return attrs.evolve(self, chunk=(index, total))
+
+    def hash_inputs(self) -> str:
+        payload = (
+            self.seed,
+            self.cum_weights,
+            self.by_cols,
+            self.strata_cols,
+            self.exact,
+            self.split_index,
+            self.split_col,
+            self.labels,
+            self.materialize,
+            self.chunk,
+        )
+        return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()
+
+    def _active_splits(self) -> list[tuple[int, float, int | str]]:
+        assert self.labels is not None
+        return [
+            (i, hi, self.labels[i])
+            for i, hi in enumerate(self.cum_weights)
+            if (0.0 if i == 0 else self.cum_weights[i - 1]) < hi
+        ]
+
+    def _label_col_type(self) -> SQLType:
+        assert self.labels is not None
+        return (
+            sql_types.String() if isinstance(self.labels[0], str) else sql_types.Int64()
+        )
+
+    def _split_bounds(self) -> tuple[float, float]:
+        assert self.split_index is not None
+        lo = 0.0 if self.split_index == 0 else self.cum_weights[self.split_index - 1]
+        return lo, self.cum_weights[self.split_index]
+
+    def _build_hash_expr(
+        self, u_col: ColumnElement, lo: float, hi: float
+    ) -> tuple[ColumnElement | None, ColumnElement | None]:
+        if self.split_col is None:
+            if lo == 0.0 and hi == 1.0:
+                return None, None
+            if lo == 0.0:
+                return u_col < sa.literal(hi), None
+            if hi == 1.0:
+                return u_col >= sa.literal(lo), None
+            return sa.and_(u_col >= sa.literal(lo), u_col < sa.literal(hi)), None
+        active = self._active_splits()
+        if len(active) == 1:
+            return None, sa.literal(active[0][2])
+        whens = [
+            (u_col < sa.literal(cut_hi), sa.literal(lbl))
+            for _, cut_hi, lbl in active[:-1]
+        ]
+        return None, sa.case(*whens, else_=sa.literal(active[-1][2]))
+
+    def _build_exact_expr(
+        self,
+        src_sub: sa.Subquery,
+        u_label: str,
+        key_names: tuple[str, ...],
+        r_label: str | None,
+        used: set[str],
+        lo: float,
+        hi: float,
+    ) -> tuple[sa.Subquery, ColumnElement | None, ColumnElement | None]:
+        order_cols: list[ColumnElement] = [
+            src_sub.c[u_label],
+            *(sa.nulls_last(src_sub.c[c]) for c in key_names),
+        ]
+        rn_label = _unique_label("__dc_split_rn", used)
+        part_cols = [src_sub.c[c] for c in self.strata_cols] or None
+        rank_fn = f.dense_rank if self.by_cols else f.row_number
+        rn_expr = sa.cast(
+            rank_fn().over(partition_by=part_cols, order_by=order_cols),
+            sql_types.Int64(),
+        ).label(rn_label)
+        src_sub = sa.select(*src_sub.c, rn_expr).select_from(src_sub).subquery()
+
+        ns_label = _unique_label("__dc_split_ns", used)
+        ns_part = [src_sub.c[c] for c in self.strata_cols] or None
+        ns_expr = sa.cast(
+            f.max(src_sub.c[rn_label]).over(partition_by=ns_part),
+            sql_types.Int64(),
+        ).label(ns_label)
+        src_sub = sa.select(*src_sub.c, ns_expr).select_from(src_sub).subquery()
+
+        rn_col = src_sub.c[rn_label]
+        ns_float = sa.cast(src_sub.c[ns_label], sql_types.Float())
+        offset_expr: ColumnElement = (
+            src_sub.c[r_label] if r_label is not None else sa.literal(0.5 + _ROUND_EPS)
+        )
+
+        def _cut(c: float) -> ColumnElement:
+            return sa.cast(sa.literal(c) * ns_float + offset_expr, sql_types.Int64())
+
+        if self.split_col is None:
+            if lo == 0.0:
+                return src_sub, rn_col <= _cut(hi), None
+            if hi == 1.0:
+                return src_sub, rn_col > _cut(lo), None
+            return src_sub, sa.and_(rn_col > _cut(lo), rn_col <= _cut(hi)), None
+
+        active = self._active_splits()
+        whens = [
+            (rn_col <= _cut(cut_hi), sa.literal(lbl)) for _, cut_hi, lbl in active[:-1]
+        ]
+        return src_sub, None, sa.case(*whens, else_=sa.literal(active[-1][2]))
+
+    def _typed_label(self, expr: ColumnElement) -> ColumnElement:
+        label_type = self._label_col_type()
+        if isinstance(label_type, sql_types.Int64):
+            return sa.cast(expr, label_type)
+        return sa.type_coerce(expr, label_type)
+
+    def _build_query(self, base_query: Select, orig_col_names: list[str]) -> Select:
+        raw_sub = base_query.subquery()
+        lo, hi = self._split_bounds() if self.split_col is None else (0.0, 0.0)
+        if self.split_col is None and lo >= hi:
+            return (
+                sa.select(*(raw_sub.c[name] for name in orig_col_names))
+                .select_from(raw_sub)
+                .where(sa.literal(0) == sa.literal(1))
             )
 
-        built_query = state.warehouse.normalize_limit_offset(
-            self._build_query(prepared_query, orig_col_names)
+        trivial_all = (self.split_col is None and lo == 0.0 and hi == 1.0) or (
+            self.split_col is not None and len(self._active_splits()) == 1
         )
-        final_sub = built_query.subquery()
-        new_query = sa.select(*final_sub.c).select_from(final_sub)
-        state.reset()
+        if trivial_all and self.chunk is None:
+            selected = [name for name in orig_col_names if name != self.split_col]
+            cols: list[ColumnElement] = [raw_sub.c[name] for name in selected]
+            if self.split_col is not None:
+                cols.append(
+                    self._typed_label(sa.literal(self._active_splits()[0][2])).label(
+                        self.split_col
+                    )
+                )
+            return sa.select(*cols).select_from(raw_sub)
 
-        def q(*columns):
-            return new_query.with_only_columns(*columns)
+        base_sub, key_names = _ensure_row_keys(raw_sub, self.by_cols)
+        used = set(base_sub.c.keys())
+        u_label = _unique_label("__dc_split_u", used)
+        u_expr = _deterministic_u_expr(
+            self.seed, [base_sub.c[c] for c in key_names]
+        ).label(u_label)
 
-        return step_result(q, new_query.selected_columns)
+        need_windows = self.exact and not trivial_all
+
+        extra_base: list[ColumnElement] = [u_expr]
+        r_label: str | None = None
+        if need_windows and self.strata_cols:
+            r_label = _unique_label("__dc_split_r", used)
+            round_u = _deterministic_u_expr(
+                self.seed ^ _STRATUM_ROUND_SALT,
+                [base_sub.c[c] for c in self.strata_cols],
+            )
+            extra_base.append(
+                (
+                    round_u * sa.literal(1.0 - 2.0 * _ROUND_EPS)
+                    + sa.literal(_ROUND_EPS)
+                ).label(r_label)
+            )
+
+        src_sub = sa.select(*base_sub.c, *extra_base).select_from(base_sub).subquery()
+
+        if need_windows:
+            src_sub, pred, label_expr = self._build_exact_expr(
+                src_sub, u_label, key_names, r_label, used, lo, hi
+            )
+        else:
+            pred, label_expr = self._build_hash_expr(src_sub.c[u_label], lo, hi)
+
+        selected_names = [name for name in orig_col_names if name != self.split_col]
+        out_cols: list[ColumnElement] = [src_sub.c[name] for name in selected_names]
+        if self.split_col is not None:
+            assert label_expr is not None
+            out_cols.append(self._typed_label(label_expr).label(self.split_col))
+            selected_names.append(self.split_col)
+
+        return _apply_post_chunk(
+            src_sub,
+            out_cols,
+            selected_names,
+            pred,
+            u_label,
+            key_names,
+            self.by_cols,
+            used,
+            self.chunk,
+        )
+
+    def apply(
+        self,
+        query_generator: "QueryGenerator",
+        temp_tables: list[str],
+        state: "QueryState",
+        **kwargs,
+    ) -> "StepResult":
+        return _apply_step_query(
+            query_generator,
+            temp_tables,
+            state,
+            self.by_cols,
+            self.strata_cols,
+            self.materialize,
+            self._build_query,
+        )
 
 
 @frozen
