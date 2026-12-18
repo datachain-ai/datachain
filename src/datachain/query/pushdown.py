@@ -240,7 +240,7 @@ def narrow_step(
         src.output.db_signals(),
         table=table,
         stable_row_ids=True,
-        allow_limit=src.is_external,
+        allow_limit=src.supports_limit_pushdown,
     )
     if req is None or (res := src.narrow(req)) is None:
         return step

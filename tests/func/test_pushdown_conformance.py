@@ -463,3 +463,335 @@ def test_filter_pushdown_hf_metadata_output_dict(tmp_dir, catalog, monkeypatch):
             res.append(_rows(c.filter(C("id") == 2), "id", "x"))
         assert calls == []
     assert res[0] == res[1] == [(2, 1)]
+
+
+def test_column_pruning_group_runs_pair_by_unnest_select_except_unit():
+    from datachain.data_storage.warehouse import UnnestColumnSpec
+    from datachain.query.group_runs import SQLGroupRuns
+    from datachain.query.pair_by import SQLPairBy
+    from datachain.query.unnest import SQLUnnest
+    from datachain.sql.types import Int64
+
+    known = ("gid", "t", "speed", "score", "tb", "val", "vtag", "items", "extra")
+
+    # SQLGroupRuns bounds columns and reports all referenced input columns.
+    gr = SQLGroupRuns(
+        where=C("speed") > 10,
+        partition_cols=("gid",),
+        order_by=(C("t"),),
+        time_col="t",
+        aggregates=(sa.func.max(C("score")).label("max_score"),),
+        agg_input_cols=("score",),
+    )
+    assert gr.bounds_columns is True
+    assert pd.build_request([gr], known) == pd.ReadRequest(
+        frozenset({"gid", "t", "speed", "score"}), ()
+    )
+    gr_raw = SQLGroupRuns(
+        where=sa.text("speed > 10"),
+        partition_cols=("gid",),
+        order_by=(C("t"),),
+    )
+    assert gr_raw.used_columns() is None
+    assert pd.build_request([gr_raw], known) is None
+
+    # SQLPairBy bounds columns and reports by, value, tag, score, and tie_break cols.
+    pb = SQLPairBy(
+        by_cols=("gid",),
+        value_cols=(("val", ""),),
+        score_expr=C("score"),
+        score_nullable=False,
+        tie_break=((C("tb"), False, False),),
+        value_tag_expr=("vtag", "arm", None),
+    )
+    assert pb.bounds_columns is True
+    assert pd.build_request([pb], known) == pd.ReadRequest(
+        frozenset({"gid", "val", "score", "tb", "vtag"}), ()
+    )
+    pb_raw = SQLPairBy(
+        by_cols=("gid",),
+        value_cols=(("val", ""),),
+        score_expr=sa.text("score"),
+        score_nullable=False,
+    )
+    assert pb_raw.used_columns() is None
+    assert pd.build_request([pb_raw], known) is None
+
+    # SQLUnnest does NOT bound columns on its own, but keeps source_col when followed
+    # by a bounding step.
+    un = SQLUnnest(
+        source_col="items",
+        output_columns=(UnnestColumnSpec(name="item", sql_type=Int64()),),
+    )
+    assert un.bounds_columns is False
+    assert un.used_columns() == {"items"}
+    assert pd.build_request([un], known) is None
+    assert pd.build_request([un, ds.SQLSelect((C("item"),))], known) == pd.ReadRequest(
+        frozenset({"items"}), ()
+    )
+    assert pd.build_request([un, ds.SQLCount()], known) == pd.ReadRequest(
+        frozenset({"items"}), ()
+    )
+
+    # SQLSelectExcept does NOT bound columns on its own, but preserves pruning when
+    # followed by a bounding step.
+    se = ds.SQLSelectExcept(("extra",))  # type: ignore[arg-type]
+    assert se.bounds_columns is False
+    assert se.used_columns() == set()
+    assert pd.build_request([se], known) is None
+    assert pd.build_request([se, ds.SQLSelect((C("gid"),))], known) == pd.ReadRequest(
+        frozenset({"gid"}), ()
+    )
+    assert pd.build_request(
+        [se, ds.SQLGroupBy((sa.func.count().label("cnt"),), (C("gid"),))], known
+    ) == pd.ReadRequest(frozenset({"gid"}), ())
+
+    # Dropping sys__* columns aborts pruning so SQLCount never emits an empty SELECT.
+    se_sys = ds.SQLSelectExcept(("sys__id", "sys__rand", "gid"))  # type: ignore[arg-type]
+    assert se_sys.used_columns() is None
+    assert pd.build_request([se_sys, ds.SQLCount()], known) is None
+
+
+def test_parquet_column_pruning_group_runs(tmp_dir, catalog, arrow_reads):
+    p = tmp_dir / "runs.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "gid": ["a", "a", "a", "b", "b"],
+                "t": [1, 2, 3, 1, 2],
+                "speed": [12, 15, 2, 20, 25],
+                "metric": [1.0, 3.0, 5.0, 2.0, 4.0],
+                "extra": ["drop1", "drop2", "drop3", "drop4", "drop5"],
+            }
+        ),
+        p,
+    )
+
+    def _run(session):
+        return (
+            dc.read_parquet(p.as_uri(), session=session, settings={"ephemeral": True})
+            .group_runs(
+                C("speed") > 10,
+                time="t",
+                partition_by="gid",
+                peak=dc.func.max("metric"),
+            )
+            .order_by("gid", "start")
+            .to_list("gid", "start", "end", "count", "peak")
+        )
+
+    arrow_reads.clear()
+    with Session("pushed", catalog=catalog) as s:
+        pushed = _run(s)
+    assert arrow_reads and all(
+        set(cols) == {"gid", "t", "speed", "metric"} for cols in arrow_reads
+    )
+    arrow_reads.clear()
+    with Session("ref", catalog=catalog) as s, unnarrowed():
+        ref = _run(s)
+    assert arrow_reads and all("extra" in cols for cols in arrow_reads)
+    assert pushed == ref == [("a", 1, 2, 2, 3.0), ("b", 1, 2, 2, 4.0)]
+
+
+def test_parquet_column_pruning_pair_by(tmp_dir, catalog, arrow_reads):
+    from datachain.evals import pair_by
+
+    p = tmp_dir / "pairs.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "prompt": ["p1", "p1", "p2", "p2"],
+                "response": ["good1", "bad1", "good2", "bad2"],
+                "score": [0.9, 0.1, 0.8, 0.2],
+                "extra": ["drop1", "drop2", "drop3", "drop4"],
+            }
+        ),
+        p,
+    )
+
+    def _run(session):
+        chain = dc.read_parquet(
+            p.as_uri(), session=session, settings={"ephemeral": True}
+        )
+        return (
+            pair_by(chain, by="prompt", value="response", score="score")
+            .order_by("prompt")
+            .to_list("prompt", "high", "low", "high_score", "low_score")
+        )
+
+    arrow_reads.clear()
+    with Session("pushed", catalog=catalog) as s:
+        pushed = _run(s)
+    assert arrow_reads and all(
+        set(cols) == {"prompt", "response", "score"} for cols in arrow_reads
+    )
+    arrow_reads.clear()
+    with Session("ref", catalog=catalog) as s, unnarrowed():
+        ref = _run(s)
+    assert arrow_reads and all("extra" in cols for cols in arrow_reads)
+    assert (
+        pushed
+        == ref
+        == [
+            ("p1", "good1", "bad1", 0.9, 0.1),
+            ("p2", "good2", "bad2", 0.8, 0.2),
+        ]
+    )
+
+
+def test_parquet_column_pruning_unnest(tmp_dir, catalog, arrow_reads):
+    from datachain.data_storage.warehouse import AbstractWarehouse
+
+    if type(catalog.warehouse).unnest_query is AbstractWarehouse.unnest_query:
+        pytest.skip("unnest_query not implemented on this warehouse")
+
+    p = tmp_dir / "unnest.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "items": [[10, 20], [30], []],
+                "doc": [
+                    {"tags": ["x", "y"]},
+                    {"tags": ["z"]},
+                    {"tags": []},
+                ],
+                "extra": ["drop1", "drop2", "drop3"],
+            }
+        ),
+        p,
+    )
+
+    def _read(session):
+        return dc.read_parquet(
+            p.as_uri(), session=session, settings={"ephemeral": True}
+        )
+
+    # unnest(...).select("item") reads only "items".
+    arrow_reads.clear()
+    with Session("u1", catalog=catalog) as s:
+        pushed = (
+            _read(s)
+            .unnest("items", output="item")
+            .select("item")
+            .order_by("item")
+            .to_values("item")
+        )
+    assert arrow_reads and all(cols == ["items"] for cols in arrow_reads)
+    with Session("u1ref", catalog=catalog) as s, unnarrowed():
+        ref = (
+            _read(s)
+            .unnest("items", output="item")
+            .select("item")
+            .order_by("item")
+            .to_values("item")
+        )
+    assert pushed == ref == [10, 20, 30]
+
+    # unnest(...).group_by(...) reads only partition_by + source_col.
+    arrow_reads.clear()
+    with Session("u2", catalog=catalog) as s:
+        pushed_gb = (
+            _read(s)
+            .unnest("items", output="item")
+            .group_by(total=dc.func.sum("item"), partition_by="id")
+            .order_by("id")
+            .to_list("id", "total")
+        )
+    assert arrow_reads and all(set(cols) == {"id", "items"} for cols in arrow_reads)
+    with Session("u2ref", catalog=catalog) as s, unnarrowed():
+        ref_gb = (
+            _read(s)
+            .unnest("items", output="item")
+            .group_by(total=dc.func.sum("item"), partition_by="id")
+            .order_by("id")
+            .to_list("id", "total")
+        )
+    assert pushed_gb == ref_gb == [(1, 30), (2, 30)]
+
+    # unnest(...).count() still reads "items" (row count depends on list lengths).
+    arrow_reads.clear()
+    with Session("u3", catalog=catalog) as s:
+        assert _read(s).unnest("items", output="item").count() == 3
+    assert arrow_reads and all(cols == ["items"] for cols in arrow_reads)
+
+    # Nested struct unnest keeps parent struct column and prunes siblings.
+    arrow_reads.clear()
+    with Session("u4", catalog=catalog) as s:
+        tags = (
+            _read(s)
+            .unnest("doc.tags", output="tag")
+            .select("id", "tag")
+            .order_by("id", "tag")
+            .to_list("id", "tag")
+        )
+    assert arrow_reads and all(set(cols) == {"id", "doc"} for cols in arrow_reads)
+    assert tags == [(1, "x"), (1, "y"), (2, "z")]
+
+    # Unbounded unnest does NOT prune sibling columns.
+    arrow_reads.clear()
+    with Session("u5", catalog=catalog) as s:
+        rows = (
+            _read(s)
+            .unnest("items", output="item")
+            .order_by("id", "item")
+            .to_list("id", "item", "extra")
+        )
+    assert arrow_reads and all("extra" in cols for cols in arrow_reads)
+    assert rows == [(1, 10, "drop1"), (1, 20, "drop1"), (2, 30, "drop2")]
+
+
+def test_parquet_column_pruning_select_except(tmp_dir, catalog, arrow_reads):
+    p = tmp_dir / "se.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "tmp": [10, 20, 30],
+                "extra": ["drop1", "drop2", "drop3"],
+            }
+        ),
+        p,
+    )
+
+    def _read(session):
+        return dc.read_parquet(
+            p.as_uri(), session=session, settings={"ephemeral": True}
+        )
+
+    # DataChain.select_except("tmp") drops "tmp" via SQLSelect(["id", "extra"]).
+    arrow_reads.clear()
+    with Session("se1", catalog=catalog) as s:
+        ids = _read(s).select_except("tmp").order_by("id").to_values("id")
+    assert arrow_reads and all(set(cols) == {"id", "extra"} for cols in arrow_reads)
+    assert ids == [1, 2, 3]
+
+    # Direct DatasetQuery.select_except (SQLSelectExcept step) + select("id")
+    # reads only "id".
+    arrow_reads.clear()
+    with Session("se2", catalog=catalog) as s:
+        q = _read(s)._query.select_except("tmp").select("id").order_by("id")
+        assert any(isinstance(st, ds.SQLSelectExcept) for st in q.steps)
+        assert [r[0] for r in q.db_results()] == [1, 2, 3]
+    assert arrow_reads and all(cols == ["id"] for cols in arrow_reads)
+
+    # SQLSelectExcept followed by SQLGroupBy reads only the grouped column.
+    arrow_reads.clear()
+    with Session("se3", catalog=catalog) as s:
+        q = (
+            _read(s)
+            ._query.select_except("tmp")
+            .group_by((sa.func.count().label("cnt"),), (C("id"),))
+            .order_by("id")
+        )
+        assert any(isinstance(st, ds.SQLSelectExcept) for st in q.steps)
+        assert [(r[0], r[1]) for r in q.db_results()] == [(1, 1), (2, 1), (3, 1)]
+    assert arrow_reads and all(cols == ["id"] for cols in arrow_reads)
+
+    # SQLSelectExcept as the last step (no bounding step after) keeps all columns.
+    arrow_reads.clear()
+    with Session("se4", catalog=catalog) as s:
+        q = _read(s)._query.select_except("tmp").order_by("id")
+        rows = q.db_results()
+        assert len(rows) == 3
+    assert arrow_reads and all("extra" in cols for cols in arrow_reads)

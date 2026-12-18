@@ -45,6 +45,9 @@ class SQLUnnest(Step):
         ]
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
+    def used_columns(self) -> set[str]:
+        return {self.source_col}
+
     def apply(
         self,
         query_generator: "QueryGenerator",

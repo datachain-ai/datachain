@@ -425,6 +425,10 @@ class UDFBase(AbstractUDF):
     def is_external(self) -> bool:
         return self._is_external
 
+    @property
+    def supports_limit_pushdown(self) -> bool:
+        return self.is_external
+
     def narrow(self, request: "ReadRequest") -> "Narrowed[Self] | None":
         """Return a narrowed copy of this source and the terms it pushed, or None.
 

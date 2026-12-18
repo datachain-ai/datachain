@@ -1,6 +1,6 @@
 import hashlib
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import sqlalchemy as sa
 from attrs import frozen
@@ -21,7 +21,7 @@ from datachain.hash_utils import hash_column_elements
 from datachain.sql.types import Float, Int64, SQLType
 from datachain.sql.utils import compiler_not_implemented
 
-from .dataset import Step, step_result
+from .dataset import Step, _expr_columns, step_result
 
 if TYPE_CHECKING:
     from .dataset import QueryGenerator, QueryState, StepResult
@@ -122,6 +122,7 @@ def _referenced_subquery_cols(
 
 @frozen
 class SQLGroupRuns(Step):
+    bounds_columns: ClassVar[bool] = True
     where: ColumnElement
     partition_cols: tuple[str, ...]
     order_by: tuple[ColumnElement, ...]
@@ -150,6 +151,15 @@ class SQLGroupRuns(Step):
             repr(self.agg_input_cols),
         ]
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        expr_cols = _expr_columns((self.where, *self.order_by, *self.aggregates))
+        if expr_cols is None:
+            return None
+        cols = set(self.partition_cols) | set(self.agg_input_cols) | expr_cols
+        if self.time_col is not None:
+            cols.add(self.time_col)
+        return cols
 
     def _build_step1(self, src: sa.Subquery) -> sa.Subquery:
         step1_col_names: list[str] = []

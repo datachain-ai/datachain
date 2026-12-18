@@ -1,3 +1,4 @@
+import pickle
 from importlib.metadata import version
 
 from packaging.version import Version
@@ -35,12 +36,16 @@ except ImportError as exc:
         "  pip install 'datachain[hf]'\n"
     ) from exc
 
+import copy
+import hashlib
+import json
 from datetime import datetime
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, TypeAlias, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeAlias, cast, get_args, get_origin
 
 import PIL
 import pyarrow as pa
+from pydantic import AliasChoices
 
 from datachain.lib.arrow import arrow_type_mapper
 from datachain.lib.data_model import (
@@ -50,12 +55,18 @@ from datachain.lib.data_model import (
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import Generator
 from datachain.lib.utils import normalize_col_names
 from datachain.progress import tqdm
+from datachain.query.pushdown import Narrowed, ReadRequest, kept_signals
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from typing import Self
+
     from pydantic import BaseModel
+    from pydantic.fields import FieldInfo
 
 
 HFDatasetType: TypeAlias = (
@@ -81,6 +92,53 @@ class HFImage(DataModel):
 class HFAudio(DataModel):
     array: list[float]
     sampling_rate: int
+
+
+def _orig_field_name(field_name: str, field_info: "FieldInfo") -> str:
+    alias = field_info.validation_alias
+    if isinstance(alias, AliasChoices) and alias.choices:
+        return str(alias.choices[-1])
+    return field_name
+
+
+def _dataset_identity(ds: HFDatasetType) -> Any:
+    if isinstance(ds, str):
+        return ds
+    if isinstance(ds, (DatasetDict, IterableDatasetDict)):
+        return {k: _dataset_identity(v) for k, v in sorted(ds.items())}
+    if isinstance(ds, Dataset):
+        return ds._fingerprint
+    try:
+        from datasets.fingerprint import Hasher
+
+        return Hasher.hash(ds)
+    except (ImportError, TypeError, ValueError, AttributeError, pickle.PickleError):
+        return repr(ds)
+
+
+def _field_cost(anno: Any, _seen: frozenset[type] = frozenset()) -> int:
+    inner, _ = unwrap_optional(anno)
+    if inner in (int, float, bool) or inner is HFClassLabel:
+        return 0
+    if inner in (str, bytes, datetime):
+        return 1
+    if inner in (HFImage, HFAudio):
+        return 3
+    if get_origin(inner) is list:
+        item = _list_item_type(inner)
+        return max(2, _field_cost(item, _seen))
+    model = ModelStore.to_pydantic(inner)
+    if model is not None and model not in _seen:
+        next_seen = _seen | {model}
+        child_max = max(
+            (
+                _field_cost(info.annotation, next_seen)
+                for info in model.model_fields.values()
+            ),
+            default=2,
+        )
+        return max(2, child_max)
+    return 2
 
 
 class HFGenerator(Generator):
@@ -112,6 +170,134 @@ class HFGenerator(Generator):
         self.split_name = split_name
         self.args = args
         self.kwargs = kwargs
+        self._selected_columns: tuple[str, ...] | None = None
+        self._row_model: type[BaseModel] | None = None
+        self._schema_hash: str | None = None
+        self._row_limit: int | None = limit if limit > 0 else None
+        self._include_split: bool = bool(split_name)
+
+    @property
+    def supports_limit_pushdown(self) -> bool:
+        return True
+
+    def hash(self, include_body: bool = True) -> str:
+        assert self.output is not None
+        full_schema = self._schema_hash or self.output.hash()
+        read = json.dumps(
+            [
+                _dataset_identity(self.ds),
+                self.args,
+                self.kwargs,
+                full_schema,
+                list(self._selected_columns)
+                if self._selected_columns is not None
+                else None,
+                self._row_limit,
+                self.split_name,
+                self._include_split,
+            ],
+            default=repr,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
+
+    def _kept_fields(
+        self,
+        columns: frozenset[str] | None,
+        active_fields: list[str],
+        wrapped_col: str | None,
+    ) -> list[str]:
+        if columns is None:
+            return list(active_fields)
+        assert self.output is not None
+        lower = {c.lower() for c in columns}
+        if wrapped_col is None:
+            exact = frozenset(c for c in self.output.db_signals() if c.lower() in lower)
+            kept_map = kept_signals(self.output.values, exact)
+            return [f for f in active_fields if f in kept_map]
+
+        fields = self.output_schema.model_fields
+        prefix = f"{wrapped_col}__"
+        return [
+            f
+            for f in active_fields
+            if any(
+                f"{prefix}{db_col}".lower() in lower
+                for db_col in SignalSchema(
+                    {f: cast("DataType", fields[f].annotation)}
+                ).db_signals()
+            )
+        ]
+
+    def narrow(self, request: ReadRequest) -> "Narrowed[Self] | None":
+        if self.output is None or self.delta_key:
+            return None
+        fields = self.output_schema.model_fields
+        if not fields or not hasattr(self.output_schema, "_model_fields_by_aliases"):
+            return None
+
+        row_model = self._row_model or self.output_schema
+        wrapped_col: str | None = None
+        if len(self.output.values) == 1:
+            ((only_name, only_type),) = self.output.values.items()
+            if only_type is row_model:
+                wrapped_col = only_name
+
+        active_fields = list(row_model.model_fields)
+        kept_fields = self._kept_fields(request.columns, active_fields, wrapped_col)
+        if not kept_fields:
+            if self._include_split and self.split_name in active_fields:
+                kept_fields = [self.split_name]
+            else:
+                annos = (
+                    {f: fields[f].annotation for f in active_fields}
+                    if wrapped_col is not None
+                    else self.output.values
+                )
+                kept_fields = [min(active_fields, key=lambda f: _field_cost(annos[f]))]
+
+        cols_narrowed = len(kept_fields) < len(active_fields)
+        eff_limit = self._row_limit
+        if request.limit is not None:
+            eff_limit = (
+                request.limit if eff_limit is None else min(eff_limit, request.limit)
+            )
+        limit_narrowed = eff_limit != self._row_limit
+
+        if not cols_narrowed and not limit_narrowed:
+            return None
+
+        projected = copy.copy(self)
+        projected._schema_hash = self._schema_hash or self.output.hash()
+        projected._row_limit = eff_limit
+        if cols_narrowed:
+            kept_set = set(kept_fields)
+            projected._include_split = bool(
+                self.split_name and self.split_name in kept_set
+            )
+            projected._selected_columns = tuple(
+                _orig_field_name(f, fields[f])
+                for f in kept_fields
+                if f != self.split_name
+            )
+            kept_orig = [_orig_field_name(f, fields[f]) for f in kept_fields]
+            if wrapped_col is not None:
+                kept_types = {
+                    f: cast("DataType", fields[f].annotation) for f in kept_fields
+                }
+                narrow_model = dict_to_data_model(
+                    self.output_schema.__name__, kept_types, kept_orig, optional=False
+                )
+                projected.output = SignalSchema({wrapped_col: narrow_model})
+                projected._row_model = narrow_model
+            else:
+                kept_output = {f: self.output.values[f] for f in kept_fields}
+                projected.output = SignalSchema(kept_output)
+                projected._row_model = dict_to_data_model(
+                    self.output_schema.__name__, kept_output, kept_orig
+                )
+        return Narrowed(projected)
 
     def setup(self):
         self.ds_dict = stream_splits(self.ds, *self.args, **self.kwargs)
@@ -119,29 +305,47 @@ class HFGenerator(Generator):
     def process(self, split: str = ""):
         desc = "Parsed Hugging Face dataset"
         ds = self.ds_dict[split]
-        if self.limit > 0:
-            ds = ds.take(self.limit)
         if split:
             desc += f" split '{split}'"
+        row_model = self._row_model or self.output_schema
         model_fields = self.output_schema._model_fields_by_aliases()  # type: ignore[attr-defined]
+        eff_limit = self._row_limit
+        if self._selected_columns == ():
+            if isinstance(ds, Dataset):
+                n = len(ds) if eff_limit is None else min(len(ds), eff_limit)
+                rows_iter: Iterable[dict[str, Any]] = ({} for _ in range(n))
+                features: dict[str, Any] = {}
+            else:
+                ds = ds.select_columns([])
+                if eff_limit is not None:
+                    ds = ds.take(eff_limit)
+                rows_iter = ds
+                features = {}
+        else:
+            if self._selected_columns is not None:
+                ds = ds.select_columns(list(self._selected_columns))
+            if eff_limit is not None:
+                ds = ds.take(eff_limit)
+            rows_iter = ds
+            features = ds.features
         with tqdm(desc=desc, unit=" rows", leave=False) as pbar:
-            for row in ds:
+            for row in rows_iter:
                 output_dict = {}
-                if self.split_name:
+                if self._include_split:
                     output_dict[self.split_name] = split
-                for name, feat in ds.features.items():
+                for name, feat in features.items():
                     normalized_name, info = model_fields[name]
                     anno = info.annotation
                     output_dict[normalized_name] = convert_feature(
                         row[name], feat, anno
                     )
-                row = self.output_schema(**output_dict)
+                result: Any = row_model(**output_dict)
                 if self.output is not None and len(self.output.values) == 1:
                     # A single output signal takes its value, not the whole row.
                     ((name, signal_type),) = self.output.values.items()
-                    if type(row) is not signal_type:
-                        row = getattr(row, name)
-                yield row
+                    if type(result) is not signal_type:
+                        result = getattr(result, name)
+                yield result
                 pbar.update(1)
 
 

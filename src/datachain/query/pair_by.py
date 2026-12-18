@@ -1,7 +1,7 @@
 import hashlib
 import json
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import sqlalchemy as sa
 from attrs import frozen
@@ -14,7 +14,7 @@ from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.hash_utils import hash_column_elements
 from datachain.lib.data_model import TYPE_TAG_FIELD
-from datachain.query.dataset import Step, step_result
+from datachain.query.dataset import Step, _expr_columns, step_result
 from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.sql import types as sql_types
 from datachain.sql.types import Boolean, Int64, SQLType, String
@@ -145,6 +145,7 @@ def _int_margin_sql(
 class SQLPairBy(Step):
     """Zero-join, single-sort, single-pass GROUP BY pairing step."""
 
+    bounds_columns: ClassVar[bool] = True
     by_cols: tuple[str, ...]
     value_cols: tuple[tuple[str, str], ...]
     score_expr: ColumnElement
@@ -176,6 +177,15 @@ class SQLPairBy(Step):
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
+
+    def used_columns(self) -> set[str] | None:
+        expr_cols = _expr_columns((self.score_expr, *(e for e, _, _ in self.tie_break)))
+        if expr_cols is None:
+            return None
+        cols = set(self.by_cols) | {c for c, _ in self.value_cols} | expr_cols
+        if self.value_tag_expr is not None:
+            cols.add(self.value_tag_expr[0])
+        return cols
 
     def _project_inputs(
         self, query_generator: "QueryGenerator"
