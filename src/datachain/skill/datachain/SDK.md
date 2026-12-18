@@ -18,7 +18,7 @@ Core rules, operator cheat sheet, and canonical recipes.
 - **Auth & Studio:** `anon=` auto-detects on `read_storage` (for UDF reads on saved public datasets, wrap in `with dc.Session("anon", client_config={"anon": True}):`). Guard Studio scaling with `if dc.is_studio(): chain = chain.settings(workers=8)`.
 - **Prefetch & memory guardrails:** default `prefetch=16` downloads full files — metadata-only UDFs must not accept `File` (pass `params=["file.path", ...]` or `prefetch=0`; use `file.open(block_size=0)` for header/range reads). `batch_map(batch=N)` with `prefetch=P` can hold up to `(2 * P + 1) * N` prefetched files per worker (no 512 MiB cap) — size `workers`/`batch` to RAM and disk. Stream large outputs with `to_iter()` instead of `to_list()`, and use `.merge()` instead of closing over large dicts in UDFs (avoids cloudpickle blowup).
 - **Live/volatile files:** `.settings(prefetch=0)`, catch `dc.FileChangedError` before `FileNotFoundError`, and call `file.resolve()` (or re-list for reproducible snapshots).
-- **Joins & queries:** `merge()` has no `how=` (use `inner=True` or `full=True`, keyword-only `validate="1:1"|"1:m"|"m:1"|"m:m"`). `dc.func`/`dc.C` work directly in `merge(on=/right_on=)`, `group_by(partition_by=)`, and `order_by()`, whereas `dc.func.window(...)` and `group_runs(partition_by=...)` require column names/`dc.C` (use `.mutate()` first). Keep `.select_except()` after merges; `.save()` or `.persist()` UDF-bearing chains before multi-merge or downstream of `group_by()`.
+- **Joins & queries:** `merge()` has no `how=` (use `inner=True` or `full=True`, keyword-only `validate="1:1"|"1:m"|"m:1"|"m:m"`). `dc.func`/`dc.C` work directly in `merge(on=/right_on=)`, `group_by(partition_by=)`, `order_by()`, and `dc.func.window(partition_by=/order_by=)`, whereas `group_runs(partition_by=...)` requires column names/`dc.C` (use `.mutate()` first). Keep `.select_except()` after merges; `.save()` or `.persist()` UDF-bearing chains before multi-merge or downstream of `group_by()`.
 - **`.filter()` & optional `BaseModel`:** always parenthesize `&`, `|`, `~` with `dc.C("col")` (never Python `and`/`or`/`not`); never test an optional `BaseModel` column with `dc.C("opt").isnot(None)` — filter on a leaf field (`dc.C("opt.status").isnot(None)`) or `dc.func.isnone("opt")` (and never `~dc.func.isnone(...)`).
 
 ## Operator Cheat Sheet
@@ -26,11 +26,14 @@ Core rules, operator cheat sheet, and canonical recipes.
 **Readers:** `read_storage`, `list_storage`, `read_csv` (`header=False` requires `output=`), `read_json`, `read_parquet`, `read_lance`, `read_hf`, `read_pandas`, `read_values`, `read_records`, `read_database` (lazy for URL `SELECT` queries: pushes `.select()` column projection and safe `.filter()` predicates into source SQL; call `.persist()` to read once), `read_dataset`, `dc.register_dataset` / `datachain dataset register` (zero-copy Parquet/Lance/CSV/Hive registration), `dc.describe`.
 
 **Query & reshape (native):**
-- `filter`, `mutate`, `select`, `select_except`, `order_by`, `distinct`, `limit`, `group_by`, `subtract`, `diff`, `file_diff`, `fillna`
+- `filter`, `mutate`, `select`, `select_except`, `order_by`, `distinct`, `limit`, `subtract`, `diff`, `file_diff`, `fillna`
+- `group_by(partition_by=..., having=..., **exprs)` — single-pass SQL aggregation (prefer over `.filter() + .group_by() + .merge()` self-joins):
+  - **Conditional `where=`:** supported on `count`, `sum`, `avg`, `min`, `max`, `any_value`, `count_distinct`, `stddev`, `arg_max`, `arg_min` (not `collect`, `concat`, `xor_agg`). On an empty slice: `count`/`count_distinct` -> `0`; `any_value`/`arg_max`/`arg_min` -> `[]`/`{}` for arrays/dicts and `None` otherwise; other aggregates -> `None`. Use `chain.filter(pred).count()` for scalar chain counts.
+  - **Derived expressions & `having=`:** sibling derived expressions can reference `partition_by` keys or other outputs (use `dc.func.safe_divide` for portable float ratios); `having=` takes boolean predicates over output/partition columns (no direct aggregates in `having=`).
 - `merge(other, on=..., right_on=..., inner=False, full=False, *, validate=None)`
 - `union(other, *, widen=True)` — auto-widens `T <-> T | None` and additive `Optional` fields (`widen=False` for strict equality)
 - `unnest(col, *, output=None, index=None, keep_empty=False)` — top-level replaces source column; nested fields (e.g., `"doc.tags"`) require `output=`
-- `group_runs(cond, time=..., partition_by=..., order_by=..., max_gap=..., **aggs)` — contiguous matching runs emitting `[*partition_by, start, end, duration, count, **aggs]` (`order_by=` is required when `time=` is omitted)
+- `group_runs(cond, time=..., partition_by=..., order_by=..., max_gap=..., **aggs)` — contiguous matching runs emitting `[*partition_by, count, **aggs]` plus `start`, `end`, `duration` when `time=` is provided (`order_by=` is required when `time=` is omitted). `**aggs` accepts aggregates and sibling derived expressions; there is **no `having=` parameter** — chain `.filter(...)` after `group_runs()`.
 - `sample(n=None, *, frac=None, by=None, strata=None, seed=None, prob_col=None)` — **random when `seed=None` in all modes**; pass explicit `seed=<int>` for reproducible splits
 - *Delta chains:* end the incremental stage with `.save("name")` to get a normal (non-delta) chain for `merge`, `group_by`, `distinct`, `diff`, `unnest`, `group_runs`, `sample`, or window functions (never `.persist()`, which bypasses delta). Running `unnest`, `group_runs`, `sample`, `dc.evals.pair_by`, or other restricted ops *inside* a delta chain requires `delta_unsafe=True`.
 
@@ -45,7 +48,10 @@ Core rules, operator cheat sheet, and canonical recipes.
 - `to_storage("./out", placement=...)` — plain `dc.File` defaults to `"fullpath"` (`"filepath"`/`"filename"`/`"etag"`); `"relpath"` requires `dc.TreeFile` (`file.as_tree_file("images/a.jpg")`, `file.content_digest()`), where `"relpath"` is the default
 - `datachain.lib.zip.process_zip` (backed by `dc.ZipVFile`) — virtual ZIP member reads; pair `.gen(file=process_zip)` with `.settings(prefetch=0)` (not set automatically; may fall back to full download if Range is unsupported)
 
-**`dc.func` highlights:** `cosine_distance`, `euclidean_distance`, `count_distinct`, `arg_max`, `arg_min`, `collect`, `json_extract(col, path, result_type=...)`, `case`, `ifelse`, `isnone`, `path.*` (`parent`, `name`, `file_stem`, `file_ext`), `string.*`, `array.*`, and `dc.func.window(partition_by=..., order_by=..., *, rows=..., range_=...)` with `.over(w)`.
+**`dc.func` highlights:**
+- **Aggregates:** conditional-`where=` aggregates listed under `group_by` above, plus `collect`, `concat`
+- **Expressions & math:** `ifelse` (primary 2-branch conditional; `case` for 3+ branches; both accept `dc.C`/`dc.func` branch values), `ifnone(col, default)` (bare string `default` is a literal; `coalesce` for multi-column chains), `isnone`, `safe_divide`, `cosine_distance`, `euclidean_distance`
+- **Paths, strings, JSON, windows:** `json_extract(col, path, result_type=...)`, `path.*` (`parent`, `name`, `file_stem`, `file_ext`), `string.*`, `array.*`, `dc.func.window(partition_by=..., order_by=..., *, rows=..., range_=...)` with `.over(w)`
 
 **File types (`dc.*`):** `File`, `TreeFile`, `TextFile` (`"text"`), `ImageFile` (`"image"` -> `dc.Image`), `VideoFile` (`"video"` -> `dc.Video`, `VideoFrame`, `VideoFragment`), `AudioFile` (`"audio"` -> `dc.Audio`, `AudioFragment`), `McapFile`.
 

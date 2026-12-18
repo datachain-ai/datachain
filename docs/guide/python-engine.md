@@ -167,26 +167,29 @@ chain = (
 
 The keyword argument name in `.setup()` must match the parameter name in the function. The lambda runs once per process at startup, and in Studio again for every task.
 
-Works the same for LLM API clients:
+Works the same for custom HTTP or SDK clients:
 
 ```python
-import google.generativeai as genai
+import httpx
 import datachain as dc
 
 
-def classify(file: dc.File, model: genai.GenerativeModel) -> str:
-    text = file.read_text()
-    response = model.generate_content(f"Classify this document: {text}")
-    return response.text
+def fetch_enrichment(file: dc.File, client: httpx.Client) -> str:
+    resp = client.post("https://api.example.com/classify", content=file.read_bytes())
+    resp.raise_for_status()
+    return resp.json()["category"]
 
 
 chain = (
     dc.read_storage("s3://docs/")
-    .setup(model=lambda: genai.GenerativeModel("gemini-2.0-flash"))
+    .setup(client=lambda: httpx.Client(timeout=30.0))
     .settings(parallel=4)
-    .map(category=classify)
+    .map(category=fetch_enrichment)
 )
 ```
+
+!!! tip "Built-in LLM operations"
+    For LLM inference, classification, scoring, structured extraction, and judging, you don't need `.setup()` client boilerplate — use [`dc.llm.*` and `dc.evals.*`](llm-and-evals.md) directly with `.settings(llm="provider/model")`.
 
 ## Class-Based Lifecycle
 
@@ -295,93 +298,40 @@ chain = (
 )
 ```
 
-### LLM Classification
+### Combining Python UDFs with Built-in LLM Operations
 
-Classify dialog transcripts using an LLM API with parallel workers:
-
-```python
-import os
-from mistralai import Mistral
-import datachain as dc
-
-PROMPT = "Was this dialog successful? Answer in a single word: Success or Failure."
-
-
-def eval_dialogue(file: dc.File) -> bool:
-    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    response = client.chat.complete(
-        model="open-mixtral-8x22b",
-        messages=[
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": file.read()},
-        ],
-    )
-    result = response.choices[0].message.content
-    return result.lower().startswith("success")
-
-
-chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", anon=True)
-    .settings(parallel=4)
-    .map(is_success=eval_dialogue)
-    .save("mistral_evaluations")
-)
-```
-
-### Serializing Full LLM Responses
-
-Save the entire LLM response object as a typed column. Nested fields become queryable at warehouse speed:
+Built-in [`dc.llm.*`](llm-and-evals.md#llm-operations-dcllm), [`dc.checks.*`](llm-and-evals.md#deterministic-checks-dcchecks), and [`dc.evals.judge()`](llm-and-evals.md#llm-as-a-judge-dcevalsjudge) operations compose with ordinary Python UDFs in the same `.map()` pass, with automatic typing, caching, and token/cost tracking:
 
 ```python
-from mistralai.models import ChatCompletionResponse
-import datachain as dc
-
-
-def eval_dialog(file: dc.File) -> ChatCompletionResponse:
-    client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
-    return client.chat.complete(
-        model="open-mixtral-8x22b",
-        messages=[
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": file.read()},
-        ],
-    )
-
-
-chain = (
-    dc.read_storage("gs://datachain-demo/chatbot-KiT/", anon=True)
-    .settings(parallel=4, cache=True)
-    .map(response=eval_dialog)
-    .map(status=lambda response: response.choices[0].message.content.lower()[:7])
-    .save("llm_responses")
-)
-
-# Query nested fields without deserialization
-dc.read_dataset("llm_responses").select("file.path", "status", "response.usage").show(5)
-```
-
-### Structured Output Validation
-
-Use Pydantic to validate LLM outputs before they enter the dataset:
-
-```python
-import datachain as dc
 from pydantic import BaseModel
+import datachain as dc
+
 
 class Analysis(BaseModel):
     sentiment: str
     confidence: float
     topics: list[str]
 
-def analyze(file: dc.File, client) -> Analysis:
-    resp = client.messages.create(model="claude-sonnet-4-6", ...)
-    return Analysis.model_validate_json(resp.content[0].text)
+
+def word_count(file: dc.TextFile) -> int:
+    return len(file.read().split())
+
 
 chain = (
-    dc.read_storage("s3://docs/")
-    .setup(client=lambda: create_anthropic_client())
-    .settings(parallel=4)
-    .map(analysis=analyze)
+    dc.read_storage("s3://docs/", type="text")
+    .settings(llm="anthropic/claude-haiku-4-5", parallel=4)
+    .map(
+        word_count=word_count,
+        analysis=dc.llm.complete(
+            "file",
+            "Extract sentiment, confidence (0..1), and key topics.",
+            schema=Analysis,
+            on_error="null",
+        ),
+        usage=dc.llm.usage(),
+    )
     .save("document_analyses")
 )
 ```
+
+See [LLM, Checks, and Evals](llm-and-evals.md) for classification, multimodal inputs, zero-token checks, cost tracking, and arm comparisons.

@@ -28,30 +28,34 @@ dc.read_storage("gs://datachain-demo").save("datachain-demo")
 ### Basic Operations Example
 
 ```python
-from datachain import read_storage
+import datachain as dc
 
 # Read from storage and process
-dc = (
-    read_storage("s3://my-bucket/images/")
-    .filter(lambda file: file.size > 1000)
-    .map(lambda file: {"path": file.path, "size": file.size})
+chain = (
+    dc.read_storage("s3://my-bucket/images/")
+    .filter(dc.C("file.size") > 1000)
+    .mutate(ext=dc.func.path.file_ext("file.path"))
     .save("processed_images")
 )
 
-print(f"Processed {len(dc)} files")
+print(f"Processed {chain.count()} files")
 ```
 
 ### Working with Multiple Storages
 
 ```python
-from datachain import read_storage
+import datachain as dc
 
 # Access different connected storages
-source_data = read_storage("s3://source-bucket/data/")
-reference_data = read_storage("gs://reference-bucket/metadata/")
+source_data = dc.read_storage("s3://source-bucket/data/")
+reference_data = dc.read_json("gs://reference-bucket/metadata/*.json")
 
-# Process and combine
-result = source_data.merge(reference_data, on="id").save("combined_data")
+# Process and combine by matching file stem to metadata id
+result = source_data.merge(
+    reference_data,
+    on=dc.func.path.file_stem("file.path"),
+    right_on="id",
+).save("combined_data")
 ```
 
 ## Configuring Run Settings
@@ -150,10 +154,10 @@ Results appear in the data table below your script:
 
 Access saved datasets by name:
 ```python
-from datachain import read_dataset
+import datachain as dc
 
 # Later access to saved results
-saved_dc = read_dataset("processed_images")
+saved_dc = dc.read_dataset("processed_images")
 ```
 
 ## Common Patterns
@@ -161,18 +165,28 @@ saved_dc = read_dataset("processed_images")
 ### Processing Images
 
 ```python
-from datachain import read_storage
+import datachain as dc
+from pydantic import BaseModel
 
-dc = (
-    read_storage("s3://images/")
-    .filter(lambda file: file.path.endswith((".jpg", ".png")))
-    .map(
-        lambda file: {
-            "path": file.path,
-            "size": file.size,
-            "extension": file.path.split(".")[-1],
-        }
+
+class ImageSummary(BaseModel):
+    path: str
+    size: int
+    extension: str
+
+
+def summarize_image(path: str, size: int) -> ImageSummary:
+    return ImageSummary(
+        path=path,
+        size=size,
+        extension=path.rsplit(".", 1)[-1],
     )
+
+
+chain = (
+    dc.read_storage("s3://images/", type="image")
+    .filter((dc.C("file.path").glob("*.jpg")) | (dc.C("file.path").glob("*.png")))
+    .map(summary=summarize_image, params=["file.path", "file.size"])
     .save("image_catalog")
 )
 ```
@@ -180,12 +194,15 @@ dc = (
 ### Data Quality Checks
 
 ```python
-from datachain import read_storage
+from datetime import datetime, timezone
+import datachain as dc
 
-dc = (
-    read_storage("gs://data-lake/")
-    .filter(lambda file: file.size > 0)  # Non-empty files
-    .filter(lambda file: file.modified_at > "2024-01-01")  # Recent files
+chain = (
+    dc.read_storage("gs://data-lake/")
+    .filter(dc.C("file.size") > 0)  # Non-empty files
+    .filter(
+        dc.C("file.last_modified") > datetime(2024, 1, 1, tzinfo=timezone.utc)
+    )  # Recent files
     .save("validated_data")
 )
 ```
@@ -193,12 +210,20 @@ dc = (
 ### Batch Processing
 
 ```python
-from datachain import read_storage
+import datachain as dc
 
-# Process data in batches
-for batch in read_storage("s3://large-dataset/").batch(1000):
-    processed = batch.map(transform_function)
-    print(f"Processed batch of {len(processed)} files")
+
+def transform_batch(file: list[dc.File]) -> list[str]:
+    return [transform_function(f) for f in file]
+
+
+# Process data in batches with batch_map()
+processed = (
+    dc.read_storage("s3://large-dataset/")
+    .batch_map(result=transform_batch, batch=1000)
+    .save("processed_dataset")
+)
+print(f"Processed {processed.count()} files")
 ```
 
 ### Skipping Execution

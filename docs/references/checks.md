@@ -14,26 +14,25 @@ Pass any check to `.map()` to get a `Check` column (`status`, `rules`,
 
 ```python
 import datachain as dc
-from datachain import C, checks, evals, func
 
 checked = (
     dc.read_values(text=["Normal reply", "Oops: sk-live1234567890abcdefghij"])
     .settings(parallel=True)
-    .map(leak=checks.secrets("text"))
+    .map(leak=dc.checks.secrets("text"))
     .save("checked")
 )
 # [Check(status="pass", rules=[], details=[], error=None),
 #  Check(status="fail", rules=["openai"], details=["openai@offset 6"], error=None)]
 
 # Filter by status or matched rule at database speed, then grade clean rows:
-openai_leaks = checked.filter(func.array.contains("leak.rules", "openai"))
-failed = checked.filter(C("leak.status") == "fail")
-errors = checked.filter(C("leak.status") == "error")
-flagged_or_error = checked.filter(C("leak.status") != "pass")
+openai_leaks = checked.filter(dc.func.array.contains("leak.rules", "openai"))
+failed = checked.filter(dc.C("leak.status") == "fail")
+errors = checked.filter(dc.C("leak.status") == "error")
+flagged_or_error = checked.filter(dc.C("leak.status") != "pass")
 scored = (
-    checked.filter(C("leak.status") == "pass")
+    checked.filter(dc.C("leak.status") == "pass")
     .settings(llm="openai/gpt-4o-mini")
-    .map(grade=evals.judge("text", "Is the reply helpful?"))
+    .map(grade=dc.evals.judge("text", "Is the reply helpful?"))
 )
 ```
 

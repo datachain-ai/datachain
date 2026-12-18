@@ -34,7 +34,7 @@ print(long_videos.to_list("file.path", "info.duration"))
 |---|---|
 | One-off streaming file count / search | `dc.list_storage(..., versions=False)` |
 | Reusable file inventory or dataset build | `dc.read_storage(...)` |
-| Native filter, projection, join, group, window, sample | `filter`, `mutate`, `merge`, `group_by`, `sample`, `dc.func.*` |
+| Native filter, projection, join, group, window, sample | `filter`, `mutate`, `merge`, `group_by` (`where=` aggs, sibling refs, `having=`), `group_runs`, `sample`, `dc.func.*` (`ifelse`, `ifnone`, `safe_divide`, `coalesce`, ...) |
 | 1:1 Python transform per row | `.map(col=fn)` |
 | Batched model inference (load model once) | `.setup(model=load_fn).batch_map(col=fn, batch=32)` |
 | 1:N expansion keeping parent columns | `.flat_map(col=fn)` (use `.gen()` only to replace schema) |

@@ -105,7 +105,7 @@ import datachain as dc
 # Chain 2 - get all file paths
 (
     dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)
-    .map(path=lambda file: file.path, output=str)
+    .map(path=lambda path: path, params=["file.path"], output=str)
     .save("all_paths")
 )
 ```
@@ -198,7 +198,7 @@ dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True).filter(
 
 # Chain 2 - untouched
 dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True).map(
-    path=lambda file: file.path, output=str
+    path=lambda path: path, params=["file.path"], output=str
 ).save("all_paths")
 # → "all_paths" is reused, only "large_files" recomputes
 ```

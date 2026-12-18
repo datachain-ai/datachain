@@ -4,31 +4,27 @@ To run this example, install:
 `datachain[examples]`
 
 It demonstrates how to use DataChain models like Audio, AudioFile,
-and AudioFragment to efficiently access audio files, chunk them into
-fragments, pass them to a model to get text.
+and AudioFragment to efficiently access audio files, extract fragments,
+and pass them to a model to transcribe text.
 """
-
-from collections.abc import Iterator
 
 import torch
 from transformers import Pipeline, pipeline
 
 import datachain as dc
-from datachain import Audio, AudioFile, AudioFragment, C
 
 
-def info(file: AudioFile) -> Audio:
+def info(file: dc.AudioFile) -> dc.Audio:
     return file.get_info()
 
 
-def fragments(file: AudioFile, meta: Audio) -> Iterator[AudioFragment]:
+def extract_fragment(file: dc.AudioFile, meta: dc.Audio) -> dc.AudioFragment:
     start = meta.duration / 3
-    fragment = file.get_fragment(start, start + 10)
-    yield fragment
+    return file.get_fragment(start, start + 10)
 
 
-def process(fragment: AudioFragment, pipeline: Pipeline) -> str:
-    audio_array, _ = fragment.get_np()
+def process(fragment: dc.AudioFragment, pipeline: Pipeline) -> str:
+    audio_array, sampling_rate = fragment.get_np()
 
     # Convert to mono if stereo (average the channels)
     if len(audio_array.shape) > 1 and audio_array.shape[1] > 1:
@@ -39,26 +35,26 @@ def process(fragment: AudioFragment, pipeline: Pipeline) -> str:
         audio_array = audio_array.squeeze()
     audio_array = audio_array.astype("float32")
 
-    # Use chunk_length_s to avoid the stride=None code path that requires num_frames
-    # This is a workaround for transformers 5.0 compatibility
+    # Pass {"raw", "sampling_rate"} so the ASR pipeline resamples if needed, and
+    # use chunk_length_s to avoid the stride=None code path in transformers 5.0.
     result = pipeline(
-        audio_array,
+        {"raw": audio_array, "sampling_rate": sampling_rate},
         chunk_length_s=30,  # Process in 30-second chunks
         generate_kwargs={"language": "en"},
     )
     return str(result["text"])
 
 
-# We disable caching and prefetching to ensure that we read only bytes
-# that we need for processing. Methods like `get_info` and `get_fragment`
-# don't require reading the entire file.
+# We disable caching and prefetching (prefetch=0) to ensure that we read only the
+# bytes needed for processing. Methods like `get_info` and `get_fragment`
+# don't require downloading the entire file.
 (
     dc.read_storage("gs://datachain-demo/musdb18", type="audio", anon=True)
-    .filter(C("file.path").glob("*.wav"))
+    .filter(dc.C("file.path").glob("*.wav"))
     .limit(3)
-    .settings(cache=False, prefetch=False, parallel=True)
+    .settings(cache=False, prefetch=0, parallel=True)
     .map(meta=info)
-    .gen(fragment=fragments)
+    .map(fragment=extract_fragment)
     .setup(
         pipeline=lambda: pipeline(
             "automatic-speech-recognition",
@@ -68,5 +64,6 @@ def process(fragment: AudioFragment, pipeline: Pipeline) -> str:
         )
     )
     .map(text=process)
+    .select("file.path", "meta.duration", "text")
     .show()
 )

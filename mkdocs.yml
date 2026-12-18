@@ -96,6 +96,7 @@ nav:
               - Data Engine Operations: guide/operations.md
               - Python Operations: guide/python-engine.md
               - Function Library: guide/functions.md
+              - LLM, Checks, and Evals: guide/llm-and-evals.md
               - Vector Search: guide/vector-search.md
           - Get Data Out:
               - Exporting Data: guide/exporting-data.md

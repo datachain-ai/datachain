@@ -171,10 +171,10 @@ Status values: **A** (added), **D** (deleted), **M** (modified), **S** (same).
 ```python
 import datachain as dc
 
-old = dc.read_storage("s3://bucket/images/", version="2025-01-01")
+old = dc.read_dataset("images", version="1.0.0")
 new = dc.read_storage("s3://bucket/images/", update=True)
 
-changes = new.file_diff(old)
+changes = new.file_diff(old, status_col="diff_status")
 added = changes.filter(dc.C("diff_status") == "A")
 ```
 
@@ -184,8 +184,8 @@ added = changes.filter(dc.C("diff_status") == "A")
 import datachain as dc
 
 # List all datasets
-for info in dc.datasets().collect("dataset"):
-    print(f"{info.name} v{info.version}")
+for name, version in dc.datasets().to_iter("name", "version"):
+    print(f"{name} v{version}")
 
 # Inspect schema
 ds = dc.read_dataset("image_embeddings")
@@ -234,6 +234,8 @@ Parameters are captured in lineage so the exact configuration is always recovera
 
 ```bash
 datachain dataset ls                    # list all datasets
+datachain dataset describe <name>       # inspect schema, versions, lineage, script
+datachain dataset register <name> <uri> # register existing Parquet/Lance/CSV files
 datachain dataset rm <name>             # delete
 datachain dataset edit <name>           # modify metadata
 datachain dataset pull <name>           # pull remote dataset to local

@@ -28,32 +28,21 @@ DataChain provides several categories of functions for different types of operat
 ## Usage
 
 ```python
-from datachain.func import (
-    aggregate,
-    array,
-    conditional,
-    numeric,
-    path,
-    random,
-    string,
-    window,
-)
+import datachain as dc
 
 # Access functions through their module namespaces
-dc.mutate(
-    text_length=string.length("text_column"),
-    contains_item=array.contains("array_column", "value"),
-    file_extension=path.file_ext("file_path"),
+chain.mutate(
+    text_length=dc.func.string.length("text_column"),
+    contains_item=dc.func.array.contains("array_column", "value"),
+    file_extension=dc.func.path.file_ext("file_path"),
 )
 
-# Some commonly used functions are also available directly
-from datachain.func import cast, count, json_extract, sum, window
-
+# Commonly used functions are available directly on dc.func
 # Per-group count and window total across all groups
-dc.group_by(n=count(), partition_by="status").mutate(
-    total=sum("n").over(window()),
+chain.group_by(n=dc.func.count(), partition_by="status").mutate(
+    total=dc.func.sum("n").over(dc.func.window()),
 )
 
 # Cast expressions use normal Python types
-dc.mutate(amount_int=cast("amount_str", int))
+chain.mutate(amount_int=dc.func.cast("amount_str", int))
 ```

@@ -5,10 +5,9 @@ Build one with [`File.as_tree_file`](file.md#datachain.lib.file.File.as_tree_fil
 
 ```python
 import datachain as dc
-from datachain import File, TreeFile
 
 
-def to_tree(file: File) -> TreeFile:
+def to_tree(file: dc.File) -> dc.TreeFile:
     relpath = file.path.removeprefix("tasks/demo/")
     mode = 0o755 if relpath.endswith(".sh") else 0o644
     return file.as_tree_file(relpath, mode=mode, digest=file.content_digest())

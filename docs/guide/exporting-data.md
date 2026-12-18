@@ -142,7 +142,7 @@ ds = (
 loader = DataLoader(ds, batch_size=16)
 ```
 
-## Train/Test Split
+## Train/Test Split and Stratified Sampling
 
 ```python
 from datachain.toolkit import train_test_split
@@ -151,7 +151,17 @@ train, test = train_test_split(chain, [0.7, 0.3])
 train, test, val = train_test_split(chain, [0.7, 0.2, 0.1])
 ```
 
-Each split is a full chain that can be saved, exported, or fed to `to_pytorch()`.
+For reproducible stratified or group-aware sampling directly on a chain, use `sample(strata=..., seed=...)`:
+
+```python
+# Stratified 20% sample per class (pass seed= for reproducibility)
+eval_subset = chain.sample(frac=0.2, strata="label", seed=42)
+
+# Or a fixed count per stratum
+balanced = chain.sample(n=100, strata="label", seed=42)
+```
+
+Each split or sample is a full chain that can be saved, exported, or fed to `to_pytorch()`.
 
 ## Extracting Results in Python
 
@@ -209,22 +219,26 @@ Read files, enrich with a local model, filter, and export the results:
 from transformers import pipeline
 import datachain as dc
 
-classifier = pipeline(
-    "sentiment-analysis",
-    device="cpu",
-    model="distilbert/distilbert-base-uncased-finetuned-sst-2-english",
-)
+
+def load_classifier():
+    return pipeline(
+        "sentiment-analysis",
+        device="cpu",
+        model="distilbert/distilbert-base-uncased-finetuned-sst-2-english",
+    )
 
 
-def is_positive_dialogue_ending(file) -> bool:
-    dialogue_ending = file.read()[-512:]
-    return classifier(dialogue_ending)[0]["label"] == "POSITIVE"
+def is_positive_dialogue_ending(file: list[dc.TextFile], classifier) -> list[bool]:
+    endings = [f.read()[-512:] for f in file]
+    preds = classifier(endings, truncation=True)
+    return [p["label"] == "POSITIVE" for p in preds]
 
 
 chain = (
     dc.read_storage("gs://datachain-demo/chatbot-KiT/", type="text", anon=True)
-    .settings(parallel=8, cache=True)
-    .map(is_positive=is_positive_dialogue_ending)
+    .settings(prefetch=2, cache=True)
+    .setup(classifier=load_classifier)
+    .batch_map(is_positive=is_positive_dialogue_ending, batch=32)
     .save("file_response")
 )
 
