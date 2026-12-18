@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from datachain.lib.signal_schema import KeyPresence
     from datachain.lib.udf_signature import UdfSignature
     from datachain.query.batch import RowsOutput
+    from datachain.query.pushdown import Narrowed, ReadRequest
 
 T = TypeVar("T", bound=Sequence[Any])
 
@@ -315,6 +316,8 @@ class UDFAdapter:
 
     def hash(self, include_body: bool = True) -> str:
         inner_hash = self.inner.hash(include_body=include_body)
+        if read_id := self.inner._read_identity:
+            inner_hash = hashlib.sha256(f"{inner_hash}:{read_id}".encode()).hexdigest()
         if self.batch is None:
             return inner_hash
         return hashlib.sha256(f"{inner_hash}:batched".encode()).hexdigest()
@@ -407,7 +410,7 @@ class UDFBase(AbstractUDF):
     _prefetch: int = 0
     _prefetch_bytes: int | None = None
     _prefetch_min_rows: int = 1
-    projectable = False  # whether the planner may narrow it with project()
+    _read_identity: str = ""
     # Class-level default so subclasses that skip super().__init__() still
     # have this attribute; _MultiSignalMapper sets params/output per entry
     # but doesn't call _init(), so _func would otherwise be missing.
@@ -422,12 +425,15 @@ class UDFBase(AbstractUDF):
     def is_external(self) -> bool:
         return self._is_external
 
-    def project(
-        self, names: set[str] | None, filters: Sequence[Any] = ()
-    ) -> "Self | None":
-        """Return a copy reading only the top-level signals used by ``names`` (all
-        if None) and the rows ``filters`` may keep, or None if it reads the same."""
+    def narrow(self, request: "ReadRequest") -> "Narrowed[Self] | None":
+        """Return a narrowed copy of this source and the terms it pushed, or None.
+
+        The copy's output holds only what it reads: with the pushed terms it is
+        the copy's checkpoint identity."""
         return None
+
+    def _set_read_identity(self, filter_hash: str) -> None:
+        self._read_identity = filter_hash
 
     def hash(self, include_body: bool = True) -> str:
         """The hash that checkpoints compare to reuse an earlier result: of the

@@ -383,9 +383,7 @@ def test_partial_parquet_read_rejects_deleted_file_without_remote_io(
     )
     mocker.patch.object(test_session.catalog, "get_client", return_value=client)
     with pytest.raises(FileError, match="object was deleted"):
-        chain.parse_tabular(
-            format="parquet", columns=["x"], output={"x": int}
-        ).to_list()
+        chain.parse_tabular(format="parquet", output={"x": int}).to_list()
 
 
 @pytest.mark.parametrize(

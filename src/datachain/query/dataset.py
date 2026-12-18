@@ -87,9 +87,9 @@ from datachain.progress import (
 )
 from datachain.project import Project
 from datachain.query.merge_validate import MergeValidation
+from datachain.query.pushdown import narrow_step
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
 from datachain.query.session import Session
-from datachain.query.sql_filter import plain_column
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
 from datachain.sql.types import JSON, Array, SQLType, String
@@ -2998,93 +2998,6 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
     return names
 
 
-def _used_columns(steps: Sequence[Step]) -> set[str] | None:
-    """The DB columns the steps read up to the first one that drops columns,
-    such as a `select`, or None to keep all."""
-    if not any(s.bounds_columns for s in steps):
-        return None
-    used: set[str] = set()
-    bounded = False
-    for step in steps:
-        if not bounded and isinstance(step, UDFStep) and not step.bounds_columns:
-            return None
-        if bounded and not isinstance(step, (SQLFilter, SQLOrderBy, SQLDistinct)):
-            break  # later steps sit behind a subquery boundary
-        cols = step.used_columns()
-        if cols is None:
-            return None
-        used |= cols
-        if step.bounds_columns and not isinstance(step, SQLSelect):
-            break  # later steps see this step's rows, not the read's columns
-        bounded = bounded or step.bounds_columns
-    return used
-
-
-def _read_filters(steps: Sequence[Step]) -> list[Any]:
-    """Return the filters that apply to a read's rows as it emits them."""
-    filters: list[Any] = []
-    kept: set[str] | None = None  # the columns the selects so far keep
-    for step in steps:
-        if isinstance(step, SQLFilter):
-            used = step.used_columns()
-            # SQLite reads a quoted name no select kept as a string
-            if used is None or (kept is not None and not used <= kept):
-                break
-            filters.extend(step.parse_cols(step.expressions))
-        elif isinstance(step, SQLSelect):
-            if not all(isinstance(a, str) or plain_column(a) for a in step.args):
-                break
-            if (names := step.used_columns()) is not None:
-                kept = names if kept is None else kept & names
-        elif not isinstance(step, SQLOrderBy):
-            break
-    return filters
-
-
-def _read_limit(steps: Sequence[Step]) -> int | None:
-    """Return a safe global row limit for an external scan, or None."""
-    limit: int | None = None
-    for step in steps:
-        if isinstance(step, SQLLimit):
-            if step.n < 0:
-                return None
-            limit = step.n if limit is None else min(limit, step.n)
-        elif isinstance(step, SQLSelectExcept):
-            continue
-        elif isinstance(step, SQLSelect):
-            if not all(isinstance(a, str) or plain_column(a) for a in step.args):
-                break
-        elif isinstance(step, SQLOffset):
-            # OFFSET after LIMIT combines into LIMIT N OFFSET M in SQL.
-            return None
-        else:
-            break
-    return limit
-
-
-def _project_step(step: Step, later_steps: Sequence[Step]) -> Step:
-    if (
-        isinstance(step, RowGenerator)
-        and step.bounds_columns
-        and step.udf.inner.projectable
-    ):
-        proj_kw: dict[str, Any] = (
-            {"limit": _read_limit(later_steps)} if step.udf.inner.is_external else {}
-        )
-        projected = step.udf.inner.project(
-            _used_columns(later_steps),
-            _read_filters(later_steps),
-            **proj_kw,
-        )
-        if projected is not None:
-            assert projected.output is not None
-            udf = attrs.evolve(
-                step.udf, inner=projected, output=projected.output.to_udf_spec()
-            )
-            return attrs.evolve(step, udf=udf)
-    return step
-
-
 class DatasetQuery:
     def __init__(
         self,
@@ -3415,7 +3328,7 @@ class DatasetQuery:
             is_external_reader = step is external_reader
             step_checkpoints = self.checkpoints_enabled and not is_external_reader
             hash_input = _hash
-            step = _project_step(step, query.steps[i + 1 :])
+            step = narrow_step(step, query.steps[i + 1 :], table=self.table)
             if is_external_reader:
                 assert isinstance(step, RowGenerator)
                 scan_hash: str = cast("Any", step.udf.inner).external_scan_hash()

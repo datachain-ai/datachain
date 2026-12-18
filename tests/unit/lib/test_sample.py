@@ -1261,9 +1261,9 @@ def test_sample_parquet_projection_pushdown(test_session, tmp_path):
     sample_steps = [s for s in pq_chain._query.steps if isinstance(s, SQLSample)]
     assert len(sample_steps) == 1
     assert sample_steps[0].used_columns() == {"grp", "s"}
-    from datachain.query.dataset import _project_step
+    from datachain.query.pushdown import narrow_step
 
     read_step = pq_chain._query.steps[0]
-    projected = _project_step(read_step, pq_chain._query.steps[1:])
+    projected = narrow_step(read_step, pq_chain._query.steps[1:])
     assert "unused_col" not in projected.udf.output
     assert len(pq_chain.to_values("id")) == 8

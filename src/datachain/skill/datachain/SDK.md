@@ -23,7 +23,7 @@ Core rules, operator cheat sheet, and canonical recipes.
 
 ## Operator Cheat Sheet
 
-**Readers:** `read_storage`, `list_storage`, `read_csv` (`header=False` requires `output=` without `columns=`), `read_json`, `read_parquet`, `read_lance`, `read_hf`, `read_pandas`, `read_values`, `read_records`, `read_database`, `read_dataset`, `dc.register_dataset` / `datachain dataset register` (zero-copy Parquet/Lance/CSV/Hive registration), `dc.describe`.
+**Readers:** `read_storage`, `list_storage`, `read_csv` (`header=False` requires `output=`), `read_json`, `read_parquet`, `read_lance`, `read_hf`, `read_pandas`, `read_values`, `read_records`, `read_database`, `read_dataset`, `dc.register_dataset` / `datachain dataset register` (zero-copy Parquet/Lance/CSV/Hive registration), `dc.describe`.
 
 **Query & reshape (native):**
 - `filter`, `mutate`, `select`, `select_except`, `order_by`, `distinct`, `limit`, `group_by`, `subtract`, `diff`, `file_diff`, `fillna`

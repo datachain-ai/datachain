@@ -1240,9 +1240,9 @@ def test_zip_vfile_parse_tabular_parquet_and_lance(tmp_path, test_session):
         (4, "w"),
     ]
     assert sorted(
-        pq_members.parse_tabular(
-            format="parquet", columns=["a"], source=False
-        ).to_values("a")
+        pq_members.parse_tabular(format="parquet", source=False)
+        .select("a")
+        .to_values("a")
     ) == [1, 2, 3, 4]
 
     lance_members = members.filter(dc.C("file.path").glob("*.lance"))
@@ -1287,7 +1287,8 @@ def test_zip_vfile_deflate_parquet_spools_without_seeking_zipextfile(
         dc.read_storage(archive_path.as_uri(), session=test_session)
         .settings(prefetch=0)
         .gen(file=process_zip)
-        .parse_tabular(format="parquet", columns=["a"], source=False)
+        .parse_tabular(format="parquet", source=False)
+        .select("a")
     )
     assert sorted(parsed.to_values("a")) == list(range(60))
     assert spool_calls > 0

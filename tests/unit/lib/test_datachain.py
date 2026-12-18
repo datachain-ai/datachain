@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import sqlalchemy
-from datasets import ClassLabel, Dataset, Features, Translation, Value
+from datasets import ClassLabel, Dataset, Features
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 import datachain as dc
@@ -2453,53 +2453,25 @@ def test_read_csv_source_reads_its_row(
     assert [row.read() for row in rows] == expected  # a source can be read again
 
 
-def test_read_csv_columns(tmp_dir, test_session):
+def test_read_csv_select_and_column_types(tmp_dir, test_session):
     path = tmp_dir / "messy.csv"
     path.write_text("Customer First Name,ZIP Code,Notes\nAlice,02134,first\n")
     chain = dc.read_csv(
         path.as_uri(),
-        columns=["ZIP Code", "customer_first_name"],
         column_types={"ZIP Code": "string"},
         session=test_session,
-    )
+    ).select("zip_code", "customer_first_name")
     assert chain.to_list("zip_code", "customer_first_name") == [("02134", "Alice")]
 
 
-def test_read_csv_columns_keep_cleaned_names(tmp_dir, test_session):
+def test_read_csv_select_keeps_cleaned_names(tmp_dir, test_session):
     path = tmp_dir / "names.csv"
     path.write_text("First Name,First-Name\nAlice,Bob\n")
-    chain = dc.read_csv(
-        path.as_uri(), columns=["c0_first_name", "first_name"], session=test_session
-    )
-    assert chain.to_list("first_name", "c0_first_name") == [("Alice", "Bob")]
-    chain = dc.read_csv(path.as_uri(), columns=["c0_first_name"], session=test_session)
-    assert chain.to_values("c0_first_name") == ["Bob"]
-
-
-@pytest.mark.parametrize("columns", [["b", "b"], ["First Name", "first_name"]])
-def test_read_csv_columns_repeated(tmp_dir, test_session, columns):
-    path = tmp_dir / "test.csv"
-    path.write_text("First Name,b\nAlice,2\n")
-    with pytest.raises(DatasetPrepareError, match="name a column more than once"):
-        dc.read_csv(path.as_uri(), columns=columns, session=test_session)
-
-
-def test_read_csv_no_header_columns(tmp_dir, test_session):
-    path = tmp_dir / "test.csv"
-    path.write_text("1,2,3\n")
-    chain = dc.read_csv(
-        path.as_uri(),
-        header=False,
-        columns=["f2", "f0"],
-        output=["c", "a"],
-        session=test_session,
-    )
-    assert chain.to_list("c", "a") == [(3, 1)]
-
-    chain = dc.read_csv(
-        path.as_uri(), header=False, columns=["f2"], session=test_session
-    )
-    assert chain.to_values("f2") == [3]
+    chain = dc.read_csv(path.as_uri(), session=test_session)
+    assert chain.select("c0_first_name", "first_name").to_list(
+        "first_name", "c0_first_name"
+    ) == [("Alice", "Bob")]
+    assert chain.select("c0_first_name").to_values("c0_first_name") == ["Bob"]
 
 
 def test_read_csv_tab_delimited(tmp_dir, test_session):
@@ -2769,70 +2741,43 @@ def abc_parquet(tmp_dir):
     return path.as_uri()
 
 
-def test_read_parquet_columns(abc_parquet, test_session):
-    chain = dc.read_parquet(abc_parquet, columns=["c", "a"], session=test_session)
-    assert [s for s in chain.schema if s != "source"] == ["c", "a"]
+def test_read_parquet_select(abc_parquet, test_session):
+    chain = dc.read_parquet(abc_parquet, session=test_session).select("c", "a")
+    assert list(chain.schema) == ["c", "a"]
     assert chain.to_list("c", "a") == [(100.0, 1.0)]
 
 
-def test_read_parquet_columns_with_output(abc_parquet, test_session):
-    chain = dc.read_parquet(
-        abc_parquet,
-        columns=["c", "a"],
-        output={"x": float, "y": float},
-        session=test_session,
-    )
-    assert chain.to_list("x", "y") == [(100.0, 1.0)]
-
-
-def test_read_parquet_columns_files_in_different_order(tmp_dir, test_session):
+def test_read_parquet_files_in_different_order(tmp_dir, test_session):
     pq.write_table(pa.table({"a": [1], "b": [10]}), tmp_dir / "1.parquet")
     pq.write_table(pa.table({"b": [20], "a": [2]}), tmp_dir / "2.parquet")
-    chain = dc.read_parquet(tmp_dir.as_uri(), columns=["a", "b"], session=test_session)
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session).select("a", "b")
     assert sorted(chain.to_list("a", "b")) == [(1, 10), (2, 20)]
 
 
-def test_read_parquet_columns_not_found(abc_parquet, test_session):
-    with pytest.raises(DatasetPrepareError, match=r"Columns \['x'\] not found"):
-        dc.read_parquet(abc_parquet, columns=["x"], session=test_session)
-
-
-@pytest.mark.parametrize("columns", ["ca", []])
-def test_read_parquet_columns_must_be_a_list_of_names(
-    abc_parquet, test_session, columns
-):
-    with pytest.raises(DatasetPrepareError, match="non-empty list of column names"):
-        dc.read_parquet(abc_parquet, columns=columns, session=test_session)
-
-
 @pytest.mark.parametrize("missing", ["1.parquet", "2.parquet"])
-def test_read_parquet_columns_missing_in_some_files(tmp_dir, test_session, missing):
+def test_read_parquet_column_missing_in_some_files(tmp_dir, test_session, missing):
     full = "2.parquet" if missing == "1.parquet" else "1.parquet"
     pq.write_table(pa.table({"a": [1], "b": [10]}), tmp_dir / full)
     pq.write_table(pa.table({"b": [20]}), tmp_dir / missing)
-    chain = dc.read_parquet(tmp_dir.as_uri(), columns=["a"], session=test_session)
+    chain = dc.read_parquet(tmp_dir.as_uri(), session=test_session).select("a")
     values = chain.to_values("a")
     assert len(values) == 2
     assert set(values) == {1, None}
 
 
-def test_read_parquet_columns_with_incompatible_types(tmp_dir, test_session):
+def test_read_parquet_with_incompatible_types(tmp_dir, test_session):
     pq.write_table(pa.table({"a": [1]}), tmp_dir / "1.parquet")
     pq.write_table(pa.table({"a": ["x"]}), tmp_dir / "2.parquet")
     with pytest.raises(DatasetPrepareError, match="Unable to merge"):
-        dc.read_parquet(tmp_dir.as_uri(), columns=["a"], session=test_session)
+        dc.read_parquet(tmp_dir.as_uri(), session=test_session)
 
 
-def test_read_parquet_columns_with_output_and_mixed_integer_widths(
-    tmp_dir, test_session
-):
+def test_read_parquet_output_with_mixed_integer_widths(tmp_dir, test_session):
     pq.write_table(pa.table({"a": pa.array([1], pa.int32())}), tmp_dir / "1.parquet")
     pq.write_table(
         pa.table({"a": pa.array([2**40], pa.int64())}), tmp_dir / "2.parquet"
     )
-    chain = dc.read_parquet(
-        tmp_dir.as_uri(), columns=["a"], output={"x": int}, session=test_session
-    )
+    chain = dc.read_parquet(tmp_dir.as_uri(), output={"x": int}, session=test_session)
     assert sorted(chain.to_values("x")) == [1, 2**40]
 
 
@@ -2848,13 +2793,11 @@ def some_files_written_by_datachain(tmp_dir, test_session, request):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"columns": ["x"]},
-        {"columns": ["x"], "output": {"v": int}},
         {"output": {"u": int, "v": int}},
         {"output": ["u", "v"]},
     ],
 )
-def test_read_parquet_columns_or_output_some_files_written_by_datachain(
+def test_read_parquet_output_some_files_written_by_datachain(
     some_files_written_by_datachain, test_session, kwargs
 ):
     with pytest.raises((DatasetPrepareError, ValueError), match="written by DataChain"):
@@ -2917,34 +2860,18 @@ def point_parquet(tmp_dir, test_session):
     return path.as_uri()
 
 
-def test_read_parquet_columns_keep_the_requested_signal_order(
+def test_read_parquet_select_keeps_the_requested_signal_order(
     point_parquet, test_session
 ):
-    chain = dc.read_parquet(point_parquet, columns=["p", "a"], session=test_session)
-    assert [s for s in chain.schema if s != "source"] == ["p", "a"]
+    chain = dc.read_parquet(point_parquet, session=test_session).select("p", "a")
+    assert list(chain.schema) == ["p", "a"]
     ((p, a),) = chain.to_list("p", "a")
     assert (p.x, p.y, a) == (2, 3, 1)
 
 
-def test_read_parquet_columns_build_a_partial_model(point_parquet, test_session):
-    chain = dc.read_parquet(point_parquet, columns=["p.x"], session=test_session)
+def test_read_parquet_select_builds_a_partial_model(point_parquet, test_session):
+    chain = dc.read_parquet(point_parquet, session=test_session).select("p.x")
     assert [p.model_dump() for p in chain.to_values("p")] == [{"x": 2}]
-
-
-def test_read_parquet_columns_reject_an_unknown_signal(point_parquet, test_session):
-    with pytest.raises(DatasetPrepareError, match="'x': is not found"):
-        dc.read_parquet(point_parquet, columns=["x"], session=test_session)
-
-
-@pytest.mark.parametrize("output", [None, {"x": int}])
-@pytest.mark.parametrize("columns", ["p.x", []])
-def test_read_parquet_columns_written_by_datachain_must_be_a_list_of_names(
-    point_parquet, test_session, columns, output
-):
-    with pytest.raises(DatasetPrepareError, match="non-empty list of column names"):
-        dc.read_parquet(
-            point_parquet, columns=columns, output=output, session=test_session
-        )
 
 
 @pytest.mark.parametrize("output", [["n", "q", "s"], {"n": int, "q": Point, "s": str}])
@@ -2963,18 +2890,6 @@ def test_read_parquet_output_must_fit_signals_written_by_datachain(
         dc.read_parquet(point_parquet, output=output, session=test_session)
 
 
-def test_read_parquet_columns_with_list_output_written_by_datachain(
-    point_parquet, test_session
-):
-    chain = dc.read_parquet(
-        point_parquet,
-        columns=["p.x", "a", "p.y"],
-        output=["q", "n", "y"],
-        session=test_session,
-    )
-    assert chain.to_list("q", "n", "y") == [(2, 1, 3)]
-
-
 def test_read_parquet_list_output_renames_repeated_names_written_by_datachain(
     tmp_dir, test_session
 ):
@@ -2987,18 +2902,19 @@ def test_read_parquet_list_output_renames_repeated_names_written_by_datachain(
 @pytest.mark.parametrize(
     "output,error",
     [
-        ({"q": int, "n": int}, "q is not a model, unlike p"),
-        ({"q": Point, "n": PointX}, "n is a model, unlike a"),
-        ({"q": Point | None, "n": int}, "q can't be optional, as p is never None"),
+        ({"n": int, "q": int, "s": str}, "q is not a model, unlike p"),
+        ({"n": PointX, "q": Point, "s": str}, "n is a model, unlike a"),
+        (
+            {"n": int, "q": Point | None, "s": str},
+            "q can't be optional, as p is never None",
+        ),
     ],
 )
 def test_read_parquet_output_models_must_fit_signals_written_by_datachain(
     point_parquet, test_session, output, error
 ):
     with pytest.raises(DatasetPrepareError, match=error):
-        dc.read_parquet(
-            point_parquet, columns=["p", "a"], output=output, session=test_session
-        )
+        dc.read_parquet(point_parquet, output=output, session=test_session)
 
 
 @pytest.fixture
@@ -3010,19 +2926,11 @@ def reexported_parquet(tmp_dir, test_session):
     return path.as_uri()
 
 
-@pytest.mark.parametrize(
-    "kwargs,stored,read",
-    [
-        ({"columns": ["a", "source"]}, "source", "c0_source"),
-        ({"columns": ["a", "source"], "output": ["n", "s"]}, "s", "source"),
-        ({"column": "data"}, "data.source", "source"),
-    ],
-)
-def test_read_parquet_keeps_a_picked_stored_source_and_renames_the_new_one(
-    reexported_parquet, test_session, kwargs, stored, read
+def test_read_parquet_column_keeps_stored_source_alongside_new_source(
+    reexported_parquet, test_session
 ):
-    chain = dc.read_parquet(reexported_parquet, session=test_session, **kwargs)
-    paths = chain.to_list(f"{stored}.file.path", f"{read}.file.path")
+    chain = dc.read_parquet(reexported_parquet, column="data", session=test_session)
+    paths = chain.to_list("data.source.file.path", "source.file.path")
     assert paths == [("orig.parquet", "re.parquet")]
 
 
@@ -3033,12 +2941,10 @@ def test_read_parquet_keeps_a_stored_source_of_another_type(tmp_dir, test_sessio
     assert chain.to_list("source", "c0_source.file.path") == [("x", "s.parquet")]
 
 
-def test_read_parquet_columns_pick_stored_source_without_source(
+def test_read_parquet_keeps_stored_source_without_source(
     reexported_parquet, test_session
 ):
-    chain = dc.read_parquet(
-        reexported_parquet, columns=["a", "source"], source=False, session=test_session
-    )
+    chain = dc.read_parquet(reexported_parquet, source=False, session=test_session)
     assert chain.to_list("a", "source.file.path") == [(1, "orig.parquet")]
 
 
@@ -3050,15 +2956,13 @@ def test_read_parquet_output_skips_stored_source_with_source(
     assert chain.to_list("n", "source.file.path") == [(1, "re.parquet")]
 
 
-def test_read_parquet_columns_with_output_written_by_datachain(
+def test_read_parquet_output_partial_model_written_by_datachain(
     point_parquet, test_session
 ):
-    output = {"q": PointX, "n": int, "y": int}
-    chain = dc.read_parquet(
-        point_parquet, columns=["p", "a", "p.y"], output=output, session=test_session
-    )
-    ((q, n, y),) = chain.to_list("q", "n", "y")
-    assert (q.model_dump(), n, y) == ({"x": 2}, 1, 3)
+    output = {"n": int, "q": PointX, "s": str}
+    chain = dc.read_parquet(point_parquet, output=output, session=test_session)
+    ((n, q, s),) = chain.to_list("n", "q", "s")
+    assert (n, q.model_dump(), s) == (1, {"x": 2}, "z")
 
 
 class NullablePoint(DataModel):
@@ -3066,7 +2970,7 @@ class NullablePoint(DataModel):
     y: int
 
 
-def test_read_parquet_columns_keep_a_present_optional_parent_with_null_fields(
+def test_read_parquet_select_keeps_a_present_optional_parent_with_null_fields(
     tmp_dir, test_session
 ):
     path = tmp_dir / "optional.parquet"
@@ -3075,57 +2979,9 @@ def test_read_parquet_columns_keep_a_present_optional_parent_with_null_fields(
     dc.read_values(id=[1, 2], p=points, output=output, session=test_session).to_parquet(
         path
     )
-    chain = dc.read_parquet(path.as_uri(), columns=["id", "p.x"], session=test_session)
+    chain = dc.read_parquet(path.as_uri(), session=test_session).select("id", "p.x")
     rows = chain.order_by("id").to_list("id", "p")
     assert [(i, p and p.model_dump()) for i, p in rows] == [(1, {"x": None}), (2, None)]
-
-
-class NullableLabel(DataModel):
-    x: int | None = None
-    y: str
-
-
-@pytest.fixture
-def unpicked_types_differ(tmp_dir, test_session):
-    path = tmp_dir / "parts"
-    path.mkdir()
-    parts = [
-        ("1.parquet", [1], [NullablePoint(x=1, y=3)], NullablePoint),
-        ("2.parquet", [2, 3], [NullableLabel(x=None, y="a"), None], NullableLabel),
-    ]
-    for name, ids, points, model in parts:
-        output = {"id": int, "p": model | None}
-        dc.read_values(
-            id=ids, p=points, output=output, session=test_session
-        ).to_parquet(path / name)
-    return path.as_uri()
-
-
-def test_read_parquet_columns_ignore_unpicked_types_across_files(
-    unpicked_types_differ, test_session
-):
-    chain = dc.read_parquet(
-        unpicked_types_differ, columns=["id", "p.x"], source=False, session=test_session
-    )
-    rows = chain.order_by("id").to_list("id", "p")
-    assert [(i, p and p.model_dump()) for i, p in rows] == [
-        (1, {"x": 1}),
-        (2, {"x": None}),
-        (3, None),
-    ]
-
-
-def test_read_parquet_columns_with_list_output_ignore_unpicked_types_across_files(
-    unpicked_types_differ, test_session
-):
-    chain = dc.read_parquet(
-        unpicked_types_differ,
-        columns=["id", "p.x"],
-        output=["id", "value"],
-        source=False,
-        session=test_session,
-    )
-    assert chain.order_by("id").to_list("id", "value") == [(1, 1), (2, None), (3, None)]
 
 
 class DefaultX(DataModel):
@@ -3151,17 +3007,19 @@ def _write_x_then_no_x(path, session, optional=False, names=("1", "2")):
 
 @pytest.mark.parametrize("with_output", [False, True])
 @pytest.mark.parametrize("optional", [False, True])
-def test_read_parquet_columns_read_a_field_missing_from_a_file_as_its_default(
+def test_read_parquet_reads_a_field_missing_from_a_file_as_its_default(
     tmp_dir, test_session, optional, with_output
 ):
     uri = _write_x_then_no_x(tmp_dir / "parts", test_session, optional)
     model = DefaultX | None if optional else DefaultX
-    kwargs = (
-        {"columns": ["id", "p"], "output": {"id": int, "p": model}}
-        if with_output
-        else {"columns": ["id", "p.x"]}
-    )
-    chain = dc.read_parquet(uri, source=False, session=test_session, **kwargs)
+    if with_output:
+        chain = dc.read_parquet(
+            uri, output={"id": int, "p": model}, source=False, session=test_session
+        )
+    else:
+        chain = dc.read_parquet(uri, source=False, session=test_session).select(
+            "id", "p.x"
+        )
     assert chain.order_by("id").to_values("p.x") == [1, 5]
 
 
@@ -3282,7 +3140,7 @@ def test_read_parquet_after_a_present_model_lacks_its_fields_takes_their_default
 
 
 @pytest.mark.parametrize("column", ["p.x", "p.DefaultX.x"])
-def test_read_parquet_columns_read_a_union_field_missing_from_a_file_as_its_default(
+def test_read_parquet_select_reads_a_union_field_missing_from_a_file_as_its_default(
     tmp_dir, test_session, column
 ):
     path = tmp_dir / "parts"
@@ -3296,8 +3154,8 @@ def test_read_parquet_columns_read_a_union_field_missing_from_a_file_as_its_defa
         ).to_parquet(path / f"{i}.parquet")
     table = pq.read_table(path / "2.parquet")
     pq.write_table(table.drop_columns(["p.DefaultX.x"]), path / "2.parquet")
-    chain = dc.read_parquet(
-        path.as_uri(), columns=["id", column], source=False, session=test_session
+    chain = dc.read_parquet(path.as_uri(), source=False, session=test_session).select(
+        "id", column
     )
     assert [p.x for p in chain.order_by("id").to_values("p")] == [1, 5]
 
@@ -3333,27 +3191,6 @@ def nested_parquet(tmp_dir, test_session):
     return path
 
 
-@pytest.mark.parametrize("column", ["u.Note", "c.note", "m.note"])
-@pytest.mark.parametrize("output", [["id", "v"], {"id": int, "v": Note | None}])
-def test_read_parquet_columns_read_a_model_in_an_optional_or_union_by_its_parent(
-    nested_parquet, test_session, column, output
-):
-    chain = dc.read_parquet(
-        nested_parquet.as_uri(),
-        columns=["id", column],
-        output=output,
-        source=False,
-        session=test_session,
-    )
-    notes = chain.order_by("id").to_values("v")
-    assert [n and n.model_dump() for n in notes] == [
-        {"text": None},
-        {"text": "a"},
-        None,
-        None,
-    ]
-
-
 @pytest.fixture
 def card_in_first_file_only(tmp_dir, test_session):
     path = tmp_dir / "parts"
@@ -3368,88 +3205,42 @@ def card_in_first_file_only(tmp_dir, test_session):
     return path.as_uri()
 
 
-class NoteOrFallback(DataModel):
-    id: int
-    value: Note | None = Note(text="fallback")
-
-
 @pytest.mark.parametrize(
-    "kwargs,signal,default",
+    "kwargs,signal",
     [
-        ({"columns": ["id", "c.note"]}, "c", None),
-        ({"columns": ["id", "c"], "output": {"id": int, "v": Card | None}}, "v", None),
-        ({"columns": ["id", "c.note"], "output": ["id", "v"]}, "v", None),
-        (
-            {"columns": ["id", "c.note"], "output": NoteOrFallback},
-            "value",
-            Note(text="fallback"),
-        ),
+        ({}, "c"),
+        ({"output": {"id": int, "v": Card | None}}, "v"),
     ],
 )
-def test_read_parquet_columns_read_a_parent_missing_from_a_file_as_its_default(
-    card_in_first_file_only, test_session, kwargs, signal, default
+def test_read_parquet_reads_a_parent_missing_from_a_file_as_none(
+    card_in_first_file_only, test_session, kwargs, signal
 ):
     chain = dc.read_parquet(
         card_in_first_file_only, source=False, session=test_session, **kwargs
     )
     first, second = chain.order_by("id").to_values(signal)
     assert first is not None
-    assert second == default
+    assert second is None
 
 
-def write_parts(path, session, *parts):
-    path.mkdir()
-    for i, (value, anno) in enumerate(parts, 1):
-        chain = dc.read_values(
-            id=[i], u=[value], output={"id": int, "u": anno}, session=session
-        )
-        chain.to_parquet(path / f"{i}.parquet")
-
-
-@pytest.mark.parametrize(
-    "first,second,column",
-    [
-        ((Note(text="a"), Note | int | None), PointX | int | None, "u.Note"),
-        ((Card(note=Note(text="a")), Card | None), PointX | None, "u.note"),
-    ],
-)
-@pytest.mark.parametrize("output", [{"id": int, "value": Note | None}, NoteOrFallback])
-def test_read_parquet_columns_read_a_path_a_later_file_lacks_as_its_default(
-    tmp_dir, test_session, first, second, column, output
-):
-    write_parts(tmp_dir / "parts", test_session, first, (PointX(x=1), second))
-    chain = dc.read_parquet(
-        (tmp_dir / "parts").as_uri(),
-        columns=["id", column],
-        output=output,
-        source=False,
+def test_read_parquet_rejects_a_tag_the_file_does_not_declare(tmp_dir, test_session):
+    path = tmp_dir / "bad_tag.parquet"
+    dc.read_values(
+        id=[1],
+        u=[Note(text="a")],
+        output={"id": int, "u": Note | int | None},
         session=test_session,
-    )
-    default = Note(text="fallback") if output is NoteOrFallback else None
-    assert chain.order_by("id").to_values("value") == [Note(text="a"), default]
-
-
-def test_read_parquet_columns_reject_a_tag_the_file_does_not_declare(
-    tmp_dir, test_session
-):
-    path = tmp_dir / "parts"
-    write_parts(
-        path,
-        test_session,
-        (Note(text="a"), Note | int | None),
-        (PointX(x=1), PointX | int | None),
-    )
-    table = pq.read_table(path / "1.parquet")
+    ).to_parquet(path)
+    table = pq.read_table(path)
     i = table.column_names.index("u._type_tag")
     table = table.set_column(i, "u._type_tag", pa.array(["Bogus"]))
-    pq.write_table(table, path / "1.parquet")
+    pq.write_table(table, path)
     with pytest.raises(
         DataChainParamsError, match="'Bogus' is not one of the declared"
     ):
         dc.read_parquet(
             path.as_uri(),
-            columns=["id", "u.Note"],
-            output={"id": int, "value": Note | None},
+            output={"id": int, "u": Note | int | None},
             session=test_session,
         ).to_list()
 
@@ -3459,26 +3250,12 @@ class PointAndNote(DataModel):
     note: Note | None = Note(text="default")
 
 
-@pytest.mark.parametrize("columns", [["p"], None])
 def test_read_parquet_output_model_field_not_in_the_file_keeps_its_default(
-    point_parquet, test_session, columns
+    point_parquet, test_session
 ):
-    output = {"v": PointAndNote} if columns else {"n": int, "v": PointAndNote, "s": str}
-    chain = dc.read_parquet(
-        point_parquet, columns=columns, output=output, session=test_session
-    )
+    output = {"n": int, "v": PointAndNote, "s": str}
+    chain = dc.read_parquet(point_parquet, output=output, session=test_session)
     assert [(v.x, v.note) for v in chain.to_values("v")] == [(2, Note(text="default"))]
-
-
-def test_read_parquet_columns_reject_a_union_path_named_twice(
-    nested_parquet, test_session
-):
-    with pytest.raises(DatasetPrepareError, match="name a column more than once"):
-        dc.read_parquet(
-            nested_parquet.as_uri(),
-            columns=["u.text", "u.Note.text"],
-            session=test_session,
-        )
 
 
 def drop_type_tags(path):
@@ -3487,13 +3264,12 @@ def drop_type_tags(path):
     pq.write_table(table.drop_columns(tags), path)
 
 
-@pytest.mark.parametrize("columns", [["id", "c.note"], None])
 def test_read_parquet_rejects_a_file_written_before_union_types(
-    nested_parquet, test_session, columns
+    nested_parquet, test_session
 ):
     drop_type_tags(nested_parquet)
     with pytest.raises(DatasetPrepareError, match="written before union types"):
-        dc.read_parquet(nested_parquet.as_uri(), columns=columns, session=test_session)
+        dc.read_parquet(nested_parquet.as_uri(), session=test_session)
 
 
 def test_read_parquet_output_reading_rejects_a_file_written_before_union_types(
@@ -3502,67 +3278,89 @@ def test_read_parquet_output_reading_rejects_a_file_written_before_union_types(
     drop_type_tags(nested_parquet)
     chain = dc.read_parquet(
         nested_parquet.as_uri(),
-        columns=["id", "c.note"],
-        output={"id": int, "v": Note | None},
+        output={
+            "id": int,
+            "u": Note | Card | None,
+            "c": Card | None,
+            "m": MaybeCard | None,
+        },
         session=test_session,
     )
     with pytest.raises(ValueError, match="written before union types"):
         chain.to_list()
 
 
-class RequiredUnion(DataModel):
-    v: Note | Card
+class RequiredUnionRow(DataModel):
+    id: int
+    u: Note | Card
+    c: Card | None
+    m: MaybeCard | None
 
 
 @pytest.mark.parametrize(
-    "column,output",
+    "output,error",
     [
-        ("u.Note", {"v": Note}),
-        ("c.note", {"v": Note}),
-        ("c", {"v": Card}),
-        ("u", RequiredUnion),
+        (
+            {
+                "id": int,
+                "u": Note | Card | None,
+                "c": Card,
+                "m": MaybeCard | None,
+            },
+            "c must be optional, as c can be None",
+        ),
+        (
+            RequiredUnionRow,
+            "u must be optional, as u can be None",
+        ),
     ],
 )
 def test_read_parquet_output_must_be_optional_as_its_signal(
-    nested_parquet, test_session, column, output
+    nested_parquet, test_session, output, error
 ):
-    with pytest.raises(
-        DatasetPrepareError, match=f"v must be optional, as {column} can be None"
-    ):
-        dc.read_parquet(
-            nested_parquet.as_uri(),
-            columns=[column],
-            output=output,
-            session=test_session,
-        )
+    with pytest.raises(DatasetPrepareError, match=error):
+        dc.read_parquet(nested_parquet.as_uri(), output=output, session=test_session)
 
 
 @pytest.mark.parametrize(
-    "column,output,error",
+    "output,error",
     [
-        ("id", int | str | None, "v is a union of int, str, unlike id"),
         (
-            "c.note.text",
-            int | str | None,
-            "v is a union of int, str, unlike c.note.text",
+            {
+                "id": int | str | None,
+                "u": Note | Card | None,
+                "c": Card | None,
+                "m": MaybeCard | None,
+            },
+            "id is a union of int, str, unlike id",
         ),
-        ("u", int, "v is not a union, unlike u"),
-        ("u", Note | int | None, "v is a union of Note, int, unlike u"),
+        (
+            {
+                "id": int,
+                "u": int,
+                "c": Card | None,
+                "m": MaybeCard | None,
+            },
+            "u is not a union, unlike u",
+        ),
+        (
+            {
+                "id": int,
+                "u": Note | int | None,
+                "c": Card | None,
+                "m": MaybeCard | None,
+            },
+            "u is a union of Note, int, unlike u",
+        ),
     ],
 )
 def test_read_parquet_output_must_be_a_union_where_its_signal_is(
-    nested_parquet, test_session, column, output, error
+    nested_parquet, test_session, output, error
 ):
     with pytest.raises(DatasetPrepareError, match=error):
-        dc.read_parquet(
-            nested_parquet.as_uri(),
-            columns=[column],
-            output={"v": output},
-            session=test_session,
-        )
+        dc.read_parquet(nested_parquet.as_uri(), output=output, session=test_session)
 
 
-@pytest.mark.parametrize("columns", [["p"], None])
 @pytest.mark.parametrize(
     "stored,read,error",
     [
@@ -3571,20 +3369,16 @@ def test_read_parquet_output_must_be_a_union_where_its_signal_is(
     ],
 )
 def test_read_parquet_output_nested_models_must_be_optional_as_their_signals(
-    tmp_dir, test_session, columns, stored, read, error
+    tmp_dir, test_session, stored, read, error
 ):
     path = tmp_dir / "card.parquet"
     dc.read_values(p=[stored], session=test_session).to_parquet(path)
     with pytest.raises(DatasetPrepareError, match=error):
-        dc.read_parquet(
-            path.as_uri(), columns=columns, output={"q": read}, session=test_session
-        )
+        dc.read_parquet(path.as_uri(), output={"q": read}, session=test_session)
 
 
 @pytest.mark.parametrize("output", [None, ["id", "value"]])
-def test_read_parquet_columns_read_a_list_empty_in_one_file(
-    tmp_dir, test_session, output
-):
+def test_read_parquet_reads_a_list_empty_in_one_file(tmp_dir, test_session, output):
     path = tmp_dir / "parts"
     path.mkdir()
     for i, value in [(0, []), (1, [1])]:
@@ -3596,7 +3390,6 @@ def test_read_parquet_columns_read_a_list_empty_in_one_file(
         ).to_parquet(path / f"{i}.parquet")
     chain = dc.read_parquet(
         path.as_uri(),
-        columns=["id", "value"],
         output=output,
         source=False,
         session=test_session,
@@ -3604,25 +3397,22 @@ def test_read_parquet_columns_read_a_list_empty_in_one_file(
     assert chain.order_by("id").to_values("value") == [[], [1]]
 
 
-def test_parse_tabular_columns_take_signals_from_the_first_file_by_path(
-    tmp_dir, test_session
-):
+def test_parse_tabular_takes_signals_from_the_first_file_by_path(tmp_dir, test_session):
     uri = _write_x_then_no_x(tmp_dir / "parts", test_session)
     files = dc.read_storage(uri, session=test_session).order_by("file.path")
-    chain = dc.read_values(
-        file=files.to_values("file")[::-1], session=test_session
-    ).parse_tabular(columns=["id", "p.x"], source=False)
+    chain = (
+        dc.read_values(file=files.to_values("file")[::-1], session=test_session)
+        .parse_tabular(source=False)
+        .select("id", "p.x")
+    )
     assert chain.order_by("id").to_values("p.x") == [1, 5]
 
 
-@pytest.mark.parametrize("columns,read", [(None, 3), (["c", "a"], 2)])
-def test_read_parquet_output_must_fit_columns_read(
-    abc_parquet, test_session, columns, read
-):
-    with pytest.raises(DatasetPrepareError, match=f"1 fields but {read} columns"):
-        dc.read_parquet(
-            abc_parquet, columns=columns, output={"c": float}, session=test_session
-        )
+def test_read_parquet_output_must_fit_columns_read(abc_parquet, test_session):
+    with pytest.raises(
+        DatasetPrepareError, match=r"1 fields but 3 columns.*\.select\(\.\.\.\)"
+    ):
+        dc.read_parquet(abc_parquet, output={"c": float}, session=test_session)
 
 
 def test_read_parquet_output_reads_files_by_the_first_file_columns(
@@ -3677,19 +3467,6 @@ def test_read_parquet_output_decodes_each_file_hf_labels(tmp_dir, test_session):
     assert sorted(chain.to_values("label.string")) == ["no", "yes"]
 
 
-def test_read_parquet_columns_with_output_skip_unread_hf_features(
-    tmp_dir, test_session
-):
-    features = Features({"text": Value("string"), "tr": Translation(["en", "fr"])})
-    path = tmp_dir / "hf.parquet"
-    data = {"text": ["hi"], "tr": [{"en": "a", "fr": "b"}]}
-    Dataset.from_dict(data, features=features).to_parquet(path)
-    chain = dc.read_parquet(
-        path.as_uri(), columns=["text"], output={"text": str}, session=test_session
-    )
-    assert chain.to_values("text") == ["hi"]
-
-
 def test_read_parquet_output_skips_partition_columns(tmp_dir, test_session):
     (tmp_dir / "year=2024").mkdir()
     pq.write_table(pa.table({"a": [1], "b": [2]}), tmp_dir / "year=2024" / "p.parquet")
@@ -3716,12 +3493,12 @@ def test_read_parquet_output_renames_by_position(abc_parquet, test_session):
 
 
 @pytest.mark.parametrize("settings", [{}, {"prefetch": 8}])
-def test_read_parquet_columns_keep_the_chain_prefetch(
+def test_read_parquet_select_keeps_the_chain_prefetch(
     abc_parquet, test_session, settings
 ):
     chain = dc.read_parquet(
-        abc_parquet, columns=["a"], settings=settings, session=test_session
-    )
+        abc_parquet, settings=settings, session=test_session
+    ).select("a")
     assert chain._settings.prefetch == settings.get("prefetch", DEFAULT_PREFETCH)
 
 
@@ -3750,15 +3527,15 @@ def _narrowed_json_fields(monkeypatch) -> list[list[str]]:
     from datachain.lib.dc.json import _ReadJson
 
     narrowed: list[list[str]] = []
-    project = _ReadJson.project
+    narrow = _ReadJson.narrow
 
-    def spy(self, names, filters=()):
-        if (projected := project(self, names, filters)) is not None:
-            [model] = projected.output.values.values()
+    def spy(self, request):
+        if (projected := narrow(self, request)) is not None:
+            [model] = projected.source.output.values.values()
             narrowed.append(list(model.model_fields))
         return projected
 
-    monkeypatch.setattr(_ReadJson, "project", spy)
+    monkeypatch.setattr(_ReadJson, "narrow", spy)
     return narrowed
 
 
@@ -3901,6 +3678,9 @@ def test_read_json_narrowed_same_model_name_different_schemas(
     samples["ints"].write_text('{"id":0,"v":1}\n')
     samples["strings"].write_text('{"id":0,"v":"sample"}\n')
 
+    from datachain.query.pushdown import ReadRequest
+
+    req = ReadRequest(frozenset({"jsonl__id"}))
     projected = {}
     results = []
     for key in order:
@@ -3911,9 +3691,9 @@ def test_read_json_narrowed_same_model_name_different_schemas(
             model_name="Record",
             session=test_session,
         )
-        udf = chain._query.steps[-1].udf.inner.project({"jsonl__id"})
-        assert udf is not None
-        projected[key] = udf
+        nar = chain._query.steps[-1].udf.inner.narrow(req)
+        assert nar is not None
+        projected[key] = nar.source
         results.append(chain.to_values("jsonl.id"))
 
     assert tuple(results) == expected
@@ -3929,17 +3709,20 @@ def test_read_json_narrowed_same_model_name_different_schemas(
         model_name="Record",
         session=test_session,
     )
-    repeat_udf = repeat._query.steps[-1].udf.inner.project({"jsonl__id"})
-    assert repeat_udf is not None
+    repeat_nar = repeat._query.steps[-1].udf.inner.narrow(req)
+    assert repeat_nar is not None
+    repeat_udf = repeat_nar.source
     for include_body in (True, False):
         assert repeat_udf.hash(include_body) == projected[order[0]].hash(include_body)
 
 
-def test_read_parquet_columns_are_part_of_the_step(abc_parquet, test_session):
+def test_read_parquet_select_is_part_of_the_step(abc_parquet, test_session):
     def read(column):
-        return dc.read_parquet(
-            abc_parquet, columns=[column], output={"x": float}, session=test_session
-        ).to_values("x")
+        return (
+            dc.read_parquet(abc_parquet, session=test_session)
+            .select(column)
+            .to_values(column)
+        )
 
     assert read("a") == [1.0]
     assert read("b") == [10.0]
@@ -4358,8 +4141,8 @@ def test_read_parquet_json_columns(tmp_dir, test_session):
         session=test_session,
     )
     chain.to_parquet(dc_path)
-    read = dc.read_parquet(
-        dc_path.as_uri(), columns=["id", "d", "m"], session=test_session
+    read = dc.read_parquet(dc_path.as_uri(), session=test_session).select(
+        "id", "d", "m", "source"
     )
     assert read.order_by("id").to_list("d", "m") == chain.order_by("id").to_list(
         "d", "m"
@@ -4509,7 +4292,7 @@ def test_read_parquet_keeps_declared_types_of_columns_without_nulls(
 
 
 @pytest.mark.parametrize("inferred", [False, True])
-def test_read_parquet_reads_a_column_with_nulls_and_model_field_by_format_version(
+def test_read_parquet_reads_a_column_with_nulls_by_format_version(
     tmp_dir, test_session, inferred
 ):
     signal_schema = SignalSchema({"id": int, "v": int, "w": int, "p": PointX})
@@ -4518,7 +4301,7 @@ def test_read_parquet_reads_a_column_with_nulls_and_model_field_by_format_versio
         _write_with_inferred_types(
             path,
             signal_schema,
-            {"id": [1, 2], "v": [1, 2], "w": [None, None], "p.x": [1, None]},
+            {"id": [1, 2], "v": [1, 2], "w": [None, None], "p.x": [1, 2]},
         )
     else:
         write_parquet(
@@ -4534,18 +4317,7 @@ def test_read_parquet_reads_a_column_with_nulls_and_model_field_by_format_versio
     assert read.signals_schema.values["w"] == int | None
     assert read.signals_schema.values["v"] is int
     assert read.order_by("id").to_values("w") == [None, None]
-
-    field_read = dc.read_parquet(
-        path.as_uri(),
-        columns=["id", "p.x"],
-        output=["id", "x"],
-        source=False,
-        session=test_session,
-    )
-    assert field_read.signals_schema.values["x"] == (int | None if inferred else int)
-    assert field_read.order_by("id").to_values("x") == (
-        [1, None] if inferred else [1, 2]
-    )
+    assert read.order_by("id").select("id", "p.x").to_values("p.x") == [1, 2]
 
 
 def test_to_parquet_marks_a_signal_with_nulls_optional(tmp_dir, test_session):
@@ -4635,10 +4407,7 @@ def test_to_parquet_keeps_the_existing_file_when_the_chain_fails(
     assert not list(tmp_dir.glob("tmp*"))
 
 
-@pytest.mark.parametrize("columns", [None, ["id", "v"]])
-def test_read_parquet_with_dicts_stored_as_structs_and_as_json(
-    tmp_dir, test_session, columns
-):
+def test_read_parquet_with_dicts_stored_as_structs_and_as_json(tmp_dir, test_session):
     path = tmp_dir / "parts"
     path.mkdir()
     old = dc.read_values(id=[1], v=[{"x": 1}], session=test_session)
@@ -4647,9 +4416,7 @@ def test_read_parquet_with_dicts_stored_as_structs_and_as_json(
         path / "2.parquet"
     )
 
-    read = dc.read_parquet(
-        path.as_uri(), columns=columns, source=False, session=test_session
-    )
+    read = dc.read_parquet(path.as_uri(), source=False, session=test_session)
     assert read.order_by("id").to_values("v") == [{"x": 1}, {"y": 2}]
 
 
@@ -5881,6 +5648,23 @@ def test_filter_with_not_operator(test_session):
     filtered_chain = chain.filter(func.not_(C("numbers") > 5))
     assert filtered_chain.count() == 5
     assert sorted(filtered_chain.to_values("numbers")) == [1, 2, 3, 4, 5]
+
+
+def test_filter_with_negated_bool_column(tmp_dir, test_session):
+    path = tmp_dir / "bools.parquet"
+    pq.write_table(pa.table({"a": [1, 2, 3], "b": [True, False, None]}), path)
+    chains = (
+        dc.read_values(a=[1, 2, 3], b=[True, False, None], session=test_session),
+        dc.read_parquet(path.as_uri(), session=test_session),
+    )
+    for chain in chains:
+        for expr in (
+            ~C("b"),
+            sqlalchemy.not_(C("b")),
+            ~chain.c("b"),
+            sqlalchemy.not_(chain.c("b")),
+        ):
+            assert chain.filter(expr).to_values("a") == [2]
 
 
 def test_filter_with_complex_objects(test_session):

@@ -545,7 +545,7 @@ def test_register_dataset_sys_id_and_per_file_sys_rand_pushdown(
     stored_rands = dict(ch_w.settings(sys=True).to_list("x", "sys.rand"))
     ch_wo = rv(x=xs_wo, y=[f"n{i}" for i in xs_wo], z=xs_wo, session=s)
     filter_spy = mocker.spy(arrow, "filter_batches")
-    proj_spy = mocker.spy(ArrowGenerator, "project")
+    proj_spy = mocker.spy(ArrowGenerator, "narrow")
 
     sub = tmp_dir / f"mix_{fmt}"
     sub.mkdir()
@@ -568,7 +568,7 @@ def test_register_dataset_sys_id_and_per_file_sys_rand_pushdown(
     flt = ds.filter((C("x") == 6) | (C("x") == 15)).select("y").settings(sys=True)
     pushed = flt.to_list("sys.id", "sys.rand", "y")
     assert filter_spy.call_count == 2 and proj_spy.spy_return is not None
-    assert list(proj_spy.spy_return.output.values) == ["sys", "x", "y"]
+    assert list(proj_spy.spy_return.source.output.values) == ["sys", "x", "y"]
     assert sorted(pushed) == sorted([expected[6], expected[15]])
 
 

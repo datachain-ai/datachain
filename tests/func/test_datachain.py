@@ -1951,18 +1951,18 @@ def download_callbacks(monkeypatch):
 @pytest.mark.parametrize(
     "read",
     [
-        lambda uri, session: dc.read_parquet(uri, columns=["c3"], session=session),
         lambda uri, session: dc.read_parquet(uri, session=session).select("c3"),
-        lambda uri, session: dc.read_storage(uri, session=session).parse_tabular(
-            columns=["c3"]
+        lambda uri, session: (
+            dc.read_storage(uri, session=session).parse_tabular().select("c3")
         ),
-        lambda uri, session: dc.read_storage(uri, session=session).parse_tabular(
-            format=ParquetFileFormat(), columns=["c3"], source=False
+        lambda uri, session: (
+            dc.read_storage(uri, session=session)
+            .parse_tabular(format=ParquetFileFormat(), source=False)
+            .select("c3")
         ),
     ],
     ids=[
         "read_parquet",
-        "select",
         "parse_tabular_without_format",
         "parquet_file_format",
     ],
@@ -2076,31 +2076,33 @@ def _put_wide(ctc, tmp_path, anno):
     return uri, file.size, points
 
 
+class _WideX(DataModel):
+    x: float
+
+
 @pytest.mark.parametrize("cloud_type", ["s3"], indirect=True)
 @pytest.mark.parametrize("version_aware", [False], indirect=True)
 @pytest.mark.parametrize(
-    "anno,output,signal",
+    "anno,output",
     [
-        (_Wide, None, "p.x"),
-        (_Wide | None, None, "p.x"),
-        (_Wide | None, {"x": float | None}, "x"),
+        (_Wide, {"p": _WideX}),
+        (_Wide | None, {"p": _WideX | None}),
     ],
 )
-def test_read_parquet_columns_fetch_only_picked_signals_written_by_datachain(
-    cloud_test_catalog_upload, fetched_bytes, tmp_path, anno, output, signal
+def test_read_parquet_output_model_fetches_only_declared_fields_written_by_datachain(
+    cloud_test_catalog_upload, fetched_bytes, tmp_path, anno, output
 ):
     ctc = cloud_test_catalog_upload
     uri, size, points = _put_wide(ctc, tmp_path, anno)
     chain = dc.read_parquet(
         uri,
-        columns=["p.x"],
         output=output,
         settings={"prefetch": 0},
         session=ctc.session,
     )
     fetched_bytes[:] = [0, 0]
 
-    assert sorted(chain.to_values(signal)) == sorted(p.x for p in points)
+    assert sorted(chain.to_values("p.x")) == sorted(p.x for p in points)
     assert 0 < fetched_bytes[0] < size // 2
 
 
@@ -2111,7 +2113,7 @@ def test_read_parquet_columns_over_http_without_ranges(
     pq.write_table(table, tmp_path / "x.parquet")
     uri = f"{http_server_without_ranges}/x.parquet"
 
-    chain = dc.read_parquet(uri, columns=["value"], session=test_session)
+    chain = dc.read_parquet(uri, session=test_session).select("value")
 
     assert sorted(chain.to_values("value")) == [1, 2, 3]
     assert sum(cb.value for cb in download_callbacks) > 0
@@ -2232,7 +2234,7 @@ def _put_parquet(ctc, name, table, **kwargs):
 def _read_recorded(ctc, file):
     # Without prefetch, small files are read in parts too.
     chain = dc.read_values(file=[file], session=ctc.session).settings(prefetch=0)
-    return chain.parse_tabular(format="parquet", columns=["value"])
+    return chain.parse_tabular(format="parquet").select("value")
 
 
 @pytest.mark.parametrize("cloud_type", ["s3", "gs", "azure"], indirect=True)

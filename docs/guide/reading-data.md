@@ -75,68 +75,57 @@ code = gen_datamodel_code("s3://bucket/data.json", jmespath="images")
 
 ### Selecting and naming CSV, Parquet, and Lance columns
 
-Parquet and Lance read only the columns your chain needs. CSV and JSON still read the whole file, but DataChain writes only the needed columns to its database.
+Parquet and Lance read only the columns your chain needs. Use `.select()` (or `.select_except()`) to pick columns lazily; DataChain pushes the projection down to the reader. CSV and JSON still read the whole file, but DataChain writes only the needed columns to its database.
 
 All columns are read when:
 
-- you pass `output`, or `column` to a CSV, Parquet or Lance read (`columns` reads exactly the columns you list);
+- you pass `output` or `column` to a CSV, Parquet or Lance read;
 - a `map()` comes before `select()`, so the map runs once and every later step reuses its results;
 - the read is a delta update (`delta=True`, without `delta_unsafe=True`).
 
 Each narrowed chain reads the file again. If you work with one file in several chains, call `persist()` first. `train_test_split()` does this for you.
 
-If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and categorical columns; a Lance table also reads every row when Lance can't apply the filter to a column's type). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls. It doesn't apply when you pass `columns`, `output` or `column`, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
+If your chain compares an integer, string, bool or bytes column with a constant (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in_`, `between`), Parquet and Lance skip the rows that don't match while reading (except for `uint64` and categorical columns; a Lance table also reads every row when Lance can't apply the filter to a column's type). This works when the filter comes right after the read, or after other `filter()`, `select()` or `order_by()` calls (including reads with a matching `output={...}` dictionary on ordinary files). It doesn't apply when you pass `column` or a list/model `output`, or to delta reads without `delta_unsafe=True`. Each different filter reads the file again, so call `persist()` if you filter one file in many ways.
 
-For `read_csv()`, `read_parquet()`, `read_lance()`, and `parse_tabular()`, use `columns=` to select input columns by name and set their order. Names may be written as in the file or as DataChain normalizes them: `"ZIP Code"` and `"zip_code"` refer to the same column. Unknown or repeated columns raise an error.
+`output=` defines the result's names and Python types **by position**. A dictionary uses insertion order; CSV and `parse_tabular()` also accept a Pydantic model (field order) or a list of names (types inferred). Output names do not select or match input names. Supply exactly one output field for every input column, or omit `output` to infer names and types.
 
-`output=` defines the result's names and Python types **by position**. A dictionary uses insertion order; CSV and `parse_tabular()` also accept a Pydantic model (field order) or a list of names (types inferred). Output names do not select or match input names. Supply exactly one output field for each column read: the selected columns if `columns` is provided, or all input columns if it is omitted. Omit `output` to infer names and types.
-
-With an `output` dictionary or model and no `columns`, the columns come from the first file by path, and every file is read by those names. Partition columns (from folders like `year=2024/`) and a pandas index saved as a column can be left out of `output` when they come last.
+With an `output` dictionary or model, the columns come from the first file by path, and every file is read by those names. Partition columns (from folders like `year=2024/`) and a pandas index saved as a column can be left out of `output` when they come last.
 
 For an ordinary Parquet file with columns `a, b, c`:
 
 ```python
-data = dc.read_parquet("s3://bucket/data.parquet", columns=["c"])
-data = dc.read_parquet(
-    "s3://bucket/data.parquet",
-    columns=["c", "a"],
-    output={"x": float, "y": float},
-)  # x receives c; y receives a
+data = dc.read_parquet("s3://bucket/data.parquet").select("c")
+data = dc.read_parquet("s3://bucket/data.parquet").select("c", "a")
 
 data = dc.read_parquet(
     "s3://bucket/data.parquet", output={"c": float, "b": float, "a": float}
 )  # Renames a, b, c to c, b, a by position
 ```
 
-An `output={"c": float}` without `columns` supplies only one field for three columns and raises an error. Replace partial `output` schemas with `columns=["c"]`; add `output={"c": float}` only if you also need to specify the result type. The same rules apply to CSV files.
+An `output={"c": float}` supplies only one field for three columns and raises an error. Use `.select("c")` to read only `c` (and `.mutate(c=dc.func.cast("c", float))` if you also need to cast it). The same rules apply to CSV files.
 
-CSV's `column_types=` controls parsing before `output` is applied. Its keys are input names, before normalization or renaming, and it does not select columns. For example, preserve the leading zero in `02134`:
+CSV's `column_types=` controls parsing before `output` is applied. Its keys are input names, before normalization or renaming, and it does not select columns. For example, preserve the leading zero in `02134` and keep only that column:
 
 ```python
 labels = dc.read_csv(
     "s3://bucket/labels.csv",
-    columns=["zip_code"],
     column_types={"ZIP Code": "string"},
-    output={"postal_code": str},
-)
+).select("zip_code")
 ```
 
-For CSV without a header, use generated input names `f0`, `f1`, etc. when selecting columns, then optionally rename them:
+With `header=False`, `output` is required and supplies names for every input column:
 
 ```python
 data = dc.read_csv(
     "s3://bucket/no-header.csv",
     header=False,
-    columns=["f2", "f0"],
-    output=["c", "a"],
-)
+    output=["a", "b", "c"],
+).select("c", "a")
 ```
-
-With `header=False` and no `columns`, `output` is required and supplies names for every input column.
 
 #### Parquet and Lance written by DataChain
 
-A Parquet or Lance file written by `to_parquet()` or `to_lance()` keeps its DataChain schema, so it reads back with the same signals and models. Values are read as stored: model validators, such as `File`'s, don't run on them. For these files, `columns=` picks signals as `select()` does:
+A Parquet or Lance file written by `to_parquet()` or `to_lance()` keeps its DataChain schema, so it reads back with the same signals and models. Values are read as stored: model validators, such as `File`'s, don't run on them. Use `.select()` to read only the signals you need:
 
 ```python
 class Point(dc.DataModel):
@@ -146,33 +135,26 @@ class Point(dc.DataModel):
 
 dc.read_values(a=[1], p=[Point(x=2, y=3)]).to_parquet("points.parquet")
 
-dc.read_parquet("points.parquet", columns=["p", "a"])  # signals p and a
-dc.read_parquet("points.parquet", columns=["p.x"])  # p as a model with only x
+dc.read_parquet("points.parquet").select("p", "a")  # signals p and a
+dc.read_parquet("points.parquet").select("p.x")  # p as a model with only x
 ```
 
-As with ordinary Parquet and CSV files above, `output=` gives fields by position: one field for each picked signal, in `columns` order, or for each top-level signal when `columns` is omitted. A model field may declare only some of the stored fields:
+As with ordinary Parquet and CSV files above, `output=` gives fields by position: one field for each top-level signal. A model field may declare only some of the stored fields:
 
 ```python
 class PointX(dc.DataModel):
     x: int
 
 
-dc.read_parquet("points.parquet", columns=["p", "a"], output={"q": PointX, "n": int})
-# q = PointX(x=2), n = 1
+dc.read_parquet("points.parquet", output={"n": int, "q": PointX})
+# n = 1, q = PointX(x=2)
 ```
 
 Each field must have the shape of the signal it reads: a model for a model, optional where the signal can be None, and a union of the same types for a union. A mismatch raises an error before anything is read.
 
-A signal inside an optional model or a union is None wherever that parent doesn't hold it, so it reads into an optional field. For `value: Text | Image | None`:
-
-```python
-dc.read_parquet("docs.parquet", columns=["value.Text"], output={"t": Text | None})
-# t is None where value holds an Image or is None
-```
-
 A file written by a newer DataChain, in a format this version doesn't read, raises an error that asks to upgrade `datachain` instead of reading wrong values.
 
-With `columns=` or `output=`, one read can't mix these files with ordinary Parquet files. With `source=True`, the default, the reader adds its own `source`, which replaces a `source` stored by an earlier read. A stored `source` you pick with `columns=` is kept instead, and if the name `source` is taken, the reader's is named `c0_source`.
+With `output=`, one read can't mix these files with ordinary Parquet files. With `source=True`, the default, the reader adds its own `source`, which replaces a `source` stored by an earlier read (or is named `c0_source` if a non-`ArrowRow` signal named `source` already exists).
 
 #### Lance tables
 

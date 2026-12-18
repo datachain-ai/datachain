@@ -543,7 +543,6 @@ def test_read_parquet_union_arm_must_have_the_stored_arm_shape(tmp_dir, test_ses
     with pytest.raises(DatasetPrepareError, match=error):
         dc.read_parquet(
             path.as_uri(),
-            columns=["v"],
             output={"v": Holder | int},
             session=test_session,
         )

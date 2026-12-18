@@ -66,7 +66,6 @@ from datachain.lib.arrow_format import (
     add_leaves,
     align_arrow,
     check_format_version,
-    col_name_map,
     decode_struct_schema,
     flatten_structs,
     format_version,
@@ -103,11 +102,12 @@ from datachain.lib.lance_io import (
     open_lance_dataset,
 )
 from datachain.lib.model_store import ModelStore
-from datachain.lib.signal_schema import SignalSchema, SignalSchemaError
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import Generator, OutputRows
 from datachain.lib.udf_signature import UdfSignature
 from datachain.lib.utils import DataChainParamsError, normalize_col_names, unique_name
 from datachain.progress import tqdm
+from datachain.query.pushdown import Narrowed, ReadRequest, kept_signals
 from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.utils import safe_closing
 
@@ -132,9 +132,7 @@ _SYS_RAND = "sys.rand"
 
 
 _HIVE_INT = re.compile(rb"0|-?[1-9][0-9]*")
-_MIXED_FILES = (
-    "With columns or output, files written by DataChain can't be read with other files"
-)
+_MIXED_FILES = "With output, files written by DataChain can't be read with other files"
 
 
 def fix_pyarrow_format(format, parse_options=None):
@@ -605,6 +603,8 @@ class ArrowGenerator(Generator):
         output_from_types: bool = False,
         prefetch_max_size: int | None = None,
         projectable: bool = False,
+        filterable: bool = False,
+        file_schema: pa.Schema | None = None,
         **kwargs,
     ):
         """
@@ -617,7 +617,7 @@ class ArrowGenerator(Generator):
         source : Whether to include info about the source file.
         nrows : Optional row limit per file.
         columns : Optional columns to read from each file by name, in output order.
-            For files written by DataChain, signal paths such as "p.x".
+            For files written by DataChain, top-level signal names.
         written_by_datachain : Whether every file must be written by DataChain, or
             none. Not checked if None.
         output_from_types : Whether output_schema was built from types alone, with no
@@ -626,6 +626,9 @@ class ArrowGenerator(Generator):
             prefetched.
         projectable : Whether the query planner may narrow this read to the
             columns that later steps use.
+        filterable : Whether the query planner may push filters into this read.
+        file_schema : First file's pyarrow schema for filter pushdown when
+            input_schema is None.
         kwargs: Parameters to pass to pyarrow.dataset.dataset.
         """
         super().__init__()
@@ -641,6 +644,8 @@ class ArrowGenerator(Generator):
         # one whose metadata a tool such as Polars dropped when rewriting it.
         self.datachain_read = is_written_by_datachain(input_schema)
         self.projectable = projectable
+        self.filterable = projectable or (filterable and not self.datachain_read)
+        self.file_schema = file_schema
         self.parse_options = kwargs.pop("parse_options", None)
         self.kwargs = kwargs
         # By id(file); the file is held so the id stays its own until process().
@@ -694,6 +699,9 @@ class ArrowGenerator(Generator):
             return max(0, self._global_remaining)
         return self.nrows
 
+    def _set_read_identity(self, filter_hash: str) -> None:
+        self.filter_hash = filter_hash
+
     def hash(self, include_body: bool = True) -> str:
         # The read schema, field-to-column mapping, row limit and pushed filter
         # decide what is read, so reads that differ in them must not reuse each
@@ -712,37 +720,28 @@ class ArrowGenerator(Generator):
         )
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
 
-    def project(
-        self,
-        names: set[str] | None,
-        filters: Sequence[Any] = (),
-        limit: int | None = None,
-    ) -> "ArrowGenerator | None":
-        """Return a copy reading only the top-level signals used by ``names`` (all
-        if None), the rows ``filters`` may keep, and at most ``limit`` rows, or
-        None if it reads the same."""
+    def narrow(self, request: ReadRequest) -> Narrowed["ArrowGenerator"] | None:
+        """Return a narrowed copy of this read and the filter terms it pushed,
+        or None if it reads the same."""
+        schema = self.input_schema or self.file_schema
         if (
-            not self.projectable
+            not self.filterable
             or self.delta_key
             or not self.output_schema.model_fields
+            or schema is None
+            or (self.input_schema is None and not self._has_plain_schema(schema))
         ):
             return None
-        assert self.input_schema is not None
         assert self.output is not None
-        # SQLite resolves column names case-insensitively.
-        used = None if names is None else {n.lower() for n in names}
+        used = request.columns if self.projectable else None
+        keep = kept_signals(self.output.values, used)
         kept = {
-            name: anno
-            for name, anno in self.output.values.items()
-            if used is None
-            or anno in (Sys, SysRand)
-            or not used.isdisjoint(
-                c.lower() for c in SignalSchema({name: anno}).db_signals()
-            )
+            k: v
+            for k, v in self.output.values.items()
+            if k in keep or v in (Sys, SysRand)
         }
         data = {k: v for k, v in kept.items() if k in self.output_schema.model_fields}
-        schema = self.input_schema
-        reads = self._field_reads()
+        reads = self._field_reads(schema)
         if not data:
             pick = min(reads, key=lambda k: _read_width(schema, reads[k][1]))
             others = {k: v for k, v in self.output.values.items() if k not in reads}
@@ -752,13 +751,14 @@ class ArrowGenerator(Generator):
                 kept = others
         fmt = self.kwargs.get("format")
         pushed = None
-        if is_parquet(fmt) or fmt == "lance":
+        if request.terms and (is_parquet(fmt) or fmt == "lance"):
             fields = (
                 _datachain_filter_fields(schema, data)
                 if self.datachain_read
-                else filter_fields(schema, data, reads)
+                else filter_fields(schema, data, {k: v[0] for k, v in reads.items()})
             )
-            pushed = to_arrow_filter(filters, fields)
+            pushed = to_arrow_filter(request.terms, fields, table=request.table)
+        limit = request.limit if self.is_external else None
         eff_limit = (
             limit
             if self.nrows is None
@@ -785,31 +785,32 @@ class ArrowGenerator(Generator):
         )
         projected.source = self.source and len(kept) > len(data)
         projected.output = SignalSchema(kept)
+        pushed_terms: tuple[Any, ...] = ()
         if pushed is not None:
-            projected.filter, projected.filter_columns, projected.filter_hash = pushed
+            projected.filter, projected.filter_columns, pushed_terms = pushed
             used_cols = set(projected.filter_columns)
             projected.filter_types = tuple(
                 (raw, kind) for raw, kind in fields.values() if raw in used_cols
             )
-            projected.nested_filter = to_arrow_filter(filters, fields, nested=True)[0]  # type: ignore[index]
+            projected.nested_filter = to_arrow_filter(
+                pushed_terms, fields, nested=True, table=request.table
+            )[0]  # type: ignore[index]
         if eff_limit is not None:
             projected.nrows = eff_limit
             projected._global_limit = eff_limit
             projected._global_remaining = eff_limit
         if is_parquet(fmt):
             projected.prefetch_max_size = PARTIAL_READ_PREFETCH_MAX_SIZE
-        return projected
+        return Narrowed(projected, pushed_terms)
 
-    def _field_reads(self) -> dict[str, tuple[str, list[str]]]:
+    def _field_reads(self, schema: pa.Schema) -> dict[str, tuple[str, list[str]]]:
         """Map each output field to the column, or for files written by DataChain
         the signal, it reads, and the file columns that hold it."""
-        assert self.input_schema is not None
         fields = self.output_schema.model_fields
         if not self.datachain_read:
-            if self.columns is not None:
-                return {k: (c, [c]) for k, c in zip(fields, self.columns, strict=True)}
-            raw = col_name_map(self.input_schema.names)
-            return {k: (raw[k], [raw[k]]) for k in fields}
+            # Other files' output fields take the columns read, in order.
+            names = self.columns or schema.names
+            return {k: (c, [c]) for k, c in zip(fields, names, strict=False)}
         paths = self.columns or list(fields)
         return {
             name: (
@@ -1218,10 +1219,20 @@ class ArrowGenerator(Generator):
         if not self._holds([*physical.names, *partition]):
             return False
         schema = ds._decoded if isinstance(ds, _StructParquetDataset) else ds.schema
-        return self._holds_types(schema)
+        return self._holds_types(schema) and (
+            self.input_schema is not None
+            or self._has_plain_schema(schema, allow_missing=True)
+        )
 
     def _holds_schema(self, schema: pa.Schema) -> bool:
-        return self._holds(schema.names) and self._holds_types(schema)
+        return (
+            self._holds(schema.names)
+            and self._holds_types(schema)
+            and (
+                self.input_schema is not None
+                or self._has_plain_schema(schema, allow_missing=True)
+            )
+        )
 
     def _holds_types(self, schema: pa.Schema) -> bool:
         return all(
@@ -1256,6 +1267,35 @@ class ArrowGenerator(Generator):
             # A copy, so the files read after this one keep their CSV options.
             kwargs = {**kwargs, "format": "csv", "csv": csv}
         return kwargs
+
+    def _has_plain_schema(
+        self, schema: pa.Schema, *, allow_missing: bool = False
+    ) -> bool:
+        """Whether every output field has a plain type matching ``schema`` as
+        pyarrow gives it (no Hugging Face metadata, validators, Literal,
+        Annotated, or type coercion)."""
+        fields = list(self.output_schema.model_fields.values())
+        names = (self.columns or schema.names)[: len(fields)]
+        if (schema.metadata and b"huggingface" in schema.metadata) or len(names) != len(
+            fields
+        ):
+            return False
+        for name, field in zip(names, fields, strict=True):
+            if field.metadata:
+                return False
+            i = schema.get_field_index(name)
+            if i < 0:
+                if allow_missing:
+                    continue
+                return False
+            inner, _ = unwrap_optional(field.annotation)
+            if (
+                not _is_plain_type(col_type := schema.field(i).type, top_level=True)
+                or not isinstance(inner, type)
+                or inner != arrow_type_mapper(col_type)
+            ):
+                return False
+        return True
 
     def _flat_columns(self, schema: pa.Schema) -> list[str] | None:
         """Return the columns that the output fields take, when each takes its
@@ -1332,12 +1372,9 @@ class ArrowGenerator(Generator):
         ):
             return None
         paths = list(fields) if is_typed_csv else (self.columns or list(fields))
-        parents = {}
-        if self.columns is not None and (signal_schema := get_datachain_schema(schema)):
-            parents = _parent_tags(signal_schema, schema.names, paths)
         leaves: list[Leaf] = []
         for info, path in zip(fields.values(), paths, strict=True):
-            add_leaves(leaves, info.annotation, path, None, parents.get(path))
+            add_leaves(leaves, info.annotation, path, None)
         annotations = {name: info.annotation for name, info in fields.items()}
         types = parquet_schema(SignalSchema(annotations)).types  # type: ignore[arg-type]
         names = set(schema.names)
@@ -1365,17 +1402,14 @@ class ArrowGenerator(Generator):
         the file lacks leaves its field out, so the field takes its default."""
         model, schema = self.output_schema, ds.schema
         paths = self.columns or list(model.model_fields)
-        parents: dict[str, ParentTag] = {}
         signal_schema = get_datachain_schema(schema)
-        if self.columns is not None and signal_schema:
-            parents = _parent_tags(signal_schema, schema.names, paths)
         names = [
             ".".join(column)
             for info, path in zip(model.model_fields.values(), paths, strict=True)
             for column in iter_field_columns(info.annotation, (path,))
         ]
         defaults: dict[str, tuple[Any, ParentTag | None]] = {}
-        wanted = {*names, *(tag for tag, _, _ in parents.values())}
+        wanted = set(names)
         if signal_schema:
             for col, info, writer_lacked in missing_file_columns(schema, signal_schema):
                 if col not in wanted or not writer_lacked:
@@ -1394,12 +1428,6 @@ class ArrowGenerator(Generator):
                 name: column_values(column, name in json_cols)
                 for name, column in zip(batch.schema.names, batch.columns, strict=True)
             }
-            for path, (tag, layout, arm) in parents.items():
-                # The parent's tag stands in for the path's own, set where it
-                # selects the arm holding the path.
-                values[f"{path}.{TYPE_TAG_FIELD}"] = [
-                    t if arm_for_tag(layout, t) is arm else None for t in values[tag]
-                ]
             for col, (default, parent_tag) in defaults.items():
                 if parent_tag is None:
                     values[col] = [default] * batch.num_rows
@@ -1838,15 +1866,14 @@ def tabular_generator(
     column: str,
     model_name: str,
     source: bool,
-    columns: Sequence[str] | None,
     nrows: int | None = None,
     schemas: list[pa.Schema] | None = None,
     name: str | None = None,
     schemas_null_free: set[str] | None = None,
     **kwargs: Any,
 ) -> tuple[ArrowGenerator, dict[str, Any]]:
-    format = kwargs.setdefault("format", "lance")
-    schema, read, written_by_datachain = None, None, None
+    kwargs.setdefault("format", "lance")
+    schema, read, written_by_datachain, file_schema = None, None, None, None
     col_names = output if isinstance(output, Sequence) else None
     infer = bool(col_names) or not output
     from_types = infer
@@ -1858,7 +1885,7 @@ def tabular_generator(
         if infer:
             assert ordered is not None
             schema, output, read = infer_output(
-                ordered, null_free, col_names, columns, source and not column
+                ordered, null_free, col_names, source and not column
             )
         if isinstance(output, dict):
             declared = infer and is_written_by_datachain(schema)
@@ -1868,9 +1895,8 @@ def tabular_generator(
         else:
             model = output
         if not infer:
-            read, schema = read_columns(
+            read, schema, file_schema = read_columns(
                 chain,  # type: ignore[arg-type]
-                columns,
                 model,
                 source and not column,
                 schema=ordered[0] if ordered else None,
@@ -1890,7 +1916,6 @@ def tabular_generator(
     )
     if source:
         out = {unique_name("source", out): ArrowRow} | out
-    partial = nrows or (columns is not None and is_parquet(format))
     return (
         ArrowGenerator(
             schema,
@@ -1900,8 +1925,12 @@ def tabular_generator(
             columns=read,
             written_by_datachain=written_by_datachain,
             output_from_types=from_types,
-            prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if partial else None,
-            projectable=infer and not col_names and not column and columns is None,
+            prefetch_max_size=PARTIAL_READ_PREFETCH_MAX_SIZE if nrows else None,
+            projectable=infer and not col_names and not column,
+            filterable=(infer or isinstance(output, dict))
+            and not col_names
+            and not column,
+            file_schema=file_schema,
             **kwargs,
         ),
         out,
@@ -2648,60 +2677,52 @@ def infer_output(
     schemas: list[pa.Schema],
     null_free: set[str],
     col_names: Sequence[str] | None,
-    columns: Sequence[str] | None,
     replace_source: bool,
 ) -> tuple[pa.Schema, dict[str, type], list[str] | None]:
     """Return the schema to read the files with, the output types, and, for files
     written by DataChain, the signal each output field reads (None when the fields
     take the columns read, in order).
 
-    Files written by DataChain pick signals as `select()` does. With `columns` or
-    `col_names`, they can't be mixed with other files. A signal keeps its declared
-    type only where it, or its column, is in `null_free`, else it reads as optional.
+    With `col_names`, files written by DataChain can't be mixed with other files.
+    A signal keeps its declared type only where it, or its column, is in
+    `null_free`, else it reads as optional.
     """
     kinds = {is_written_by_datachain(s) for s in schemas}
-    if (columns is not None or col_names) and len(kinds) > 1:
+    if col_names and len(kinds) > 1:
         raise ValueError(_MIXED_FILES)
     signal_schema = get_datachain_schema(schemas[0])
     if not signal_schema:
-        schema, names = merge_schemas(schemas, columns)
-        return schema, schema_to_output(schema, col_names or names)[0], None
+        schema = pa.unify_schemas(schemas)
+        return schema, schema_to_output(schema, col_names)[0], None
     values = optional_unless_null_free(signal_schema.values, null_free)
+    signals = _top_level_signals(SignalSchema(values), replace_source)
     # Rows read get fresh ids, and keep a stored sys.rand.
-    values.pop("sys", None)
-    if any(_SYS_RAND in s.names for s in schemas):
-        values = {"sys": SysRand, **values}
-    signal_schema = SignalSchema(values)
-
-    signals = _signal_paths(signal_schema, columns, replace_source)
-    if columns is None:
-        schema = _unify_datachain_schemas(schemas)
-    else:
-        columns = list(signals)  # as stored, e.g. "u.Model.x" for "u.x"
-        schema = _picked_schema(schemas, columns)
+    sys_signal: dict[str, Any] = (
+        {"sys": SysRand} if any(_SYS_RAND in s.names for s in schemas) else {}
+    )
+    schema = _unify_datachain_schemas(schemas)
     if col_names:
         _check_fields_fit(len(col_names), len(signals))
         names = list(normalize_col_names(col_names))
-        # A model field read alone takes the rule its column follows.
-        types = optional_unless_null_free(signals, null_free).values()
-        return schema, dict(zip(names, types, strict=True)), list(signals)
-    if columns is None:
-        return schema, signals, None
-    # Picked signals keep their names, as select() returns them.
-    output = signal_schema.to_partial(*columns).values
-    return schema, output, list(output)
+        out = dict(zip(names, signals.values(), strict=True))
+        read = list(signals)
+        if sys_signal and "sys" not in out:
+            out = {**sys_signal, **out}
+            read = ["sys", *read]
+        return schema, out, read
+    return schema, {**sys_signal, **signals}, None
 
 
 def read_columns(
     chain: "DataChain",
-    columns: Sequence[str] | None,
     model: type["BaseModel"],
     replace_source: bool,
     schema: pa.Schema | None = None,
     **kwargs,
-) -> tuple[list[str], pa.Schema | None]:
+) -> tuple[list[str], pa.Schema | None, pa.Schema | None]:
     """Return the columns the output fields read, in order, and for files written
-    by DataChain, the schema to read them with (None for other files).
+    by DataChain, the schema to read them with (None for other files), plus the
+    first file's schema for other files (None for DataChain files).
 
     Like pyarrow, they come from the first file (by path). Each file is read by
     these names with its own types. Partition and pandas index columns at the end
@@ -2716,17 +2737,15 @@ def read_columns(
             fragments = ds.get_fragments() if isinstance(ds, Dataset) else None
     fields = len(model.model_fields)
     if signal_schema := get_datachain_schema(schema):
-        signals = _signal_paths(signal_schema, columns, replace_source)
+        signals = _top_level_signals(signal_schema, replace_source)
         _check_fields_fit(fields, len(signals))
         for (field, info), (path, stored) in zip(
             model.model_fields.items(), signals.items(), strict=True
         ):
             _check_output_shape(field, info.annotation, path, stored)
-        return list(signals), _picked_schema([schema], list(signals))
+        return list(signals), decode_struct_schema(schema, dc_read=True), None
 
-    if columns is not None:
-        schema, _ = merge_schemas([schema], columns)
-    elif len(schema) > fields and fragments is not None:
+    if len(schema) > fields and fragments is not None:
         physical = next(fragments).physical_schema
         extra = set(schema.names) - set(physical.names)
         index = (schema.pandas_metadata or {}).get("index_columns", [])
@@ -2734,85 +2753,30 @@ def read_columns(
         if set(schema.names[fields:]) <= extra:
             schema = pa.schema(list(schema)[:fields])
     _check_fields_fit(fields, len(schema))
-    return schema.names, None
+    return schema.names, None, schema
 
 
 def _check_fields_fit(fields: int, read: int) -> None:
     if fields != read:
         raise ValueError(
             f"output has {fields} fields but {read} columns are read. "
-            "output names the columns read, in order; pick columns with columns=."
+            "output maps every column in order; use .select(...) to pick columns "
+            "(and .mutate(...=func.cast(...)) to cast one)."
         )
 
 
-def merge_schemas(
-    schemas: list[pa.Schema], columns: Sequence[str] | None = None
-) -> tuple[pa.Schema, list[str] | None]:
-    """Merge the files' schemas. With `columns`, keep only those, in that order.
-
-    Column names can be written as in the file or as DataChain cleans them, e.g.
-    "Unit Price (USD)" or "unit_price_usd". With `columns`, also returns the
-    cleaned names of the kept columns, cleaned over the whole header as in a
-    full read.
-    """
-    _check_columns(columns)
-    if columns is None:
-        return pa.unify_schemas(schemas), None
-    names = list(dict.fromkeys(n for s in schemas for n in s.names))
-    raw = col_name_map(names)
-    if missing := [c for c in columns if c not in raw]:
-        raise ValueError(f"Columns {missing} not found. Available columns: {names}")
-    selected = [raw[c] for c in columns]
-    if len(set(selected)) < len(selected):
-        raise ValueError(f"Columns {list(columns)} name a column more than once")
-    # Only the selected columns need compatible types across files.
-    wanted = set(selected)
-    merged = pa.unify_schemas(
-        [pa.schema([f for f in s if f.name in wanted]) for s in schemas]
-    )
-    schema = pa.schema(
-        [merged.field(c) for c in selected], metadata=schemas[0].metadata
-    )
-    clean = {r: c for c, r in normalize_col_names(names).items()}
-    return schema, [clean[c] for c in selected]
-
-
-def _check_columns(columns: Sequence[str] | None) -> None:
-    if columns is not None and (isinstance(columns, str) or not columns):
-        raise ValueError("columns must be a non-empty list of column names")
-
-
-def _signal_paths(
-    signal_schema: SignalSchema, columns: Sequence[str] | None, replace_source: bool
+def _top_level_signals(
+    signal_schema: SignalSchema, replace_source: bool
 ) -> dict[str, "DataType"]:
-    """Return the signals read from files written by DataChain, with the types they
-    read as.
+    """Return the top-level user signals of files written by DataChain.
 
-    They are `columns`, or else the top-level signals. With `replace_source`, a
-    stored `source` from an earlier read is left out, as the reader adds its own.
-    A signal inside an optional model or a union is None where that parent
-    doesn't hold it, so it reads as optional.
+    Internal `sys` is excluded. With `replace_source`, a stored `source` from
+    an earlier read is left out, as the reader adds its own.
     """
-    _check_columns(columns)
-    if columns is None:
-        paths = [
-            name
-            for name, anno in signal_schema.values.items()
-            if not (replace_source and _is_read_source(name, anno))
-        ]
-    else:
-        paths = list(columns)
-    try:
-        signals = signal_schema.resolve(*paths).values
-    except SignalSchemaError as e:
-        available = list(signal_schema.values)
-        raise ValueError(f"{e}. Available signals: {available}") from e
-    # A readable path such as "u.x" resolves to the same signal as "u.Model.x".
-    if len(signals) < len(paths):
-        raise ValueError(f"Columns {list(paths)} name a column more than once")
     return {
-        path: anno | None if signal_schema.tagged_parent(path) else anno  # type: ignore[misc]
-        for path, anno in signals.items()
+        name: anno
+        for name, anno in signal_schema.values.items()
+        if name != "sys" and not (replace_source and _is_read_source(name, anno))
     }
 
 
@@ -2915,28 +2879,6 @@ def _union_arms(layout: "UnionLayout | None") -> str | None:
     return None if layout is None else ", ".join(map(arm_selector, layout.arms))
 
 
-def _in_signals(column: str, signals: Sequence[str]) -> bool:
-    """Whether a stored column belongs to one of the signals, e.g. "p.x" to "p"."""
-    return any(column == s or column.startswith(f"{s}.") for s in signals)
-
-
-def _picked_schema(schemas: list[pa.Schema], signals: Sequence[str]) -> pa.Schema:
-    """Unify the files' schemas over the picked signals, as only these need
-    compatible types across files."""
-    picked = [
-        pa.schema(
-            [
-                f
-                for f in decode_struct_schema(s, dc_read=True)
-                if _in_signals(f.name, signals)
-            ],
-            metadata=s.metadata,
-        )
-        for s in schemas
-    ]
-    return _unify_datachain_schemas(picked)
-
-
 def _unify_datachain_schemas(schemas: list[pa.Schema]) -> pa.Schema:
     """Unify the schemas of files written by DataChain. A column that one file
     stores as JSON text unifies as JSON, as each file is read with its own types."""
@@ -2951,28 +2893,6 @@ def _unify_datachain_schemas(schemas: list[pa.Schema]) -> pa.Schema:
             for s in schemas
         ]
     )
-
-
-def _parent_tags(
-    signal_schema: SignalSchema, columns: Sequence[str], paths: Sequence[str]
-) -> dict[str, "ParentTag"]:
-    """Map each path of the file that only its parent's ``_type_tag`` tells is
-    present to that tag column, the parent's layout and the arm holding the path.
-
-    A column, or a model with its own tag, is null where its parent is absent.
-    """
-    names = set(columns)
-    parents = {}
-    for path in paths:
-        if path in names or f"{path}.{TYPE_TAG_FIELD}" in names:
-            continue
-        # A path the file lacks is left out of the row, so no tag decides it.
-        if not any(c.startswith(f"{path}.") for c in names):
-            continue
-        if (found := signal_schema.tagged_parent(path)) is not None:
-            parent, layout, arm = found
-            parents[path] = (f"{parent}.{TYPE_TAG_FIELD}", layout, arm)
-    return parents
 
 
 def _indices(start: int | pa.Array, batch: pa.RecordBatch) -> Iterable[int]:

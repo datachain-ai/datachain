@@ -2,8 +2,8 @@ import copy
 import hashlib
 import os
 import re
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import cloudpickle
 from pydantic import BaseModel
@@ -13,6 +13,7 @@ from datachain.lib import meta_formats
 from datachain.lib.data_model import DataType
 from datachain.lib.file import File, FileType
 from datachain.lib.udf import Generator
+from datachain.query.pushdown import Narrowed, ReadRequest
 
 if TYPE_CHECKING:
     from typing_extensions import ParamSpec
@@ -23,8 +24,6 @@ if TYPE_CHECKING:
 
 
 class _ReadJson(Generator):
-    projectable = True
-
     def __init__(self, parse: Callable, prefetch_max_size: int | None):
         super().__init__()
         # The function's signature gives the step its params and output.
@@ -43,20 +42,19 @@ class _ReadJson(Generator):
             (super().hash(include_body) + parse + schema).encode()
         ).hexdigest()
 
-    def project(
-        self, names: set[str] | None, filters: Sequence[Any] = ()
-    ) -> "_ReadJson | None":
-        """Return a copy storing only the model fields that ``names`` use, or None
-        when nothing would be dropped. Rows are still validated by the whole model,
-        so a narrowed read keeps the same rows; JSON rows aren't filtered.
+    def narrow(self, request: ReadRequest) -> "Narrowed[_ReadJson] | None":
+        """Return a copy storing only the model fields that ``request.columns``
+        use, or None when nothing would be dropped. Rows are still validated by
+        the whole model, so a narrowed read keeps the same rows; JSON rows aren't
+        filtered.
         """
-        if names is None or self.output is None or self.delta_key:
+        if request.columns is None or self.output is None or self.delta_key:
             return None
         [(column, model)] = self.output.values.items()
         if not (isinstance(model, type) and issubclass(model, BaseModel)):
             return None
         # SQLite resolves column names case-insensitively.
-        used = {n.lower() for n in names}
+        used = {n.lower() for n in request.columns}
 
         def is_used(field: str) -> bool:
             name = f"{column}__{field}".lower()
@@ -78,7 +76,7 @@ class _ReadJson(Generator):
                 yield narrow.model_construct(**{f: getattr(row, f) for f in kept})
 
         projected.process = process  # type: ignore[method-assign]
-        return projected
+        return Narrowed(projected)
 
 
 def read_json(

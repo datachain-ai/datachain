@@ -156,10 +156,10 @@ def test_read_external_sys_id_rand_projection_and_filter_pushdown(
     exp_id_x = [(sid, x) for sid, _, x in exp_sys]
     assert sorted(ext.select("x").settings(sys=True).to_list("sys.id", "x")) == exp_id_x
 
-    proj_spy = mocker.spy(ArrowGenerator, "project")
+    proj_spy = mocker.spy(ArrowGenerator, "narrow")
     projected = ext.select("x", source_id=C("sys.id"))
     copied = projected.save("copy")
-    assert list(proj_spy.spy_return.output.values) == ["sys", "x"]
+    assert list(proj_spy.spy_return.source.output.values) == ["sys", "x"]
 
     monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "0")
     session.get_or_create_job()
@@ -174,8 +174,9 @@ def test_read_external_sys_id_rand_projection_and_filter_pushdown(
     filter_spy = mocker.spy(arrow, "filter_batches")
     got_y = ext.filter(C("x") > 20).select("y").order_by("y").to_values("y")
     assert got_y == ["s21", "s22"]
-    projected = proj_spy.spy_return
-    assert projected and list(projected.output.values) == ["sys", "x", "y"]
+    assert proj_spy.spy_return is not None
+    projected = proj_spy.spy_return.source
+    assert list(projected.output.values) == ["sys", "x", "y"]
     expected_pushdown = ((), 0) if fmt in ("csv", "tsv") else (("x",), 1)
     assert (projected.filter_columns, filter_spy.call_count) == expected_pushdown
 

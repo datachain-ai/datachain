@@ -3247,7 +3247,6 @@ class DataChain:
         model_name: str = "",
         source: bool = True,
         nrows: int | None = None,
-        columns: Sequence[str] | None = None,
         **kwargs: Any,
     ) -> "Self":
         """Generate chain from a list of tabular files.
@@ -3255,19 +3254,14 @@ class DataChain:
         Parameters:
             output: Result names and Python types as a dictionary or Pydantic model.
                 A list of names infers types. Fields map by position, with exactly one
-                field per column read. Use `columns` to select inputs by name.
-                Omit to infer names and types or restore a saved DataChain schema.
-                For Parquet or Lance written by DataChain, each field takes one
-                signal picked by `columns`, or one top-level signal.
+                field per column read. Omit to infer names and types or restore a
+                saved DataChain schema. For Parquet or Lance written by DataChain,
+                each field takes one top-level signal.
             column: Generated column name.
             model_name: Generated model name.
             source: Whether to include info about the source file. It is named
                 "source", or the first free "cN_source" if that name is taken.
             nrows: Optional row limit per file.
-            columns: Input columns to read, in order. Accepts original or normalized
-                names, e.g. "ZIP Code" or "zip_code". For Parquet or Lance exported by
-                DataChain, it picks signals as `select()` does, e.g. "p.x". Omit to read
-                only the columns the chain uses; all are read with `output` or `column`.
             kwargs: Parameters to pass to pyarrow.dataset.dataset.
 
         Example:
@@ -3280,11 +3274,13 @@ class DataChain:
             chain = chain.parse_tabular(format="json")
             ```
 
-            Select and rename columns from ordinary Parquet files with `a, b, c`:
+            Read only selected columns from Parquet files:
             ```py
-            chain = dc.read_storage("s3://mybucket/*.parquet").parse_tabular(
-                format="parquet", columns=["c", "a"], output={"x": float, "y": float}
-            )  # x receives c; y receives a
+            chain = (
+                dc.read_storage("s3://mybucket/*.parquet")
+                .parse_tabular(format="parquet")
+                .select("c", "a")
+            )
             ```
         """
         from pyarrow.dataset import CsvFileFormat, JsonFileFormat
@@ -3311,7 +3307,7 @@ class DataChain:
             raise DatasetPrepareError(self.name, "no files to parse.")
 
         gen, out = tabular_generator(
-            self, output, column, model_name, source, columns, nrows, **kwargs
+            self, output, column, model_name, source, nrows, **kwargs
         )
         return self.gen(gen, params="file", output=out)  # type: ignore[arg-type]
 

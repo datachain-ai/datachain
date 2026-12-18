@@ -95,11 +95,14 @@ For a label-based selection, read the needed data columns and aggregate by episo
 ```python
 import datachain as dc
 
-labels = dc.read_parquet(
-    "s3://robolake/droid/droid_10k/data/chunk-000/file-000.parquet",
-    columns=["episode_index", "is_episode_successful", "language_instruction"],
-    anon=True,
-).distinct("episode_index")
+labels = (
+    dc.read_parquet(
+        "s3://robolake/droid/droid_10k/data/chunk-000/file-000.parquet",
+        anon=True,
+    )
+    .select("episode_index", "is_episode_successful", "language_instruction")
+    .distinct("episode_index")
+)
 training = labels.filter(dc.C("is_episode_successful")).save("successful_episodes")
 print(labels.count(), training.count())  # 1074 901
 ```
