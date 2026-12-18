@@ -27,6 +27,7 @@ from datachain.lib.storage_config import (
     session_for,
 )
 from datachain.query import Session
+from datachain.query.dataset import SQLUnion
 from datachain.utils import safe_closing
 
 
@@ -77,13 +78,10 @@ def read_storage(
     delta_unsafe: bool = False,
     client_config: dict | None = None,
 ) -> "DataChain":
-    """A chain of the files of storage(s), over a saved snapshot of a listing.
+    """Create a DataChain of `File` objects from cloud or local storage.
 
-    A saved listing of the URI, or of a prefix above it, younger than 4 hours
-    is reused; otherwise the storage is listed and saved, as
-    `dc.list_storage(uri).save()` does. By default the chain holds current objects;
-    `versions="all"` includes retained versions and rows for deleted objects.
-    To list storage without saving it, use `dc.list_storage()`.
+    Listings are cached for 4 hours and narrowed automatically by URI globs and
+    `file.*` filters. Use `dc.list_storage()` to list without saving.
 
     Parameters:
         uri: Storage path(s) or URI(s). Can be a local path or start with a
@@ -363,7 +361,12 @@ def _read_storage(
         if len(group) == 1:
             return group[0]
         mid = (len(group) + 1) // 2
-        return union(group[:mid]).union(union(group[mid:]))
+        merged = union(group[:mid]).union(union(group[mid:]))
+        # one read's URIs: the filters after the union narrow each listing
+        step = merged._query.steps[-1]
+        assert isinstance(step, SQLUnion)
+        merged._query.steps[-1] = evolve(step, from_storage=True)
+        return merged
 
     assert chains
     return union(chains)
@@ -637,7 +640,7 @@ class Listing:
                 else path_filter(list_path, patterns, self.recursive)
             )
             scope = (
-                list_scope(list_path, patterns, self.recursive)
+                list_scope(list_path, patterns, self.recursive, client.match_glob)
                 if isinstance(client, RangeListedClient)
                 else None
             )

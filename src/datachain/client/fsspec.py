@@ -185,7 +185,8 @@ class Client(ABC):
     READS_CHECKED: ClassVar[bool] = False  # whether it has ``_checked_fetch``
     NEEDS_PREFETCH: ClassVar[bool] = True
     # Set by a listing writer: what a listing child makes of a page's rows before
-    # sending them, a picklable function. The parent's own pages stay rows.
+    # sending them, a picklable function. The parent's own pages stay rows. One
+    # for all scans of the client: a scan's row filter goes with its requests.
     encode_page: Callable[[list], Any] | None = None
 
     @classmethod
@@ -414,9 +415,10 @@ class Client(ABC):
         method: str = "default",
         *,
         queue_size: int = 2 * LIST_WORKERS,
+        **scan: Any,
     ) -> AsyncGenerator[Sequence[Any], None]:
         """Pages of entries: ``FileRow`` rows from a range listing, ``File``
-        objects otherwise."""
+        objects otherwise. ``scan`` is a ``RangeListing``'s ``glob`` and ``keep``."""
         try:
             impl = getattr(self, f"_fetch_{method}")
         except AttributeError:
@@ -425,7 +427,7 @@ class Client(ABC):
 
         async def listing() -> None:
             try:
-                await impl(start_prefix, result_queue)
+                await impl(start_prefix, result_queue, **scan)
             except BaseException as e:
                 # the reader stops at None, unless it cancelled this task itself
                 task = asyncio.current_task()
@@ -1034,9 +1036,17 @@ class RangeListedClient(Client):
         """The sort key of the order the server lists keys in."""
         return key
 
-    async def _fetch_ranges(self, start_prefix: str, result_queue: ResultQueue) -> None:
+    @staticmethod
+    def match_glob(pattern: str) -> str | None:
+        """A server-side filter that keeps every key the glob ``pattern`` matches,
+        ``*`` and ``?`` matching any character; None when the backend has none."""
+        return None
+
+    async def _fetch_ranges(
+        self, start_prefix: str, result_queue: ResultQueue, **scan: Any
+    ) -> None:
         prefix = start_prefix.lstrip(DELIMITER) + DELIMITER if start_prefix else ""
-        await self._fetch_prefix(prefix, result_queue)
+        await self._fetch_prefix(prefix, result_queue, **scan)
 
     _fetch_default = _fetch_ranges
 
@@ -1062,7 +1072,9 @@ class RangeListedClient(Client):
             state.versions_complete = versions_complete
         return unversioned, versions_complete
 
-    async def _fetch_prefix(self, start_prefix: str, result_queue: ResultQueue) -> None:
+    async def _fetch_prefix(
+        self, start_prefix: str, result_queue: ResultQueue, **scan: Any
+    ) -> None:
         """Keys that start with ``start_prefix``, which needn't end a folder."""
         from .listing_worker import LIST_PROCESSES, Pool
 
@@ -1081,14 +1093,16 @@ class RangeListedClient(Client):
             if pool is None and LIST_PROCESSES:
                 pool = Pool(self, prefix, LIST_PROCESSES, unversioned=unversioned)
             await RangeListing(
-                self, prefix, result_queue, pool, unversioned=unversioned
+                self, prefix, result_queue, pool, unversioned=unversioned, **scan
             ).run()
         finally:
             self._active_scans -= 1
             if self._active_scans == 0:
                 self._reset_scan_cache()
 
-    async def _fetch_level(self, start_prefix: str, result_queue: ResultQueue) -> None:
+    async def _fetch_level(
+        self, start_prefix: str, result_queue: ResultQueue, **scan: Any
+    ) -> None:
         """Keys under ``start_prefix`` with no delimiter past it, in parallel key
         ranges: nothing below the level is listed. No child processes: a level
         has few rows to parse."""
@@ -1097,7 +1111,13 @@ class RangeListedClient(Client):
         try:
             unversioned, _ = await self._settle_scan(prefix)
             await RangeListing(
-                self, prefix, result_queue, None, DELIMITER, unversioned=unversioned
+                self,
+                prefix,
+                result_queue,
+                None,
+                DELIMITER,
+                unversioned=unversioned,
+                **scan,
             ).run()
         finally:
             self._active_scans -= 1
@@ -1126,11 +1146,13 @@ class RangeListedClient(Client):
         (``LISTS_LEVELS``), keys with it past ``prefix`` are skipped."""
         raise NotImplementedError
 
-    async def _probe(self, prefix: str, start_after: str) -> str | None:
+    async def _probe(self, prefix: str, start_after: str, **kwargs: Any) -> str | None:
         """The first key after ``start_after``, of any kind; None at the end."""
         token = None
         while True:
-            page = await self._list_page(prefix, start_after, token, page_size=1)
+            page = await self._list_page(
+                prefix, start_after, token, page_size=1, **kwargs
+            )
             if page.last is not None or page.token is None:
                 return page.last
             if page.token == token:

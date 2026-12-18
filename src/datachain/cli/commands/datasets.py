@@ -15,6 +15,7 @@ from datachain.error import DatasetNotFoundError
 from datachain.lib.dataset_description import DatasetDescription
 from datachain.lib.dataset_info import DatasetInfo
 from datachain.lib.dc import describe, register_dataset
+from datachain.lib.listing import is_filtered_listing
 from datachain.lib.listing_info import ListingInfo
 from datachain.remote.studio import StudioClient, is_token_set
 from datachain.studio import list_datasets as list_datasets_studio
@@ -262,7 +263,8 @@ def _dataset_label(
     info: DatasetInfo, default_namespace: str = "local", default_project: str = "local"
 ) -> str:
     if isinstance(info, ListingInfo):
-        return f"{info.uri}@{info.version}"
+        filtered = " (filtered)" if is_filtered_listing(info.name) else ""
+        return f"{info.uri}@{info.version}{filtered}"
     if info.namespace == default_namespace and info.project == default_project:
         return f"{info.name}@{info.version}"
     return str(DatasetIdentifier(info.namespace, info.project, info.name, info.version))

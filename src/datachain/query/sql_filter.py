@@ -1,5 +1,6 @@
 import operator
 from collections.abc import Callable, Iterable, Iterator
+from datetime import datetime
 from functools import reduce
 from operator import and_, or_
 from typing import Any
@@ -45,6 +46,7 @@ _EXACT_TYPES = (
     sa.String,
     sa.Boolean,
     sa.LargeBinary,
+    sa.DateTime,
     dt.Int,
     dt.Int32,
     dt.UInt32,
@@ -53,6 +55,7 @@ _EXACT_TYPES = (
     dt.String,
     dt.Boolean,
     dt.Binary,
+    dt.DateTime,
 )
 
 
@@ -65,13 +68,13 @@ def literal(node: Any) -> Any:
     """The value of a static literal, else None."""
     if isinstance(node, BindParameter):
         # another type or a dialect variant may convert the value (e.g. an int as
-        # Float), and SQLite reads bytes written into the SQL as text
+        # Float); bytes or a time written into the SQL read as text or wall time
         kind = node.type.python_type if type(node.type) in _EXACT_TYPES else None
         if (
             kind is None
             or not is_static_bind(node)
             or node.type._variant_mapping
-            or (kind is bytes and node.literal_execute)
+            or (kind in (bytes, datetime) and node.literal_execute)
         ):
             return None
         values = node.value if isinstance(node.value, (list, tuple)) else [node.value]

@@ -3,7 +3,10 @@ import functools
 import gzip
 import io
 import random
+import re
+import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -957,6 +960,58 @@ def test_listing_asks_for_every_field_it_reads(version_aware):
     assert fields == GCSClient.LIST_FIELDS
     sent = set(fields.removeprefix("items(").split(")")[0].split(","))
     assert set().union(*(i.read for i in items)) <= sent
+
+
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        ("dir/*.json", "**.json"),
+        ("a?b*/c", "**/c"),
+        ("plain/key.txt", "**plain/key.txt"),
+        ("*a{1,2}]\\", "**a\\{1,2\\}\\]\\\\"),
+        ("dir/*", None),
+        ("a[0-9]*.txt", None),
+        ("*" + "é" * 512, None),
+        ("*\ud800", None),
+    ],
+)
+def test_match_glob_is_the_documented_form_that_ends_as_the_pattern_does(
+    pattern, expected
+):
+    assert GCSClient.match_glob(pattern) == expected
+
+
+def test_match_glob_keeps_every_key_sqlite_glob_matches():
+    rng = random.Random(0)  # noqa: S311
+    fill = {"*": lambda: "".join(rng.choices("ab/]", k=rng.randint(0, 3)))}
+    fill["?"] = lambda: rng.choice("ab/]")
+    kept = 0
+    with closing(sqlite3.connect(":memory:")) as conn:
+        for _ in range(2000):
+            pattern = "".join(rng.choices("ab/*?{},]\\", k=rng.randint(0, 8)))
+            key = "".join(fill[c]() if c in fill else c for c in pattern)
+            assert conn.execute("SELECT ? GLOB ?", (key, pattern)).fetchone()[0]
+            if glob := GCSClient.match_glob(pattern):
+                kept += 1
+                # ** and text in which a backslash escapes: the name's ending
+                assert glob.startswith("**"), (key, pattern)
+                assert key.endswith(re.sub(r"\\(.)", r"\1", glob[2:])), (key, pattern)
+    assert kept > 1000
+
+
+@pytest.mark.parametrize("glob", [None, "**.json"])
+@pytest.mark.parametrize("delimiter,sent", [("", None), ("/", "/")])
+def test_list_page_sends_its_glob_and_no_empty_delimiter(glob, delimiter, sent):
+    client = _make_client()
+    client._fs._call = AsyncMock(return_value={})
+
+    sync(
+        get_loop(), client._list_page, "dir/", "", None, delimiter=delimiter, glob=glob
+    )
+
+    kwargs = client._fs._call.call_args.kwargs
+    assert (kwargs["matchGlob"], kwargs["prefix"]) == (glob, "dir/")
+    assert kwargs["delimiter"] == sent
 
 
 @pytest.mark.parametrize("cloud_type", ["gs"], indirect=True)

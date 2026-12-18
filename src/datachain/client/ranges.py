@@ -26,6 +26,10 @@ SPLIT_PAGES = 4  # a young range splits at most this many pages ahead
 YOUNG_PAGES = 4  # a range is young until it and its parents read this many pages
 
 
+class NoKeysError(FileNotFoundError):
+    """A listing read every page of its prefix and found no key."""
+
+
 class Page(NamedTuple):
     """One listing request's reply."""
 
@@ -185,10 +189,15 @@ class RangeListing:
         delimiter: str = "",
         *,
         unversioned: bool | None = None,
+        **scan: Any,
     ) -> None:
         self.client = client
         self.prefix = prefix
         self.delimiter = delimiter  # with it, keys past a delimiter are skipped
+        # this scan's own: the ``glob`` the server lists by, which a client with
+        # a ``match_glob`` takes, and the rows to ``keep``, for listing children
+        self.scan = scan
+        self.matching = {k: v for k, v in scan.items() if k == "glob"}
         self.result_queue = result_queue
         self.pool = pool
         self.unversioned = unversioned
@@ -239,7 +248,7 @@ class RangeListing:
             if failed := next((w for w in workers if w.done()), None):
                 await failed
             if not self.listed_any and self.prefix:
-                raise FileNotFoundError(f"Unable to resolve remote path: {self.prefix}")
+                raise NoKeysError(f"Unable to resolve remote path: {self.prefix}")
         finally:
             if token is not None:
                 _SCAN_UNVERSIONED.reset(token)
@@ -280,7 +289,9 @@ class RangeListing:
         page = None
         if self.pool:
             async with self.pool.requests:
-                page = await self.pool.list_page(self.prefix, lo, token, hi)
+                page = await self.pool.list_page(
+                    self.prefix, lo, token, hi, **self.scan
+                )
         if page is None:
             async with self.own_requests:
                 # only a level listing passes it: a client that lists no levels
@@ -289,7 +300,7 @@ class RangeListing:
                     {"delimiter": self.delimiter} if self.delimiter else {}
                 )
                 page = await self.client._list_page(
-                    self.prefix, lo, token, hi, **kwargs
+                    self.prefix, lo, token, hi, **kwargs, **self.matching
                 )
         if token is not None and page.token == token:
             raise RuntimeError(
@@ -311,7 +322,7 @@ class RangeListing:
         try:
             async with self.own_requests:
                 level = await self.client._list_page(
-                    self.prefix, page.last, None, delimiter="/"
+                    self.prefix, page.last, None, delimiter="/", **self.matching
                 )
         except Exception:
             logger.debug("Listing %s: no folder cut", self.client.uri, exc_info=True)
@@ -421,10 +432,11 @@ class RangeListing:
         if above and self.order(above) <= self.order(below):
             return  # nothing the range below saw is missing above
         async with self.own_requests:
-            above = await self.client._probe(self.prefix, start) or ""
+            probe, matching = self.client._probe, self.matching
+            above = await probe(self.prefix, start, **matching) or ""
             skipped = not above or self.order(above) > self.order(below)
             # a key deleted meanwhile was not skipped
-            skipped = skipped and await self.client._probe(below, "") == below
+            skipped = skipped and await probe(below, "", **matching) == below
         seen[1] = above
         if skipped:
             raise RuntimeError(

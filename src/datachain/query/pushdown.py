@@ -1,4 +1,4 @@
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from operator import and_, or_
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
@@ -54,7 +54,12 @@ def _names_sys(cols: set[str] | None) -> bool:
     return cols is None or any(c.lower() in _SYS_NAMES for c in cols)
 
 
-def _valid_term(term: Any, known: frozenset[str], table: TableClause | None) -> bool:
+def _valid_term(
+    term: Any,
+    known: frozenset[str],
+    table: TableClause | None,
+    extra_node: Callable[[Any], bool] | None = None,
+) -> bool:
     if not isinstance(term, sa_el.ColumnElement):
         return False
     has_col = False
@@ -77,16 +82,23 @@ def _valid_term(term: Any, known: frozenset[str], table: TableClause | None) -> 
                 # e.g. between(..., symmetric=True); "_" keys are SQLAlchemy internals
                 and not any(v for k, v in n.modifiers.items() if not k.startswith("_"))
             )
+            or (extra_node is not None and extra_node(n))
         ):
             return False
     return has_col
 
 
 def validate_terms(
-    filters: Sequence[Any], known: Collection[str], *, table: TableClause | None = None
+    filters: Sequence[Any],
+    known: Collection[str],
+    *,
+    table: TableClause | None = None,
+    extra_node: Callable[[Any], bool] | None = None,
 ) -> tuple[sa_el.ColumnElement[Any], ...]:
     cols = frozenset(known)
-    return tuple(t for t in sf.conjuncts(filters) if _valid_term(t, cols, table))
+    return tuple(
+        t for t in sf.conjuncts(filters) if _valid_term(t, cols, table, extra_node)
+    )
 
 
 def _used_columns(
@@ -181,6 +193,7 @@ def build_request(
     uses_sys: bool = False,
     stable_row_ids: bool = False,
     allow_limit: bool = False,
+    extra_node: Callable[[Any], bool] | None = None,
 ) -> ReadRequest | None:
     step_cols = [s.used_columns() for s in steps]
     columns: frozenset[str] | None = None
@@ -196,7 +209,9 @@ def build_request(
         if stable_row_ids or not (uses_sys or any(_names_sys(c) for c in step_cols))
         else []
     )
-    terms = validate_terms(raw, known, table=table) if raw else ()
+    terms = (
+        validate_terms(raw, known, table=table, extra_node=extra_node) if raw else ()
+    )
     limit = _read_limit(steps, table=table) if allow_limit else None
     if columns is None and not terms and limit is None:
         return None

@@ -198,7 +198,7 @@ dc.read_storage("gs://datachain-demo/dogs-and-cats/", anon=True)  # no detection
 
 ## Glob Patterns Inside read_storage()
 
-Put glob patterns inside `read_storage()` so they appear in lineage.
+Put glob patterns inside `read_storage()` so they appear in lineage, store only matching rows, and filter server-side on GCS.
 
 ```python
 # GOOD
@@ -330,6 +330,8 @@ test = dc.read_storage("s3://bucket/dataset/test/")
 train = dc.read_storage("s3://bucket-a/train/")
 test = dc.read_storage("s3://bucket-b/test/")
 ```
+
+When reading multiple separate prefixes or buckets into one chain, pass them as a list — `dc.read_storage(["s3://bucket-a/train/", "s3://bucket-b/test/"])` lists them concurrently.
 
 ## Inline func Expressions
 

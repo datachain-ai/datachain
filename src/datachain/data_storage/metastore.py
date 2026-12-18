@@ -376,8 +376,10 @@ class AbstractMetastore(ABC, Serializable):
           version row.
         - Other finalized tombstones (status REMOVED) are not returned -
           they have no pending cleanup work.
-        - Listing versions superseded by a newer completed version, older than
-          LISTING_GC_MIN_AGE_SECONDS, and unused by any dataset
+        - Listing versions superseded by a newer completed version (or any
+          filtered listing version), older than LISTING_GC_MIN_AGE_SECONDS,
+          and unused by any dataset. A process holding a chain resolved over
+          7 days ago can lose its filtered listing.
 
         Returns:
             List of (DatasetRecord, version_string) tuples. Each DatasetRecord
@@ -2108,7 +2110,7 @@ class AbstractDBMetastore(AbstractMetastore):
     def _listing_versions_to_clean(
         self, min_age_seconds: int
     ) -> list[tuple[DatasetRecord, str]]:
-        from datachain.lib.listing import LISTING_PREFIX
+        from datachain.lib.listing import FILTER_MARK, LISTING_PREFIX
 
         select_cols, base_from = self._dataset_version_query_base()
         d = self._datasets
@@ -2151,6 +2153,9 @@ class AbstractDBMetastore(AbstractMetastore):
             )
             .exists()
         )
+        is_filtered = d.c.name.contains(
+            f"/{FILTER_MARK}", autoescape=True
+        ) & ~d.c.name.endswith("/")
 
         query = (
             self._datasets_select(*select_cols)
@@ -2161,7 +2166,7 @@ class AbstractDBMetastore(AbstractMetastore):
                 dv.c.status == DatasetStatus.COMPLETE,
                 dv.c.finished_at.isnot(None),
                 dv.c.finished_at < cutoff,
-                has_newer_complete_version,
+                or_(has_newer_complete_version, is_filtered),
                 ~is_referenced,
             )
         )

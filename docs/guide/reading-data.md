@@ -20,7 +20,10 @@ all_files = dc.read_storage("az://container/data/")
 
 The `type=` parameter selects the right File subclass (`ImageFile`, `VideoFile`, `AudioFile`, `TextFile`). Without it, files are plain `File` objects with binary access.
 
-The chain runs over a saved listing of the storage, a snapshot that later runs reuse. A saved listing of the URI, or of a prefix above it, younger than 4 hours is reused; otherwise the storage is listed and saved, and `update=True` lists it again. `dc.listings()` shows the saved listings. On a versioned bucket the chain holds current objects by default; for old versions and deleted objects see [Versioned Buckets](listing-storage.md#versioned-buckets).
+- **Cached listings:** `read_storage()` caches the storage listing for 4 hours (`update=True` refreshes; `dc.listings()` shows saved snapshots).
+- **Multiple URIs:** Pass a list or brace pattern (e.g. `dc.read_storage(["s3://bucket/a/", "s3://bucket/b/"])`) to list prefixes concurrently.
+- **Filtered reads:** URI globs and `file.*` filters (`path`, `size`, `etag`, `last_modified`) store only matching rows (on GCS, suffix globs like `**/*.parquet` or `*.jpg` are also filtered server-side via `matchGlob`). To apply several different filters without re-listing, call `files = dc.read_storage(uri).persist()` first.
+- **Versions:** Returns current objects by default; see [Versioned Buckets](listing-storage.md#versioned-buckets).
 
 A public bucket is detected; `anon=True` skips the detection. For explicit keys or an S3-compatible storage such as MinIO, pass `client_config`:
 

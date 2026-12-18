@@ -61,7 +61,7 @@ for f in dc.list_storage("s3://bucket/prefix/", versions=False):
     n, total_bytes = n + 1, total_bytes + f.size
 ```
 
-Reusable listing queried natively:
+Reusable listing queried natively (`read_storage([u1, u2])` / brace patterns list prefixes concurrently; call `persist()` right after `read_storage()` before applying several different filters to one directory — a filtered first read saves only the candidates its pushed URI glob / `file.*` conditions select, so a different filter may list again):
 
 ```python
 import datachain as dc

@@ -13,11 +13,12 @@ import sqlalchemy as sa
 from sqlalchemy.sql.elements import quoted_name
 
 import datachain as dc
-from datachain import C
-from datachain.lib import arrow, signal_schema, udf
+from datachain import C, func
+from datachain.lib import arrow, listing, signal_schema, udf
 from datachain.query import dataset as ds
 from datachain.query import pushdown as pd
 from datachain.query.session import Session
+from datachain.sql.functions import path as pathfunc
 from tests.utils import skip_if_not_sqlite, unnarrowed
 
 HAS_LANCE = importlib.util.find_spec("lance") is not None
@@ -126,9 +127,28 @@ def test_pushdown_contract_and_planner_validation():
     assert not val(sa.column(quoted_name("a", False)).is_(None))
     assert not val(a.between(3, 2, symmetric=True))
     assert not val(a == sa.bindparam(None, callable_=lambda: 1), a > sa.func.random())
-    assert not val(a.in_(sa.select(sa.literal(1))), (a == 1).label("k"))
-    assert not val(a.label("x") == 3, (a == _UUID_LIT).label("k"))
-    assert not val((a == _ROUNDED).label("k"))
+    assert not val(a.in_(sa.select(sa.literal(1))), (a == _UUID_LIT).label("k"))
+    from datachain.lib.listing_filter import _is_listing_node
+
+    braces = listing.PathFilter(
+        alternatives=((("glob", "*.json"), ("pattern", "**/*.json")), (("glob", "d"),))
+    ).sql(a)[0]
+    labels = ((a == 1).label("k"), a.label("x") == 3, (a == _ROUNDED).label("k"))
+    paths = (a.glob("*.json"), a.like("d/%"), pathfunc.parent(a) == "d", braces)
+    listing_only = (*labels, *paths, (func.path.parent("a") == "d").get_column())
+    assert pd.build_request([ds.SQLFilter(listing_only)], known, table=mine) is None
+    lval = lambda *xs: pd.validate_terms(  # noqa: E731
+        xs, known, table=mine, extra_node=_is_listing_node
+    )
+    assert len(lval(*listing_only)) == 8
+    assert not lval(
+        sa.case(else_=sa.false()),
+        other.c.a.op("GLOB", is_comparison=True)("*.json"),
+        a.like(sa.bindparam("p", "d/%")),
+        pathfunc.parent(other.c.a) == "d",
+        pathfunc.parent(a) == sa.func.random(),
+        sa.case((other.c.a == 1, sa.true()), else_=sa.false()),
+    )
 
     req, R, ab = pd.build_request, pd.ReadRequest, ("a", "b")  # noqa: N806
     assert req([ds.SQLCount()], ab) == R(frozenset(), ())

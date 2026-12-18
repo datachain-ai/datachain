@@ -3,6 +3,7 @@ import binascii
 import contextlib
 import json
 import os
+import re
 import threading
 import weakref
 from datetime import datetime
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 # Patch gcsfs for consistency with s3fs
 GCSFileSystem.set_session = GCSFileSystem._set_session
+MATCH_GLOB_MAX_BYTES = 1024  # GCS rejects a longer matchGlob
 
 _ADC_FAILURES: dict[str, float] = {}
 _ADC_STATE_LOCK = threading.Lock()
@@ -736,6 +738,19 @@ class GCSClient(RangeListedClient):
         assert dt.tzinfo is not None
         return dt
 
+    @staticmethod
+    def match_glob(pattern: str) -> str | None:
+        """``**`` and the text after the pattern's last wildcard, which GCS
+        matches across ``/``; None for no such text or a character class."""
+        tail = re.split(r"[*?]", pattern)[-1]
+        if not tail or "[" in pattern:
+            return None
+        glob = "**" + re.sub(r"[\\\]{}]", r"\\\g<0>", tail)
+        try:
+            return glob if len(glob.encode()) <= MATCH_GLOB_MAX_BYTES else None
+        except UnicodeEncodeError:
+            return None
+
     async def _list_page(
         self,
         prefix: str,
@@ -744,6 +759,7 @@ class GCSClient(RangeListedClient):
         hi: str | None = None,
         page_size: int | None = None,
         delimiter: str = "",
+        glob: str | None = None,
     ) -> Page:
         versions = self._is_version_aware()
         page_token, key = token if versions and token is not None else (token, None)
@@ -751,8 +767,9 @@ class GCSClient(RangeListedClient):
             "GET",
             "b/{}/o",
             self.name,
-            delimiter=delimiter,
+            delimiter=delimiter or None,  # with a matchGlob: "/" or absent
             prefix=prefix,
+            matchGlob=glob,
             startOffset=start_after or None,
             endOffset=None if hi is None else f"{hi}\0",  # exclusive
             maxResults=page_size or self.LIST_PAGE_SIZE,

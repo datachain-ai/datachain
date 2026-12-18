@@ -11,10 +11,10 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, aclosing, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
-from typing import TYPE_CHECKING, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from fsspec.asyn import get_loop, sync
 from sqlalchemy import and_, bindparam, case, false, or_, true
@@ -25,7 +25,7 @@ import datachain.fs.utils as fsutils
 from datachain.asyn import iter_over_async
 from datachain.client import Client
 from datachain.client.fsspec import _SCAN_STATE, ScanState
-from datachain.client.ranges import LIST_WORKERS
+from datachain.client.ranges import LIST_WORKERS, NoKeysError
 from datachain.error import (
     ClientError,
     ConcurrentDatasetModificationError,
@@ -44,10 +44,10 @@ if TYPE_CHECKING:
     from sqlalchemy import BindParameter, ColumnElement
 
     from datachain.catalog import Catalog
-    from datachain.client.fsspec import RangeListedClient
     from datachain.data_storage.codec import RowCodec
     from datachain.dataset import DatasetRecord, DatasetVersion
     from datachain.lib.dc import DataChain
+    from datachain.lib.listing_filter import RowFilter
     from datachain.project import Project
     from datachain.query.dataset import DatasetQuery
     from datachain.query.session import Session
@@ -62,6 +62,9 @@ NAIVE_TIME_ZERO = TIME_ZERO.replace(tzinfo=None)
 VERSIONS_COMPLETE = ":versions-complete"
 # listing of current objects only, read_storage(versions=False)
 CURRENT_LISTING_PREFIX = f"{LISTING_PREFIX}current__"
+# Full listings end in "/" and escape "_x"; filtered names end in "/_x_filter_<hash>".
+FILTER_MARK = "_x_filter_"
+_FILTERED = re.compile(rf"(?<=/){FILTER_MARK}[0-9a-f]{{32}}$")
 
 Versions = bool | Literal["all"]
 
@@ -97,13 +100,13 @@ def list_pages(
 ) -> Iterator:
     """Pages of ``FileRow`` rows of every object under the ``uri`` prefix, or
     with ``encode``, ``StoredPage``s: listing children encode the pages they
-    parse, and this process the rest."""
+    parse, and this process the rest. An ``encode`` that keeps only some rows
+    lists only the part of the prefix that can hold them, where a client can."""
     if client is None:
         client = Client.get_client(uri, cache, **(client_config or {}))  # type: ignore[arg-type]
-    client.encode_page = encode
     with safe_closing(
         iter_over_async(
-            scan_pages(client, uri, scope, scan_state=scan_state), get_loop()
+            scan_pages(client, uri, scope, encode, scan_state=scan_state), get_loop()
         )
     ) as pages:
         for page in pages:
@@ -118,36 +121,62 @@ def listing_page(page, encode=None):
     return encode(page) if encode else page
 
 
+def _base_encoder(encode: "PageEncoder | None") -> "PageEncoder | None":
+    return replace(encode, keep=None) if encode is not None and encode.keep else encode
+
+
 def scan_pages(
     client: Client,
     uri: str,
     scope: "ListScope | None" = None,
+    encode: "PageEncoder | None" = None,
     *,
     scan_state: "ScanState | None" = None,
     **kwargs,
 ) -> AsyncGenerator:
-    if scope is None:
+    """Pages of the keys of ``uri`` that ``scope`` holds, all of them if None.
+    With ``encode``, listing children encode pages and store only the rows
+    ``encode.keep`` passes, narrowing ``scope`` when the caller gave none."""
+    from datachain.client.fsspec import RangeListedClient
+
+    base = _base_encoder(encode)
+    if client.encode_page != base:
+        client.encode_page = base
+    if not isinstance(client, RangeListedClient):
         _, path = Client.parse_url(uri)
         pages = client.scandir(path.removesuffix("/"), **kwargs)
     else:
-        ranged = cast("RangeListedClient", client)
-        method = "level" if scope.one_level and ranged.LISTS_LEVELS else "prefix"
+        if encode is not None and encode.keep:
+            kwargs["keep"] = encode.keep
+            if scope is None:
+                _, path = Client.parse_url(uri)
+                narrowed = ListScope.of(
+                    path, encode.keep.path_conditions(), client.match_glob
+                )
+                scope = None if narrowed == ListScope.of(path) else narrowed
+        if scope is None:
+            _, path = Client.parse_url(uri)
+            pages = client.scandir(path.removesuffix("/"), **kwargs)
+        else:
+            method = "level" if scope.one_level and client.LISTS_LEVELS else "prefix"
+            if scope.glob:
+                kwargs["glob"] = scope.glob
 
-        async def scoped():
-            try:
-                async with aclosing(
-                    ranged.scandir(scope.prefix, method=method, **kwargs)
-                ) as inner:
-                    async for page in inner:
-                        yield page
-            except FileNotFoundError:
-                # An empty scoped scan is valid if its containing folder exists.
-                if not await ranged.has_keys(scope.folder) and scope.folder:
-                    raise FileNotFoundError(
-                        f"Unable to resolve remote path: {scope.folder}"
-                    ) from None
+            async def scoped():
+                try:
+                    async with aclosing(
+                        client.scandir(scope.prefix, method=method, **kwargs)
+                    ) as inner:
+                        async for page in inner:
+                            yield page
+                except NoKeysError:
+                    # An empty scoped scan is valid if its containing folder exists.
+                    if scope.folder and not await client.has_keys(scope.folder):
+                        raise FileNotFoundError(
+                            f"Unable to resolve remote path: {scope.folder}"
+                        ) from None
 
-        pages = scoped()
+            pages = scoped()
 
     if scan_state is None:
         return pages
@@ -179,19 +208,16 @@ class ListingClients:
         config: dict,
         encode: "PageEncoder | None" = None,
     ) -> Client:
+        base = _base_encoder(encode)
         storage, _ = Client.parse_url(uri)
         group = self._clients.setdefault(storage, [])
         for existing, existing_encode, client in group:
-            if (
-                existing == config
-                and client.cache is cache
-                and existing_encode == encode
-            ):
+            if existing == config and client.cache is cache and existing_encode == base:
                 return client
         client = Client.get_client(uri, cache, **config)  # type: ignore[arg-type]
-        if encode is not None:
-            client.encode_page = encode
-        group.append((config, encode, client))
+        if base is not None:
+            client.encode_page = base
+        group.append((config, base, client))
         return client
 
 
@@ -297,11 +323,35 @@ def list_many_pages(
 @dataclass(frozen=True)
 class ListScope:
     """What a URI's listing must read of its ``folder``: the keys that start
-    with ``prefix``, only those with no delimiter past it if ``one_level``."""
+    with ``prefix``, only those with no delimiter past it if ``one_level``. Keys
+    that the server-side ``glob`` does not match may be left out."""
 
     folder: str
     prefix: str
     one_level: bool
+    glob: str | None = None
+
+    @classmethod
+    def of(cls, path: str, conditions=(), match_glob=lambda _: None) -> "ListScope":
+        """The part of the folder ``path`` that holds the paths that pass all of
+        ``conditions``: ``eq``, ``parent`` or ``glob``. Its prefix ends a folder."""
+        folder = list_folder(path)
+        prefix = folder = f"{folder}/" if folder else ""
+        level, globs = None, [""]
+        for op, value in conditions:
+            if op == "parent":
+                level = f"{value}/" if value else ""
+            elif op == "glob":
+                globs.append(match_glob(value) or "")
+            head = re.split(r"[*?[]", value, maxsplit=1)[0] if op == "glob" else value
+            head = head[: head.rfind("/") + 1]
+            if head.startswith(prefix):
+                prefix = head
+        # One level only of keys inside "<folder>/": a backend that ends a
+        # folder at "\\" as well reads some keys outside it as the folder's.
+        one_level = level is not None and prefix.startswith(level)
+        # one server-side glob: the longest, which keeps the fewest keys
+        return cls(folder, prefix, one_level, max(globs, key=len) or None)
 
 
 def file_row(file: File) -> FileRow:
@@ -633,7 +683,8 @@ def listing_name_prefixes(prefix: str) -> list[str]:
     """Listing-name prefixes that match a storage URI prefix, one per mode."""
     if prefix.startswith(LISTING_PREFIX):
         return [prefix]
-    return [LISTING_PREFIX + prefix, CURRENT_LISTING_PREFIX + prefix]
+    encoded = _sanitize_ds_name(prefix)
+    return [LISTING_PREFIX + encoded, CURRENT_LISTING_PREFIX + encoded]
 
 
 def is_listing_dataset(name: str) -> bool:
@@ -641,15 +692,25 @@ def is_listing_dataset(name: str) -> bool:
     return name.startswith(LISTING_PREFIX)
 
 
+def filtered_listing_name(name: str, keep: "RowFilter") -> str:
+    """The name of the listing ``name`` that holds only the rows ``keep`` passes."""
+    conditions = repr(keep.conditions).encode(errors="surrogatepass")
+    return f"{name}{FILTER_MARK}{blake2b(conditions, digest_size=16).hexdigest()}"
+
+
+def is_filtered_listing(name: str) -> bool:
+    return _FILTERED.search(name) is not None
+
+
 def listing_uri_from_name(dataset_name: str) -> str:
     """Returns clean storage URI from listing dataset name.
 
-    Strips the ``lst__`` prefix and reverses the ``_xHH`` encoding
-    applied by :func:`_sanitize_ds_name`.
+    Strips the ``lst__`` prefix and the suffix of a filtered listing, and
+    reverses the ``_xHH`` encoding applied by :func:`_sanitize_ds_name`.
     """
     if not is_listing_dataset(dataset_name):
         raise ValueError(f"Dataset {dataset_name} is not a listing")
-    name = dataset_name.removeprefix(CURRENT_LISTING_PREFIX)
+    name = _FILTERED.sub("", dataset_name).removeprefix(CURRENT_LISTING_PREFIX)
     return _desanitize_ds_name(name.removeprefix(LISTING_PREFIX))
 
 
@@ -829,31 +890,42 @@ class PageEncoder:
 
     codec: "RowCodec"
     with_etag: bool
+    keep: "RowFilter | None" = None  # the rows to store; all of them if None
 
     def __call__(self, rows: Sequence[tuple]) -> StoredPage:
+        if self.keep is not None:
+            rows = [*filter(self.keep.matcher(), rows)]
         stored = list(map(self.codec.encode, rows))
         return StoredPage(stored, rows_digest(rows, self.with_etag))
 
 
 @dataclass(frozen=True)
 class ListingWrite:
+    """A listing to store: of the prefix ``uri`` as ``name``, all of its rows or
+    those that ``keep`` passes, of a filtered listing."""
+
     uri: str
     name: str
     session: "Session"
     config: dict
+    keep: "RowFilter | None" = None
 
     def __call__(self) -> "DatasetRecord | None":
-        return write_listing(self.uri, self.name, self.session, self.config)
+        return write_listing(self.uri, self.name, self.session, self.config, self.keep)
 
 
 def write_listing(
-    uri: str, ds_name: str, session: "Session", client_config: dict
+    uri: str,
+    ds_name: str,
+    session: "Session",
+    client_config: dict,
+    keep: "RowFilter | None" = None,
 ) -> "DatasetRecord | None":
     """Store the prefix as a snapshot, renewing the TTL if its content is unchanged."""
     client = Client.get_client(uri, session.catalog.cache, **client_config)
     scan_state = ScanState()
     with _listing_writer(
-        uri, ds_name, session, client=client, scan_state=scan_state
+        uri, ds_name, session, keep, client=client, scan_state=scan_state
     ) as (encode, insert, result):
         with safe_closing(
             list_pages(
@@ -905,6 +977,7 @@ def write_listings(
                         write.uri,
                         write.name,
                         write.session,
+                        write.keep,
                         writers,
                         client=client,
                         encode=encode,
@@ -912,7 +985,13 @@ def write_listings(
                     )
                 )
                 sinks[index] = reservation, encode, insert, result
-                yield scan_pages(client, write.uri, queue_size=2, scan_state=scan_state)
+                yield scan_pages(
+                    client,
+                    write.uri,
+                    encode=encode,
+                    queue_size=2,
+                    scan_state=scan_state,
+                )
 
         with safe_closing(list_many_pages(streams(), emit_end=True)) as pages:
             for index, page in pages:
@@ -925,36 +1004,60 @@ def write_listings(
                 yield writes[index], result()
 
 
-def resolve_listings(nodes: Iterable["DatasetQuery"]) -> None:
+def _listing_to_read(
+    node: "DatasetQuery", keep: "RowFilter | None"
+) -> "tuple[str, RowFilter | None] | None":
+    """The listing to move to: the whole one, or the one that holds the
+    rows ``keep`` passes when no whole one is there to reuse. None to stay."""
+    name, step = node.list_ds_name, node.starting_step
+    if not name or (step and step.dataset.name == name):
+        return None
+    pinned = node.listing_keep
+    if step and keep and pinned and {*pinned.conditions} <= {*keep.conditions}:
+        # stays on its filtered listing: a save hashes and reads one listing
+        return None
+    if (
+        keep
+        and isinstance(node.listing_fn, ListingWrite)
+        and name not in node.listing_ds
+        and not cached_listing(name, node.catalog, update=node.update)
+    ):
+        filtered = filtered_listing_name(name, keep)
+        if node.catalog.warehouse.fits_dataset_name(filtered):
+            return filtered, keep
+    return name, None
+
+
+def resolve_listings(
+    leaves: Iterable[tuple["DatasetQuery", "RowFilter | None"]],
+) -> None:
     """Resolve query leaves once per snapshot before compiling their SQL."""
     waiting: dict[tuple[int, str], list[DatasetQuery]] = {}
     writes: list[ListingWrite] = []
     write_index: dict[tuple[int, str], int] = {}
-    for node in nodes:
-        if node.starting_step is not None:
-            node.resolve_listing()
+    for node, keep in leaves:
+        if (listing := _listing_to_read(node, keep)) is None:
+            node._check_complete_listing()
             continue
-        assert node.list_ds_name
-        key = (id(node.catalog.metastore), node.list_ds_name)
-        if (
-            not node.listing_ds
-            and key in waiting
-            and isinstance(node.listing_fn, ListingWrite)
-        ):
+        name, keep = listing
+        key = (id(node.catalog.metastore), name)
+        known, write = node.listing_ds.get(name), node.listing_fn
+        if not known and key in waiting and isinstance(write, ListingWrite):
             waiting[key].append(node)
             if node.require_complete_listing:
-                writes[write_index[key]] = node.listing_fn
+                writes[write_index[key]] = replace(write, name=name, keep=keep)
             continue
-        if node.listing_ds or not isinstance(node.listing_fn, ListingWrite):
-            node.resolve_listing()
-        elif dataset := cached_listing(
-            node.list_ds_name, node.catalog, update=node.update
-        ):
-            node.resolve_listing(dataset)
+        if known or not isinstance(write, ListingWrite):
+            node._read_listing(
+                known or ensure_listing(name, node.catalog, write, update=node.update),
+                keep,
+            )
+        elif cached := cached_listing(name, node.catalog, update=node.update):
+            node._read_listing(cached, keep)
         else:
             waiting[key] = [node]
             write_index[key] = len(writes)
-            writes.append(node.listing_fn)
+            writes.append(replace(write, name=name, keep=keep))
 
     with safe_closing(write_listings(writes)) as results:
         for write, result in results:
@@ -963,7 +1066,7 @@ def resolve_listings(nodes: Iterable["DatasetQuery"]) -> None:
                 write.name, versions=None, include_incomplete=False
             )
             for node in waiting[id(catalog.metastore), write.name]:
-                node.resolve_listing(dataset)
+                node._read_listing(dataset, write.keep)
 
 
 @contextmanager
@@ -991,9 +1094,11 @@ def _listing_batches(warehouse, table, columns, writers):
         store(block, size)
 
 
-def _listing_encoder(uri: str, warehouse, columns) -> PageEncoder:
+def _listing_encoder(
+    uri: str, warehouse, columns, keep: "RowFilter | None" = None
+) -> PageEncoder:
     with_etag = not Client.get_implementation(uri).PINNED_VERSION_IS_IMMUTABLE
-    return PageEncoder(warehouse.row_codec(columns), with_etag)
+    return PageEncoder(warehouse.row_codec(columns), with_etag, keep)
 
 
 def _scan_versions_complete(
@@ -1009,6 +1114,7 @@ def _listing_writer(
     uri: str,
     ds_name: str,
     session: "Session",
+    keep: "RowFilter | None" = None,
     writers: int = 0,
     *,
     client: "Client | None" = None,
@@ -1016,6 +1122,7 @@ def _listing_writer(
     scan_state: "ScanState | None" = None,
 ):
     from datachain import semver
+    from datachain.data_storage.metastore import LISTING_GC_MIN_AGE_SECONDS
     from datachain.dataset import DEFAULT_DATASET_VERSION, DatasetStatus
     from datachain.lib.signal_schema import SignalSchema
 
@@ -1025,7 +1132,11 @@ def _listing_writer(
         metastore.listing_project_name, metastore.system_namespace_name, create=True
     )
     columns = warehouse.dataset_row_cls.listing_columns()
-    encode = encode or _listing_encoder(uri, warehouse, columns)
+    encode = (
+        replace(encode, keep=keep)
+        if encode is not None
+        else _listing_encoder(uri, warehouse, columns, keep)
+    )
     job = session.get_job()
     job_id = job.id if job else None
     touched = time.monotonic()
@@ -1036,6 +1147,7 @@ def _listing_writer(
         feature_schema=SignalSchema({"file": File}).serialize(),
         listing=True,
         update_version="major",
+        description=keep.describe() if keep else None,
         job_id=job_id,
         query_script=job.query if job else "",
     )
@@ -1105,11 +1217,18 @@ def _listing_writer(
             same_rows = (prev_ver.content_hash or "").removesuffix(
                 VERSIONS_COMPLETE
             ) == content_hash.removesuffix(VERSIONS_COMPLETE)
+            can_renew = not is_filtered_listing(ds_name) or (
+                prev_ver.finished_at is not None
+                and prev_ver.finished_at
+                > datetime.now(UTC) - timedelta(seconds=LISTING_GC_MIN_AGE_SECONDS / 2)
+            )
             if (
-                fence > ver_val or (same_rows and not older_publishing)
-            ) and catalog.release_reservation(dataset, version, job_id):
-                if same_rows and ver_val >= fence:
-                    metastore.update_dataset_version(
+                fence > ver_val
+                or (
+                    same_rows
+                    and not older_publishing
+                    and can_renew
+                    and metastore.update_dataset_version(
                         prev_ds,
                         prev_ver.version,
                         expected_status=DatasetStatus.COMPLETE,
@@ -1117,6 +1236,9 @@ def _listing_writer(
                         sources=version,
                         content_hash=content_hash,
                     )
+                    is not None
+                )
+            ) and catalog.release_reservation(dataset, version, job_id):
                 return
         if (
             metastore.update_dataset_version(

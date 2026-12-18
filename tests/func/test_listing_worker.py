@@ -10,10 +10,12 @@ import pytest
 from fsspec.asyn import sync
 
 import datachain as dc
+import datachain.lib.listing as listing_lib
 from datachain.asyn import get_loop
 from datachain.client import Client, listing_worker
 from datachain.client.listing_worker import Pool
 from datachain.lib.convert.flatten import flatten
+from datachain.lib.dc.listings import read_listing_dataset
 from datachain.lib.file import File, FileRow
 from tests.utils import listing_pages
 
@@ -512,3 +514,59 @@ def test_small_prefixes_share_progress_without_starting_children(client, tree, m
     start.assert_not_called()
     bar.assert_called_once()
     bar.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("cloud_type", ["s3", "gs"], indirect=True)
+@pytest.mark.parametrize("version_aware", [False], indirect=True)
+@pytest.mark.parametrize(
+    "tree",
+    [
+        {
+            folder: {
+                f"{i:02}.{ext}": "x" * (1 + i % 2)
+                for i in range(24)
+                for ext in ("json", "txt")
+            }
+            for folder in ("a", "b")
+        }
+    ],
+    indirect=True,
+)
+def test_filtered_listings_of_one_bucket_share_children_and_store_their_own_rows(
+    client, tree, children, test_session, mocker
+):
+    writers = mocker.spy(listing_lib, "_listing_writer")
+    list_page, asked = Pool.list_page, []
+
+    async def recorded(self, prefix, *args, **scan):
+        page = await list_page(self, prefix, *args, **scan)
+        if page is not None:
+            asked.append((prefix, scan.get("glob"), scan.get("keep")))
+        return page
+
+    mocker.patch.object(Pool, "list_page", recorded)
+    uris = [f"{client.uri}/a/**/*.json", f"{client.uri}/b/**/*.txt"]
+    chain = dc.read_storage(
+        uris, client_config=client.fs_kwargs, session=test_session, versions=False
+    )
+
+    paths = chain.filter(dc.C("file.size") == 2).to_values("file.path")
+
+    expected = {
+        folder: [f"{folder}/{i:02}.{ext}" for i in range(1, 24, 2)]
+        for folder, ext in (("a", "json"), ("b", "txt"))
+    }
+    assert sorted(paths) == expected["a"] + expected["b"]
+    assert len(set(children)) == 1
+    globs = ("**.json", "**.txt") if client.PREFIX == "gs://" else (None, None)
+    assert {(prefix, glob) for prefix, glob, _ in asked} == {
+        ("a/", globs[0]),
+        ("b/", globs[1]),
+    }
+    assert len({keep for _, _, keep in asked} - {None}) == 2
+    for call in writers.call_args_list:
+        uri, name = call.args[:2]
+        stored, _ = read_listing_dataset(name, session=test_session)
+        folder = uri.rstrip("/").rsplit("/", 1)[-1]
+        assert sorted(stored.to_values("file.path")) == expected[folder]
+    assert len(writers.call_args_list) == 2
