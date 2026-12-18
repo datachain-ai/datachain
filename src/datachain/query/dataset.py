@@ -2284,6 +2284,12 @@ class SQLSelectExcept(SQLClause):
     def hash_inputs(self) -> str:
         return hash_column_elements(self.args)
 
+    def used_columns(self) -> set[str] | None:
+        excluded = _expr_columns(self.args)
+        if excluded is None or any(c.lower().startswith("sys__") for c in excluded):
+            return None
+        return set()
+
     def apply_sql_clause(self, query: Select) -> Select:
         subquery = query.subquery()
         args = [c for c in subquery.c if c.name not in set(self.parse_cols(self.args))]
