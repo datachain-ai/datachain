@@ -3,7 +3,7 @@ import inspect
 import operator
 from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
 from typing import cast as typing_cast
 
 from sqlalchemy import Integer
@@ -12,20 +12,18 @@ from sqlalchemy.sql import func as sa_func
 from sqlalchemy.sql.elements import ColumnElement
 
 from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
     is_nullable_scalar,
     unwrap_optional,
 )
-from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.expr import is_nonzero_int_divisor, is_zero_constant
 from datachain.lib.schema.resolver import extract_col_ref, resolve_node
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import (
     Column,
     ColumnExpr,
     ColumnMeta,
-    bind_column,
     column_with_table,
 )
 from datachain.sql.functions import numeric
@@ -33,7 +31,7 @@ from datachain.sql.functions.conversion import datetime_to_string
 from datachain.sql.types import SQLType
 
 from .base import Function
-from .window import Window, contains_window
+from .window import Window, contains_unwindowed_aggregate, contains_window
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
@@ -41,22 +39,54 @@ if TYPE_CHECKING:
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
 
+    from .binder import ExprBinder
+
 
 ColT = Union[str, tuple, Column, ColumnExpr, "Func"]
 
 
-def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> bool:
-    """True when ``col`` resolves to a column that may hold NULL — a leaf under an
-    ``Optional[DataModel]`` or an ``Optional[basic]`` column, a nullable ``Func``
-    operand, or a ``ColumnExpr`` referencing a nullable column."""
-    if signals_schema is None:
-        return False
-    if isinstance(col, Func):
-        return col.is_nullable_result(signals_schema)
-    if isinstance(col, str):
-        node = resolve_node(signals_schema.graph, col, allow_subtree=True)
-        return node.can_be_null() or node.is_multiarm_union
-    return bind_expr(col, signals_schema.graph).nullable
+def _unwrap_literal(typ: Any) -> Any:
+    if get_origin(typ) is Literal:
+        vals = [v for v in get_args(typ) if v is not None]
+        if vals and len({type(v) for v in vals}) == 1:
+            return type(vals[0])
+    return typ
+
+
+def _unify_types(
+    types: Sequence["DataType"],
+    *,
+    on_mismatch: Callable[["DataType", "DataType"], Exception],
+) -> "DataType":
+    cur, any_opt = unwrap_optional(types[0])
+    for raw in types[1:]:
+        nxt, is_opt = unwrap_optional(raw)
+        any_opt = any_opt or is_opt
+        if nxt == cur:
+            continue
+        c_base, n_base = _unwrap_literal(cur), _unwrap_literal(nxt)
+        if c_base == n_base:
+            cur = c_base
+        elif {c_base, n_base} == {int, float}:
+            cur = float
+        else:
+            raise on_mismatch(cur, nxt)
+    if any_opt and not is_nullable_scalar(cur):
+        return cur | None  # type: ignore[return-value]
+    return cur
+
+
+def _split_func_args(
+    *args: object, literal_fn: Callable[[Any], Any] | None = None
+) -> tuple[list[Any], list[Any]]:
+    cols: list[Any] = []
+    func_args: list[Any] = []
+    for arg in args:
+        if isinstance(arg, (str, ColumnExpr, Func)):
+            cols.append(arg)
+        else:
+            func_args.append(literal_fn(arg) if literal_fn is not None else arg)
+    return cols, func_args
 
 
 class Func(Function):  # noqa: PLW1641
@@ -133,6 +163,14 @@ class Func(Function):  # noqa: PLW1641
             raise DataChainParamsError(
                 f"Window function {self} cannot be nested inside another window"
             )
+        if any(
+            contains_unwindowed_aggregate(arg)
+            for arg in (*self.cols, *self.args, *self.kwargs.values())
+        ):
+            raise DataChainParamsError(
+                f"{self} cannot contain unwindowed aggregate functions; "
+                "compute the aggregate in a separate step first."
+            )
 
         new = copy.copy(self)
         new.window = window
@@ -140,37 +178,37 @@ class Func(Function):  # noqa: PLW1641
 
     def has_window(self) -> bool:
         """Whether this expression or any nested operand uses a window clause."""
-        if self.window is not None:
-            return True
-        return any(
-            contains_window(item)
-            for item in (*self.cols, *self.args, *self.kwargs.values())
+        return contains_window(self)
+
+    def _child_binder(self, binder: "ExprBinder") -> "ExprBinder":
+        return (
+            binder.without_assumed()
+            if (self.is_window or self.window is not None or self.is_agg)
+            else binder
         )
 
-    def _result_type_from_db_cols(
-        self, signals_schema: "SignalSchema"
-    ) -> "DataType | None":
+    def _result_type_from_db_cols(self, binder: "ExprBinder") -> "DataType | None":
         if not self.cols:
             return None
 
-        col_type = infer_col_type(signals_schema, self.cols[0])
-        for col in self.cols[1:]:
-            if infer_col_type(signals_schema, col) != col_type:
-                raise DataChainColumnError(
-                    str(self),
-                    "Columns must have the same type to infer result type",
-                )
+        child = self._child_binder(binder)
+        col_type = _unify_types(
+            [child.type_of(c) for c in self.cols],
+            on_mismatch=lambda _a, _b: DataChainColumnError(
+                str(self),
+                "Columns must have the same type to infer result type",
+            ),
+        )
+        inner_type, _ = unwrap_optional(col_type)
 
         if self.from_array:
-            # an Optional[list] column is still an array source
-            inner_type, _ = unwrap_optional(col_type)
             if get_origin(inner_type) is not list:
                 raise DataChainColumnError(
                     str(self),
                     "Array column must be of type list",
                 )
             if self.is_array:
-                return inner_type
+                return col_type
             col_args = get_args(inner_type)
             if len(col_args) != 1:
                 raise DataChainColumnError(
@@ -179,7 +217,16 @@ class Func(Function):  # noqa: PLW1641
                 )
             return col_args[0]
 
-        return list[col_type] if self.is_array else col_type  # type: ignore[valid-type]
+        if self.is_array:
+            # collect(): keep NULLable scalar elements inside list[T | None]
+            elem_type: Any = (
+                inner_type | None
+                if is_nullable_scalar(inner_type) and child.can_be_null(self.cols[0])
+                else inner_type
+            )
+            return list[elem_type]  # type: ignore[valid-type]
+
+        return col_type
 
     def _binop(
         self,
@@ -190,17 +237,20 @@ class Func(Function):  # noqa: PLW1641
         reverse: bool = False,
         result_type: "DataType | None" = None,
         literal_types: tuple[type, ...] = (int, float),
+        nullable: bool | None = None,
     ) -> "Func":
         if isinstance(other, literal_types):
+            if result_type is None and isinstance(other, float):
+                result_type = float
             inner = (
                 (lambda a, fn=fn, other=other: fn(other, a))
                 if reverse
                 else (lambda a, fn=fn, other=other: fn(a, other))
             )
-            return Func(name, inner, [self], result_type=result_type)
+            return Func(name, inner, [self], result_type=result_type, nullable=nullable)
         operand = typing_cast("ColT", other)
         cols = [operand, self] if reverse else [self, operand]
-        return Func(name, fn, cols, result_type=result_type)
+        return Func(name, fn, cols, result_type=result_type, nullable=nullable)
 
     def __add__(self, other: ColT | float) -> "Func":
         return self._binop("add", operator.add, other)
@@ -221,22 +271,41 @@ class Func(Function):  # noqa: PLW1641
         return self._binop("mul", operator.mul, other, reverse=True)
 
     def __truediv__(self, other: ColT | float) -> "Func":
-        return self._binop("div", _truediv, other, result_type=float)
+        zero = is_zero_constant(other)
+        return self._binop(
+            "div", _truediv, other, result_type=float, nullable=True if zero else None
+        )
 
     def __rtruediv__(self, other: ColT | float) -> "Func":
         return self._binop("div", _truediv, other, reverse=True, result_type=float)
 
     def __floordiv__(self, other: ColT | float) -> "Func":
-        return self._binop("floordiv", _floordiv, other, result_type=int)
+        zero = is_zero_constant(other)
+        return self._binop(
+            "floordiv",
+            _floordiv,
+            other,
+            result_type=int,
+            nullable=True if zero else None,
+        )
 
     def __rfloordiv__(self, other: ColT | float) -> "Func":
         return self._binop("floordiv", _floordiv, other, reverse=True, result_type=int)
 
     def __mod__(self, other: ColT | float) -> "Func":
-        return self._binop("mod", operator.mod, other, result_type=int)
+        nonzero = is_nonzero_int_divisor(other)
+        return self._binop(
+            "mod",
+            operator.mod,
+            other,
+            result_type=int,
+            nullable=None if nonzero else True,
+        )
 
     def __rmod__(self, other: ColT | float) -> "Func":
-        return self._binop("mod", operator.mod, other, reverse=True, result_type=int)
+        return self._binop(
+            "mod", operator.mod, other, reverse=True, result_type=int, nullable=True
+        )
 
     def __and__(self, other: ColT | float) -> "Func":
         return self._binop("and", numeric.bit_and, other, result_type=int)
@@ -322,50 +391,53 @@ class Func(Function):  # noqa: PLW1641
                 return first_col.get_col_name()
         return self.name
 
+    def _can_be_null(self, binder: "ExprBinder") -> bool:
+        """Whether this func can evaluate to NULL (independent of whether its own
+        result type is a nullable SQL scalar, so outer funcs over containers/windows
+        propagate nullability accurately)."""
+        if self._nullable is not None:
+            return self._nullable
+        if binder.schema is None:
+            return False
+        if (
+            self.window is not None
+            and self._uses_window_frame
+            and self.cols
+            and self.window.can_frame_be_empty()
+        ):
+            return True
+        child = self._child_binder(binder)
+        return any(child.can_be_null(c) for c in self.cols)
+
+    def _validate_nullable(self, binder: "ExprBinder", col_type: "DataType") -> None:
+        """Hook for subclasses to validate operand compatibility before nullability."""
+
     def is_nullable_result(
         self,
         signals_schema: "SignalSchema | None",
         col_type: "DataType | None" = None,
     ) -> bool:
-        """Whether this func's result column may hold NULL: a result type in
-        NULLABLE_SCALARS over a nullable source (or a window frame that can be
-        empty for boundary rows), unless overridden by ``_nullable``."""
-        if self._nullable is False or (
-            self._nullable is None and signals_schema is None
-        ):
-            return False
-        if col_type is None:
-            if self._nullable is True and self.result_type is not None:
-                col_type = self.result_type
-            elif signals_schema is not None:
-                col_type = self.get_result_type(signals_schema)
-            else:
-                return False
-        inner, _ = unwrap_optional(col_type)
-        if not is_nullable_scalar(inner):
-            return False
-        if self._nullable is True:
-            return True
-        return bool(
-            (
-                self.window is not None
-                and self._uses_window_frame
-                and self.cols
-                and self.window.can_frame_be_empty()
-            )
-            or any(_source_is_nullable(c, signals_schema) for c in self.cols)
-        )
+        """Whether this func's result column may hold NULL: a nullable scalar
+        over a nullable source (or a window frame that can be empty for
+        boundary rows), unless overridden by ``_nullable``."""
+        from .binder import ExprBinder
+
+        return ExprBinder(signals_schema).func_is_nullable(self, col_type)
 
     def get_result_type(
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
+        from .binder import ExprBinder
+
+        return ExprBinder(signals_schema).func_type(self)
+
+    def _infer_result_type(self, binder: "ExprBinder") -> "DataType":
         if self.result_type:
             return self.result_type
 
         if (
-            signals_schema is not None
-            and (result_type := self._result_type_from_db_cols(signals_schema))
-            is not None
+            binder.schema is not None
+            and (result_type := self._result_type_from_db_cols(binder)) is not None
         ):
             return result_type
 
@@ -375,7 +447,7 @@ class Func(Function):  # noqa: PLW1641
                 "A dataset context is required to infer result type",
             )
 
-        if self.type_from_args and not self.cols and self.args:
+        if self.type_from_args and self.args:
             inferred_result_type = self.type_from_args(*self.args)
             if inferred_result_type is not None:
                 return inferred_result_type
@@ -385,11 +457,8 @@ class Func(Function):  # noqa: PLW1641
             "Column name is required to infer result type",
         )
 
-    def _validate_sql_func_columns(
-        self,
-        signals_schema: "SignalSchema | None",
-    ) -> None:
-        if not signals_schema:
+    def _validate_sql_func_columns(self, binder: "ExprBinder") -> None:
+        if binder.schema is None:
             return
 
         for arg in self.cols:
@@ -397,7 +466,7 @@ class Func(Function):  # noqa: PLW1641
                 continue
             if isinstance(arg, Column) and extract_col_ref(arg)[1]:
                 continue
-            node = resolve_node(signals_schema.graph, arg, allow_subtree=True)
+            node = resolve_node(binder.schema.graph, arg, allow_subtree=True)
             if node.kind == "model":
                 raise DataChainParamsError(
                     f"Function {self.name} doesn't support complex object "
@@ -409,8 +478,7 @@ class Func(Function):  # noqa: PLW1641
         self,
         col: ColT,
         sql_type: Any,
-        signals_schema: "SignalSchema | None",
-        table: "TableClause | None",
+        binder: "ExprBinder",
         *,
         string_as_literal: bool = False,
     ) -> ColT:
@@ -420,20 +488,15 @@ class Func(Function):  # noqa: PLW1641
         # explicit `C("col")` syntax so it isn't treated as a literal.
         if isinstance(col, tuple):
             return tuple(
-                self._resolve_col(
-                    x,
-                    sql_type,
-                    signals_schema,
-                    table,
-                    string_as_literal=True,
-                )
+                self._resolve_col(x, sql_type, binder, string_as_literal=True)
                 for x in col
             )
 
         if isinstance(col, Func):
-            return col.get_column(signals_schema, table=table)
+            return binder.func_col(col)
 
         if isinstance(col, Column) or (isinstance(col, str) and not string_as_literal):
+            table = binder.table
             c_name, is_bound = extract_col_ref(col)
             if isinstance(col, Column) and is_bound:
                 if (
@@ -443,32 +506,27 @@ class Func(Function):  # noqa: PLW1641
                 ):
                     return col
                 ref = (
-                    signals_schema.graph.by_db.get(col.name)
-                    if signals_schema is not None
+                    binder.schema.graph.by_db.get(col.name)
+                    if binder.schema is not None
                     else None
                 )
                 if ref is not None and ref.is_leaf:
                     column = ref.column(table=table)
                 else:
                     column = column_with_table(col, table)
-            elif signals_schema is not None:
-                node = resolve_node(signals_schema.graph, col, allow_subtree=False)
-                c_sql = python_to_sql(node.typ)
-                column = bind_column(
-                    node.db_name,
-                    c_sql() if inspect.isclass(c_sql) else c_sql,
-                    table=table,
-                    signal_name=node.dotted,
-                )
+            elif binder.schema is not None:
+                column = resolve_node(
+                    binder.schema.graph, col, allow_subtree=False
+                ).column(table=table)
             else:
                 c_sql = col.type if isinstance(col, Column) else sql_type
                 column = Column(c_name, c_sql() if inspect.isclass(c_sql) else c_sql)
                 column.table = table
             return column
 
-        if isinstance(col, ColumnElement) and signals_schema is not None:
+        if isinstance(col, ColumnElement) and binder.schema is not None:
             # resolve arm paths inside an expression operand (e.g. case/ifelse)
-            return bind_expr(col, signals_schema.graph, table=table).sa_expr
+            return binder.bind_sa(col).sa_expr
 
         return col
 
@@ -504,8 +562,8 @@ class Func(Function):  # noqa: PLW1641
         cols: list[Any],
         args: list[Any],
         kwargs: dict[str, Any],
-        col_type: "DataType",
         sql_type: Any,
+        binder: "ExprBinder",
     ) -> Any:
         return self.inner(*cols, *args, **kwargs)
 
@@ -515,66 +573,57 @@ class Func(Function):  # noqa: PLW1641
         label: str | None = None,
         table: "TableClause | None" = None,
     ) -> Column:
-        self._validate_sql_func_columns(signals_schema)
+        from .binder import ExprBinder
 
-        col_type = self.get_result_type(signals_schema)
+        return ExprBinder(signals_schema, table=table).func_col(self, label)
+
+    def _build_column(
+        self,
+        binder: "ExprBinder",
+        label: str | None = None,
+    ) -> Column:
+        self._validate_sql_func_columns(binder)
+
+        col_type = binder.func_type(self)
         sql_type = python_to_sql(col_type)
 
-        if self.is_nullable_result(signals_schema, col_type):
+        if binder.func_is_nullable(self, col_type):
             sql_type = SQLType.as_nullable(sql_type)
         elif inspect.isclass(sql_type):
             sql_type = sql_type()
 
-        cols = [
-            self._resolve_col(col, sql_type, signals_schema, table) for col in self.cols
-        ]
-
+        child = self._child_binder(binder)
+        cols = [self._resolve_col(col, sql_type, child) for col in self.cols]
         kwargs = {
-            k: self._resolve_col(
-                v,
-                sql_type,
-                signals_schema,
-                table,
-                string_as_literal=True,
-            )
+            k: self._resolve_col(v, sql_type, child, string_as_literal=True)
             for k, v in self.kwargs.items()
         }
         args = [
-            a.get_column(signals_schema, table=table)
-            if isinstance(a, Func)
-            else bind_expr(a, signals_schema.graph, table=table).sa_expr
-            if signals_schema is not None and isinstance(a, ColumnElement)
-            else a
+            self._resolve_col(a, sql_type, child, string_as_literal=True)
             for a in self.args
         ]
-        func_col = self._build_func_col(cols, args, kwargs, col_type, sql_type)
-        return self._finalize_column(func_col, sql_type, label, signals_schema)
+        func_col = self._build_func_col(cols, args, kwargs, sql_type, child)
+        return self._finalize_column(func_col, sql_type, label, binder.schema)
 
 
 class _TagAwareFunc(Func):
-    """A ``Func`` whose first argument may be a tagged union (no single real column);
-    it then resolves to that node's presence discriminator, else the plain column."""
+    """A ``Func`` whose first argument may be a tagged union (no single real
+    column); it then applies ``inner`` to that node's presence discriminator."""
 
-    def get_column(
+    def _build_column(
         self,
-        signals_schema: "SignalSchema | None" = None,
+        binder: "ExprBinder",
         label: str | None = None,
-        table: "TableClause | None" = None,
     ) -> Column:
         col = self.cols[0] if self.cols else None
-        if signals_schema is not None and isinstance(col, (str, Column)):
-            node = resolve_node(signals_schema.graph, col, allow_subtree=True)
-            if (tag := node.tag_node) is not None:
-                return self._tag_column(tag.column(table), label, signals_schema)
-        return super().get_column(signals_schema, label, table)
-
-    def _tag_column(
-        self,
-        tag: Column,
-        label: str | None,
-        signals_schema: "SignalSchema",
-    ) -> Column:
-        raise NotImplementedError
+        if binder.schema is not None and isinstance(col, (str, Column)):
+            node = binder._lookup_col(col, allow_subtree=True)
+            if node is not None and (tag := node.tag_node) is not None:
+                sql_type = python_to_sql(binder.func_type(self))
+                return self._finalize_column(
+                    self.inner(tag.column(binder.table)), sql_type, label, binder.schema
+                )
+        return super()._build_column(binder, label)
 
 
 class CastFunc(Func):
@@ -584,7 +633,6 @@ class CastFunc(Func):
         result_type: "DataType",
         sql_type: Any,
     ) -> None:
-        self.cast_col: str | ColumnExpr | Func = col
         super().__init__(
             "cast",
             inner=sa_cast,
@@ -593,72 +641,31 @@ class CastFunc(Func):
             result_type=result_type,
         )
 
-    def get_column(
+    def _build_column(
         self,
-        signals_schema: "SignalSchema | None" = None,
+        binder: "ExprBinder",
         label: str | None = None,
-        table: "TableClause | None" = None,
     ) -> Column:
-        self._validate_sql_func_columns(signals_schema)
+        self._validate_sql_func_columns(binder)
 
-        sql_type = self.args[0]
-        source_col = self.cols[0]
-        value = self._resolve_col(
-            source_col,
-            sql_type,
-            signals_schema,
-            table,
-        )
-        source_type = infer_col_type(signals_schema, source_col)
+        sql_type, source_col = self.args[0], self.cols[0]
+        value = self._resolve_col(source_col, sql_type, binder)
+        source_type = binder.type_of(source_col)
 
-        # Cast to the Nullable variant when the source can be NULL, otherwise
-        # ClickHouse fails casting a NULL to a non-Nullable target.
+        # Cast to the Nullable variant when the source can be NULL on any row
+        # (including inactive optional/union rows), otherwise ClickHouse fails
+        # casting NULL inside CASE/multiIf branches.
         target = sql_type()
-        if self.is_nullable_result(signals_schema):
+        if binder.without_assumed().func_is_nullable(self):
             target = SQLType.as_nullable(target)
 
-        func_col: ColumnElement[Any]
-        if self.result_type is str and source_type is datetime:
-            func_col = datetime_to_string(value)
-        else:
-            func_col = sa_cast(value, target)
-
-        return self._finalize_column(func_col, target, label)
-
-
-def infer_col_type(
-    signals_schema: "SignalSchema | None",
-    col: ColT | ColumnElement,
-) -> "DataType":
-    if isinstance(col, tuple):
-        # we can only get tuple from case statement where the first tuple item
-        # is condition, and second one is value which type is important
-        col = col[1]
-
-    if isinstance(col, Func):
-        result_type = col.get_result_type(signals_schema)
-    elif signals_schema is None:
-        raise DataChainColumnError(
-            str(col),
-            "A dataset context is required to infer column type",
-        )
-    elif isinstance(col, (str, Column)):
-        if isinstance(col, Column) and extract_col_ref(col)[1]:
-            node = signals_schema.graph.by_db.get(col.name)
-            result_type = node.typ if node is not None else sql_to_python(col)
-        else:
-            result_type = resolve_node(
-                signals_schema.graph, col, allow_subtree=False
-            ).typ
-    elif isinstance(col, ColumnElement):
-        result_type = bind_expr(col, signals_schema.graph).py_type
-    else:
-        raise DataChainColumnError(
-            str(col),
-            "Unsupported value type to infer column type",
+        func_col: ColumnElement[Any] = (
+            datetime_to_string(value)
+            if self.result_type is str and unwrap_optional(source_type)[0] is datetime
+            else sa_cast(value, target)
         )
 
-    return result_type
+        return self._finalize_column(func_col, target, label, binder.schema)
 
 
 def _truediv(a, b):

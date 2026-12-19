@@ -25,7 +25,6 @@ from datachain.lib.convert.flatten import flatten
 from datachain.lib.data_model import is_mapping_annotation
 from datachain.lib.file import File, TextFile
 from datachain.lib.model_store import ModelStore
-from datachain.lib.schema.expr import bind_expr
 from datachain.lib.schema.serde import resolve_serialized_type
 from datachain.lib.signal_schema import (
     SetupError,
@@ -1985,7 +1984,7 @@ def test_enrich_expr_types(expr_fn, expected_type):
     from datachain.lib.convert.sql_to_python import sql_to_python
 
     schema = SignalSchema({"a": int, "b": float})
-    result = bind_expr(expr_fn(), schema.graph).sa_expr
+    result = schema.bind_expr(expr_fn()).sa_expr
     assert sql_to_python(result) is expected_type
 
 
@@ -1993,5 +1992,5 @@ def test_enrich_expr_types_unknown_column():
     from sqlalchemy.sql.sqltypes import NullType
 
     schema = SignalSchema({"a": int})
-    result = bind_expr(Column("nope"), schema.graph).sa_expr
+    result = schema.bind_expr(Column("nope")).sa_expr
     assert isinstance(result.type, NullType)

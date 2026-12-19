@@ -44,13 +44,13 @@ from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 
 from datachain.func import literal
+from datachain.func.binder import ExprBinder
 from datachain.func.func import Func
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
     DataModel,
     DataType,
-    as_optional,
     unwrap_optional,
 )
 from datachain.lib.file import File
@@ -72,7 +72,7 @@ from datachain.lib.schema.errors import (
     SignalSchemaError,
     SignalSchemaWarning,
 )
-from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.expr import BoundExpr
 from datachain.lib.schema.graph import (
     ReadGuard,
     SchemaGraph,
@@ -96,6 +96,7 @@ from datachain.sql.types import SQLType
 
 if TYPE_CHECKING:
     from datachain.catalog import Catalog
+    from datachain.lib.schema.graph import ArmGuard
 
 __all__ = [
     "AmbiguousSignalError",
@@ -419,6 +420,25 @@ class SignalSchema:
                 guards[node.dotted] = node.read_guards
         return SignalSchema(schema, _read_guards=guards or None)
 
+    def bind_expr(
+        self,
+        expr: Any,
+        *,
+        label: str | None = None,
+        table: Any = None,
+        assumed_present: frozenset["ArmGuard"] = frozenset(),
+        coerce: bool = False,
+        on_unbound: Callable[[Any], Any] | None = None,
+    ) -> BoundExpr:
+        """Bind a ``Func``, ``Function``, or SQLAlchemy ``ColumnExpr`` against
+        this schema in one memoized pass."""
+        return ExprBinder(
+            self,
+            table=table,
+            assumed_present=assumed_present,
+            on_unbound=on_unbound,
+        ).bind(expr, label=label, coerce=coerce)
+
     def plan_group_by(
         self,
         partition_by: Sequence[str | Func | ColumnExpr],
@@ -482,12 +502,15 @@ class SignalSchema:
 
         for name, value in args_map.items():
             current_type = None
+            assumed: frozenset[ArmGuard] = frozenset()
             is_nested = name not in self.values and C.is_nested(name)
             if is_nested:
                 try:
-                    current_type = resolve_node(
-                        self.graph, name, allow_dunder=True, allow_subtree=False
-                    ).typ
+                    target_node = resolve_node(
+                        self.graph, name, allow_dunder=True, allow_subtree=True
+                    )
+                    current_type = target_node.typ
+                    assumed = frozenset(target_node.guards)
                 except SignalResolvingError as err:
                     raise ValueError(
                         f"Creating new nested columns directly is not allowed: {name}"
@@ -503,26 +526,28 @@ class SignalSchema:
                 new_values[name] = resolve_node(
                     self.graph, value, allow_subtree=True
                 ).typ
-            elif isinstance(value, Func):
-                result_type = value.get_result_type(self)
-                new_values[name] = as_optional(
-                    result_type, value.is_nullable_result(self, result_type)
-                )
             elif isinstance(value, primitives):
                 val = literal(value)
                 val.type = python_to_sql(type(value))()
                 new_values[name] = sql_to_python(val)
-            elif isinstance(value, ColumnExpr):
-                bound = bind_expr(value, self.graph)
-                new_values[name] = as_optional(bound.py_type, bound.nullable)
+            elif isinstance(value, (Func, ColumnExpr)):
+                new_values[name] = self.bind_expr(
+                    value, assumed_present=assumed
+                ).py_type
             else:
                 new_values[name] = value
 
             if is_nested:
+                cur_inner, cur_opt = unwrap_optional(current_type)
                 widened = self.graph.multiarm_root_for(
                     lookup_node(self.graph, name, allow_dunder=True)
                 ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
-                if current_type != new_values[name] and not widened:
+                fits_optional = cur_opt and new_values[name] == cur_inner
+                if (
+                    current_type != new_values[name]
+                    and not widened
+                    and not fits_optional
+                ):
                     raise ValueError(
                         f"Altering nested column type is not allowed: {name}, "
                         f"current type: {current_type}, new type: {new_values[name]}"

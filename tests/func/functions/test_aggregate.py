@@ -332,7 +332,7 @@ def test_aggregate_arg_max_min_preserves_array_type(test_session):
 # SQLite dynamic typing allows mixed int/str values in one column.
 @skip_if_not_sqlite
 def test_aggregate_arg_max_min_mixed_type_ordering(test_session):
-    ord_expr = func.ifelse(dc.C("id") == 1, dc.C("num"), dc.C("txt"))
+    ord_expr = sa.case((dc.C("id") == 1, dc.C("num")), else_=dc.C("txt"))
     ds = dc.read_values(
         id=[1, 2],
         val=["num_row", "str_row"],
