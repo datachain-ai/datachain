@@ -3506,6 +3506,38 @@ class DatasetQuery:
         )
         return query
 
+    @detach
+    def split(
+        self,
+        *,
+        seed: int,
+        cum_weights: tuple[float, ...],
+        by_cols: tuple[str, ...] = (),
+        strata_cols: tuple[str, ...] = (),
+        exact: bool = False,
+        split_index: int | None = None,
+        split_col: str | None = None,
+        labels: tuple[int, ...] | tuple[str, ...] | None = None,
+    ) -> "Self":
+        from .sample import SQLSplit
+
+        query = self.clone()
+        materialize = bool(by_cols and set(strata_cols) - set(by_cols) and self.steps)
+        query.steps.append(
+            SQLSplit(
+                seed=seed,
+                cum_weights=cum_weights,
+                by_cols=by_cols,
+                strata_cols=strata_cols,
+                exact=exact,
+                split_index=split_index,
+                split_col=split_col,
+                labels=labels,
+                materialize=materialize,
+            )
+        )
+        return query
+
     def clone(self, new_table=True) -> "Self":
         obj = copy(self)
         obj.steps = self.steps.copy()

@@ -147,11 +147,40 @@ loader = DataLoader(ds, batch_size=16)
 ```python
 from datachain.toolkit import train_test_split
 
-train, test = train_test_split(chain, [0.7, 0.3])
-train, test, val = train_test_split(chain, [0.7, 0.2, 0.1])
+# Fast O(N) hash-bucket split
+train, test = train_test_split(chain, [0.7, 0.3], seed=42)
+train, test, val = train_test_split(chain, [0.7, 0.2, 0.1], seed=42)
+
+# Named splits with dict weights
+splits = train_test_split(
+    chain,
+    {"train": 0.7, "val": 0.15, "test": 0.15},
+    seed=42,
+)
+splits["train"].save("dataset_train")
+
+# Group-preserving (by=) and stratified (strata=) splits
+train, test = train_test_split(
+    chain,
+    [0.8, 0.2],
+    seed=42,
+    by="patient_id",
+    strata="label",
+)
+
+# Exact row counts without stratification (exact=True)
+train, test = train_test_split(chain, [0.8, 0.2], seed=42, exact=True)
+
+# Label every row in a single chain with split_col=
+labeled = train_test_split(
+    chain,
+    {"train": 0.8, "test": 0.2},
+    seed=42,
+    split_col="split",
+)
 ```
 
-Each split is a full chain that can be saved, exported, or fed to `to_pytorch()`.
+`train_test_split()` stays lazy (no eager `persist()`) and preserves Parquet/Lance column projection pushdown. Pass `by=` to keep whole groups in the same split, `strata=` for stratified splitting (implies `exact=True`), `exact=True` for exact unstratified split sizes, or `split_col=` to append an integer or string split label column instead of returning separate chains. Each returned split is a full chain that can be saved, exported, or fed to `to_pytorch()`.
 
 ## Extracting Results in Python
 

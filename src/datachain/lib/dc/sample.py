@@ -258,6 +258,41 @@ def _parse_strata_dict(
     return tuple(items)
 
 
+def _parse_seed(seed: Any) -> int:
+    if seed is None:
+        return secrets.randbits(63)
+    if isinstance(seed, bool) or not isinstance(seed, numbers.Integral):
+        raise TypeError(f"seed must be an int or None, got {type(seed).__name__}")
+    return operator.index(seed)
+
+
+def _validate_output_col(
+    signals_schema: SignalSchema, col: Any, param_name: str
+) -> None:
+    if not isinstance(col, str):
+        raise TypeError(f"{param_name} must be a str or None, got {type(col).__name__}")
+    if (
+        not col.strip()
+        or "." in col
+        or DEFAULT_DELIMITER in col
+        or col.startswith(("sys.", "sys__"))
+    ):
+        raise ValueError(f"Invalid {param_name}: {col!r}")
+    if col.casefold() == "sys":
+        raise DataChainColumnError(
+            col,
+            f"{param_name} 'sys' is reserved for system columns",
+        )
+    existing_cols = {name.casefold(): name for name in signals_schema.values}
+    existing_db = {str(c).casefold(): str(c) for c in signals_schema.db_signals()}
+    conflict = existing_cols.get(col.casefold()) or existing_db.get(col.casefold())
+    if conflict is not None:
+        raise DataChainColumnError(
+            col,
+            f"{param_name} '{col}' conflicts with existing column '{conflict}'",
+        )
+
+
 def _parse_sample_args(
     signals_schema: SignalSchema,
     n: Any,
@@ -267,39 +302,9 @@ def _parse_sample_args(
     seed: Any,
     prob_col: Any,
 ) -> tuple[bool, _SampleTarget, int, tuple[str, ...], tuple[str, ...]]:
-    if seed is None:
-        effective_seed = secrets.randbits(63)
-    else:
-        if isinstance(seed, bool) or not isinstance(seed, numbers.Integral):
-            raise TypeError(f"seed must be an int or None, got {type(seed).__name__}")
-        effective_seed = operator.index(seed)
+    effective_seed = _parse_seed(seed)
     if prob_col is not None:
-        if not isinstance(prob_col, str):
-            raise TypeError(
-                f"prob_col must be a str or None, got {type(prob_col).__name__}"
-            )
-        if (
-            not prob_col.strip()
-            or "." in prob_col
-            or DEFAULT_DELIMITER in prob_col
-            or prob_col.startswith(("sys.", "sys__"))
-        ):
-            raise ValueError(f"Invalid prob_col: {prob_col!r}")
-        if prob_col.casefold() == "sys":
-            raise DataChainColumnError(
-                prob_col,
-                "prob_col 'sys' is reserved for system columns",
-            )
-        existing_cols = {name.casefold(): name for name in signals_schema.values}
-        existing_db = {str(c).casefold(): str(c) for c in signals_schema.db_signals()}
-        conflict = existing_cols.get(prob_col.casefold()) or existing_db.get(
-            prob_col.casefold()
-        )
-        if conflict is not None:
-            raise DataChainColumnError(
-                prob_col,
-                f"prob_col '{prob_col}' conflicts with existing column '{conflict}'",
-            )
+        _validate_output_col(signals_schema, prob_col, "prob_col")
 
     by_db_cols, _ = _resolve_sample_cols(signals_schema, by, "by")
     strata_db_cols, strata_specs = _resolve_sample_cols(
