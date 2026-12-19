@@ -640,7 +640,7 @@ def test_to_storage_rejects_duplicate_destination_paths_before_writing(
         ("file:///src", "bucket/p.txt"),
         ("https://bucket", "//p.txt"),
         ("file:///src", "//bucket/p.txt"),
-        ("https://bu\tck\ret/sub\nmore", "p.txt"),
+        ("https://buck\tet\r/sub\nmore", "p.txt"),
     ],
 )
 def test_to_storage_fullpath_rejects_cross_source_collision(
