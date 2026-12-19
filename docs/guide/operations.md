@@ -43,21 +43,26 @@ import datachain as dc
 
 ## Aggregate Analytics on Nested Objects
 
-The Query Engine reaches into Pydantic models serialized in the database, including deeply nested fields:
+The Query Engine reaches into Pydantic models serialized in the database, including deeply nested fields. For example, aggregating per-row token counts and USD spend recorded by [`dc.llm.usage()`](llm-and-evals.md#token-and-cost-tracking):
 
 ```python
 import datachain as dc
 
 chain = dc.read_dataset("llm_responses")
 
-cost = (
-    chain.sum("response.usage.prompt_tokens") * 0.000002
-    + chain.sum("response.usage.completion_tokens") * 0.000006
+((rows, known_usd, unknown_cost_rows, input_tokens),) = chain.group_by(
+    rows=dc.func.count(),
+    known_usd=dc.func.sum("usage.cost_usd"),
+    unknown_cost_rows=dc.func.count(where=dc.C("usage.cost_usd").is_(None)),
+    input_tokens=dc.func.sum("usage.input_tokens"),
+).to_list("rows", "known_usd", "unknown_cost_rows", "input_tokens")
+print(
+    f"Known spend: ${known_usd or 0.0:.4f} ({input_tokens or 0:,} input tokens) "
+    f"across {rows} rows ({unknown_cost_rows} unpriced/skipped)"
 )
-print(f"Spent ${cost:.2f} on {chain.count()} calls")
 ```
 
-`response.usage.prompt_tokens` traverses two levels of Pydantic nesting. The sum runs entirely in SQL: no Python runtime, no deserialization.
+`usage.cost_usd` and `usage.input_tokens` query fields stored directly on the `Usage` model in a single SQL pass — no Python runtime, no deserialization. Because `sum()` skips `None` (unpriced models or skipped calls) and returns `None` when no values are priced, guard with `or 0.0` and track `unknown_cost_rows` alongside known spend.
 
 ## Operations Catalog
 
@@ -65,8 +70,8 @@ Every operation returns a new chain. Chains are immutable and composable.
 
 ### Reading and Combining
 
-- **merge**: join two chains on shared keys (like SQL JOIN)
-- **union**: vertical concatenation (also the `|` operator)
+- **merge**: join two chains on shared keys (like SQL JOIN). Pass `validate=` (`"1:1"`, `"1:m"`, `"m:1"`, or `"m:m"`) to assert key uniqueness and raise `dc.DatasetMergeError` on unexpected duplicate non-`None` keys.
+- **union**: vertical concatenation (also the `|` operator). By default (`widen=True`), compatible differing schemas widen automatically — additive `Optional` fields are filled with `None`, and `T` with `T | None` widens to `T | None`. Pass `widen=False` for strict schema equality (raises `dc.UnionSchemaMismatchError` on any mismatch; incompatible schemas always raise).
 - **subtract**: set difference, rows in left chain not in right
 - **distinct**: deduplicate rows
 
@@ -75,16 +80,25 @@ import datachain as dc
 
 images = dc.read_storage("s3://bucket/images/", type="image")
 labels = dc.read_json("s3://bucket/labels/*json", column="meta")
-annotated = images.merge(labels, on="id", right_on="meta.id")
+
+# Assert each image matches at most one label row (raises DatasetMergeError on duplicates)
+annotated = images.merge(labels, on="id", right_on="meta.id", validate="1:1")
+
+# Combine chains with compatible optional fields (auto-widened by default)
+v1 = dc.read_values(id=[1, 2], score=[0.8, 0.9])
+v2 = dc.read_values(id=[3, 4], score=[0.7, 0.85], note=["reviewed", None])
+combined = v1.union(
+    v2
+)  # note is None for v1 rows; pass widen=False to require exact match
 ```
 
-### Filtering and Selecting
+### Filtering, Selecting, and Sampling
 
 - **filter**: keep rows matching a condition
 - **select**: keep only named columns
 - **select_except**: drop named columns
 - **limit** / **offset**: pagination
-- **sample**: random subset
+- **sample**: random, repeatable, grouped, or stratified subset
 
 ```python
 import datachain as dc
@@ -103,22 +117,90 @@ chain.distinct("file.path")
 chain.distinct(file_name=dc.func.path.name(dc.C("file.path")))
 ```
 
-### Sorting and Grouping
+`sample()` supports fixed counts (`n=`) or fractions (`frac=`), per-stratum quotas (`strata=`), group-level sampling (`by=`) to prevent leakage across splits, deterministic seeds (`seed=`), and inclusion probabilities (`prob_col=`):
+
+```python
+import datachain as dc
+
+# Per-label quotas with inclusion probability recorded
+balanced = chain.sample(
+    {"cat": 100, "dog": 20},
+    strata="label",
+    seed=42,
+    prob_col="sample_prob",
+)
+
+# Stratified 80/20 train/test split with no episode leakage
+test = chain.sample(frac=0.2, by="episode_id", strata="label", seed=42)
+train = chain.subtract(test, on="episode_id")
+```
+
+### Sorting, Grouping, and Reshaping
 
 - **order_by**: sort by columns (ascending or descending)
-- **group_by**: partition rows and apply aggregate functions
+- **group_by**: partition rows, apply aggregate functions (with optional `where=` filters), compute derived sibling expressions referencing `partition_by` keys or other outputs, and filter aggregated groups with `having=` in the same call
+- **unnest**: expand a list/sequence column 1:N into rows directly in SQL (no Python UDF)
+- **group_runs**: collapse contiguous matching rows into one summary row per run directly in SQL, with aggregates and sibling derived expressions (no `having=` parameter — chain `.filter(...)` after `group_runs()`)
 - **shuffle**: randomize row order
 
 ```python
 import datachain as dc
 
 chain.group_by(
-    avg_size=dc.func.avg("file.size"),
-    count=dc.func.count(),
+    n=dc.func.count(),
+    cand_avg=dc.func.avg("score", where=dc.C("arm") == "candidate"),
+    base_avg=dc.func.avg("score", where=dc.C("arm") == "baseline"),
+    delta=dc.C("cand_avg") - dc.C("base_avg"),
     partition_by="category",
+    having=dc.C("n") >= 10,
 )
 
 chain.order_by("score", descending=True)
+```
+
+Derived expressions in `group_by()` and `group_runs()` run in dependency order after aggregation (independent of keyword order), avoiding follow-up `.mutate()` stages and self-joins. Use `dc.func.safe_divide()` for portable float ratios. `having=` (on `group_by()` only) requires boolean predicates over output or partition columns with no direct aggregate calls; see [Conditional Aggregates and Rules](functions.md#conditional-aggregates-where) for the full list of supported `where=` aggregates and constraints.
+
+**Unnesting sequence columns (`unnest`)**: expand an existing list column without leaving the Query Engine. Pass `output=` to name the unnested column (required for nested fields like `"doc.tags"`), `index=` for a 0-based element index, and `keep_empty=True` to retain rows with empty or `None` sequences:
+
+```python
+import datachain as dc
+
+tagged = dc.read_values(id=[1, 2], tags=[["a", "b"], ["c"]])
+unnested = tagged.unnest("tags", output="tag", index="idx")
+# rows: (1, "a", 0), (1, "b", 1), (2, "c", 0)
+```
+
+When you need Python code to produce multiple items per row (such as splitting a PDF into chunks), use [`flat_map()`](python-engine.md#flat-mapper-flat_map), which keeps all parent columns and also supports `index=` and `keep_empty=True`:
+
+```python
+chunks = dc.read_storage("s3://docs/*.pdf").flat_map(
+    chunk=split_pdf,
+    index="page_idx",
+    keep_empty=True,
+)
+```
+
+**Collapsing contiguous runs (`group_runs`)**: detect runs of rows matching one or more boolean conditions within each `partition_by` group, optionally bounded by `time` and `max_gap`, and compute aggregates and sibling derived expressions over each run in SQL (`start`, `end`, and `duration` are emitted when `time=` is provided). `group_runs()` does not accept `having=` — filter runs with `.filter(...)`:
+
+```python
+import datachain as dc
+
+telemetry = dc.read_values(
+    id=["a", "a", "a", "a"],
+    t=[1, 2, 3, 4],
+    speed=[12, 15, 2, 14],
+)
+runs = telemetry.group_runs(
+    dc.C("speed") > 10,
+    time="t",
+    partition_by="id",
+    index="run_idx",
+    peak_speed=dc.func.max("speed"),
+    avg_speed=dc.func.avg("speed"),
+    speed_gap=dc.C("peak_speed") - dc.C("avg_speed"),
+).filter(dc.C("count") >= 2)
+# columns: id, run_idx, start, end, duration, count, peak_speed, avg_speed, speed_gap
+# rows: ("a", 0, 1, 2, 1, 2, 15, 13.5, 1.5)
 ```
 
 ### Mutate
@@ -135,11 +217,8 @@ chain = dc.read_storage("s3://bucket/images/").mutate(
 
 chain.mutate(
     total=dc.C("price") * dc.C("quantity"),
-    label=dc.func.case(
-        (dc.C("score") > 0.9, "high"),
-        (dc.C("score") > 0.5, "medium"),
-        else_="low",
-    ),
+    label=dc.func.ifelse(dc.C("score") >= 0.8, "pass", "fail"),
+    safe_score=dc.func.ifnone("score", 0.0),
     is_large=dc.C("file.size") > 1_000_000,
 )
 ```
@@ -148,9 +227,11 @@ Mutate does NOT accept lambdas or Python callables; use `map()` for those. See t
 
 ### Fill Missing Values: fillna()
 
-`fillna()` replaces missing values (`None`, and `NaN` for `float`) in scalar columns (`bool`, `int`, `float`, `str`) with constant defaults. Pass per-column defaults, a positional default for all matching columns, or both:
+`fillna()` replaces missing values (`None`, and `NaN` for `float`) in scalar columns (`bool`, `int`, `float`, `str`) with constant defaults in SQL. Pass per-column defaults, a positional default for all matching columns, or both:
 
 ```python
+import datachain as dc
+
 chain = dc.read_values(
     count=[1, None],
     limit=[None, 2],
@@ -164,7 +245,12 @@ chain.fillna(
 )  # count: [1, 0], limit: [-1, 2], label: ["ok", "n/a"]
 ```
 
-For computed defaults or complex types, use [`fill_map()`](python-engine.md#conditional-mapper-fill_map).
+For computed defaults, retries on low-confidence rows, or complex types, use [`fill_map()`](python-engine.md#conditional-mapper-fill_map), which runs Python functions (or `dc.llm.*` specs) only on `None` or `where`-matching rows:
+
+```python
+chain = chain.fill_map(label=lambda count: f"fallback:{count}")
+chain = chain.fill_map(where=dc.C("limit") < 0, label=lambda count: f"retry:{count}")
+```
 
 ### Comparing
 
@@ -181,7 +267,7 @@ For computed defaults or complex types, use [`fill_map()`](python-engine.md#cond
 
 - **Persist**: `save` (named dataset), `persist` (anonymous cache)
 - **Export**: `to_pandas`, `to_parquet`, `to_lance`, `to_csv`, `to_json`, `to_jsonl`, `to_pytorch`, `to_storage`, `to_database`
-- **Inspect**: `show`, `collect`, `count`, `sum`, `avg`, `min`, `max`
+- **Inspect**: `show`, `to_list`, `to_iter`, `to_values`, `count`, `sum`, `avg`, `min`, `max`
 
 ## Mutate vs Map
 
@@ -198,7 +284,7 @@ For computed defaults or complex types, use [`fill_map()`](python-engine.md#cond
 
 ### Merging Files with Metadata
 
-The most common pattern: files in storage, annotations in a sidecar format. Read both, derive a join key, merge, filter, and export:
+The most common pattern: files in storage, annotations in a sidecar format. Read both, derive a join key in SQL (avoiding `.map(lambda file: file.path...)`, which would download every file), merge, filter, and export:
 
 ```python
 import datachain as dc
@@ -206,7 +292,8 @@ import datachain as dc
 images = dc.read_storage("gs://bucket/images/*jpg", anon=True)
 meta = dc.read_json("gs://bucket/images/*json", column="meta", anon=True)
 
-images_id = images.map(id=lambda file: file.path.split(".")[-2])
+# Derive join key in SQL ("cat.1009.jpg" -> "1009") without downloading files
+images_id = images.mutate(id=dc.func.path.file_ext(dc.func.path.file_stem("file.path")))
 annotated = images_id.merge(meta, on="id", right_on="meta.id")
 
 high_conf = annotated.filter(
@@ -218,16 +305,24 @@ high_conf.to_storage("high-confidence-cats/", signal="file")
 
 ### LLM Cost Tracking
 
-Compute API costs across thousands of calls using aggregate analytics on nested Pydantic fields, no deserialization, no Python runtime:
+Record token counts and USD spend alongside any `dc.llm.*` or `dc.evals.judge()` call using [`dc.llm.usage()`](llm-and-evals.md#token-and-cost-tracking), then aggregate directly in SQL with no deserialization:
 
 ```python
 import datachain as dc
 
-chain = dc.read_dataset("llm_responses")
-
-cost = (
-    chain.sum("response.usage.prompt_tokens") * 0.000002
-    + chain.sum("response.usage.completion_tokens") * 0.000006
+scored = (
+    dc.read_storage("gs://datachain-demo/chatbot-KiT/", type="text", anon=True)
+    .settings(llm="openai/gpt-4o-mini", parallel=4)
+    .map(
+        summary=dc.llm.complete("file", "Summarize this dialog in one sentence."),
+        usage=dc.llm.usage(),
+    )
+    .save("llm_responses")
 )
-print(f"Spent ${cost:.2f} on {chain.count()} calls")
+
+print(
+    f"Known spend: ${scored.sum('usage.cost_usd') or 0.0:.4f} "
+    f"({scored.sum('usage.input_tokens') or 0:,} input tokens) "
+    f"across {scored.count()} rows"
+)
 ```

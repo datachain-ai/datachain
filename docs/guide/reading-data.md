@@ -8,7 +8,7 @@ DataChain reads data from many sources and formats through a family of `read_*` 
 
 ## Storage Files
 
-`read_storage()` connects to any supported storage provider and returns a chain of File objects. It is the primary entry point for unstructured data: images, video, audio, PDFs, text. Always include a trailing slash in bucket and prefix URIs.
+`read_storage()` connects to any supported storage provider and returns a chain of File objects. It is the primary entry point for unstructured data: images, video, audio, PDFs, text. Bucket and prefix URIs work with or without a trailing slash; include a trailing slash (e.g., `gs://bucket/clips/`) when you want to mark a directory prefix explicitly rather than a single object key.
 
 ```python
 import datachain as dc
@@ -214,6 +214,41 @@ def contrast(file: dc.File) -> int:
 ```python
 scored = best.settings(parallel=8).map(contrast=contrast, params=["wds.file"])
 flat = scored.filter(dc.C("contrast") < 40)  # nearly blank images
+```
+
+## Archives (ZIP and TAR)
+
+DataChain reads members inside ZIP and uncompressed TAR archives as virtual `File` objects without extracting archives to disk.
+
+### Partial ZIP Reading (`ZipVFile`)
+
+`process_zip` reads only the ZIP footer and central directory via byte-range requests and yields virtual `File` rows backed by [`ZipVFile`](../references/data-types/zipvfile.md). Individual members are fetched on demand using byte ranges, without downloading the entire archive:
+
+```python
+import datachain as dc
+from datachain.lib.zip import process_zip
+
+entries = (
+    dc.read_storage("s3://bucket/archives/*.zip")
+    .settings(prefetch=0)  # do not prefetch whole archives before indexing
+    .gen(file=process_zip)
+)
+
+# Filter indexed members in SQL before reading any member bytes
+jpegs = entries.filter(dc.func.path.file_ext("file.path") == "jpg")
+```
+
+Pair `process_zip` with `.settings(prefetch=0)` so the input `.zip` archives are not downloaded ahead of time. Directories, symlinks, unsafe paths, encrypted entries, and unsupported compression methods are skipped automatically. If an HTTP server does not support byte ranges, reading falls back to downloading the archive (enable `.settings(cache=True)` to avoid re-downloading it per member).
+
+### Uncompressed TAR Archives (`TarVFile`)
+
+For uncompressed `.tar` archives, `process_tar` similarly indexes archive members into virtual `File` rows backed by [`TarVFile`](../references/data-types/tarvfile.md):
+
+```python
+import datachain as dc
+from datachain.lib.tar import process_tar
+
+entries = dc.read_storage("s3://bucket/archives/*.tar").gen(file=process_tar)
 ```
 
 ## MCAP Robotics Logs
@@ -435,7 +470,8 @@ import datachain as dc
 images = dc.read_storage("gs://bucket/dogs-and-cats/*jpg", anon=True)
 meta = dc.read_json("gs://bucket/dogs-and-cats/*json", column="meta", anon=True)
 
-images_id = images.map(id=lambda file: file.path.split(".")[-2])
+# Derive join key in SQL ("cat.1009.jpg" -> "1009") without downloading files
+images_id = images.mutate(id=dc.func.path.file_ext(dc.func.path.file_stem("file.path")))
 annotated = images_id.merge(meta, on="id", right_on="meta.id")
 ```
 

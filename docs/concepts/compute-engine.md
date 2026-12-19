@@ -40,14 +40,18 @@ Types enable transpilation: `filter(dc.C("det.confidence") > 0.9)` compiles to a
 ```python
 import datachain as dc
 
+# Saved from a chain that recorded `cost=dc.llm.usage()` alongside `dc.llm.*`
 chain = dc.read_dataset("llm_responses")
 
-# This traverses nested Pydantic models and runs entirely in SQL
-cost = (
-    chain.sum("response.usage.prompt_tokens") * 0.000002
-    + chain.sum("response.usage.completion_tokens") * 0.000006
+# This traverses the nested Usage Pydantic model and runs entirely in SQL
+((rows, total_in, known_usd),) = chain.group_by(
+    rows=dc.func.count(),
+    total_in=dc.func.sum("cost.input_tokens"),
+    known_usd=dc.func.sum("cost.cost_usd"),
+).to_list("rows", "total_in", "known_usd")
+print(
+    f"Known spend: ${known_usd or 0.0:.2f} ({total_in or 0:,} input tokens) across {rows} rows"
 )
-print(f"Spent ${cost:.2f} on {chain.count()} calls")
 ```
 
 ## The Transpiler
