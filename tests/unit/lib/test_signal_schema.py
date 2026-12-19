@@ -23,7 +23,7 @@ from typing_extensions import TypedDict
 from datachain import Column, DataModel, Sys, func
 from datachain.lib.convert.flatten import flatten
 from datachain.lib.data_model import is_mapping_annotation
-from datachain.lib.file import File, TextFile
+from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.schema.serde import resolve_serialized_type
 from datachain.lib.signal_schema import (
@@ -1884,13 +1884,17 @@ def test_slice_nested():
 
 def test_mutate_rename():
     schema = SignalSchema({"name": str})
-    schema = schema.mutate({"new_name": Column("name")})
+    schema, _, dropped = schema.plan_mutate({"new_name": Column("name")})
     assert schema.values == {"new_name": str}
+    assert dropped == frozenset({"name"})
 
 
 def test_mutate_rename_leaf(nested_file_schema):
-    schema = nested_file_schema.mutate({"new_name": Column("my_f__nested_file")})
+    schema, _, dropped = nested_file_schema.plan_mutate(
+        {"new_name": Column("my_f__nested_file")}
+    )
     assert schema.values == {**nested_file_schema.values, "new_name": File}
+    assert dropped == frozenset()
 
 
 def test_mutate_new_signal():
@@ -1898,18 +1902,20 @@ def test_mutate_new_signal():
     with pytest.raises(
         SignalResolvingError, match="cannot resolve signal name 'age': is not found"
     ):
-        schema.mutate({"age": Column("age", Float)})
+        schema.plan_mutate({"age": Column("age", Float)})
 
 
 def test_mutate_change_type():
     schema = SignalSchema({"name": str, "age": float, "f": File})
-    schema = schema.mutate({"age": int, "f": TextFile})
-    assert schema.values == {"name": str, "age": int, "f": TextFile}
+    schema, _, _ = schema.plan_mutate({"age": func.cast("age", int), "flag": True})
+    assert schema.values == {"name": str, "age": int, "f": File, "flag": bool}
+    with pytest.raises(DataChainColumnError, match="expected"):
+        schema.plan_mutate({"age": int})
 
 
 def test_mutate_func():
     schema = SignalSchema({"name": str, "age": float, "f": File})
-    schema = schema.mutate({"age": func.sum("age")})
+    schema, _, _ = schema.plan_mutate({"age": func.sum("age")})
     assert schema.values == {"name": str, "age": float, "f": File}
 
 

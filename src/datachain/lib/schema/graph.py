@@ -315,6 +315,7 @@ class SchemaNode:
         return self.guards[-1] if self.guards else None
 
     def presence_expr(self, cols: Any = None) -> sa.ColumnElement[bool]:
+        """Predicate holding when this node's enclosing optional/union arm is active."""
         if self.kind == "union" and self.type_tag_col is not None:
             if unwrap_optional(self.typ)[1]:
                 return presence_predicate((self.type_tag_col, None), cols)

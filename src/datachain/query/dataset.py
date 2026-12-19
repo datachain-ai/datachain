@@ -28,10 +28,8 @@ from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
     Select,
-    SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
 from datachain.catalog import catalog as _catalog
@@ -103,6 +101,7 @@ if TYPE_CHECKING:
     from typing import Concatenate, Self
 
     from sqlalchemy.sql.schema import Table
+    from sqlalchemy.sql.selectable import SelectBase
     from typing_extensions import ParamSpec
 
     from datachain.catalog import Catalog
@@ -2209,10 +2208,13 @@ class SQLSelectExcept(SQLClause):
 @frozen
 class SQLMutate(SQLClause):
     args: tuple[Label, ...]
-    new_schema: SignalSchema
+    dropped_cols: frozenset[str] = attrs.field(factory=frozenset)
 
     def hash_inputs(self) -> str:
-        return hash_column_elements(self.args)
+        h = hash_column_elements(self.args)
+        if not self.dropped_cols:
+            return h
+        return f"{h}|drop:{','.join(sorted(self.dropped_cols))}"
 
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
@@ -2221,24 +2223,19 @@ class SQLMutate(SQLClause):
         original_subquery = query.subquery()
         to_mutate = {c.name for c in self.args}
 
-        # Drop the original versions to avoid name collisions, exclude renamed
-        # columns. Always keep system columns (sys__*) if they exist in original query
-        by_db = self.new_schema.graph.by_db
+        # Drop mutated targets and renamed/replaced columns. Always keep
+        # system columns (sys__*) if they exist in original query.
         base_cols = [
             c
             for c in original_subquery.c
             if c.name not in to_mutate
-            and (
-                ((n := by_db.get(c.name)) is not None and n.is_leaf)
-                or c.name.startswith("sys__")
-            )
+            and (c.name not in self.dropped_cols or c.name.startswith("sys__"))
         ]
 
-        def bind(element, **_kwargs):
-            if isinstance(element, SelectBase):
-                return element
+        def bind(element):
             if (
-                isinstance(element, C)
+                isinstance(element, ColumnClause)
+                and not element.is_literal
                 and element.table is None
                 and (col := original_subquery.c.get(element.name)) is not None
             ):
@@ -2250,7 +2247,7 @@ class SQLMutate(SQLClause):
                 )
             return None
 
-        mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
+        mutated_cols = [map_sa_expr(arg, bind) for arg in self.args]
 
         # Create intermediate subquery to properly handle window functions
         intermediate_query = sqlalchemy.select(*base_cols, *mutated_cols).select_from(
@@ -3429,7 +3426,12 @@ class DatasetQuery:
         return query
 
     @detach
-    def mutate(self, *args, new_schema, **kwargs) -> "Self":
+    def mutate(
+        self,
+        *args,
+        _dropped_cols: Iterable[str] = (),
+        **kwargs,
+    ) -> "Self":
         """
         Add new columns to this query.
 
@@ -3441,7 +3443,7 @@ class DatasetQuery:
         """
         query_args = [v.label(k) for k, v in dict(args, **kwargs).items()]
         query = self.clone()
-        query.steps.append(SQLMutate((*query_args,), new_schema))
+        query.steps.append(SQLMutate((*query_args,), frozenset(_dropped_cols)))
         return query
 
     @detach
