@@ -9,12 +9,10 @@ from sqlalchemy import func as sa_func
 
 from datachain.func.base import Function
 from datachain.func.func import Func
-from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import as_optional, unwrap_optional, widen_nullable
+from datachain.lib.data_model import unwrap_optional, widen_nullable
 from datachain.lib.utils import DataChainColumnError
 from datachain.query.schema import Column, ColumnExpr
 
-from .expr import bind_expr
 from .graph import (
     ArmGuard,
     SchemaNode,
@@ -26,6 +24,7 @@ from .graph import (
 from .resolver import pair_subtrees, resolve_node
 
 if TYPE_CHECKING:
+    from datachain.lib.data_model import DataType
     from datachain.lib.signal_schema import SignalSchema
 
 
@@ -59,6 +58,7 @@ def plan_group_by(
     partition_cols: list[Column] = []
     seen_partition: set[str] = set()
     signal_cols: list[Column] = []
+    col_types: dict[str, DataType] = {}
     schema_partition_by: list[str] = []
 
     def _add_partition(column: Column) -> None:
@@ -89,21 +89,18 @@ def plan_group_by(
             for leaf in node.iter_leaves():
                 _add_partition(leaf.column())
             schema_partition_by.append(node.dotted)
-        elif isinstance(col, Function):
+        elif isinstance(col, (Function, ColumnExpr)):
             label = _next_group_label(
-                col.col_label, used_ci, seen_expr_labels, partition_counter
+                col.col_label if isinstance(col, Function) else None,
+                used_ci,
+                seen_expr_labels,
+                partition_counter,
             )
-            column = col.get_column(schema, label=label)
+            bound = schema.bind_expr(col, label=label)
+            column = cast("Column", bound.sa_expr)
             _add_partition(column)
             signal_cols.append(column)
-        elif isinstance(col, ColumnExpr):
-            col_label = _next_group_label(
-                None, used_ci, seen_expr_labels, partition_counter
-            )
-            enriched = bind_expr(col, graph).sa_expr
-            labeled = cast("Column", enriched.label(col_label))
-            _add_partition(labeled)
-            signal_cols.append(labeled)
+            col_types[column.name] = bound.py_type
         else:
             raise DataChainColumnError(
                 col,
@@ -133,14 +130,12 @@ def plan_group_by(
                 col_name,
                 f"Column {col_name} has type {type(fn)} but expected Func object",
             )
-        signal_cols.append(fn.get_column(schema, label=col_name))
+        bound = schema.bind_expr(fn, label=col_name)
+        signal_cols.append(cast("Column", bound.sa_expr))
+        col_types[col_name] = bound.py_type
 
     validate_signal_names([c.name for c in signal_cols], allow_sys=False)
-    vals = {
-        c.name: as_optional(sql_to_python(c), getattr(c.type, "dc_nullable", False))
-        for c in signal_cols
-    }
-    result = type(schema)(partial.values | vals)
+    result = type(schema)(partial.values | col_types)
     result.graph.validate_collisions(with_sys=True)
 
     # Carry outer Optional[Model] tags not in GROUP BY via MAX(...) so partial
