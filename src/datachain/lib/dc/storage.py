@@ -93,7 +93,8 @@ def read_storage(
               - `**` : any number of folders, none too: `dir/**/*.jpg`
               - `{a,b}` : alternatives
               - `{1..9}`, `{01..10}`, `{a..z}` : ranges
-        type: read file as "binary", "text", or "image" data. Default is "binary".
+        type: read file as "binary", "text", "image", "audio", or "video" data.
+            Default is "binary".
         recursive: search recursively for the given path.
         update: list the storage again instead of reusing a saved listing.
             Default is False.

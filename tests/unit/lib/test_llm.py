@@ -1397,23 +1397,24 @@ def test_on_error_null_reraises_real_litellm_fatal_exceptions(fake_llm):
         assert bind(llm.complete("c", on_error="null"), llm="m")("x") is None
 
 
-def test_usage_reports_response_model(fake_llm):
-    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
-        spec = llm.complete("c", include_usage=True)
-    _, usage_empty = bind(spec, llm="m")("x")
+def test_usage_reports_response_model(fake_llm, test_session):
+    import datachain as dc
+
+    chain = dc.read_values(c=["x"], session=test_session).settings(llm="m")
+    usage_empty = chain.map(res=llm.complete("c"), tok=llm.usage()).to_values("tok")[0]
     assert usage_empty.model == ""
     assert (
         engine._usage(types.SimpleNamespace(model=mock.Mock(), usage=None)).model == ""
     )
 
     fake_llm.response_model = "backup/m-2026"
-    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
-        spec2 = llm.complete("c", include_usage=True)
-    _, usage = bind(spec2, llm="m")("x")
+    usage, emb_usage = chain.map(
+        res=llm.complete("c"),
+        emb=llm.embed("c"),
+        tok=llm.usage("res"),
+        emb_tok=llm.usage("emb"),
+    ).to_list("tok", "emb_tok")[0]
     assert usage == Usage(input_tokens=11, output_tokens=7, model="backup/m-2026")
-    with pytest.warns(DeprecationWarning, match=r"llm\.usage\(\)"):
-        emb_spec = llm.embed("c", include_usage=True)
-    _, emb_usage = bind(emb_spec, llm="m")("x")
     assert emb_usage.model == "backup/m-2026"
 
 
