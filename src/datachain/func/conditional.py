@@ -1,7 +1,11 @@
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy import Float as sa_Float
+from sqlalchemy import Numeric as sa_Numeric
 from sqlalchemy import and_ as sql_and
 from sqlalchemy import case as sql_case
+from sqlalchemy import cast as sql_cast
 from sqlalchemy import literal as sql_literal
 from sqlalchemy import not_ as sql_not
 from sqlalchemy import null as sql_null
@@ -9,98 +13,168 @@ from sqlalchemy import or_ as sql_or
 from sqlalchemy import true as sql_true
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import func as sa_func
+from sqlalchemy.sql.elements import BindParameter, ColumnElement
 from sqlalchemy.sql.expression import FunctionElement
+from sqlalchemy.sql.sqltypes import NullType
 
 from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.data_model import is_nullable_scalar, unwrap_optional
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import conditional
-from datachain.sql.types import Float
+from datachain.sql.types import Float, SQLType
 
-from .func import Func, _source_is_nullable, _TagAwareFunc
+from .binder import ExprBinder
+from .func import (
+    Func,
+    _split_func_args,
+    _TagAwareFunc,
+    _unify_types,
+)
 
 if TYPE_CHECKING:
     from datachain import DataType
-    from datachain.lib.signal_schema import SignalSchema
 
 CaseT = int | float | complex | bool | str | Func | ColumnExpr
 
 
-class _IsNoneFunc(_TagAwareFunc):
-    """``isnone``: a tagged union is None when its ``_type_tag`` is NULL; any other
-    column is plain ``col IS NULL``."""
+def _literal_type(val: object) -> Any:
+    return type(val.value) if isinstance(val, Enum) else type(val)
 
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
-        # isnone is always True/False, never NULL.
-        return False
 
-    def _tag_column(
-        self,
-        tag: Column,
-        label: str | None,
-        signals_schema: "SignalSchema",
-    ) -> Column:
-        func_col = sql_case((tag.is_(None), True), else_=False)
-        return self._finalize_column(func_col, python_to_sql(bool), label)
+def _case_val_type(val: object, binder: ExprBinder) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, (ColumnExpr, Func)):
+        if binder.schema is None:
+            return val.get_result_type(None) if isinstance(val, Func) else None
+        t = binder.type_of(val)
+        return None if t is Any else t  # type: ignore[comparison-overlap]
+    return _literal_type(val)
+
+
+def _case_mismatch(a: "DataType", b: "DataType") -> DataChainParamsError:
+    return DataChainParamsError(
+        f"Statement values must be of the same type, got {a} and {b}"
+    )
+
+
+def _promote_to_float(raw: Any, resolved: Any, binder: ExprBinder) -> Any:
+    if isinstance(resolved, int) and not isinstance(resolved, bool):
+        return float(resolved)
+    if isinstance(resolved, ColumnElement) and not isinstance(
+        resolved.type, (Float, sa_Float, sa_Numeric, NullType)
+    ):
+        if (
+            isinstance(resolved, BindParameter)
+            and resolved.callable is None
+            and isinstance(resolved.value, int)
+            and not isinstance(resolved.value, bool)
+        ):
+            return sql_literal(float(resolved.value), type_=Float())
+        is_null = (
+            binder.without_assumed().can_be_null(raw)
+            if isinstance(raw, (str, ColumnExpr, Func))
+            else bool(getattr(resolved.type, "dc_nullable", False))
+        )
+        return sql_cast(resolved, SQLType.as_nullable(Float) if is_null else Float())
+    return resolved
 
 
 class _CaseFunc(Func):
     """``case`` preserves nullable return values and unmatched rows."""
 
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
-        if self.kwargs.get("else_") is None:
-            return True
-        if signals_schema is None:
-            return False
-        inner, _ = unwrap_optional(col_type or self.get_result_type(signals_schema))
-        values = [
-            self.kwargs["else_"],
-            *(b[1] for b in self.cols if isinstance(b, tuple)),
+    def _branch_values(self) -> list[Any]:
+        vals = [b[1] for b in self.cols if isinstance(b, tuple)]
+        if (else_val := self.kwargs.get("else_")) is not None:
+            vals.append(else_val)
+        return vals
+
+    def _infer_result_type(self, binder: ExprBinder) -> "DataType":
+        types = [
+            t
+            for v in self._branch_values()
+            if (t := _case_val_type(v, binder)) is not None
         ]
-        return is_nullable_scalar(inner) and any(
-            isinstance(value, (ColumnExpr, Func))
-            and _source_is_nullable(value, signals_schema)
-            for value in values
-        )
+        if not types:
+            raise DataChainParamsError("Cannot infer type of case() expression")
+        return _unify_types(types, on_mismatch=_case_mismatch)
 
-
-class _LogicalFunc(Func):
-    """``and_``/``or_``/``not_`` are nullable when any operand is (three-valued
-    logic). Operands may be ``ColumnExpr`` in ``args``, so check ``cols`` too."""
-
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
-        if signals_schema is None:
+    def _can_be_null(self, binder: ExprBinder) -> bool:
+        if self.kwargs.get("else_") is None or any(
+            v is None for v in self._branch_values()
+        ):
+            return True
+        if binder.schema is None:
             return False
         return any(
-            _source_is_nullable(op, signals_schema) for op in (*self.cols, *self.args)
+            isinstance(v, (ColumnExpr, Func)) and binder.can_be_null(v)
+            for v in self._branch_values()
         )
+
+    def _build_func_col(
+        self,
+        cols: list[Any],
+        args: list[Any],
+        kwargs: dict[str, Any],
+        sql_type: Any,
+        binder: ExprBinder,
+    ) -> Any:
+        if isinstance(sql_type, Float):
+            cols = [
+                (
+                    cond,
+                    _promote_to_float(
+                        raw[1] if isinstance(raw, tuple) else raw, val, binder
+                    ),
+                )
+                for raw, (cond, val) in zip(self.cols, cols, strict=True)
+            ]
+            if "else_" in kwargs and kwargs["else_"] is not None:
+                kwargs = {
+                    **kwargs,
+                    "else_": _promote_to_float(
+                        self.kwargs.get("else_"), kwargs["else_"], binder
+                    ),
+                }
+        return super()._build_func_col(cols, args, kwargs, sql_type, binder)
 
 
 class _GreatestLeastFunc(Func):
     """Result type follows the input columns when a schema is available, so a
     string result isn't mis-declared as int (returned as bytes on ClickHouse)."""
 
-    def get_result_type(
-        self, signals_schema: "SignalSchema | None" = None
-    ) -> "DataType":
-        if signals_schema is not None and self.cols:
-            inferred = self._result_type_from_db_cols(signals_schema)
-            if inferred is not None:
-                return inferred
-        return super().get_result_type(signals_schema)
+    def _infer_result_type(self, binder: ExprBinder) -> "DataType":
+        if self.cols and binder.schema is None:
+            return super()._infer_result_type(binder)
+        types: list[DataType] = [type(a) for a in self.args]
+        if binder.schema is not None:
+            types.extend(
+                t for col in self.cols if (t := binder.type_of(col)) is not Any
+            )
+        if not types:
+            return super()._infer_result_type(binder)
+        return _unify_types(
+            types,
+            on_mismatch=lambda _a, _b: DataChainParamsError(
+                f"{self}: Columns must have the same type to infer result type"
+            ),
+        )
+
+    def _build_func_col(
+        self,
+        cols: list[Any],
+        args: list[Any],
+        kwargs: dict[str, Any],
+        sql_type: Any,
+        binder: ExprBinder,
+    ) -> Any:
+        if isinstance(sql_type, Float):
+            cols = [
+                _promote_to_float(raw, val, binder)
+                for raw, val in zip(self.cols, cols, strict=True)
+            ]
+            args = [_promote_to_float(a, a, binder) for a in args]
+        return super()._build_func_col(cols, args, kwargs, sql_type, binder)
 
 
 def greatest(*args: str | Column | Func | float) -> Func:
@@ -127,13 +201,7 @@ def greatest(*args: str | Column | Func | float) -> Func:
     Notes:
         - The result column will always be of the same type as the input columns.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
+    cols, func_args = _split_func_args(*args)
 
     return _GreatestLeastFunc(
         "greatest",
@@ -168,13 +236,7 @@ def least(*args: str | Column | Func | float) -> Func:
     Notes:
         - The result column will always be of the same type as the input columns.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
+    cols, func_args = _split_func_args(*args)
 
     return _GreatestLeastFunc(
         "least",
@@ -216,39 +278,20 @@ def case(
     """
     supported_types = [int, float, complex, str, bool]
 
-    def _get_type(val):
-        from enum import Enum
-
-        if isinstance(val, Func):
-            # nested functions
-            return val.result_type
-        if isinstance(val, Column):
-            # at this point we cannot know what is the type of a column
-            return None
-        if isinstance(val, Enum):
-            return type(val.value)
-        return type(val)
-
     if not args:
         raise DataChainParamsError("Missing statements")
 
-    type_ = _get_type(else_) if else_ is not None else None
-
-    for arg in args:
-        arg_type = _get_type(arg[1])
-        if arg_type is None:
-            # we couldn't figure out the type of case value
-            continue
-        if type_ and arg_type != type_:
+    lit_types = [
+        _literal_type(v)
+        for v in (*(a[1] for a in args), else_)
+        if v is not None and not isinstance(v, (ColumnExpr, Func))
+    ]
+    for t in lit_types:
+        if t not in supported_types:
             raise DataChainParamsError(
-                f"Statement values must be of the same type, got {type_} and {arg_type}"
+                f"Only python literals ({supported_types}) are supported for values"
             )
-        type_ = arg_type
-
-    if type_ is not None and type_ not in supported_types:
-        raise DataChainParamsError(
-            f"Only python literals ({supported_types}) are supported for values"
-        )
+    type_ = _unify_types(lit_types, on_mismatch=_case_mismatch) if lit_types else None
 
     kwargs = {"else_": else_}
 
@@ -305,16 +348,14 @@ def isnone(col: str | ColumnExpr) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    if isinstance(col, str):
-        col = Column(col)
-
-    return _IsNoneFunc(
+    return _TagAwareFunc(
         "isnone",
         inner=lambda c: sql_case(
             (c.is_(None) if c is not None else sql_true(), True), else_=False
         ),
         cols=[col],
         result_type=bool,
+        nullable=False,
     )
 
 
@@ -342,15 +383,8 @@ def or_(*args: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
-
-    return _LogicalFunc("or", inner=sql_or, cols=cols, args=func_args, result_type=bool)
+    cols, func_args = _split_func_args(*args)
+    return Func("or", inner=sql_or, cols=cols, args=func_args, result_type=bool)
 
 
 def and_(*args: ColumnExpr | Func) -> Func:
@@ -377,17 +411,8 @@ def and_(*args: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    for arg in args:
-        if isinstance(arg, (str, Column, Func)):
-            cols.append(arg)
-        else:
-            func_args.append(arg)
-
-    return _LogicalFunc(
-        "and", inner=sql_and, cols=cols, args=func_args, result_type=bool
-    )
+    cols, func_args = _split_func_args(*args)
+    return Func("and", inner=sql_and, cols=cols, args=func_args, result_type=bool)
 
 
 def not_(arg: ColumnExpr | Func) -> Func:
@@ -413,27 +438,8 @@ def not_(arg: ColumnExpr | Func) -> Func:
     Notes:
         - The result column will always be of type bool.
     """
-    cols, func_args = [], []
-
-    if isinstance(arg, (str, Column, Func)):
-        cols.append(arg)
-    else:
-        func_args.append(arg)
-
-    return _LogicalFunc(
-        "not", inner=sql_not, cols=cols, args=func_args, result_type=bool
-    )
-
-
-class _CoalesceFunc(Func):
-    """``coalesce(col, default)``: replaces SQL NULL with a non-null literal default."""
-
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
-        return False
+    cols, func_args = _split_func_args(arg)
+    return Func("not", inner=sql_not, cols=cols, args=func_args, result_type=bool)
 
 
 class _NanToNull(FunctionElement):
@@ -470,20 +476,22 @@ def _coalesce_literal(
         if result_type is float
         else sa_func.coalesce
     )
-    return _CoalesceFunc(
+    return Func(
         "coalesce",
         inner=inner,
         cols=[col],
         args=[lit],
         result_type=result_type,
+        nullable=False,
     )
 
 
 def _is_missing_float(col: str | Column) -> Func:
     """True when a float column is SQL NULL or IEEE 754 NaN."""
-    return _CoalesceFunc(
+    return Func(
         "is_missing_float",
         inner=lambda c: sql_case((_NanToNull(c).is_(None), True), else_=False),
         cols=[col],
         result_type=bool,
+        nullable=False,
     )

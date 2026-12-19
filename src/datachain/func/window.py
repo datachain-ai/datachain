@@ -4,20 +4,13 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import asc, desc, nulls_first, nulls_last
 from sqlalchemy.sql import operators
-from sqlalchemy.sql.elements import (
-    BindParameter,
-    ClauseElement,
-    ColumnElement,
-    Over,
-    UnaryExpression,
-)
+from sqlalchemy.sql.elements import ColumnElement, Over, UnaryExpression
 from sqlalchemy.sql.selectable import SelectBase
 
 from datachain.lib.data_model import unwrap_optional
-from datachain.lib.schema.expr import bind_expr
 from datachain.lib.schema.resolver import resolve_node
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import Column, ColumnExpr, ColumnMeta, iter_expr_nodes
 
 from .base import Function
 
@@ -203,7 +196,7 @@ def _resolve_window_col(
     )
     if not is_col_ref:
         resolved_expr: Any = (
-            bind_expr(key, signals_schema.graph).sa_expr
+            signals_schema.bind_expr(key).sa_expr
             if signals_schema is not None and isinstance(key, ColumnElement)
             else key
         )
@@ -280,7 +273,7 @@ def _validate_range_order_by(
     if isinstance(key, (str, Column)):
         order_type = resolve_node(signals_schema.graph, key, allow_subtree=False).typ
     else:
-        order_type = bind_expr(key, signals_schema.graph).py_type
+        order_type = signals_schema.bind_expr(key).py_type
     order_inner, _ = unwrap_optional(order_type)
     if order_inner not in (int, float):
         type_name = getattr(order_inner, "__name__", str(order_inner))
@@ -292,27 +285,30 @@ def _validate_range_order_by(
 
 def contains_window(obj: Any) -> bool:
     """Return True if ``obj`` contains a window expression outside a nested subquery."""
-    if isinstance(obj, Over):
-        return True
-    if isinstance(obj, SelectBase):
-        return False
-    if isinstance(obj, Function):
-        has_window = getattr(obj, "has_window", None)
-        return bool(has_window()) if callable(has_window) else False
-    if isinstance(obj, BindParameter):
-        return isinstance(obj.value, (Function, ClauseElement)) and contains_window(
-            obj.value
+    return any(
+        isinstance(node, Over)
+        or (isinstance(node, Function) and getattr(node, "window", None) is not None)
+        for node in iter_expr_nodes(
+            obj,
+            stop_at=lambda n: isinstance(n, SelectBase),
+            follow_func=True,
         )
-    children = (
-        obj.values()
-        if isinstance(obj, dict)
-        else obj
-        if isinstance(obj, (tuple, list))
-        else obj.get_children()
-        if isinstance(obj, ClauseElement)
-        else ()
     )
-    return any(contains_window(child) for child in children)
+
+
+def contains_unwindowed_aggregate(obj: Any) -> bool:
+    """Whether ``obj`` contains a DataChain aggregate Func outside any window."""
+    return any(
+        isinstance(node, Function) and getattr(node, "is_agg", False)
+        for node in iter_expr_nodes(
+            obj,
+            stop_at=lambda n: (
+                isinstance(n, (Over, SelectBase))
+                or (isinstance(n, Function) and getattr(n, "window", None) is not None)
+            ),
+            follow_func=True,
+        )
+    )
 
 
 def validate_window_placement(op_name: str, *exprs: Any) -> None:

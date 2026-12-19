@@ -4,7 +4,6 @@ from types import UnionType
 from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin
 
 from sqlalchemy import Float as sa_Float
-from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import distinct as sa_distinct
 from sqlalchemy import func as sa_func
@@ -12,57 +11,38 @@ from sqlalchemy import literal as sa_literal
 from sqlalchemy.sql.elements import (
     BindParameter,
     ColumnElement,
-    Null,
     UnaryExpression,
 )
 from sqlalchemy.sql.selectable import ScalarSelect, SelectBase, Subquery
 from sqlalchemy.sql.sqltypes import NullType as sa_NullType
-from sqlalchemy.sql.visitors import iterate
 
 from datachain.lib.data_model import (
-    NULLABLE_SCALARS,
     is_mapping_annotation,
+    is_nullable_scalar,
     is_sequence_annotation,
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import Column, ColumnExpr
+from datachain.query.schema import Column, ColumnExpr, iter_expr_nodes
 from datachain.sql.functions import aggregate
 from datachain.sql.types import DateTime as DCDateTime
 from datachain.sql.types import Float as DCFloat
 from datachain.sql.types import String as DCString
 
+from .binder import ExprBinder
 from .func import (
     ColT,
     Func,
-    _source_is_nullable,
     _TagAwareFunc,
-    infer_col_type,
 )
-from .window import _ORDER_MODIFIERS
+from .window import _ORDER_MODIFIERS, contains_unwindowed_aggregate
 
 if TYPE_CHECKING:
     from datachain import DataType
-    from datachain.lib.signal_schema import SignalSchema
 
 
 AggColT = str | Column | ColumnExpr | Func
-
-
-class _CountFunc(_TagAwareFunc):
-    """``count`` of a tagged union counts present rows."""
-
-    _nullable = False
-    is_agg = True
-
-    def _tag_column(
-        self,
-        tag: Column,
-        label: str | None,
-        signals_schema: "SignalSchema",
-    ) -> Column:
-        return self._finalize_column(sa_func.count(tag), Integer, label, signals_schema)
 
 
 def count(col: AggColT | None = None) -> Func:
@@ -98,12 +78,14 @@ def count(col: AggColT | None = None) -> Func:
     Notes:
         - The result column will always have an integer type.
     """
-    return _CountFunc(
+    return _TagAwareFunc(
         "count",
         inner=sa_func.count,
         cols=[col] if col is not None else None,
         result_type=int,
         supports_window=True,
+        nullable=False,
+        is_agg=True,
     )
 
 
@@ -320,7 +302,12 @@ def collect(col: AggColT) -> Func:
           expression type.
     """
     return Func(
-        "collect", inner=aggregate.collect, cols=[col], is_array=True, is_agg=True
+        "collect",
+        inner=aggregate.collect,
+        cols=[col],
+        is_array=True,
+        is_agg=True,
+        nullable=False,
     )
 
 
@@ -393,32 +380,14 @@ def xor_agg(col: str | Column | ColT) -> Func:
     )
 
 
-class _AggFunc(Func):
-    """Aggregate ``Func`` with first-column typing and explicit nullability."""
-
-    _nullable = True
-    is_agg = True
-
-    def _result_type_from_db_cols(
-        self, signals_schema: "SignalSchema"
-    ) -> "DataType | None":
-        return infer_col_type(signals_schema, self.cols[0]) if self.cols else None
-
-
 def _has_order_modifier(expr: Any) -> bool:
-    if isinstance(expr, (SelectBase, ScalarSelect, Subquery)):
-        return False
-    if isinstance(expr, UnaryExpression) and expr.modifier in _ORDER_MODIFIERS:
-        return True
-    if isinstance(expr, Func):
-        return any(
-            _has_order_modifier(item)
-            for item in (*expr.cols, *expr.args, *expr.kwargs.values())
+    return any(
+        isinstance(node, UnaryExpression) and node.modifier in _ORDER_MODIFIERS
+        for node in iter_expr_nodes(
+            expr,
+            stop_at=lambda n: isinstance(n, (SelectBase, ScalarSelect, Subquery)),
+            follow_func=True,
         )
-    if isinstance(expr, (tuple, list)):
-        return any(_has_order_modifier(item) for item in expr)
-    return isinstance(expr, ColumnElement) and any(
-        _has_order_modifier(child) for child in expr.get_children()
     )
 
 
@@ -440,8 +409,17 @@ def _is_non_scalar_type(typ: Any) -> bool:
     return False
 
 
-class _ArgExtremumFunc(_AggFunc):
+class _ArgExtremumFunc(Func):
     """``arg_max``/``arg_min`` validating scalar ordering and tie-break columns."""
+
+    is_agg = True
+
+    def _can_be_null(self, binder: ExprBinder) -> bool:
+        # Array/JSON results coalesce to [] / {} on empty/all-null groups in both
+        # SQLite and ClickHouse, so only nullable-scalar results can be NULL.
+        if binder.schema is None:
+            return True
+        return is_nullable_scalar(unwrap_optional(binder.func_type(self))[0])
 
     def __init__(
         self,
@@ -457,15 +435,15 @@ class _ArgExtremumFunc(_AggFunc):
                 )
         super().__init__(name, inner=inner, cols=cols)
 
-    def _validate_sql_func_columns(
-        self,
-        signals_schema: "SignalSchema | None",
-    ) -> None:
-        super()._validate_sql_func_columns(signals_schema)
-        if not signals_schema:
+    def _result_type_from_db_cols(self, binder: ExprBinder) -> "DataType | None":
+        return self._child_binder(binder).type_of(self.cols[0]) if self.cols else None
+
+    def _validate_sql_func_columns(self, binder: ExprBinder) -> None:
+        super()._validate_sql_func_columns(binder)
+        if binder.schema is None:
             return
         for role, arg in zip(("order", "tie_break"), self.cols[1:], strict=False):
-            col_type = infer_col_type(signals_schema, arg)
+            col_type = binder.type_of(arg)
             if _is_non_scalar_type(col_type):
                 type_name = getattr(col_type, "__name__", str(col_type))
                 raise DataChainParamsError(
@@ -525,12 +503,13 @@ def count_distinct(col: AggColT) -> Func:
 
     Always returns a non-nullable ``int`` (``0`` when empty).
     """
-    return _AggFunc(
+    return Func(
         "count_distinct",
         inner=lambda c: sa_func.count(sa_distinct(c)),
         cols=[col],
         result_type=int,
         nullable=False,
+        is_agg=True,
     )
 
 
@@ -546,11 +525,13 @@ def stddev(col: AggColT, *, pop: bool = False) -> Func:
         ``None``); in Studio/distributed execution, ``NaN`` propagates and yields
         ``None`` for the group.
     """
-    return _AggFunc(
+    return Func(
         "stddev",
         inner=aggregate.stddev_pop if pop else aggregate.stddev_samp,
         cols=[col],
         result_type=float,
+        nullable=True,
+        is_agg=True,
     )
 
 
@@ -677,7 +658,7 @@ def first(col: AggColT) -> Func:
           in the specified order.
         - The result column will have the same type as the input expression.
     """
-    return Func("first", inner=sa_func.first_value, cols=[col], is_window=True)
+    return Func("first", inner=aggregate.first_value, cols=[col], is_window=True)
 
 
 _MAX_INT64 = (1 << 63) - 1
@@ -742,28 +723,6 @@ def _is_compatible_literal(value: Any, expected_type: Any) -> bool:
     )
 
 
-def _expr_contains_null(expr: ColumnElement[Any]) -> bool:
-    return any(
-        isinstance(el, Null) or (isinstance(el, BindParameter) and el.value is None)
-        for el in iterate(expr)
-    )
-
-
-def _contains_unwindowed_aggregate(obj: Any) -> bool:
-    if isinstance(obj, Func):
-        if obj.window is not None:
-            return False
-        return obj.is_agg or any(
-            _contains_unwindowed_aggregate(item)
-            for item in (*obj.cols, *obj.args, *obj.kwargs.values())
-        )
-    if isinstance(obj, (tuple, list)):
-        return any(_contains_unwindowed_aggregate(item) for item in obj)
-    if isinstance(obj, dict):
-        return any(_contains_unwindowed_aggregate(item) for item in obj.values())
-    return False
-
-
 class _LagLeadFunc(Func):
     """Window ``lag``/``lead`` function with nullability and default validation.
 
@@ -792,8 +751,8 @@ class _LagLeadFunc(Func):
                 f"{name}() offset must be a non-negative integer within 64-bit range, "
                 f"got {offset!r}"
             )
-        if _contains_unwindowed_aggregate(col) or (
-            default is not None and _contains_unwindowed_aggregate(default)
+        if contains_unwindowed_aggregate(col) or (
+            default is not None and contains_unwindowed_aggregate(default)
         ):
             raise DataChainParamsError(
                 f"{name}() cannot contain unwindowed aggregate functions; "
@@ -816,13 +775,9 @@ class _LagLeadFunc(Func):
     def _default(self) -> Any:
         return self.args[1] if len(self.args) > 1 else None
 
-    def _validate_default(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType",
-    ) -> None:
+    def _validate_nullable(self, binder: ExprBinder, col_type: "DataType") -> None:
         default = self._default
-        if default is None:
+        if binder.schema is None or default is None:
             return
         inner, _ = unwrap_optional(col_type)
         if isinstance(default, (ColumnElement, Func)):
@@ -832,7 +787,7 @@ class _LagLeadFunc(Func):
                 and isinstance(default.type, sa_NullType)
             ):
                 return
-            default_type = infer_col_type(signals_schema, default)
+            default_type = binder.type_of(default)
             default_inner, _ = unwrap_optional(default_type)
             compatible = default_inner == inner or (
                 inner is float and default_inner is int
@@ -849,40 +804,25 @@ class _LagLeadFunc(Func):
                 f"with column type {col_name}"
             )
 
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
-        if signals_schema is None:
+    def _can_be_null(self, binder: ExprBinder) -> bool:
+        if binder.schema is None:
             return False
-        if col_type is None:
-            col_type = self.get_result_type(signals_schema)
-        self._validate_default(signals_schema, col_type)
-        default = self._default
-        inner, _ = unwrap_optional(col_type)
-        if inner not in NULLABLE_SCALARS:
-            return False
-        if self._offset == 0:
-            return super().is_nullable_result(signals_schema, col_type)
-        if (
-            default is None
-            or (isinstance(default, ColumnElement) and _expr_contains_null(default))
-            or (
+        if self._offset != 0:
+            default = self._default
+            if default is None or (
                 isinstance(default, (ColumnElement, Func))
-                and _source_is_nullable(default, signals_schema)
-            )
-        ):
-            return True
-        return super().is_nullable_result(signals_schema, col_type)
+                and binder.can_be_null(default)
+            ):
+                return True
+        return super()._can_be_null(binder)
 
     def _build_func_col(
         self,
         cols: list[Any],
         args: list[Any],
         kwargs: dict[str, Any],
-        col_type: "DataType",
         sql_type: Any,
+        binder: ExprBinder,
     ) -> Any:
         sql_args: list[Any] = [args[0]]
         if len(args) > 1 and self._offset != 0:
@@ -920,8 +860,8 @@ def lag(col: AggColT, offset: int = 1, default: Any = None) -> Func:
 
     Notes:
         - Any `rows` or `range_` frame on the window is ignored for `lag`.
-        - Collection (`list`) columns are not wrapped in `Optional`; boundary
-          rows yield `None` locally and `[]` in Studio/distributed execution.
+        - Boundary rows yield `None` when `default` is `None` (collection
+          columns yield `None` locally and `[]` in Studio/ClickHouse).
     """
     return _LagLeadFunc(
         "lag", inner=aggregate.lag, col=col, offset=offset, default=default
@@ -957,8 +897,8 @@ def lead(col: AggColT, offset: int = 1, default: Any = None) -> Func:
 
     Notes:
         - Any `rows` or `range_` frame on the window is ignored for `lead`.
-        - Collection (`list`) columns are not wrapped in `Optional`; boundary
-          rows yield `None` locally and `[]` in Studio/distributed execution.
+        - Boundary rows yield `None` when `default` is `None` (collection
+          columns yield `None` locally and `[]` in Studio/ClickHouse).
     """
     return _LagLeadFunc(
         "lead", inner=aggregate.lead, col=col, offset=offset, default=default

@@ -63,6 +63,14 @@ class collect(ReturnTypeFromArgs):  # noqa: N801
     inherit_cache = True
 
 
+class first_value(ReturnTypeFromArgs):  # noqa: N801
+    """
+    Returns the first value in a window frame.
+    """
+
+    inherit_cache = True
+
+
 class xor_agg(GenericFunction):  # noqa: N801
     """
     Returns the bitwise XOR of all values in the column.
