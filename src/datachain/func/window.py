@@ -11,7 +11,8 @@ from sqlalchemy.sql.elements import (
     Over,
     UnaryExpression,
 )
-from sqlalchemy.sql.selectable import SelectBase
+from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.sql.selectable import Exists, ScalarSelect, SelectBase, Subquery
 
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import unwrap_optional
@@ -287,19 +288,35 @@ def _validate_range_order_by(
         )
 
 
+_SQL_WINDOW_NAMES = frozenset(
+    str.split(
+        "row_number rank dense_rank first first_value last_value nth_value "
+        "ntile lag lead cume_dist percent_rank"
+    )
+)
+_SUBQUERY_TYPES = (SelectBase, ScalarSelect, Subquery, Exists)
+
+
+def _is_sql_window(obj: Any) -> bool:
+    return isinstance(obj, Over) or (
+        isinstance(obj, FunctionElement)
+        and (getattr(obj, "name", None) or "").lower() in _SQL_WINDOW_NAMES
+    )
+
+
 def contains_window(obj: Any) -> bool:
     """Return True if ``obj`` contains a window expression outside a nested subquery."""
-    if isinstance(obj, Over):
-        return True
-    if isinstance(obj, SelectBase):
+    if isinstance(obj, _SUBQUERY_TYPES):
         return False
+    if _is_sql_window(obj):
+        return True
     if isinstance(obj, Function):
+        if getattr(obj, "is_window", False) or getattr(obj, "window", None) is not None:
+            return True
         has_window = getattr(obj, "has_window", None)
         return bool(has_window()) if callable(has_window) else False
     if isinstance(obj, BindParameter):
-        return isinstance(obj.value, (Function, ClauseElement)) and contains_window(
-            obj.value
-        )
+        return contains_window(obj.value)
     children = (
         obj.values()
         if isinstance(obj, dict)
