@@ -298,6 +298,16 @@ def register_sqlite_aggregates_and_json(conn: Any) -> None:
     conn.create_function("dc_json_extract", 3, sqlite_json_extract, deterministic=True)
 
 
+def _compile_any_value_if_sqlite(element: Any, compiler: Any, **kwargs: Any) -> str:
+    val, cond = element.clauses.clauses
+    expr: Any = func.max(sa.case((cond, val), else_=sa.null()))
+    val_type = getattr(val, "type", None)
+    if isinstance(val_type, (Array, JSON)):
+        fallback = "'[]'" if isinstance(val_type, Array) else "'{}'"
+        expr = func.coalesce(expr, sa.literal_column(fallback))
+    return compiler.process(expr, **kwargs)
+
+
 def register_sqlite_compilers() -> None:
     for agg in (
         aggregate.arg_max,
@@ -306,4 +316,5 @@ def register_sqlite_compilers() -> None:
         aggregate.stddev_pop,
     ):
         compiles(agg, "sqlite")(_compile_dc_aggregate)
+    compiles(aggregate.any_value_if, "sqlite")(_compile_any_value_if_sqlite)
     compiles(sql_json.json_extract, "sqlite")(_compile_json_extract)

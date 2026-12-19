@@ -55,6 +55,17 @@ class any_value(ReturnTypeFromArgs):  # noqa: N801
     inherit_cache = True
 
 
+class any_value_if(FunctionElement):  # noqa: N801
+    """Conditional any_value aggregate returning a value where cond holds."""
+
+    name = "any_value"
+    inherit_cache = True
+
+    def __init__(self, val: ColumnElement[Any], cond: ColumnElement[Any]) -> None:
+        super().__init__(val, cond)
+        self.type = val.type
+
+
 class collect(ReturnTypeFromArgs):  # noqa: N801
     """
     Returns an array of the column.
@@ -140,6 +151,30 @@ def _is_sql_type(typ: Any, dc_type: type, sa_type: type) -> bool:
             isinstance(impl, type) and issubclass(impl, sa_type)
         )
     return False
+
+
+@compiles(any_value_if)
+def compile_any_value_if_default(element, compiler, **kwargs) -> str:
+    kw = {**kwargs, "within_columns_clause": False}
+    val, cond = (compiler.process(c, **kw) for c in element.clauses.clauses)
+    return f"any_value(CASE WHEN {cond} THEN {val} ELSE NULL END)"
+
+
+@compiles(any_value_if, "clickhouse")
+def compile_any_value_if_clickhouse(element, compiler, **kwargs) -> str:
+    kw = {**kwargs, "within_columns_clause": False}
+    val, cond = element.clauses.clauses
+    val_sql = compiler.process(val, **kw)
+    cond_sql = compiler.process(cond, **kw)
+    val_type = getattr(val, "type", None)
+    if isinstance(val_type, Array):
+        return f"anyIf({val_sql}, ifNull({cond_sql}, 0))"
+    if isinstance(val_type, JSON):
+        return (
+            f"if(countIf(ifNull({cond_sql}, 0)) = 0, '{{}}', "
+            f"anyIf({val_sql}, ifNull({cond_sql}, 0)))"
+        )
+    return f"any(CASE WHEN {cond_sql} THEN {val_sql} ELSE NULL END)"
 
 
 @compiles(arg_max, "clickhouse")

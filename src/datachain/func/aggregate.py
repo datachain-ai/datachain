@@ -1,24 +1,34 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from types import UnionType
 from typing import TYPE_CHECKING, Annotated, Any, Union, get_args, get_origin
 
 from sqlalchemy import Float as sa_Float
 from sqlalchemy import Integer
+from sqlalchemy import and_ as sa_and
+from sqlalchemy import case as sa_case
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import distinct as sa_distinct
 from sqlalchemy import func as sa_func
 from sqlalchemy import literal as sa_literal
+from sqlalchemy import null as sa_null
 from sqlalchemy.sql.elements import (
     BindParameter,
+    ClauseElement,
+    ColumnClause,
     ColumnElement,
+    FunctionFilter,
+    Label,
     Null,
+    Over,
     UnaryExpression,
+    WithinGroup,
 )
-from sqlalchemy.sql.selectable import ScalarSelect, SelectBase, Subquery
+from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.sqltypes import NullType as sa_NullType
 from sqlalchemy.sql.visitors import iterate
 
+from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
     is_mapping_annotation,
@@ -27,19 +37,23 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import Column, ColumnExpr
+from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
 from datachain.sql.functions import aggregate
 from datachain.sql.types import DateTime as DCDateTime
 from datachain.sql.types import Float as DCFloat
 from datachain.sql.types import String as DCString
 
 from .func import (
+    _SUBQUERY_TYPES,
     ColT,
     Func,
+    _enrich_and_bind,
+    _is_null_literal,
     _source_is_nullable,
+    expand_func_binds,
     infer_col_type,
 )
-from .window import _ORDER_MODIFIERS
+from .window import _ORDER_MODIFIERS, contains_window
 
 if TYPE_CHECKING:
     from sqlalchemy import TableClause
@@ -49,13 +63,244 @@ if TYPE_CHECKING:
 
 
 AggColT = str | Column | ColumnExpr | Func
+WhereT = ColumnExpr | Func
 
 
-class _CountFunc(Func):
+_SQL_AGG_NAMES = frozenset(
+    str.split(
+        "count sum avg min max any_value collect xor_agg group_concat "
+        "aggregate_strings json_group_array json_agg json_object_agg "
+        "count_distinct stddev stddev_samp stddev_pop var_samp var_pop "
+        "variance arg_max arg_min argmax argmin array_agg string_agg "
+        "bool_and bool_or every bit_and bit_or bit_xor median mode "
+        "percentile_cont percentile_disc total avgif countif sumif "
+        "grouparray uniq uniqexact"
+    )
+)
+
+
+def _any_in_expr(
+    obj: Any,
+    predicate: Callable[[Any], bool],
+    *,
+    skip_windowed: bool = False,
+) -> bool:
+    if isinstance(obj, _SUBQUERY_TYPES) or (
+        skip_windowed
+        and (
+            isinstance(obj, Over) or (isinstance(obj, Func) and obj.window is not None)
+        )
+    ):
+        return False
+    if predicate(obj):
+        return True
+    if isinstance(obj, Func):
+        children: Any = (*obj.cols, *obj.args, *obj.kwargs.values())
+    elif isinstance(obj, BindParameter):
+        children = (obj.value,)
+    elif isinstance(obj, dict):
+        children = obj.values()
+    elif isinstance(obj, (tuple, list)):
+        children = obj
+    elif isinstance(obj, ClauseElement):
+        children = obj.get_children()
+    else:
+        return False
+    return any(
+        _any_in_expr(c, predicate, skip_windowed=skip_windowed) for c in children
+    )
+
+
+class _ConditionalAggFunc(Func):
+    """SQL aggregate function supporting an optional ``where`` predicate."""
+
+    is_agg = True
+    _allow_non_scalar_with_where: bool = False
+
+    def __init__(
+        self,
+        name: str,
+        inner: Callable,
+        cols: Sequence[ColT] | None = None,
+        *,
+        where: WhereT | None = None,
+        result_type: "DataType | None" = None,
+        supports_window: bool = True,
+        nullable: bool | None = None,
+    ) -> None:
+        for col in cols or ():
+            if not isinstance(col, (str, ColumnElement, Func)):
+                raise DataChainParamsError(
+                    f"{name}() column must be a str, ColumnExpr, or Func, "
+                    f"got {type(col).__name__}"
+                )
+        if where is not None:
+            if not isinstance(where, (ColumnElement, Func)):
+                raise DataChainParamsError(
+                    f"{name}() 'where' must be a column expression or Func, "
+                    f"got {type(where).__name__}"
+                )
+            if _has_order_modifier(where):
+                raise DataChainParamsError(
+                    f"{name}() 'where' cannot use ordering modifiers "
+                    "(.asc()/.desc()/nulls_first()/nulls_last())"
+                )
+            if contains_window(where):
+                raise DataChainParamsError(
+                    f"{name}() 'where' cannot contain window functions"
+                )
+            if _contains_unwindowed_aggregate(where):
+                raise DataChainParamsError(
+                    f"{name}() 'where' cannot contain aggregate functions"
+                )
+            # Filtered aggregates (except count/count_distinct) can match zero rows
+            # in a group and return SQL NULL even for non-nullable inputs.
+            if nullable is None and self._nullable is None:
+                nullable = True
+        super().__init__(
+            name,
+            inner=inner,
+            cols=cols,
+            kwargs={"where": where} if where is not None else None,
+            result_type=result_type,
+            supports_window=supports_window,
+            nullable=nullable,
+            is_agg=True,
+        )
+
+    @property
+    def where(self) -> WhereT | None:
+        return self.kwargs.get("where")
+
+    def _validate_sql_func_columns(
+        self,
+        signals_schema: "SignalSchema | None",
+    ) -> None:
+        super()._validate_sql_func_columns(signals_schema)
+        if (
+            signals_schema is None
+            or self.where is None
+            or self._allow_non_scalar_with_where
+            or not self._db_cols
+        ):
+            return
+        col_type = infer_col_type(signals_schema, self._db_cols[0])
+        if _is_non_scalar_type(col_type):
+            type_name = getattr(col_type, "__name__", str(col_type))
+            raise DataChainParamsError(
+                f"{self.name}() with 'where' requires a scalar column or "
+                f"expression, got {type_name}"
+            )
+
+    def _resolve_where(
+        self,
+        signals_schema: "SignalSchema | None",
+        table: "TableClause | None",
+    ) -> ColumnElement[Any]:
+        where = self.where
+        assert where is not None
+        if isinstance(where, Func):
+            if signals_schema is not None:
+                res_type = where.get_result_type(signals_schema)
+                if unwrap_optional(res_type)[0] is not bool:
+                    raise DataChainParamsError(
+                        f"{self.name}() 'where' must evaluate to bool, "
+                        f"got {getattr(res_type, '__name__', str(res_type))}"
+                    )
+            cond: ColumnElement[Any] = where.get_column(signals_schema, table=table)
+        else:
+            cond = where
+
+        cond = expand_func_binds(cond, signals_schema, table=table)
+        while isinstance(cond, Label):
+            cond = cond.element
+        cond = _enrich_and_bind(cond, signals_schema, table, normalize_sa_cols=True)
+        if signals_schema is None:
+            return cond
+
+        stack: list[ClauseElement] = [cond]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, _SUBQUERY_TYPES):
+                continue
+            if isinstance(node, ColumnClause) and not node.is_literal:
+                if node.table is not None and node.table is not table:
+                    continue
+                if (err := signals_schema.multiarm_root_error(node.name)) is not None:
+                    raise err
+                col_type = signals_schema.get_column_type(node.name, with_subtree=True)
+                if ModelStore.is_pydantic(unwrap_optional(col_type)[0]):
+                    user_col = node.name.replace(DEFAULT_DELIMITER, ".")
+                    raise DataChainParamsError(
+                        f"Function {self.name} doesn't support complex object "
+                        f"columns like '{user_col}'. Use a leaf field (e.g., "
+                        f"'{user_col}.path') or use UDFs to operate on complex objects."
+                    )
+                continue
+            stack.extend(c for c in node.get_children() if isinstance(c, ClauseElement))
+
+        if not isinstance(where, Func):
+            got: Any = (
+                None
+                if _is_null_literal(cond)
+                else bool
+                if isinstance(cond.type, sa_NullType)
+                else sql_to_python(cond)
+            )
+            if got is not bool:
+                raise DataChainParamsError(
+                    f"{self.name}() 'where' must evaluate to bool, "
+                    f"got {getattr(got, '__name__', str(got))}"
+                )
+        return cond
+
+    def _resolve_kwargs(
+        self,
+        sql_type: Any,
+        signals_schema: "SignalSchema | None",
+        table: "TableClause | None",
+    ) -> dict[str, Any]:
+        if self.where is None:
+            return super()._resolve_kwargs(sql_type, signals_schema, table)
+        return {"where": self._resolve_where(signals_schema, table)}
+
+    def _apply_where(
+        self,
+        val: ColumnElement[Any] | None,
+        cond: ColumnElement[Any],
+    ) -> ColumnElement[Any]:
+        while isinstance(val, Label):
+            val = val.element
+        return sa_case((cond, sa_literal(1) if val is None else val), else_=sa_null())
+
+    def _build_func_col(
+        self,
+        cols: list[Any],
+        args: list[Any],
+        kwargs: dict[str, Any],
+        col_type: "DataType",
+        sql_type: Any,
+    ) -> Any:
+        if "where" not in kwargs:
+            return super()._build_func_col(cols, args, kwargs, col_type, sql_type)
+        return self.inner(self._apply_where(cols[0] if cols else None, kwargs["where"]))
+
+
+class _CountFunc(_ConditionalAggFunc):
     """``count`` of a tagged union counts present rows (``_type_tag`` not NULL)."""
 
     _nullable = False
-    is_agg = True
+    _allow_non_scalar_with_where = True
+
+    def _apply_where(
+        self,
+        val: ColumnElement[Any] | None,
+        cond: ColumnElement[Any],
+    ) -> ColumnElement[Any]:
+        while isinstance(val, Label):
+            val = val.element
+        pred = cond if val is None else sa_and(cond, val.is_not(None))
+        return sa_case((pred, sa_literal(1)), else_=sa_null())
 
     def get_column(
         self,
@@ -69,13 +314,18 @@ class _CountFunc(Func):
             if tag_path is not None:
                 tag = Column(tag_path)
                 tag.table = table
+                arg: ColumnElement[Any] = (
+                    self._apply_where(tag, self._resolve_where(signals_schema, table))
+                    if self.where is not None
+                    else tag
+                )
                 return self._finalize_column(
-                    sa_func.count(tag), Integer, label, signals_schema
+                    sa_func.count(arg), Integer, label, signals_schema
                 )
         return super().get_column(signals_schema, label, table)
 
 
-def count(col: AggColT | None = None) -> Func:
+def count(col: AggColT | None = None, *, where: WhereT | None = None) -> Func:
     """
     Returns a COUNT aggregate SQL function for the specified column.
 
@@ -89,6 +339,8 @@ def count(col: AggColT | None = None) -> Func:
         col (str | Column | ColumnExpr | Func, optional): The column,
             column expression, or DataChain expression to count.
             If omitted, counts all rows.
+        where (ColumnExpr | Func, optional): Optional boolean predicate;
+            only matching rows are counted.
 
     Returns:
         Func: A `Func` object representing the COUNT aggregate function.
@@ -97,6 +349,7 @@ def count(col: AggColT | None = None) -> Func:
         ```py
         dc.group_by(
             total_signals=func.count(),
+            passed=func.count(where=dc.C("score") >= 0.8),
             signals_with_id=func.count("signal.id"),
             rows_with_both_scores=func.count(
                 dc.C("signal.left") + dc.C("signal.right")
@@ -112,12 +365,13 @@ def count(col: AggColT | None = None) -> Func:
         "count",
         inner=sa_func.count,
         cols=[col] if col is not None else None,
+        where=where,
         result_type=int,
         supports_window=True,
     )
 
 
-def sum(col: AggColT) -> Func:
+def sum(col: AggColT, *, where: WhereT | None = None) -> Func:
     """
     Returns the sum aggregate function for the specified column.
 
@@ -127,6 +381,8 @@ def sum(col: AggColT) -> Func:
     Args:
         col (str | Column | ColumnExpr | Func): The numeric column, column
             expression, or DataChain expression for which to calculate the sum.
+        where (ColumnExpr | Func, optional): Optional boolean predicate;
+            only matching rows are included (returns `None` when none match).
 
     Returns:
         Func: A `Func` object that represents the SUM aggregate function.
@@ -154,10 +410,10 @@ def sum(col: AggColT) -> Func:
         - The result column type is inferred from the input expression.
         - Rows where the value is `None` are skipped.
     """
-    return Func("sum", inner=sa_func.sum, cols=[col], supports_window=True, is_agg=True)
+    return _ConditionalAggFunc("sum", inner=sa_func.sum, cols=[col], where=where)
 
 
-def avg(col: AggColT) -> Func:
+def avg(col: AggColT, *, where: WhereT | None = None) -> Func:
     """
     Returns the AVG aggregate SQL function for the specified column.
 
@@ -167,6 +423,8 @@ def avg(col: AggColT) -> Func:
     Args:
         col (str | Column | ColumnExpr | Func): The numeric column, column
             expression, or DataChain expression for which to calculate the average.
+        where (ColumnExpr | Func, optional): Optional boolean predicate;
+            only matching rows are included (returns `None` when none match).
 
     Returns:
         Func: A Func object that represents the AVG aggregate function.
@@ -188,17 +446,17 @@ def avg(col: AggColT) -> Func:
         - The result column will always be of type float.
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func(
+    return _ConditionalAggFunc(
         "avg",
         inner=aggregate.avg,
         cols=[col],
+        where=where,
         result_type=float,
         supports_window=True,
-        is_agg=True,
     )
 
 
-def min(col: AggColT) -> Func:
+def min(col: AggColT, *, where: WhereT | None = None) -> Func:
     """
     Returns the MIN aggregate SQL function for the specified column.
 
@@ -208,6 +466,8 @@ def min(col: AggColT) -> Func:
     Args:
         col (str | Column | ColumnExpr | Func): The column, column expression,
             or DataChain expression for which to find the minimum value.
+        where (ColumnExpr | Func, optional): Optional boolean predicate;
+            only matching rows are included (returns `None` when none match).
 
     Returns:
         Func: A Func object that represents the MIN aggregate function.
@@ -227,10 +487,10 @@ def min(col: AggColT) -> Func:
         - The result column will have the same type as the input expression.
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func("min", inner=sa_func.min, cols=[col], supports_window=True, is_agg=True)
+    return _ConditionalAggFunc("min", inner=sa_func.min, cols=[col], where=where)
 
 
-def max(col: AggColT) -> Func:
+def max(col: AggColT, *, where: WhereT | None = None) -> Func:
     """
     Returns the MAX aggregate SQL function for the given column or expression.
 
@@ -240,6 +500,8 @@ def max(col: AggColT) -> Func:
     Args:
         col (str | Column | ColumnExpr | Func): The column, column expression,
             or DataChain expression for which to find the maximum value.
+        where (ColumnExpr | Func, optional): Optional boolean predicate;
+            only matching rows are included (returns `None` when none match).
 
     Returns:
         Func: A Func object that represents the MAX aggregate function.
@@ -259,10 +521,31 @@ def max(col: AggColT) -> Func:
         - The result column will have the same type as the input expression.
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func("max", inner=sa_func.max, cols=[col], supports_window=True, is_agg=True)
+    return _ConditionalAggFunc("max", inner=sa_func.max, cols=[col], where=where)
 
 
-def any_value(col: AggColT) -> Func:
+class _AnyValueFunc(_ConditionalAggFunc):
+    """``any_value`` aggregate supporting an optional ``where`` predicate."""
+
+    _allow_non_scalar_with_where = True
+
+    def _build_func_col(
+        self,
+        cols: list[Any],
+        args: list[Any],
+        kwargs: dict[str, Any],
+        col_type: "DataType",
+        sql_type: Any,
+    ) -> Any:
+        if "where" not in kwargs:
+            return self.inner(*cols)
+        val = cols[0]
+        while isinstance(val, Label):
+            val = val.element
+        return aggregate.any_value_if(val, kwargs["where"])
+
+
+def any_value(col: AggColT, *, where: WhereT | None = None) -> Func:
     """
     Returns the ANY_VALUE aggregate SQL function for the given column or
     expression.
@@ -274,6 +557,9 @@ def any_value(col: AggColT) -> Func:
     Args:
         col (str | Column | ColumnExpr | Func): The column, column expression,
             or DataChain expression from which to return an arbitrary value.
+        where (ColumnExpr | Func, optional): Optional boolean predicate;
+            only matching rows are considered (returns `None`, or `[]`/`{}` for
+            arrays/dicts, when none match).
 
     Returns:
         Func: A Func object that represents the ANY_VALUE aggregate function.
@@ -295,7 +581,13 @@ def any_value(col: AggColT) -> Func:
           meaning it may return different values for different executions.
         - Rows where the value is NULL are skipped (standard SQL aggregate behavior).
     """
-    return Func("any_value", inner=aggregate.any_value, cols=[col], is_agg=True)
+    return _AnyValueFunc(
+        "any_value",
+        inner=aggregate.any_value,
+        cols=[col],
+        where=where,
+        supports_window=False,
+    )
 
 
 def collect(col: AggColT) -> Func:
@@ -403,34 +695,10 @@ def xor_agg(col: str | Column | ColT) -> Func:
     )
 
 
-class _AggFunc(Func):
-    """Aggregate ``Func`` with first-column typing and explicit nullability."""
-
-    _nullable = True
-    is_agg = True
-
-    def _result_type_from_db_cols(
-        self, signals_schema: "SignalSchema"
-    ) -> "DataType | None":
-        return (
-            infer_col_type(signals_schema, self._db_cols[0]) if self._db_cols else None
-        )
-
-
 def _has_order_modifier(expr: Any) -> bool:
-    if isinstance(expr, (SelectBase, ScalarSelect, Subquery)):
-        return False
-    if isinstance(expr, UnaryExpression) and expr.modifier in _ORDER_MODIFIERS:
-        return True
-    if isinstance(expr, Func):
-        return any(
-            _has_order_modifier(item)
-            for item in (*expr.cols, *expr.args, *expr.kwargs.values())
-        )
-    if isinstance(expr, (tuple, list)):
-        return any(_has_order_modifier(item) for item in expr)
-    return isinstance(expr, ColumnElement) and any(
-        _has_order_modifier(child) for child in expr.get_children()
+    return _any_in_expr(
+        expr,
+        lambda n: isinstance(n, UnaryExpression) and n.modifier in _ORDER_MODIFIERS,
     )
 
 
@@ -452,14 +720,19 @@ def _is_non_scalar_type(typ: Any) -> bool:
     return False
 
 
-class _ArgExtremumFunc(_AggFunc):
-    """``arg_max``/``arg_min`` validating scalar ordering and tie-break columns."""
+class _ArgExtremumFunc(_ConditionalAggFunc):
+    """``arg_max``/``arg_min`` validating scalar ordering, tie-break, and ``where``."""
+
+    _nullable = True
+    _allow_non_scalar_with_where = True
 
     def __init__(
         self,
         name: str,
         inner: Callable,
         cols: list[AggColT],
+        *,
+        where: WhereT | None = None,
     ) -> None:
         for role, col in zip(("order", "tie_break"), cols[1:], strict=False):
             if _has_order_modifier(col):
@@ -467,7 +740,20 @@ class _ArgExtremumFunc(_AggFunc):
                     f"{name}() '{role}' cannot use ordering modifiers "
                     "(.asc()/.desc()/nulls_first()/nulls_last())"
                 )
-        super().__init__(name, inner=inner, cols=cols)
+        super().__init__(
+            name,
+            inner=inner,
+            cols=cols,
+            where=where,
+            supports_window=False,
+        )
+
+    def _result_type_from_db_cols(
+        self, signals_schema: "SignalSchema"
+    ) -> "DataType | None":
+        return (
+            infer_col_type(signals_schema, self._db_cols[0]) if self._db_cols else None
+        )
 
     def _validate_sql_func_columns(
         self,
@@ -485,28 +771,44 @@ class _ArgExtremumFunc(_AggFunc):
                     f"expression, got {type_name}"
                 )
 
+    def _build_func_col(
+        self,
+        cols: list[Any],
+        args: list[Any],
+        kwargs: dict[str, Any],
+        col_type: "DataType",
+        sql_type: Any,
+    ) -> Any:
+        if "where" not in kwargs:
+            return self.inner(*cols)
+        val, order, *rest = cols
+        return self.inner(val, self._apply_where(order, kwargs["where"]), *rest)
+
 
 def arg_max(
     val: AggColT,
     order: AggColT,
     *,
     tie_break: AggColT | None = None,
+    where: WhereT | None = None,
 ) -> Func:
     """Return ``val`` for the row with the maximum non-``None`` ``order`` in the group.
 
-    Ignores ``None`` ``order`` values; returns ``None`` (or ``[]``/``{}`` for
-    arrays/dicts) if none exist. Breaks ties by maximizing ``tie_break``.
+    Ignores ``None`` ``order`` values (and rows where ``where`` is false or
+    ``None``); returns ``None`` (or ``[]``/``{}`` for arrays/dicts) if none
+    exist. Breaks ties by maximizing ``tie_break``.
 
     Example:
         ```py
         dc.group_by(
             best_answer=func.arg_max("answer", "score", tie_break="id"),
+            best_valid=func.arg_max("answer", "score", where=dc.C("is_valid")),
             partition_by="task_id",
         )
         ```
     """
     cols = [val, order] if tie_break is None else [val, order, tie_break]
-    return _ArgExtremumFunc("arg_max", inner=aggregate.arg_max, cols=cols)
+    return _ArgExtremumFunc("arg_max", inner=aggregate.arg_max, cols=cols, where=where)
 
 
 def arg_min(
@@ -514,55 +816,70 @@ def arg_min(
     order: AggColT,
     *,
     tie_break: AggColT | None = None,
+    where: WhereT | None = None,
 ) -> Func:
     """Return ``val`` for the row with the minimum non-``None`` ``order`` in the group.
 
-    Ignores ``None`` ``order`` values; returns ``None`` (or ``[]``/``{}`` for
-    arrays/dicts) if none exist. Breaks ties by minimizing ``tie_break``.
+    Ignores ``None`` ``order`` values (and rows where ``where`` is false or
+    ``None``); returns ``None`` (or ``[]``/``{}`` for arrays/dicts) if none
+    exist. Breaks ties by minimizing ``tie_break``.
 
     Example:
         ```py
         dc.group_by(
             fastest_run=func.arg_min("run_id", "latency_ms", tie_break="run_id"),
+            fastest_ok=func.arg_min("run_id", "latency_ms", where=dc.C("passed")),
             partition_by="task_id",
         )
         ```
     """
     cols = [val, order] if tie_break is None else [val, order, tie_break]
-    return _ArgExtremumFunc("arg_min", inner=aggregate.arg_min, cols=cols)
+    return _ArgExtremumFunc("arg_min", inner=aggregate.arg_min, cols=cols, where=where)
 
 
-def count_distinct(col: AggColT) -> Func:
+def count_distinct(col: AggColT, *, where: WhereT | None = None) -> Func:
     """Return the count of distinct non-``None`` values in ``col``.
 
-    Always returns a non-nullable ``int`` (``0`` when empty).
+    When ``where`` is provided, only rows where it evaluates to true are
+    included. Always returns a non-nullable ``int`` (``0`` when empty).
     """
-    return _AggFunc(
+    return _ConditionalAggFunc(
         "count_distinct",
         inner=lambda c: sa_func.count(sa_distinct(c)),
         cols=[col],
+        where=where,
         result_type=int,
+        supports_window=False,
         nullable=False,
     )
 
 
-def stddev(col: AggColT, *, pop: bool = False) -> Func:
+def stddev(
+    col: AggColT,
+    *,
+    pop: bool = False,
+    where: WhereT | None = None,
+) -> Func:
     """Return sample (``pop=False``) or population (``pop=True``) standard deviation.
 
-    Ignores ``None`` values; returns ``None`` when fewer than 2 (sample) or 1
-    (population) non-``None`` values exist, or if any non-``None`` value in the
-    group is non-finite.
+    Ignores ``None`` values (and rows where ``where`` is false or ``None``);
+    returns ``None`` when fewer than 2 (sample) or 1 (population) non-``None``
+    values exist, or if any included non-``None`` value in the group is
+    non-finite.
 
     Note:
         In local execution, IEEE ``NaN`` inputs are ignored (while ``±inf`` yields
         ``None``); in Studio/distributed execution, ``NaN`` propagates and yields
         ``None`` for the group.
     """
-    return _AggFunc(
+    return _ConditionalAggFunc(
         "stddev",
         inner=aggregate.stddev_pop if pop else aggregate.stddev_samp,
         cols=[col],
+        where=where,
         result_type=float,
+        supports_window=False,
+        nullable=True,
     )
 
 
@@ -761,19 +1078,24 @@ def _expr_contains_null(expr: ColumnElement[Any]) -> bool:
     )
 
 
+def _is_sql_aggregate(obj: Any) -> bool:
+    if isinstance(obj, (FunctionFilter, WithinGroup)):
+        return True
+    if not isinstance(obj, FunctionElement):
+        return False
+    name = (getattr(obj, "name", None) or "").lower()
+    if name in ("min", "max"):
+        # Multi-argument min(a, b) / max(a, b) is scalar in SQLite.
+        return len(obj.clauses) <= 1
+    return name in _SQL_AGG_NAMES
+
+
 def _contains_unwindowed_aggregate(obj: Any) -> bool:
-    if isinstance(obj, Func):
-        if obj.window is not None:
-            return False
-        return obj.is_agg or any(
-            _contains_unwindowed_aggregate(item)
-            for item in (*obj.cols, *obj.args, *obj.kwargs.values())
-        )
-    if isinstance(obj, (tuple, list)):
-        return any(_contains_unwindowed_aggregate(item) for item in obj)
-    if isinstance(obj, dict):
-        return any(_contains_unwindowed_aggregate(item) for item in obj.values())
-    return False
+    return _any_in_expr(
+        obj,
+        lambda n: _is_sql_aggregate(n) or (isinstance(n, Func) and n.is_agg),
+        skip_windowed=True,
+    )
 
 
 class _LagLeadFunc(Func):
