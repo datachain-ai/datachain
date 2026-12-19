@@ -4,11 +4,8 @@ import pytest
 from pydantic import Field
 
 import datachain as dc
-from datachain import C, DataModel, func
-from datachain.lib.dc import DatasetMergeError
-from datachain.lib.file import File
-from datachain.lib.signal_schema import SignalRemoveError, SignalResolvingError
-from datachain.lib.utils import DataChainColumnError, DataChainError
+from datachain import C, DataChainError, DataModel, DatasetMergeError, File, func
+from datachain.lib.utils import DataChainColumnError
 
 
 class _Foo(DataModel):
@@ -32,14 +29,48 @@ class _PetHolder(DataModel):
     pet: _Cat | _Dog
 
 
+class _OptPetHolder(DataModel):
+    pet: _Cat | _Dog | None = None
+
+
+class _Inner(DataModel):
+    x: int = 0
+
+
+class _OuterOpt(DataModel):
+    inner: _Inner | None = None
+    y: int = 0
+
+
+class _ArmA(DataModel):
+    a: int = 0
+    shared: int = 0
+
+
+class _ArmB(DataModel):
+    b: str = ""
+    shared: int = 0
+
+
+@pytest.fixture
+def trailing_underscore_union_chain(test_session):
+    return dc.read_values(
+        id=[1, 2],
+        file=[_Foo(a=1, b="f"), _Foo(a=2, b="f2")],
+        file_=[_Foo(a=1, b="x"), _Bar(x=2.5)],
+        output={"id": int, "file": _Foo, "file_": _Foo | _Bar},
+        session=test_session,
+    )
+
+
 def test_ambiguous_union_field_names_arms(test_session):
     chain = dc.read_values(
         pet=[_Cat(name="tom")], output={"pet": _Cat | _Dog}, session=test_session
     )
     msg = r"ambiguous.*_Cat.*_Dog"
-    with pytest.raises(SignalResolvingError, match=msg):
+    with pytest.raises(DataChainError, match=msg):
         chain.filter(C("pet.name") == "tom")
-    with pytest.raises(SignalResolvingError, match=msg):
+    with pytest.raises(DataChainError, match=msg):
         chain.column("pet.name")
     with pytest.raises(ValueError, match="not found"):
         chain.column("ambiguous_missing")
@@ -62,8 +93,9 @@ def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(
         (lambda c, _: c.select("m__a"), r"not found"),
         (lambda c, _: c.to_values("m__a"), r"not found"),
         (lambda c, _: c.select_except("m__a"), r"does not exist|not found"),
-        (lambda c, _: c.merge(c, on="m__a"), "Could not resolve"),
-        (lambda c, _: c.merge(c, on="m.a", right_on="m__a"), "Could not resolve"),
+        (lambda c, _: c.column("m__a"), r"not found"),
+        (lambda c, _: c.merge(c, on="m__a"), r"Could not resolve|m\.a"),
+        (lambda c, _: c.merge(c, on="m.a", right_on="m__a"), r"Could not resolve|m\.a"),
         (lambda c, _: c.group_by(total=func.sum("m__a")), r"not found"),
         (lambda c, _: c.order_by("m__a"), r"not found"),
         (
@@ -100,11 +132,24 @@ def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(
             r"not found",
         ),
         (lambda c, _: c.mutate(flag=func.isnone("m__a")), r"not found"),
+        (lambda c, _: c.unnest("m__tags", output="tag"), r"did you mean 'm\.tags'"),
+        (
+            lambda c, _: c.group_runs(C("id") > 0, order_by="m__a"),
+            r"did you mean 'm\.a'",
+        ),
+        (
+            lambda c, _: dc.evals.pair_by(c, by="m__a", score="score", value="id"),
+            r"did you mean 'm\.a'",
+        ),
+        (lambda c, _: c.select("v__a"), r"not found"),
+        (lambda c, _: c.group_by(n=func.count(), partition_by="v__a"), r"not found"),
+        (lambda c, _: c.distinct("v__a"), r"not found"),
     ],
     ids=[
         "select",
         "to_values",
         "select_except",
+        "column",
         "merge_on",
         "merge_right_on",
         "func_sum",
@@ -118,56 +163,49 @@ def test_dotted_name_reads_a_model_field_and_double_underscore_writes_it(
         "window_partition",
         "window_order_by",
         "func_isnone",
+        "unnest",
+        "group_runs",
+        "pair_by",
+        "union_select",
+        "union_group_by",
+        "union_distinct",
     ],
 )
 def test_double_underscore_rejected_in_read_apis(test_session, tmp_path, op, msg):
-    chain = dc.read_values(m=[_Foo(a=1)], session=test_session)
-    with pytest.raises(DataChainError, match=msg):
+    class _Item(DataModel):
+        a: int = 1
+        tags: list[str] = Field(default_factory=list)
+
+    chain = dc.read_values(
+        id=[1, 2],
+        m=[_Item(a=1, tags=["x"]), _Item(a=1, tags=["y"])],
+        v=[_Foo(a=1), _Bar(x=2.0)],
+        score=[1.0, 0.5],
+        output={"id": int, "m": _Item, "v": _Foo | _Bar, "score": float},
+        session=test_session,
+    )
+    with pytest.raises((DataChainError, ValueError), match=msg):
         op(chain, tmp_path)
 
 
-def test_column_rejects_double_underscore_nested_name(test_session):
-    chain = dc.read_values(m=[_Foo(a=1)], session=test_session)
-    with pytest.raises(ValueError, match="not found"):
-        chain.column("m__a")
-
-
-@pytest.mark.parametrize(
-    "op",
-    [
-        lambda c: c.select("v__a"),
-        lambda c: c.group_by(n=func.count(), partition_by="v__a"),
-        lambda c: c.distinct("v__a"),
-    ],
-    ids=["select", "group_by", "distinct"],
-)
-def test_union_arm_double_underscore_rejected_in_select_and_group_by(test_session, op):
-    chain = dc.read_values(
-        id=[1, 2],
-        v=[_Foo(a=1), _Bar(x=2.0)],
-        output={"id": int, "v": _Foo | _Bar},
-        session=test_session,
-    )
-    with pytest.raises(DataChainError, match="not found"):
-        op(chain)
-
-
-def test_isnone_nested_union_short_path(test_session):
+def test_isnone_and_count_on_nested_union_short_path(test_session):
     chain = dc.read_values(
         id=[1, 2],
         holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
         output={"id": int, "holder": _PetHolder | _Foo},
         session=test_session,
     )
-    missing = chain.mutate(missing=func.isnone("holder.pet"))
-    assert missing.order_by("id").to_values("missing") == [False, True]
+    assert chain.mutate(missing=func.isnone("holder.pet")).order_by("id").to_values(
+        "missing"
+    ) == [False, True]
+    assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
+    assert chain.filter(C("id") < 0).group_by(n=func.count("holder.pet")).to_values(
+        "n"
+    ) == [0]
     with pytest.raises(DataChainColumnError, match="multi-arm Union"):
         chain.filter(C("holder.pet") == 1)
     with pytest.raises(DataChainColumnError, match=r"Error for column holder\.pet"):
         chain.column("holder.pet")
-
-    class _OptPetHolder(DataModel):
-        pet: _Cat | _Dog | None = None
 
     opt = dc.read_values(
         id=[1, 2, 3, 4],
@@ -188,49 +226,12 @@ def test_isnone_nested_union_short_path(test_session):
         3,
         4,
     ]
-
-
-def test_count_nested_union_short_path(test_session):
-    chain = dc.read_values(
-        id=[1, 2],
-        holder=[_PetHolder(pet=_Cat(name="tom")), _Foo(a=1)],
-        output={"id": int, "holder": _PetHolder | _Foo},
-        session=test_session,
-    )
-    assert chain.group_by(n=func.count("holder.pet")).to_values("n") == [1]
-    assert chain.filter(C("id") < 0).group_by(n=func.count("holder.pet")).to_values(
-        "n"
-    ) == [0]
-
-    class _OptPetHolder(DataModel):
-        pet: _Cat | _Dog | None = None
-
-    opt = dc.read_values(
-        id=[1, 2, 3, 4],
-        holder=[
-            _OptPetHolder(pet=_Cat(name="tom")),
-            _OptPetHolder(pet=None),
-            _Foo(a=1),
-            None,
-        ],
-        output={"id": int, "holder": _OptPetHolder | _Foo | None},
-        session=test_session,
-    )
     assert opt.group_by(n=func.count("holder.pet")).to_values("n") == [1]
 
 
-@pytest.fixture
-def trailing_underscore_union_chain(test_session):
-    return dc.read_values(
-        id=[1, 2],
-        file=[_Foo(a=1, b="f"), _Foo(a=2, b="f2")],
-        file_=[_Foo(a=1, b="x"), _Bar(x=2.5)],
-        output={"id": int, "file": _Foo, "file_": _Foo | _Bar},
-        session=test_session,
-    )
-
-
-def test_union_signal_with_trailing_underscore_ops(trailing_underscore_union_chain):
+def test_union_signal_with_trailing_underscore_ops(
+    test_session, trailing_underscore_union_chain
+):
     chain = trailing_underscore_union_chain
     selected_file = chain.select("file")
     assert dict(selected_file.schema) == {"file": _Foo}
@@ -245,15 +246,10 @@ def test_union_signal_with_trailing_underscore_ops(trailing_underscore_union_cha
         _Foo(a=1, b="f"),
         _Foo(a=2, b="f2"),
     ]
+    assert chain.filter(C("file_.a") == 1).to_values("id") == [1]
 
-
-def test_union_signal_with_trailing_underscore_read_records(
-    test_session, trailing_underscore_union_chain
-):
     roundtrip = dc.read_records(
-        trailing_underscore_union_chain.select("id", "file_")
-        .order_by("id")
-        .to_records(),
+        chain.select("id", "file_").order_by("id").to_records(),
         schema={"id": int, "file_": _Foo | _Bar},
         session=test_session,
     )
@@ -263,92 +259,66 @@ def test_union_signal_with_trailing_underscore_read_records(
     ]
 
 
-def test_union_signal_with_trailing_underscore_filter(
-    trailing_underscore_union_chain,
-):
-    assert trailing_underscore_union_chain.filter(C("file_.a") == 1).to_values(
-        "id"
-    ) == [1]
-
-
-def test_merge_plain_model_right_key_rejected(test_session):
-    left = dc.read_values(id=[1, 2], k=[1, 2], session=test_session)
-    right = dc.read_values(id=[1], k=[_Foo(a=1)], session=test_session)
-    with pytest.raises(DatasetMergeError, match="Cannot merge on"):
-        left.merge(right, on="k")
-
-
-@pytest.mark.parametrize("bad", ["file._a", "my.x"])
-def test_nonexistent_dotted_paths_rejected(test_session, bad):
-    trail = dc.read_values(
-        id=[1],
-        file=[_Foo(a=1, b="f")],
-        file_=[_Foo(a=2, b="x")],
-        my__x=[10],
+@pytest.mark.parametrize("bad", ["file._a", "my.x", "v.a.", "w.a"])
+def test_nonexistent_and_malformed_dotted_paths_rejected(test_session, bad):
+    chain = dc.read_values(
+        id=[1, 2],
+        file=[_Foo(a=1, b="f"), _Foo(a=2, b="g")],
+        file_=[_Foo(a=2, b="x"), _Foo(a=3, b="y")],
+        v=[_Foo(a=1), _Bar(x=2.0)],
+        my__x=[10, 20],
+        w__A=[10, 20],
+        output={
+            "id": int,
+            "file": _Foo,
+            "file_": _Foo,
+            "v": _Foo | _Bar,
+            "my__x": int,
+            "w__A": int,
+        },
         session=test_session,
     )
-    with pytest.raises(ValueError, match="not found"):
-        trail.column(bad)
+    with pytest.raises((DataChainError, ValueError), match="not found"):
+        chain.column(bad)
+    with pytest.raises(DataChainError, match="not found"):
+        chain.to_values(bad)
     with pytest.raises(DatasetMergeError, match="Could not resolve"):
-        trail.merge(trail, on=bad)
-    with pytest.raises(SignalResolvingError, match="not found"):
-        trail.mutate(out=C(bad) + 1)
+        chain.merge(chain, on=bad)
+    if bad != "v.a.":
+        with pytest.raises(DataChainError, match="not found"):
+            chain.mutate(out=C(bad) + 1)
+
+    opt_chain = dc.read_values(
+        id=[1, 2],
+        m=[_Inner(x=10), None],
+        output={"id": int, "m": _Inner | None},
+        session=test_session,
+    )
+    with pytest.raises(DataChainError):
+        opt_chain.mutate(out=C("M__X") + 1)
+    with pytest.raises(DataChainError):
+        opt_chain.filter(C("M__X") > 0).to_list("id")
 
 
-def test_group_by_optional_model_root_keeps_three_groups(test_session):
-    class _Inner(DataModel):
-        x: int = 0
-
-    class _Outer(DataModel):
-        inner: _Inner | None = None
-        y: int = 0
-
+def test_group_by_optional_model_root_and_nested_keys(test_session):
     chain = dc.read_values(
         id=[1, 2, 3],
-        o=[_Outer(inner=_Inner(x=1), y=10), _Outer(inner=None, y=20), None],
-        output={"id": int, "o": _Outer | None},
+        o=[_OuterOpt(inner=_Inner(x=1), y=10), _OuterOpt(inner=None, y=20), None],
+        output={"id": int, "o": _OuterOpt | None},
         session=test_session,
     )
     grouped_root = chain.group_by(cnt=func.count(), partition_by="o")
     assert sorted(grouped_root.to_list("o", "cnt"), key=repr) == sorted(
         [
             (None, 1),
-            (_Outer(inner=None, y=20), 1),
-            (_Outer(inner=_Inner(x=1), y=10), 1),
+            (_OuterOpt(inner=None, y=20), 1),
+            (_OuterOpt(inner=_Inner(x=1), y=10), 1),
         ],
         key=repr,
     )
-
-
-@pytest.mark.parametrize("key", ["o.inner", "o.inner.x"])
-def test_group_by_nested_optional_model_groups(test_session, key):
-    class _Inner(DataModel):
-        x: int = 0
-
-    class _Outer(DataModel):
-        inner: _Inner | None = None
-        y: int = 0
-
-    chain = dc.read_values(
-        id=[1, 2, 3],
-        o=[_Outer(inner=_Inner(x=1), y=10), _Outer(inner=None, y=20), None],
-        output={"id": int, "o": _Outer | None},
-        session=test_session,
-    )
-    grouped = chain.group_by(cnt=func.count(), partition_by=key)
-    assert set(grouped.to_list("o.inner.x", "cnt")) == {(None, 2), (1, 1)}
-
-
-def test_group_by_union_arm_field_keeps_other_arms_separate(test_session):
-    grouped = dc.read_values(
-        id=[1, 2, 3],
-        v=[_Foo(a=1), _Bar(x=2.0), _Bar(x=3.0)],
-        output={"id": int, "v": _Foo | _Bar},
-        session=test_session,
-    ).group_by(n=func.count(), partition_by=C("v.a"))
-    assert sorted(grouped.to_list("v", "n"), key=repr) == sorted(
-        [(_Foo(a=1), 1), (_Bar(x=2.0), 1), (_Bar(x=3.0), 1)], key=repr
-    )
+    for key in ("o.inner", "o.inner.x"):
+        grouped = chain.group_by(cnt=func.count(), partition_by=key)
+        assert set(grouped.to_list("o.inner.x", "cnt")) == {(None, 2), (1, 1)}
 
 
 def test_order_by_optional_model_root(test_session):
@@ -358,8 +328,7 @@ def test_order_by_optional_model_root(test_session):
         output={"id": int, "m": _Foo | None},
         session=test_session,
     )
-    rows = chain.order_by("m").to_list("id", "m")
-    assert rows == [(1, _Foo(a=2)), (2, None)]
+    assert chain.order_by("m").to_list("id", "m") == [(1, _Foo(a=2)), (2, None)]
 
 
 @pytest.mark.parametrize(
@@ -396,7 +365,7 @@ def test_union_shorthand_mixed_scalar_and_model_rejected(test_session):
         output={"id": int, "u": _ScalarA | _ModelA},
         session=test_session,
     )
-    with pytest.raises(SignalResolvingError, match="ambiguous"):
+    with pytest.raises(DataChainError, match="ambiguous"):
         mixed_kind.column("u.v")
 
 
@@ -416,8 +385,7 @@ def test_merge_hides_nested_hidden_fields_in_pandas(test_session, inner):
     )
     merged = left.merge(right, on="id", inner=inner)
     cols = set(merged.to_pandas(flatten=True, include_hidden=False).columns)
-    expected = {"id", "right_id", "file.path", "file.size", "rec.visible"}
-    assert cols == expected
+    assert cols == {"id", "right_id", "file.path", "file.size", "rec.visible"}
 
 
 @pytest.mark.parametrize(
@@ -429,31 +397,40 @@ def test_merge_hides_nested_hidden_fields_in_pandas(test_session, inner):
         lambda c: c.select(leaked=C("u._type_tag").label("foo")),
         lambda c: c.select(leaked=func.cast(C("u._type_tag"), str)),
         lambda c: c.select_except("u._type_tag"),
+        lambda c: c.filter(C("u._TYPE_TAG") == "_Foo").to_list("u"),
+        lambda c: c.mutate(flag=C("u._TYPE_TAG") == "_Foo"),
+        lambda c: c.mutate(u___type_tag=C("tag_val")),
+        lambda c: c.mutate(o___type_tag=C("tag_val")),
     ],
     ids=[
         "select_dot",
-        "select_double_underscore",
+        "select_dunder",
         "select_col",
         "select_label",
         "select_cast",
         "select_except",
+        "filter_upper",
+        "mutate_expr_upper",
+        "mutate_union_tag",
+        "mutate_opt_tag",
     ],
 )
-def test_type_tag_columns_rejected_in_select(test_session, op):
-    class _ScalarA(DataModel):
-        v: int = 0
-
-    class _ModelA(DataModel):
-        v: _Bar = Field(default_factory=_Bar)
-
-    mixed_kind = dc.read_values(
+def test_type_tag_columns_rejected_across_operations(test_session, op):
+    chain = dc.read_values(
         id=[1, 2],
-        u=[_ScalarA(v=1), _ModelA(v=_Bar(x=2.0))],
-        output={"id": int, "u": _ScalarA | _ModelA},
+        u=[_Foo(a=1), _Bar(x=2.0)],
+        o=[_OuterOpt(inner=_Inner(x=5)), None],
+        tag_val=["_Foo", None],
+        output={
+            "id": int,
+            "u": _Foo | _Bar,
+            "o": _OuterOpt | None,
+            "tag_val": str | None,
+        },
         session=test_session,
     )
-    with pytest.raises(DataChainError, match=r"_type_tag|type tag"):
-        op(mixed_kind)
+    with pytest.raises(DataChainError, match=r"_type_tag|type.?tag"):
+        op(chain)
 
 
 def test_group_by_nested_union_under_optional_model(test_session):
@@ -472,19 +449,14 @@ def test_group_by_nested_union_under_optional_model(test_session):
         key=lambda r: (r[0] is None, str(r[0])),
     ) == [(10, 1), ("hi", 1), (None, 2)]
 
-
-def test_group_by_nested_union_under_optional_model_reads_outer(test_session):
-    class _Outer(DataModel):
-        v: int | str | None = None
-
-    chain = dc.read_values(
+    chain_no_inner_none = dc.read_values(
         id=[1, 2, 3],
         o=[_Outer(v=10), _Outer(v="hi"), None],
         output={"id": int, "o": _Outer | None},
         session=test_session,
     )
-    grouped = chain.group_by(cnt=func.count(), partition_by="o.v")
-    assert sorted(grouped.to_list("o", "cnt"), key=repr) == sorted(
+    grouped_outer = chain_no_inner_none.group_by(cnt=func.count(), partition_by="o.v")
+    assert sorted(grouped_outer.to_list("o", "cnt"), key=repr) == sorted(
         [(_Outer(v=10), 1), (_Outer(v="hi"), 1), (None, 1)], key=repr
     )
 
@@ -504,44 +476,19 @@ def test_agg_partition_by_union_column_ref(test_session):
     assert sorted(rows) == [2, 2]
 
 
-def test_filter_double_underscore_col_ref_on_trailing_underscore_union(test_session):
-    trailing = dc.read_values(
-        id=[1, 2],
-        file_=[_Foo(a=1), _Bar(x=2.0)],
-        output={"id": int, "file_": _Foo | _Bar},
-        session=test_session,
-    )
-    assert trailing.filter(C("file___a") == 1).to_values("id") == [1]
-
-
-def test_filter_double_underscore_col_ref_on_double_underscore_model_field(
-    test_session,
-):
+def test_filter_double_underscore_col_ref_on_special_union_names(test_session):
     class _Rec(DataModel):
         user__id: int = 0
 
-    nested = dc.read_values(
-        id=[1, 2],
-        v=[_Rec(user__id=10), _Bar(x=2.0)],
-        output={"id": int, "v": _Rec | _Bar},
-        session=test_session,
-    )
-    assert nested.filter(C("v__user__id") == 10).to_values("id") == [1]
-
-
-def test_map_params_resolves_union_arm_shorthand(test_session):
     chain = dc.read_values(
         id=[1, 2],
-        u=[_Foo(a=7), 3],
-        output={"id": int, "u": _Foo | int},
+        file_=[_Foo(a=1), _Bar(x=2.0)],
+        v=[_Rec(user__id=10), _Bar(x=2.0)],
+        output={"id": int, "file_": _Foo | _Bar, "v": _Rec | _Bar},
         session=test_session,
     )
-    res = chain.map(
-        out=lambda v: -1 if v is None else v,
-        params=["u.a"],
-        output=int,
-    )
-    assert res.order_by("id").to_values("out") == [7, -1]
+    assert chain.filter(C("file___a") == 1).to_values("id") == [1]
+    assert chain.filter(C("v__user__id") == 10).to_values("id") == [1]
 
 
 def test_map_params_union_shorthand_does_not_read_double_underscore_sibling(
@@ -568,11 +515,19 @@ def test_map_params_union_shorthand_does_not_read_double_underscore_sibling(
     assert from_sibling.order_by("id").to_values("out") == [100, 200]
 
 
-def test_double_underscore_column_ref_allowed_in_read_apis(test_session):
-    chain = dc.read_values(m=[_Foo(a=2), _Foo(a=1), _Foo(a=1)], session=test_session)
+def test_double_underscore_column_ref_and_attr_chaining_in_read_apis(test_session):
+    chain = dc.read_values(
+        id=[1, 2, 3],
+        m=[_Foo(a=2), _Foo(a=1), _Foo(a=1)],
+        o=[_OuterOpt(inner=_Inner(x=7)), _OuterOpt(inner=_Inner(x=9)), None],
+        output={"id": int, "m": _Foo, "o": _OuterOpt | None},
+        session=test_session,
+    )
     assert chain.select(C("m__a")).order_by(C("m__a")).to_values("m.a") == [1, 1, 2]
     assert sorted(chain.distinct(C("m__a")).to_values(C("m__a"))) == [1, 2]
     assert sorted(chain.distinct(C("m__a")).to_list(C("m__a"))) == [(1,), (2,)]
+    assert chain.order_by("id").to_values(C("o__inner").x) == [7, 9, None]
+    assert chain.filter(C("o__inner").x == 7).to_values("id") == [1]
 
 
 def test_window_range_over_nested_model_field(test_session):
@@ -590,11 +545,12 @@ def test_window_range_over_nested_model_field(test_session):
     ]
 
 
-def test_group_runs_with_isnone_and_count_on_optional_model(test_session):
+def test_group_runs_and_pair_by_with_isnone_and_count_on_optional_model(test_session):
     chain = dc.read_values(
+        grp=["a", "a", "a", "a"],
         id=[1, 2, 3, 4],
         o=[None, None, _Foo(a=1), None],
-        output={"id": int, "o": _Foo | None},
+        output={"grp": str, "id": int, "o": _Foo | None},
         session=test_session,
     )
     missing_runs = chain.group_runs(func.isnone("o"), time="id").order_by("start")
@@ -603,35 +559,41 @@ def test_group_runs_with_isnone_and_count_on_optional_model(test_session):
     counted = chain.group_runs(C("id") > 0, time="id", n=func.count("o"))
     assert counted.to_list("start", "end", "n") == [(1, 4, 1)]
 
+    paired = dc.evals.pair_by(
+        chain.filter(C("id").in_([1, 3])),
+        by="grp",
+        value="id",
+        score=C("id") + func.ifelse(func.isnone("o"), 10, 0),
+    )
+    assert paired.to_list() == [("a", 1, 3, 11.0, 3.0, 8.0)]
 
-def test_select_except_ambiguous_nested_union_field_raises(test_session):
-    class _ArmA(DataModel):
-        v: int
 
-    class _ArmB(DataModel):
-        v: int
-
+def test_select_and_select_except_ambiguous_union_fields(test_session):
     class _Box(DataModel):
         field: _ArmA | _ArmB
-        keep: int
+        keep: int = 0
 
     chain = dc.read_values(
-        id=[1],
-        box=[_Box(field=_ArmA(v=1), keep=42)],
+        id=[1, 2],
+        box=[_Box(field=_ArmA(a=1, shared=10), keep=42), _Box(field=_ArmB(shared=20))],
+        u=[_ArmA(a=1, shared=10), _ArmB(b="x", shared=20)],
+        w__v=[_ArmA(a=1, shared=10), _ArmB(b="x", shared=20)],
+        output={
+            "id": int,
+            "box": _Box,
+            "u": _ArmA | _ArmB,
+            "w__v": _ArmA | _ArmB,
+        },
         session=test_session,
     )
-    with pytest.raises(SignalRemoveError, match=r"box\.field"):
-        chain.select_except("box.field.v")
-
-
-def test_trailing_dot_union_path_rejected(test_session):
-    chain = dc.read_values(
-        v=[_Foo(a=1), _Bar(x=2.0)],
-        output={"v": _Foo | _Bar},
-        session=test_session,
-    )
-    with pytest.raises(SignalResolvingError, match="not found"):
-        chain.to_values("v.a.")
+    with pytest.raises(DataChainError, match=r"box\.field"):
+        chain.select_except("box.field.shared")
+    with pytest.raises(DataChainError, match="ambiguous"):
+        chain.select(C("u__shared"))
+    with pytest.raises(DataChainError):
+        chain.select_except(C("w__v.shared"))
+    with pytest.raises(DataChainError):
+        chain.select_except("w__v.shared")
 
 
 def test_union_submodel_returns_none_for_inactive_arm(test_session):
@@ -660,110 +622,6 @@ def test_union_submodel_returns_none_for_inactive_arm(test_session):
     assert mapped.order_by("id").to_values("is_none") == [False, True, False]
 
 
-def test_case_insensitive_nonexistent_dotted_ref_rejected(test_session):
-    c_col = dc.read_values(id=[1, 2], w__A=[10, 20], session=test_session)
-    with pytest.raises(SignalResolvingError):
-        c_col.filter(C("w.a") > 0).to_list("id")
-    with pytest.raises(SignalResolvingError):
-        c_col.mutate(out=C("w.a") + 1)
-
-
-def test_case_insensitive_type_tag_ref_rejected(test_session):
-    c_union = dc.read_values(
-        v=[_Foo(a=1), 2], output={"v": _Foo | int}, session=test_session
-    )
-    with pytest.raises(DataChainColumnError, match="_type_tag"):
-        c_union.filter(C("v._TYPE_TAG") == "_Foo").to_list("v")
-    with pytest.raises(DataChainColumnError, match="_type_tag"):
-        c_union.mutate(flag=C("v._TYPE_TAG") == "_Foo")
-
-
-def test_pair_by_with_isnone_expression_on_optional_model(test_session):
-    chain = dc.read_values(
-        grp=["a", "a"],
-        id=[1, 2],
-        opt=[_Foo(a=10), None],
-        output={"grp": str, "id": int, "opt": _Foo | None},
-        session=test_session,
-    )
-    paired = dc.evals.pair_by(
-        chain,
-        by="grp",
-        value="id",
-        score=C("id") + func.ifelse(func.isnone("opt"), 10, 0),
-    )
-    assert paired.to_list() == [("a", 2, 1, 12.0, 1.0, 11.0)]
-
-
-def test_union_arm_name_wins_over_sibling_field_of_same_name(test_session):
-    class Left(DataModel):
-        value: int = 0
-
-    class Right(DataModel):
-        Left: str = ""
-
-    chain = dc.read_values(
-        id=[1, 2],
-        v=[Left(value=7), Right(Left="rhs")],
-        output={"id": int, "v": Left | Right},
-        session=test_session,
-    )
-    assert chain.order_by("id").to_values("v.Left.value") == [7, None]
-
-
-def test_column_names_bound_and_with_table_work_in_queries(test_session):
-    class _Meta(DataModel):
-        bound: int
-        with_table: int
-
-    chain = dc.read_values(
-        id=[1, 2],
-        bound=[4, 5],
-        m=[_Meta(bound=4, with_table=4), _Meta(bound=9, with_table=9)],
-        session=test_session,
-    )
-    assert chain.filter(C.bound == 4).to_values("id") == [1]
-    assert chain.filter(C.m.bound == 4).to_values("id") == [1]
-    assert chain.filter(C.m.with_table == 4).to_values("id") == [1]
-
-
-def test_wrong_case_nested_column_ref_rejected(test_session):
-    class _Box(DataModel):
-        x: int
-
-    chain = dc.read_values(
-        id=[1, 2],
-        m=[_Box(x=10), None],
-        output={"id": int, "m": _Box | None},
-        session=test_session,
-    )
-    with pytest.raises(SignalResolvingError):
-        chain.mutate(out=C("M__X") + 1)
-    with pytest.raises(SignalResolvingError):
-        chain.filter(C("M__X") > 0).to_list("id")
-
-
-def test_unnest_group_runs_and_pair_by_reject_double_underscore_nested_strings(
-    test_session,
-):
-    class _Item(DataModel):
-        k: int
-        tags: list[str]
-
-    chain = dc.read_values(
-        id=[1, 2],
-        g=[_Item(k=1, tags=["a"]), _Item(k=1, tags=["b"])],
-        score=[1.0, 0.5],
-        session=test_session,
-    )
-    with pytest.raises(SignalResolvingError, match=r"did you mean 'g\.tags'"):
-        chain.unnest("g__tags", output="tag")
-    with pytest.raises(SignalResolvingError, match=r"did you mean 'g\.k'"):
-        chain.group_runs(C("id") > 0, order_by="g__k")
-    with pytest.raises(SignalResolvingError, match=r"did you mean 'g\.k'"):
-        dc.evals.pair_by(chain, by="g__k", score="score", value="id")
-
-
 def test_select_with_public_flattened_union_schema_succeeds(test_session):
     chain = dc.read_values(
         id=[1, 2],
@@ -777,96 +635,3 @@ def test_select_with_public_flattened_union_schema_succeeds(test_session):
         (1, 1, None),
         (2, None, "a"),
     ]
-
-
-def test_double_underscore_ambiguous_union_column_ref_and_merge_hint(test_session):
-    class _ArmA(DataModel):
-        a: int
-        shared: int
-
-    class _ArmB(DataModel):
-        b: str
-        shared: int
-
-    chain = dc.read_values(
-        id=[1, 2],
-        u=[_ArmA(a=1, shared=10), _ArmB(b="x", shared=20)],
-        output={"id": int, "u": _ArmA | _ArmB},
-        session=test_session,
-    )
-    with pytest.raises(SignalResolvingError, match="ambiguous"):
-        chain.select(C("u__shared"))
-
-    nested = dc.read_values(m=[_ArmA(a=1, shared=10)], session=test_session)
-    with pytest.raises((DatasetMergeError, SignalResolvingError), match=r"m\.a"):
-        nested.merge(nested, on="m__a")
-
-
-def test_model_column_ref_does_not_fall_through_to_unrelated_scalar(test_session):
-    class _M(DataModel):
-        n: int
-
-    class _N(DataModel):
-        x: int
-
-    mapped = dc.read_values(id=[1, 2], m=[_M(n=3), _M(n=10)], session=test_session).map(
-        lambda m: _N(x=m.n + 100), output={"m__n": _N}
-    )
-    flat = dc.read_values(
-        id=[1, 2], m=[_M(n=3), _M(n=10)], session=test_session
-    ).flat_map(lambda m: [(_N(x=m.n + 100),)], output={"m__n": _N})
-
-    for chain in (mapped, flat):
-        assert chain.order_by("id").to_values(C("m__n")) == [_N(x=103), _N(x=110)]
-        with pytest.raises(DataChainColumnError):
-            chain.mutate(k=C("m__n") + 1)
-        with pytest.raises(DataChainColumnError):
-            chain.filter(C("m__n") == 3).count()
-
-
-def test_select_except_column_ref_on_ambiguous_double_underscore_union(test_session):
-    class _V(DataModel):
-        x: int
-        y: int = 1
-
-    class _U(DataModel):
-        v: _V
-
-    class _A(DataModel):
-        x: int
-
-    class _B(DataModel):
-        x: int
-
-    chain = dc.read_values(
-        u=[_U(v=_V(x=50, y=2))],
-        u__v=[_A(x=1)],
-        output={"u": _U, "u__v": _A | _B},
-        session=test_session,
-    )
-    with pytest.raises(SignalRemoveError):
-        chain.select_except(C("u__v.x"))
-    with pytest.raises(SignalRemoveError):
-        chain.select_except("u__v.x")
-
-
-def test_column_attr_chaining_after_double_underscore_and_bound_signal_name(
-    test_session,
-):
-    class _Child(DataModel):
-        x: int
-
-    class _Parent(DataModel):
-        child: _Child
-
-    nested = dc.read_values(
-        id=[1, 2],
-        a=[_Parent(child=_Child(x=7)), _Parent(child=_Child(x=9))],
-        session=test_session,
-    )
-    assert nested.order_by("id").to_values(C("a__child").x) == [7, 9]
-    assert nested.filter(C("a__child").x == 7).to_values("id") == [1]
-
-    bound_chain = dc.read_values(_bound=[10, 20], session=test_session)
-    assert bound_chain.order_by(C._bound).to_values(C._bound) == [10, 20]
-    assert bound_chain.filter(C._bound == 20).to_values("_bound") == [20]

@@ -760,3 +760,36 @@ def test_to_storage_filename_case_and_unicode_collisions(
     if path_a.isascii() and path_b.isascii():
         monkeypatch.setattr(ts_mod, "_is_case_insensitive_dir", lambda _: False)
         ts_mod._preflight_to_storage(chain, "file", tmp_path / "out_cs", "filename")
+
+
+def test_to_storage_etag_placement_dotfile_parity(test_session, tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    for name, body in [
+        (".env", "env"),
+        (".ini", "ini"),
+        ("README", "readme"),
+        ("config.env", "cfg"),
+    ]:
+        p = src / name
+        p.write_text(body)
+        os.utime(p, (1700000000, 1700000000))
+
+    by_name = {
+        f.name: f
+        for (f,) in dc.read_storage(str(src), session=test_session).to_list("file")
+    }
+
+    ok_out = tmp_path / "ok_out"
+    dc.read_values(
+        file=[by_name[".env"], by_name["config.env"]], session=test_session
+    ).to_storage(ok_out, placement="etag")
+    assert len(list(ok_out.iterdir())) == 2
+
+    for pair_name, other in [("two_dotfiles", ".ini"), ("dotfile_noext", "README")]:
+        bad_out = tmp_path / f"bad_{pair_name}"
+        with pytest.raises(ValueError, match="same destination path"):
+            dc.read_values(
+                file=[by_name[".env"], by_name[other]], session=test_session
+            ).to_storage(bad_out, placement="etag")
+        assert not bad_out.exists()

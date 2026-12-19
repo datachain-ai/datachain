@@ -426,3 +426,61 @@ def test_subtract_distinguishes_none_from_model_with_null_fields(
     kwargs = {} if implicit else {"on": "key"}
     expected = [NullableKey()] if right_optional else ([None] if left_optional else [])
     assert left.subtract(right, **kwargs).to_values("key") == expected
+
+
+def test_subtract_optional_model_scalar_and_nested_keys_and_explicit_sys_id(
+    test_session,
+):
+    class _Meta(DataModel):
+        id: int | None = None
+
+    left_m = dc.read_records(
+        [{"meta": _Meta(id=1), "v": "a"}, {"meta": None, "v": "b"}],
+        schema={"meta": _Meta | None, "v": str},
+        session=test_session,
+    )
+    right_top = dc.read_records(
+        [{"id": 1}, {"id": None}], schema={"id": int | None}, session=test_session
+    )
+    assert left_m.subtract(right_top, on="meta.id", right_on="id").to_list("v") == []
+
+    right_nested = dc.read_records(
+        [{"meta": _Meta(id=1)}, {"meta": _Meta(id=None)}],
+        schema={"meta": _Meta | None},
+        session=test_session,
+    )
+    assert left_m.subtract(right_nested, on="meta.id").to_list("v") == []
+
+    # Explicit sys.id in composite key must be honored.
+    left_sys = dc.read_values(x=[1, 1, 1], session=test_session)
+    right_sys = dc.read_values(x=[1], session=test_session)
+    assert left_sys.subtract(right_sys, on=["sys.id", "x"]).to_values("x") == [1, 1]
+
+    # Asymmetric optional nested model keys match absent rows.
+    class _Leaf(DataModel):
+        x: int
+
+    class _ReqWrap(DataModel):
+        b: _Leaf
+
+    class _OptWrap(DataModel):
+        b: _Leaf | None = None
+
+    left_req = dc.read_values(
+        id=[1, 2],
+        a=[_ReqWrap(b=_Leaf(x=10)), None],
+        output={"id": int, "a": _ReqWrap | None},
+        session=test_session,
+    )
+    right_flat = dc.read_values(
+        b=[_Leaf(x=10), None], output={"b": _Leaf | None}, session=test_session
+    )
+    assert left_req.subtract(right_flat, on="a.b", right_on="b").to_list() == []
+
+    left_opt = dc.read_values(
+        id=[1, 2, 3],
+        a=[_OptWrap(b=_Leaf(x=10)), _OptWrap(b=None), None],
+        output={"id": int, "a": _OptWrap | None},
+        session=test_session,
+    )
+    assert left_opt.subtract(left_req, on="a.b").to_list() == []

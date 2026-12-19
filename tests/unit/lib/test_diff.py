@@ -5,6 +5,7 @@ import pytest
 from pydantic import BaseModel
 
 import datachain as dc
+from datachain import DatasetMergeError
 from datachain.diff import CompareStatus, compare_and_split
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalResolvingError
@@ -1251,85 +1252,340 @@ def test_subtract_on_nested_model_under_optional_parent_distinguishes_absent_par
     assert left.subtract(right, on="o.inner").to_list("id", "o") == [(1, None)]
 
 
-def test_diff_two_level_optional_deleted_key_independent_of_on_order(test_session):
-    class Leaf(dc.DataModel):
-        z: int
+def test_diff_rejects_unequal_key_widths_and_restores_renamed_optional_keys(
+    test_session,
+):
+    class _LeftWide(dc.DataModel):
+        x: int
+        y: int
 
-    class Outer(dc.DataModel):
-        inner: Leaf | None = None
-        opt_lbl: str | None = None
+    class _RightNarrow(dc.DataModel):
+        x: int
 
-    left = dc.read_values(
-        id=[1],
-        o=[Outer(inner=Leaf(z=1), opt_lbl="a")],
-        output={"id": int, "o": Outer | None},
-        session=test_session,
+    left_w = dc.read_values(
+        k=[_LeftWide(x=1, y=2), _LeftWide(x=1, y=3)], session=test_session
     )
-    right = dc.read_values(
-        id=[1, 3],
-        o=[Outer(inner=Leaf(z=1), opt_lbl="a"), Outer(inner=None, opt_lbl="c")],
-        output={"id": int, "o": Outer | None},
-        session=test_session,
+    right_n = dc.read_values(k=[_RightNarrow(x=1)], session=test_session)
+    with pytest.raises(DatasetMergeError):
+        left_w.diff(right_n, on="k", same=True, status_col="st").to_list()
+
+    class _LeftKey(dc.DataModel):
+        x: int
+
+    class _RightKey(dc.DataModel):
+        y: int
+
+    left_k = dc.read_values(
+        k=[_LeftKey(x=1)], output={"k": _LeftKey | None}, session=test_session
     )
-    expected = [
-        (CompareStatus.SAME, 1, Outer(inner=Leaf(z=1), opt_lbl="a")),
-        (CompareStatus.DELETED, 3, Outer(inner=None, opt_lbl="c")),
-    ]
-    for on_keys in (["id", "o.opt_lbl", "o.inner.z"], ["id", "o.inner.z", "o.opt_lbl"]):
-        res = left.diff(right, on=on_keys, same=True, status_col="st")
-        assert res.order_by("id").to_list("st", "id", "o") == expected
-
-
-def test_diff_deleted_optional_subfield_with_required_sibling(test_session):
-    class _Outer(dc.DataModel):
-        z: int
-        k: int
-
-    left = dc.read_records(
-        [{"a": _Outer(z=10, k=1)}],
-        schema={"a": _Outer | None},
-        session=test_session,
+    right_k = dc.read_values(
+        k=[_RightKey(y=2)], output={"k": _RightKey | None}, session=test_session
     )
-    right = dc.read_records(
-        [{"a": _Outer(z=10, k=1)}, {"a": _Outer(z=20, k=2)}],
-        schema={"a": _Outer | None},
-        session=test_session,
-    )
-    diff = left.diff(
-        right, on="a.k", added=False, modified=False, deleted=True, status_col="st"
-    )
-    assert diff.to_list("st", "a") == [(CompareStatus.DELETED, None)]
-    assert diff.to_list("st", "a.k") == [(CompareStatus.DELETED, 2)]
+    diff = left_k.diff(right_k, on="k", status_col="st")
+    deleted = diff.filter(dc.C("st") == CompareStatus.DELETED)
+    assert deleted.to_list("k", "k.x") == [(_LeftKey(x=2), 2)]
 
 
-def test_diff_deleted_optional_subfield_asymmetric_nesting_stays_none(test_session):
+def test_diff_optional_nested_keys_restoration_and_absence(test_session):
     class _Inner(dc.DataModel):
-        k: int
+        x: int
 
-    class _OuterOpt(dc.DataModel):
-        z: int | None = None
-        b: _Inner | None = None
+    class _ReqWrap(dc.DataModel):
+        inner: _Inner
 
-    class _Wrap(dc.DataModel):
-        x: _Inner | None = None
+    class _OptWrap(dc.DataModel):
+        inner: _Inner | None = None
 
-    left = dc.read_records(
-        [{"a": _OuterOpt(z=1, b=_Inner(k=1))}],
-        schema={"a": _OuterOpt | None},
+    # Required left vs optional right nested key widens leaf so NULL stays None.
+    l_req = dc.read_values(
+        id=[1, 2],
+        k=[_ReqWrap(inner=_Inner(x=1)), _ReqWrap(inner=_Inner(x=2))],
+        output={"id": int, "k": _ReqWrap},
         session=test_session,
     )
-    right = dc.read_records(
-        [{"w": _Wrap(x=_Inner(k=1))}, {"w": _Wrap(x=None)}],
-        schema={"w": _Wrap},
+    r_opt = dc.read_values(
+        id=[1, 3],
+        k=[_OptWrap(inner=_Inner(x=1)), _OptWrap(inner=None)],
+        output={"id": int, "k": _OptWrap},
         session=test_session,
     )
-    diff = left.diff(
-        right,
-        on="a.b.k",
-        right_on="w.x.k",
-        added=False,
-        modified=False,
-        deleted=True,
+    rows = l_req.diff(r_opt, on="k", same=True, status_col="st").to_list(
+        "st", "k.inner.x"
+    )
+    assert sorted(rows, key=lambda r: (r[0], r[1] is None, r[1] or 0)) == [
+        ("A", 2),
+        ("D", None),
+        ("S", 1),
+    ]
+
+    # Required left scalar field paired with nullable right key field widens and
+    # survives persist + save/reload cleanly (for both required and optional parents).
+    class _ReqPair(dc.DataModel):
+        x: int
+        y: int
+
+    class _OptPair(dc.DataModel):
+        x: int | None
+        y: int
+
+    for l_type, r_type, r_vals, expected in (
+        (
+            _ReqPair,
+            _OptPair,
+            [_OptPair(x=None, y=3)],
+            [("A", 1, 2), ("D", None, 3)],
+        ),
+        (
+            _ReqPair | None,
+            _OptPair | None,
+            [_OptPair(x=None, y=3), None],
+            [("A", 1, 2), ("D", None, None), ("D", None, 3)],
+        ),
+    ):
+        l_pair = dc.read_values(
+            k=[_ReqPair(x=1, y=2)], output={"k": l_type}, session=test_session
+        )
+        r_pair = dc.read_values(k=r_vals, output={"k": r_type}, session=test_session)
+        pair_diff = l_pair.diff(r_pair, on="k", same=True, status_col="st")
+
+        def _row_key(r: tuple) -> tuple:
+            return (r[0], r[1] is not None, r[1] or 0, r[2] is not None, r[2] or 0)
+
+        def _extract(chain: dc.DataChain) -> list[tuple]:
+            return sorted(
+                (
+                    (st, None if k is None else k.x, None if k is None else k.y)
+                    for st, k in chain.to_list("st", "k")
+                ),
+                key=_row_key,
+            )
+
+        assert _extract(pair_diff) == sorted(expected, key=_row_key)
+        assert _extract(pair_diff.persist()) == sorted(expected, key=_row_key)
+        saved_pair = pair_diff.save(f"diff_widened_deleted_key_{len(r_vals)}")
+        assert _extract(saved_pair) == sorted(expected, key=_row_key)
+
+    # status_col colliding with right-side join alias must not clobber restored key.
+    l_sc = dc.read_values(k=["a"], z=["lz"], session=test_session)
+    r_sc = dc.read_values(k=["b"], z=["rz"], session=test_session)
+    assert sorted(
+        l_sc.diff(
+            r_sc,
+            on="k",
+            right_on="z",
+            added=False,
+            modified=False,
+            status_col="right_z",
+        ).to_list("right_z", "k")
+    ) == [("D", "rz")]
+
+    # Whole optional model vs required model restores & survives save roundtrip.
+    l_whole = dc.read_values(
+        id=[1, 2],
+        k=[_OptWrap(inner=_Inner(x=1)), _OptWrap(inner=_Inner(x=3))],
+        output={"id": int, "k": _OptWrap | None},
+        session=test_session,
+    )
+    r_whole = dc.read_values(
+        id=[1, 2],
+        k=[_ReqWrap(inner=_Inner(x=1)), _ReqWrap(inner=_Inner(x=2))],
+        output={"id": int, "k": _ReqWrap},
+        session=test_session,
+    )
+    whole_diff = l_whole.diff(r_whole, on="k", same=True, status_col="st").order_by(
+        "st"
+    )
+    expected_whole = [
+        ("A", _OptWrap(inner=_Inner(x=3))),
+        ("D", _OptWrap(inner=_Inner(x=2))),
+        ("S", _OptWrap(inner=_Inner(x=1))),
+    ]
+    assert whole_diff.to_list("st", "k") == expected_whole
+    whole_diff.save("diff_deleted_whole_opt_key")
+    assert (
+        dc.read_dataset("diff_deleted_whole_opt_key", session=test_session)
+        .order_by("st")
+        .to_list("st", "k")
+        == expected_whole
+    )
+
+    # Optional child under a REQUIRED parent restores cleanly when keyed on child.
+    l_req_parent = dc.read_values(
+        k=[_OptWrap(inner=_Inner(x=1))],
+        output={"k": _OptWrap},
+        session=test_session,
+    )
+    r_req_parent = dc.read_values(
+        k=[_OptWrap(inner=_Inner(x=1)), _OptWrap(inner=_Inner(x=2))],
+        output={"k": _OptWrap},
+        session=test_session,
+    )
+    assert l_req_parent.diff(
+        r_req_parent, on="k.inner", same=True, status_col="st"
+    ).order_by("st").to_list("st", "k") == [
+        ("D", _OptWrap(inner=_Inner(x=2))),
+        ("S", _OptWrap(inner=_Inner(x=1))),
+    ]
+
+    # Present optional parent with absent optional child is preserved on deleted rows.
+    for right_type in (_OptWrap | None, _OptWrap):
+        l_p = dc.read_values(
+            k=[_OptWrap(inner=_Inner(x=1))],
+            output={"k": _OptWrap | None},
+            session=test_session,
+        )
+        r_p = dc.read_values(
+            k=[_OptWrap(inner=_Inner(x=1)), _OptWrap(inner=None)],
+            output={"k": right_type},
+            session=test_session,
+        )
+        assert l_p.diff(r_p, on="k", deleted=True, status_col="st").to_list(
+            "st", "k"
+        ) == [("D", _OptWrap(inner=None))]
+
+
+def test_diff_deleted_rejects_unrestorable_optional_subfields_and_allows_whole_models(
+    test_session,
+):
+    class _Inner(dc.DataModel):
+        x: int
+
+    class _OuterWithOther(dc.DataModel):
+        inner: _Inner | None = None
+        other: int
+
+    class _Pair(dc.DataModel):
+        a: int
+        b: int
+
+    class _SideA(dc.DataModel):
+        a: int
+
+    class _SideB(dc.DataModel):
+        b: int
+
+    class _Empty(dc.DataModel):
+        pass
+
+    class _OuterEmpty(dc.DataModel):
+        a: _Empty | None = None
+
+    # 1. Scalar subfield of an optional model: rejected when deleted=True,
+    #    allowed when deleted=False.
+    l_scalar = dc.read_values(
+        a=[_Pair(a=1, b=10)], output={"a": _Pair | None}, session=test_session
+    )
+    r_scalar = dc.read_values(
+        a=[_Pair(a=1, b=10), _Pair(a=2, b=20)],
+        output={"a": _Pair | None},
+        session=test_session,
+    )
+    with pytest.raises(DatasetMergeError, match="optional model 'a'"):
+        l_scalar.diff(r_scalar, on="a.a", deleted=True, status_col="st")
+    assert l_scalar.diff(
+        r_scalar, on="a.a", deleted=False, same=True, status_col="st"
+    ).to_list("st", "a") == [("S", _Pair(a=1, b=10))]
+
+    # 2. Nested optional child under an unkeyed optional parent: rejected when
+    #    deleted=True, allowed when deleted=False.
+    l_nested = dc.read_values(
+        o=[_OuterWithOther(inner=_Inner(x=10), other=100)],
+        output={"o": _OuterWithOther | None},
+        session=test_session,
+    )
+    r_nested = dc.read_values(
+        o=[
+            _OuterWithOther(inner=_Inner(x=10), other=100),
+            _OuterWithOther(inner=_Inner(x=20), other=200),
+        ],
+        output={"o": _OuterWithOther | None},
+        session=test_session,
+    )
+    with pytest.raises(DatasetMergeError, match="optional model 'o'"):
+        l_nested.diff(r_nested, on="o.inner", deleted=True, status_col="st")
+    assert l_nested.diff(
+        r_nested, on="o.inner", deleted=False, same=True, status_col="st"
+    ).to_list("st", "o") == [("S", _OuterWithOther(inner=_Inner(x=10), other=100))]
+
+    # 3. Scattered subfields mapped across separate models or flat columns:
+    #    rejected when deleted=True, allowed when deleted=False.
+    left_pair = dc.read_values(
+        x=[_Pair(a=1, b=2)], output={"x": _Pair | None}, session=test_session
+    )
+    right_split = dc.read_values(
+        f=[_SideA(a=3)],
+        g=[None],
+        output={"f": _SideA | None, "g": _SideB | None},
+        session=test_session,
+    )
+    with pytest.raises(DatasetMergeError, match="optional model 'x'"):
+        left_pair.diff(
+            right_split,
+            on=["x.a", "x.b"],
+            right_on=["f.a", "g.b"],
+            deleted=True,
+            status_col="st",
+        )
+    assert left_pair.diff(
+        right_split,
+        on=["x.a", "x.b"],
+        right_on=["f.a", "g.b"],
+        deleted=False,
         status_col="st",
+    ).to_list("st", "x") == [("A", _Pair(a=1, b=2))]
+
+    right_flat = dc.read_values(
+        a=[9], b=[10], output={"a": int, "b": int}, session=test_session
     )
-    assert diff.to_list("st", "a") == [(CompareStatus.DELETED, None)]
+    with pytest.raises(DatasetMergeError, match="optional model 'x'"):
+        left_pair.diff(
+            right_flat,
+            on=["x.a", "x.b"],
+            right_on=["a", "b"],
+            deleted=True,
+            status_col="st",
+        )
+
+    # 4. Fieldless empty optional child under optional parent: rejected when
+    #    keyed on subfield o.a, works cleanly when keyed on whole model o.
+    l_oe = dc.read_values(
+        id=[1],
+        o=[_OuterEmpty(a=_Empty())],
+        output={"id": int, "o": _OuterEmpty | None},
+        session=test_session,
+    )
+    r_oe = dc.read_values(
+        id=[1, 2],
+        o=[_OuterEmpty(a=_Empty()), _OuterEmpty(a=_Empty())],
+        output={"id": int, "o": _OuterEmpty | None},
+        session=test_session,
+    )
+    with pytest.raises(DatasetMergeError, match="optional model 'o'"):
+        l_oe.diff(r_oe, on=["id", "o.a"], deleted=True, status_col="st")
+    assert l_oe.diff(r_oe, on=["id", "o"], same=True, status_col="st").order_by(
+        "id"
+    ).to_list("st", "id", "o") == [
+        ("S", 1, _OuterEmpty(a=_Empty())),
+        ("D", 2, _OuterEmpty(a=_Empty())),
+    ]
+
+    # 5. Positional fallback with an unpaired nested optional model on left is
+    #    rejected rather than leaving a NULL child tag with populated leaves.
+    class _LeftOptNested(dc.DataModel):
+        inner: _Inner | None = None
+
+    class _RightRenamedNested(dc.DataModel):
+        other: _Inner
+
+    l_pos = dc.read_values(
+        k=[_LeftOptNested(inner=_Inner(x=1))],
+        output={"k": _LeftOptNested},
+        session=test_session,
+    )
+    r_pos = dc.read_values(
+        k=[_RightRenamedNested(other=_Inner(x=2))],
+        output={"k": _RightRenamedNested},
+        session=test_session,
+    )
+    with pytest.raises(DatasetMergeError, match=r"optional model 'k\.inner'"):
+        l_pos.diff(r_pos, on="k", deleted=True, status_col="st")
