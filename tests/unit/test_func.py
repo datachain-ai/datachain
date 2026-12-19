@@ -1308,3 +1308,127 @@ def test_sqltype_as_nullable_uses_type_copy():
     assert repr(nullable.impl_instance) == "FLOAT()"
     assert t.dc_nullable is False
     assert nullable.dc_nullable is True
+
+
+def test_nullable_dialect_cast_and_numeric_promotion_emission(
+    test_session, monkeypatch
+):
+    import sqlalchemy as sa
+
+    from datachain import C, DataModel
+    from datachain.sql import types as sql_types
+
+    class _NullableDialect(sa.engine.default.DefaultDialect):
+        name = "_test_nullable_promote"
+
+    class _NamedType(sa.types.UserDefinedType):
+        def __init__(self, spec: str) -> None:
+            self.spec = spec
+
+        def get_col_spec(self, **kw) -> str:
+            return self.spec
+
+    class _NullableConverter(sql_types.TypeConverter):
+        def float(self):
+            return _NamedType("Float64")
+
+        def nullable(self, inner):
+            spec = (
+                inner.get_col_spec() if hasattr(inner, "get_col_spec") else repr(inner)
+            )
+            return _NamedType(f"Nullable({spec})")
+
+    monkeypatch.setitem(
+        sql_types._registry, "_test_nullable_promote", _NullableConverter()
+    )
+    dialect = _NullableDialect()
+
+    q_null = dc.read_values(
+        id=[1, 2],
+        x=[1, None],
+        output={"id": int, "x": int | None},
+        session=test_session,
+    )
+    q_req = dc.read_values(
+        id=[1, 2],
+        x=[1, 2],
+        output={"id": int, "x": int},
+        session=test_session,
+    )
+    for expr in (
+        func.ifelse(C.id == 2, C.x + 1, 1.5),
+        func.greatest(C.x + 1, 1.5),
+        func.least(C.x + 1, 1.5),
+    ):
+        null_sql = str(expr.get_column(q_null.signals_schema).compile(dialect=dialect))
+        req_sql = str(expr.get_column(q_req.signals_schema).compile(dialect=dialect))
+        assert "CAST(" in null_sql and "Nullable(Float64)" in null_sql, null_sql
+        assert "CAST(" in req_sql and "Nullable(Float64)" not in req_sql, req_sql
+
+    class _Pair(DataModel):
+        req_i: int
+        req_f: float
+
+    q_opt_m = dc.read_values(
+        id=[1, 2],
+        m=[_Pair(req_i=1, req_f=1.0), None],
+        output={"id": int, "m": _Pair | None},
+        session=test_session,
+    )
+    q_req_m = dc.read_values(
+        id=[1, 2],
+        m=[_Pair(req_i=1, req_f=1.0), _Pair(req_i=2, req_f=2.0)],
+        output={"id": int, "m": _Pair},
+        session=test_session,
+    )
+    for expr in (
+        func.cast("m.req_i", float),
+        func.ifelse(C("id") == 1, C("m.req_i") + 1, 1.5),
+        func.greatest(C("m.req_i") + 1, 1.5),
+        func.least(C("m.req_i") + 1, 1.5),
+    ):
+        opt_mut = q_opt_m.mutate(m__req_f=expr)
+        req_mut = q_req_m.mutate(m__req_f=expr)
+        opt_sql = str(opt_mut._query.apply_steps().select().compile(dialect=dialect))
+        req_sql = str(req_mut._query.apply_steps().select().compile(dialect=dialect))
+        assert "CAST(" in opt_sql and "Nullable(Float64)" in opt_sql, opt_sql
+        assert "CAST(" in req_sql and "Nullable(Float64)" not in req_sql, req_sql
+        assert opt_mut.schema["m"] == _Pair | None
+
+
+def test_foreign_table_column_keeps_owner_binding_in_cast_and_isnone(test_session):
+    import sqlalchemy as sa
+
+    from datachain import DataModel
+
+    class _Box(DataModel):
+        v: int
+
+    left_dt = dc.read_values(
+        k=[datetime(2025, 1, 1)],
+        b=[_Box(v=1)],
+        output={"k": datetime, "b": _Box | None},
+        session=test_session,
+    )
+    right_int = dc.read_values(
+        k=[42],
+        b=[7],
+        only_right=[9],
+        session=test_session,
+    )
+    cast_col = func.cast(right_int.c("k"), str).get_column(
+        left_dt.signals_schema, table=left_dt._query.table
+    )
+    assert isinstance(cast_col.element, sa.Cast)
+    assert any(
+        isinstance(el, sa.ColumnClause) and el.table is right_int._query.table
+        for el in sa.sql.visitors.iterate(cast_col)
+    )
+    for col_name in ("b", "only_right"):
+        isnone_col = func.isnone(right_int.c(col_name)).get_column(
+            left_dt.signals_schema, table=left_dt._query.table
+        )
+        assert any(
+            isinstance(el, sa.ColumnClause) and el.table is right_int._query.table
+            for el in sa.sql.visitors.iterate(isnone_col)
+        )

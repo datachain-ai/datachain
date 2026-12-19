@@ -2,10 +2,11 @@ from collections import Counter
 from datetime import UTC
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, create_model
 
 import datachain as dc
 from datachain.diff import CompareStatus, compare_and_split
+from datachain.lib.dc import DatasetMergeError
 from datachain.lib.file import File
 from datachain.lib.signal_schema import SignalResolvingError
 from datachain.lib.utils import DataChainColumnError
@@ -1285,3 +1286,118 @@ def test_diff_deleted_optional_subfield_asymmetric_nesting_stays_none(test_sessi
         status_col="st",
     )
     assert diff.to_list("st", "a") == [(CompareStatus.DELETED, None)]
+
+
+def test_diff_rejects_unequal_key_widths_and_restores_renamed_optional_keys(
+    test_session,
+):
+    class _LeftWide(dc.DataModel):
+        x: int
+        y: int
+
+    class _RightNarrow(dc.DataModel):
+        x: int
+
+    left_w = dc.read_values(
+        k=[_LeftWide(x=1, y=2), _LeftWide(x=1, y=3)], session=test_session
+    )
+    right_n = dc.read_values(k=[_RightNarrow(x=1)], session=test_session)
+    with pytest.raises(DatasetMergeError):
+        left_w.diff(right_n, on="k", same=True, status_col="st").to_list()
+
+    class _LeftKey(dc.DataModel):
+        x: int
+
+    class _RightKey(dc.DataModel):
+        y: int
+
+    left_k = dc.read_values(
+        k=[_LeftKey(x=1)], output={"k": _LeftKey | None}, session=test_session
+    )
+    right_k = dc.read_values(
+        k=[_RightKey(y=2)], output={"k": _RightKey | None}, session=test_session
+    )
+    diff = left_k.diff(right_k, on="k", status_col="st")
+    deleted = diff.filter(dc.C("st") == CompareStatus.DELETED)
+    assert deleted.to_list("k", "k.x") == [(_LeftKey(x=2), 2)]
+
+
+@pytest.mark.parametrize("status_col", ["status", "right_z"])
+def test_diff_multistage_status_col_collision_with_right_columns(
+    test_session, status_col
+):
+    class _Inner(dc.DataModel):
+        c: int
+        d: int
+
+    class _Outer(dc.DataModel):
+        a: int
+        b: _Inner | None = None
+
+    left = dc.read_values(
+        m=[_Outer(a=1, b=_Inner(c=1, d=1))],
+        z=[1],
+        output={"m": _Outer | None, "z": int | None},
+        session=test_session,
+    )
+    right = dc.read_values(
+        a=[1, 2],
+        status=[1, None if status_col == "status" else 99],
+        z=[1, 99 if status_col == "status" else None],
+        output={"a": int | None, "status": int | None, "z": int | None},
+        session=test_session,
+    )
+    diff = left.diff(
+        right,
+        on=["m.a", "m.b.c", "m.b.d"],
+        right_on=["a", "status", "z"],
+        added=False,
+        modified=False,
+        deleted=True,
+        status_col=status_col,
+    )
+    assert diff.to_list(status_col, "m") == [
+        (CompareStatus.DELETED, _Outer(a=2, b=None))
+    ]
+
+
+def test_diff_deep_optional_scalar_keys_executes_cleanly(test_session):
+    depth = 20
+    models: list[type[dc.DataModel]] = []
+    child_cls: type[dc.DataModel] | None = None
+    for i in range(depth - 1, -1, -1):
+        fields: dict[str, tuple[object, object]] = {"v": (int | None, None)}
+        if child_cls is not None:
+            fields["child"] = (child_cls | None, None)
+        child_cls = create_model(f"_DeepOpt{i}", __base__=dc.DataModel, **fields)  # type: ignore[call-overload]
+        models.append(child_cls)
+    models.reverse()
+
+    node = models[-1](v=depth - 1)
+    for i in range(depth - 2, -1, -1):
+        node = models[i](v=i, child=node)
+
+    left = dc.read_values(
+        root=[node],
+        output={"root": models[0] | None},
+        session=test_session,
+    )
+    right_data = {f"v{i}": [i, i + 100] for i in range(depth)}
+    right_out = {f"v{i}": int | None for i in range(depth)}
+    right = dc.read_values(**right_data, output=right_out, session=test_session)
+
+    left_on = ["root." + "child." * i + "v" for i in range(depth)]
+    right_on = [f"v{i}" for i in range(depth)]
+    diff = left.diff(
+        right,
+        on=left_on,
+        right_on=right_on,
+        added=True,
+        modified=True,
+        deleted=True,
+        same=True,
+        status_col="st",
+    )
+    assert sorted(diff.to_values("st")) == sorted(
+        [CompareStatus.SAME, CompareStatus.DELETED]
+    )

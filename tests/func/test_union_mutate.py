@@ -619,16 +619,17 @@ def test_mutate_rejects_unwindowed_aggregate_and_func_mod_zero_into_required_nes
 ):
     class _Req(DataModel):
         x: int
+        y: float = 1.0
 
     opt_chain = dc.read_values(
         id=[1, 2, 3],
-        r=[_Req(x=1), _Req(x=2), None],
+        r=[_Req(x=1, y=2.0), _Req(x=2, y=4.0), None],
         output={"id": int, "r": _Req | None},
         session=test_session,
     )
     req_chain = dc.read_values(
         id=[1, 2],
-        r=[_Req(x=1), _Req(x=2)],
+        r=[_Req(x=1, y=2.0), _Req(x=2, y=4.0)],
         output={"id": int, "r": _Req},
         session=test_session,
     )
@@ -637,5 +638,68 @@ def test_mutate_rejects_unwindowed_aggregate_and_func_mod_zero_into_required_nes
             chain.mutate(r__x=func.sum("r.x"))
         with pytest.raises((ValueError, DataChainParamsError)):
             chain.mutate(r__x=func.greatest(func.sum("r.x"), 1))
+        for bad_int_expr in (
+            func.greatest("r.x", 1) % 0,
+            func.greatest("r.x", 1) % func.literal(0),
+            func.greatest("r.x", 1) % 0.5,
+            func.greatest("r.x", 1) // False,
+            C("r.x") % 0.5,
+            C("r.x") % -0.5,
+            C("r.x") % float("nan"),
+            (C("r.x") + 0) // 0,
+            (C("r.x") + 0) // C("r.x"),
+        ):
+            with pytest.raises(ValueError, match="Altering nested column type"):
+                chain.mutate(r__x=bad_int_expr)
         with pytest.raises(ValueError, match="Altering nested column type"):
-            chain.mutate(r__x=func.greatest("r.x", 1) % 0)
+            chain.mutate(r__y=C("r.y") / False)
+        ok = chain.mutate(
+            r__x=func.greatest("r.x", 1) % func.literal(3),
+            r__y=C("r.y") / 2,
+        )
+        assert ok.order_by("id").to_values("r.x")[0] == 1
+        assert ok.order_by("id").to_values("r.y")[0] == 1.0
+        assert (
+            chain.mutate(r__x=(C("r.x") + 1) // 2).order_by("id").to_values("r.x")[0]
+            == 1
+        )
+
+
+def test_stale_string_column_rebound_to_int_uses_numeric_addition(test_session):
+    q = dc.read_values(id=[1, 2], r=["42", "10"], session=test_session)
+    r = q.column("r")
+    q2 = q.mutate(r=func.cast("r", int))
+
+    out = q2.mutate(k=func.ifelse(C.r == 42, r + r, r))
+    assert out.order_by("id").to_values("k") == [84, 10]
+    assert q2.mutate(k=r + r + r).order_by("id").to_values("k") == [126, 30]
+
+
+def test_deep_alternating_boolean_filter_avoids_recursion_error(test_session):
+    q = dc.read_values(x=[1, 2, 3], session=test_session)
+    cond = C("x") == 1
+    for i in range(120):
+        cond = (cond | (C("x") == 2)) if i % 2 == 0 else (cond & (C("x") > 0))
+    assert q.filter(cond).order_by("x").to_values("x") == [1, 2]
+
+
+def test_ifelse_and_greatest_least_mixed_numeric_promotion_and_nullability(
+    test_session,
+):
+    q_null = dc.read_values(
+        id=[1, 2],
+        x=[1, None],
+        output={"id": int, "x": int | None},
+        session=test_session,
+    )
+    res = q_null.mutate(v=func.ifelse(C.id == 2, C.x + 1, 1.5))
+    assert res.order_by("id").to_list("id", "v") == [(1, 1.5), (2, None)]
+    assert res.persist().order_by("id").to_list("id", "v") == [(1, 1.5), (2, None)]
+
+    q_mix = dc.read_values(x=[1, 2, 3], y=[2.5, 1.5, 1.5], session=test_session)
+    for fn, expected in ((func.greatest, ("2.0", [2])), (func.least, ("1.0", [1]))):
+        target_str, expected_ids = expected
+        mutated = q_mix.mutate(k=fn("x", "y"))
+        pred = func.cast("k", str) == target_str
+        assert mutated.filter(pred).to_values("x") == expected_ids
+        assert mutated.persist().filter(pred).to_values("x") == expected_ids

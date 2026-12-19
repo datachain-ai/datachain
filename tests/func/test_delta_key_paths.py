@@ -455,3 +455,167 @@ def test_delta_overlapping_sequential_rename_tracks_established_keys(test_sessio
     dc.read_values(a=[2, 3], b=[20, 30], session=test_session).save("delta_seq_src")
     v2 = build().save("delta_seq_dst")
     assert v2.order_by("b").to_list("a", "b", "c") == [(999, 2, 20), (999, 3, 30)]
+
+
+def test_delta_dropped_and_recreated_key_via_gen_rejected(test_session):
+    dc.read_values(a=[1, 2], session=test_session).save("delta_drop_gen_src")
+
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        (
+            dc.read_dataset(
+                "delta_drop_gen_src",
+                delta=True,
+                delta_on="a",
+                delta_result_on="c",
+                session=test_session,
+            )
+            .flat_map(lambda a: [(a,)], output={"c": int})
+            .select("a")
+            .gen(lambda a: [(a + 100,)], output={"c": int})
+            .save("delta_drop_gen_out")
+        )
+
+    class _Pair(DataModel):
+        x: int
+        y: int
+
+    with pytest.raises(DataChainParamsError, match="same shape on both sides"):
+        (
+            dc.read_dataset(
+                "delta_drop_gen_src",
+                delta=True,
+                delta_on="a",
+                delta_result_on="c",
+                session=test_session,
+            )
+            .gen(lambda a: [(_Pair(x=a, y=a),)], output={"c": _Pair})
+            .gen(lambda c: [(c.x + 100,)], output={"c": int})
+            .save("delta_drop_gen_out2")
+        )
+
+
+def test_delta_flat_map_keep_empty_rejects_physical_source_overlap_after_select(
+    test_session,
+):
+    class _A(DataModel):
+        b: int
+
+    dc.read_values(a=[_A(b=1), _A(b=2)], d=[10, 20], session=test_session).save(
+        "delta_ke_overlap_src"
+    )
+
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        (
+            dc.read_dataset(
+                "delta_ke_overlap_src",
+                delta=True,
+                delta_on="a.b",
+                session=test_session,
+            )
+            .select("d")
+            .flat_map(lambda d: [d], output={"a__b": int}, keep_empty=True)
+        )
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_delta_map_establishing_result_key_allows_source_reuse(test_session, batched):
+    src_name = f"delta_map_est_src_{int(batched)}"
+    dst_name = f"delta_map_est_dst_{int(batched)}"
+
+    def run(values):
+        dc.read_values(a=values, session=test_session).save(src_name)
+        chain = dc.read_dataset(
+            src_name,
+            delta=True,
+            delta_on="a",
+            delta_result_on="b",
+            session=test_session,
+        )
+        if batched:
+
+            def _copy_batch(a: list[int]) -> list[int]:
+                return list(a)
+
+            chain = chain.batch_map(b=_copy_batch, batch=2)
+        else:
+            chain = chain.map(b=lambda a: a, output=int)
+        return chain.mutate(a=999).save(dst_name)
+
+    v1 = run([1, 2])
+    assert v1.order_by("b").to_list("a", "b") == [(999, 1), (999, 2)]
+    v2 = run([2, 3])
+    assert v2.order_by("b").to_list("a", "b") == [(999, 2), (999, 3)]
+
+
+def test_delta_rejects_stale_source_holder_after_mutate_rename_and_flat_map_index(
+    test_session,
+):
+    dc.read_values(id=[1, 2], v=[10, 20], session=test_session).save(
+        "delta_stale_idx_src"
+    )
+    with pytest.raises(DataChainParamsError, match="can't change delta key"):
+        (
+            dc.read_dataset(
+                "delta_stale_idx_src",
+                delta=True,
+                delta_on="id",
+                delta_result_on="rid",
+                session=test_session,
+            )
+            .mutate(rid=C("id"))
+            .flat_map(lambda v: [v], output={"x": int}, index="id")
+            .mutate(rid=C("id"))
+        )
+
+
+def test_delta_map_mutating_result_key_before_gen_still_verifies_source_key(
+    test_session,
+):
+    dc.read_values(id=[1, 2], v=[10, 20], session=test_session).save(
+        "delta_map_gen_src"
+    )
+    with pytest.raises(DataChainParamsError, match="delta key"):
+        (
+            dc.read_dataset(
+                "delta_map_gen_src",
+                delta=True,
+                delta_on="id",
+                delta_result_on="rid",
+                session=test_session,
+            )
+            .map(rid=lambda id: id + 100, output=int)
+            .gen(lambda rid, v: [(rid, v)], output={"rid": int, "v": int})
+            .save("delta_map_gen_out")
+        )
+
+
+def test_delta_flat_map_allows_coexisting_literal_dunder_root_when_nested_key_exists(
+    test_session,
+):
+    class _A(DataModel):
+        b: int
+
+    class _Other(DataModel):
+        z: int
+
+    def run(values):
+        dc.read_values(
+            a=[_A(b=v) for v in values],
+            d=[v * 10 for v in values],
+            session=test_session,
+        ).save("delta_coexist_dunder_src")
+        return (
+            dc.read_dataset(
+                "delta_coexist_dunder_src",
+                delta=True,
+                delta_on="a.b",
+                session=test_session,
+            )
+            .flat_map(lambda d: [(_Other(z=d),)], output={"a__b": _Other})
+            .save("delta_coexist_dunder_out")
+        )
+
+    v1 = run([1, 2])
+    assert v1.order_by("a.b").to_list("a.b", "a__b.z") == [(1, 10), (2, 20)]
+    v2 = run([2, 3])
+    assert v2.order_by("a.b").to_list("a.b", "a__b.z") == [(2, 20), (3, 30)]

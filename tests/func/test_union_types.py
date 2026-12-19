@@ -986,3 +986,62 @@ def test_union_udf_parent_and_child_overlap(test_session):
         chain.map(result=describe, params=["value.int", "value"], output=str),
         "result",
     ) == [(1, "1:1"), (2, "None:a")]
+
+
+def test_to_records_read_records_roundtrip_when_root_matches_leaf_db_name(test_session):
+    class _M(DataModel):
+        x: int
+
+    class _N(DataModel):
+        y: int
+
+    q = dc.read_values(k=[_M(x=10)], k__x=[_N(y=2)], session=test_session)
+    assert dc.read_records(
+        q.to_records(), schema=q.schema, session=test_session
+    ).to_list() == [(_M(x=10), _N(y=2))]
+    assert dc.read_records(
+        [{"k": _M(x=10), "k__x": _N(y=2)}], schema=q.schema, session=test_session
+    ).to_list() == [(_M(x=10), _N(y=2))]
+
+    q_union = dc.read_values(
+        k=[_M(x=10)],
+        k__x=[_N(y=2)],
+        output={"k": _M, "k__x": _N | int},
+        session=test_session,
+    )
+    assert dc.read_records(
+        q_union.to_records(), schema=q_union.schema, session=test_session
+    ).to_list() == [(_M(x=10), _N(y=2))]
+    assert dc.read_records(
+        [{"k": _M(x=10), "k__x": 5}], schema=q_union.schema, session=test_session
+    ).to_list() == [(_M(x=10), 5)]
+    with pytest.raises(DataChainParamsError, match="Ambiguous record key"):
+        dc.read_records([{"k__x": 10}], schema=q_union.schema, session=test_session)
+    with pytest.raises(DataChainParamsError):
+        dc.read_records(
+            [{"k": _M(x=10), "k__x": 5}], schema=q.schema, session=test_session
+        )
+
+    class _A3(DataModel):
+        b: int
+
+    class _B3(DataModel):
+        x: int
+
+    class _C3(DataModel):
+        z: int
+
+    q3 = dc.read_values(
+        a=[_A3(b=1)],
+        a__b=[_B3(x=2)],
+        a__b__x=[_C3(z=3)],
+        session=test_session,
+    )
+    assert dc.read_records(
+        q3.to_records(), schema=q3.schema, session=test_session
+    ).to_list() == [(_A3(b=1), _B3(x=2), _C3(z=3))]
+    assert dc.read_records(
+        [{"a": _A3(b=1), "a__b": _B3(x=2), "a__b__x": _C3(z=3)}],
+        schema=q3.schema,
+        session=test_session,
+    ).to_list() == [(_A3(b=1), _B3(x=2), _C3(z=3))]

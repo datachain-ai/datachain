@@ -414,3 +414,33 @@ def test_to_storage_mixed_union_exports_only_file_rows_and_handles_zero_files(
     exported = list(mixed_out.rglob("only.txt"))
     assert len(exported) == 1
     assert exported[0].read_text() == "hello"
+
+
+def test_to_storage_union_rejects_corrupt_type_tag(test_session, tmp_path):
+    opt_chain = dc.read_records(
+        [{"v___type_tag": "bogus", "v__int": 1}],
+        schema={"v": File | int | None},
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="not one of the declared Union"):
+        opt_chain.to_storage(tmp_path / "opt_corrupt", signal="v")
+
+    empty_tag_chain = dc.read_records(
+        [{"v___type_tag": "", "v__int": 1}],
+        schema={"v": File | int},
+        session=test_session,
+    )
+    with pytest.raises(DataChainParamsError, match="not one of the declared Union"):
+        empty_tag_chain.to_storage(tmp_path / "empty_corrupt", signal="v")
+
+    null_tag_chain = dc.read_records(
+        [
+            {"v___type_tag": None, "v__File__path": "stale.txt", "v__int": 1},
+            {"v___type_tag": None, "v__File__path": "stale.txt", "v__int": 2},
+        ],
+        schema={"v": File | int},
+        session=test_session,
+    )
+    null_out = tmp_path / "null_tag_out"
+    null_tag_chain.to_storage(null_out, signal="v")
+    assert not null_out.exists()

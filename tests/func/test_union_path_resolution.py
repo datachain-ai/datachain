@@ -870,3 +870,72 @@ def test_column_attr_chaining_after_double_underscore_and_bound_signal_name(
     bound_chain = dc.read_values(_bound=[10, 20], session=test_session)
     assert bound_chain.order_by(C._bound).to_values(C._bound) == [10, 20]
     assert bound_chain.filter(C._bound == 20).to_values("_bound") == [20]
+
+
+def test_mixed_dunder_then_dot_resolves_prefix_structurally(test_session):
+    class _ArmA(DataModel):
+        x: int
+
+    class _ArmB(DataModel):
+        y: int
+
+    class _ArmBShared(DataModel):
+        x: int
+
+    class _Outer(DataModel):
+        b: _ArmA | _ArmB
+
+    class _OuterAmb(DataModel):
+        b: _ArmA | _ArmBShared
+
+    q = dc.read_values(
+        id=[1, 2],
+        a=[_Outer(b=_ArmA(x=100)), _Outer(b=_ArmB(y=500))],
+        a__b__x=[1, 2],
+        session=test_session,
+    )
+    assert q.order_by("id").to_values(C("a__b").x) == [100, None]
+    with pytest.raises(SignalRemoveError):
+        q.select_except(C("a__b").x)
+
+    q_amb = dc.read_values(
+        id=[1, 2],
+        a=[_OuterAmb(b=_ArmA(x=100)), _OuterAmb(b=_ArmBShared(x=500))],
+        a__b__x=[1, 2],
+        session=test_session,
+    )
+    with pytest.raises(SignalResolvingError, match="ambiguous"):
+        q_amb.to_values(C("a__b").x)
+    with pytest.raises(SignalRemoveError):
+        q_amb.select_except(C("a__b").x)
+
+
+def test_mixed_dunder_dot_resolution_independent_of_schema_field_order(test_session):
+    class _C1(DataModel):
+        d: int
+
+    class _B1(DataModel):
+        c: _C1
+
+    class _A1(DataModel):
+        b: _B1
+
+    class _C2(DataModel):
+        y: int
+
+    class _B2(DataModel):
+        c: _C2
+
+    q_nested_first = dc.read_values(
+        a=[_A1(b=_B1(c=_C1(d=10)))],
+        a__b=[_B2(c=_C2(y=20))],
+        session=test_session,
+    )
+    q_dunder_first = dc.read_values(
+        a__b=[_B2(c=_C2(y=20))],
+        a=[_A1(b=_B1(c=_C1(d=10)))],
+        session=test_session,
+    )
+    for chain in (q_nested_first, q_dunder_first):
+        assert chain.to_values(C("a__b__c").d) == [10]
+        assert chain.to_values(C("a__b__c").y) == [20]
