@@ -791,19 +791,15 @@ def test_union_widens_list_and_dict_of_models(test_session, fresh_model_store):
         left.select("id", "pets").union(bad)
 
 
-def test_deserialize_caches_synthetic_models(fresh_model_store, mocker):
-    import datachain.lib.signal_schema as signal_schema_mod
-
+def test_deserialize_caches_synthetic_models(fresh_model_store):
     meta_a = _m("StudioMeta", x=(int, ...))
     saved_a = SignalSchema({"m": meta_a}).serialize()
     meta_b = _m("StudioMeta", x=(int, ...), y=(str, ...))
     assert ModelStore.get("StudioMeta", 1) is meta_b
 
-    spy = mocker.spy(signal_schema_mod, "create_feature_model")
     restored_1 = SignalSchema.deserialize(saved_a).values["m"]
     restored_2 = SignalSchema.deserialize(saved_a).values["m"]
     assert restored_1 is restored_2 and restored_1 is not meta_b
-    assert spy.call_count == 1
 
     ca = _m("StudioChild", a=(int, ...))
     outer_saved_a = SignalSchema({"o": _m("StudioOuter", child=(ca, ...))}).serialize()
@@ -941,11 +937,18 @@ def test_union_regression_edge_cases(test_session, fresh_model_store):
         session=test_session,
     )
     opt_u = c_opt_a.union(c_opt_b)
-    assert opt_u.order_by("id").to_list("id", "f._type_tag") == [
-        (1, "OptTagB"),
+    expected_opt_rows = [
+        (1, opt_b(x=1, note=None)),
         (2, None),
-        (3, "OptTagB"),
+        (3, opt_b(x=3, note="hi")),
     ]
+    assert opt_u.order_by("id").to_list("id", "f") == expected_opt_rows
+    reloaded_opt = dc.read_dataset(opt_u.persist().name, session=test_session)
+    assert reloaded_opt.order_by("id").to_list("id", "f") == expected_opt_rows
+    assert reloaded_opt.filter(func.isnone("f")).to_values("id") == [2]
+    assert reloaded_opt.filter(func.not_(func.isnone("f"))).order_by("id").to_values(
+        "id"
+    ) == [1, 3]
 
     # 4. Incompatible File added-field ownership is rejected.
     class OverrideDeletedFile(File):
@@ -1969,29 +1972,19 @@ def test_deserialize_read_order_preserves_required_vs_optional(fresh_model_store
     assert restored_alias_req is not AliasOrderCheck
     assert restored_alias_req.model_fields["x"].annotation is int
 
-    # 4. Unresolvable forward-ref / NameError from get_annotations fails closed
-    # without raising during deserialization.
-    from unittest.mock import patch
-
-    from datachain.lib.signal_schema_compat import _is_legacy_promoted_field
+    # 4. Unresolvable forward-ref annotation fails closed during deserialization.
+    _LocalOptInt = int | None  # noqa: N806
 
     class ForwardRefCheck(DataModel):
-        x: int = None  # type: ignore[assignment]
+        x: "_LocalOptInt" = None
 
-    assert _is_legacy_promoted_field(
-        ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
-    )
-    with patch(
-        "datachain.lib.signal_schema_compat.inspect.get_annotations",
-        side_effect=NameError("TypeCheckingOnly"),
-    ):
-        assert not _is_legacy_promoted_field(
-            ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
-        )
-    with patch(
-        "datachain.lib.signal_schema_compat.inspect.get_annotations",
-        return_value={"x": typing.ForwardRef("TypeCheckingOnly")},
-    ):
-        assert not _is_legacy_promoted_field(
-            ForwardRefCheck, "x", ForwardRefCheck.model_fields["x"]
-        )
+    ForwardRefCheck.model_rebuild(_types_namespace={"_LocalOptInt": _LocalOptInt})
+    saved_fwd_req = {
+        "m": ModelStore.get_name(ForwardRefCheck),
+        "_custom_types": {
+            ModelStore.get_name(ForwardRefCheck): {"x": "int"},
+        },
+    }
+    restored_fwd = SignalSchema.deserialize(saved_fwd_req).values["m"]
+    assert restored_fwd is not ForwardRefCheck
+    assert restored_fwd.model_fields["x"].annotation is int

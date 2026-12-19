@@ -8,6 +8,7 @@ from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.sample import _is_orderable_leaf
 from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema_sql import schema_columns
 
 from .sample import _parse_seed, _resolve_sample_cols, _validate_output_col
 
@@ -82,7 +83,7 @@ def _validate_orderable_cols(
 ) -> None:
     for col_name, _ in specs:
         resolved = signals_schema.resolve(col_name)
-        leaf_cols = cast("list[Column]", resolved.db_signals(as_columns=True))
+        leaf_cols = cast("list[Column]", schema_columns(resolved))
         bad_leaves = [
             c.name.replace(DEFAULT_DELIMITER, ".")
             for c in leaf_cols

@@ -1,15 +1,14 @@
 import errno
-import functools
 import hashlib
-import inspect
 import io
 import logging
 import os
 import posixpath
 import re
 import stat
+import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
@@ -21,14 +20,14 @@ from urllib.parse import urlparse
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
 from fsspec.utils import stringify_path
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 import datachain.sql  # noqa: F401
 from datachain import json
 from datachain.client import fileslice
 from datachain.client.writeconfig import WriteConfig
 from datachain.fs.utils import path_to_fsspec_uri
-from datachain.lib.data_model import DataModel
+from datachain.lib.data_model import DataModel, inherited_added_fields
 from datachain.lib.file_export import (
     CONTENT_DIGEST_CHUNK_SIZE,  # noqa: F401
     EXPORT_FILES_MAX_THREADS,  # noqa: F401
@@ -41,6 +40,8 @@ from datachain.lib.file_export import (
     _symlink_depends_on,
     _write_local_plain,
 )
+from datachain.lib.schema.codec import annotation_contains_type
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainError, rebase_path
 from datachain.sql.types import JSON, Boolean, DateTime, Int, String
 from datachain.utils import TIME_ZERO, parent_path
@@ -329,21 +330,8 @@ class File(DataModel):
 
     # fields added after the first eight, with what older datasets read as
     _ADDED_COLUMNS: ClassVar[dict[str, Any]] = {"md5": "", "is_deleted": False}
-
-    @staticmethod
-    @functools.lru_cache(maxsize=1024)
-    def _class_inherits_added_field(model_cls: type, field: str) -> bool:
-        for base in model_cls.__mro__:
-            if base is File:
-                return True
-            if field in base.__dict__ or field in inspect.get_annotations(base):
-                return False
-        return False
-
-    @classmethod
-    def _inherits_added_field(cls, field: str) -> bool:
-        """Whether ``cls`` inherits ``File.<field>`` without overriding it."""
-        return File._class_inherits_added_field(cls, field)
+    _LEGACY_SERIALIZED_FIELDS: ClassVar[frozenset[str]] = frozenset({"vtype"})
+    _is_file_model: ClassVar[bool] = True
 
     def _has_inherited_md5(self) -> bool:
         return (
@@ -1034,7 +1022,7 @@ class File(DataModel):
     def _check_cloud_virtual_backing(self, dst: str) -> None:
         if not self.location:
             return
-        from datachain.lib.dc.to_storage import _canonical_cloud_uri
+        from datachain.lib.file_export import _canonical_cloud_uri
 
         backing = VFileRegistry.parent(self, self.location)  # type: ignore[arg-type]
         if (
@@ -2732,3 +2720,118 @@ def get_file_type(type_: FileType = "binary") -> type[File]:
         file = AudioFile
 
     return file
+
+
+_FILE_BEARING_FIELDS: MutableMapping[type[BaseModel], tuple[str, ...]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _file_bearing_fields(model: type[BaseModel]) -> tuple[str, ...]:
+    if (cached := _FILE_BEARING_FIELDS.get(model)) is not None:
+        return cached
+    fields = tuple(
+        name
+        for name, finfo in model.model_fields.items()
+        if finfo.annotation is not None
+        and annotation_contains_type(finfo.annotation, File)
+    )
+    if getattr(model, "__pydantic_complete__", True):
+        _FILE_BEARING_FIELDS[model] = fields
+    return fields
+
+
+def _set_file_stream(
+    obj: Any,
+    catalog: "Catalog",
+    cache: bool = False,
+    download_cb: Callback = DEFAULT_CALLBACK,
+    _seen: set[int] | None = None,
+) -> None:
+    seen = _seen if _seen is not None else set()
+    if id(obj) in seen:
+        return
+    seen.add(id(obj))
+    if isinstance(obj, File):
+        obj._set_stream(catalog, caching_enabled=cache, download_cb=download_cb)
+    if isinstance(obj, BaseModel):
+        for field in _file_bearing_fields(type(obj)):
+            _set_file_stream(getattr(obj, field), catalog, cache, download_cb, seen)
+    elif isinstance(obj, Mapping):
+        for key, value in obj.items():
+            _set_file_stream(key, catalog, cache, download_cb, seen)
+            _set_file_stream(value, catalog, cache, download_cb, seen)
+    elif isinstance(obj, (set, Sequence)) and not isinstance(obj, (str, bytes)):
+        for value in obj:
+            _set_file_stream(value, catalog, cache, download_cb, seen)
+
+
+def make_file_stream_setter(
+    schema: SignalSchema,
+) -> Callable[..., None]:
+    """Compile a per-row setter attaching catalog streams to ``File``s in ``schema``."""
+    params = {
+        name: name in schema.setup_func
+        for name, anno in schema.values.items()
+        if name in schema.setup_func or annotation_contains_type(anno, File)
+    }
+    if not params:
+
+        def _noop(
+            objs: Sequence[Any],
+            catalog: "Catalog",
+            cache: bool = False,
+            download_cb: Callback = DEFAULT_CALLBACK,
+        ) -> None:
+            return
+
+        return _noop
+
+    names = tuple(schema.values)
+
+    def _apply(
+        objs: Sequence[Any],
+        catalog: "Catalog",
+        cache: bool = False,
+        download_cb: Callback = DEFAULT_CALLBACK,
+    ) -> None:
+        for obj, name in zip(objs, names, strict=True):
+            if (is_setup := params.get(name)) is None:
+                continue
+            if is_setup and not isinstance(obj, BaseModel):
+                continue
+            _set_file_stream(obj, catalog, cache, download_cb)
+
+    return _apply
+
+
+def set_file_streams(
+    schema: SignalSchema,
+    objs: Sequence[Any],
+    catalog: "Catalog",
+    cache: bool = False,
+    download_cb: Callback = DEFAULT_CALLBACK,
+) -> None:
+    """Give every ``File`` reachable from ``objs`` its catalog stream."""
+    make_file_stream_setter(schema)(objs, catalog, cache, download_cb)
+
+
+def get_file_signal(schema: SignalSchema) -> str | None:
+    """Return the first top-level ``File`` signal name in ``schema``, if any."""
+    return next(
+        (
+            name
+            for name, node in schema.graph.roots.items()
+            if node.kind == "model"
+            and node.model_cls is not None
+            and issubclass(node.model_cls, File)
+        ),
+        None,
+    )
+
+
+def clone_without_file_signals(schema: SignalSchema) -> SignalSchema:
+    """Return a copy of ``schema`` dropping legacy top-level flat ``File`` fields."""
+    base = File._datachain_column_types.keys() - inherited_added_fields(File)
+    drop = File._datachain_column_types.keys() if base <= schema.values.keys() else base
+    return SignalSchema({k: v for k, v in schema.values.items() if k not in drop})

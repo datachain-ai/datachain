@@ -1,55 +1,73 @@
 import hashlib
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy
+from pydantic import BaseModel
 
 from datachain.error import RowEncodeError
-from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
+from datachain.lib.convert.flatten import flatten_value
 from datachain.lib.data_model import DataType, is_chain_type, validate_chain_type
-from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.file import File
+from datachain.lib.signal_schema import SignalSchema, make_record_presence_inferrer
 from datachain.lib.udf import output_value_error
-from datachain.lib.utils import (
-    DataChainParamsError,
-    assert_unique_export_columns,
-)
+from datachain.lib.utils import DataChainParamsError
 from datachain.query import Session
-from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema_sql import schema_columns
 
 if TYPE_CHECKING:
-    from typing_extensions import ParamSpec
-
     from .datachain import DataChain
-
-    P = ParamSpec("P")
 
 
 def _flatten_record(
-    record: dict, plan: dict[str, tuple[Any, list[str]]], signal_schema: SignalSchema
+    record: dict,
+    plan: dict[str, tuple[Any, list[str], type[BaseModel] | None, bool]],
+    infer_tags: Callable[[dict[str, Any]], None] | None,
 ) -> dict:
     """Flatten model and union field values into their DB columns, e.g.
     {"person": Person(...)} -> {"person__name": "Alice", ...}. Plain scalars and
     already-flattened keys (e.g. "person__name") pass through unchanged.
     """
     flattened: dict[str, Any] = {}
-
     for key, value in record.items():
         if (entry := plan.get(key)) is not None:
-            anno, db_columns = entry
+            anno, db_columns, model_cls, is_required_model = entry
+            if (
+                model_cls is not None
+                and value is not None
+                and not isinstance(value, model_cls)
+                and not (
+                    is_required_model
+                    and isinstance(value, File)
+                    and issubclass(model_cls, File)
+                    and type(value).model_fields.keys() == model_cls.model_fields.keys()
+                )
+            ):
+                raise DataChainParamsError(
+                    f"Expected model value of type {model_cls.__name__} for signal "
+                    f"{key!r}, got {type(value).__name__}"
+                )
             flattened.update(zip(db_columns, flatten_value(value, anno), strict=True))
         else:
             flattened[key] = value
-
-    signal_schema.infer_type_tags(flattened)
+    if infer_tags is not None:
+        infer_tags(flattened)
     return flattened
 
 
-def _flatten_plan(signal_schema: SignalSchema) -> dict[str, tuple[Any, list[str]]]:
-    """Model and union signals with their DB columns."""
+def _flatten_plan(
+    signal_schema: SignalSchema,
+) -> dict[str, tuple[Any, list[str], type[BaseModel] | None, bool]]:
+    """Model and union signals mapped to ``(anno, db_cols, model_cls, required)``."""
     return {
-        key: (anno, cast("list[str]", signal_schema.db_signals(name=key)))
-        for key, anno in signal_schema.values.items()
-        if union_layout(anno) is not None or classify_field(anno).is_model
+        name: (
+            root.typ,
+            [n.db_name for n in root.iter_leaves()],
+            root.model_cls,
+            root.kind == "model",
+        )
+        for name, root in signal_schema.graph.roots.items()
+        if not root.is_leaf
     }
 
 
@@ -95,6 +113,7 @@ def create_records_dataset(
     session: Session | None = None,
     settings: dict | None = None,
     in_memory: bool = False,
+    signal_schema: SignalSchema | None = None,
 ) -> "DataChain":
     """Create a temp dataset from pre-flattened records with caller-supplied
     ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
@@ -114,17 +133,18 @@ def create_records_dataset(
             )
 
     name = session.generate_temp_dataset_name()
-    signal_schema = SignalSchema(schema)
+    if signal_schema is None:
+        signal_schema = SignalSchema(schema)
     columns = [
         sqlalchemy.Column(c.name, c.type)  # type: ignore[union-attr]
-        for c in signal_schema.db_signals(as_columns=True)
+        for c in schema_columns(signal_schema)
     ]
 
     dsr = catalog.create_dataset(
         name,
         catalog.metastore.default_project,
         columns=columns,
-        feature_schema=signal_schema.clone_without_sys_signals().serialize(),
+        feature_schema=signal_schema.serialize(include_sys=False),
         content_hash=content_hash,
     )
 
@@ -240,14 +260,14 @@ def read_records(
     elif not to_insert:
         to_insert = []
 
+    from .utils import Sys
+
     signal_schema = SignalSchema(schema)
-    assert_unique_export_columns(
-        [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
-        DEFAULT_DELIMITER,
-    )
+    signal_schema.validate(allow_sys=schema.get("sys") is Sys, with_sys=True)
     flat: Iterable[dict] = to_insert
     if plan := _flatten_plan(signal_schema):
-        flat = (_flatten_record(rec, plan, signal_schema) for rec in to_insert)
+        infer_tags = make_record_presence_inferrer(signal_schema.graph)
+        flat = (_flatten_record(rec, plan, infer_tags) for rec in to_insert)
     content_hash: str | None = None
     if isinstance(to_insert, (list, tuple)):
         flat = list(flat)
@@ -260,4 +280,5 @@ def read_records(
         session=session,
         settings=settings,
         in_memory=in_memory,
+        signal_schema=signal_schema,
     )

@@ -36,8 +36,9 @@ from datachain.lib.data_model import (
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.graph import lookup_node, multiarm_root_error
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
+from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import aggregate
 from datachain.sql.types import DateTime as DCDateTime
 from datachain.sql.types import Float as DCFloat
@@ -50,13 +51,14 @@ from .func import (
     _enrich_and_bind,
     _is_null_literal,
     _source_is_nullable,
+    _TagAwareFunc,
     expand_func_binds,
     infer_col_type,
 )
 from .window import _ORDER_MODIFIERS, contains_window
 
 if TYPE_CHECKING:
-    from sqlalchemy import TableClause
+    from sqlalchemy.sql.selectable import TableClause
 
     from datachain import DataType
     from datachain.lib.signal_schema import SignalSchema
@@ -181,10 +183,10 @@ class _ConditionalAggFunc(Func):
             signals_schema is None
             or self.where is None
             or self._allow_non_scalar_with_where
-            or not self._db_cols
+            or not self.cols
         ):
             return
-        col_type = infer_col_type(signals_schema, self._db_cols[0])
+        col_type = infer_col_type(signals_schema, self.cols[0])
         if _is_non_scalar_type(col_type):
             type_name = getattr(col_type, "__name__", str(col_type))
             raise DataChainParamsError(
@@ -226,15 +228,19 @@ class _ConditionalAggFunc(Func):
             if isinstance(node, ColumnClause) and not node.is_literal:
                 if node.table is not None and node.table is not table:
                     continue
-                if (err := signals_schema.multiarm_root_error(node.name)) is not None:
+                col_node = lookup_node(
+                    signals_schema.graph, node.name, allow_dunder=True
+                )
+                if col_node is None or col_node.is_type_tag:
+                    continue
+                if (err := multiarm_root_error(col_node.dotted, col_node)) is not None:
                     raise err
-                col_type = signals_schema.get_column_type(node.name, with_subtree=True)
-                if ModelStore.is_pydantic(unwrap_optional(col_type)[0]):
-                    user_col = node.name.replace(DEFAULT_DELIMITER, ".")
+                if ModelStore.is_pydantic(unwrap_optional(col_node.typ)[0]):
                     raise DataChainParamsError(
                         f"Function {self.name} doesn't support complex object "
-                        f"columns like '{user_col}'. Use a leaf field (e.g., "
-                        f"'{user_col}.path') or use UDFs to operate on complex objects."
+                        f"columns like '{col_node.dotted}'. Use a leaf field (e.g., "
+                        f"'{col_node.dotted}.path') or use UDFs to operate on complex "
+                        "objects."
                     )
                 continue
             stack.extend(c for c in node.get_children() if isinstance(c, ClauseElement))
@@ -286,8 +292,8 @@ class _ConditionalAggFunc(Func):
         return self.inner(self._apply_where(cols[0] if cols else None, kwargs["where"]))
 
 
-class _CountFunc(_ConditionalAggFunc):
-    """``count`` of a tagged union counts present rows (``_type_tag`` not NULL)."""
+class _CountFunc(_TagAwareFunc, _ConditionalAggFunc):
+    """``count`` of a tagged union counts present rows."""
 
     _nullable = False
     _allow_non_scalar_with_where = True
@@ -302,27 +308,19 @@ class _CountFunc(_ConditionalAggFunc):
         pred = cond if val is None else sa_and(cond, val.is_not(None))
         return sa_case((pred, sa_literal(1)), else_=sa_null())
 
-    def get_column(
+    def _tag_column(
         self,
-        signals_schema: "SignalSchema | None" = None,
-        label: str | None = None,
-        table: "TableClause | None" = None,
+        tag: Column,
+        label: str | None,
+        signals_schema: "SignalSchema",
+        table: Any = None,
     ) -> Column:
-        col = self._db_cols[0] if self._db_cols else None
-        if signals_schema is not None and isinstance(col, str):
-            tag_path = signals_schema.type_tag_column(col)
-            if tag_path is not None:
-                tag = Column(tag_path)
-                tag.table = table
-                arg: ColumnElement[Any] = (
-                    self._apply_where(tag, self._resolve_where(signals_schema, table))
-                    if self.where is not None
-                    else tag
-                )
-                return self._finalize_column(
-                    sa_func.count(arg), Integer, label, signals_schema
-                )
-        return super().get_column(signals_schema, label, table)
+        arg: ColumnElement[Any] = (
+            self._apply_where(tag, self._resolve_where(signals_schema, table))
+            if self.where is not None
+            else tag
+        )
+        return self._finalize_column(sa_func.count(arg), Integer, label, signals_schema)
 
 
 def count(col: AggColT | None = None, *, where: WhereT | None = None) -> Func:
@@ -695,6 +693,18 @@ def xor_agg(col: str | Column | ColT) -> Func:
     )
 
 
+class _AggFunc(Func):
+    """Aggregate ``Func`` with first-column typing and explicit nullability."""
+
+    _nullable = True
+    is_agg = True
+
+    def _result_type_from_db_cols(
+        self, signals_schema: "SignalSchema"
+    ) -> "DataType | None":
+        return infer_col_type(signals_schema, self.cols[0]) if self.cols else None
+
+
 def _has_order_modifier(expr: Any) -> bool:
     return _any_in_expr(
         expr,
@@ -751,9 +761,7 @@ class _ArgExtremumFunc(_ConditionalAggFunc):
     def _result_type_from_db_cols(
         self, signals_schema: "SignalSchema"
     ) -> "DataType | None":
-        return (
-            infer_col_type(signals_schema, self._db_cols[0]) if self._db_cols else None
-        )
+        return infer_col_type(signals_schema, self.cols[0]) if self.cols else None
 
     def _validate_sql_func_columns(
         self,
@@ -762,7 +770,7 @@ class _ArgExtremumFunc(_ConditionalAggFunc):
         super()._validate_sql_func_columns(signals_schema)
         if not signals_schema:
             return
-        for role, arg in zip(("order", "tie_break"), self._db_cols[1:], strict=False):
+        for role, arg in zip(("order", "tie_break"), self.cols[1:], strict=False):
             col_type = infer_col_type(signals_schema, arg)
             if _is_non_scalar_type(col_type):
                 type_name = getattr(col_type, "__name__", str(col_type))

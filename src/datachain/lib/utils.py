@@ -8,7 +8,11 @@ from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal, Union, get_args, get_origin
 from typing import Literal as LiteralEx
 
-from datachain.error import DataChainError
+from datachain.error import (
+    DataChainColumnError,  # noqa: F401
+    DataChainError,  # noqa: F401
+    DataChainParamsError,  # noqa: F401
+)
 from datachain.lib.model_store import ModelStore
 
 
@@ -24,30 +28,6 @@ class AbstractUDF(ABC):
     @abstractmethod
     def teardown(self):
         pass
-
-
-class DataChainParamsError(DataChainError):
-    pass
-
-
-class DataChainColumnError(DataChainParamsError):
-    def __init__(self, col_name: str, msg: str):
-        super().__init__(f"Error for column {col_name}: {msg}")
-
-
-def assert_unique_export_columns(paths: "Sequence[Sequence[str]]", delimiter: str):
-    seen: dict[str, str] = {}
-    for path in paths:
-        parts = [p for p in path if p]
-        dotted = ".".join(parts)
-        flat = delimiter.join(parts)
-        if flat in seen:
-            raise DataChainColumnError(
-                dotted,
-                f"maps to the same export column as '{seen[flat]}'; "
-                "rename one of the columns",
-            )
-        seen[flat] = dotted
 
 
 def callable_name(obj: object) -> str:

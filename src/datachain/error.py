@@ -1,5 +1,113 @@
+from collections.abc import Sequence
+from typing import Any
+
+
 class DataChainError(RuntimeError):
     pass
+
+
+class DataChainParamsError(DataChainError):
+    pass
+
+
+class DataChainColumnError(DataChainParamsError):
+    def __init__(self, col_name: str, msg: str):
+        self.col_name = col_name
+        self.msg = msg
+        super().__init__(f"Error for column {col_name}: {msg}")
+
+    def __reduce__(self):
+        return (type(self), (self.col_name, self.msg))
+
+
+class UdfError(DataChainParamsError):
+    """Exception raised for UDF-related errors."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+        super().__init__(message)
+
+    def __str__(self) -> str:
+        return f"{self.__class__.__name__!s}: {self.message!s}"
+
+    def __reduce__(self) -> tuple[type, tuple]:
+        return self.__class__, (self.message,)
+
+
+class JsonSerializationError(UdfError):
+    def __init__(self, message: str, column_name: str, value_repr: str) -> None:
+        self.column_name = column_name
+        self.value_repr = value_repr
+        super().__init__(message)
+
+    def __reduce__(self) -> tuple[type, tuple]:
+        return self.__class__, (self.message, self.column_name, self.value_repr)
+
+
+class UnionSchemaMismatchError(DataChainParamsError, ValueError):
+    """Union input columns mismatch."""
+
+    @classmethod
+    def from_column_sets(
+        cls,
+        missing_left: set[str],
+        missing_right: set[str],
+    ) -> "UnionSchemaMismatchError":
+        def _describe(cols: set[str], side: str) -> str:
+            return f"{', '.join(sorted(cols))} only present in {side}"
+
+        parts = []
+        if missing_left:
+            parts.append(_describe(missing_left, "left"))
+        if missing_right:
+            parts.append(_describe(missing_right, "right"))
+
+        return cls(f"Cannot perform union. {'. '.join(parts)}")
+
+
+def format_merge_col(col: Any) -> str:
+    """Format a merge key reference for error messages without SQLAlchemy imports."""
+    if isinstance(col, str):
+        return col
+    if callable(getattr(col, "get_column", None)) and isinstance(
+        getattr(col, "name", None), str
+    ):
+        return f"{col.name}()"
+    if isinstance(sig := getattr(col, "__dict__", {}).get("_signal_name"), str):
+        return sig
+    if type(col).__name__ == "Column" and isinstance(getattr(col, "name", None), str):
+        return col.name.replace("__", ".")
+    if isinstance(getattr(col, "name", None), str) and hasattr(col, "_from_objects"):
+        return f"{col.name} expression"
+    return str(col)
+
+
+class DatasetMergeError(DataChainParamsError):
+    """Raised when merging two chains fails."""
+
+    def __init__(
+        self,
+        on: Any,
+        right_on: Any,
+        msg: str,
+    ):
+        """Build the error from the merge keys and the failure reason."""
+
+        def _get_str(val: Any) -> str:
+            if (
+                isinstance(val, str)
+                or callable(getattr(val, "get_column", None))
+                or hasattr(val, "_from_objects")
+                or not isinstance(val, Sequence)
+            ):
+                return format_merge_col(val)
+            return ", ".join(format_merge_col(col) for col in val)
+
+        on_str = _get_str(on)
+        right_on_str = (
+            ", right_on='" + _get_str(right_on) + "'" if right_on is not None else ""
+        )
+        super().__init__(f"Merge error on='{on_str}'{right_on_str}: {msg}")
 
 
 class SchemaDriftError(DataChainError):

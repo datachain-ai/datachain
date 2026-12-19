@@ -33,6 +33,7 @@ from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import Generator
 from datachain.query.pushdown import Narrowed, ReadRequest, kept_signals
+from datachain.query.schema_sql import schema_udf_spec
 from datachain.sql.types import JSON, Array
 from datachain.utils import safe_closing
 
@@ -287,7 +288,7 @@ def _is_json_leaf(t: Any) -> bool:
 
 
 def _col_json_kinds(name: str, anno: Any) -> tuple[bool, ...]:
-    spec = SignalSchema({name: anno}).to_udf_spec()
+    spec = schema_udf_spec(SignalSchema({name: anno}))
     return tuple(_is_json_leaf(t) for t in spec.values())
 
 

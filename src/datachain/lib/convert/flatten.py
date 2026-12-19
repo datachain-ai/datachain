@@ -107,9 +107,11 @@ def _flatten_model(model: type[BaseModel], obj: BaseModel, out: list) -> list:
     return out
 
 
-def union_value_match(obj, anno, cover_names: "Sequence[str]" = ()) -> bool:
+def union_value_match(
+    obj, anno, cover_names: "Sequence[str]" = (), cover_start: int = 0
+) -> bool:
     """Whether ``obj`` is a value of the tagged union ``anno`` rather than a model
-    covering the signals ``cover_names``, which is flattened field-wise."""
+    covering ``cover_names[cover_start:]``, which is flattened field-wise."""
     layout = union_layout(anno)
     if layout is None:
         return False
@@ -117,12 +119,14 @@ def union_value_match(obj, anno, cover_names: "Sequence[str]" = ()) -> bool:
         return True
     if any(_arm_matches(obj, arm) for arm in layout.arms):
         return True
-    return tuple(type(obj).model_fields) != tuple(cover_names)
+    return tuple(type(obj).model_fields) != tuple(cover_names[cover_start:])
 
 
 def flatten_value(value, anno) -> tuple:
     """Flatten ``value`` for a column of type ``anno``. A tagged union emits its
     ``_type_tag`` then every arm's columns, only the active arm populated."""
+    if "_compat_target" in type(value).__dict__:
+        value = value._to_compat()
     if (layout := union_layout(anno)) is not None:
         return tuple(_flatten_union(value, layout))
     kind = classify_field(anno)
@@ -130,7 +134,7 @@ def flatten_value(value, anno) -> tuple:
         if value is None:  # outer-merge pad
             return tuple(_emit_absent(kind.inner))
         if isinstance(value, BaseModel):
-            return flatten(value)
+            return tuple(_flatten_model(kind.inner, value, []))
     return (value,)
 
 

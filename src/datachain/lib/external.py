@@ -16,7 +16,8 @@ from datachain.error import ConcurrentDatasetModificationError, DataChainError
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.external_storage import is_local_storage_uri, resolve_storage_uri
 from datachain.lib.file import File
-from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.signal_schema import SignalSchema, make_row_flattener
+from datachain.query.schema_sql import schema_columns
 
 if TYPE_CHECKING:
     from datachain.catalog import Catalog
@@ -112,12 +113,13 @@ def apply_external_query_step(
     warehouse, file_schema = step.catalog.warehouse, SignalSchema({"file": File})
     columns = [
         sqlalchemy.Column(c.name, c.type)  # type: ignore[union-attr]
-        for c in file_schema.db_signals(as_columns=True)
+        for c in schema_columns(file_schema)
     ]
     temp_name = warehouse.temp_table_name()
     temp_tables.append(temp_name)
     table = warehouse.create_dataset_rows_table(temp_name, columns=columns)
-    enc, flat = warehouse.row_codec(columns).encode, file_schema.row_flattener()
+    enc = warehouse.row_codec(columns).encode
+    flat = make_row_flattener(file_schema.graph)
     rows = (enc(flat(f)) for f in files)
     warehouse.insert_stored_rows(table, [c.name for c in columns], rows)
     res = step_result(
