@@ -22,6 +22,7 @@ from datachain.lib.dataset_metadata import (
     read_dataset_metadata,
 )
 from datachain.lib.projects import get as get_project
+from datachain.lib.schema.resolver import reject_union_keys
 from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema
 from datachain.query import Session
@@ -302,13 +303,17 @@ def read_dataset(
     if delta:
         if delta_on is None:
             raise ValueError("'delta on' fields must be defined")
-        query.delta_spec = DeltaSpec(
+        spec = DeltaSpec(
             on=delta_on,
             right_on=delta_result_on,
             compare=delta_compare,
             delta_retry=delta_retry,
             delta_unsafe=delta_unsafe,
         )
+        reject_union_keys(
+            chain.signals_schema.graph, delta_on, "delta", allow_missing=True
+        )
+        query.delta_spec = spec
 
     return chain
 

@@ -36,10 +36,13 @@ from datachain.checkpoint import CheckpointStatus
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
 from datachain.dataset import DatasetRecord, create_dataset_full_name
 from datachain.delta import (
+    DeltaKeyHolders,
     checkpoint_version_matches,
     delta_disabled,
-    delta_key_changed_error,
     delta_params_hash,
+    transition_delta_mutate,
+    transition_delta_select,
+    transition_delta_udf,
 )
 from datachain.error import (
     JobAncestryDepthExceededError,
@@ -70,7 +73,7 @@ from datachain.lib.schema.errors import (
     SignalResolvingTypeError,
 )
 from datachain.lib.schema.expr import BoundExpr, bind_expr
-from datachain.lib.schema.graph import KeyPresence, SchemaGraph, validate_signal_names
+from datachain.lib.schema.graph import SchemaGraph, validate_signal_names
 from datachain.lib.schema.resolver import (
     common_keys,
     extract_col_ref,
@@ -109,12 +112,7 @@ from datachain.query.dataset import (
     RegenerateSystemColumns,
 )
 from datachain.query.merge_validate import MergeValidation
-from datachain.query.schema import (
-    DEFAULT_DELIMITER,
-    Column,
-    ColumnExpr,
-    ColumnMeta,
-)
+from datachain.query.schema import Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import (
@@ -181,6 +179,7 @@ if TYPE_CHECKING:
 
     from datachain.checkpoint import Checkpoint
     from datachain.lib.lerobot_dataset import LeRobotDataset
+    from datachain.lib.schema.graph import KeyPresence
     from datachain.lib.settings import LLMParams
 
     P = ParamSpec("P")
@@ -348,6 +347,7 @@ class DataChain:
         signal_schema: SignalSchema,
         setup: dict | None = None,
         _sys: bool = False,
+        _delta_key_holders: DeltaKeyHolders | None = None,
     ) -> None:
         """Don't instantiate this directly, use one of the from_XXX constructors."""
         self._settings = settings
@@ -356,6 +356,9 @@ class DataChain:
         self.signals_schema = signal_schema
         self._setup: dict = setup or {}
         self._sys = _sys
+        self._delta_key_holders: dict[tuple[str, str], frozenset[str]] = (
+            dict(_delta_key_holders) if _delta_key_holders else {}
+        )
 
     def __repr__(self) -> str:
         """Return a string representation of the chain."""
@@ -544,6 +547,7 @@ class DataChain:
         settings: Settings | None = None,
         signal_schema=None,
         _sys=None,
+        _delta_key_holders: DeltaKeyHolders | None = None,
     ) -> "Self":
         if query is None:
             query = self._query.clone(new_table=False)
@@ -553,12 +557,15 @@ class DataChain:
             signal_schema = self.signals_schema
         if _sys is None:
             _sys = self._sys
+        if _delta_key_holders is None:
+            _delta_key_holders = self._delta_key_holders
         return type(self)(
             query,
             settings,
             signal_schema=signal_schema,
             setup=self._setup,
             _sys=_sys,
+            _delta_key_holders=_delta_key_holders,
         )
 
     def settings(
@@ -1480,6 +1487,13 @@ class DataChain:
             | udf_obj.output
         )
         signal_schema.graph.validate_collisions(with_sys=False)
+        _, _, holders = transition_delta_udf(
+            self.signals_schema.graph,
+            udf_obj.output.graph,
+            self._delta_key_specs(),
+            self._delta_key_holders,
+            kind="map",
+        )
         return self._evolve(
             query=self._query.add_signals(
                 udf_obj.to_udf_wrapper(
@@ -1490,6 +1504,7 @@ class DataChain:
                 **self._settings.to_dict(),
             ),
             signal_schema=signal_schema,
+            _delta_key_holders=holders,
         )
 
     def fill_map(
@@ -1763,8 +1778,12 @@ class DataChain:
         """
         udf_obj = self._udf_to_obj(Generator, func, params, output, signal_map)
         udf_obj.output.validate(allow_sys=False, with_sys=True)
-        udf_obj.delta_key, udf_obj.delta_key_presence = self._delta_key_columns(
-            udf_obj.output
+        udf_obj.delta_key, udf_obj.delta_key_presence, holders = transition_delta_udf(
+            self.signals_schema.graph,
+            udf_obj.output.graph,
+            self._delta_key_specs(),
+            self._delta_key_holders,
+            kind="gen",
         )
         return self._evolve(
             query=self._query.generate(
@@ -1775,41 +1794,18 @@ class DataChain:
                 **self._settings.to_dict(),
             ),
             signal_schema=SignalSchema({"sys": Sys}) | udf_obj.output,
+            _delta_key_holders=holders,
         )
 
-    def _delta_key_specs(self) -> list[tuple[list[str], list[str]]]:
+    def _delta_key_specs(self) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
         """Source and result key fields of each delta source, unless unsafe."""
         if self.delta_unsafe:
             return []
-        specs = []
-        for source in self._query.delta_sources():
-            spec = source.delta_spec
-            assert spec is not None
-            on = [spec.on] if isinstance(spec.on, str) else list(spec.on)
-            result_on = spec.right_on or spec.on
-            specs.append(
-                (on, [result_on] if isinstance(result_on, str) else list(result_on))
-            )
-        return specs
-
-    def _delta_key_columns(
-        self, output: SignalSchema
-    ) -> tuple[list[tuple[str, str]], list[tuple[KeyPresence, KeyPresence]]]:
-        """Input/output key columns and optional-model presence a `gen` must keep."""
-        pairs: list[tuple[str, str]] = []
-        presence: list[tuple[KeyPresence, KeyPresence]] = []
-        for on, result_on in self._delta_key_specs():
-            for key in (on, result_on):  # the key may already be renamed
-                try:
-                    columns, present = pair_keys(
-                        self.signals_schema.graph, key, output.graph, result_on
-                    )
-                    pairs.extend(columns)
-                    presence.extend(present)
-                    break
-                except (SignalResolvingError, DataChainParamsError):
-                    continue
-        return list(dict.fromkeys(pairs)), list(dict.fromkeys(presence))
+        return [
+            (source.delta_spec.on_keys, source.delta_spec.result_on_keys)
+            for source in self._query.delta_sources()
+            if source.delta_spec is not None
+        ]
 
     @delta_disabled
     def agg(
@@ -2171,6 +2167,9 @@ class DataChain:
         return self._evolve(
             query=self._query.select(*columns),
             signal_schema=new_schema,
+            _delta_key_holders=transition_delta_select(
+                self._delta_key_specs(), new_schema.graph, self._delta_key_holders
+            ),
         )
 
     def select_except(self, *args: str | Column) -> "Self":
@@ -2194,6 +2193,9 @@ class DataChain:
         return self._evolve(
             query=self._query.select(*columns),
             signal_schema=new_schema,
+            _delta_key_holders=transition_delta_select(
+                self._delta_key_specs(), new_schema.graph, self._delta_key_holders
+            ),
         )
 
     @delta_disabled  # type: ignore[arg-type]
@@ -2352,43 +2354,18 @@ class DataChain:
                 resolved_kwargs[col_name] = resolved.column()
         return resolved_kwargs
 
-    def _has_delta_key(self, key: str) -> bool:
-        try:
-            return (
-                lookup_node(self.signals_schema.graph, key, allow_dunder=True)
-                is not None
+    def _check_delta_key_mutation(
+        self, method: str, kwargs: dict[str, Any]
+    ) -> dict[tuple[str, str], frozenset[str]]:
+        if specs := self._delta_key_specs():
+            return transition_delta_mutate(
+                self.signals_schema.graph,
+                specs,
+                method,
+                kwargs,
+                self._delta_key_holders,
             )
-        except SignalResolvingError:
-            return False
-
-    def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
-        db_kwargs = [
-            (name, ColumnMeta.to_db_name(name), value) for name, value in kwargs.items()
-        ]
-        protected: list[tuple[str, set[str]]] = []
-        for on, result_on in self._delta_key_specs():
-            for key, result_key in zip(on, result_on, strict=True):
-                path = ColumnMeta.to_db_name(result_key)
-                source_path = ColumnMeta.to_db_name(key)
-                protected.append((path, {path, source_path}))
-                if source_path != path and not self._has_delta_key(result_key):
-                    protected.append((source_path, {source_path}))
-        for name, target, value in db_kwargs:
-            for key, sources in protected:
-                if key == target or key.startswith(target + DEFAULT_DELIMITER):
-                    suffix = key[len(target) :]
-                    unchanged = (
-                        isinstance(value, Column) and value.name + suffix in sources
-                    )
-                elif target.startswith(key + DEFAULT_DELIMITER):
-                    suffix = target[len(key) :]
-                    unchanged = isinstance(value, Column) and any(
-                        value.name == source + suffix for source in sources
-                    )
-                else:
-                    continue
-                if not unchanged:
-                    raise delta_key_changed_error(name, method)
+        return self._delta_key_holders
 
     def _check_delta_window_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
         if (
@@ -2403,8 +2380,8 @@ class DataChain:
             )
 
     def _mutate(self, method: str, **kwargs) -> "Self":
+        holders = self._check_delta_key_mutation(method, kwargs)
         validate_signal_names(kwargs, allow_sys=False)
-        self._check_delta_key_mutation(method, kwargs)
         self._check_delta_window_mutation(method, kwargs)
 
         primitives = (bool, str, int, float)
@@ -2481,6 +2458,9 @@ class DataChain:
         return self._evolve(
             query=self._query.mutate(new_schema=new_schema, **mutated),
             signal_schema=new_schema,
+            _delta_key_holders=transition_delta_select(
+                self._delta_key_specs(), new_schema.graph, holders
+            ),
         )
 
     @property

@@ -1293,7 +1293,8 @@ class Generator(UDFBase):
                     if node is None and self.params is not None:
                         node = self.params.graph.by_db.get(column)
                     raise delta_key_changed_error(
-                        node.path[0] if node is not None else column, "gen()"
+                        node.path[0] if node is not None else column,
+                        f"{self.udf_kind}()",
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":
