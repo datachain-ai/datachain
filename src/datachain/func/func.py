@@ -4,9 +4,11 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
+from sqlalchemy import Float as sa_Float
 from sqlalchemy import Integer
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import column as sa_column
+from sqlalchemy import literal as sa_literal
 from sqlalchemy.sql import func as sa_func
 from sqlalchemy.sql.elements import (
     BindParameter,
@@ -31,6 +33,7 @@ from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
 from datachain.sql.functions import numeric
 from datachain.sql.functions.conversion import datetime_to_string
+from datachain.sql.types import Float as DCFloat
 from datachain.sql.types import SQLType
 
 from .base import Function
@@ -60,6 +63,21 @@ def _shield_col(element: Any, **_kw: Any) -> Any:
     col = sa_column(element.name, element.type)
     col.table = element.table
     return col
+
+
+def _promote_to_float(expr: ColumnElement[Any]) -> ColumnElement[Any]:
+    """Ensure a non-NULL SQL operand evaluates as Float64 on ClickHouse & SQLite."""
+    if _is_null_literal(expr):
+        return expr
+    if (
+        isinstance(expr, BindParameter)
+        and isinstance(expr.value, (int, float))
+        and not isinstance(expr.value, bool)
+    ):
+        return sa_literal(float(expr.value), type_=DCFloat())
+    if not isinstance(getattr(expr, "type", None), (DCFloat, sa_Float)):
+        return expr * sa_literal(1.0, type_=DCFloat())
+    return expr
 
 
 def _enrich_and_bind(
@@ -115,6 +133,24 @@ def _enrich_and_bind(
 
         expr = replacement_traverse(expr, {}, _post)
     return expr
+
+
+def _resolve_expr_operand(
+    col: "Function | ColumnElement[Any]",
+    signals_schema: "SignalSchema | None",
+    table: "TableClause | None",
+) -> ColumnElement[Any]:
+    """Resolve a ``Function`` or ``ColumnElement`` operand, binding ``table`` and
+    unwrapping any top-level ``Label``."""
+    if isinstance(col, Function):
+        resolved: ColumnElement[Any] = col.get_column(signals_schema, table=table)
+    else:
+        resolved = expand_func_binds(col, signals_schema, table=table)
+        if signals_schema is not None or table is not None:
+            resolved = _enrich_and_bind(resolved, signals_schema, table)
+    while isinstance(resolved, Label):
+        resolved = resolved.element
+    return resolved
 
 
 def expand_func_binds(
@@ -329,32 +365,62 @@ class Func(Function):  # noqa: PLW1641
 
     def __add__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("add", lambda a: a + other, [self])
+            return Func(
+                "add",
+                lambda a: a + other,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("add", lambda a1, a2: a1 + a2, [self, other])
 
     def __radd__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("add", lambda a: other + a, [self])
+            return Func(
+                "add",
+                lambda a: other + a,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("add", lambda a1, a2: a1 + a2, [other, self])
 
     def __sub__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("sub", lambda a: a - other, [self])
+            return Func(
+                "sub",
+                lambda a: a - other,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("sub", lambda a1, a2: a1 - a2, [self, other])
 
     def __rsub__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("sub", lambda a: other - a, [self])
+            return Func(
+                "sub",
+                lambda a: other - a,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("sub", lambda a1, a2: a1 - a2, [other, self])
 
     def __mul__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("mul", lambda a: a * other, [self])
+            return Func(
+                "mul",
+                lambda a: a * other,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("mul", lambda a1, a2: a1 * a2, [self, other])
 
     def __rmul__(self, other: ColT | float) -> "Func":
         if isinstance(other, (int, float)):
-            return Func("mul", lambda a: other * a, [self])
+            return Func(
+                "mul",
+                lambda a: other * a,
+                [self],
+                result_type=float if isinstance(other, float) else None,
+            )
         return Func("mul", lambda a1, a2: a1 * a2, [other, self])
 
     def __truediv__(self, other: ColT | float) -> "Func":
@@ -703,6 +769,7 @@ class Func(Function):  # noqa: PLW1641
         sql_type: Any,
         label: str | None,
         signals_schema: "SignalSchema | None" = None,
+        table: "TableClause | None" = None,
     ) -> Any:
         result: Any = func_col
 
@@ -713,7 +780,7 @@ class Func(Function):  # noqa: PLW1641
                 )
             result = result.over(
                 **self.window.to_over_kwargs(
-                    signals_schema, use_frame=self._uses_window_frame
+                    signals_schema, use_frame=self._uses_window_frame, table=table
                 )
             )
 
@@ -783,7 +850,9 @@ class Func(Function):  # noqa: PLW1641
             for a in self.args
         ]
         func_col = self._build_func_col(cols, args, kwargs, col_type, sql_type)
-        return self._finalize_column(func_col, sql_type, label, signals_schema)
+        return self._finalize_column(
+            func_col, sql_type, label, signals_schema, table=table
+        )
 
 
 class _TagAwareFunc(Func):
