@@ -824,18 +824,18 @@ def create_job(  # noqa: PLR0913
     catalog = get_catalog()
 
     query_type = "PYTHON" if query_file.endswith(".py") else "SHELL"
-    with open(query_file) as f:
+    with open(query_file, encoding="utf-8") as f:
         query = f.read()
 
     env_values = list(flatten(env)) if env else []
     environment = "\n".join(env_values) if env_values else ""
     if env_file:
-        with open(env_file) as f:
+        with open(env_file, encoding="utf-8") as f:
             environment = f.read() + "\n" + environment
 
     requirements = "\n".join(req) if req else ""
     if req_file:
-        with open(req_file) as f:
+        with open(req_file, encoding="utf-8") as f:
             requirements = f.read() + "\n" + requirements
 
     script_path = os.path.abspath(query_file)

@@ -1,3 +1,4 @@
+import json
 import sys
 from enum import Enum
 from typing import Any
@@ -65,3 +66,11 @@ def test_gen_datamodel_code_smoke_real_generator(monkeypatch, tmp_path):
     ]
     assert "DataModel.register" in code
     assert "spec =" in code
+
+
+@pytest.mark.filterwarnings("ignore::pydantic.warnings.PydanticDeprecatedSince20")
+def test_gen_datamodel_code_keeps_non_ascii_field_names(tmp_path):
+    input_path = tmp_path / "input.json"
+    input_path.write_text(json.dumps({"città": 1}), encoding="utf-8")
+
+    assert "città: int" in gen_datamodel_code(input_path, format="json")
