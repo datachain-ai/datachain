@@ -337,18 +337,21 @@ def pass_at_k(
 ) -> Func:
     """Return the unbiased ``pass@k`` estimator, ``1 - C(n - c, k) / C(n, k)``.
 
-    Pass aggregate expressions (like ``func.count()`` and ``func.sum(...)``)
-    inside ``group_by()``, or pre-aggregated count columns inside ``mutate()``.
+    Pass aggregate expressions (like ``func.count()`` and
+    ``func.count(where=...)``) or sibling count columns defined in the same
+    ``group_by()``, or pre-aggregated count columns inside ``mutate()``.
     Returns ``None`` if ``n`` or ``c`` is ``None``, bool, non-finite, or
     non-integral, or when ``k < 1``, ``n < k``, ``c < 0``, or ``c > n``; returns
     ``1.0`` when ``n - c < k``.
 
     Example:
         ```py
-        from datachain import evals, func
+        import datachain as dc
 
-        dc.group_by(
-            pass_at_5=evals.pass_at_k(func.count(), func.sum("passed"), 5),
+        trials.group_by(
+            n=dc.func.count(),
+            c=dc.func.count(where=dc.C("passed") == True),
+            pass_at_5=dc.evals.pass_at_k("n", "c", 5),
             partition_by="task_id",
         )
         ```
@@ -363,18 +366,21 @@ def pass_hat_k(
 ) -> Func:
     """Return the unbiased ``pass^k`` consistency estimator, ``C(c, k) / C(n, k)``.
 
-    Pass aggregate expressions (like ``func.count()`` and ``func.sum(...)``)
-    inside ``group_by()``, or pre-aggregated count columns inside ``mutate()``.
+    Pass aggregate expressions (like ``func.count()`` and
+    ``func.count(where=...)``) or sibling count columns defined in the same
+    ``group_by()``, or pre-aggregated count columns inside ``mutate()``.
     Returns ``None`` if ``n`` or ``c`` is ``None``, bool, non-finite, or
     non-integral, or when ``k < 1``, ``n < k``, ``c < 0``, or ``c > n``; returns
     ``0.0`` when ``c < k``.
 
     Example:
         ```py
-        from datachain import evals, func
+        import datachain as dc
 
-        dc.group_by(
-            pass_hat_4=evals.pass_hat_k(func.count(), func.sum("passed"), 4),
+        trials.group_by(
+            n=dc.func.count(),
+            c=dc.func.count(where=dc.C("passed") == True),
+            pass_hat_4=dc.evals.pass_hat_k("n", "c", 4),
             partition_by="task_id",
         )
         ```

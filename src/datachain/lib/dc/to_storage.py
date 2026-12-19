@@ -25,8 +25,10 @@ from datachain.lib.file_export import ExportPlacement as FileExportPlacement
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.tree_file import TreeFile
 from datachain.progress import tqdm
-from datachain.query.schema import DEFAULT_DELIMITER, C
+from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.sql.functions import path as pathfunc
+from datachain.sql.functions import string as stringfunc
+from datachain.utils import safe_closing
 
 if TYPE_CHECKING:
     from datachain.lib.dc.datachain import DataChain
@@ -103,12 +105,6 @@ def _preflight_to_storage(
         placement if placement is not None else "fullpath"
     )
 
-    if effective_placement == "filename":
-        filename_path_col = schema.to_db_col(f"{signal}.path")
-        named = chain._query.filter(C(filename_path_col).isnot(None))
-        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
-            raise ValueError("Files with the same name found")
-
     source_col = _resolve_file_db_col(schema, signal, "source")
     path_col = _resolve_file_db_col(schema, signal, "path")
     deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
@@ -120,10 +116,15 @@ def _preflight_to_storage(
             for info in schema.added_file_columns()
         )
     )
+    check_filename_collision = effective_placement == "filename"
     check_collision = effective_placement in ("filepath", "fullpath")
-    if has_inherited_deleted or check_collision:
+    if check_filename_collision or has_inherited_deleted or check_collision:
         db = chain._query.catalog.warehouse.db
         subq = chain._query.apply_steps().select().subquery()
+
+        if check_filename_collision:
+            filename_path_col = path_col or schema.to_db_col(f"{signal}.path")
+            _check_filename_collisions(db, subq, subq.c[filename_path_col], output)
 
         if has_inherited_deleted and deleted_col and deleted_col in subq.c:
             src_expr = (
@@ -141,12 +142,13 @@ def _preflight_to_storage(
                 .where(subq.c[deleted_col] == sqlalchemy.true())
                 .limit(1)
             )
-            if (deleted_row := next(iter(db.execute(stmt)), None)) is not None:
-                raise FileError(
-                    "object was deleted",
-                    deleted_row[0] or "",
-                    deleted_row[1] or "",
-                )
+            with safe_closing(db.execute(stmt)) as rows:
+                if (deleted_row := next(iter(rows), None)) is not None:
+                    raise FileError(
+                        "object was deleted",
+                        deleted_row[0] or "",
+                        deleted_row[1] or "",
+                    )
 
         if check_collision:
             _check_to_storage_collisions(
@@ -159,6 +161,70 @@ def _preflight_to_storage(
                 source_col,
                 path_col,
             )
+
+
+def _resolve_local_output(
+    output: str | os.PathLike[str],
+) -> tuple[str, bool, str | None, bool]:
+    from datachain.client.fsspec import Client
+    from datachain.client.local import FileClient
+
+    output_str = stringify_path(output)
+    if Client.get_implementation(output_str) is not FileClient:
+        return output_str, False, None, False
+    output_abs = os.path.abspath(FileClient.FS_CLASS._strip_protocol(output_str))
+    return (
+        output_str,
+        True,
+        output_abs,
+        _is_case_insensitive_dir(_realpath_local(output_abs)),
+    )
+
+
+def _check_filename_collisions(
+    db: Any, subq: Any, pth: Any, output: str | os.PathLike[str]
+) -> None:
+    _, is_local, _, case_insensitive = _resolve_local_output(output)
+    name_expr = pathfunc.name(pth)
+    group_expr = sqlalchemy.func.lower(name_expr) if case_insensitive else name_expr
+    dup_stmt = (
+        sqlalchemy.select(sqlalchemy.literal(1))
+        .select_from(subq)
+        .where(pth.isnot(None))
+        .group_by(group_expr)
+        .having(sqlalchemy.func.count() > 1)
+        .limit(1)
+    )
+    with safe_closing(db.execute(dup_stmt)) as rows:
+        if next(iter(rows), None) is not None:
+            raise ValueError("Files with the same name found")
+
+    if not is_local:
+        return
+
+    # SQL LOWER() is ASCII-only and does not normalize Unicode (NFC/NFD);
+    # only check Python canonical keys when non-ASCII basenames exist.
+    non_ascii_stmt = (
+        sqlalchemy.select(sqlalchemy.literal(1))
+        .select_from(subq)
+        .where(
+            pth.isnot(None),
+            stringfunc.regexp_replace(name_expr, "[ -~]+", "") != "",
+        )
+        .limit(1)
+    )
+    with safe_closing(db.execute(non_ascii_stmt)) as rows:
+        if next(iter(rows), None) is None:
+            return
+
+    names_stmt = sqlalchemy.select(name_expr).select_from(subq).where(pth.isnot(None))
+    seen: set[str] = set()
+    with safe_closing(db.execute(names_stmt)) as rows:
+        for (name,) in rows:
+            key = _relpath_key(str(name), case_insensitive=case_insensitive)
+            if key in seen:
+                raise ValueError("Files with the same name found")
+            seen.add(key)
 
 
 def _canonical_cloud_uri(uri: str) -> str:
@@ -332,16 +398,9 @@ def _preflight_rows(
     output: str | os.PathLike[str],
     placement: FileExportPlacement | None,
 ) -> None:
-    from datachain.client.fsspec import Client
     from datachain.client.local import FileClient
 
-    output_str = stringify_path(output)
-    is_local = Client.get_implementation(output_str) is FileClient
-    output_abs: str | None = None
-    case_insensitive = False
-    if is_local:
-        output_abs = os.path.abspath(FileClient.FS_CLASS._strip_protocol(output_str))
-        case_insensitive = _is_case_insensitive_dir(_realpath_local(output_abs))
+    output_str, is_local, output_abs, case_insensitive = _resolve_local_output(output)
 
     seen_exact: dict[tuple[Any, ...], frozenset[str]] = {}
     relpath_suffixes: list[str] = []
