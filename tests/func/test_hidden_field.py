@@ -1,7 +1,7 @@
 from typing import ClassVar
 
 import datachain as dc
-from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.model_store import ModelStore
 
 
 class InnerClass(dc.DataModel):
@@ -57,16 +57,46 @@ def test_datachain_show_include_hidden(capsys, test_session):
     assert output_lines == expected_lines
 
 
-def test_datachain_save(test_session):
-    inner = InnerClass(inner_value=1.1, hide_inner=1.2)
-    outer = OuterClass(outer_value=1.3, hide_outer=1.4, inner_object=inner)
+def test_datachain_reload_preserves_hidden_fields(
+    capsys, test_session, empty_model_store
+):
+    class _ReloadInner(dc.DataModel):
+        inner_value: float
+        hide_inner: float
 
-    ds = dc.read_values(outer=[outer], nums=[1], session=test_session).persist()
+        _hidden_fields: ClassVar[list[str]] = ["hide_inner"]
 
-    version = test_session.catalog.get_dataset(ds.name, versions=["1.0.0"]).get_version(
-        "1.0.0"
-    )
-    feature_schema = version.feature_schema
+    class _ReloadOuter(dc.DataModel):
+        outer_value: float
+        hide_outer: float
+        inner_object: _ReloadInner
 
-    hidden_fields = SignalSchema.get_flatten_hidden_fields(feature_schema)
-    assert hidden_fields == ["outer__hide_outer", "outer__inner_object__hide_inner"]
+        _hidden_fields: ClassVar[list[str]] = ["hide_outer"]
+
+    ds = dc.read_values(
+        outer=[
+            _ReloadOuter(
+                outer_value=1.3,
+                hide_outer=1.4,
+                inner_object=_ReloadInner(inner_value=1.1, hide_inner=1.2),
+            )
+        ],
+        nums=[1],
+        session=test_session,
+    ).persist()
+
+    ModelStore.remove(_ReloadOuter)
+    ModelStore.remove(_ReloadInner)
+    reloaded = dc.read_dataset(ds.name, session=test_session)
+
+    reloaded.show()
+    default_out = capsys.readouterr().out
+    assert "outer_value" in default_out
+    assert "inner_value" in default_out
+    assert "hide_outer" not in default_out
+    assert "hide_inner" not in default_out
+
+    reloaded.show(include_hidden=True)
+    full_out = capsys.readouterr().out
+    assert "hide_outer" in full_out
+    assert "hide_inner" in full_out

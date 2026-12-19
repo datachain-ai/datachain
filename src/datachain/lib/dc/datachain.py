@@ -26,6 +26,10 @@ from typing import (
 
 import sqlalchemy
 from pydantic import BaseModel
+from sqlalchemy.sql import operators as sa_operators
+from sqlalchemy.sql.elements import BindParameter, UnaryExpression
+from sqlalchemy.sql.sqltypes import NullType
+from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain import json, semver
 from datachain.checkpoint import CheckpointStatus
@@ -51,24 +55,31 @@ from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
-    TYPE_TAG_FIELD,
     DataModel,
     DataType,
     DataValue,
     StandardType,
-    arm_selector,
     dict_to_data_model,
 )
 from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileExporter
 from datachain.lib.file import ExportPlacement as FileExportPlacement
-from datachain.lib.model_store import ModelStore
-from datachain.lib.settings import Settings
-from datachain.lib.signal_schema import (
-    KeyPresence,
+from datachain.lib.schema.errors import (
+    AmbiguousSignalError,
     SignalResolvingError,
     SignalResolvingTypeError,
-    SignalSchema,
 )
+from datachain.lib.schema.expr import BoundExpr, bind_expr
+from datachain.lib.schema.graph import KeyPresence, SchemaGraph
+from datachain.lib.schema.resolver import (
+    common_keys,
+    extract_col_ref,
+    lookup_node,
+    pair_keys,
+    resolve_leaf_db_cols,
+    resolve_node,
+)
+from datachain.lib.settings import Settings
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import (
     Aggregator,
     BatchMapper,
@@ -97,7 +108,13 @@ from datachain.query.dataset import (
     PartitionByType,
     RegenerateSystemColumns,
 )
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.merge_validate import MergeValidation
+from datachain.query.schema import (
+    DEFAULT_DELIMITER,
+    Column,
+    ColumnExpr,
+    ColumnMeta,
+)
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import SQLType
 from datachain.utils import (
@@ -110,13 +127,17 @@ from datachain.utils import (
 )
 
 from .database import DEFAULT_DATABASE_BATCH_SIZE
-from .merge import MergeColType, MergeValidateType, _prepare_merge_keys
+from .merge import (
+    DatasetMergeError,
+    MergeColType,
+    MergeValidateType,
+    _prepare_merge_keys,
+)
 from .utils import (
     DatasetPrepareError,
     OutputType,
     Sys,
     is_studio,
-    resolve_columns,
 )
 
 logger = logging.getLogger("datachain")
@@ -131,6 +152,23 @@ DEFAULT_PARQUET_CHUNK_SIZE = 100_000
 # Frozen name for the temp similarity-score column (must be deterministic
 # across runs so chain hashes stay stable for checkpoint reuse).
 SIMILARITY_SCORE_COL_NAME = "sim_a4f74e9a"
+
+_ORDER_MODIFIERS = (
+    sa_operators.asc_op,
+    sa_operators.desc_op,
+    sa_operators.nulls_first_op,
+    sa_operators.nulls_last_op,
+)
+
+
+def _apply_order_modifier(expr: Any, *, nullable: bool, descending: bool) -> Any:
+    if isinstance(expr, UnaryExpression) and expr.modifier in _ORDER_MODIFIERS:
+        return expr
+    if nullable:
+        return sqlalchemy.nulls_last(
+            sqlalchemy.desc(expr) if descending else sqlalchemy.asc(expr)
+        )
+    return sqlalchemy.desc(expr) if descending else expr
 
 
 if TYPE_CHECKING:
@@ -179,10 +217,18 @@ class DataChainSchema(dict[str, DataType]):
     tree format.
     """
 
-    def __init__(self, signal_schema: SignalSchema) -> None:
+    def __init__(
+        self, signal_schema: SignalSchema, *, include_sys: bool = True
+    ) -> None:
         """Build the view from a ``SignalSchema``."""
         self._signal_schema = signal_schema
-        super().__init__(signal_schema.values)
+        self._include_sys = include_sys
+        values = (
+            signal_schema.values
+            if include_sys or "sys" not in signal_schema.values
+            else {k: v for k, v in signal_schema.values.items() if k != "sys"}
+        )
+        super().__init__(values)
 
     def __str__(self) -> str:
         """Return the printable schema tree."""
@@ -195,11 +241,9 @@ class DataChainSchema(dict[str, DataType]):
             include_hidden: Whether to include hidden fields from complex signals.
         """
         return {
-            ".".join(path): type_
-            for path, type_, has_subtree, _ in self._signal_schema.get_flat_tree(
-                include_hidden=include_hidden
-            )
-            if not has_subtree
+            node.dotted: node.typ
+            for node in self._signal_schema.graph.walk(include_hidden=include_hidden)
+            if node.is_leaf and (self._include_sys or node.path[0] != "sys")
         }
 
     def to_string(self, include_hidden: bool = True, indent: int = 2) -> str:
@@ -210,81 +254,17 @@ class DataChainSchema(dict[str, DataType]):
             indent: Number of spaces to indent nested fields.
         """
         file = io.StringIO()
-        self._signal_schema.print_tree(
+        target = (
+            self._signal_schema
+            if self._include_sys
+            else self._signal_schema.clone_without_sys_signals()
+        )
+        target.print_tree(
             indent=indent,
             include_hidden=include_hidden,
             file=file,
         )
         return file.getvalue().removesuffix("\n")
-
-
-def _paired_key(
-    left: SignalSchema, left_key: str, right: SignalSchema, right_key: str
-) -> tuple[list[tuple[str, str]], list[tuple[KeyPresence, KeyPresence]]] | None:
-    """Pair a key's fields by name and its Optional-model presence.
-
-    Presence distinguishes None from a model with all-null fields. Return None
-    when the key fields differ.
-    """
-    left_columns, left_nodes = left.key_columns(left_key)
-    right_columns, right_nodes = right.key_columns(right_key)
-    if left_columns.keys() != right_columns.keys():
-        return None
-    pairs = [(column, right_columns[path]) for path, column in left_columns.items()]
-    presence = [
-        (left.key_presence(left_key, path), right.key_presence(right_key, path))
-        for path in sorted(left_nodes | right_nodes)
-    ]
-    return pairs, presence
-
-
-def _paired_key_columns(
-    left: SignalSchema,
-    on: Sequence[str],
-    right: SignalSchema,
-    right_on: Sequence[str],
-) -> tuple[list[tuple[str, str]], list[tuple[KeyPresence, KeyPresence]]]:
-    """Pair the key columns of both sides by their path below each key, so model
-    fields match by name rather than by position, and pair the presence of each
-    ``Optional`` model node either side has, so None differs from a model whose
-    fields are all None.
-    """
-    pairs: list[tuple[str, str]] = []
-    presence: list[tuple[KeyPresence, KeyPresence]] = []
-    for left_key, right_key in zip(on, right_on, strict=True):
-        paired = _paired_key(left, left_key, right, right_key)
-        if paired is None:
-            raise DataChainParamsError(
-                f"'on' key {left_key!r} and 'right_on' key {right_key!r} have different"
-                " fields; the key must have the same shape on both sides"
-            )
-        pairs.extend(paired[0])
-        presence.extend(paired[1])
-    return pairs, presence
-
-
-def _common_key_columns(
-    left_schema: SignalSchema, right_schema: SignalSchema
-) -> tuple[list[tuple[str, str]], list[tuple[KeyPresence, KeyPresence]]]:
-    presence: list[tuple[KeyPresence, KeyPresence]] = []
-    other_columns = set(cast("list[str]", right_schema.db_signals()))
-    common_signals = [
-        c for c in cast("list[str]", left_schema.db_signals()) if c in other_columns
-    ]
-    if not common_signals:
-        raise DataChainParamsError("subtract(): no common columns")
-    signals = list(zip(common_signals, common_signals, strict=False))
-    for name in sorted(left_schema.values.keys() & right_schema.values.keys()):
-        paired = _paired_key(left_schema, name, right_schema, name)
-        if paired is None or not paired[1]:
-            continue
-        columns = {
-            *left_schema.resolve(name).db_signals(),
-            *right_schema.resolve(name).db_signals(),
-        }
-        signals = [(a, b) for a, b in signals if a not in columns] + paired[0]
-        presence.extend(paired[1])
-    return signals, presence
 
 
 class DataChain:
@@ -419,34 +399,32 @@ class DataChain:
         print(ds.schema)          # printable nested schema tree
         ```
         """
-        return DataChainSchema(self._effective_signals_schema)
+        return DataChainSchema(self.signals_schema, include_sys=self._sys)
+
+    def _resolve_column(self, name: str | Column, table: Any = None) -> Column:
+        try:
+            node = resolve_node(
+                self.signals_schema.graph,
+                name,
+                allow_dunder=True,
+                allow_tagged_root=False,
+            )
+        except AmbiguousSignalError:
+            raise
+        except SignalResolvingError as err:
+            raw, _ = extract_col_ref(name)
+            raise ValueError(f"Column with name {raw} not found in the schema") from err
+        return node.column(table=table)
 
     def column(self, name: str) -> Column:
         """Returns Column instance with a type if name is found in current schema,
         otherwise raises an exception.
         """
-        if "." in name:
-            name_path = name.split(".")
-        elif DEFAULT_DELIMITER in name:
-            name_path = name.split(DEFAULT_DELIMITER)
-        else:
-            name_path = [name]
-        for path, type_, _, _ in self.signals_schema.get_flat_tree():
-            if path == name_path:
-                if (err := self.signals_schema.multiarm_root_error(name)) is not None:
-                    raise err
-                return Column(name, python_to_sql(type_))
-
-        if (resolved := self.signals_schema.resolve_arm_path(name)) is not None:
-            return self.column(resolved)
-
-        raise ValueError(f"Column with name {name} not found in the schema")
+        return self._resolve_column(name)
 
     def c(self, column: str | Column) -> Column:
         """Returns Column instance attached to the current chain."""
-        c = self.column(column) if isinstance(column, str) else self.column(column.name)
-        c.table = self._query.table
-        return c
+        return self._resolve_column(column, table=self._query.table)
 
     @staticmethod
     def _named_expression_error(method: str, expr: object) -> DataChainParamsError:
@@ -464,7 +442,7 @@ class DataChain:
         signal_names: list[str] = []
         for name in names:
             if isinstance(name, Column):
-                signal_names.append(name.name.replace(DEFAULT_DELIMITER, "."))
+                signal_names.append(extract_col_ref(name)[0])
             elif isinstance(name, str):
                 signal_names.append(name)
             elif named_expressions and isinstance(name, (Func, ColumnExpr)):
@@ -551,7 +529,7 @@ class DataChain:
         if settings is None:
             settings = self._settings
         if signal_schema is None:
-            signal_schema = copy.deepcopy(self.signals_schema)
+            signal_schema = self.signals_schema
         if _sys is None:
             _sys = self._sys
         return type(self)(
@@ -887,7 +865,7 @@ class DataChain:
             content_hash = hashlib.sha256(
                 (content_hash + hash_salt).encode()
             ).hexdigest()
-        schema = self.signals_schema.clone_without_sys_signals().serialize()
+        schema = self.signals_schema.serialize(include_sys=False)
         metastore = self.session.catalog.metastore
         if metastore.is_default_project(self.project_name, self.namespace_name):
             project = metastore.default_project
@@ -993,7 +971,7 @@ class DataChain:
 
         if not result:
             # calculate chain if we already don't have result from checkpoint or delta
-            schema = self.signals_schema.clone_without_sys_signals().serialize()
+            schema = self.signals_schema.serialize(include_sys=False)
             result = self._evolve(
                 query=self._query.save(
                     name=name,
@@ -1796,8 +1774,8 @@ class DataChain:
         for on, result_on in self._delta_key_specs():
             for key in (on, result_on):  # the key may already be renamed
                 try:
-                    columns, present = _paired_key_columns(
-                        self.signals_schema, key, output, result_on
+                    columns, present = pair_keys(
+                        self.signals_schema.graph, key, output.graph, result_on
                     )
                     pairs.extend(columns)
                     presence.extend(present)
@@ -1921,10 +1899,12 @@ class DataChain:
             processed_partition_columns: list[ColumnExpr] = []
             for col in list_partition_by:
                 if isinstance(col, str):
-                    columns = self.signals_schema.db_signals(name=col, as_columns=True)
-                    if not columns:
-                        raise SignalResolvingError([col], "is not found")
-                    processed_partition_columns.extend(cast("list[Column]", columns))
+                    node = resolve_node(
+                        self.signals_schema.graph, col, allow_dunder=True
+                    )
+                    processed_partition_columns.extend(
+                        n.column() for n in node.iter_leaves()
+                    )
                 elif isinstance(col, Function):
                     column = col.get_column(self.signals_schema)
                     processed_partition_columns.append(column)
@@ -2020,14 +2000,40 @@ class DataChain:
                 return spec.input_columns()
         return None
 
-    def _extend_to_data_model(self, method_name, *args, **kwargs):
-        query_func = getattr(self._query, method_name)
+    def _scalar_column(self, col: str) -> Column:
+        if not isinstance(col, str):
+            raise SignalResolvingTypeError("select()", col)
+        node = resolve_node(self.signals_schema.graph, col)
+        leaves = [leaf.column() for leaf in node.iter_leaves()]
+        if len(leaves) != 1:
+            raise TypeError(
+                f"Expected a single scalar column, got {len(leaves)} for {col!r}"
+            )
+        return leaves[0]
 
-        new_schema = self.signals_schema.resolve(*args)
-        columns = new_schema.db_signals(as_columns=True)
-        return query_func(*columns, **kwargs)
+    def _bind_chain_expr(self, expr: ColumnExpr) -> BoundExpr:
+        plain_bind_params: list[BindParameter] = []
+        func_bind_replacements: dict[int, ColumnExpr] = {}
 
-    @resolve_columns
+        for element in iterate(expr):
+            if not isinstance(element, BindParameter):
+                continue
+            if isinstance(element.value, Function):
+                func_bind_replacements[id(element)] = element.value.get_column(
+                    self.signals_schema
+                )
+            else:
+                plain_bind_params.append(element)
+
+        if func_bind_replacements:
+            expr = replacement_traverse(
+                expr,
+                {"stop_on": plain_bind_params},
+                lambda element, **_kwargs: func_bind_replacements.get(id(element)),
+            )
+
+        return bind_expr(expr, self.signals_schema.graph)
+
     def order_by(self, *args, descending: bool = False) -> "Self":
         """Orders by specified set of columns.
 
@@ -2049,26 +2055,38 @@ class DataChain:
             for further details.
         """
         resolved: list[Any] = []
+        graph = self.signals_schema.graph
         for arg in args:
-            if isinstance(arg, str):
-                name = arg
-            elif isinstance(arg, Column):
-                name = arg.name
-            else:
-                name = None
-            wrapped = (
-                self.signals_schema.order_by_column(name, descending=descending)
-                if name is not None
-                else None
-            )
-            if wrapped is not None:
-                resolved.append(wrapped)
-            elif descending:
+            if isinstance(arg, Function):
+                col = arg.get_column(self.signals_schema)
                 resolved.append(
-                    sqlalchemy.desc(Column(arg) if isinstance(arg, str) else arg)
+                    _apply_order_modifier(
+                        col,
+                        nullable=bool(getattr(col.type, "dc_nullable", False)),
+                        descending=descending,
+                    )
                 )
+            elif isinstance(arg, ColumnExpr):
+                bound = self._bind_chain_expr(arg)
+                resolved.append(
+                    _apply_order_modifier(
+                        bound.sa_expr,
+                        nullable=bound.nullable,
+                        descending=descending,
+                    )
+                )
+            elif isinstance(arg, str):
+                node = resolve_node(graph, arg)
+                for leaf in node.iter_leaves():
+                    resolved.append(
+                        _apply_order_modifier(
+                            leaf.column(),
+                            nullable=leaf.is_nullable(),
+                            descending=descending,
+                        )
+                    )
             else:
-                resolved.append(arg)
+                raise SignalResolvingTypeError("order_by()", arg)
 
         return self._evolve(query=self._query.order_by(*resolved))
 
@@ -2093,12 +2111,10 @@ class DataChain:
             raise TypeError("distinct() expected at least 1 argument, got 0")
 
         # a union is atomic: dedup on the whole union, not a single arm slot
-        roots = [self.signals_schema.multiarm_union_root(a) or a for a in args]
-        return self._evolve(
-            query=self._query.distinct(
-                *self.signals_schema.resolve(*roots).db_signals()
-            )
+        cols = resolve_leaf_db_cols(
+            self.signals_schema.graph, *args, atomic_unions=True
         )
+        return self._evolve(query=self._query.distinct(*cols))
 
     def select(self, *args: str | Column, **kwargs) -> "Self":
         """Select only a specified set of signals.
@@ -2154,7 +2170,7 @@ class DataChain:
         )
 
     @delta_disabled  # type: ignore[arg-type]
-    def group_by(  # noqa: C901, PLR0912, PLR0915
+    def group_by(
         self,
         *args: Any,
         partition_by: (
@@ -2197,153 +2213,17 @@ class DataChain:
             )
 
         if partition_by is None:
-            partition_by = []
+            parts: Sequence[str | Func | ColumnExpr] = ()
         elif isinstance(partition_by, (str, Func, ColumnExpr)):
-            partition_by = [partition_by]
+            parts = (partition_by,)
         else:
-            partition_by = list(partition_by)
+            parts = list(partition_by)
 
-        validate_window_placement("group_by", *partition_by, *kwargs.values())
+        validate_window_placement("group_by", *parts, *kwargs.values())
 
-        partition_by_columns: list[Column] = []
-        seen_partition_cols: set[str] = set()
-
-        def add_partition_col(column: Column) -> None:
-            # a union's leaves share one enclosing _type_tag; add each column once
-            if column.name not in seen_partition_cols:
-                seen_partition_cols.add(column.name)
-                partition_by_columns.append(column)
-
-        signal_columns: list[Column] = []
-        schema_fields: dict[str, DataType] = {}
-        keep_columns: list[str] = []
-        partial_fields: list[str] = []  # Track specific fields for partial creation
-        schema_partition_by: list[str] = []
-        # Start counter past any existing gr_N columns and kwargs to avoid collisions
-        partition_counter = 0
-        for name in (*self.signals_schema.values, *kwargs):
-            if name.startswith("gr_"):
-                try:
-                    partition_counter = max(partition_counter, int(name[3:]) + 1)
-                except ValueError:
-                    pass
-
-        # a union is atomic, and C('v.int') means the same as 'v.int' here
-        partition_by = [
-            root
-            if isinstance(col, Column)
-            and (root := self.signals_schema.multiarm_union_root(col.name)) is not None
-            else col
-            for col in partition_by
-        ]
-
-        for col in partition_by:
-            if isinstance(col, str):
-                # a union is atomic: partition by the whole union, not one arm
-                union_root = self.signals_schema.multiarm_union_root(col)
-                if union_root is not None:
-                    col = union_root
-                columns = self.signals_schema.db_signals(name=col, as_columns=True)
-                if not columns:
-                    raise SignalResolvingError([col], "is not found")
-                for leaf in cast("list[Column]", columns):
-                    add_partition_col(leaf)
-                    # GROUP BY the ancestor sentinel so the result keeps _type_tag.
-                    sentinel = self.signals_schema.enclosing_type_tag(leaf.name)
-                    if sentinel:
-                        add_partition_col(Column(sentinel))
-
-                # For nested field references (e.g., "nested.level1.name"),
-                # we need to distinguish between:
-                # 1. References to fields within a complex signal (create partials)
-                # 2. Deep nested references that should be flattened
-                if "." in col:
-                    # Split the column reference to analyze it
-                    parts = col.split(".")
-                    parent_signal = parts[0]
-                    parent_type = self.signals_schema.values.get(parent_signal)
-
-                    if ModelStore.is_partial(parent_type):
-                        if parent_signal not in keep_columns:
-                            keep_columns.append(parent_signal)
-                        partial_fields.append(col)
-                        schema_partition_by.append(col)
-                    else:
-                        # BaseModel or other - add flattened columns directly
-                        for column in cast("list[Column]", columns):
-                            col_type = self.signals_schema.get_column_type(column.name)
-                            schema_fields[column.name] = col_type
-                        schema_partition_by.append(col)
-                else:
-                    # simple signal - but we need to check if it's a complex signal
-                    # complex signal - only include the columns used for partitioning
-                    col_type = self.signals_schema.get_column_type(
-                        col, with_subtree=True
-                    )
-                    if isinstance(col_type, type) and issubclass(col_type, BaseModel):
-                        # Complex signal - add only the partitioning columns
-                        for column in cast("list[Column]", columns):
-                            col_type = self.signals_schema.get_column_type(column.name)
-                            schema_fields[column.name] = col_type
-                        schema_partition_by.append(col)
-                    # Simple signal - keep the entire signal
-                    else:
-                        if col not in keep_columns:
-                            keep_columns.append(col)
-                        schema_partition_by.append(col)
-            elif isinstance(col, Function):
-                label = col.col_label
-                if not label:
-                    label = f"gr_{partition_counter}"
-                    partition_counter += 1
-                column = col.get_column(self.signals_schema, label=label)
-                add_partition_col(column)
-                signal_columns.append(column)
-                schema_fields[column.name] = column.type.python_type
-            elif isinstance(col, ColumnExpr):
-                col_label = f"gr_{partition_counter}"
-                partition_counter += 1
-                enriched = self.signals_schema.enrich_expr_types(col)
-                labeled = cast("Column", enriched.label(col_label))
-                inferred = sql_to_python(enriched)
-                add_partition_col(labeled)
-                signal_columns.append(labeled)
-                schema_fields[col_label] = inferred
-            else:
-                raise DataChainColumnError(
-                    col,
-                    (
-                        f"partition_by column {col} has type {type(col)}"
-                        " but expected str, Function, or ColumnExpr"
-                    ),
-                )
-
-        if not kwargs:
-            raise ValueError("At least one column should be provided for group_by")
-
-        partition_output_names = {c.name for c in signal_columns}
-        overlap = partition_output_names & set(kwargs.keys())
-        if overlap:
-            name = next(iter(overlap))
-            raise DataChainColumnError(
-                name,
-                f"partition_by name '{name}' conflicts with aggregation column name",
-            )
-
-        for col_name, func in kwargs.items():
-            if not isinstance(func, Func):
-                raise DataChainColumnError(
-                    col_name,
-                    f"Column {col_name} has type {type(func)} but expected Func object",
-                )
-            column = func.get_column(self.signals_schema, label=col_name)
-            signal_columns.append(column)
-            schema_fields[col_name] = func.get_result_type(self.signals_schema)
-
-        signal_schema = self.signals_schema.group_by(
-            schema_partition_by, signal_columns
+        signal_schema, signal_columns, partition_by_columns = (
+            self.signals_schema.plan_group_by(parts, kwargs)
         )
-
         return self._evolve(
             query=self._query.group_by(signal_columns, partition_by_columns),
             signal_schema=signal_schema,
@@ -2434,22 +2314,25 @@ class DataChain:
 
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
+        graph = self.signals_schema.graph
         resolved_kwargs = dict(kwargs)
         for col_name, expr in kwargs.items():
             if (
                 isinstance(expr, Column)
-                and (resolved := self.signals_schema.resolve_arm_path(expr.name))
-                is not None
+                and (resolved := lookup_node(graph, expr)) is not None
+                and resolved.db_name != expr.name
             ):
-                resolved_kwargs[col_name] = Column(ColumnMeta.to_db_name(resolved))
+                resolved_kwargs[col_name] = resolved.column()
         return resolved_kwargs
 
     def _has_delta_key(self, key: str) -> bool:
         try:
-            self.signals_schema.get_column_type(key, with_subtree=True)
+            return (
+                lookup_node(self.signals_schema.graph, key, allow_dunder=True)
+                is not None
+            )
         except SignalResolvingError:
             return False
-        return True
 
     def _check_delta_key_mutation(self, method: str, kwargs: dict[str, Any]) -> None:
         db_kwargs = [
@@ -2493,8 +2376,6 @@ class DataChain:
             )
 
     def _mutate(self, method: str, **kwargs) -> "Self":
-        from sqlalchemy.sql.sqltypes import NullType
-
         self._check_delta_key_mutation(method, kwargs)
         self._check_delta_window_mutation(method, kwargs)
 
@@ -2502,6 +2383,7 @@ class DataChain:
 
         try:
             kwargs = self._resolve_arm_columns(kwargs)
+            bound_exprs = {}
 
             for col_name, expr in kwargs.items():
                 if not isinstance(expr, (*primitives, Column, Func)):
@@ -2511,23 +2393,22 @@ class DataChain:
                             f"{method} value has type {type(expr)} but expected "
                             "bool, str, int, float, Column, Func, or ColumnExpr",
                         )
-                    expr = self.signals_schema.enrich_expr_types(expr)
-                    if isinstance(expr.type, NullType):
+                    bound = bind_expr(expr, self.signals_schema.graph)
+                    if isinstance(bound.sa_expr.type, NullType):
                         raise DataChainColumnError(
                             col_name,
-                            f"{method} cannot infer type for expression {expr}",
+                            f"{method} cannot infer type for "
+                            f"expression {bound.sa_expr}",
                         )
-                    kwargs[col_name] = expr
+                    kwargs[col_name] = bound.sa_expr
+                    bound_exprs[col_name] = bound
 
             mutated = {}
             schema = self.signals_schema
             for name, value in kwargs.items():
                 if isinstance(value, Column):
                     # renaming existing column
-                    signals = cast(
-                        "list[Column]",
-                        schema.db_signals(name=value.name, as_columns=True),
-                    )
+                    signals = schema.db_signals(name=value.name, as_columns=True)
                     for signal in signals:
                         mutated_name = signal.name.replace(value.name, name, 1)
                         mutated[mutated_name] = signal
@@ -2551,7 +2432,7 @@ class DataChain:
                     # such expressions keep their raw type uncoerced
                     if _is_coercible_sql_type(sql_type):
                         # nullable physical type so ClickHouse keeps the NULL
-                        if schema._expr_references_nullable(value):
+                        if bound_exprs[name].nullable:
                             sql_type = SQLType.as_nullable(sql_type)
                         value = sqlalchemy.type_coerce(value, sql_type)
                     mutated[name] = value  # type: ignore[assignment]
@@ -2603,10 +2484,9 @@ class DataChain:
         ``include_sentinels`` keeps the ``_type_tag`` discriminator, which round-trip
         formats (parquet) need to reconstruct a multi-arm union.
         """
-        headers, _ = self._effective_signals_schema.get_headers_with_length(
-            include_sentinels=include_sentinels
+        column_names = self._effective_signals_schema.user_signals(
+            include_sys=True, include_sentinels=include_sentinels
         )
-        column_names = [".".join(filter(None, header)) for header in headers]
 
         def column_chunks() -> Iterator[list[list[Any]]]:
             with safe_closing(
@@ -2653,9 +2533,15 @@ class DataChain:
 
     def to_records(self) -> list[dict[str, Any]]:
         """Convert every row to a dictionary."""
-        headers, _ = self._effective_signals_schema.get_headers_with_length()
-        assert_unique_export_columns(headers, DEFAULT_DELIMITER)
-        column_names = [DEFAULT_DELIMITER.join(filter(None, h)) for h in headers]
+        leaves = [
+            node
+            for node in self._effective_signals_schema.graph.walk(
+                include_sentinels=False
+            )
+            if node.is_leaf
+        ]
+        assert_unique_export_columns([n.path for n in leaves], DEFAULT_DELIMITER)
+        column_names = [n.db_name for n in leaves]
         return [dict(zip(column_names, row, strict=False)) for row in self.results()]
 
     def to_iter(
@@ -2703,14 +2589,14 @@ class DataChain:
             if cols
             else self._effective_signals_schema
         )
-        db_signals = signals_schema.db_signals()
+        db_signals = signals_schema.read_columns()
         with self._query.ordered_select(*db_signals).as_iterable() as rows:
             if signals_schema.plain_columns() is not None:
                 # plain scalars only: the db row already is the result
                 yield from map(tuple, rows)
                 return
             catalog, cache = self.session.catalog, self._settings.cache
-            read = signals_schema.row_reader(cast("list[str]", db_signals))
+            read = signals_schema.row_reader(db_signals)
             for row in rows:
                 objs = read(row)
                 signals_schema.set_file_streams(objs, catalog, cache)
@@ -2843,45 +2729,31 @@ class DataChain:
             ```
         )
         """
-        merged, _ = self._merge_with_renames(
-            right_ds, on, right_on, inner, full, rname, validate
-        )
-        return merged
-
-    def _merge_with_renames(
-        self,
-        right_ds: "DataChain",
-        on: MergeColType | Sequence[MergeColType],
-        right_on: MergeColType | Sequence[MergeColType] | None,
-        inner: bool,
-        full: bool,
-        rname: str = "right_",
-        validate: MergeValidateType | None = None,
-    ) -> "tuple[Self, dict[str, str]]":
         right_ds, ops, validation = _prepare_merge_keys(
             self, right_ds, on, right_on, validate
         )
+        merged, _ = self._join_with_renames(
+            right_ds, ops, inner, full, rname, validation
+        )
+        return merged
 
+    def _join_with_renames(
+        self,
+        right_ds: "DataChain",
+        ops: Sequence[ColumnExpr],
+        inner: bool,
+        full: bool,
+        rname: str = "right_",
+        validation: MergeValidation | None = None,
+    ) -> "tuple[Self, dict[str, str]]":
         # Note: merge drops sys signals from both sides, make sure to not include it
         # in the resulting schema
         signals_schema = self.signals_schema.clone_without_sys_signals()
         right_signals_schema = right_ds.signals_schema.clone_without_sys_signals()
 
-        def _model_tags(schema: "SignalSchema") -> tuple[tuple[str, str], ...]:
-            return tuple(
-                (
-                    ColumnMeta.to_db_name(k) + DEFAULT_DELIMITER + TYPE_TAG_FIELD,
-                    arm_selector(v),
-                )
-                for k, v in schema.values.items()
-                if ModelStore.is_pydantic(v)
-            )
-
-        merged, renames = signals_schema.merge_with_renames(
+        merged, renames, left_tags, right_tags = signals_schema.plan_merge(
             right_signals_schema, rname, left_nullable=full, right_nullable=not inner
         )
-        left_tags = _model_tags(signals_schema) if full else ()
-        right_tags = _model_tags(right_signals_schema) if not inner else ()
         query = self._query.join(
             right_ds._query,
             sqlalchemy.and_(*ops),
@@ -2894,6 +2766,30 @@ class DataChain:
             validation=validation,
         )
         return self._evolve(query=query, signal_schema=merged), renames
+
+    def _join_on_db_cols(
+        self,
+        right_ds: "DataChain",
+        left_cols: Sequence[str],
+        right_cols: Sequence[str],
+        inner: bool,
+        full: bool,
+        rname: str = "right_",
+    ) -> "tuple[Self, dict[str, str]]":
+        """Join two chains directly on pre-resolved physical DB leaf columns."""
+        if len(left_cols) != len(right_cols):
+            raise DatasetMergeError(
+                left_cols, right_cols, "'on' and 'right_on' must have the same length'"
+            )
+        if self._query.table.name == right_ds._query.table.name:
+            right_ds = right_ds.clone()
+        lg, rg = self.signals_schema.graph, right_ds.signals_schema.graph
+        lt, rt = self._query.table, right_ds._query.table
+        ops = [
+            lg.by_db[lc].column(table=lt) == rg.by_db[rc].column(table=rt)
+            for lc, rc in zip(left_cols, right_cols, strict=True)
+        ]
+        return self._join_with_renames(right_ds, ops, inner, full, rname)
 
     @delta_disabled
     def union(self, other: "Self", *, widen: bool = True) -> "Self":
@@ -2949,12 +2845,13 @@ class DataChain:
 
         presence: list[tuple[KeyPresence, KeyPresence]] = []
         if on is None and right_on is None:
-            signals, presence = _common_key_columns(
-                self._effective_signals_schema, other._effective_signals_schema
+            signals, presence = common_keys(
+                self._effective_signals_schema.graph,
+                other._effective_signals_schema.graph,
             )
         elif on is not None and right_on is None:
-            signals, presence = _paired_key_columns(
-                self.signals_schema, on, other.signals_schema, on
+            signals, presence = pair_keys(
+                self.signals_schema.graph, on, other.signals_schema.graph, on
             )
         elif on is None and right_on is not None:
             raise DataChainParamsError(
@@ -2969,8 +2866,8 @@ class DataChain:
                 raise DataChainParamsError(
                     "'on' and 'right_on' must have the same length"
                 )
-            signals, presence = _paired_key_columns(
-                self.signals_schema, on, other.signals_schema, right_on
+            signals, presence = pair_keys(
+                self.signals_schema.graph, on, other.signals_schema.graph, right_on
             )
         return self._evolve(
             query=self._query.subtract(other._query, signals, presence)  # type: ignore[arg-type]
@@ -3101,21 +2998,15 @@ class DataChain:
         on_file_signals = ["source", "path"]
         right_on = right_on or on
 
-        def _has_file_is_deleted(chain: "DataChain", signal: str) -> bool:
-            try:
-                db_col = chain.signals_schema.to_db_col(f"{signal}.is_deleted")
-            except SignalResolvingError:
-                return False
-            return any(
-                info.field == "is_deleted"
-                and DEFAULT_DELIMITER.join(info.path) == db_col
-                for info in chain.signals_schema.added_file_columns()
-            )
+        def _has_is_deleted(graph: SchemaGraph, name: str) -> bool:
+            node = lookup_node(graph, f"{name}.is_deleted")
+            return node is not None and node.added_file_owner is not None
 
         # Keep "etag" last so `_by_md5` replaces it when both files carry MD5.
         compare_file_signals = (
             ["version", "is_deleted", "etag"]
-            if _has_file_is_deleted(self, on) and _has_file_is_deleted(other, right_on)
+            if _has_is_deleted(self.signals_schema.graph, on)
+            and _has_is_deleted(other.signals_schema.graph, right_on)
             else ["version", "etag"]
         )
 
@@ -3163,15 +3054,22 @@ class DataChain:
         """
         import pandas as pd
 
-        headers, max_length = self._effective_signals_schema.get_headers_with_length(
-            include_hidden=include_hidden
-        )
+        paths = [
+            node.path
+            for node in self._effective_signals_schema.graph.walk(
+                include_hidden=include_hidden, include_sentinels=False
+            )
+            if node.is_leaf
+        ]
+        max_length = max((len(p) for p in paths), default=0)
 
         columns: list[str] | pd.MultiIndex
         if flatten or max_length < 2:
-            columns = [".".join(filter(None, header)) for header in headers]
+            columns = [".".join(p) for p in paths]
         else:
-            columns = pd.MultiIndex.from_tuples(map(tuple, headers))
+            columns = pd.MultiIndex.from_tuples(
+                [p + ("",) * (max_length - len(p)) for p in paths]
+            )
 
         results = self.results(include_hidden=include_hidden)
         if as_object:
@@ -3309,7 +3207,7 @@ class DataChain:
                 "`nrows` only supported for csv and json formats.",
             )
 
-        if "file" not in self.schema or not self.count():
+        if "file" not in self.signals_schema.values or not self.count():
             raise DatasetPrepareError(self.name, "no files to parse.")
 
         gen, out = _tabular_generator(
@@ -3494,8 +3392,7 @@ class DataChain:
 
         target = File.at(path, session=self.session)
 
-        headers, _ = self._effective_signals_schema.get_headers_with_length()
-        column_names = [".".join(filter(None, header)) for header in headers]
+        column_names = self._effective_signals_schema.user_signals(include_sys=True)
 
         with target.open("w", newline="", client_config=fs_kwargs) as f:
             writer = csv.writer(f, delimiter=delimiter, **kwargs)
@@ -3696,7 +3593,7 @@ class DataChain:
             print(f"Total size: {total_size}")
             ```
         """
-        return self._extend_to_data_model("sum", col)
+        return cast("StandardType", self._query.sum(self._scalar_column(col)))
 
     def avg(self, col: str) -> StandardType:  # type: ignore[override]
         """Compute the average of a column.
@@ -3713,7 +3610,7 @@ class DataChain:
             print(f"Average size: {average_size}")
             ```
         """
-        return self._extend_to_data_model("avg", col)
+        return cast("StandardType", self._query.avg(self._scalar_column(col)))
 
     def min(self, col: str) -> StandardType:  # type: ignore[override]
         """Compute the minimum of a column.
@@ -3730,7 +3627,7 @@ class DataChain:
             print(f"Minimum size: {min_size}")
             ```
         """
-        return self._extend_to_data_model("min", col)
+        return cast("StandardType", self._query.min(self._scalar_column(col)))
 
     def max(self, col: str) -> StandardType:  # type: ignore[override]
         """Compute the maximum of a column.
@@ -3747,7 +3644,7 @@ class DataChain:
             print(f"Maximum size: {max_size}")
             ```
         """
-        return self._extend_to_data_model("max", col)
+        return cast("StandardType", self._query.max(self._scalar_column(col)))
 
     def setup(self, **kwargs) -> "Self":
         """Setup variables to pass to UDF functions.
@@ -3898,7 +3795,6 @@ class DataChain:
         """
         return self._evolve(query=self._query.sample(n))
 
-    @resolve_columns
     def filter(self, *args: Any) -> "Self":
         r"""Filter the chain according to conditions.
 
@@ -3991,8 +3887,21 @@ class DataChain:
             | `regexp(pattern)` | regular expression     | yes (use `(?i)`) |
             | `in_(values)`     | exact values           | yes              |
         """
-        validate_window_placement("filter", *args)
-        return self._evolve(query=self._query.filter(*args))
+        resolved: list[Any] = []
+        graph = self.signals_schema.graph
+        for arg in args:
+            if isinstance(arg, Function):
+                resolved.append(arg.get_column(self.signals_schema))
+            elif isinstance(arg, ColumnExpr):
+                resolved.append(self._bind_chain_expr(arg).sa_expr)
+            elif isinstance(arg, str):
+                resolved.extend(
+                    leaf.column() for leaf in resolve_node(graph, arg).iter_leaves()
+                )
+            else:
+                raise SignalResolvingTypeError("filter()", arg)
+        validate_window_placement("filter", *resolved)
+        return self._evolve(query=self._query.filter(*resolved))
 
     def limit(self, n: int) -> "Self":
         """Return the first `n` rows of the chain.
@@ -4178,9 +4087,12 @@ class DataChain:
 
 def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
     try:
-        return schema.to_db_col(f"{signal}.{field}")
+        node = lookup_node(schema.graph, f"{signal}.{field}", allow_dunder=True)
     except SignalResolvingError:
         return None
+    return (
+        node.db_name if node is not None else ColumnMeta.to_db_name(f"{signal}.{field}")
+    )
 
 
 def _preflight_to_storage(
@@ -4189,22 +4101,20 @@ def _preflight_to_storage(
     output: str | os.PathLike[str],
     placement: FileExportPlacement,
 ) -> None:
-    if placement == "filename":
-        filename_path_col = chain.signals_schema.to_db_col(f"{signal}.path")
-        named = chain._query.filter(C(filename_path_col).isnot(None))
-        if named.distinct(pathfunc.name(C(filename_path_col))).count() != named.count():
+    schema = chain.signals_schema
+    path_col = _resolve_file_db_col(schema, signal, "path")
+    if placement == "filename" and path_col is not None:
+        named = chain._query.filter(C(path_col).isnot(None))
+        if named.distinct(pathfunc.name(C(path_col))).count() != named.count():
             raise ValueError("Files with the same name found")
 
-    schema = chain.signals_schema
     source_col = _resolve_file_db_col(schema, signal, "source")
-    path_col = _resolve_file_db_col(schema, signal, "path")
     deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
     has_inherited_deleted = bool(
         deleted_col
         and any(
-            info.field == "is_deleted"
-            and DEFAULT_DELIMITER.join(info.path) == deleted_col
-            for info in schema.added_file_columns()
+            n.db_name == deleted_col and n.raw_name == "is_deleted"
+            for n in schema.graph.added_file_nodes
         )
     )
     check_collision = placement in ("filepath", "fullpath")

@@ -1,4 +1,3 @@
-import copy
 import inspect
 import math
 from collections.abc import Sequence
@@ -26,11 +25,17 @@ from datachain.func.base import Function
 from datachain.func.func import Func
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import unwrap_optional
-from datachain.lib.model_store import ModelStore
+from datachain.lib.data_model import as_optional, unwrap_optional
+from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.graph import SchemaNode
+from datachain.lib.schema.resolver import extract_col_ref, resolve_node
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr
+from datachain.query.schema import (
+    DEFAULT_DELIMITER,
+    Column,
+    ColumnExpr,
+)
 from datachain.sql.types import Float
 
 if TYPE_CHECKING:
@@ -256,25 +261,26 @@ def _resolve_func_binds(
 def _check_resolved_columns(
     expr: ColumnElement, signals_schema: SignalSchema, param_name: str
 ) -> None:
-    typed_cols = {
-        c.name
-        for c in signals_schema.db_signals(as_columns=True)
-        if isinstance(c, Column)
-    }
+    graph = signals_schema.graph
     for el in iterate(expr):
         if (
             isinstance(el, ColumnClause)
             and not el.is_literal
+            and not (isinstance(el, Column) and extract_col_ref(el)[1])
             and el.table is None
-            and signals_schema.to_db_col(el.name) not in typed_cols
         ):
-            if (err := signals_schema.multiarm_root_error(el.name)) is not None:
-                raise err
-            signals_schema.get_column_type(el.name, with_subtree=True)
-            raise DataChainParamsError(
-                f"group_runs() '{param_name}' cannot reference complex object "
-                f"column {el.name!r}; reference a scalar leaf field instead"
+            node = resolve_node(
+                graph,
+                el if isinstance(el, Column) else el.name,
+                allow_dunder=True,
+                allow_subtree=True,
+                allow_tagged_root=False,
             )
+            if not node.is_leaf:
+                raise DataChainParamsError(
+                    f"group_runs() '{param_name}' cannot reference complex object "
+                    f"column {node.dotted!r}; reference a scalar leaf field instead"
+                )
 
 
 def _resolve_scalar_expr(
@@ -289,9 +295,16 @@ def _resolve_scalar_expr(
             raise DataChainParamsError(
                 f"group_runs() '{param_name}' column name must be non-empty"
             )
-        col_type = signals_schema.get_column_type(item, with_subtree=True)
+        node = resolve_node(
+            signals_schema.graph,
+            item,
+            allow_dunder=True,
+            allow_subtree=True,
+            allow_tagged_root=False,
+        )
+        col_type = node.typ
         inner_type, _ = unwrap_optional(col_type)
-        if ModelStore.is_pydantic(inner_type):
+        if node.model_cls is not None:
             raise DataChainParamsError(
                 f"group_runs() '{param_name}' cannot reference complex object "
                 f"column {item!r}; reference a scalar leaf field instead"
@@ -302,7 +315,7 @@ def _resolve_scalar_expr(
                 f"group_runs() '{param_name}' column must be boolean (bool), "
                 f"got {col_type}",
             )
-        return Column(signals_schema.to_db_col(item))
+        return node.column()
 
     if isinstance(item, Func):
         _validate_scalar_node(item, param_name)
@@ -315,9 +328,9 @@ def _resolve_scalar_expr(
         col = item.get_column(signals_schema)
         _validate_scalar_node(col, param_name)
         resolved = col.element if isinstance(col, Label) else col
-        enriched = signals_schema.enrich_expr_types(
-            _resolve_func_binds(resolved, signals_schema)
-        )
+        enriched = bind_expr(
+            _resolve_func_binds(resolved, signals_schema), signals_schema.graph
+        ).sa_expr
         _check_resolved_columns(enriched, signals_schema, param_name)
         return enriched
 
@@ -326,9 +339,9 @@ def _resolve_scalar_expr(
         col = item.get_column(signals_schema)
         _validate_scalar_node(col, param_name)
         resolved = col.element if isinstance(col, Label) else col
-        enriched = signals_schema.enrich_expr_types(
-            _resolve_func_binds(resolved, signals_schema)
-        )
+        enriched = bind_expr(
+            _resolve_func_binds(resolved, signals_schema), signals_schema.graph
+        ).sa_expr
         _check_resolved_columns(enriched, signals_schema, param_name)
         if (
             require_bool
@@ -343,9 +356,9 @@ def _resolve_scalar_expr(
 
     if isinstance(item, ColumnElement):
         _validate_scalar_node(item, param_name)
-        enriched = signals_schema.enrich_expr_types(
-            _resolve_func_binds(item, signals_schema)
-        )
+        enriched = bind_expr(
+            _resolve_func_binds(item, signals_schema), signals_schema.graph
+        ).sa_expr
         _validate_scalar_node(enriched, param_name)
         _check_resolved_columns(enriched, signals_schema, param_name)
         if isinstance(enriched, Label):
@@ -367,25 +380,23 @@ def _resolve_scalar_expr(
     )
 
 
-def _resolve_col_name(signals_schema: SignalSchema, col: Any, param_name: str) -> str:
-    if isinstance(col, Column):
-        name = (
-            col.name
-            if col.name in signals_schema.values
-            else col.name.replace(DEFAULT_DELIMITER, ".")
-        )
-    elif isinstance(col, str):
-        name = col
-    else:
+def _resolve_col_node(
+    signals_schema: SignalSchema, col: Any, param_name: str
+) -> tuple[SchemaNode, str]:
+    if not isinstance(col, (str, Column)):
         raise DataChainParamsError(
             f"group_runs() '{param_name}' must be a column name or Column, "
             f"got {type(col).__name__}"
         )
-    if not name.strip():
+    raw = extract_col_ref(col)[0]
+    if not raw.strip():
         raise DataChainParamsError(
             f"group_runs() '{param_name}' column name must be non-empty"
         )
-    return name
+    return (
+        resolve_node(signals_schema.graph, col, allow_dunder=True, allow_subtree=True),
+        raw,
+    )
 
 
 def _resolve_partition_by(
@@ -410,20 +421,18 @@ def _resolve_partition_by(
     schema_names: list[str] = []
     top_names: set[str] = set()
     for col in raw_partition:
-        col_name = _resolve_col_name(signals_schema, col, "partition_by")
-        signals_schema.get_column_type(col_name, with_subtree=True)
-        union_root = signals_schema.multiarm_union_root(col_name)
-        if union_root is not None and signals_schema.to_db_col(
-            union_root
-        ) != signals_schema.to_db_col(col_name):
+        node, col_name = _resolve_col_node(signals_schema, col, "partition_by")
+        union_root = signals_schema.graph.multiarm_root_for(node)
+        if union_root is not None and union_root.db_name != node.db_name:
             raise DataChainColumnError(
                 col_name,
                 f"group_runs() cannot partition by union field '{col_name}' directly "
-                f"(union '{union_root}' is atomic). Project it first with "
+                f"(union '{union_root.dotted}' is atomic). Project it first with "
                 f".mutate(key=C('{col_name}')).group_runs(..., partition_by='key'), "
-                f"or pass partition_by='{union_root}' to partition by the whole union.",
+                f"or pass partition_by='{union_root.dotted}' to partition by the "
+                "whole union.",
             )
-        top_name = col_name.split(".")[0].split(DEFAULT_DELIMITER)[0]
+        top_name = node.path[0]
         if top_name in fixed_names:
             raise DataChainColumnError(
                 col_name,
@@ -431,8 +440,8 @@ def _resolve_partition_by(
                 f"group_runs() output column '{top_name}'",
             )
         top_names.add(top_name)
-        if col_name not in schema_names:
-            schema_names.append(col_name)
+        if node.dotted not in schema_names:
+            schema_names.append(node.dotted)
     return schema_names, top_names
 
 
@@ -449,9 +458,8 @@ def _resolve_time_col(
             is_datetime=False,
         )
 
-    time_name = _resolve_col_name(signals_schema, time, "time")
-    time_type = signals_schema.get_column_type(time_name, with_subtree=True)
-    time_db_col = signals_schema.to_db_col(time_name)
+    time_node, time_name = _resolve_col_node(signals_schema, time, "time")
+    time_type, time_db_col = time_node.typ, time_node.db_name
     time_inner, _ = unwrap_optional(time_type)
     if time_inner is bool or time_inner not in (int, float, datetime):
         raise DataChainColumnError(
@@ -540,11 +548,7 @@ def _resolve_aggregates(
     aggregates: dict[str, Func],
     taken_names: set[str],
 ) -> tuple[list[Label], list[str], dict[str, "DataType"]]:
-    typed_cols = {
-        c.name
-        for c in signals_schema.db_signals(as_columns=True)
-        if isinstance(c, Column)
-    }
+    typed_cols = {n.db_name for n in signals_schema.graph.all_leaves}
     agg_labels: list[Label] = []
     agg_input_cols: list[str] = []
     agg_input_seen: set[str] = set()
@@ -571,9 +575,9 @@ def _resolve_aggregates(
         col = agg_func.get_column(signals_schema, label=col_name)
         col_sql_type = col.type
         raw_elem = col.element if isinstance(col, Label) else col
-        resolved_elem = signals_schema.enrich_expr_types(
-            _resolve_func_binds(raw_elem, signals_schema)
-        )
+        resolved_elem = bind_expr(
+            _resolve_func_binds(raw_elem, signals_schema), signals_schema.graph
+        ).sa_expr
         for el in iterate(resolved_elem):
             fn = (
                 (getattr(el, "name", None) or "").lower()
@@ -598,7 +602,7 @@ def _resolve_aggregates(
             resolved_elem, signals_schema, f"aggregates['{col_name}']"
         )
         agg_labels.append(sa.type_coerce(resolved_elem, col_sql_type).label(col_name))
-        agg_schema_types[col_name] = SignalSchema._optionalize(
+        agg_schema_types[col_name] = as_optional(
             sql_to_python(col),
             getattr(col_sql_type, "dc_nullable", False),
         )
@@ -663,13 +667,11 @@ def group_runs_chain(
     )
 
     base_schema = (
-        SignalSchema(copy.deepcopy(chain.signals_schema.values)).to_partial(
-            *partition_schema_names
-        )
+        chain.signals_schema.to_partial(*partition_schema_names)
         if partition_schema_names
         else SignalSchema({})
     )
-    partition_db_cols = list(cast("list[str]", base_schema.db_signals()))
+    partition_db_cols = list(base_schema.db_signals())
 
     run_fields: dict[str, DataType] = {}
     if index is not None:

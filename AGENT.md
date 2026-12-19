@@ -96,6 +96,23 @@ Some backend converters live in other repositories (e.g. the SaaS/Studio repo), 
 couples them. A change to physical types may need a coordinated change there before it
 works end-to-end — check before assuming the whole story is in this tree.
 
+## Public APIs and internal boundaries (hard rule)
+
+- **Never depend on private internals.** Production code must not call private methods or
+  hooks of dependencies (such as SQLAlchemy's `_clone()` or `_copy_internals()`) when a
+  public API (`sqlalchemy.sql.visitors`, constructors, operators) can express the same
+  operation. Higher-level DataChain modules must not reach into low-level storage details
+  (e.g., `_type_tag` columns or discriminator layouts) owned by `lib/schema/`.
+- **Never bypass public APIs in tests.** Construct inputs and assert observable behavior
+  through public DataChain APIs. Do not call `_evolve()`, `_query.*`, or private helpers
+  directly in tests, do not assert internal attributes/AST fields, and do not mock or spy
+  on private methods. When a test genuinely requires malformed low-level input that public
+  APIs forbid (e.g., duplicate `sys__id` rows), isolate that setup in a single shared
+  fixture and assert that the malformed state actually reaches the operation under test.
+- **Never preserve tests for removed internals.** Do not fabricate fake subclasses or
+  dynamically patch legacy attributes onto objects to keep dead compatibility branches
+  alive; exercise real public objects and supported markers instead.
+
 ## Comments and docstrings
 
 DataChain keeps comments **sparse**. Prefer code that reads clearly on its own; add a

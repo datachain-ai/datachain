@@ -1,26 +1,18 @@
-"""Compatibility helpers for matching stored `CustomType` schemas against live
-`ModelStore` classes and caching reconstructed synthetic models."""
+"""Compatibility helpers for matching stored ``CustomType`` schemas against live
+``ModelStore`` classes."""
 
 import inspect
 import sys
 import typing
-import weakref
 from collections.abc import Mapping
 from importlib import import_module
-from typing import TYPE_CHECKING, Annotated, Any, ForwardRef, get_args, get_origin
+from typing import Annotated, Any, ForwardRef, get_args, get_origin
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from datachain.lib.data_model import annotation_parts, unwrap_optional
 from datachain.lib.file import File
 from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
-
-if TYPE_CHECKING:
-    from datachain.lib.signal_schema import CustomType
-
-_SYNTHETIC_MODELS: weakref.WeakValueDictionary[tuple[Any, ...], type[BaseModel]] = (
-    weakref.WeakValueDictionary()
-)
 
 _TYPING_ALIAS_HEADS = {
     "List": "list",
@@ -29,6 +21,51 @@ _TYPING_ALIAS_HEADS = {
     "Set": "set",
     "FrozenSet": "frozenset",
 }
+
+
+class CustomType(BaseModel):
+    schema_version: int = Field(ge=1, le=2, strict=True)
+    name: str
+    fields: dict[str, str]
+    bases: list[tuple[str, str, str | None]]
+    hidden_fields: list[str] | None = None
+    partial_fingerprint: str | None = None
+    excluded_added_fields: list[str] | None = None
+
+    @classmethod
+    def deserialize(cls, data: dict[str, Any], type_name: str) -> "CustomType":
+        if data.get("schema_version", 1) == 1:
+            data = {
+                "schema_version": 1,
+                "name": type_name,
+                "fields": data,
+                "bases": [],
+                "hidden_fields": [],
+                "partial_fingerprint": None,
+            }
+        return cls(**data)
+
+
+def split_subtypes(type_name: str) -> list[str]:
+    start = 0
+    depth = 0
+    subtypes = []
+    for i, c in enumerate(type_name):
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            if depth == 0:
+                raise ValueError(
+                    "Extra closing square bracket when parsing subtype list"
+                )
+            depth -= 1
+        elif c == "," and depth == 0:
+            subtypes.append(type_name[start:i].strip())
+            start = i + 1
+    if depth > 0:
+        raise ValueError("Unclosed square bracket when parsing subtype list")
+    subtypes.append(type_name[start:].strip())
+    return subtypes
 
 
 def is_real_builtin_model(model: type[BaseModel], model_name: str) -> bool:
@@ -40,7 +77,7 @@ def is_real_builtin_model(model: type[BaseModel], model_name: str) -> bool:
     )
 
 
-def is_legacy_file_fields(model: type[BaseModel], fields: Mapping[str, Any]) -> bool:
+def _is_legacy_file_fields(model: type[BaseModel], fields: Mapping[str, Any]) -> bool:
     """Whether ``fields`` matches a legacy schema_version=1 ``File`` record
     (allowing missing ``_ADDED_COLUMNS`` and the removed ``vtype`` column)."""
     return issubclass(model, File) and (
@@ -75,7 +112,28 @@ def resolve_file_origin(model: Any) -> type[File] | None:
     return orig if isinstance(orig, type) and issubclass(orig, File) else None
 
 
-def _inherited_added_file_fields(model: type[BaseModel] | None) -> set[str]:
+def can_reuse_builtin_model(
+    model: type[BaseModel],
+    model_name: str,
+    ct: CustomType,
+    live_field_keys: Any,
+) -> bool:
+    """Whether ``ct`` can safely reuse the live built-in model ``model``."""
+    return (
+        not ct.excluded_added_fields
+        and is_real_builtin_model(model, model_name)
+        and (
+            ct.bases[0][1] == BUILTIN_MODELS.get(model_name)
+            if ct.bases
+            else (
+                ct.fields.keys() == live_field_keys
+                or _is_legacy_file_fields(model, ct.fields)
+            )
+        )
+    )
+
+
+def inherited_added_file_fields(model: type[BaseModel] | None) -> set[str]:
     origin = resolve_file_origin(model)
     if model is None or origin is None:
         return set()
@@ -87,14 +145,12 @@ def _inherited_added_file_fields(model: type[BaseModel] | None) -> set[str]:
 
 
 def _canonical_union_str(type_str: str) -> str:
-    from datachain.lib.signal_schema import SignalSchema
-
     type_str = type_str.strip()
     b = type_str.find("[")
     if b <= 0 or not type_str.endswith("]"):
         return _TYPING_ALIAS_HEADS.get(type_str, type_str)
     try:
-        subtypes = SignalSchema._split_subtypes(type_str[b + 1 : -1])
+        subtypes = split_subtypes(type_str[b + 1 : -1])
     except ValueError:
         return type_str
     head = _TYPING_ALIAS_HEADS.get(type_str[:b].strip(), type_str[:b].strip())
@@ -106,7 +162,7 @@ def _canonical_union_str(type_str: str) -> str:
         flat: list[str] = []
         for a in args:
             if a.startswith("Union[") and a.endswith("]"):
-                flat.extend(SignalSchema._split_subtypes(a[6:-1]))
+                flat.extend(split_subtypes(a[6:-1]))
             else:
                 flat.append(a)
         args = sorted(dict.fromkeys(flat), key=lambda a: (a == "NoneType", a))
@@ -197,7 +253,7 @@ def _index_models(anno: Any, out: dict[str, type[BaseModel]]) -> None:
 
 
 def _entry_matches_stored(
-    target_ct: "CustomType",
+    target_ct: CustomType,
     live_data: Mapping[str, Any],
     live_model: type[BaseModel] | None,
     custom_types: Mapping[str, Any],
@@ -207,7 +263,7 @@ def _entry_matches_stored(
     missing_added = live_fields.keys() - target_ct.fields.keys()
     if not (
         target_ct.fields.keys() <= live_fields.keys()
-        and missing_added <= _inherited_added_file_fields(live_model) - excluded
+        and missing_added <= inherited_added_file_fields(live_model) - excluded
     ):
         return False
     hidden_ok = target_ct.schema_version < 2 or [
@@ -236,15 +292,11 @@ def _entry_matches_stored(
 
 
 def matches_stored(
-    existing: type[BaseModel], ct: "CustomType", custom_types: Mapping[str, Any]
+    existing: type[BaseModel],
+    ct: CustomType,
+    custom_types: Mapping[str, Any],
+    live_cts: Mapping[str, Any],
 ) -> bool:
-    from datachain.lib.signal_schema import CustomType, SignalSchema, SignalSchemaError
-
-    live_cts: dict[str, Any] = {}
-    try:
-        SignalSchema._serialize_type(existing, live_cts, register_pydantic=False)
-    except SignalSchemaError:
-        return False
     if ct.name not in live_cts:
         return False
     live_models: dict[str, type[BaseModel]] = {}
@@ -264,15 +316,8 @@ def matches_stored(
         if (
             name != ct.name
             and live_model is not None
-            and not target_ct.excluded_added_fields
-            and is_real_builtin_model(live_model, base_name)
-            and (
-                (target_ct.bases[0][1] == BUILTIN_MODELS.get(base_name))
-                if target_ct.bases
-                else (
-                    target_ct.fields.keys() == live_data["fields"].keys()
-                    or is_legacy_file_fields(live_model, target_ct.fields)
-                )
+            and can_reuse_builtin_model(
+                live_model, base_name, target_ct, live_data["fields"].keys()
             )
         ):
             continue
@@ -281,7 +326,7 @@ def matches_stored(
     return True
 
 
-def resolve_base_model(ct: "CustomType") -> type[BaseModel] | None:
+def resolve_base_model(ct: CustomType) -> type[BaseModel] | None:
     excluded_added = set(ct.excluded_added_fields or ())
     for _, base_module, model_store_name in ct.bases[1:]:
         if not model_store_name:
@@ -290,7 +335,7 @@ def resolve_base_model(ct: "CustomType") -> type[BaseModel] | None:
         candidate = ModelStore.get(base_name, base_version, module=base_module)
         if candidate is None:
             continue
-        inherited_added = _inherited_added_file_fields(candidate)
+        inherited_added = inherited_added_file_fields(candidate)
         if (excluded_added & inherited_added) - ct.fields.keys():
             continue
         if is_real_builtin_model(candidate, base_name) or (
@@ -299,44 +344,3 @@ def resolve_base_model(ct: "CustomType") -> type[BaseModel] | None:
         ):
             return candidate
     return None
-
-
-def get_or_create_synthetic_model(
-    type_name: str,
-    model_name: str,
-    target_version: int,
-    fields: Mapping[str, Any],
-    base_model: type[BaseModel] | None,
-    ct: "CustomType",
-    module: str | None,
-) -> type[BaseModel]:
-    from datachain.lib import signal_schema
-
-    cache_key = (
-        type_name,
-        base_model,
-        tuple(fields.items()),
-        tuple(ct.hidden_fields or ()),
-        ct.partial_fingerprint,
-        tuple(ct.excluded_added_fields or ()),
-        module,
-    )
-    if (cached := _SYNTHETIC_MODELS.get(cache_key)) is not None:
-        if (
-            ModelStore.get(cached.__name__, target_version, autoload=False) is None
-            or ModelStore.get(model_name, target_version, autoload=False) is None
-        ):
-            ModelStore.register(cached)
-        return cached
-
-    model = signal_schema.create_feature_model(
-        type_name,
-        fields,
-        base=base_model,
-        hidden_fields=ct.hidden_fields,
-        partial_fingerprint=ct.partial_fingerprint,
-        excluded_added_fields=ct.excluded_added_fields,
-        module=module,
-    )
-    _SYNTHETIC_MODELS[cache_key] = model
-    return model

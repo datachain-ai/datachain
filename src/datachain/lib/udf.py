@@ -26,6 +26,8 @@ from datachain.error import RowEncodeError
 from datachain.hash_utils import hash_callable
 from datachain.lib.data_model import union_arms
 from datachain.lib.file import File, VFileError
+from datachain.lib.schema.codec import make_row_flattener
+from datachain.lib.schema.graph import presence_matches
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import AbstractUDF, DataChainParamsError, type_to_str
@@ -36,7 +38,6 @@ from datachain.query.batch import (
     Partition,
     RowsOutputBatch,
 )
-from datachain.query.schema import DEFAULT_DELIMITER
 from datachain.utils import TIME_ZERO, internal, safe_closing
 
 logger = logging.getLogger("datachain")
@@ -52,8 +53,8 @@ if TYPE_CHECKING:
     from datachain.catalog import Catalog
     from datachain.data_storage import AbstractWarehouse
     from datachain.data_storage.codec import RowCodec
+    from datachain.lib.schema.graph import KeyPresence
     from datachain.lib.settings import Settings
-    from datachain.lib.signal_schema import KeyPresence
     from datachain.lib.udf_signature import UdfSignature
     from datachain.query.batch import RowsOutput
 
@@ -231,7 +232,7 @@ def output_value_error(
 ) -> UdfError:
     """The error for a value an output column cannot take."""
     name = names[error.column]
-    expected = type_to_str(schema.get_column_type(name))
+    expected = type_to_str(schema.graph.by_db[name].typ)
     cause = error.__cause__
     if isinstance(cause, JsonSerializationError):
         msg = (
@@ -272,7 +273,7 @@ class OutputRows:
         self.width = len(self.names)
         self.schema = udf.output
         self.udf_kind = udf.udf_kind
-        self.flatten = udf.output.row_flattener()
+        self.flatten = make_row_flattener(udf.output.graph)
         self.codec: RowCodec = warehouse.row_codec(spec.values())
 
     def __call__(self, result: Any) -> tuple:
@@ -1199,9 +1200,7 @@ def _key_presence_values(
     row: Sequence[Any], specs: Sequence[tuple[int, str | None] | None]
 ) -> tuple[bool, ...]:
     return tuple(
-        spec is None
-        or (row[spec[0]] is not None and (spec[1] is None or row[spec[0]] == spec[1]))
-        for spec in specs
+        spec is None or presence_matches(row[spec[0]], spec[1]) for spec in specs
     )
 
 
@@ -1290,8 +1289,11 @@ class Generator(UDFBase):
                 if value != expected:
                     from datachain.delta import delta_key_changed_error
 
+                    node = self.output.graph.by_db.get(column)
+                    if node is None and self.params is not None:
+                        node = self.params.graph.by_db.get(column)
                     raise delta_key_changed_error(
-                        column.split(DEFAULT_DELIMITER)[0], "gen()"
+                        node.path[0] if node is not None else column, "gen()"
                     )
 
         def _stored_rows(result_objs, key) -> "Iterator[UDFResult | pa.RecordBatch]":

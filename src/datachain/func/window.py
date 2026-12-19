@@ -13,11 +13,11 @@ from sqlalchemy.sql.elements import (
 )
 from sqlalchemy.sql.selectable import SelectBase
 
-from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import unwrap_optional
-from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.resolver import resolve_node
 from datachain.lib.utils import DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import Column, ColumnExpr, ColumnMeta
 
 from .base import Function
 
@@ -30,7 +30,7 @@ FrameBoundsT = tuple[FrameBoundT, FrameBoundT]
 _MAX_INT64 = (1 << 63) - 1
 
 
-def normalize_window_cols(cols: Any) -> list[Any] | None:
+def _normalize_window_cols(cols: Any) -> list[Any] | None:
     if cols is None:
         return []
     if isinstance(cols, (str, ColumnElement)):
@@ -41,7 +41,7 @@ def normalize_window_cols(cols: Any) -> list[Any] | None:
 
 
 def _validate_window_cols(name: str, cols: Any) -> list[WindowColT]:
-    items = normalize_window_cols(cols)
+    items = _normalize_window_cols(cols)
     if items is None:
         raise DataChainParamsError(
             f"Invalid {name} {cols!r}: expected str, ColumnExpr, or a sequence of them"
@@ -196,34 +196,37 @@ def _resolve_window_col(
     expand_model: bool = False,
 ) -> list[Any]:
     key, modifiers = _unwrap_order_modifiers(key)
-    if isinstance(key, Column) and key.name and signals_schema is not None:
-        key = key.name
-    if not isinstance(key, str):
+    if not isinstance(key, (str, Column)) or (
+        isinstance(key, Column) and (not key.name or signals_schema is None)
+    ):
         resolved_expr: Any = (
-            signals_schema.enrich_expr_types(key)
+            bind_expr(key, signals_schema.graph).sa_expr
             if signals_schema is not None and isinstance(key, ColumnElement)
             else key
         )
         return [_attach_order_modifiers(resolved_expr, modifiers)]
     if signals_schema is None:
+        assert isinstance(key, str)
         db_name = ColumnMeta.to_db_name(key)
         node = Column(db_name) if modifiers else db_name
         return [_attach_order_modifiers(node, modifiers)]
-    if (err := signals_schema.multiarm_root_error(key)) is not None:
-        raise err
-    db_col = signals_schema.to_db_col(key)
-    col_type = signals_schema.get_column_type(db_col, with_subtree=True)
-    if ModelStore.is_pydantic(col_type):
+    resolved = resolve_node(
+        signals_schema.graph,
+        key,
+        allow_dunder=True,
+        allow_subtree=True,
+        allow_tagged_root=False,
+    )
+    if resolved.model_cls is not None:
         if expand_model and not modifiers:
-            return list(signals_schema.db_signals(name=key))
-        user_col = db_col.replace(DEFAULT_DELIMITER, ".")
+            return [leaf.db_name for leaf in resolved.iter_leaves()]
         raise DataChainParamsError(
             f"Window specification cannot order by complex object "
-            f"column '{user_col}'; use a scalar leaf field instead."
+            f"column '{resolved.dotted}'; use a scalar leaf field instead."
         )
     if modifiers:
-        return [_attach_order_modifiers(Column(db_col), modifiers)]
-    return [db_col]
+        return [_attach_order_modifiers(resolved.column(), modifiers)]
+    return [resolved.db_name]
 
 
 def _resolve_window_cols(
@@ -233,7 +236,7 @@ def _resolve_window_cols(
     expand_model: bool = False,
 ) -> list[Any]:
     cols: list[Any] = []
-    for item in normalize_window_cols(spec) or ():
+    for item in _normalize_window_cols(spec) or ():
         cols.extend(
             _resolve_window_col(item, signals_schema, expand_model=expand_model)
         )
@@ -272,12 +275,12 @@ def _validate_range_order_by(
     if signals_schema is None or not order_by_raw:
         return
     key, _ = _unwrap_order_modifiers(order_by_raw[0])
-    if isinstance(key, str):
-        order_type = signals_schema.get_column_type(key)
-    elif isinstance(key, Column):
-        order_type = signals_schema.get_column_type(key.name)
+    if isinstance(key, (str, Column)):
+        order_type = resolve_node(
+            signals_schema.graph, key, allow_dunder=True, allow_subtree=False
+        ).typ
     else:
-        order_type = sql_to_python(signals_schema.enrich_expr_types(key))
+        order_type = bind_expr(key, signals_schema.graph).py_type
     order_inner, _ = unwrap_optional(order_type)
     if order_inner not in (int, float):
         type_name = getattr(order_inner, "__name__", str(order_inner))

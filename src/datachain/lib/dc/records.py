@@ -1,12 +1,14 @@
 import hashlib
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy
+from pydantic import BaseModel
 
 from datachain.error import RowEncodeError
-from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
+from datachain.lib.convert.flatten import flatten_value
 from datachain.lib.data_model import DataType, is_chain_type, validate_chain_type
+from datachain.lib.schema.codec import make_type_tag_inferrer
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import output_value_error
 from datachain.lib.utils import (
@@ -24,32 +26,108 @@ if TYPE_CHECKING:
     P = ParamSpec("P")
 
 
+def _classify_logical_keys(
+    record: dict,
+    plan: dict[str, tuple[Any, list[str], frozenset[str], str | None, bool]],
+    has_collisions: bool,
+) -> set[str]:
+    """Return keys in ``record`` to expand as logical roots (rest stay flat)."""
+    if not has_collisions:
+        return {k for k in record if k in plan}
+
+    logical = {
+        k
+        for k, v in record.items()
+        if (entry := plan.get(k)) is not None
+        and (entry[3] is None or isinstance(v, BaseModel))
+    }
+    changed = True
+    while changed:
+        changed = False
+        for k in record:
+            if (
+                k not in logical
+                and (entry := plan.get(k)) is not None
+                and entry[3] in logical
+            ):
+                logical.add(k)
+                changed = True
+
+    flat = {k for k in record if k not in plan}
+    changed = True
+    while changed:
+        changed = False
+        for k in record:
+            if (
+                k not in logical
+                and k not in flat
+                and (entry := plan.get(k)) is not None
+                and not entry[2].isdisjoint(flat)
+            ):
+                flat.add(k)
+                changed = True
+
+    for k in record:
+        if (entry := plan.get(k)) is None:
+            continue
+        if k in logical:
+            if not entry[2].isdisjoint(flat):
+                raise DataChainParamsError(
+                    f"Ambiguous record key {k!r}: mixes logical model and "
+                    "flattened columns"
+                )
+        elif k not in flat:
+            raise DataChainParamsError(
+                f"Ambiguous record key {k!r}: matches both flat column of "
+                f"{entry[3]!r} and signal {k!r}"
+            )
+    return logical
+
+
 def _flatten_record(
-    record: dict, plan: dict[str, tuple[Any, list[str]]], signal_schema: SignalSchema
+    record: dict,
+    plan: dict[str, tuple[Any, list[str], frozenset[str], str | None, bool]],
+    has_collisions: bool,
+    infer_tags: Callable[[dict[str, Any]], None],
 ) -> dict:
     """Flatten model and union field values into their DB columns, e.g.
     {"person": Person(...)} -> {"person__name": "Alice", ...}. Plain scalars and
     already-flattened keys (e.g. "person__name") pass through unchanged.
     """
+    logical = _classify_logical_keys(record, plan, has_collisions)
     flattened: dict[str, Any] = {}
 
     for key, value in record.items():
-        if (entry := plan.get(key)) is not None:
-            anno, db_columns = entry
+        if key in logical:
+            anno, db_columns, _, _, is_union = plan[key]
+            if not is_union and value is not None and not isinstance(value, BaseModel):
+                raise DataChainParamsError(
+                    f"Expected model value for signal {key!r}, got "
+                    f"{type(value).__name__}"
+                )
             flattened.update(zip(db_columns, flatten_value(value, anno), strict=True))
         else:
             flattened[key] = value
 
-    signal_schema.infer_type_tags(flattened)
+    infer_tags(flattened)
     return flattened
 
 
-def _flatten_plan(signal_schema: SignalSchema) -> dict[str, tuple[Any, list[str]]]:
-    """Model and union signals with their DB columns."""
+def _flatten_plan(
+    signal_schema: SignalSchema,
+) -> dict[str, tuple[Any, list[str], frozenset[str], str | None, bool]]:
+    """Model and union signals with their DB columns and any colliding leaf owner."""
+    leaf_owners = {n.db_name: n.path[0] for n in signal_schema.graph.all_leaves}
     return {
-        key: (anno, cast("list[str]", signal_schema.db_signals(name=key)))
-        for key, anno in signal_schema.values.items()
-        if union_layout(anno) is not None or classify_field(anno).is_model
+        name: (
+            root.typ,
+            (cols := [n.db_name for n in root.iter_leaves()]),
+            frozenset(cols),
+            leaf_owners.get(name),
+            root.is_multiarm_union,
+        )
+        for name, root in signal_schema.graph.roots.items()
+        if not root.is_leaf
     }
 
 
@@ -95,6 +173,7 @@ def create_records_dataset(
     session: Session | None = None,
     settings: dict | None = None,
     in_memory: bool = False,
+    signal_schema: SignalSchema | None = None,
 ) -> "DataChain":
     """Create a temp dataset from pre-flattened records with caller-supplied
     ``content_hash``. Pass ``content_hash=None`` to anchor identity on UUID
@@ -114,7 +193,8 @@ def create_records_dataset(
             )
 
     name = session.generate_temp_dataset_name()
-    signal_schema = SignalSchema(schema)
+    if signal_schema is None:
+        signal_schema = SignalSchema(schema)
     columns = [
         sqlalchemy.Column(c.name, c.type)  # type: ignore[union-attr]
         for c in signal_schema.db_signals(as_columns=True)
@@ -124,7 +204,7 @@ def create_records_dataset(
         name,
         catalog.metastore.default_project,
         columns=columns,
-        feature_schema=signal_schema.clone_without_sys_signals().serialize(),
+        feature_schema=signal_schema.serialize(include_sys=False),
         content_hash=content_hash,
     )
 
@@ -242,12 +322,16 @@ def read_records(
 
     signal_schema = SignalSchema(schema)
     assert_unique_export_columns(
-        [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
+        [n.path for n in signal_schema.graph.all_leaves],
         DEFAULT_DELIMITER,
     )
     flat: Iterable[dict] = to_insert
     if plan := _flatten_plan(signal_schema):
-        flat = (_flatten_record(rec, plan, signal_schema) for rec in to_insert)
+        has_collisions = any(e[3] is not None for e in plan.values())
+        infer_tags = make_type_tag_inferrer(signal_schema.graph)
+        flat = (
+            _flatten_record(rec, plan, has_collisions, infer_tags) for rec in to_insert
+        )
     content_hash: str | None = None
     if isinstance(to_insert, (list, tuple)):
         flat = list(flat)
@@ -260,4 +344,5 @@ def read_records(
         session=session,
         settings=settings,
         in_memory=in_memory,
+        signal_schema=signal_schema,
     )
