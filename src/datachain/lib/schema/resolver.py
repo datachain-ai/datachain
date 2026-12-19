@@ -286,6 +286,7 @@ class SubtreePairing:
 
     leaves: tuple[tuple[SchemaNode, SchemaNode], ...]
     presence_pairs: tuple[tuple[KeyPresence, KeyPresence], ...] = ()
+    models: tuple[tuple[SchemaNode, SchemaNode], ...] = ()
 
     @property
     def db_pairs(self) -> list[tuple[str, str]]:
@@ -345,6 +346,9 @@ def pair_subtrees(
     return SubtreePairing(
         leaves=tuple((ln, r_leaves[rel]) for rel, ln in l_leaves.items()),
         presence_pairs=tuple(pres),
+        models=tuple(
+            (lm, r_models[rel]) for rel, lm in l_models.items() if rel in r_models
+        ),
     )
 
 
