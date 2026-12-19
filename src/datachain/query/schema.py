@@ -1,3 +1,4 @@
+from collections.abc import Callable, Iterator
 from typing import Any, TypeAlias
 
 import sqlalchemy as sa
@@ -94,3 +95,55 @@ def column_with_table(col: Column, table: Any) -> Column:
     return bind_column(
         col.name, col.type, table=table, signal_name=col.__dict__.get("_signal_name")
     )
+
+
+def _expr_children(node: Any, *, follow_func: bool) -> Any:
+    if follow_func:
+        if isinstance(node, sa.sql.elements.BindParameter):
+            items = (
+                node.value if isinstance(node.value, (list, tuple)) else (node.value,)
+            )
+            return [
+                x
+                for x in items
+                if isinstance(x, sa.sql.ClauseElement) or hasattr(x, "get_column")
+            ]
+        if not isinstance(node, sa.sql.ClauseElement):
+            if hasattr(node, "get_column"):
+                return (
+                    *getattr(node, "cols", ()),
+                    *getattr(node, "args", ()),
+                    *getattr(node, "kwargs", {}).values(),
+                )
+            if isinstance(node, (tuple, list)):
+                return node
+            if isinstance(node, dict):
+                return tuple(node.values())
+    get_children = getattr(node, "get_children", None)
+    return () if get_children is None else tuple(get_children())
+
+
+def iter_expr_nodes(
+    expr: Any,
+    *,
+    stop_at: Callable[[Any], bool] | None = None,
+    follow_func: bool = False,
+) -> Iterator[Any]:
+    """Yield each distinct node in an expression DAG once in pre-order.
+
+    When ``follow_func=True``, also descends into DataChain ``Function``/``Func``
+    operands, ``BindParameter.value`` carrying expressions/functions, and
+    ``tuple``/``list``/``dict`` containers. ``stop_at(node)`` skips ``node`` and
+    its descendants.
+    """
+    if expr is None:
+        return
+    seen: set[int] = set()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if (stop_at is not None and stop_at(node)) or (nid := id(node)) in seen:
+            continue
+        seen.add(nid)
+        yield node
+        stack.extend(reversed(_expr_children(node, follow_func=follow_func)))
