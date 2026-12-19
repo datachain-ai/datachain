@@ -1,20 +1,19 @@
 from collections.abc import Callable, Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 
-from datachain.func import ifelse
 from datachain.lib.schema.graph import (
     ascii_lower,
     paths_overlap,
     validate_signal_names,
 )
+from datachain.lib.schema.plan import deleted_key_projection, plan_diff_keys
 from datachain.lib.schema.resolver import (
     lookup_node,
     pair_subtrees,
     reject_union_keys,
-    resolve_leaf_db_cols,
     resolve_node,
 )
 from datachain.lib.signal_schema import SignalSchema
@@ -76,14 +75,9 @@ def _default_compare(
     every matched row modified."""
 
     def nodes(schema: SignalSchema, keys: list[str]) -> list[tuple[str, bool]]:
-        key_paths = [
-            n.path
-            if (n := lookup_node(schema.graph, k, allow_dunder=True)) is not None
-            else tuple(k.split("."))
-            for k in keys
-        ]
-        # Skip keys with their fields and parent models; the parents' other
-        # fields stay.
+        key_paths = [resolve_node(schema.graph, k).path for k in keys]
+        # Skip keys with their fields and parent models (and their discriminators);
+        # the parents' other fields stay.
         return [
             (node.db_name, not node.is_leaf)
             for node in schema.graph.walk(include_sys=False)
@@ -115,16 +109,6 @@ def _pair_leaves(
     return lcols, rcols
 
 
-def _pair_keys(
-    left: SignalSchema, right: SignalSchema, on: list[str], right_on: list[str] | None
-) -> tuple[list[str], list[str]]:
-    lcols, rcols = _pair_leaves(left, right, on, right_on or on)
-    if lcols is None or rcols is None:  # differently shaped keys pair positionally
-        lcols = resolve_leaf_db_cols(left.graph, *on)
-        rcols = resolve_leaf_db_cols(right.graph, *(right_on or on))
-    return lcols, rcols
-
-
 def _status(
     branches: list, modified_cond: sa.ColumnElement, same: bool, modified: bool
 ) -> sa.ColumnElement:
@@ -135,6 +119,26 @@ def _status(
     if same and modified:
         matched = sa.case((modified_cond, CompareStatus.MODIFIED), else_=matched)
     return sa.case(*branches, else_=matched) if branches else matched
+
+
+def _apply_diff_projections(
+    query: Any,
+    all_cols: Sequence[str],
+    schema: SignalSchema,
+    stages: list[dict[str, sa.ColumnElement]],
+    status_col: str | None,
+    status_expr: sa.ColumnElement | None,
+) -> tuple[Any, SignalSchema]:
+    projection = stages[-1] if stages else {}
+    if status_col and status_expr is not None:
+        projection[status_col] = sa.type_coerce(status_expr, String()).label(status_col)
+        schema = SignalSchema({status_col: str}) | schema
+    for stage in stages[:-1]:
+        query = query.select(*(stage.get(c, c) for c in all_cols))
+    query = query.select(*(projection.get(c, c) for c in schema.db_signals()))
+    if projection or len(stages) > 1:
+        query = query.select()  # later clauses see the projection, not its sources
+    return query, schema
 
 
 def _compare(  # noqa: C901
@@ -186,9 +190,7 @@ def _compare(  # noqa: C901
         (left.signals_schema, on),
         (right.signals_schema, right_on or on),
     ):
-        reject_union_keys(
-            sch.graph, paths, "diff()", allow_dunder=True, allow_missing=True
-        )
+        reject_union_keys(sch.graph, paths, "diff()")
 
     default_compare = not compare
     if compare:
@@ -203,7 +205,12 @@ def _compare(  # noqa: C901
             right_on or on,  # type: ignore[arg-type]
         )
 
-    on, right_on = _pair_keys(schema, right_schema, on, right_on)  # type: ignore[arg-type]
+    key_plan = plan_diff_keys(
+        schema,
+        right_schema,
+        on,  # type: ignore[arg-type]
+        right_on,
+    )
 
     names = {name.partition(".")[0] for name in (*schema.values, *right_schema.values)}
     inner = not added and not deleted
@@ -217,7 +224,9 @@ def _compare(  # noqa: C901
         right_presence = unique_name(RIGHT_DIFF_COL_NAME, names)
         right = right.mutate(**{right_presence: 1})
         branches.append((C(right_presence).is_(None), CompareStatus.ADDED))
-    dc_diff, renames = left._join_on_db_cols(right, on, right_on, inner, deleted)
+    dc_diff, renames = left._join_on_db_cols(
+        right, key_plan.left_cols, key_plan.right_cols, inner, deleted
+    )
 
     diff_graph = dc_diff.signals_schema.graph
 
@@ -274,23 +283,28 @@ def _compare(  # noqa: C901
     if deleted and not added:
         query = query.filter(C(right_presence).is_not(None))
 
-    projection: dict[str, sa.ColumnElement] = {}
-    if deleted:
-        # Restore deleted keys with their model field types.
-        projection = {
-            lc: ifelse(C(left_presence).is_(None), right_column(rc), left_column(lc))
-            .get_column(dc_diff.signals_schema)
-            .label(lc)
-            for lc, rc in zip(on, right_on, strict=False)  # type: ignore[arg-type]
-        }
-    if status_col:
-        status = _status(branches, modified_cond, same, modified)
-        projection[status_col] = sa.type_coerce(status, String()).label(status_col)
-        schema = SignalSchema({status_col: str}) | schema
-
-    query = query.select(*(projection.get(c, c) for c in schema.db_signals()))
-    if projection:
-        query = query.select()  # later clauses see the projection, not its sources
+    stages = (
+        deleted_key_projection(
+            schema,
+            key_plan,
+            C(left_presence).is_(None),
+            left_column,
+            right_column,
+        )
+        if deleted
+        else []
+    )
+    status_expr = (
+        _status(branches, modified_cond, same, modified) if status_col else None
+    )
+    query, schema = _apply_diff_projections(
+        query,
+        dc_diff.signals_schema.db_signals(),
+        schema,
+        stages,
+        status_col,
+        status_expr,
+    )
     return dc_diff._evolve(query=query, signal_schema=schema)
 
 

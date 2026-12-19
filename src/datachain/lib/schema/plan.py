@@ -1,25 +1,28 @@
-"""Operation-specific schema planners (`group_by`, `merge`)."""
+"""Operation-specific schema planners (`group_by`, `merge`, `diff`)."""
 
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
+import sqlalchemy as sa
 from sqlalchemy import func as sa_func
 
 from datachain.func.base import Function
 from datachain.func.func import Func
 from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import as_optional, widen_nullable
+from datachain.lib.data_model import as_optional, unwrap_optional, widen_nullable
 from datachain.lib.utils import DataChainColumnError
 from datachain.query.schema import Column, ColumnExpr
 
 from .expr import bind_expr
 from .graph import (
+    SchemaNode,
     ascii_lower,
     merge_root_mapping,
     tag_col,
     validate_signal_names,
 )
-from .resolver import resolve_node
+from .resolver import pair_subtrees, resolve_leaf_db_cols, resolve_node
 
 if TYPE_CHECKING:
     from datachain.lib.signal_schema import SignalSchema
@@ -211,3 +214,198 @@ def plan_merge(
     result = type(left)(merged)
     result.graph.validate_collisions(with_sys=True)
     return result, renames, left_tags, right_tags
+
+
+@dataclass(frozen=True)
+class DiffKeyPlan:
+    """Paired diff key DB columns and paired leaf/tag nodes for deleted-row overlay."""
+
+    left_cols: list[str]
+    right_cols: list[str]
+    leaf_map: dict[SchemaNode, SchemaNode]
+    tag_map: dict[SchemaNode, SchemaNode]
+
+
+def plan_diff_keys(
+    left: "SignalSchema",
+    right: "SignalSchema",
+    on: Sequence[str],
+    right_on: Sequence[str] | None,
+) -> DiffKeyPlan:
+    """Pair ``diff()`` key subtrees across ``left`` and ``right``."""
+    right_keys = right_on or on
+    pairs: dict[tuple[str, str], None] = {}
+    leaf_map: dict[SchemaNode, SchemaNode] = {}
+    tag_map: dict[SchemaNode, SchemaNode] = {}
+    for l_name, r_name in zip(on, right_keys, strict=True):
+        ln, rn = resolve_node(left.graph, l_name), resolve_node(right.graph, r_name)
+        paired = pair_subtrees(ln, rn, exact_shape=True) or pair_subtrees(
+            ln, rn, exact_shape=False
+        )
+        if paired is None:
+            pairs.update(
+                dict.fromkeys(
+                    zip(
+                        resolve_leaf_db_cols(left.graph, l_name),
+                        resolve_leaf_db_cols(right.graph, r_name),
+                        strict=False,
+                    )
+                )
+            )
+            continue
+        r_models = {
+            s.path[len(rn.path) :]: s for s in rn.iter_subtree() if not s.is_leaf
+        }
+        for sub in ln.iter_subtree():
+            if (
+                sub.kind == "optional_model"
+                and (r_sub := r_models.get(sub.path[len(ln.path) :])) is not None
+            ):
+                tag_map[sub] = r_sub
+        for l_leaf, r_leaf in paired.leaves:
+            pairs[(l_leaf.db_name, r_leaf.db_name)] = None
+            if l_leaf.is_type_tag:
+                tag_map[left.graph.by_dotted[".".join(l_leaf.logical_path)]] = (
+                    right.graph.by_dotted[".".join(r_leaf.logical_path)]
+                )
+            else:
+                leaf_map[l_leaf] = r_leaf
+    return DiffKeyPlan(
+        [lc for lc, _ in pairs], [rc for _, rc in pairs], leaf_map, tag_map
+    )
+
+
+def _required_right_leaves(
+    node: SchemaNode, leaf_map: Mapping[SchemaNode, SchemaNode]
+) -> list[SchemaNode] | None:
+    """Mapped right leaves for ``node``'s required fields, or None if incomplete."""
+    out: list[SchemaNode] = []
+    for c in node.data_children:
+        if c.kind == "optional_model":
+            continue
+        if c.kind == "model":
+            if (sub := _required_right_leaves(c, leaf_map)) is None:
+                return None
+            out.extend(sub)
+        elif c.is_leaf and not unwrap_optional(c.typ)[1]:
+            if (r := leaf_map.get(c)) is None:
+                return None
+            out.append(r)
+        elif not c.is_leaf and not unwrap_optional(c.typ)[1]:
+            return None
+    return out
+
+
+def _combine_preds(
+    atoms: Sequence[sa.ColumnElement[bool]], *, op: Callable[..., Any] = sa.and_
+) -> sa.ColumnElement[bool] | None:
+    if not atoms:
+        return None
+    return atoms[0] if len(atoms) == 1 else op(*atoms)
+
+
+def deleted_key_projection(
+    left: "SignalSchema",
+    key_plan: DiffKeyPlan,
+    is_deleted: sa.ColumnElement[bool],
+    left_column: Callable[[str], Column],
+    right_column: Callable[[str], Column],
+) -> list[dict[str, sa.ColumnElement]]:
+    """Overlay ``right`` key values onto ``left`` for deleted rows with valid tags.
+
+    Returns one projection dict per optional-model nesting level so child tags
+    reuse their projected parent tag instead of repeating parent predicates.
+    """
+    stages: list[dict[str, sa.ColumnElement]] = [
+        {
+            lc: sa.type_coerce(
+                sa.case((is_deleted, right_column(rc)), else_=left_column(lc)),
+                left.graph.by_db[lc].sql_type(),
+            ).label(lc)
+            for lc, rc in zip(key_plan.left_cols, key_plan.right_cols, strict=False)
+            if not left.graph.by_db[lc].is_type_tag
+        }
+    ]
+    leaf_map, tag_map = key_plan.leaf_map, key_plan.tag_map
+    if not leaf_map and not tag_map:
+        return stages
+
+    touched = {
+        anc
+        for n in (*leaf_map, *tag_map)
+        for i in range(1, len(n.path) + 1)
+        if (anc := left.graph.by_dotted.get(".".join(n.path[:i]))) is not None
+    }
+
+    def _local_pred(
+        node: SchemaNode, req_r: Sequence[SchemaNode]
+    ) -> sa.ColumnElement[bool] | None:
+        if req_r:
+            guards = dict.fromkeys(
+                r.innermost_guard for r in req_r if r.innermost_guard
+            )
+            not_null = dict.fromkeys(
+                r.db_name for r in req_r if unwrap_optional(r.typ)[1]
+            )
+            return _combine_preds(
+                [
+                    *(g.predicate(right_column) for g in guards),
+                    *(right_column(c).is_not(None) for c in not_null),
+                ]
+            )
+        if (r_owner := tag_map.get(node)) is not None:
+            return (
+                None
+                if r_owner.innermost_guard is None
+                else r_owner.innermost_guard.predicate(right_column)
+            )
+        under = [
+            leaf_map[n]
+            for n in node.iter_leaves(include_sentinels=False)
+            if n in leaf_map
+        ]
+        if any(
+            r.innermost_guard is None and not unwrap_optional(r.typ)[1] for r in under
+        ):
+            return None
+        guards = dict.fromkeys(r.innermost_guard for r in under if r.innermost_guard)
+        not_null = dict.fromkeys(r.db_name for r in under if r.innermost_guard is None)
+        return _combine_preds(
+            [
+                *(g.predicate(right_column) for g in guards),
+                *(right_column(c).is_not(None) for c in not_null),
+            ],
+            op=sa.or_,
+        )
+
+    def _visit(node: SchemaNode, depth: int, parent_opt: SchemaNode | None) -> None:
+        if node not in touched or node.is_leaf or node.is_multiarm_union:
+            return
+        next_depth, next_parent = depth, parent_opt
+        if node.kind == "optional_model":
+            if (req_r := _required_right_leaves(node, leaf_map)) is None:
+                return
+            preds = [
+                p
+                for p in (
+                    parent_opt.presence_expr() if parent_opt is not None else None,
+                    _local_pred(node, req_r),
+                )
+                if p is not None
+            ]
+            tag_name, restored = node.optional_tag_expr(_combine_preds(preds))
+            tag_node = left.graph.by_db[tag_name]
+            while len(stages) <= depth:
+                stages.append({})
+            stages[depth][tag_name] = sa.type_coerce(
+                sa.case((is_deleted, restored), else_=tag_node.column()),
+                tag_node.sql_type(),
+            ).label(tag_name)
+            next_depth, next_parent = depth + 1, node
+        for child in node.data_children:
+            _visit(child, next_depth, next_parent)
+
+    for root in left.graph.roots.values():
+        if root in touched:
+            _visit(root, 0, None)
+    return stages
