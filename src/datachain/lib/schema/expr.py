@@ -441,6 +441,3 @@ def bind_sa_expr(
         else sql_to_python(sa_expr)
     )
     return BoundExpr(sa_expr=sa_expr, py_type=py_type, nullable=nullable)
-
-
-bind_expr = bind_sa_expr

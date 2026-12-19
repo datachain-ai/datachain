@@ -5,9 +5,6 @@ from collections.abc import Callable, Mapping
 from types import UnionType
 from typing import TYPE_CHECKING, Any, TypeVar, Union, cast, get_args, get_origin
 
-from sqlalchemy.sql.elements import BindParameter, ColumnElement, Over
-from sqlalchemy.sql.visitors import iterate
-
 from datachain.func.conditional import (
     _coalesce_literal,
     _is_missing_float,
@@ -15,6 +12,7 @@ from datachain.func.conditional import (
     isnone,
 )
 from datachain.func.func import Func
+from datachain.func.window import contains_window
 from datachain.lib.data_model import (
     is_mapping_annotation,
     is_sequence_annotation,
@@ -181,27 +179,6 @@ def _bind_context(
     return BindContext(settings=settings, target=target, **extra)
 
 
-def _contains_window(node: Any) -> bool:
-    if isinstance(node, Func):
-        return (
-            node.is_window
-            or node.window is not None
-            or any(
-                _contains_window(child)
-                for child in (*node.cols, *node.args, *node.kwargs.values())
-            )
-        )
-    if isinstance(node, ColumnElement):
-        return any(
-            isinstance(el, Over)
-            or (isinstance(el, BindParameter) and _contains_window(el.value))
-            for el in iterate(node)
-        )
-    if isinstance(node, (tuple, list)):
-        return any(_contains_window(item) for item in node)
-    return False
-
-
 def _is_companion_spec(
     name: str,
     spec: Any,
@@ -305,7 +282,7 @@ def fill_map_chain(
         where is not None
         and chain.delta
         and not chain.delta_unsafe
-        and _contains_window(where)
+        and contains_window(where)
     ):
         raise NotImplementedError(
             "Cannot use window expressions in fill_map(where=...) with delta"

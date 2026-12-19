@@ -26,9 +26,8 @@ from typing import (
 import sqlalchemy
 from pydantic import BaseModel
 from sqlalchemy.sql import operators as sa_operators
-from sqlalchemy.sql.elements import BindParameter, UnaryExpression
+from sqlalchemy.sql.elements import UnaryExpression
 from sqlalchemy.sql.sqltypes import NullType
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain import json, semver
 from datachain.checkpoint import CheckpointStatus
@@ -71,7 +70,6 @@ from datachain.lib.schema.errors import (
     SignalResolvingError,
     SignalResolvingTypeError,
 )
-from datachain.lib.schema.expr import BoundExpr, bind_expr
 from datachain.lib.schema.graph import SchemaGraph, validate_signal_names
 from datachain.lib.schema.resolver import (
     common_keys,
@@ -1923,12 +1921,9 @@ class DataChain:
                     processed_partition_columns.extend(
                         n.column() for n in node.iter_leaves()
                     )
-                elif isinstance(col, Function):
-                    column = col.get_column(self.signals_schema)
-                    processed_partition_columns.append(column)
                 else:
                     processed_partition_columns.append(
-                        bind_expr(col, self.signals_schema.graph).sa_expr
+                        self.signals_schema.bind_expr(col).sa_expr
                     )
 
             processed_partition_by = processed_partition_columns
@@ -2031,29 +2026,6 @@ class DataChain:
             )
         return leaves[0]
 
-    def _bind_chain_expr(self, expr: ColumnExpr) -> BoundExpr:
-        plain_bind_params: list[BindParameter] = []
-        func_bind_replacements: dict[int, ColumnExpr] = {}
-
-        for element in iterate(expr):
-            if not isinstance(element, BindParameter):
-                continue
-            if isinstance(element.value, Function):
-                func_bind_replacements[id(element)] = element.value.get_column(
-                    self.signals_schema
-                )
-            else:
-                plain_bind_params.append(element)
-
-        if func_bind_replacements:
-            expr = replacement_traverse(
-                expr,
-                {"stop_on": plain_bind_params},
-                lambda element, **_kwargs: func_bind_replacements.get(id(element)),
-            )
-
-        return bind_expr(expr, self.signals_schema.graph)
-
     def order_by(self, *args, descending: bool = False) -> "Self":
         """Orders by specified set of columns.
 
@@ -2077,17 +2049,8 @@ class DataChain:
         resolved: list[Any] = []
         graph = self.signals_schema.graph
         for arg in args:
-            if isinstance(arg, Function):
-                col = arg.get_column(self.signals_schema)
-                resolved.append(
-                    _apply_order_modifier(
-                        col,
-                        nullable=bool(getattr(col.type, "dc_nullable", False)),
-                        descending=descending,
-                    )
-                )
-            elif isinstance(arg, ColumnExpr):
-                bound = self._bind_chain_expr(arg)
+            if isinstance(arg, (Function, ColumnExpr)):
+                bound = self.signals_schema.bind_expr(arg)
                 resolved.append(
                     _apply_order_modifier(
                         bound.sa_expr,
@@ -2395,7 +2358,7 @@ class DataChain:
                             f"{method} value has type {type(expr)} but expected "
                             "bool, str, int, float, Column, Func, or ColumnExpr",
                         )
-                    bound = bind_expr(expr, self.signals_schema.graph)
+                    bound = self.signals_schema.bind_expr(expr)
                     if isinstance(bound.sa_expr.type, NullType):
                         raise DataChainColumnError(
                             col_name,
@@ -3881,10 +3844,8 @@ class DataChain:
         resolved: list[Any] = []
         graph = self.signals_schema.graph
         for arg in args:
-            if isinstance(arg, Function):
-                resolved.append(arg.get_column(self.signals_schema))
-            elif isinstance(arg, ColumnExpr):
-                resolved.append(self._bind_chain_expr(arg).sa_expr)
+            if isinstance(arg, (Function, ColumnExpr)):
+                resolved.append(self.signals_schema.bind_expr(arg).sa_expr)
             elif isinstance(arg, str):
                 resolved.extend(
                     leaf.column() for leaf in resolve_node(graph, arg).iter_leaves()

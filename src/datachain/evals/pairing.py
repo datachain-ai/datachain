@@ -17,10 +17,7 @@ from sqlalchemy.sql import elements as sa_el
 from sqlalchemy.sql import operators as sa_ops
 from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
-# Resolve the parent package before func.base to keep import-lock ordering consistent.
-import datachain.func.aggregate as _agg_mod
 from datachain.func import base
 from datachain.func.func import Func
 from datachain.lib.convert.sql_to_python import sql_to_python
@@ -31,13 +28,9 @@ from datachain.lib.data_model import (
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
-from datachain.lib.schema.expr import bind_expr
+from datachain.lib.schema.expr import map_sa_expr
 from datachain.lib.schema.graph import validate_signal_names
-from datachain.lib.schema.resolver import (
-    extract_col_ref,
-    multiarm_root_error,
-    resolve_node,
-)
+from datachain.lib.schema.resolver import multiarm_root_error, resolve_node
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.pair_by import SQLPairBy
@@ -45,6 +38,7 @@ from datachain.query.schema import (
     DEFAULT_DELIMITER,
     Column,
     ColumnExpr,
+    iter_expr_nodes,
 )
 from datachain.sql import types as sql_types
 from datachain.sql.types import SQLType
@@ -78,17 +72,6 @@ _AGG_FUNC_NAMES = (
     | {"mode", "percentile_cont", "percentile_disc"}
     | {"stddev", "stddev_pop", "stddev_samp", "string_agg", "sum", "sumif"}
     | {"total", "uniq", "uniqexact", "var_pop", "var_samp", "variance", "xor_agg"}
-)
-
-
-_AGG_FUNC_CLASSES: tuple[type, ...] = tuple(
-    cls
-    for cls in (
-        getattr(_agg_mod, "_AggFunc", None),
-        getattr(_agg_mod, "_CountFunc", None),
-        getattr(_agg_mod, "_SumFunc", None),
-    )
-    if isinstance(cls, type)
 )
 
 
@@ -163,34 +146,17 @@ def _validate_pair_key_type(
 
 def _validate_pair_scalar_node(node: Any, param_name: str) -> None:
     """Reject DataChain or native SQLAlchemy window/aggregate functions."""
-    if isinstance(node, Func):
-        has_win = getattr(node, "has_window", None)
-        if (
-            node.is_window
-            or node.window is not None
-            or (callable(has_win) and has_win())
-        ):
-            raise ValueError(
-                f"pair_by() '{param_name}' cannot contain window functions"
-            )
-        if (
-            (_AGG_FUNC_CLASSES and isinstance(node, _AGG_FUNC_CLASSES))
-            or type(node).__name__ == "_AggFunc"
-            or getattr(node, "supports_window", False)
-            or getattr(node, "is_aggregate", False)
-            or node.name == "concat"
-            or node.name.lower() in _AGG_FUNC_NAMES
-        ):
-            raise ValueError(
-                f"pair_by() '{param_name}' cannot contain aggregate functions"
-            )
-        for child in (*node.cols, *node.args, *node.kwargs.values()):
-            _validate_pair_scalar_node(child, param_name)
-    elif isinstance(node, sa_el.ColumnElement):
-        for el in iterate(node):
-            if isinstance(el, BindParameter) and isinstance(el.value, Function):
-                _validate_pair_scalar_node(el.value, param_name)
-                continue
+    for el in iter_expr_nodes(node, follow_func=True):
+        if isinstance(el, Func):
+            if el.is_window or el.window is not None:
+                raise ValueError(
+                    f"pair_by() '{param_name}' cannot contain window functions"
+                )
+            if el.is_agg or el.name.lower() in _AGG_FUNC_NAMES:
+                raise ValueError(
+                    f"pair_by() '{param_name}' cannot contain aggregate functions"
+                )
+        elif isinstance(el, sa_el.ColumnElement):
             fn = (
                 (getattr(el, "name", None) or "").lower()
                 if isinstance(el, FunctionElement)
@@ -207,16 +173,13 @@ def _validate_pair_scalar_node(node: Any, param_name: str) -> None:
                 raise ValueError(
                     f"pair_by() '{param_name}' cannot contain aggregate functions"
                 )
-    elif isinstance(node, (tuple, list)):
-        for item in node:
-            _validate_pair_scalar_node(item, param_name)
 
 
 def _is_nullable_branch(expr: Any) -> bool:
     return any(
         (isinstance(n, Column) and getattr(n.type, "dc_nullable", False))
         or (isinstance(n, sa_el.Case) and n.else_ is None)
-        for n in iterate(expr)
+        for n in iter_expr_nodes(expr)
     )
 
 
@@ -243,7 +206,12 @@ _ARITH_OPS = (sa_ops.add, sa_ops.sub, sa_ops.mul, sa_ops.truediv, sa_ops.mod)
 _OPERAND_TYPED_FUNCS = {"least", "greatest", "coalesce", "ifnull", "abs"}
 
 
-def _has_float_operand(node: Any) -> bool:
+def _has_float_operand(node: Any, seen: set[int] | None = None) -> bool:
+    visited = set() if seen is None else seen
+    nid = id(node)
+    if nid in visited:
+        return False
+    visited.add(nid)
     if isinstance(getattr(node, "type", None), _FLOAT_SQL_TYPES) or (
         isinstance(node, BindParameter) and isinstance(node.value, (float, Decimal))
     ):
@@ -268,19 +236,35 @@ def _has_float_operand(node: Any) -> bool:
         )
     else:
         return False
-    return any(_has_float_operand(c) for c in children)
+    return any(_has_float_operand(c, visited) for c in children)
 
 
 def _promote_fractional_type(
     node: sa_el.ColumnElement, *, nullable: bool
 ) -> sa_el.ColumnElement:
-    for el in iterate(node):
-        if (
+    def _is_int_float_param(el: Any) -> bool:
+        return (
             isinstance(el, BindParameter)
             and isinstance(el.value, (float, Decimal))
             and isinstance(el.type, (sql_types.Int, sa.Integer))
-        ):
-            el.type = sql_types.Float()
+        )
+
+    if any(_is_int_float_param(el) for el in iter_expr_nodes(node)):
+        node = map_sa_expr(
+            node,
+            lambda el: (
+                sa.bindparam(
+                    el.key,
+                    el.value,
+                    type_=sql_types.Float(),
+                    unique=el.unique,
+                    expanding=el.expanding,
+                    literal_execute=el.literal_execute,
+                )
+                if _is_int_float_param(el)
+                else None
+            ),
+        )
     if isinstance(node, sa_el.Label):
         elem = _promote_fractional_type(node.element, nullable=nullable)
         return elem.label(node.name) if elem.type is not node.type else node
@@ -291,26 +275,10 @@ def _promote_fractional_type(
     return node
 
 
-def _resolve_func_col(
-    signals_schema: SignalSchema, fn: Function
-) -> sa_el.ColumnElement:
-    col: sa_el.ColumnElement = fn.get_column(signals_schema)
-    if isinstance(col, sa_el.Label):
-        col = col.element
-    if any(isinstance(el, sa_el.Case) for el in iterate(col)):
-        col = _enrich_pair_expr(signals_schema, col)
-    is_null = (
-        fn.is_nullable_result(signals_schema)
-        if isinstance(fn, Func)
-        else _is_nullable_branch(col)
-    )
-    return _promote_fractional_type(col, nullable=is_null)
-
-
-def _rebuild_pair_case(node: sa_el.Case, enrich: Callable[[Any], Any]) -> sa_el.Case:
-    whens = [(enrich(cond), enrich(val)) for cond, val in node.whens]
-    else_ = enrich(node.else_) if node.else_ is not None else None
-    value = enrich(node.value) if node.value is not None else None
+def _rebuild_pair_case(node: sa_el.Case, visit: Callable[[Any], Any]) -> sa_el.Case:
+    whens = [(visit(cond), visit(val)) for cond, val in node.whens]
+    else_ = visit(node.else_) if node.else_ is not None else None
+    value = visit(node.value) if node.value is not None else None
     branches = [val for _, val in whens] + ([else_] if else_ is not None else [])
     py_types: set[Any] = set()
     for branch in branches:
@@ -349,100 +317,65 @@ def _rebuild_pair_case(node: sa_el.Case, enrich: Callable[[Any], Any]) -> sa_el.
     return sa.case(*whens, value=value, else_=else_)
 
 
-def _enrich_pair_expr(
-    signals_schema: SignalSchema, node: sa_el.ColumnElement
-) -> sa_el.ColumnElement:
-    """Enrich ``node`` while handling Case, AsBoolean, and embedded Func nodes."""
-    if not any(
-        isinstance(el, (sa_el.Case, sa_el.AsBoolean))
-        or (isinstance(el, BindParameter) and isinstance(el.value, Function))
-        for el in iterate(node)
-    ):
-        enriched = bind_expr(node, signals_schema.graph).sa_expr
-        return _promote_fractional_type(
-            enriched, nullable=_is_nullable_branch(enriched)
+def _normalize_pair_cases(expr: sa_el.ColumnElement) -> sa_el.ColumnElement:
+    if not any(isinstance(el, sa_el.Case) for el in iter_expr_nodes(expr)):
+        return expr
+
+    memo: dict[int, Any] = {}
+
+    def _visit(node: Any) -> Any:
+        return map_sa_expr(
+            node,
+            lambda n: (
+                _rebuild_pair_case(n, _visit) if isinstance(n, sa_el.Case) else None
+            ),
+            memo=memo,
         )
 
-    def _enrich(n: Any) -> Any:
-        return _enrich_pair_expr(signals_schema, n)
+    return _visit(expr)
 
-    if isinstance(node, BindParameter) and isinstance(node.value, Function):
-        out: Any = _resolve_func_col(signals_schema, node.value)
-    elif isinstance(node, sa_el.Case):
-        out = _rebuild_pair_case(node, _enrich)
-    elif isinstance(node, sa_el.AsBoolean):
-        out = sa_el.AsBoolean(_enrich(node.element), node.operator, node.negate)
-    elif isinstance(node, sa_el.Label):
-        out = _enrich(node.element).label(node.name)
-    elif isinstance(node, sa_el.Grouping):
-        out = sa_el.Grouping(_enrich(node.element))
-    elif isinstance(node, sa_el.BinaryExpression):
-        if node.operator in (sa_ops.between_op, sa_ops.not_between_op) and hasattr(
-            node.right, "clauses"
-        ):
-            res = _enrich(node.left).between(
-                *[_enrich(c) for c in node.right.clauses],
-                symmetric=bool(node.modifiers.get("symmetric", False)),
-            )
-            out = ~res if node.operator is sa_ops.not_between_op else res
-        else:
-            out = _enrich(node.left).operate(node.operator, _enrich(node.right))
-    elif isinstance(node, sa_el.BooleanClauseList):
-        joiner = sa.or_ if node.operator is sa_ops.or_ else sa.and_
-        out = joiner(*[_enrich(c) for c in node.clauses])
-    elif type(node) is sa_el.UnaryExpression and node.operator is not None:
-        out = _enrich(node.element).operate(node.operator)
-    elif isinstance(node, sa_el.Cast):
-        out = sa.cast(_enrich(node.clause), node.typeclause.type)
-    else:
 
-        def _replace(element: Any, **kw: Any) -> Any:
-            if isinstance(element, (sa_el.Case, sa_el.AsBoolean)) or (
-                isinstance(element, BindParameter)
-                and isinstance(element.value, Function)
+def _reject_unbound_pair_col(
+    el: sa_el.ColumnClause, signals_schema: SignalSchema, param_name: str
+) -> None:
+    node = resolve_node(
+        signals_schema.graph,
+        el if isinstance(el, Column) else el.name,
+        allow_dunder=True if not isinstance(el, Column) else None,
+        allow_subtree=True,
+    )
+    if not node.is_leaf:
+        if (err := multiarm_root_error(node.dotted, node)) is not None:
+            if (
+                param_name == "score"
+                and (hint := _score_or_check_error(node.dotted, node.typ)) is not None
             ):
-                return _enrich(element)
-            return None
-
-        out = bind_expr(
-            replacement_traverse(node, {}, _replace), signals_schema.graph
-        ).sa_expr
-    return _promote_fractional_type(out, nullable=_is_nullable_branch(out))
+                raise hint
+            raise err
+        raise _complex_column_error(node.dotted, node.typ, param_name)
 
 
 def _resolve_pair_expr(
-    signals_schema: SignalSchema, expr: ColumnExpr, param_name: str
+    signals_schema: SignalSchema, expr: ColumnExpr | Func, param_name: str
 ) -> tuple[sa_el.ColumnElement, bool]:
     _validate_pair_scalar_node(expr, param_name)
-    enriched = _enrich_pair_expr(signals_schema, expr)
-    graph = signals_schema.graph
-    for el in iterate(enriched):
-        if (
-            isinstance(el, sa_el.ColumnClause)
-            and not el.is_literal
-            and not (isinstance(el, Column) and extract_col_ref(el)[1])
-            and el.table is None
-        ):
-            node = resolve_node(
-                graph,
-                el if isinstance(el, Column) else el.name,
-                allow_dunder=True,
-                allow_subtree=True,
-            )
-            if not node.is_leaf:
-                if (err := multiarm_root_error(node.dotted, node)) is not None:
-                    if (
-                        param_name == "score"
-                        and (hint := _score_or_check_error(node.dotted, node.typ))
-                        is not None
-                    ):
-                        raise hint
-                    raise err
-                raise _complex_column_error(node.dotted, node.typ, param_name)
-    if isinstance(enriched, sa_el.Label):
-        enriched = enriched.element
+    if not isinstance(expr, Func):
+        for el in iter_expr_nodes(expr):
+            if isinstance(el, Column):
+                _reject_unbound_pair_col(el, signals_schema, param_name)
+    bound = signals_schema.bind_expr(
+        expr,
+        on_unbound=lambda el: _reject_unbound_pair_col(el, signals_schema, param_name),
+    )
+    enriched: sa_el.ColumnElement = (
+        bound.sa_expr.element
+        if isinstance(bound.sa_expr, sa_el.Label)
+        else bound.sa_expr
+    )
+    enriched = _normalize_pair_cases(enriched)
+    enriched = _promote_fractional_type(enriched, nullable=bound.nullable)
     is_bare = isinstance(enriched, sa_el.ColumnClause) and enriched.table is None
-    return enriched, (not is_bare) or bool(getattr(enriched.type, "dc_nullable", False))
+    return enriched, (not is_bare) or bound.nullable
 
 
 def _resolve_pair_score(
@@ -461,13 +394,7 @@ def _resolve_pair_score(
         py_type = node.typ
         col: sa_el.ColumnElement = node.column()
         nullable = node.can_be_null()
-    elif isinstance(score, Func):
-        _validate_pair_scalar_node(score, "score")
-        col = _resolve_func_col(signals_schema, score)
-        py_type = sql_to_python(col)
-        is_bare = isinstance(col, sa_el.ColumnClause) and col.table is None
-        nullable = (not is_bare) or score.is_nullable_result(signals_schema, py_type)
-    elif isinstance(score, sa_el.ColumnElement):
+    elif isinstance(score, (Func, sa_el.ColumnElement)):
         if isinstance(score, sa_el.UnaryExpression) and score.modifier in _ORDER_OPS:
             raise ValueError("score cannot be an ORDER BY expression")
         col, nullable = _resolve_pair_expr(signals_schema, score, "score")
@@ -515,12 +442,9 @@ def _resolve_pair_tie_break(
             _validate_pair_key_type(item, node.typ)
             resolved.append((node.column(), False, False))
         elif isinstance(item, Func):
-            _validate_pair_scalar_node(item, "tie_break")
-            _validate_pair_key_type("tie_break", item.get_result_type(signals_schema))
-            tb_col: sa_el.ColumnElement = item.get_column(signals_schema)
-            if isinstance(tb_col, sa_el.Label):
-                tb_col = tb_col.element
-            resolved.append((tb_col, False, False))
+            enriched, _ = _resolve_pair_expr(signals_schema, item, "tie_break")
+            _validate_pair_key_type("tie_break", sql_to_python(enriched))
+            resolved.append((enriched, False, False))
         elif isinstance(item, sa_el.ColumnElement):
             cur = item
             is_desc: bool | None = None

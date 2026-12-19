@@ -3,6 +3,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import sqlalchemy as sa
@@ -18,15 +19,11 @@ from sqlalchemy.sql.elements import (
     WithinGroup,
 )
 from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.sqltypes import NullType
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.func.base import Function
 from datachain.func.func import Func
 from datachain.lib.convert.python_to_sql import python_to_sql
-from datachain.lib.convert.sql_to_python import sql_to_python
-from datachain.lib.data_model import as_optional, unwrap_optional
-from datachain.lib.schema.expr import bind_expr
+from datachain.lib.data_model import unwrap_optional
 from datachain.lib.schema.graph import SchemaNode, validate_signal_names
 from datachain.lib.schema.resolver import extract_col_ref, resolve_node
 from datachain.lib.signal_schema import SignalSchema
@@ -35,6 +32,7 @@ from datachain.query.schema import (
     DEFAULT_DELIMITER,
     Column,
     ColumnExpr,
+    iter_expr_nodes,
 )
 from datachain.sql.types import Float
 
@@ -109,10 +107,18 @@ def _validate_top_level_name(name: str, kind: str) -> None:
     validate_signal_names((name,), allow_sys=False)
 
 
-def _validate_scalar_column_element(node: ColumnElement, param_name: str) -> None:
-    for el in iterate(node):
-        if isinstance(el, BindParameter) and isinstance(el.value, Function):
-            _validate_scalar_node(el.value, param_name)
+def _validate_scalar_node(node: Any, param_name: str) -> None:
+    """Reject window and aggregate expressions inside scalar group_runs() inputs."""
+    for el in iter_expr_nodes(node, follow_func=True):
+        if isinstance(el, Func):
+            if el.is_window or el.window is not None:
+                raise DataChainParamsError(
+                    f"group_runs() '{param_name}' cannot contain window functions"
+                )
+            if el.is_agg or el.name.lower() in _GROUP_RUNS_AGG_NAMES:
+                raise DataChainParamsError(
+                    f"group_runs() '{param_name}' cannot contain aggregate functions"
+                )
             continue
         if (
             param_name == "conditions"
@@ -137,151 +143,94 @@ def _validate_scalar_column_element(node: ColumnElement, param_name: str) -> Non
             )
 
 
-def _validate_scalar_node(node: Any, param_name: str) -> None:
-    """Reject window and aggregate expressions inside scalar group_runs() inputs."""
-    if isinstance(node, Func):
-        if node.is_window or node.window is not None:
-            raise DataChainParamsError(
-                f"group_runs() '{param_name}' cannot contain window functions"
-            )
-        if node.name == "concat" or node.name.lower() in _GROUP_RUNS_AGG_NAMES:
-            raise DataChainParamsError(
-                f"group_runs() '{param_name}' cannot contain aggregate functions"
-            )
-        for child in (*node.cols, *node.args, *node.kwargs.values()):
-            _validate_scalar_node(child, param_name)
-    elif isinstance(node, ColumnElement):
-        _validate_scalar_column_element(node, param_name)
-    elif isinstance(node, (tuple, list)):
-        for item in node:
-            _validate_scalar_node(item, param_name)
+def _validate_agg_sa_node(cur: ColumnElement, in_agg: bool, agg_name: str) -> bool:
+    """Validate one SQLAlchemy node inside an aggregate expression.
 
-
-def _validate_aggregate_column_element(
-    node: ColumnElement, agg_name: str, *, in_agg: bool
-) -> bool:
-    has_agg = False
-    for el in iterate(node):
-        if isinstance(el, BindParameter) and isinstance(el.value, Function):
-            has_agg = (
-                _validate_aggregate_node(el.value, agg_name, in_agg=in_agg) or has_agg
-            )
-            continue
-        fn = (
-            (getattr(el, "name", None) or "").lower()
-            if isinstance(el, FunctionElement)
-            else ""
+    Returns whether this node itself enters an aggregate scope.
+    """
+    fn = (
+        (getattr(cur, "name", None) or "").lower()
+        if isinstance(cur, FunctionElement)
+        else ""
+    )
+    if isinstance(cur, Over) or fn in _GROUP_RUNS_WINDOW_NAMES:
+        raise DataChainParamsError(
+            f"group_runs() aggregate '{agg_name}' cannot contain window functions"
         )
-        if isinstance(el, Over) or fn in _GROUP_RUNS_WINDOW_NAMES:
+    if isinstance(cur, (WithinGroup, FunctionFilter)) or fn in _GROUP_RUNS_AGG_NAMES:
+        if in_agg:
             raise DataChainParamsError(
-                f"group_runs() aggregate '{agg_name}' cannot contain window functions"
+                f"group_runs() aggregate '{agg_name}' cannot nest aggregate functions"
             )
-        if isinstance(el, (WithinGroup, FunctionFilter)) or fn in _GROUP_RUNS_AGG_NAMES:
-            if in_agg:
+        return True
+    if isinstance(cur, ColumnClause) and not cur.is_literal and not in_agg:
+        raise DataChainParamsError(
+            f"group_runs() aggregate '{agg_name}' cannot reference unaggregated columns"
+        )
+    return False
+
+
+def _validate_aggregate_node(node: Any, agg_name: str) -> bool:
+    """Validate that an aggregate Func uses aggregates without window functions."""
+    has_agg = False
+    seen: set[tuple[int, bool]] = set()
+    stack: list[tuple[Any, bool]] = [(node, False)]
+    while stack:
+        cur, in_agg = stack.pop()
+        key = (id(cur), in_agg)
+        if key in seen:
+            continue
+        seen.add(key)
+        if isinstance(cur, Func):
+            if cur.is_window or cur.window is not None:
+                raise DataChainParamsError(
+                    f"group_runs() aggregate '{agg_name}' cannot contain "
+                    "window functions"
+                )
+            is_agg = cur.is_agg or cur.name.lower() in _GROUP_RUNS_AGG_NAMES
+            if is_agg and in_agg:
                 raise DataChainParamsError(
                     f"group_runs() aggregate '{agg_name}' cannot nest "
                     "aggregate functions"
                 )
-            has_agg = True
-        elif isinstance(el, ColumnClause) and not el.is_literal and not in_agg:
-            raise DataChainParamsError(
-                f"group_runs() aggregate '{agg_name}' cannot reference "
-                "unaggregated columns"
-            )
+            if not is_agg and not in_agg and any(isinstance(c, str) for c in cur.cols):
+                raise DataChainParamsError(
+                    f"group_runs() aggregate '{agg_name}' must be an aggregate "
+                    f"function (got non-aggregate '{cur.name}')"
+                )
+            has_agg = has_agg or is_agg
+            child_in_agg = in_agg or is_agg
+            for child in reversed((*cur.cols, *cur.args, *cur.kwargs.values())):
+                stack.append((child, child_in_agg))
+        elif isinstance(cur, BindParameter) and isinstance(cur.value, Function):
+            stack.append((cur.value, in_agg))
+        elif isinstance(cur, ColumnElement):
+            entered = _validate_agg_sa_node(cur, in_agg, agg_name)
+            has_agg = has_agg or entered
+            child_in_agg = in_agg or entered
+            for child in reversed(tuple(cur.get_children())):
+                stack.append((child, child_in_agg))
+        elif isinstance(cur, (tuple, list)):
+            for item in reversed(cur):
+                stack.append((item, in_agg))
     return has_agg
 
 
-def _validate_aggregate_node(node: Any, agg_name: str, *, in_agg: bool = False) -> bool:
-    """Validate that an aggregate Func uses aggregates without window functions."""
-    if isinstance(node, Func):
-        if node.is_window or node.window is not None:
-            raise DataChainParamsError(
-                f"group_runs() aggregate '{agg_name}' cannot contain window functions"
-            )
-        is_agg = node.name == "concat" or node.name.lower() in _GROUP_RUNS_AGG_NAMES
-        if is_agg and in_agg:
-            raise DataChainParamsError(
-                f"group_runs() aggregate '{agg_name}' cannot nest aggregate functions"
-            )
-        if not is_agg and not in_agg and any(isinstance(c, str) for c in node.cols):
-            raise DataChainParamsError(
-                f"group_runs() aggregate '{agg_name}' must be an aggregate function "
-                f"(got non-aggregate '{node.name}')"
-            )
-        child_in_agg = in_agg or is_agg
-        has_agg = is_agg
-        for child in (*node.cols, *node.args, *node.kwargs.values()):
-            has_agg = (
-                _validate_aggregate_node(child, agg_name, in_agg=child_in_agg)
-                or has_agg
-            )
-        return has_agg
-    if isinstance(node, ColumnElement):
-        return _validate_aggregate_column_element(node, agg_name, in_agg=in_agg)
-    if isinstance(node, (tuple, list)):
-        has_agg = False
-        for item in node:
-            has_agg = _validate_aggregate_node(item, agg_name, in_agg=in_agg) or has_agg
-        return has_agg
-    return False
-
-
-def _resolve_func_binds(
-    expr: ColumnElement, signals_schema: SignalSchema
-) -> ColumnElement:
-    """Replace Function-valued bind parameters with compiled expressions."""
-
-    def _apply_replacements(
-        target: ColumnElement,
-        stop_on: list[BindParameter],
-        replacements: dict[int, ColumnElement],
-    ) -> ColumnElement:
-        return replacement_traverse(
-            target,
-            {"stop_on": stop_on},
-            lambda element, **_kw: replacements.get(id(element)),
-        )
-
-    while True:
-        plain_binds: list[BindParameter] = []
-        replacements: dict[int, ColumnElement] = {}
-        for el in iterate(expr):
-            if isinstance(el, BindParameter):
-                if isinstance(el.value, Function):
-                    col = el.value.get_column(signals_schema)
-                    replacements[id(el)] = (
-                        col.element if isinstance(col, Label) else col
-                    )
-                else:
-                    plain_binds.append(el)
-        if not replacements:
-            return expr
-        expr = _apply_replacements(expr, plain_binds, replacements)
-
-
-def _check_resolved_columns(
-    expr: ColumnElement, signals_schema: SignalSchema, param_name: str
+def _reject_unbound_group_col(
+    el: ColumnClause, signals_schema: SignalSchema, param_name: str
 ) -> None:
-    graph = signals_schema.graph
-    for el in iterate(expr):
-        if (
-            isinstance(el, ColumnClause)
-            and not el.is_literal
-            and not (isinstance(el, Column) and extract_col_ref(el)[1])
-            and el.table is None
-        ):
-            node = resolve_node(
-                graph,
-                el if isinstance(el, Column) else el.name,
-                allow_dunder=True,
-                allow_subtree=True,
-                allow_tagged_root=False,
-            )
-            if not node.is_leaf:
-                raise DataChainParamsError(
-                    f"group_runs() '{param_name}' cannot reference complex object "
-                    f"column {node.dotted!r}; reference a scalar leaf field instead"
-                )
+    node = resolve_node(
+        signals_schema.graph,
+        el if isinstance(el, Column) else el.name,
+        allow_dunder=True if not isinstance(el, Column) else None,
+        allow_subtree=True,
+        allow_tagged_root=False,
+    )
+    if not node.is_leaf:
+        raise DataChainParamsError(
+            f"group_runs() '{param_name}' cannot reference complex object "
+            f"column {node.dotted!r}; reference a scalar leaf field instead"
+        )
 
 
 def _resolve_scalar_expr(
@@ -317,60 +266,26 @@ def _resolve_scalar_expr(
             )
         return node.column()
 
-    if isinstance(item, Func):
+    if isinstance(item, (Function, ColumnElement)):
         _validate_scalar_node(item, param_name)
-        if require_bool:
-            res_type = item.get_result_type(signals_schema)
-            if unwrap_optional(res_type)[0] is not bool:
-                raise DataChainParamsError(
-                    f"group_runs() '{param_name}' must evaluate to bool, got {res_type}"
-                )
-        col = item.get_column(signals_schema)
-        _validate_scalar_node(col, param_name)
-        resolved = col.element if isinstance(col, Label) else col
-        enriched = bind_expr(
-            _resolve_func_binds(resolved, signals_schema), signals_schema.graph
-        ).sa_expr
-        _check_resolved_columns(enriched, signals_schema, param_name)
-        return enriched
-
-    if isinstance(item, Function):
-        _validate_scalar_node(item, param_name)
-        col = item.get_column(signals_schema)
-        _validate_scalar_node(col, param_name)
-        resolved = col.element if isinstance(col, Label) else col
-        enriched = bind_expr(
-            _resolve_func_binds(resolved, signals_schema), signals_schema.graph
-        ).sa_expr
-        _check_resolved_columns(enriched, signals_schema, param_name)
-        if (
-            require_bool
-            and not isinstance(enriched.type, NullType)
-            and sql_to_python(enriched) is not bool
-        ):
-            raise DataChainParamsError(
-                f"group_runs() '{param_name}' must evaluate to a boolean predicate, "
-                f"got {sql_to_python(enriched)}"
-            )
-        return enriched
-
-    if isinstance(item, ColumnElement):
-        _validate_scalar_node(item, param_name)
-        enriched = bind_expr(
-            _resolve_func_binds(item, signals_schema), signals_schema.graph
-        ).sa_expr
+        bound = signals_schema.bind_expr(
+            item,
+            on_unbound=lambda el: _reject_unbound_group_col(
+                el, signals_schema, param_name
+            ),
+        )
+        enriched = (
+            bound.sa_expr.element if isinstance(bound.sa_expr, Label) else bound.sa_expr
+        )
         _validate_scalar_node(enriched, param_name)
-        _check_resolved_columns(enriched, signals_schema, param_name)
-        if isinstance(enriched, Label):
-            enriched = enriched.element
         if (
             require_bool
-            and not isinstance(enriched.type, NullType)
-            and sql_to_python(enriched) is not bool
+            and bound.py_type is not Any
+            and unwrap_optional(bound.py_type)[0] is not bool
         ):
             raise DataChainParamsError(
                 f"group_runs() '{param_name}' must evaluate to a boolean predicate, "
-                f"got {sql_to_python(enriched)}"
+                f"got {bound.py_type}"
             )
         return enriched
 
@@ -567,18 +482,25 @@ def _resolve_aggregates(
                 col_name,
                 f"Column {col_name} has type {type(agg_func)} but expected Func object",
             )
-        if not _validate_aggregate_node(agg_func, col_name, in_agg=False):
+        if not _validate_aggregate_node(agg_func, col_name):
             raise DataChainParamsError(
                 f"group_runs() aggregate '{col_name}' must be an aggregate function"
             )
 
-        col = agg_func.get_column(signals_schema, label=col_name)
-        col_sql_type = col.type
-        raw_elem = col.element if isinstance(col, Label) else col
-        resolved_elem = bind_expr(
-            _resolve_func_binds(raw_elem, signals_schema), signals_schema.graph
-        ).sa_expr
-        for el in iterate(resolved_elem):
+        bound = signals_schema.bind_expr(
+            agg_func,
+            label=col_name,
+            on_unbound=partial(
+                _reject_unbound_group_col,
+                signals_schema=signals_schema,
+                param_name=f"aggregates['{col_name}']",
+            ),
+        )
+        col_sql_type = bound.sa_expr.type
+        resolved_elem = (
+            bound.sa_expr.element if isinstance(bound.sa_expr, Label) else bound.sa_expr
+        )
+        for el in iter_expr_nodes(resolved_elem):
             fn = (
                 (getattr(el, "name", None) or "").lower()
                 if isinstance(el, FunctionElement)
@@ -598,14 +520,8 @@ def _resolve_aggregates(
                 agg_input_seen.add(el.name)
                 agg_input_cols.append(el.name)
 
-        _check_resolved_columns(
-            resolved_elem, signals_schema, f"aggregates['{col_name}']"
-        )
         agg_labels.append(sa.type_coerce(resolved_elem, col_sql_type).label(col_name))
-        agg_schema_types[col_name] = as_optional(
-            sql_to_python(col),
-            getattr(col_sql_type, "dc_nullable", False),
-        )
+        agg_schema_types[col_name] = bound.py_type
 
     return agg_labels, agg_input_cols, agg_schema_types
 

@@ -4,10 +4,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import sqlalchemy
 from sqlalchemy.sql.elements import ColumnClause
-from sqlalchemy.sql.visitors import replacement_traverse
 
 from datachain.func import base
 from datachain.lib.schema.errors import SignalResolvingError
+from datachain.lib.schema.expr import map_sa_expr
 from datachain.lib.schema.resolver import extract_col_ref, resolve_node
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.merge_validate import MergeValidation, flatten_keys
@@ -215,7 +215,7 @@ def _rebind_merge_keys(
 ) -> list[MergeColType]:
     new_table = new_ds._query.table
 
-    def rebind(element, **_kwargs):
+    def rebind(element):
         if isinstance(element, ColumnClause) and element.table is old_table:
             try:
                 return new_ds.c(
@@ -230,8 +230,7 @@ def _rebind_merge_keys(
         return None
 
     return [
-        replacement_traverse(key, {}, rebind) if isinstance(key, ColumnExpr) else key
-        for key in keys
+        map_sa_expr(key, rebind) if isinstance(key, ColumnExpr) else key for key in keys
     ]
 
 
