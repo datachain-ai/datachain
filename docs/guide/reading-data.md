@@ -392,6 +392,8 @@ chain = dc.read_database(
 
 Supported databases include PostgreSQL, MySQL, SQLite, DuckDB, Snowflake, and anything else SQLAlchemy supports. Schema inference is automatic.
 
+For connection URLs with a `SELECT` query, `read_database()` reads lazily on execution (sampling up to `infer_schema_length` rows upfront to infer the schema). Downstream `.select()` column projections and simple `.filter()` predicates push down into the database query. Call `.persist()` if you plan to reuse the result across multiple queries and want to hit the database only once.
+
 ## In-Memory Sources
 
 For data already in Python:
