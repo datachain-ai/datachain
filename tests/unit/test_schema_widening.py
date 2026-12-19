@@ -982,25 +982,29 @@ def test_union_regression_edge_cases(test_session, fresh_model_store):
     legacy_wrap = _row(
         test_session, 1, "p", w_str(f=File(path="a.txt"), score="abc"), w_str
     ).select_except("p.f.md5")
-    legacy_wrap.schema["p"].model_fields["f"].annotation._excluded_file_fields = ()
-
-    with pytest.raises(UnionSchemaMismatchError, match=r"p\.score"):
-        legacy_wrap.union(
-            _row(test_session, 2, "p", w_int(f=File(path="b.txt"), score=5), w_int)
+    file_partial = legacy_wrap.schema["p"].model_fields["f"].annotation
+    saved_excluded = file_partial._excluded_file_fields
+    file_partial._excluded_file_fields = ()
+    try:
+        with pytest.raises(UnionSchemaMismatchError, match=r"p\.score"):
+            legacy_wrap.union(
+                _row(test_session, 2, "p", w_int(f=File(path="b.txt"), score=5), w_int)
+            )
+        ok_wrap = legacy_wrap.union(
+            _row(
+                test_session,
+                2,
+                "p",
+                w_note(f=File(path="b.txt", md5="m2"), score="def", note="ok"),
+                w_note,
+            )
         )
-    ok_wrap = legacy_wrap.union(
-        _row(
-            test_session,
-            2,
-            "p",
-            w_note(f=File(path="b.txt", md5="m2"), score="def", note="ok"),
-            w_note,
-        )
-    )
-    assert ok_wrap.order_by("id").to_list("id", "p.f.md5", "p.score", "p.note") == [
-        (1, "", "abc", None),
-        (2, "m2", "def", "ok"),
-    ]
+        assert ok_wrap.order_by("id").to_list("id", "p.f.md5", "p.score", "p.note") == [
+            (1, "", "abc", None),
+            (2, "m2", "def", "ok"),
+        ]
+    finally:
+        file_partial._excluded_file_fields = saved_excluded
 
 
 def test_delta_drift_reports_type_mismatch_with_additive_col(
