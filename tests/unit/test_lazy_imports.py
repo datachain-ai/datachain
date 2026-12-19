@@ -425,3 +425,23 @@ def test_offline_cli_main_does_not_load_catalog_or_studio(tmp_path):
         cwd=tmp_path,
         env={"DATACHAIN_ROOT_DIR": str(tmp_path / ".datachain")},
     )
+
+
+def test_concurrent_mapper_and_func_import_does_not_deadlock():
+    _check(
+        "import concurrent.futures, threading\n"
+        "barrier = threading.Barrier(2)\n"
+        "def load_mapper():\n"
+        "    barrier.wait()\n"
+        "    from datachain import Mapper\n"
+        "    return Mapper\n"
+        "def load_func():\n"
+        "    barrier.wait()\n"
+        "    from datachain import func\n"
+        "    return func\n"
+        "with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:\n"
+        "    f1 = pool.submit(load_mapper)\n"
+        "    f2 = pool.submit(load_func)\n"
+        "    assert f1.result(timeout=15) is not None\n"
+        "    assert f2.result(timeout=15) is not None\n"
+    )

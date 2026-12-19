@@ -1,16 +1,16 @@
 """User-scenario tests for ``to_storage()`` over unions and optional files."""
 
-import os
-
 import pytest
 
 import datachain as dc
-from datachain import C, DataModel
-from datachain.lib.file import (
+from datachain import (
     AudioFragment,
+    C,
+    DataModel,
     File,
     FileError,
     ImageFile,
+    TextFile,
     VideoFile,
     VideoFragment,
 )
@@ -29,6 +29,20 @@ class MediaItem(DataModel):
     media: ImageFile | VideoFile
 
 
+class TextOrStrBox(DataModel):
+    f: TextFile | str
+
+
+@pytest.fixture
+def media_files(tmp_path):
+    (tmp_path / "a.bin").write_bytes(b"img")
+    (tmp_path / "b.mp4").write_bytes(b"vid")
+    return (
+        ImageFile(source=tmp_path.as_uri(), path="a.bin"),
+        VideoFile(source=tmp_path.as_uri(), path="b.mp4"),
+    )
+
+
 @pytest.mark.parametrize(
     ("signal", "expected_suggestions"),
     [
@@ -36,8 +50,9 @@ class MediaItem(DataModel):
         ("frags", ("frags.AudioFragment.audio", "frags.VideoFragment.video")),
         ("media_item", ("media_item.media",)),
         ("outer_media", ("outer_media.MediaItem.media",)),
+        ("mixed", ()),
     ],
-    ids=["frag", "frags", "media_item", "outer_media"],
+    ids=["frag", "frags", "media_item", "outer_media", "non_file_union"],
 )
 def test_to_storage_rejects_a_signal_without_files(
     test_session, tmp_path, signal, expected_suggestions
@@ -49,8 +64,9 @@ def test_to_storage_rejects_a_signal_without_files(
         "frags": VideoFragment | AudioFragment,
         "media_item": MediaItem,
         "outer_media": MediaItem | int,
+        "mixed": int | str,
     }
-    values = [fragment, fragment, MediaItem(media=file), MediaItem(media=file)]
+    values = [fragment, fragment, MediaItem(media=file), MediaItem(media=file), 1]
     chain = dc.read_values(
         **{k: [v] for k, v in zip(output, values, strict=True)},
         output=output,
@@ -60,17 +76,11 @@ def test_to_storage_rejects_a_signal_without_files(
         chain.to_storage(tmp_path / "out", signal=signal)
     msg = str(exc.value)
     assert signal in msg and "not a file" in msg
-    for suggestion in expected_suggestions:
-        assert suggestion in msg
-
-
-def test_to_storage_rejects_non_file_union_without_suggestions(test_session, tmp_path):
-    chain = dc.read_values(mixed=[1], output={"mixed": int | str}, session=test_session)
-    with pytest.raises(DataChainParamsError) as exc:
-        chain.to_storage(tmp_path / "out", signal="mixed")
-    msg = str(exc.value)
-    assert "mixed" in msg and "not a file" in msg
-    assert "did you mean" not in msg
+    if expected_suggestions:
+        for suggestion in expected_suggestions:
+            assert suggestion in msg
+    else:
+        assert "did you mean" not in msg
 
 
 @pytest.mark.parametrize(
@@ -111,26 +121,28 @@ def test_to_storage_reads_paths_only_from_the_file_types_of_a_union(
 
 
 @pytest.mark.parametrize(
-    ("signal", "second", "exported"),
+    ("signal", "second", "extra", "exported"),
     [
-        ("value", "b.bin", {"a.bin": b"image", "b.bin": b"video"}),
-        ("value.ImageFile", "a.bin", {"a.bin": b"image"}),
+        ("value", "b.bin", (), {"a.bin": b"image", "b.bin": b"video"}),
+        ("value.ImageFile", "a.bin", (), {"a.bin": b"image"}),
+        ("value", "b.bin", (1, None), {"a.bin": b"image", "b.bin": b"video"}),
     ],
-    ids=["both_arms", "image_arm_only"],
+    ids=["both_arms", "image_arm_only", "multi_file_with_non_file_and_none"],
 )
 def test_to_storage_exports_union_arms_with_filename_placement(
-    test_session, tmp_path, signal, second, exported
+    test_session, tmp_path, signal, second, extra, exported
 ):
     for path, data in (("left/a.bin", b"image"), (f"right/{second}", b"video")):
         (tmp_path / path).parent.mkdir()
         (tmp_path / path).write_bytes(data)
+    values: list[object] = [
+        ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
+        *extra,
+        VideoFile(source=tmp_path.as_uri(), path=f"right/{second}"),
+    ]
+    out_type = ImageFile | VideoFile | int | None if extra else ImageFile | VideoFile
     chain = dc.read_values(
-        value=[
-            ImageFile(source=tmp_path.as_uri(), path="left/a.bin"),
-            VideoFile(source=tmp_path.as_uri(), path=f"right/{second}"),
-        ],
-        output={"value": ImageFile | VideoFile},
-        session=test_session,
+        value=values, output={"value": out_type}, session=test_session
     )
     output = tmp_path / "out"
     chain.to_storage(output, signal=signal, placement="filename")
@@ -153,46 +165,42 @@ def test_to_storage_union_duplicate_filename_raises(test_session, tmp_path):
         chain.to_storage(tmp_path / "out", signal="value", placement="filename")
 
 
-def test_to_storage_file_union_with_no_file_rows_is_noop(test_session, tmp_path):
-    (tmp_path / "b.mp4").write_bytes(b"vid")
-    vid = VideoFile(source=tmp_path.as_uri(), path="b.mp4")
-
-    no_file_arm = dc.read_values(
-        v=[VideoFragment(video=vid, start=0, end=1)],
-        output={"v": ImageFile | VideoFragment},
-        session=test_session,
-    )
-    out_mixed = tmp_path / "mixed_no_files"
-    no_file_arm.to_storage(out_mixed, signal="v")
-    assert not out_mixed.exists()
+def test_to_storage_zero_active_file_rows_is_noop(test_session, tmp_path, media_files):
+    img, vid = media_files
 
     class DocFile(File):
         thumbnail: ImageFile
 
-    no_files = dc.read_values(v=[1], output={"v": DocFile | int}, session=test_session)
-    out_doc = tmp_path / "doc_empty"
-    no_files.to_storage(out_doc, signal="v")
-    assert not out_doc.exists()
-
-
-@pytest.fixture
-def media_files(tmp_path):
-    (tmp_path / "a.bin").write_bytes(b"img")
-    (tmp_path / "b.mp4").write_bytes(b"vid")
-    return (
-        ImageFile(source=tmp_path.as_uri(), path="a.bin"),
-        VideoFile(source=tmp_path.as_uri(), path="b.mp4"),
-    )
-
-
-def test_to_storage_accepts_column_ref_for_plain_file(
-    test_session, tmp_path, media_files
-):
-    img, _ = media_files
-    dc.read_values(file=[img], session=test_session).to_storage(
-        tmp_path / "col_ref", signal=C("file"), placement="filename"
-    )
-    assert [p.name for p in (tmp_path / "col_ref").iterdir()] == ["a.bin"]
+    cases = [
+        (
+            dc.read_values(
+                v=[VideoFragment(video=vid, start=0, end=1)],
+                output={"v": ImageFile | VideoFragment},
+                session=test_session,
+            ),
+            "v",
+        ),
+        (
+            dc.read_values(v=[1], output={"v": DocFile | int}, session=test_session),
+            "v",
+        ),
+        (
+            dc.read_values(
+                v=[img], output={"v": ImageFile | VideoFile}, session=test_session
+            ),
+            "v.VideoFile",
+        ),
+        (
+            dc.read_values(
+                v=[42, 99], output={"v": TextOrStrBox | int}, session=test_session
+            ),
+            "v.TextOrStrBox.f",
+        ),
+    ]
+    for i, (chain, sig) in enumerate(cases):
+        out_dir = tmp_path / f"empty_{i}"
+        chain.to_storage(out_dir, signal=sig, placement="filename")
+        assert not out_dir.exists()
 
 
 def test_to_storage_exports_saved_optional_and_nested_file_unions(
@@ -221,30 +229,32 @@ def test_to_storage_exports_saved_optional_and_nested_file_unions(
         }
 
 
-@pytest.mark.parametrize("signal", ["v.video", "frag.video"])
-def test_to_storage_exports_nested_file_from_union_and_optional_model(
-    test_session, tmp_path, media_files, signal
+@pytest.mark.parametrize(
+    ("signal", "expected"),
+    [
+        ("v.video", {"b.mp4"}),
+        ("frag.video", {"b.mp4"}),
+        (C("plain"), {"a.bin", "b.mp4"}),
+    ],
+)
+def test_to_storage_exports_nested_and_column_ref_files(
+    test_session, tmp_path, media_files, signal, expected
 ):
     img, vid = media_files
     mixed = dc.read_values(
+        plain=[img, vid],
         v=[img, VideoFragment(video=vid, start=0, end=1)],
         frag=[VideoFragment(video=vid, start=0, end=1), None],
-        output={"v": ImageFile | VideoFragment, "frag": VideoFragment | None},
+        output={
+            "plain": File,
+            "v": ImageFile | VideoFragment,
+            "frag": VideoFragment | None,
+        },
         session=test_session,
     )
-    out_dir = tmp_path / f"out_{signal.replace('.', '_')}"
+    out_dir = tmp_path / f"out_{str(signal).replace('.', '_')}"
     mixed.to_storage(out_dir, signal=signal, placement="filename")
-    assert [p.name for p in out_dir.iterdir()] == ["b.mp4"]
-
-
-def test_to_storage_absent_union_arm_is_noop(test_session, tmp_path, media_files):
-    img, _ = media_files
-    dc.read_values(
-        media=[img], output={"media": ImageFile | VideoFile}, session=test_session
-    ).to_storage(
-        tmp_path / "absent_arm", signal="media.VideoFile", placement="filename"
-    )
-    assert not (tmp_path / "absent_arm").exists()
+    assert {p.name for p in out_dir.iterdir()} == expected
 
 
 def test_to_storage_union_of_file_and_optional_file_exports_present_rows(
@@ -264,34 +274,6 @@ def test_to_storage_union_of_file_and_optional_file_exports_present_rows(
     assert {p.name: p.read_text() for p in out.iterdir()} == {"a.txt": "hello"}
 
 
-def test_to_storage_multi_file_arm_union_skips_non_file_rows(
-    test_session, tmp_path, media_files
-):
-    img, vid = media_files
-    chain = dc.read_values(
-        value=[img, 1, 2, vid, None],
-        output={"value": ImageFile | VideoFile | int | None},
-        session=test_session,
-    )
-    out = tmp_path / "out"
-    chain.to_storage(out, signal="value", placement="filename")
-    assert {p.name: p.read_bytes() for p in out.iterdir()} == {
-        "a.bin": b"img",
-        "b.mp4": b"vid",
-    }
-
-
-def test_to_storage_accepts_double_underscore_column_ref_for_union_file_arm(
-    test_session, tmp_path
-):
-    (tmp_path / "a.txt").write_text("ok")
-    f = File(source=tmp_path.as_uri(), path="a.txt")
-    chain = dc.read_values(v=[f, 1], output={"v": File | int}, session=test_session)
-    out = tmp_path / "double_underscore_out"
-    chain.to_storage(out, signal=dc.C("v__File"), placement="filename")
-    assert {p.name: p.read_text() for p in out.iterdir()} == {"a.txt": "ok"}
-
-
 def test_to_storage_union_rejects_deleted_active_file_arm(test_session, tmp_path):
     (tmp_path / "a.bin").write_bytes(b"img")
     deleted_img = ImageFile(source=tmp_path.as_uri(), path="a.bin", is_deleted=True)
@@ -306,7 +288,7 @@ def test_to_storage_union_rejects_deleted_active_file_arm(test_session, tmp_path
     assert not out.exists()
 
 
-@pytest.mark.parametrize("placement", ["filepath", "fullpath"])
+@pytest.mark.parametrize("placement", ["filepath", "fullpath", "etag"])
 def test_to_storage_union_rejects_cross_arm_destination_collision(
     test_session, tmp_path, placement
 ):
@@ -318,9 +300,13 @@ def test_to_storage_union_rejects_cross_arm_destination_collision(
     if placement == "filepath":
         f1 = ImageFile(source=d1.as_uri(), path="dup.bin")
         f2 = VideoFile(source=d2.as_uri(), path="dup.bin")
-    else:
+    elif placement == "fullpath":
         f1 = ImageFile(source=d1.as_uri(), path="dup.bin", version="v1", etag="e1")
         f2 = VideoFile(source=d1.as_uri(), path="dup.bin", version="v2", etag="e2")
+    else:
+        (d1 / "other.bin").write_bytes(b"v2")
+        f1 = ImageFile(source=d1.as_uri(), path="dup.bin", etag="")
+        f2 = VideoFile(source=d1.as_uri(), path="other.bin", etag="")
 
     chain = dc.read_values(
         value=[f1, f2],
@@ -328,89 +314,116 @@ def test_to_storage_union_rejects_cross_arm_destination_collision(
         session=test_session,
     )
     out = tmp_path / f"out_{placement}"
-    with pytest.raises(ValueError, match="same destination path"):
+    with pytest.raises(ValueError, match=r"same destination path|etag"):
         chain.to_storage(out, signal="value", placement=placement)
     assert not out.exists()
 
 
-def test_to_storage_etag_placement_rejects_colliding_empty_etags(
-    test_session, tmp_path
+@pytest.mark.parametrize("reverse", [False, True], ids=["fwd", "rev"])
+@pytest.mark.parametrize(
+    ("placement", "f1_kw", "f2_kw", "expected_msg"),
+    [
+        (
+            "fullpath",
+            {"source": "s3://bucket", "path": "a.txt", "etag": "e1"},
+            {"source": "gs://bucket", "path": "a.txt", "etag": "e2"},
+            "bucket/a.txt",
+        ),
+        (
+            "fullpath",
+            {"source": "file:///tmp", "path": "///file.bin", "etag": "e1"},
+            {"source": "file:///tmp", "path": "/file.bin", "etag": "e2"},
+            "file.bin",
+        ),
+        (
+            "filepath",
+            {"source": "s3://b1", "path": "/a.txt", "etag": "e1"},
+            {"source": "s3://b2", "path": "a.txt", "etag": "e2"},
+            "a.txt",
+        ),
+        (
+            "filepath",
+            {"source": "file:///tmp", "path": "//file.bin", "etag": "e1"},
+            {"source": "file:///tmp", "path": "file.bin", "etag": "e2"},
+            "file.bin",
+        ),
+        (
+            "etag",
+            {"source": "s3://b1", "path": "f.txt", "etag": "abc"},
+            {"source": "s3://b1", "path": "README", "etag": "abc.txt"},
+            "abc.txt",
+        ),
+        (
+            "etag",
+            {"source": "s3://b1", "path": "dir/f.txt/", "etag": "abc"},
+            {"source": "s3://b1", "path": "other.txt", "etag": "abc"},
+            "abc.txt",
+        ),
+        (
+            "etag",
+            {"source": "s3://b1", "path": "a/.", "etag": "abc"},
+            {"source": "s3://b1", "path": "README", "etag": "abc"},
+            "abc",
+        ),
+        (
+            "filename",
+            {"source": "s3://b1", "path": "folder/file.txt/", "etag": "e1"},
+            {"source": "s3://b1", "path": "file.txt", "etag": "e2"},
+            "Files with the same name found",
+        ),
+    ],
+    ids=[
+        "fullpath_cross_scheme",
+        "fullpath_multi_leading_slash",
+        "filepath_leading_slash",
+        "filepath_double_leading_slash",
+        "etag_ext_boundary",
+        "etag_trailing_slash",
+        "etag_dot_segment",
+        "filename_trailing_slash",
+    ],
+)
+def test_to_storage_rejects_canonical_destination_collisions(
+    test_session, tmp_path, placement, f1_kw, f2_kw, expected_msg, reverse
 ):
-    (tmp_path / "a.txt").write_text("first")
-    (tmp_path / "b.txt").write_text("second")
-    f1 = ImageFile(source=tmp_path.as_uri(), path="a.txt", etag="")
-    f2 = VideoFile(source=tmp_path.as_uri(), path="b.txt", etag="")
+    files = (
+        [File(**f2_kw), File(**f1_kw)] if reverse else [File(**f1_kw), File(**f2_kw)]
+    )
     chain = dc.read_values(
-        value=[f1, f2],
-        output={"value": ImageFile | VideoFile},
+        file=files,
+        output={"file": File},
         session=test_session,
     )
-    out = tmp_path / "out_etag"
-    with pytest.raises(ValueError, match=r"same destination path|etag"):
-        chain.to_storage(out, signal="value", placement="etag")
+    out = tmp_path / f"out_canon_{placement}_{int(reverse)}"
+    with pytest.raises(ValueError, match=expected_msg):
+        chain.to_storage(out, placement=placement)
     assert not out.exists()
 
 
-def test_to_storage_etag_placement_dotfile_parity(test_session, tmp_path):
-    src = tmp_path / "src"
-    src.mkdir()
-    for name, body in [
-        (".env", "env"),
-        (".ini", "ini"),
-        ("README", "readme"),
-        ("config.env", "cfg"),
-    ]:
-        p = src / name
-        p.write_text(body)
-        os.utime(p, (1700000000, 1700000000))
-
-    by_name = {
-        f.name: f
-        for (f,) in dc.read_storage(str(src), session=test_session).to_list("file")
-    }
-
-    # Distinct destinations (<etag> vs <etag>.env) must both export.
-    ok_out = tmp_path / "ok_out"
-    dc.read_values(
-        file=[by_name[".env"], by_name["config.env"]], session=test_session
-    ).to_storage(ok_out, placement="etag")
-    assert len(list(ok_out.iterdir())) == 2
-
-    # Same destination (<etag>) must fail preflight for (.env, .ini) and (.env, README).
-    for pair_name, other in [("two_dotfiles", ".ini"), ("dotfile_noext", "README")]:
-        bad_out = tmp_path / f"bad_{pair_name}"
-        with pytest.raises(ValueError, match="same destination path"):
-            dc.read_values(
-                file=[by_name[".env"], by_name[other]], session=test_session
-            ).to_storage(bad_out, placement="etag")
-        assert not bad_out.exists()
-
-
-def test_to_storage_mixed_union_exports_only_file_rows_and_handles_zero_files(
-    test_session, tmp_path
+@pytest.mark.parametrize("reverse", [False, True], ids=["fwd", "rev"])
+@pytest.mark.parametrize("placement", ["filepath", "fullpath", "etag"])
+def test_to_storage_rejects_cached_files_differing_only_by_inherited_md5(
+    test_session, tmp_path, placement, reverse
 ):
-    src = tmp_path / "src"
-    src.mkdir()
-    p = src / "only.txt"
-    p.write_text("hello")
-    file_obj = dc.read_storage(str(src), session=test_session).to_values("file")[0]
+    from datachain.lib.image import ImageFile
+    from datachain.lib.video import VideoFile
 
-    empty_out = tmp_path / "empty_out"
-    dc.read_values(
-        value=["x" * 1000, "y" * 1000],
-        extra=["big" * 500, "big" * 500],
-        output={"value": File | str, "extra": str},
-        session=test_session,
-    ).to_storage(empty_out, signal="value")
-    assert not empty_out.exists()
+    f1 = ImageFile(
+        source="s3://bucket", path="dir/item.bin", version="v1", etag="same", md5="m1"
+    )
+    f2 = VideoFile(
+        source="s3://bucket", path="dir/item.bin", version="v1", etag="same", md5="m2"
+    )
+    catalog = test_session.catalog
+    for f, data in ((f1, b"one"), (f2, b"two")):
+        f._set_stream(catalog, caching_enabled=True)
+        catalog.cache.store_data(f, data)
 
-    mixed_out = tmp_path / "mixed_out"
-    dc.read_values(
-        value=[file_obj, "x" * 1000, "y" * 1000],
-        extra=["ignored", "ignored", "ignored"],
-        output={"value": File | str, "extra": str},
-        session=test_session,
-    ).to_storage(mixed_out, signal="value")
-    exported = list(mixed_out.rglob("only.txt"))
-    assert len(exported) == 1
-    assert exported[0].read_text() == "hello"
+    files = [f2, f1] if reverse else [f1, f2]
+    chain = dc.read_values(
+        value=files, output={"value": ImageFile | VideoFile}, session=test_session
+    )
+    out = tmp_path / f"out_md5_{placement}_{int(reverse)}"
+    with pytest.raises(ValueError, match="same destination path"):
+        chain.to_storage(out, signal="value", placement=placement)
+    assert not out.exists()

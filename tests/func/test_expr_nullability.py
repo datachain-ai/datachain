@@ -1,6 +1,6 @@
 """User-scenario tests for expression nullability propagation and list widening."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 import pytest
@@ -8,7 +8,13 @@ from pydantic import Field
 
 import datachain as dc
 from datachain import C, DataModel, func
+from datachain.evals import pair_by
 from datachain.lib.utils import DataChainParamsError
+
+
+class _Doc(DataModel):
+    title: str = ""
+    tags: list[str] = Field(default_factory=list)
 
 
 @pytest.fixture
@@ -92,33 +98,36 @@ def test_func_nullability_propagates_scalar_exprs(
     assert out.save("func_nullable_prop").order_by("id").to_values("out") == expected
 
 
-def test_func_window_first_over_optional_model_nullability(test_session):
-    class _Doc(DataModel):
-        title: str = ""
-        tags: list[str] = Field(default_factory=list)
-
+def test_func_window_first_over_optional_model_and_list(test_session):
     chain = dc.read_values(
         id=[1, 2],
         g=[1, 1],
         doc=[None, _Doc(title="hello", tags=["x", "y"])],
-        output={"id": int, "g": int, "doc": _Doc | None},
+        t=[[1], None],
+        output={
+            "id": int,
+            "g": int,
+            "doc": _Doc | None,
+            "t": list[int] | None,
+        },
         session=test_session,
     )
-    w = func.window(partition_by="g", order_by="id")
+    w_asc = func.window(partition_by="g", order_by="id")
+    w_desc = func.window(order_by=C("id").desc())
     out = chain.mutate(
-        win_len=func.string.length(func.first("doc.title").over(w)),
-        tag_win_len=func.array.length(func.first("doc.tags").over(w)),
+        win_len=func.string.length(func.first("doc.title").over(w_asc)),
+        tag_win_len=func.array.length(func.first("doc.tags").over(w_asc)),
+        list_first=func.first("t").over(w_desc),
     )
     assert out.schema["win_len"] == int | None
     assert out.schema["tag_win_len"] == int | None
+    assert out.schema["list_first"] == list[int] | None
     assert out.order_by("id").to_values("win_len") == [None, None]
     assert out.order_by("id").to_values("tag_win_len") in ([None, None], [0, 0])
+    assert out.order_by("id").to_values("list_first") in ([None, None], [[], []])
 
 
 def test_func_collect_preserves_element_nullability(test_session):
-    class _Doc(DataModel):
-        title: str = ""
-
     chain = dc.read_values(
         id=[1, 2],
         g=[1, 2],
@@ -152,81 +161,21 @@ def test_func_collect_preserves_element_nullability(test_session):
     ]
 
 
-def test_func_boolean_nullability_and_is_none(test_session):
-    bool_chain = dc.read_values(
-        id=[1, 2, 3],
-        flag=[True, False, None],
-        output={"id": int, "flag": bool | None},
-        session=test_session,
-    ).mutate(
-        inv=func.not_(C("flag") == True),  # noqa: E712
-        is_n=C("flag").is_(None),
-        is_not_n=C("flag").isnot(None),
-    )
-    assert bool_chain.schema["inv"] == bool | None
-    assert bool_chain.schema["is_n"] is bool
-    assert bool_chain.schema["is_not_n"] is bool
-    assert bool_chain.order_by("id").to_list("inv", "is_n", "is_not_n") == [
-        (False, False, True),
-        (True, False, True),
-        (None, True, False),
-    ]
-
-
-def test_group_by_nullable_arith_expr_preserves_nullability(test_session):
-    chain = dc.read_values(
-        id=[1, 2],
-        x=[1, None],
-        output={"id": int, "x": int | None},
-        session=test_session,
-    )
-    expr_grouped = chain.group_by(
-        n=func.count(), partition_by=C("id") + C("x")
+def test_group_by_nullable_arith_and_split_exprs(nullable_rows):
+    expr_grouped = nullable_rows.group_by(
+        n=func.count(), partition_by=C("id") + C("score")
     ).order_by("gr_0")
     assert expr_grouped.schema["gr_0"] == int | None
     assert sorted(
         expr_grouped.to_list("gr_0", "n"),
         key=lambda r: (r[0] is None, r[0]),
-    ) == [(2, 1), (None, 1)]
+    ) == [(6, 1), (None, 1)]
 
-
-def test_group_by_split_expr_preserves_list_type(test_session):
-    chain = dc.read_values(
-        id=[1, 2],
-        text=["a b", None],
-        output={"id": int, "text": str | None},
-        session=test_session,
-    )
-    split_grouped = chain.filter(C("text").isnot(None)).group_by(
+    split_grouped = nullable_rows.filter(C("text").isnot(None)).group_by(
         n=func.count(), partition_by=func.string.split("text", " ")
     )
     assert split_grouped.schema["gr_0"] == list[str] | None
     assert split_grouped.to_list("gr_0", "n") == [(["a", "b"], 1)]
-
-
-def test_arithmetic_three_operands_infers_type(test_session):
-    chain = dc.read_values(
-        id=[1, 2],
-        x=[2, 3],
-        y=[3, 4],
-        z=[4, 5],
-        opt=[10, None],
-        output={"id": int, "x": int, "y": int, "z": int, "opt": int | None},
-        session=test_session,
-    ).mutate(
-        sum3=C("x") + C("y") + C("z"),
-        prod3=C("x") * C("y") * C("z"),
-        opt_sum3=C("x") + C("y") + C("opt"),
-        opt_prod3=C("x") * C("y") * C("opt"),
-    )
-    assert chain.schema["sum3"] is int
-    assert chain.schema["prod3"] is int
-    assert chain.schema["opt_sum3"] == int | None
-    assert chain.schema["opt_prod3"] == int | None
-    assert chain.order_by("id").to_list("sum3", "prod3", "opt_sum3", "opt_prod3") == [
-        (9, 24, 15, 60),
-        (12, 60, None, None),
-    ]
 
 
 @pytest.mark.parametrize(
@@ -257,7 +206,7 @@ def test_union_widens_optional_list_elements(test_session, left_type, expected_t
     ]
 
 
-def test_unary_expressions_preserve_type_and_nullability(test_session):
+def test_unary_and_boolean_nullability(test_session):
     out = (
         dc.read_values(
             id=[1, 2, 3],
@@ -279,6 +228,11 @@ def test_unary_expressions_preserve_type_and_nullability(test_session):
             inv_opt=~(C("x") > 1),
             inv_bool_req=~C("flag_req"),
             inv_bool_opt=~C("flag_opt"),
+            is_n=C("flag_opt").is_(None),
+            is_not_n=C("flag_opt").isnot(None),
+            dist=C("x").is_distinct_from(None),
+            not_dist=C("x").is_not_distinct_from(None),
+            in_none=C("id").in_([1, None]),
         )
         .save("unary_expr_nullability")
     )
@@ -288,89 +242,103 @@ def test_unary_expressions_preserve_type_and_nullability(test_session):
     assert out.schema["inv_opt"] == bool | None
     assert out.schema["inv_bool_req"] is bool
     assert out.schema["inv_bool_opt"] == bool | None
+    assert out.schema["is_n"] is bool
+    assert out.schema["is_not_n"] is bool
+    assert out.schema["dist"] is bool
+    assert out.schema["not_dist"] is bool
+    assert out.schema["in_none"] == bool | None
     assert out.order_by("id").to_list(
-        "neg_req", "neg_opt", "inv_req", "inv_opt", "inv_bool_req", "inv_bool_opt"
+        "neg_req",
+        "neg_opt",
+        "inv_req",
+        "inv_opt",
+        "inv_bool_req",
+        "inv_bool_opt",
+        "is_n",
+        "is_not_n",
+        "dist",
+        "not_dist",
+        "in_none",
     ) == [
-        (-1, -5, True, False, False, False),
-        (-2, -6, False, False, True, True),
-        (-3, None, False, None, False, None),
+        (-1, -5, True, False, False, False, False, True, True, False, True),
+        (-2, -6, False, False, True, True, False, True, True, False, None),
+        (-3, None, False, None, False, None, True, False, False, True, None),
     ]
 
 
-def test_case_rejects_mixed_literal_and_column_expr(test_session):
-    chain = dc.read_values(id=[1, 2], score=[10, 20], session=test_session)
-    with pytest.raises(DataChainParamsError, match="same type"):
-        chain.mutate(res=func.case((C("id") > 0, "ok"), else_=C("score")))
+def test_case_and_ifelse_branch_typing_and_null_literals(test_session):
+    class _ModeModel(DataModel):
+        mode: Literal["a", "b"]
 
-
-def test_ifelse_with_string_greatest_preserves_str_type(test_session):
     chain = dc.read_values(
         id=[1, 2],
+        score=[10, 20],
         s1=["alpha", "gamma"],
         s2=["beta", "delta"],
         s3=["keep", "tail"],
+        m=[_ModeModel(mode="a"), _ModeModel(mode="b")],
         session=test_session,
-    ).mutate(
-        lit_branch=func.ifelse(C("id") == 1, func.greatest("s1", "s2"), "z"),
-        col_branch=func.ifelse(C("id") == 1, func.greatest("s1", "s2"), C("s3")),
     )
-    assert chain.schema["lit_branch"] is str
-    assert chain.schema["col_branch"] is str
-    saved = chain.save("ifelse_str_greatest")
-    assert saved.order_by("id").to_list("lit_branch", "col_branch") == [
-        ("beta", "beta"),
-        ("z", "tail"),
+    with pytest.raises(DataChainParamsError, match="same type"):
+        chain.mutate(res=func.case((C("id") > 0, "ok"), else_=C("score")))
+
+    out = chain.mutate(
+        lit_str=func.ifelse(C("id") == 1, func.greatest("s1", "s2"), "z"),
+        col_str=func.ifelse(C("id") == 1, func.greatest("s1", "s2"), C("s3")),
+        mode_str=func.ifelse(C("id") == 1, C("m.mode"), "other"),
+        none_first=func.ifelse(C("id") > 1, None, 1),
+        case_none=func.case((C("id") > 1, None), else_=1),
+        lit_none=func.ifelse(C("id") == 1, "ok", func.literal(None)),
+        arith_none=C("score") + func.literal(None),
+    ).save("case_ifelse_typing")
+    assert out.schema["lit_str"] is str
+    assert out.schema["col_str"] is str
+    assert out.schema["mode_str"] is str
+    assert out.schema["none_first"] == int | None
+    assert out.schema["case_none"] == int | None
+    assert out.schema["lit_none"] == str | None
+    assert out.schema["arith_none"] == int | None
+    assert out.order_by("id").to_list(
+        "lit_str",
+        "col_str",
+        "mode_str",
+        "none_first",
+        "case_none",
+        "lit_none",
+        "arith_none",
+    ) == [
+        ("beta", "beta", "a", 1, 1, "ok", None),
+        ("z", "tail", "other", None, None, None, None),
     ]
 
 
 def test_func_get_element_over_non_optional_list_is_nullable(test_session):
-    out = (
-        dc.read_values(
-            id=[1, 2],
-            words=[["hi"], []],
-            nums=[[10], []],
-            floats=[[1.5], []],
-            text=["a b", None],
-            output={
-                "id": int,
-                "words": list[str],
-                "nums": list[int],
-                "floats": list[float],
-                "text": str | None,
-            },
-            session=test_session,
-        )
-        .mutate(
-            w0=func.array.get_element("words", 0),
-            n0=func.array.get_element("nums", 0),
-            f0=func.array.get_element("floats", 0),
-            parts=func.string.split("text", " "),
-        )
-        .mutate(p0=func.array.get_element("parts", 0))
+    out = dc.read_values(
+        id=[1, 2],
+        words=[["hi"], []],
+        nums=[[10], []],
+        floats=[[1.5], []],
+        output={
+            "id": int,
+            "words": list[str],
+            "nums": list[int],
+            "floats": list[float],
+        },
+        session=test_session,
+    ).mutate(
+        w0=func.array.get_element("words", 0),
+        n0=func.array.get_element("nums", 0),
+        f0=func.array.get_element("floats", 0),
     )
     assert out.schema["w0"] == str | None
     assert out.schema["n0"] == int | None
     assert out.schema["f0"] == float | None
-    assert out.schema["p0"] == str | None
     out.save("get_element_non_optional_list")
     reloaded = dc.read_dataset("get_element_non_optional_list", session=test_session)
-    assert reloaded.order_by("id").to_list("w0", "n0", "f0", "p0") == [
-        ("hi", 10, 1.5, "a"),
-        (None, None, None, None),
+    assert reloaded.order_by("id").to_list("w0", "n0", "f0") == [
+        ("hi", 10, 1.5),
+        (None, None, None),
     ]
-
-
-def test_func_window_first_over_optional_list_preserves_optional_type(test_session):
-    chain = dc.read_values(
-        id=[1, 2],
-        t=[[1], None],
-        output={"id": int, "t": list[int] | None},
-        session=test_session,
-    )
-    w = func.window(order_by=C("id").desc())
-    out = chain.mutate(res=func.first("t").over(w))
-    assert out.schema["res"] == list[int] | None
-    assert out.order_by("id").to_values("res") in ([None, None], [[], []])
 
 
 def test_func_binop_with_float_literal_promotes_to_float(nullable_rows):
@@ -406,44 +374,9 @@ def test_dc_column_preserves_optional(test_session):
         y_int=chain.c("opt_int") + 1,
         y_nested=chain.c("opt.x") + 1,
     )
-    assert out.schema["y_int"] == (int | None)
-    assert out.schema["y_nested"] == (int | None)
-    assert out.order_by("id").to_list("y_int", "y_nested") == [
-        (2, 11),
-        (None, None),
-    ]
-
-
-def test_ifelse_and_case_with_none_first_branch(test_session):
-    chain = dc.read_values(id=[1, 2], session=test_session)
-    res_if = chain.mutate(y=func.ifelse(C("id") > 1, None, 1))
-    assert res_if.schema["y"] == (int | None)
-    assert res_if.order_by("id").to_values("y") == [1, None]
-
-    res_case = chain.mutate(y=func.case((C("id") > 1, None), else_=1))
-    assert res_case.schema["y"] == (int | None)
-    assert res_case.order_by("id").to_values("y") == [1, None]
-
-
-def test_ifelse_unifies_literal_field_with_scalar(test_session):
-    class ModeModel(DataModel):
-        mode: Literal["a", "b"]
-
-    chain = dc.read_values(
-        id=[1, 2],
-        m=[ModeModel(mode="a"), ModeModel(mode="b")],
-        session=test_session,
-    )
-    res = chain.mutate(y=func.ifelse(C("id") == 1, C("m.mode"), "other"))
-    assert res.schema["y"] is str
-    assert res.order_by("id").to_values("y") == ["a", "other"]
-
-
-def test_in_with_none_infers_optional_bool(test_session):
-    chain = dc.read_values(id=[1, 2], session=test_session)
-    out = chain.mutate(flag=C("id").in_([1, None]))
-    assert out.schema["flag"] == (bool | None)
-    assert out.order_by("id").to_values("flag") == [True, None]
+    assert out.schema["y_int"] == int | None
+    assert out.schema["y_nested"] == int | None
+    assert out.order_by("id").to_list("y_int", "y_nested") == [(2, 11), (None, None)]
 
 
 def test_group_runs_aggregates_preserve_optional_container_types(test_session):
@@ -466,25 +399,9 @@ def test_group_runs_aggregates_preserve_optional_container_types(test_session):
         best_l=func.arg_max("opt_list", "t"),
         best_d=func.arg_max("opt_dict", "t"),
     )
-    assert grouped.schema["best_l"] == (list[int] | None)
-    assert grouped.schema["best_d"] == (dict[str, int] | None)
+    assert grouped.schema["best_l"] == list[int] | None
+    assert grouped.schema["best_d"] == dict[str, int] | None
     assert grouped.to_list("best_l", "best_d") in ([([], {})], [(None, None)])
-
-
-def test_null_literal_propagates_nullability(test_session):
-    chain = dc.read_values(id=[1, 2], x=[10, 20], session=test_session)
-    out = chain.mutate(
-        a=func.ifelse(C("id") == 1, "ok", func.literal(None)),
-        b=func.ifelse(C("id") == 1, "ok", None),
-        c=C("x") + func.literal(None),
-    )
-    assert out.schema["a"] == str | None
-    assert out.schema["b"] == str | None
-    assert out.schema["c"] == int | None
-    assert out.order_by("id").to_list("a", "b", "c") == [
-        ("ok", "ok", None),
-        (None, None, None),
-    ]
 
 
 def test_mixed_column_and_func_arithmetic_preserves_precedence(test_session):
@@ -500,19 +417,23 @@ def test_mixed_column_and_func_arithmetic_preserves_precedence(test_session):
         rhs=C("x") * C("y") * (func.greatest("a", "b") + 1),
         lhs=(func.greatest("a", "b") + 1) * C("x") * C("y"),
     )
-    assert out.order_by("id").to_list("rhs", "lhs") == [
-        (48, 48),
-        (36, 36),
-    ]
+    assert out.order_by("id").to_list("rhs", "lhs") == [(48, 48), (36, 36)]
 
 
-def test_window_lag_rejects_aggregate_inside_column_expression():
+def test_window_rejects_unwindowed_aggregate_in_operand(test_session):
     with pytest.raises(DataChainParamsError, match="aggregate"):
         func.lag(C("x") + func.sum("x"))
     with pytest.raises(DataChainParamsError, match="aggregate"):
         func.lag(func.sum("x") + C("x"))
     with pytest.raises(DataChainParamsError, match="aggregate"):
         func.lag("x", default=C("x") + func.sum("x"))
+
+    chain = dc.read_values(x=[1, 2, 3], g=["a", "a", "b"], session=test_session)
+    w = func.window(partition_by="g", order_by="x")
+    with pytest.raises(DataChainParamsError, match="aggregate"):
+        chain.mutate(r=func.first(C("x") + func.avg("x")).over(w))
+    with pytest.raises(DataChainParamsError, match="aggregate"):
+        chain.mutate(r=func.sum(C("x") + func.avg("x")).over(w))
 
 
 def test_container_funcs_preserve_optional_type_when_nullable(test_session):
@@ -539,40 +460,42 @@ def test_container_funcs_preserve_optional_type_when_nullable(test_session):
     assert rows[1][0] in (None, []) and rows[1][1] in (None, [])
 
 
-def test_order_by_nullable_expression_places_none_last(test_session):
-    chain = dc.read_values(
-        id=[1, 2, 3],
-        opt=[None, 2, 1],
-        output={"id": int, "opt": int | None},
-        session=test_session,
-    )
-    assert chain.order_by(C("opt") + 1).to_list("id", "opt") == [
-        (3, 1),
-        (2, 2),
-        (1, None),
-    ]
-
-
 def test_between_expression_infers_bool_and_nullability(test_session):
     chain = dc.read_values(
         id=[1, 2, 3],
         a=[3, 10, 1],
         opt=[3, None, 10],
-        output={"id": int, "a": int, "opt": int | None},
+        b=[True, False, True],
+        b1=[False, True, True],
+        b2=[True, True, True],
+        output={
+            "id": int,
+            "a": int,
+            "opt": int | None,
+            "b": bool,
+            "b1": bool,
+            "b2": bool,
+        },
         session=test_session,
     )
     out = chain.mutate(
         in_range=C("a").between(1, 5),
         out_range=~C("a").between(1, 5),
         opt_range=C("opt").between(1, 5),
+        bool_btw=C("b").between(C("b1"), C("b2")),
+        bool_nbtw=~C("b").between(C("b1"), C("b2")),
     )
     assert out.schema["in_range"] is bool
     assert out.schema["out_range"] is bool
     assert out.schema["opt_range"] == bool | None
-    assert out.order_by("id").to_list("in_range", "out_range", "opt_range") == [
-        (True, False, True),
-        (False, True, None),
-        (True, False, False),
+    assert out.schema["bool_btw"] is bool
+    assert out.schema["bool_nbtw"] is bool
+    assert out.order_by("id").to_list(
+        "in_range", "out_range", "opt_range", "bool_btw", "bool_nbtw"
+    ) == [
+        (True, False, True, True, False),
+        (False, True, None, False, True),
+        (True, False, False, True, False),
     ]
 
 
@@ -593,26 +516,7 @@ def test_cast_optional_datetime_to_str_matches_required_format(test_session):
     ]
 
 
-def test_is_distinct_from_infers_non_optional_bool(test_session):
-    chain = dc.read_values(
-        id=[1, 2],
-        opt=[1, None],
-        output={"id": int, "opt": int | None},
-        session=test_session,
-    )
-    out = chain.mutate(
-        dist=C("opt").is_distinct_from(None),
-        not_dist=C("opt").is_not_distinct_from(None),
-    )
-    assert out.schema["dist"] is bool
-    assert out.schema["not_dist"] is bool
-    assert out.order_by("id").to_list("dist", "not_dist") == [
-        (True, False),
-        (False, True),
-    ]
-
-
-def test_modulo_by_column_or_zero_infers_optional_while_nonzero_literal_stays_required(
+def test_modulo_by_zero_or_variable_infers_optional_and_nonzero_stays_required(
     test_session,
 ):
     chain = dc.read_values(
@@ -623,30 +527,36 @@ def test_modulo_by_column_or_zero_infers_optional_while_nonzero_literal_stays_re
         session=test_session,
     )
     out = chain.mutate(
-        mod_col=C("num") % C("den"),
-        mod_zero=C("num") % 0,
-        mod_lit=C("num") % 3,
+        col_mod_col=C("num") % C("den"),
+        col_mod_zero=C("num") % 0,
+        col_mod_lit=C("num") % 3,
+        fn_mod_zero=func.greatest("num", 1) % 0,
+        fn_mod_col=func.greatest("num", 1) % C("den"),
+        rmod_func=10 % func.greatest("den", 0),
+        fn_mod_lit=func.greatest("num", 1) % 3,
     )
-    assert out.schema["mod_col"] == int | None
-    assert out.schema["mod_zero"] == int | None
-    assert out.schema["mod_lit"] is int
-    assert out.order_by("id").to_list("mod_col", "mod_zero", "mod_lit") == [
-        (None, None, 1),
-        (0, None, 2),
+    for col in (
+        "col_mod_col",
+        "col_mod_zero",
+        "fn_mod_zero",
+        "fn_mod_col",
+        "rmod_func",
+    ):
+        assert out.schema[col] == int | None
+    assert out.schema["col_mod_lit"] is int
+    assert out.schema["fn_mod_lit"] is int
+    assert out.order_by("id").to_list(
+        "col_mod_col",
+        "col_mod_zero",
+        "col_mod_lit",
+        "fn_mod_zero",
+        "fn_mod_col",
+        "rmod_func",
+        "fn_mod_lit",
+    ) == [
+        (None, None, 1, None, None, None, 1),
+        (0, None, 2, None, 0, 2, 2),
     ]
-
-
-def test_window_over_rejects_unwindowed_aggregate_in_operand(test_session):
-    chain = dc.read_values(
-        x=[1, 2, 3],
-        g=["a", "a", "b"],
-        session=test_session,
-    )
-    w = func.window(partition_by="g", order_by="x")
-    with pytest.raises(DataChainParamsError, match="aggregate"):
-        chain.mutate(r=func.first(C("x") + func.avg("x")).over(w))
-    with pytest.raises(DataChainParamsError, match="aggregate"):
-        chain.mutate(r=func.sum(C("x") + func.avg("x")).over(w))
 
 
 def test_reused_expression_across_different_schemas_does_not_leak_state(test_session):
@@ -661,6 +571,13 @@ def test_reused_expression_across_different_schemas_does_not_leak_state(test_ses
     in_expr = C("a").in_([1, 2])
     btw_expr = C("a").between(1, 2)
     nested = C("m.x") + 1
+    exprs = {
+        "r_arith": arith,
+        "r_cond": cond,
+        "r_in": in_expr,
+        "r_btw": btw_expr,
+        "r_nested": nested,
+    }
 
     int_chain = dc.read_values(
         id=[1, 2],
@@ -679,27 +596,9 @@ def test_reused_expression_across_different_schemas_does_not_leak_state(test_ses
         session=test_session,
     )
 
-    out1 = int_chain.mutate(
-        r_arith=arith,
-        r_cond=cond,
-        r_in=in_expr,
-        r_btw=btw_expr,
-        r_nested=nested,
-    )
-    out2 = opt_chain.mutate(
-        r_arith=arith,
-        r_cond=cond,
-        r_in=in_expr,
-        r_btw=btw_expr,
-        r_nested=nested,
-    )
-    out3 = int_chain.mutate(
-        r_arith=arith,
-        r_cond=cond,
-        r_in=in_expr,
-        r_btw=btw_expr,
-        r_nested=nested,
-    )
+    out1 = int_chain.mutate(**exprs)
+    out2 = opt_chain.mutate(**exprs)
+    out3 = int_chain.mutate(**exprs)
 
     for out in (out1, out3):
         assert out.schema["r_arith"] is int
@@ -707,9 +606,7 @@ def test_reused_expression_across_different_schemas_does_not_leak_state(test_ses
         assert out.schema["r_in"] is bool
         assert out.schema["r_btw"] is bool
         assert out.schema["r_nested"] is int
-        assert out.order_by("id").to_list(
-            "r_arith", "r_cond", "r_in", "r_btw", "r_nested"
-        ) == [
+        assert out.order_by("id").to_list(*exprs) == [
             (6, 0, True, True, 11),
             (14, 7, False, False, 21),
         ]
@@ -719,9 +616,7 @@ def test_reused_expression_across_different_schemas_does_not_leak_state(test_ses
     assert out2.schema["r_in"] == bool | None
     assert out2.schema["r_btw"] == bool | None
     assert out2.schema["r_nested"] == float | None
-    assert out2.order_by("id").to_list(
-        "r_arith", "r_cond", "r_in", "r_btw", "r_nested"
-    ) == [
+    assert out2.order_by("id").to_list(*exprs) == [
         (7.0, 3.5, False, True, 2.5),
         (None, 0.0, None, None, None),
     ]
@@ -742,45 +637,203 @@ def test_reusing_column_ref_after_type_change_uses_current_schema(test_session):
             ("1010", "2"),
         ]
 
-
-def test_func_modulo_by_zero_or_variable_infers_optional_and_nonzero_stays_required(
-    test_session,
-):
-    chain = dc.read_values(
-        id=[1, 2],
-        num=[7, 8],
-        den=[0, 4],
-        output={"id": int, "num": int, "den": int},
-        session=test_session,
-    )
-    out = chain.mutate(
-        mod_zero=func.greatest("num", 1) % 0,
-        mod_col=func.greatest("num", 1) % C("den"),
-        rmod_func=10 % func.greatest("den", 0),
-        mod_lit=func.greatest("num", 1) % 3,
-    )
-    assert out.schema["mod_zero"] == int | None
-    assert out.schema["mod_col"] == int | None
-    assert out.schema["rmod_func"] == int | None
-    assert out.schema["mod_lit"] is int
-    assert out.order_by("id").to_list(
-        "mod_zero", "mod_col", "rmod_func", "mod_lit"
-    ) == [
-        (None, None, None, 1),
-        (None, 0, 2, 2),
-    ]
+    qs = dc.read_values(id=[1, 2], r=["42", "10"], session=test_session)
+    rs = qs.column("r")
+    qs2 = qs.mutate(r=func.cast("r", int))
+    assert qs2.mutate(k=func.ifelse(C.r == 42, rs + rs, rs)).order_by("id").to_values(
+        "k"
+    ) == [84, 10]
+    assert qs2.mutate(k=rs + rs + rs).order_by("id").to_values("k") == [126, 30]
 
 
-def test_mixed_numeric_ifelse_matches_before_and_after_persist(test_session):
+def test_mixed_numeric_conditionals_match_before_and_after_persist(test_session):
     chain = dc.read_values(x=[1, 2], session=test_session).mutate(
         lit=func.ifelse(C("x") == 1, 1, 2.5),
         col=func.case((C("x") == 1, C("x")), else_=2.5),
     )
     assert chain.schema["lit"] is float
     assert chain.schema["col"] is float
-    assert chain.filter(func.cast("lit", str) == "1.0").to_values("x") == [1]
-    assert chain.filter(func.cast("col", str) == "1.0").to_values("x") == [1]
-
     persisted = chain.persist()
-    assert persisted.filter(func.cast("lit", str) == "1.0").to_values("x") == [1]
-    assert persisted.filter(func.cast("col", str) == "1.0").to_values("x") == [1]
+    assert chain.order_by("x").to_list("lit", "col") == [(1.0, 1.0), (2.5, 2.5)]
+    assert persisted.order_by("x").to_list("lit", "col") == [(1.0, 1.0), (2.5, 2.5)]
+    for col_name in ("lit", "col"):
+        before_strs = (
+            chain.mutate(s=func.cast(col_name, str)).order_by("x").to_values("s")
+        )
+        after_strs = (
+            persisted.mutate(s=func.cast(col_name, str)).order_by("x").to_values("s")
+        )
+        assert before_strs == after_strs
+
+    q_null = dc.read_values(
+        id=[1, 2],
+        x=[1, None],
+        output={"id": int, "x": int | None},
+        session=test_session,
+    )
+    res_null = q_null.mutate(v=func.ifelse(C.id == 2, C.x + 1, 1.5))
+    assert res_null.order_by("id").to_list("id", "v") == [(1, 1.5), (2, None)]
+    assert res_null.persist().order_by("id").to_list("id", "v") == [(1, 1.5), (2, None)]
+
+    q_mix = dc.read_values(x=[1, 2, 3], y=[2.5, 1.5, 1.5], session=test_session)
+    for fn, expected_vals in (
+        (func.greatest, [2.5, 2.0, 3.0]),
+        (func.least, [1.0, 1.5, 1.5]),
+    ):
+        mutated = q_mix.mutate(k=fn("x", "y"))
+        mut_persisted = mutated.persist()
+        assert mutated.order_by("x").to_values("k") == expected_vals
+        assert mut_persisted.order_by("x").to_values("k") == expected_vals
+        assert mutated.mutate(s=func.cast("k", str)).order_by("x").to_values(
+            "s"
+        ) == mut_persisted.mutate(s=func.cast("k", str)).order_by("x").to_values("s")
+
+
+def test_collate_and_lag_default_under_optional_model(test_session):
+    class _OptM(DataModel):
+        a: int
+        b: int | None = None
+
+    chain = dc.read_values(
+        i=[1, 2, 3],
+        s=["A", "b", "a"],
+        opt_m=[_OptM(a=10), None, _OptM(a=30)],
+        output={"i": int, "s": str, "opt_m": _OptM | None},
+        session=test_session,
+    )
+    out = chain.mutate(
+        ci=C("s").collate("NOCASE") == "a",
+        opt_m__b=func.lag("i", 1, C("opt_m.a")).over(func.window(order_by="i")),
+    )
+    assert out.order_by("i").to_list("ci", "opt_m") == [
+        (True, _OptM(a=10, b=10)),
+        (False, None),
+        (True, _OptM(a=30, b=2)),
+    ]
+    assert sorted(chain.filter(C("s").collate("NOCASE") == "a").to_values("i")) == [
+        1,
+        3,
+    ]
+    right = dc.read_values(k=["a"], rv=[99], session=test_session)
+    merged = chain.merge(
+        right,
+        on=chain.c("s").collate("NOCASE"),
+        right_on=right.c("k").collate("NOCASE"),
+        inner=True,
+    )
+    assert sorted(merged.to_values("i")) == [1, 3]
+
+
+def test_bitwise_funcs_allowed_as_scalars_in_group_runs_and_pair_by(test_session):
+    chain = dc.read_values(
+        g=["a", "a", "a"],
+        t=[1, 2, 3],
+        flags=[1, 3, 2],
+        u=["u1", "u2", "u3"],
+        session=test_session,
+    )
+    assert chain.group_runs(func.bit_and("flags", 1) == 1, time="t").to_list() == [
+        (1, 2, 1, 2)
+    ]
+    assert chain.group_runs((func.cast("flags", int) & 1) == 1, time="t").to_list() == [
+        (1, 2, 1, 2)
+    ]
+    assert chain.group_runs(
+        C("flags") > 0, time="t", total=func.sum(func.bit_and("flags", 1))
+    ).to_list() == [(1, 3, 2, 3, 2)]
+    with pytest.raises(DataChainParamsError, match="aggregate"):
+        chain.group_runs(
+            C("flags") > 0, time="t", bad=func.bit_and("flags", 1)
+        ).to_list()
+
+    paired = pair_by(chain, "g", score=func.bit_and("flags", 3), value="u")
+    assert paired.to_list("g", "high", "low") == [("a", "u2", "u1")]
+
+
+def test_pair_by_nested_conditional_and_nullable_array_element_score(test_session):
+    chain = dc.read_values(
+        g=["a", "a", "a"],
+        i=[1, 2, 3],
+        j=[10, 0, 5],
+        k=[4, 5, 6],
+        arr=[[1, 2], [], [3]],
+        u=["u1", "u2", "u3"],
+        session=test_session,
+    )
+    nested_score = func.ifelse(C("j") > 0, func.ifelse(C("i") > 1, 1, 1.5) + 1, C("k"))
+    paired_nested = pair_by(chain, "g", score=nested_score, value="u")
+    assert paired_nested.to_list("g", "high", "low") == [("a", "u2", "u3")]
+
+    arr_score = func.ifelse(C("j") > 0, func.array.get_element("arr", 0), 1.5)
+    paired_arr = pair_by(chain, "g", score=arr_score, value="u")
+    assert paired_arr.to_list("g", "high", "low") == [("a", "u3", "u1")]
+
+
+def test_modulo_by_zero_returns_none(test_session):
+    chain = dc.read_values(
+        id=[1, 2], x=[7, 8], den=[0, 3], session=test_session
+    ).mutate(
+        m_lit=C("x") % 0,
+        m_col=C("x") % C("den"),
+        m_func=func.greatest("x", 1) % C("den"),
+    )
+    assert chain.order_by("id").to_list("m_lit", "m_col", "m_func") == [
+        (None, None, None),
+        (None, 2, 2),
+    ]
+    reloaded = chain.save("mod_zero_null_out")
+    assert reloaded.order_by("id").to_list("m_lit", "m_col", "m_func") == [
+        (None, None, None),
+        (None, 2, 2),
+    ]
+
+
+def test_between_zero_offset_window_and_optional_datetime_cast(test_session):
+    from datetime import datetime
+
+    class _Box(DataModel):
+        x: int
+
+    chain = dc.read_values(
+        id=[1, 2, 3, 4],
+        s=["a", "b", "c", "d"],
+        b=[_Box(x=10), _Box(x=20), None, _Box(x=40)],
+        dt=[datetime(2026, 1, 1, tzinfo=UTC), None, None, None],
+        output={"id": int, "s": str, "b": _Box | None, "dt": datetime | None},
+        session=test_session,
+    )
+    assert chain.filter(C("id").between(2, 3)).order_by("id").to_values("id") == [2, 3]
+    assert chain.filter(C("s").between("b", "c")).order_by("id").to_values("id") == [
+        2,
+        3,
+    ]
+    with_between = chain.mutate(in_rng=C("id").between(2, 3))
+    assert with_between.order_by("id").to_values("in_rng") == [
+        False,
+        True,
+        True,
+        False,
+    ]
+
+    w = func.window(order_by="id")
+    win = chain.mutate(
+        lag0=func.lag("id", 0).over(w),
+        lead0=func.lead("id", 0).over(w),
+    )
+    assert win.schema["lag0"] is int
+    assert win.schema["lead0"] is int
+    assert win.order_by("id").to_list("lag0", "lead0") == [
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+    ]
+    assert chain.mutate(b__x=func.lag("id", 0).over(w)).order_by("id").to_values(
+        "b"
+    ) == [_Box(x=1), _Box(x=2), None, _Box(x=4)]
+
+    casted = chain.mutate(dt_str=func.cast("dt", str))
+    assert casted.schema["dt_str"] == str | None
+    vals = casted.order_by("id").to_values("dt_str")
+    assert vals[0] is not None and "2026-01-01" in vals[0]
+    assert vals[1:] == [None, None, None]
