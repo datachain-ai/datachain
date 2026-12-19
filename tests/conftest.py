@@ -38,7 +38,6 @@ from datachain.dataset import (
     DatasetVersion,
 )
 from datachain.error import DatasetNotFoundError
-from datachain.lib.dc import Sys
 from datachain.lib.file import File
 from datachain.lib.model_store import ModelStore
 from datachain.lib.tar import build_tar_member
@@ -1155,48 +1154,6 @@ def studio_datasets(requests_mock, studio_token):
             "&name=dogs&team_name=team_name"
         ),
         json=dogs_dataset,
-    )
-
-
-@pytest.fixture
-def not_random_ds(test_session):
-    # `sys__rand` column is carefully crafted to ensure that `train_test_split` func
-    # will always return columns in the `sys__id` order if no seed is provided.
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 8025184816406567794, "fib": 0},
-            {"sys__id": 2, "sys__rand": 8264763963075908010, "fib": 1},
-            {"sys__id": 3, "sys__rand": 338514328625642097, "fib": 1},
-            {"sys__id": 4, "sys__rand": 508807229144041274, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8730460072520445744, "fib": 3},
-            {"sys__id": 6, "sys__rand": 154987448000528066, "fib": 5},
-            {"sys__id": 7, "sys__rand": 6310705427500864020, "fib": 8},
-            {"sys__id": 8, "sys__rand": 2154127460471345108, "fib": 13},
-            {"sys__id": 9, "sys__rand": 2584481985215516118, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5771949255753972681, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
-    )
-
-
-@pytest.fixture
-def pseudo_random_ds(test_session):
-    return dc.read_records(
-        [
-            {"sys__id": 1, "sys__rand": 2406827533654413759, "fib": 0},
-            {"sys__id": 2, "sys__rand": 743035223448130834, "fib": 1},
-            {"sys__id": 3, "sys__rand": 8572034894545971037, "fib": 1},
-            {"sys__id": 4, "sys__rand": 3413911135601125438, "fib": 2},
-            {"sys__id": 5, "sys__rand": 8036488725627198326, "fib": 3},
-            {"sys__id": 6, "sys__rand": 2020789040280779494, "fib": 5},
-            {"sys__id": 7, "sys__rand": 8478782014085172114, "fib": 8},
-            {"sys__id": 8, "sys__rand": 1374262678671783922, "fib": 13},
-            {"sys__id": 9, "sys__rand": 7728884931956308771, "fib": 21},
-            {"sys__id": 10, "sys__rand": 5591681088079559562, "fib": 34},
-        ],
-        session=test_session,
-        schema={"sys": Sys, "fib": int},
     )
 
 
