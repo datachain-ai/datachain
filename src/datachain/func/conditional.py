@@ -96,7 +96,7 @@ class _GreatestLeastFunc(Func):
     def get_result_type(
         self, signals_schema: "SignalSchema | None" = None
     ) -> "DataType":
-        if signals_schema is not None and self._db_cols:
+        if signals_schema is not None and self.cols:
             inferred = self._result_type_from_db_cols(signals_schema)
             if inferred is not None:
                 return inferred

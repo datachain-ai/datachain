@@ -20,7 +20,7 @@ from .errors import (
     SignalResolvingError,
     SignalResolvingTypeError,
 )
-from .graph import KeyPresence, SchemaGraph, SchemaNode
+from .graph import KeyPresence, SchemaGraph, SchemaNode, ascii_lower
 
 
 def extract_col_ref(ref: str | Column) -> tuple[str, bool]:
@@ -174,14 +174,13 @@ def resolve_node(
     *,
     allow_dunder: bool | None = None,
     allow_subtree: bool = True,
-    allow_type_tag: bool = True,
     allow_tagged_root: bool = True,
 ) -> SchemaNode:
-    """Resolve ``ref`` in ``graph``, enforcing type-tag and subtree guardrails."""
+    """Resolve ``ref`` in ``graph``, enforcing type-tag, subtree, and naming rules."""
     name, dunder = _unpack_ref(ref, allow_dunder)
     node = lookup_node(graph, name, allow_dunder=dunder)
     if node is not None:
-        if not allow_type_tag and node.is_type_tag:
+        if node.is_type_tag:
             raise type_tag_error(name)
         if (not allow_tagged_root or not allow_subtree) and (
             err := multiarm_root_error(name, node)
@@ -190,24 +189,54 @@ def resolve_node(
         if not allow_subtree and not node.is_leaf:
             raise SignalResolvingError([name], "is not found")
         return node
-    raise SignalResolvingError(
-        name.split(".") if "." in name else [name], "is not found"
+
+    parts = name.split(".") if "." in name else [name]
+    if not dunder and "." not in name and DEFAULT_DELIMITER in name:
+        try:
+            cand = lookup_node(graph, name, allow_dunder=True)
+        except AmbiguousSignalError:
+            cand = None
+        if cand is not None:
+            if cand.is_type_tag:
+                raise type_tag_error(name)
+            raise SignalResolvingError(
+                parts, f"is not found (did you mean '{cand.dotted}'?)"
+            )
+    raise SignalResolvingError(parts, "is not found")
+
+
+def scalar_column_error(name: str, node: SchemaNode) -> DataChainColumnError:
+    """Error for referencing a non-leaf node (union, Optional, or model) as a scalar."""
+    if (err := multiarm_root_error(name, node)) is not None:
+        return err
+    return DataChainColumnError(
+        name,
+        f"model signal '{node.dotted}' has no single column; "
+        "reference a nested field instead",
     )
 
 
 def resolve_col_ref(graph: SchemaGraph, col: Column) -> SchemaNode | None:
     """Resolve a ``C(...)`` expression node; returns ``None`` if unknown (preserving
     legacy behavior for unknown columns like ``Column('nope')``), or raises
-    ``DataChainColumnError`` if referencing a multi-arm/optional root."""
+    ``DataChainColumnError`` / ``SignalResolvingError`` if referencing a non-leaf
+    node, internal ``_type_tag``, or nonexistent path colliding with an existing DB
+    column."""
+    raw, _ = extract_col_ref(col)
     node = lookup_node(graph, col)
     if node is None:
-        return None
+        if (hit := graph.by_db_lower.get(ascii_lower(col.name))) is None:
+            return None
+        if not hit.is_type_tag and ("." in raw or len(hit.path) > 1):
+            raise SignalResolvingError(
+                raw.split(".") if "." in raw else [raw], "is not found"
+            )
+        node = hit
+    if node.is_type_tag:
+        raise type_tag_error(raw)
     if node.is_leaf:
         return node
-    raw, _ = extract_col_ref(col)
-    if (err := multiarm_root_error(raw, node)) is not None:
-        raise err
-    return None
+    raise scalar_column_error(raw, node)
 
 
 def resolve_leaf_db_cols(

@@ -65,6 +65,7 @@ from datachain.lib.file import EXPORT_FILES_MAX_THREADS, File, FileError, FileEx
 from datachain.lib.file import ExportPlacement as FileExportPlacement
 from datachain.lib.schema.errors import (
     AmbiguousSignalError,
+    SignalRemoveError,
     SignalResolvingError,
     SignalResolvingTypeError,
 )
@@ -241,7 +242,9 @@ class DataChainSchema(dict[str, DataType]):
         """
         return {
             node.dotted: node.typ
-            for node in self._signal_schema.graph.walk(include_hidden=include_hidden)
+            for node in self._signal_schema.graph.walk(
+                include_hidden=include_hidden, include_sentinels=False
+            )
             if node.is_leaf and (self._include_sys or node.path[0] != "sys")
         }
 
@@ -405,7 +408,6 @@ class DataChain:
             node = resolve_node(
                 self.signals_schema.graph,
                 name,
-                allow_dunder=True,
                 allow_tagged_root=False,
             )
         except AmbiguousSignalError:
@@ -445,13 +447,23 @@ class DataChain:
         signal_names: list[str] = []
         for name in names:
             if isinstance(name, Column):
+                raw = extract_col_ref(name)[0]
                 try:
                     node = lookup_node(graph, name)
-                except AmbiguousSignalError:
-                    node = None
-                signal_names.append(
-                    node.dotted if node is not None else extract_col_ref(name)[0]
-                )
+                except AmbiguousSignalError as err:
+                    if method == "select_except()":
+                        detail = (
+                            f"exclude the whole signal ({err.owner!r}), "
+                            "not one of its arms"
+                            if err.owner
+                            else str(err)
+                        )
+                        raise SignalRemoveError(
+                            raw.split("."),
+                            f"a Union is atomic; {detail}",
+                        ) from err
+                    raise
+                signal_names.append(node.dotted if node is not None else raw)
             elif isinstance(name, str):
                 signal_names.append(name)
             elif named_expressions and isinstance(name, (Func, ColumnExpr)):
@@ -1914,9 +1926,7 @@ class DataChain:
             processed_partition_columns: list[ColumnExpr] = []
             for col in list_partition_by:
                 if isinstance(col, str):
-                    node = resolve_node(
-                        self.signals_schema.graph, col, allow_dunder=True
-                    )
+                    node = resolve_node(self.signals_schema.graph, col)
                     processed_partition_columns.extend(
                         n.column() for n in node.iter_leaves()
                     )
@@ -1924,8 +1934,9 @@ class DataChain:
                     column = col.get_column(self.signals_schema)
                     processed_partition_columns.append(column)
                 else:
-                    # Assume it's already a ColumnExpr
-                    processed_partition_columns.append(col)
+                    processed_partition_columns.append(
+                        bind_expr(col, self.signals_schema.graph).sa_expr
+                    )
 
             processed_partition_by = processed_partition_columns
         else:
@@ -2330,12 +2341,12 @@ class DataChain:
 
     def _resolve_arm_columns(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         """``kwargs`` with readable arm columns (``C("block.name")``) arm-qualified."""
-        graph = self.signals_schema.graph
+        g = self.signals_schema.graph
         resolved_kwargs = dict(kwargs)
         for col_name, expr in kwargs.items():
             if (
                 isinstance(expr, Column)
-                and (resolved := lookup_node(graph, expr)) is not None
+                and (resolved := lookup_node(g, expr)) is not None
                 and resolved.db_name != expr.name
             ):
                 resolved_kwargs[col_name] = resolved.column()
@@ -2425,7 +2436,7 @@ class DataChain:
             for name, value in kwargs.items():
                 if isinstance(value, Column):
                     # renaming existing column
-                    src_name = value._signal_name
+                    src_name = extract_col_ref(value)[0]
                     signals = schema.db_signals(name=src_name, as_columns=True)
                     src_node = lookup_node(schema.graph, src_name, allow_dunder=True)
                     src_db = (

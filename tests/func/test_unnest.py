@@ -185,13 +185,13 @@ def test_unnest_nested_and_delimiter_column_names(unnest_session):
         session=unnest_session,
     )
     expected = [(1, "first", "x", 0), (1, "first", "y", 1), (2, "second", "z", 0)]
-    for col in ("doc.tags", "doc__tags"):
-        res = chain.unnest(col, output="tag", index="idx")
-        assert res.schema == {"id": int, "doc": Doc, "tag": str, "idx": int}
-        assert (
-            res.order_by("id", "idx").to_list("id", "doc.title", "tag", "idx")
-            == expected
-        )
+    res = chain.unnest("doc.tags", output="tag", index="idx")
+    assert res.schema == {"id": int, "doc": Doc, "tag": str, "idx": int}
+    assert (
+        res.order_by("id", "idx").to_list("id", "doc.title", "tag", "idx") == expected
+    )
+    with pytest.raises(SignalResolvingError, match=r"did you mean 'doc\.tags'"):
+        chain.unnest("doc__tags", output="tag", index="idx")
 
     # Top-level column containing __ is still treated as a top-level drop_source column.
     flat = dc.read_values(id=[1], my__tags=[["a", "b"]], session=unnest_session)

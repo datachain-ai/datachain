@@ -451,9 +451,7 @@ def _resolve_pair_score(
     if isinstance(score, str):
         if not score.strip():
             raise ValueError("score must be a non-empty column name")
-        node = resolve_node(
-            signals_schema.graph, score, allow_dunder=True, allow_subtree=True
-        )
+        node = resolve_node(signals_schema.graph, score, allow_subtree=True)
         if not node.is_leaf:
             if (hint := _score_or_check_error(score, node.typ)) is not None:
                 raise hint
@@ -509,7 +507,6 @@ def _resolve_pair_tie_break(
             node = resolve_node(
                 signals_schema.graph,
                 item,
-                allow_dunder=True,
                 allow_subtree=True,
                 allow_tagged_root=False,
             )
@@ -571,9 +568,7 @@ def _resolve_pair_by_and_value(
             raise TypeError(f"by entries must be str, got {type(raw_col).__name__}")
         if not raw_col.strip():
             raise ValueError("by entries must be non-empty column names")
-        raw_node = resolve_node(
-            signals_schema.graph, raw_col, allow_dunder=True, allow_subtree=True
-        )
+        raw_node = resolve_node(signals_schema.graph, raw_col, allow_subtree=True)
         union_root = signals_schema.graph.multiarm_root_for(raw_node)
         if union_root is not None and union_root.db_name != raw_node.db_name:
             hint = (
@@ -602,9 +597,7 @@ def _resolve_pair_by_and_value(
         raise TypeError(f"value must be a str column name, got {type(value).__name__}")
     if not value.strip():
         raise ValueError("value must be a non-empty column name")
-    val_node = resolve_node(
-        signals_schema.graph, value, allow_dunder=True, allow_subtree=True
-    )
+    val_node = resolve_node(signals_schema.graph, value, allow_subtree=True)
     value_type = val_node.typ
     val_db_col = val_node.db_name
     leaves = [leaf.db_name for leaf in val_node.iter_leaves()]
