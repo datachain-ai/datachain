@@ -1,8 +1,10 @@
 import copy
 import inspect
+import operator
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import cast as typing_cast
 
 from sqlalchemy import Float as sa_Float
 from sqlalchemy import Integer
@@ -28,9 +30,17 @@ from datachain.lib.data_model import (
     is_nullable_scalar,
     unwrap_optional,
 )
-from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.graph import extract_col_ref, resolve_node
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
+from datachain.query.schema import (
+    Column,
+    ColumnExpr,
+    ColumnMeta,
+    bind_column,
+    column_with_table,
+)
+from datachain.query.schema_expr import bind_expr
+from datachain.query.schema_sql import node_column
 from datachain.sql.functions import numeric
 from datachain.sql.functions.conversion import datetime_to_string
 from datachain.sql.types import Float as DCFloat
@@ -115,7 +125,9 @@ def _enrich_and_bind(
                 return Column(element.name)
             return None
 
-        expr = signals_schema.enrich_expr_types(replacement_traverse(expr, {}, _pre))
+        expr = bind_expr(
+            replacement_traverse(expr, {}, _pre), signals_schema.graph
+        ).sa_expr
 
     if table is not None or exists_map:
 
@@ -203,30 +215,22 @@ def _referenced_column_names(expr: Any) -> list[str]:
 def _source_is_nullable(col: ColT, signals_schema: "SignalSchema | None") -> bool:
     """True when ``col`` resolves to a column that may hold NULL — a leaf under an
     ``Optional[DataModel]`` or an ``Optional[basic]`` column, a nullable ``Func``
-    operand, or a ``ColumnExpr`` referencing a nullable column (so nullability
-    propagates through composed expressions and comparisons)."""
+    operand, or a ``ColumnExpr`` referencing a nullable column."""
     if signals_schema is None:
         return False
     if isinstance(col, Func):
         return col.is_nullable_result(signals_schema)
-    if not isinstance(col, str):
-        if isinstance(col, ColumnElement) and any(
-            isinstance(el, BindParameter)
-            and isinstance(el.value, Func)
-            and el.value.is_nullable_result(signals_schema)
-            for el in iterate(col)
-        ):
-            return True
-        # ColumnExpr operand: nullable if any referenced column is.
-        return any(
-            _source_is_nullable(name, signals_schema)
-            for name in _referenced_column_names(col)
-        )
-    db_col = signals_schema.to_db_col(col)
-    if signals_schema.enclosing_type_tag(db_col) is not None:
+    if isinstance(col, str):
+        node = resolve_node(signals_schema.graph, col, allow_subtree=True)
+        return node.can_be_null() or node.is_multiarm_union
+    if isinstance(col, ColumnElement) and any(
+        isinstance(el, BindParameter)
+        and isinstance(el.value, Func)
+        and el.value.is_nullable_result(signals_schema)
+        for el in iterate(col)
+    ):
         return True
-    _, is_optional = unwrap_optional(signals_schema.get_column_type(db_col))
-    return is_optional
+    return bind_expr(col, signals_schema.graph).nullable
 
 
 class Func(Function):  # noqa: PLW1641
@@ -317,26 +321,14 @@ class Func(Function):  # noqa: PLW1641
             for item in (*self.cols, *self.args, *self.kwargs.values())
         )
 
-    @property
-    def _db_cols(self) -> Sequence[ColT]:
-        db_cols: list[ColT] = []
-        for col in self.cols:
-            if isinstance(col, Column):
-                db_cols.append(col.name)
-            elif isinstance(col, str):
-                db_cols.append(ColumnMeta.to_db_name(col))
-            else:
-                db_cols.append(col)
-        return db_cols
-
     def _result_type_from_db_cols(
         self, signals_schema: "SignalSchema"
     ) -> "DataType | None":
-        if not self._db_cols:
+        if not self.cols:
             return None
 
-        col_type = infer_col_type(signals_schema, self._db_cols[0])
-        for col in self._db_cols[1:]:
+        col_type = infer_col_type(signals_schema, self.cols[0])
+        for col in self.cols[1:]:
             if infer_col_type(signals_schema, col) != col_type:
                 raise DataChainColumnError(
                     str(self),
@@ -363,251 +355,128 @@ class Func(Function):  # noqa: PLW1641
 
         return list[col_type] if self.is_array else col_type  # type: ignore[valid-type]
 
-    def __add__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "add",
-                lambda a: a + other,
-                [self],
-                result_type=float if isinstance(other, float) else None,
+    def _binop(
+        self,
+        name: str,
+        fn: Callable,
+        other: ColT | float,
+        *,
+        reverse: bool = False,
+        result_type: "DataType | None" = None,
+        literal_types: tuple[type, ...] = (int, float),
+    ) -> "Func":
+        if isinstance(other, literal_types):
+            if result_type is None and isinstance(other, float):
+                result_type = float
+            inner = (
+                (lambda a, fn=fn, other=other: fn(other, a))
+                if reverse
+                else (lambda a, fn=fn, other=other: fn(a, other))
             )
-        return Func("add", lambda a1, a2: a1 + a2, [self, other])
+            return Func(name, inner, [self], result_type=result_type)
+        operand = typing_cast("ColT", other)
+        cols = [operand, self] if reverse else [self, operand]
+        return Func(name, fn, cols, result_type=result_type)
+
+    def __add__(self, other: ColT | float) -> "Func":
+        return self._binop("add", operator.add, other)
 
     def __radd__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "add",
-                lambda a: other + a,
-                [self],
-                result_type=float if isinstance(other, float) else None,
-            )
-        return Func("add", lambda a1, a2: a1 + a2, [other, self])
+        return self._binop("add", operator.add, other, reverse=True)
 
     def __sub__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "sub",
-                lambda a: a - other,
-                [self],
-                result_type=float if isinstance(other, float) else None,
-            )
-        return Func("sub", lambda a1, a2: a1 - a2, [self, other])
+        return self._binop("sub", operator.sub, other)
 
     def __rsub__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "sub",
-                lambda a: other - a,
-                [self],
-                result_type=float if isinstance(other, float) else None,
-            )
-        return Func("sub", lambda a1, a2: a1 - a2, [other, self])
+        return self._binop("sub", operator.sub, other, reverse=True)
 
     def __mul__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "mul",
-                lambda a: a * other,
-                [self],
-                result_type=float if isinstance(other, float) else None,
-            )
-        return Func("mul", lambda a1, a2: a1 * a2, [self, other])
+        return self._binop("mul", operator.mul, other)
 
     def __rmul__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "mul",
-                lambda a: other * a,
-                [self],
-                result_type=float if isinstance(other, float) else None,
-            )
-        return Func("mul", lambda a1, a2: a1 * a2, [other, self])
+        return self._binop("mul", operator.mul, other, reverse=True)
 
     def __truediv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("div", lambda a: _truediv(a, other), [self], result_type=float)
-        return Func("div", _truediv, [self, other], result_type=float)
+        return self._binop("div", _truediv, other, result_type=float)
 
     def __rtruediv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("div", lambda a: _truediv(other, a), [self], result_type=float)
-        return Func("div", _truediv, [other, self], result_type=float)
+        return self._binop("div", _truediv, other, reverse=True, result_type=float)
 
     def __floordiv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "floordiv", lambda a: _floordiv(a, other), [self], result_type=int
-            )
-        return Func("floordiv", _floordiv, [self, other], result_type=int)
+        return self._binop("floordiv", _floordiv, other, result_type=int)
 
     def __rfloordiv__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "floordiv", lambda a: _floordiv(other, a), [self], result_type=int
-            )
-        return Func("floordiv", _floordiv, [other, self], result_type=int)
+        return self._binop("floordiv", _floordiv, other, reverse=True, result_type=int)
 
     def __mod__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("mod", lambda a: a % other, [self], result_type=int)
-        return Func("mod", lambda a1, a2: a1 % a2, [self, other], result_type=int)
+        return self._binop("mod", operator.mod, other, result_type=int)
 
     def __rmod__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func("mod", lambda a: other % a, [self], result_type=int)
-        return Func("mod", lambda a1, a2: a1 % a2, [other, self], result_type=int)
+        return self._binop("mod", operator.mod, other, reverse=True, result_type=int)
 
     def __and__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "and", lambda a: numeric.bit_and(a, other), [self], result_type=int
-            )
-        return Func(
-            "and",
-            numeric.bit_and,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("and", numeric.bit_and, other, result_type=int)
 
     def __rand__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "and", lambda a: numeric.bit_and(other, a), [self], result_type=int
-            )
-        return Func(
-            "and",
-            numeric.bit_and,
-            [other, self],
-            result_type=int,
-        )
+        return self._binop("and", numeric.bit_and, other, reverse=True, result_type=int)
 
     def __or__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "or", lambda a: numeric.bit_or(a, other), [self], result_type=int
-            )
-        return Func("or", numeric.bit_or, [self, other], result_type=int)
+        return self._binop("or", numeric.bit_or, other, result_type=int)
 
     def __ror__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "or", lambda a: numeric.bit_or(other, a), [self], result_type=int
-            )
-        return Func("or", numeric.bit_or, [other, self], result_type=int)
+        return self._binop("or", numeric.bit_or, other, reverse=True, result_type=int)
 
     def __xor__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "xor", lambda a: numeric.bit_xor(a, other), [self], result_type=int
-            )
-        return Func(
-            "xor",
-            numeric.bit_xor,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("xor", numeric.bit_xor, other, result_type=int)
 
     def __rxor__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "xor", lambda a: numeric.bit_xor(other, a), [self], result_type=int
-            )
-        return Func(
-            "xor",
-            numeric.bit_xor,
-            [other, self],
-            result_type=int,
-        )
+        return self._binop("xor", numeric.bit_xor, other, reverse=True, result_type=int)
 
     def __rshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "rshift",
-                lambda a: numeric.bit_rshift(a, other),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "rshift",
-            numeric.bit_rshift,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("rshift", numeric.bit_rshift, other, result_type=int)
 
     def __rrshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "rshift",
-                lambda a: numeric.bit_rshift(other, a),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "rshift",
-            numeric.bit_rshift,
-            [other, self],
-            result_type=int,
+        return self._binop(
+            "rshift", numeric.bit_rshift, other, reverse=True, result_type=int
         )
 
     def __lshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "lshift",
-                lambda a: numeric.bit_lshift(a, other),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "lshift",
-            numeric.bit_lshift,
-            [self, other],
-            result_type=int,
-        )
+        return self._binop("lshift", numeric.bit_lshift, other, result_type=int)
 
     def __rlshift__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float)):
-            return Func(
-                "lshift",
-                lambda a: numeric.bit_lshift(other, a),
-                [self],
-                result_type=int,
-            )
-        return Func(
-            "lshift",
-            numeric.bit_lshift,
-            [other, self],
-            result_type=int,
+        return self._binop(
+            "lshift", numeric.bit_lshift, other, reverse=True, result_type=int
         )
 
     def __lt__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("lt", lambda a: a < other, [self], result_type=bool)
-        return Func("lt", lambda a1, a2: a1 < a2, [self, other], result_type=bool)
+        return self._binop(
+            "lt", operator.lt, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __le__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("le", lambda a: a <= other, [self], result_type=bool)
-        return Func("le", lambda a1, a2: a1 <= a2, [self, other], result_type=bool)
+        return self._binop(
+            "le", operator.le, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __eq__(self, other):
-        if isinstance(other, (int, float, str)):
-            return Func("eq", lambda a: a == other, [self], result_type=bool)
-        return Func("eq", lambda a1, a2: a1 == a2, [self, other], result_type=bool)
+        return self._binop(
+            "eq", operator.eq, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __ne__(self, other):
-        if isinstance(other, (int, float, str)):
-            return Func("ne", lambda a: a != other, [self], result_type=bool)
-        return Func("ne", lambda a1, a2: a1 != a2, [self, other], result_type=bool)
+        return self._binop(
+            "ne", operator.ne, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __gt__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("gt", lambda a: a > other, [self], result_type=bool)
-        return Func("gt", lambda a1, a2: a1 > a2, [self, other], result_type=bool)
+        return self._binop(
+            "gt", operator.gt, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def __ge__(self, other: ColT | float) -> "Func":
-        if isinstance(other, (int, float, str)):
-            return Func("ge", lambda a: a >= other, [self], result_type=bool)
-        return Func("ge", lambda a1, a2: a1 >= a2, [self, other], result_type=bool)
+        return self._binop(
+            "ge", operator.ge, other, result_type=bool, literal_types=(int, float, str)
+        )
 
     def label(self, label: str) -> "Func":
         new = copy.copy(self)
@@ -619,10 +488,12 @@ class Func(Function):  # noqa: PLW1641
             return label
         if self.col_label:
             return self.col_label
-        if (db_cols := self._db_cols) and len(db_cols) == 1:
-            first_col = db_cols[0]
+        if len(self.cols) == 1:
+            first_col = self.cols[0]
+            if isinstance(first_col, Column):
+                return first_col.name
             if isinstance(first_col, str):
-                return first_col
+                return ColumnMeta.to_db_name(first_col)
             if isinstance(first_col, Func):
                 return first_col.get_col_name()
         return self.name
@@ -655,10 +526,10 @@ class Func(Function):  # noqa: PLW1641
             (
                 self.window is not None
                 and self._uses_window_frame
-                and self._db_cols
+                and self.cols
                 and self.window.can_frame_be_empty()
             )
-            or any(_source_is_nullable(c, signals_schema) for c in self._db_cols)
+            or any(_source_is_nullable(c, signals_schema) for c in self.cols)
         )
 
     def get_result_type(
@@ -674,7 +545,7 @@ class Func(Function):  # noqa: PLW1641
         ):
             return result_type
 
-        if self._db_cols:
+        if self.cols:
             raise DataChainColumnError(
                 str(self),
                 "A dataset context is required to infer result type",
@@ -697,19 +568,20 @@ class Func(Function):  # noqa: PLW1641
         if not signals_schema:
             return
 
-        for arg in self._db_cols:
-            if not isinstance(arg, str):
+        for arg in self.cols:
+            if not isinstance(arg, (str, Column)):
                 continue
-            t_with_sub = signals_schema.get_column_type(arg, with_subtree=True)
-            if ModelStore.is_pydantic(t_with_sub):
-                user_col = arg.replace(DEFAULT_DELIMITER, ".")
+            if isinstance(arg, Column) and extract_col_ref(arg)[1]:
+                continue
+            node = resolve_node(signals_schema.graph, arg, allow_subtree=True)
+            if node.kind == "model":
                 raise DataChainParamsError(
                     f"Function {self.name} doesn't support complex object "
-                    f"columns like '{user_col}'. Use a leaf field (e.g., "
-                    f"'{user_col}.path') or use UDFs to operate on complex objects."
+                    f"columns like '{node.dotted}'. Use a leaf field (e.g., "
+                    f"'{node.dotted}.path') or use UDFs to operate on complex objects."
                 )
 
-    def _resolve_col(
+    def _resolve_col(  # noqa: PLR0911
         self,
         col: ColT,
         sql_type: Any,
@@ -737,28 +609,45 @@ class Func(Function):  # noqa: PLW1641
         if isinstance(col, Func):
             return col.get_column(signals_schema, table=table)
 
-        if isinstance(col, str) and not string_as_literal:
-            if (
-                signals_schema is not None
-                and (resolved := signals_schema.resolve_arm_path(col)) is not None
-            ):
-                col = ColumnMeta.to_db_name(resolved)
-            column_sql_type = (
-                python_to_sql(signals_schema.get_column_type(col))
-                if signals_schema
-                else sql_type
-            )
-            if inspect.isclass(column_sql_type):
-                column_sql_type = column_sql_type()
-            column = Column(col, column_sql_type)
-            column.table = table
+        if isinstance(col, Column) or (isinstance(col, str) and not string_as_literal):
+            c_name, is_bound = extract_col_ref(col)
+            if isinstance(col, Column) and is_bound:
+                if (
+                    col.table is not None
+                    and table is not None
+                    and col.table is not table
+                ):
+                    return col
+                ref = (
+                    signals_schema.graph.by_db.get(col.name)
+                    if signals_schema is not None
+                    else None
+                )
+                if ref is not None and ref.is_leaf:
+                    column = node_column(ref, table=table)
+                else:
+                    column = column_with_table(col, table)
+            elif signals_schema is not None:
+                node = resolve_node(signals_schema.graph, col, allow_subtree=False)
+                c_sql = python_to_sql(node.typ)
+                column = bind_column(
+                    node.db_name,
+                    c_sql() if inspect.isclass(c_sql) else c_sql,
+                    table=table,
+                    signal_name=node.dotted,
+                )
+            else:
+                c_sql = col.type if isinstance(col, Column) else sql_type
+                column = Column(c_name, c_sql() if inspect.isclass(c_sql) else c_sql)
+                column.table = table
             return column
 
         if isinstance(col, ColumnElement):
             col = expand_func_binds(col, signals_schema, table=table)
-            if signals_schema is not None or table is not None:
-                # resolve arm paths and bind table inside expression operands
-                col = _enrich_and_bind(col, signals_schema, table)
+            if signals_schema is not None:
+                return bind_expr(col, signals_schema.graph, table=table).sa_expr
+            if table is not None:
+                return _enrich_and_bind(col, None, table)
             return col
 
         return col
@@ -835,8 +724,7 @@ class Func(Function):  # noqa: PLW1641
             sql_type = sql_type()
 
         cols = [
-            self._resolve_col(col, sql_type, signals_schema, table)
-            for col in self._db_cols
+            self._resolve_col(col, sql_type, signals_schema, table) for col in self.cols
         ]
         kwargs = self._resolve_kwargs(sql_type, signals_schema, table)
         args = [
@@ -857,7 +745,7 @@ class Func(Function):  # noqa: PLW1641
 
 class _TagAwareFunc(Func):
     """A ``Func`` whose first argument may be a tagged union (no single real column);
-    it then resolves to that node's ``_type_tag``, else the plain column."""
+    it then resolves to that node's presence discriminator, else the plain column."""
 
     def get_column(
         self,
@@ -865,18 +753,21 @@ class _TagAwareFunc(Func):
         label: str | None = None,
         table: "TableClause | None" = None,
     ) -> Column:
-        col = self._db_cols[0] if self._db_cols else None
-        if signals_schema is not None and isinstance(col, str):
-            tag_path = signals_schema.type_tag_column(col)
-            if tag_path is not None:
-                return self._tag_column(tag_path, label, table)
+        col = self.cols[0] if self.cols else None
+        if signals_schema is not None and isinstance(col, (str, Column)):
+            node = resolve_node(signals_schema.graph, col, allow_subtree=True)
+            if (tag := node.tag_node) is not None:
+                return self._tag_column(
+                    node_column(tag, table), label, signals_schema, table
+                )
         return super().get_column(signals_schema, label, table)
 
     def _tag_column(
         self,
-        tag_path: str,
+        tag: Column,
         label: str | None,
-        table: "TableClause | None",
+        signals_schema: "SignalSchema",
+        table: "TableClause | None" = None,
     ) -> Column:
         raise NotImplementedError
 
@@ -906,7 +797,7 @@ class CastFunc(Func):
         self._validate_sql_func_columns(signals_schema)
 
         sql_type = self.args[0]
-        source_col = self._db_cols[0]
+        source_col = self.cols[0]
         value = self._resolve_col(
             source_col,
             sql_type,
@@ -946,14 +837,18 @@ def infer_col_type(
             str(col),
             "A dataset context is required to infer column type",
         )
-    elif isinstance(col, str):
-        result_type = signals_schema.get_column_type(col)
-    elif isinstance(col, Column):
-        result_type = signals_schema.get_column_type(col.name)
+    elif isinstance(col, (str, Column)):
+        if isinstance(col, Column) and extract_col_ref(col)[1]:
+            node = signals_schema.graph.by_db.get(col.name)
+            result_type = node.typ if node is not None else sql_to_python(col)
+        else:
+            result_type = resolve_node(
+                signals_schema.graph, col, allow_subtree=False
+            ).typ
     elif isinstance(col, ColumnElement):
-        result_type = sql_to_python(
-            signals_schema.enrich_expr_types(expand_func_binds(col, signals_schema))
-        )
+        result_type = bind_expr(
+            expand_func_binds(col, signals_schema), signals_schema.graph
+        ).py_type
     else:
         raise DataChainColumnError(
             str(col),

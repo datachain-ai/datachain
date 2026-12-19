@@ -716,8 +716,7 @@ def test_read_records_with_pre_flattened_data(test_session):
     assert people[2].city == "SF"
 
 
-def test_read_records_mixed_flatten_plan_per_call(test_session, mocker):
-    spy = mocker.spy(SignalSchema, "db_signals")
+def test_read_records_mixed_nested_and_flat_rows(test_session):
     p1 = Person(name="Alice", age=30, city="NYC")
     p2 = Person(name="Bob", age=25, city="LA")
     flat = {"id": 2, "person__name": "Bob", "person__age": 25, "person__city": "LA"}
@@ -729,8 +728,6 @@ def test_read_records_mixed_flatten_plan_per_call(test_session, mocker):
     ]
     schema = {"id": int, "person": Person, "tag": int | str | None}
     ds = dc.read_records(rows, schema=schema, session=test_session)
-    named = [c.kwargs["name"] for c in spy.call_args_list if "name" in c.kwargs]
-    assert sorted(named) == ["person", "tag"]
     got = ds.order_by("id").to_list("id", "person", "tag")
     assert got == [(1, p1, 7), (2, p2, "hi"), (3, p2, None), (4, p2, "ok")]
     ds = dc.read_records([{"person": 5}], schema={"person": int}, session=test_session)
@@ -4446,13 +4443,6 @@ def test_exec(test_session, monkeypatch):
     )
     assert isinstance(chain, dc.DataChain)
     assert all_names == set(names)
-
-
-def test_extend_features(test_session):
-    chain = dc.read_values(f1=features, num=range(len(features)), session=test_session)
-
-    res = chain._extend_to_data_model("sum", "num")
-    assert res == sum(range(len(features)))
 
 
 def test_from_features_column(test_session):

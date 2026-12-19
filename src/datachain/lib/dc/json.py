@@ -6,7 +6,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import cloudpickle
-from pydantic import BaseModel
 
 from datachain.hash_utils import hash_callable
 from datachain.lib import meta_formats
@@ -50,19 +49,17 @@ class _ReadJson(Generator):
         """
         if request.columns is None or self.output is None or self.delta_key:
             return None
-        [(column, model)] = self.output.values.items()
-        if not (isinstance(model, type) and issubclass(model, BaseModel)):
+        [(column, root)] = self.output.graph.roots.items()
+        if root.kind != "model":
             return None
         # SQLite resolves column names case-insensitively.
         used = {n.lower() for n in request.columns}
-
-        def is_used(field: str) -> bool:
-            name = f"{column}__{field}".lower()
-            return any(u == name or u.startswith(f"{name}__") for u in used)
-
-        fields = model.model_fields
-        kept = [f for f in fields if is_used(f)] or list(fields)[:1]
-        if len(kept) == len(fields):
+        kept = [
+            child.raw_name
+            for child in root.children
+            if any(leaf.db_name.lower() in used for leaf in child.iter_leaves())
+        ] or [child.raw_name for child in root.children[:1]]
+        if len(kept) == len(root.children):
             return None
         projected = copy.copy(self)
         projected._schema_hash = self._schema_hash or self.output.hash()

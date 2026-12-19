@@ -11,12 +11,12 @@ from typing import (
     Any,
     Literal,
     TypeVar,
-    cast,
     get_args,
     get_origin,
 )
 
 from datachain.lib.data_model import unwrap_optional
+from datachain.lib.schema.graph import resolve_node
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainColumnError
 from datachain.query.schema import DEFAULT_DELIMITER
@@ -61,8 +61,8 @@ def _resolve_sample_cols(
             )
         if not col.strip():
             raise ValueError(f"{param_name} elements cannot be empty")
-        resolved = signals_schema.resolve(col)
-        db_cols = tuple(cast("list[str]", resolved.db_signals()))
+        node = resolve_node(signals_schema.graph, col)
+        db_cols = tuple(n.db_name for n in node.iter_leaves())
         if not db_cols:
             raise SignalResolvingError([col], "is not found")
         specs.append((col, db_cols))
@@ -218,7 +218,7 @@ def _parse_strata_dict(
     arity = len(strata_specs)
     single_str_strata = isinstance(strata, str)
     col_info = [
-        (col_name, unwrap_optional(signals_schema.get_column_type(db[0]))[0])
+        (col_name, unwrap_optional(signals_schema.graph.by_db[db[0]].typ)[0])
         for col_name, db in strata_specs
     ]
     val_kind = "Fraction" if is_frac else "Quota"

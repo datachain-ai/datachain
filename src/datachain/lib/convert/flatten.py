@@ -2,7 +2,7 @@ import inspect
 import sys
 from collections.abc import Generator, Iterator
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel
 
@@ -15,9 +15,6 @@ from datachain.lib.data_model import (
 )
 from datachain.lib.model_store import ModelStore
 from datachain.lib.utils import DataChainParamsError
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 
 class FieldKind(NamedTuple):
@@ -107,22 +104,11 @@ def _flatten_model(model: type[BaseModel], obj: BaseModel, out: list) -> list:
     return out
 
 
-def union_value_match(obj, anno, cover_names: "Sequence[str]" = ()) -> bool:
-    """Whether ``obj`` is a value of the tagged union ``anno`` rather than a model
-    covering the signals ``cover_names``, which is flattened field-wise."""
-    layout = union_layout(anno)
-    if layout is None:
-        return False
-    if obj is None or not isinstance(obj, BaseModel):
-        return True
-    if any(_arm_matches(obj, arm) for arm in layout.arms):
-        return True
-    return tuple(type(obj).model_fields) != tuple(cover_names)
-
-
 def flatten_value(value, anno) -> tuple:
     """Flatten ``value`` for a column of type ``anno``. A tagged union emits its
     ``_type_tag`` then every arm's columns, only the active arm populated."""
+    if "_compat_target" in type(value).__dict__:
+        value = value._to_compat()
     if (layout := union_layout(anno)) is not None:
         return tuple(_flatten_union(value, layout))
     kind = classify_field(anno)
@@ -130,7 +116,7 @@ def flatten_value(value, anno) -> tuple:
         if value is None:  # outer-merge pad
             return tuple(_emit_absent(kind.inner))
         if isinstance(value, BaseModel):
-            return flatten(value)
+            return tuple(_flatten_model(kind.inner, value, []))
     return (value,)
 
 

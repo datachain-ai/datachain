@@ -358,6 +358,17 @@ def validate_relpaths(
             _record_relpath_key(resolved_key, relpath, resolved_seen, resolved_dirs)
 
 
+def _canonical_cloud_uri(uri: str) -> str:
+    from datachain.client.fsspec import Client
+    from datachain.fs.utils import path_to_fsspec_uri
+
+    norm = path_to_fsspec_uri(uri)
+    cls = Client.get_implementation(norm)
+    storage, rel = cls.split_url(norm)
+    base = str(cls.storage_uri(storage))
+    return f"{base}{rel}" if base.endswith("/") else f"{base}/{rel}"
+
+
 class FileExporter(NodesThreadPool):
     """Export files concurrently using a thread pool."""
 

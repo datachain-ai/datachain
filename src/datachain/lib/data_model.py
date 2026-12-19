@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from functools import lru_cache
+from importlib import import_module
 from itertools import combinations
 from typing import Any, ClassVar, Literal, NamedTuple, Union, get_args, get_origin
 
@@ -16,13 +17,15 @@ from pydantic.fields import FieldInfo
 
 from datachain import json
 from datachain.error import OutdatedDatasetFormatError
-from datachain.lib.model_store import ModelStore
+from datachain.lib.model_store import BUILTIN_MODELS, ModelStore
 from datachain.lib.utils import (
     DataChainParamsError,
     normalize_col_names,
     type_to_str,
 )
 from datachain.utils import internal
+
+DEFAULT_DELIMITER = "__"
 
 _skip_optional_promotion: ContextVar[bool] = ContextVar(
     "_skip_optional_promotion", default=False
@@ -90,12 +93,26 @@ class DataModel(BaseModel):
 
     _version: ClassVar[int] = 1
     _hidden_fields: ClassVar[list[str]] = []
+    _ADDED_COLUMNS: ClassVar[dict[str, Any]] = {}
+    _LEGACY_SERIALIZED_FIELDS: ClassVar[frozenset[str]] = frozenset()
+    _is_file_model: ClassVar[bool] = False
+
+    @classmethod
+    @lru_cache(maxsize=1024)
+    def _inherits_added_field(cls, field: str) -> bool:
+        """Whether ``cls`` inherits an ``_ADDED_COLUMNS`` field without overriding."""
+        for base in cls.__mro__:
+            if field in base.__dict__.get("_ADDED_COLUMNS", ()):
+                return True
+            if field in base.__dict__ or field in inspect.get_annotations(base):
+                return False
+        return False
 
     @classmethod
     @internal
     def __pydantic_init_subclass__(cls):
         """It automatically registers every declared DataModel child class."""
-        promote_default_none(cls)
+        _promote_default_none(cls)
         if not _skip_model_registration.get():
             ModelStore.register(cls)
 
@@ -107,6 +124,71 @@ class DataModel(BaseModel):
             models = [models]
         for val in models:
             ModelStore.register(val)
+
+
+def resolve_added_columns_origin(model: Any) -> type[DataModel] | None:
+    """Resolve a model declaring ``_ADDED_COLUMNS`` (or a partial of one) to its
+    originating class without mutating ``ModelStore``."""
+    if not isinstance(model, type):
+        return None
+    if issubclass(model, DataModel) and model._ADDED_COLUMNS:
+        return model
+    if getattr(model, "_partial_fingerprint", None) is None:
+        return None
+    base_name = getattr(model, "_modelstore_base_name", model.__name__)
+    orig_name, sep, _ = base_name.partition("Partial_")
+    if not sep or not orig_name:
+        return None
+    orig = ModelStore.get(orig_name, autoload=False)
+    if orig is None and (builtin_module := BUILTIN_MODELS.get(orig_name)):
+        try:
+            orig = getattr(import_module(builtin_module), orig_name, None)
+        except ImportError:
+            return None
+    return (
+        orig
+        if isinstance(orig, type)
+        and issubclass(orig, DataModel)
+        and orig._ADDED_COLUMNS
+        else None
+    )
+
+
+def inherited_added_fields(model: type[BaseModel] | None) -> set[str]:
+    """Fields on ``model`` inherited from an ancestor's ``_ADDED_COLUMNS``."""
+    origin = resolve_added_columns_origin(model)
+    if model is None or origin is None:
+        return set()
+    return {
+        f
+        for f in origin._ADDED_COLUMNS
+        if f in model.model_fields and origin._inherits_added_field(f)
+    }
+
+
+def fingerprint_field_entry(
+    finfo: FieldInfo, children: dict[str, object] | None = None
+) -> dict[str, object]:
+    """Deterministic fingerprint dict for one model field (and optional child tree)."""
+    required = finfo.is_required()
+    entry: dict[str, object] = {
+        "type": type_to_str(finfo.annotation),
+        "required": bool(required),
+        "default": None if required else repr(finfo.default),
+    }
+    if children is not None:
+        entry["children"] = children
+    return entry
+
+
+def hash_model_fingerprint(
+    model: type[BaseModel], selection_tree: dict[str, object]
+) -> str:
+    """Hash a pre-built fingerprint tree for ``model``."""
+    payload = {"model": ModelStore.get_name(model), "selection": selection_tree}
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def compute_model_fingerprint(
@@ -131,36 +213,25 @@ def compute_model_fingerprint(
 
             finfo = model_type.model_fields[field_name]
             field_type = finfo.annotation
-            required = finfo.is_required()
-            entry: dict[str, object] = {
-                "type": type_to_str(field_type, register_pydantic=False),
-                "required": bool(required),
-                "default": None if required else repr(finfo.default),
-            }
-
             inner_type, _ = unwrap_optional(field_type)
             child_model = ModelStore.to_pydantic(inner_type)
             layout = union_layout(field_type)
             atomic_union = layout is not None and layout.use_slots
+            children: dict[str, object] | None = None
             if sub_sel is not None and not atomic_union:
                 if child_model is None:
                     raise ValueError(
                         f"Field {field_name} in {model_type.__name__} is not a model"
                     )
-                entry["children"] = _fingerprint_tree(
+                children = _fingerprint_tree(
                     child_model,
                     sub_sel,  # type: ignore[arg-type]
                 )
-            tree[field_name] = entry
+            tree[field_name] = fingerprint_field_entry(finfo, children)
 
         return tree
 
-    payload = {
-        "model": ModelStore.get_name(model),
-        "selection": _fingerprint_tree(model, selection),
-    }
-    json_str = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(json_str.encode("utf-8")).hexdigest()
+    return hash_model_fingerprint(model, _fingerprint_tree(model, selection))
 
 
 def _origin_accepts(container: type, t: Any) -> bool:
@@ -223,20 +294,25 @@ def annotation_parts(t: Any) -> tuple[Any, ...]:
     return ()
 
 
-def key_needs_json_decode(t: Any) -> bool:
-    """Whether mapping keys of type `t` are JSON-encoded in the DB.
+def annotation_contains_type(annotation: Any, target: type) -> bool:
+    """Whether a value declared as ``annotation`` could contain a ``target``."""
 
-    Keys are stored as strings, so `dict[int, ...]` reads back as `{"1": ...}`
-    and needs decoding, but a key type that can be a plain string must not --
-    `"foo"` is not valid JSON.
-    """
-    if t is str or t is Any:
-        return False
-    if get_origin(t) in (Union, types.UnionType):
-        # one arm that can be a plain string makes decoding unsafe for all of them
-        return all(key_needs_json_decode(p) for p in annotation_parts(t))
-    # a collection key is never a plain string, whatever its components are
-    return True
+    def contains(current: Any, seen: set[type]) -> bool:
+        if inspect.isclass(current) and issubclass(current, target):
+            return True
+        if parts := annotation_parts(current):
+            return any(contains(part, seen) for part in parts)
+        model = ModelStore.to_pydantic(current)
+        if model is None or model in seen:
+            return False
+        seen.add(model)
+        return any(
+            contains(field.annotation, seen)
+            for field in model.model_fields.values()
+            if field.annotation is not None
+        )
+
+    return contains(annotation, set())
 
 
 def unwrap_optional(t: Any) -> tuple[Any, bool]:
@@ -254,6 +330,23 @@ def unwrap_optional(t: Any) -> tuple[Any, bool]:
             return non_none[0], True
         return Union[non_none], True  # type: ignore[return-value]  # noqa: UP007
     return t, False
+
+
+def as_optional(t: DataType, nullable: bool = True) -> DataType:
+    """Wrap ``t`` with ``| None`` when ``nullable`` is True."""
+    return (t | None) if nullable else t  # type: ignore[return-value]
+
+
+def widen_nullable(t: DataType) -> DataType:
+    """Widen scalars, models, and unions to ``| None``; leave containers untouched."""
+    inner, is_opt = unwrap_optional(t)
+    if is_opt or not (
+        is_nullable_scalar(inner)
+        or ModelStore.is_pydantic(inner)
+        or union_layout(t) is not None
+    ):
+        return t
+    return t | None  # type: ignore[return-value]
 
 
 # Scalars whose Optional form maps to a nullable column, so None round-trips as a
@@ -283,11 +376,6 @@ def union_arms(anno: Any) -> tuple[list[Any], bool]:
     return [anno], False
 
 
-# Scalar arm types a tagged union stores as its own column (DataModels handled too).
-def _is_taggable_arm(arm: Any) -> bool:
-    return ModelStore.is_pydantic(arm) or arm in NULLABLE_SCALARS
-
-
 class UnionLayout(NamedTuple):
     """Physical layout of a tagged union. ``use_slots`` is True for multi-arm unions
     (each arm in a column named by its type, ``int``/``Pet``); False for
@@ -312,7 +400,7 @@ def union_layout(anno: Any) -> "UnionLayout | None":
 def _union_layout(anno: Any) -> "UnionLayout | None":
     arms_list, has_none = union_arms(anno)
     arms = tuple(arms_list)  # immutable: a cached layout must not be mutable
-    if not all(_is_taggable_arm(arm) for arm in arms):
+    if not all(ModelStore.is_pydantic(a) or a in NULLABLE_SCALARS for a in arms):
         return None
     if len(arms) >= 2:
         # arms sharing a type string collapse into one on reload (it is their
@@ -418,7 +506,7 @@ def _warn_index_tag() -> None:
     )
 
 
-def promote_default_none(model: type[BaseModel]) -> None:
+def _promote_default_none(model: type[BaseModel]) -> None:
     """Auto-promote non-Optional fields with `default=None` to `Optional[...]`.
 
     `x: int = None` is treated as `x: Optional[int] = None`, so the column is
@@ -512,7 +600,7 @@ def validate_chain_type(anno: Any) -> None:
         inner, _ = unwrap_optional(current)
         arms, _ = union_arms(inner)
         if len(arms) >= 2:
-            _reject_untaggable_arms(inner)
+            union_layout(inner)
             if collection:
                 _reject_same_json_scalars(arms, collection, where)
                 if in_model:
@@ -537,12 +625,6 @@ def validate_chain_type(anno: Any) -> None:
                 (f_info.annotation, collection, True, f"{fr.__name__}.{name}")
                 for name, f_info in fr.model_fields.items()
             )
-
-
-def _reject_untaggable_arms(anno: Any) -> None:
-    """Raise the reason a union cannot be laid out in columns -- arms that share a
-    storage name, one named like the discriminator, one that cannot name a column."""
-    union_layout(anno)
 
 
 def _location(where: str, kind: str = "") -> str:

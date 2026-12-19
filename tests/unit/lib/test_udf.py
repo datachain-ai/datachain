@@ -17,6 +17,7 @@ from pydantic import BaseModel
 import datachain as dc
 from datachain import Generator, Mapper
 from datachain.client.local import FileClient
+from datachain.lib import udf as udf_mod
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import ArrowRow, File, FileChangedError
 from datachain.lib.settings import AUTO_PREFETCH, AUTO_PREFETCH_BYTES, DEFAULT_PREFETCH
@@ -401,7 +402,7 @@ def test_map_prefetch_skips_invalid_path_files(
 
 
 def test_output_schema_is_built_once_per_run(test_session, mocker):
-    spec = mocker.spy(SignalSchema, "to_udf_spec")
+    spec = mocker.spy(udf_mod, "schema_udf_spec")
     chain = dc.read_values(x=list(range(200)), session=test_session)
     chain.map(y=lambda x: x + 1, output=int).gen(
         z=lambda y: iter([y]), output=int

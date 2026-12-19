@@ -8,16 +8,15 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import func as f
 from sqlalchemy.sql import operators as sa_ops
 from sqlalchemy.sql.elements import (
-    ColumnClause,
     ColumnElement,
     Label,
     UnaryExpression,
 )
 from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.selectable import Select, SelectBase
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
+from sqlalchemy.sql.selectable import Select
 
 from datachain.hash_utils import hash_column_elements
+from datachain.query.schema import bind_to_subquery, referenced_columns
 from datachain.sql.types import Float, Int64, SQLType
 from datachain.sql.utils import compiler_not_implemented
 
@@ -53,24 +52,6 @@ def _compile_datetime_diff_seconds_clickhouse(element, compiler, **kwargs):
     return f"(dateDiff('microsecond', {start_sql}, {end_sql}) / 1000000.0)"
 
 
-def _bind_to_subquery(expr: ColumnElement, sub: sa.Subquery) -> ColumnElement:
-    """Bind ColumnClause references inside ``expr`` to ``sub.c``."""
-
-    def bind(element, **_kwargs):
-        if isinstance(element, SelectBase):
-            return element
-        if (
-            isinstance(element, ColumnClause)
-            and not element.is_literal
-            and element.table is not sub
-            and element.name in sub.c
-        ):
-            return sub.c[element.name]
-        return None
-
-    return replacement_traverse(expr, {}, bind)
-
-
 def _group_runs_order_col(expr: ColumnElement) -> ColumnElement:
     """Apply explicit ``NULLS LAST`` unless the caller specified NULL placement."""
     cur: Any = expr
@@ -104,20 +85,14 @@ def _sql_type_hash_key(sql_type: Any) -> str:
 def _referenced_subquery_cols(
     exprs: Sequence[ColumnElement], sub: sa.Subquery
 ) -> list[str]:
-    names: list[str] = []
-    seen: set[str] = set()
-    for expr in exprs:
-        for el in iterate(expr):
-            if (
-                isinstance(el, ColumnClause)
-                and not el.is_literal
-                and el.table is not sub
-                and el.name in sub.c
-                and el.name not in seen
-            ):
-                seen.add(el.name)
-                names.append(el.name)
-    return names
+    return list(
+        dict.fromkeys(
+            name
+            for expr in exprs
+            for name in referenced_columns(expr, exclude_table=sub)
+            if name in sub.c
+        )
+    )
 
 
 @frozen
@@ -161,6 +136,22 @@ class SQLGroupRuns(Step):
             cols.add(self.time_col)
         return cols
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        out: dict[str, SQLType] = {c: cols[c] for c in self.partition_cols if c in cols}
+        if self.index_col is not None:
+            out[self.index_col] = Int64()
+        if self.time_col is not None:
+            if (st := self._to_sql_type(self.time_sql_type)) is not None:
+                out["start"] = st
+                out["end"] = st
+            if (st := self._to_sql_type(self.duration_sql_type)) is not None:
+                out["duration"] = st
+        out["count"] = Int64()
+        for agg in self.aggregates:
+            if (st := self._to_sql_type(getattr(agg, "type", None))) is not None:
+                out[agg.name] = st
+        return out
+
     def _build_step1(self, src: sa.Subquery) -> sa.Subquery:
         step1_col_names: list[str] = []
         for name in (
@@ -172,7 +163,7 @@ class SQLGroupRuns(Step):
             if name not in step1_col_names:
                 step1_col_names.append(name)
 
-        bound_where = _bind_to_subquery(self.where, src)
+        bound_where = bind_to_subquery(self.where, src, unbound_only=False)
         cond_expr = sa.case((bound_where, sa.literal(1)), else_=sa.literal(0)).label(
             "__dc_run_cond"
         )
@@ -187,7 +178,7 @@ class SQLGroupRuns(Step):
     def _build_step2(self, step1: sa.Subquery) -> sa.Subquery:
         partition_step1 = [step1.c[name] for name in self.partition_cols]
         order_step1 = [
-            _group_runs_order_col(_bind_to_subquery(expr, step1))
+            _group_runs_order_col(bind_to_subquery(expr, step1, unbound_only=False))
             for expr in self.order_by
         ]
 
@@ -246,7 +237,9 @@ class SQLGroupRuns(Step):
             )
             partition_lag = [lag_sub.c[name] for name in self.partition_cols]
             order_lag = [
-                _group_runs_order_col(_bind_to_subquery(expr, lag_sub))
+                _group_runs_order_col(
+                    bind_to_subquery(expr, lag_sub, unbound_only=False)
+                )
                 for expr in self.order_by
             ]
             grp_expr = (
@@ -277,7 +270,8 @@ class SQLGroupRuns(Step):
     def _build_step3(self, step2: sa.Subquery) -> sa.Subquery:
         partition_step2 = [step2.c[name] for name in self.partition_cols]
         agg_cols_step3 = [
-            _bind_to_subquery(agg_expr, step2) for agg_expr in self.aggregates
+            bind_to_subquery(agg_expr, step2, unbound_only=False)
+            for agg_expr in self.aggregates
         ]
 
         step3_selects: list[ColumnElement] = [*partition_step2]

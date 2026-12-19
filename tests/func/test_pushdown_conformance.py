@@ -20,6 +20,7 @@ from datachain.lib import arrow, listing, signal_schema, udf
 from datachain.lib.dc import database
 from datachain.query import dataset as ds
 from datachain.query import pushdown as pd
+from datachain.query.schema_sql import schema_udf_spec
 from datachain.query.session import Session
 from datachain.sql.functions import path as pathfunc
 from tests.utils import skip_if_not_sqlite, unnarrowed
@@ -381,7 +382,7 @@ def test_checkpoint_identity_for_narrowed_sources(tmp_dir, test_session):
     gen = _Retaining()
     gen.output = signal_schema.SignalSchema({"a": int, "b": int})
     gstep = attrs.evolve(
-        step, udf=attrs.evolve(step.udf, inner=gen, output=gen.output.to_udf_spec())
+        step, udf=attrs.evolve(step.udf, inner=gen, output=schema_udf_spec(gen.output))
     )
     specs = ([S((C("a"),))], [F((C("a") == 1,))], [F((C("a") == 2,))])
     vs = [pd.narrow_step(gstep, sp) for sp in specs]
@@ -536,6 +537,7 @@ def test_filter_pushdown_hf_metadata_output_dict(tmp_dir, catalog, monkeypatch):
 
 def test_column_pruning_group_runs_pair_by_unnest_select_except_unit():
     from datachain.data_storage.warehouse import UnnestColumnSpec
+    from datachain.lib.schema.graph import PromotedTag
     from datachain.query.group_runs import SQLGroupRuns
     from datachain.query.pair_by import SQLPairBy
     from datachain.query.unnest import SQLUnnest
@@ -571,7 +573,7 @@ def test_column_pruning_group_runs_pair_by_unnest_select_except_unit():
         score_expr=C("score"),
         score_nullable=False,
         tie_break=((C("tb"), False, False),),
-        value_tag_expr=("vtag", "arm", None),
+        value_tag_expr=PromotedTag("vtag", "arm", None),
     )
     assert pb.bounds_columns is True
     assert pd.build_request([pb], known) == pd.ReadRequest(

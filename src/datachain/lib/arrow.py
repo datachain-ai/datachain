@@ -82,9 +82,7 @@ from datachain.lib.convert.unflatten import ABSENT, unflatten_to_json_pos
 from datachain.lib.csv_io import CsvDataset, csv_dataset_kwargs
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
-    TYPE_TAG_FIELD,
     DataModel,
-    arm_for_tag,
     arm_selector,
     dict_to_data_model,
     is_mapping_annotation,
@@ -108,7 +106,7 @@ from datachain.lib.udf_signature import UdfSignature
 from datachain.lib.utils import DataChainParamsError, normalize_col_names, unique_name
 from datachain.progress import tqdm
 from datachain.query.pushdown import Narrowed, ReadRequest, kept_signals
-from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema_sql import schema_from_column_types
 from datachain.utils import safe_closing
 
 if TYPE_CHECKING:
@@ -118,9 +116,10 @@ if TYPE_CHECKING:
 
     from datachain.client import Client
     from datachain.dataset import DatasetVersion
-    from datachain.lib.arrow_format import Leaf, ParentTag
+    from datachain.lib.arrow_format import Leaf
     from datachain.lib.data_model import DataType, UnionLayout
     from datachain.lib.dc import DataChain
+    from datachain.lib.schema.graph import ArmGuard
     from datachain.query.session import Session
 
 
@@ -1408,19 +1407,16 @@ class ArrowGenerator(Generator):
             for info, path in zip(model.model_fields.values(), paths, strict=True)
             for column in iter_field_columns(info.annotation, (path,))
         ]
-        defaults: dict[str, tuple[Any, ParentTag | None]] = {}
+        defaults: dict[str, tuple[Any, ArmGuard | None]] = {}
         wanted = set(names)
         if signal_schema:
-            for col, info, writer_lacked in missing_file_columns(schema, signal_schema):
+            for col, node, writer_lacked in missing_file_columns(schema, signal_schema):
                 if col not in wanted or not writer_lacked:
                     continue
-                parent = None
-                if info.tagged_parent is not None:
-                    path_parts, layout, arm = info.tagged_parent
-                    tag = ".".join([*path_parts, TYPE_TAG_FIELD])
-                    wanted.add(tag)
-                    parent = (tag, layout, arm)
-                defaults[col] = (File._ADDED_COLUMNS[info.field], parent)
+                guard = node.enclosing_guard
+                if guard is not None:
+                    wanted.add(guard.tag_dotted)
+                defaults[col] = (File._ADDED_COLUMNS[node.raw_name], guard)
         kw["columns"] = [c for c in schema.names if c in wanted]
         json_cols = json_columns(schema) or json_columns(self.input_schema)
         for start, batch, ext_sys in self._ext_batches(file, ds, kw):
@@ -1428,14 +1424,13 @@ class ArrowGenerator(Generator):
                 name: column_values(column, name in json_cols)
                 for name, column in zip(batch.schema.names, batch.columns, strict=True)
             }
-            for col, (default, parent_tag) in defaults.items():
-                if parent_tag is None:
+            for col, (default, guard) in defaults.items():
+                if guard is None:
                     values[col] = [default] * batch.num_rows
                 else:
-                    tag, layout, arm = parent_tag
                     values[col] = [
-                        default if arm_for_tag(layout, t) is arm else None
-                        for t in values[tag]
+                        default if guard.matches_tag(t) else None
+                        for t in values[guard.tag_dotted]
                     ]
             absent = [ABSENT] * batch.num_rows
             # An output with no fields still takes one object per row.
@@ -2054,7 +2049,7 @@ def external_arrow_generator(
     user_schema = (
         SignalSchema.deserialize(version.feature_schema)
         if version.feature_schema
-        else SignalSchema.from_column_types(col_types)
+        else schema_from_column_types(col_types)
     ).clone_without_sys_signals()
     ds_kwargs = csv_dataset_kwargs(
         fmt, storage.get("options"), signal_schema=user_schema
@@ -2647,9 +2642,9 @@ def null_free_columns(ds: _AnyDataset) -> set[str]:
         return _third_party_null_free(ds)
     if format_version(ds.schema) in (2, 3):
         return {
-            ".".join(path)
-            for path, anno, _, _ in signal_schema.get_flat_tree(include_sentinels=True)
-            if not unwrap_optional(anno)[1]
+            node.dotted
+            for node in signal_schema.graph.all_nodes
+            if not unwrap_optional(node.typ)[1]
         }
     if (fragment := _parquet_fragment(ds)) is None:
         return set()
@@ -2935,19 +2930,17 @@ def _datachain_filter_fields(
     signal_schema = SignalSchema(signals)
     names = set(schema.names)
     fields = {}
-    for path, anno, has_subtree, _ in signal_schema.get_flat_tree():
-        db_name = DEFAULT_DELIMITER.join(path)
-        column = ".".join(path)
-        inner = unwrap_optional(anno)[0]
+    for node in signal_schema.graph.all_leaves:
+        column = node.dotted
+        inner = unwrap_optional(node.typ)[0]
         if (
-            has_subtree
-            or column not in names
-            or path[-1] == TYPE_TAG_FIELD
-            or signal_schema.enclosing_type_tag(db_name) is not None
+            column not in names
+            or node.is_type_tag
+            or node.enclosing_guard is not None
             or not filter_type_compatible(schema.field(column).type, inner)
         ):
             continue
-        fields[db_name] = (column, inner)
+        fields[node.db_name] = (column, inner)
     return fields
 
 
@@ -3215,10 +3208,10 @@ def check_file_schema(file: File, schema: pa.Schema) -> None:
     if not (signal_schema := get_datachain_schema(schema)):
         return
     names = set(schema.names)
-    for path, *_ in signal_schema.get_flat_tree(include_sentinels=True):
-        if path[-1] == TYPE_TAG_FIELD and (tag := ".".join(path)) not in names:
+    for node in signal_schema.graph.all_leaves:
+        if node.is_type_tag and node.dotted not in names:
             raise ValueError(
-                f"'{file.path}' has no {tag}, as it was written before union "
+                f"'{file.path}' has no {node.dotted}, as it was written before union "
                 "types. Export it again to read it."
             )
 

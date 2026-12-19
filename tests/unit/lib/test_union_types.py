@@ -30,6 +30,7 @@ from datachain.lib.data_model import (
 from datachain.lib.dc import DatasetPrepareError
 from datachain.lib.signal_schema import SignalSchema, SignalSchemaWarning
 from datachain.lib.utils import DataChainParamsError
+from datachain.query.schema_sql import schema_columns, schema_udf_spec
 from datachain.sql.types import Int64, String
 
 pytestmark = pytest.mark.usefixtures("empty_model_store")
@@ -280,7 +281,7 @@ def test_arm_selector_stable_across_reload():
 
 
 def test_union_arm_leaves_are_nullable():
-    cols = SignalSchema({"value": str | int}).db_signals(as_columns=True)
+    cols = schema_columns(SignalSchema({"value": str | int}))
     by_name = {c.name: c for c in cols}
     assert by_name["value__int"].type.dc_nullable  # int arm
     assert by_name["value__str"].type.dc_nullable  # str arm
@@ -353,7 +354,7 @@ def test_nested_union_reads_the_tagged_arm():
 
     row = flatten(Holder(pet=Dog(name="fido")))
     schema = SignalSchema({"h": Holder})
-    (holder,) = schema.row_reader(list(schema.to_udf_spec()))(row)
+    (holder,) = schema.row_reader(list(schema_udf_spec(schema)))(row)
     assert holder.pet == Dog(name="fido")
 
 
@@ -444,18 +445,6 @@ def test_read_parquet_reads_an_optional_model_under_any_tag_name(tmp_dir, test_s
     assert [v and v.a for v in chain.order_by("id").to_values("v")] == [5, None, None]
 
 
-def test_arm_name_wins_over_a_field_of_the_same_name():
-    class Left(DataModel):
-        value: int = 0
-
-    class Right(DataModel):
-        Left: str = ""
-
-    schema = SignalSchema({"v": Left | Right})
-    assert schema.resolve_arm_path("v.Left.value") == "v.Left.value"
-    assert schema.to_db_col("v.Left.value") == "v__Left__value"
-
-
 def test_same_named_arms_answer_false_instead_of_raising():
     first = type("Dup", (DataModel,), {"__annotations__": {"a": int}, "a": 0})
     second = type("Dup", (DataModel,), {"__annotations__": {"b": int}, "b": 0})
@@ -488,14 +477,18 @@ def test_legacy_tag_dataset_rejected():
 def test_binary_tag_reads_as_its_name():
     # parquet written by Spark holds string columns as binary
     schema = SignalSchema({"v": int | str})
-    assert schema.row_reader(list(schema.to_udf_spec()))((b"str", None, "a")) == ["a"]
+    assert schema.row_reader(list(schema_udf_spec(schema)))((b"str", None, "a")) == [
+        "a"
+    ]
 
 
 def test_multi_arm_unknown_tag_errors():
     schema = SignalSchema({"v": int | str})
     with pytest.raises(DataChainParamsError, match="not one of the declared Union"):
-        schema.row_reader(list(schema.to_udf_spec()))(("Gone", 42, None))
-    assert schema.row_reader(list(schema.to_udf_spec()))((None, None, None)) == [None]
+        schema.row_reader(list(schema_udf_spec(schema)))(("Gone", 42, None))
+    assert schema.row_reader(list(schema_udf_spec(schema)))((None, None, None)) == [
+        None
+    ]
 
 
 @pytest.fixture
@@ -508,22 +501,18 @@ def unwarned_index_tag():
 def test_index_tag_reads_optional_model(unwarned_index_tag):
     schema = SignalSchema({"m": Foo | None})
     with pytest.warns(FutureWarning, match="numeric Optional"):
-        assert schema.row_reader(list(schema.to_udf_spec()))((0, 7, "z")) == [
+        assert schema.row_reader(list(schema_udf_spec(schema)))((0, 7, "z")) == [
             Foo(a=7, b="z")
         ]
     # any other index is the absent arm
-    assert schema.row_reader(list(schema.to_udf_spec()))((1, 7, "z")) == [None]
+    assert schema.row_reader(list(schema_udf_spec(schema)))((1, 7, "z")) == [None]
 
 
 def test_index_tag_rejected_multi_arm(unwarned_index_tag):
     # only the single-arm layout is ever stored with an index
     schema = SignalSchema({"value": int | str})
     with pytest.raises(OutdatedDatasetFormatError, match="unknown _type_tag 0"):
-        schema.row_reader(list(schema.to_udf_spec()))((0, 42, None))
-
-
-def test_order_by_column_none_for_unknown_signal():
-    assert SignalSchema({"v": int | str}).order_by_column("nonexistent") is None
+        schema.row_reader(list(schema_udf_spec(schema)))((0, 42, None))
 
 
 def test_read_parquet_union_arm_must_have_the_stored_arm_shape(tmp_dir, test_session):

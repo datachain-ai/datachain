@@ -2,18 +2,17 @@ import math
 import numbers
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
+from datachain.lib.schema.graph import resolve_node
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.sample import _is_orderable_leaf
-from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema_sql import node_column
 
 from .sample import _parse_seed, _resolve_sample_cols, _validate_output_col
 
 if TYPE_CHECKING:
-    from sqlalchemy import Column
-
     from .datachain import DataChain
 
 D = TypeVar("D", bound="DataChain")
@@ -81,17 +80,14 @@ def _validate_orderable_cols(
     param_name: str,
 ) -> None:
     for col_name, _ in specs:
-        resolved = signals_schema.resolve(col_name)
-        leaf_cols = cast("list[Column]", resolved.db_signals(as_columns=True))
+        leaves = list(resolve_node(signals_schema.graph, col_name).iter_leaves())
         bad_leaves = [
-            c.name.replace(DEFAULT_DELIMITER, ".")
-            for c in leaf_cols
-            if not _is_orderable_leaf(c)
+            leaf.dotted for leaf in leaves if not _is_orderable_leaf(node_column(leaf))
         ]
         if bad_leaves:
             hint = (
                 f" Select a scalar leaf column instead (e.g. '{col_name}.path')."
-                if len(leaf_cols) > 1
+                if len(leaves) > 1
                 else ""
             )
             raise DataChainParamsError(

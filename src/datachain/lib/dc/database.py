@@ -8,7 +8,7 @@ import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from operator import eq, ne
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy
 from sqlalchemy import BigInteger, Boolean, String, bindparam, select
@@ -17,13 +17,14 @@ from sqlalchemy.sql import operators as sa_op
 from sqlalchemy.sql.visitors import iterate
 
 from datachain.lib.data_model import unwrap_optional
+from datachain.lib.schema.graph import SchemaGraph, lookup_node
 from datachain.lib.settings import Settings
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import Generator
-from datachain.lib.utils import assert_unique_export_columns
 from datachain.query import sql_filter as sf
 from datachain.query.pushdown import Narrowed, ReadRequest, kept_signals
-from datachain.query.schema import DEFAULT_DELIMITER, ColumnMeta
+from datachain.query.schema import ColumnMeta
+from datachain.query.schema_sql import schema_columns
 from datachain.utils import batched
 
 logger = logging.getLogger("datachain")
@@ -130,26 +131,22 @@ def to_database(
         )
 
     signals_schema = chain.signals_schema.clone_without_sys_signals()
-    db_cols = cast(
-        "list[Any]",
-        signals_schema.db_signals(as_columns=True, include_sentinels=False),
-    )
-    # readable arm names (value.int), not raw db columns (value__int)
-    display_paths = [c.name.split(DEFAULT_DELIMITER) for c in db_cols]
-    assert_unique_export_columns(display_paths, DEFAULT_DELIMITER)
+    signals_schema.graph.validate_collisions()
     all_columns = [
-        sqlalchemy.Column(DEFAULT_DELIMITER.join(path), c.type)
-        for c, path in zip(db_cols, display_paths, strict=True)
+        sqlalchemy.Column(c.name, c.type)
+        for c in schema_columns(signals_schema, include_sentinels=False)
     ]
 
     column_mapping = column_mapping or {}
-    normalized_column_mapping = _normalize_column_mapping(column_mapping)
+    normalized_column_mapping = _normalize_column_mapping(
+        column_mapping, signals_schema.graph
+    )
     column_indices_and_names, columns = _prepare_columns(
         all_columns, normalized_column_mapping
     )
 
     normalized_conflict_columns = _normalize_conflict_columns(
-        conflict_columns, normalized_column_mapping
+        conflict_columns, normalized_column_mapping, signals_schema.graph
     )
 
     with _connect(connection) as conn:
@@ -193,8 +190,17 @@ def to_database(
     return total_rows_affected
 
 
+def _to_db_col_name(key: str, graph: SchemaGraph | None) -> str:
+    if graph is not None:
+        node = lookup_node(graph, key, allow_dunder=True)
+        if node is not None and node.is_leaf:
+            return node.db_name
+    return ColumnMeta.to_db_name(key)
+
+
 def _normalize_column_mapping(
     column_mapping: dict[str, str | None],
+    graph: SchemaGraph | None = None,
 ) -> dict[str, str | None]:
     """Convert column mapping keys from DataChain format (dots) to database format
     (double underscores).
@@ -209,7 +215,7 @@ def _normalize_column_mapping(
     normalized_mapping: dict[str, str | None] = {}
     original_keys: dict[str, str] = {}
     for key, value in column_mapping.items():
-        db_key = ColumnMeta.to_db_name(key)
+        db_key = _to_db_col_name(key, graph)
         if db_key in normalized_mapping:
             prev = original_keys[db_key]
             raise ValueError(
@@ -232,7 +238,9 @@ def _normalize_column_mapping(
 
 
 def _normalize_conflict_columns(
-    conflict_columns: list[str] | None, column_mapping: dict[str, str | None]
+    conflict_columns: list[str] | None,
+    column_mapping: dict[str, str | None],
+    graph: SchemaGraph | None = None,
 ) -> list[str] | None:
     """Normalize conflict_columns by converting DataChain format to database format
     and applying column mapping.
@@ -242,7 +250,7 @@ def _normalize_conflict_columns(
 
     normalized_columns = []
     for col in conflict_columns:
-        db_col = ColumnMeta.to_db_name(col)
+        db_col = _to_db_col_name(col, graph)
 
         if db_col in column_mapping or hasattr(column_mapping, "default_factory"):
             mapped_name = column_mapping[db_col]

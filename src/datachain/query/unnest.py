@@ -48,6 +48,23 @@ class SQLUnnest(Step):
     def used_columns(self) -> set[str]:
         return {self.source_col}
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        out = dict(cols)
+        if self.drop_source:
+            out.pop(self.source_col, None)
+        for spec in self.output_columns:
+            if (st := self._to_sql_type(spec.sql_type)) is not None:
+                out[spec.name] = st
+            else:
+                out.pop(spec.name, None)
+        if self.index_col is not None:
+            idx_name, idx_type = self.index_col
+            if (st := self._to_sql_type(idx_type)) is not None:
+                out[idx_name] = st
+            else:
+                out.pop(idx_name, None)
+        return out
+
     def apply(
         self,
         query_generator: "QueryGenerator",

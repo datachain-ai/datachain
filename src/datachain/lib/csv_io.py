@@ -31,6 +31,7 @@ from datachain.lib.arrow_format import (
     to_arrow,
 )
 from datachain.lib.data_model import (
+    annotation_contains_type,
     annotation_parts,
     is_mapping_annotation,
     is_sequence_annotation,
@@ -168,7 +169,7 @@ def leaf_annos(
     annos = {".".join(p): a for p, a, sub, _ in tree if not sub}
     if err_cls is not None:
         for col, a in annos.items():
-            if is_json_csv_leaf(a) and SignalSchema._annotation_contains_type(a, bytes):
+            if is_json_csv_leaf(a) and annotation_contains_type(a, bytes):
                 raise err_cls(
                     f"CSV/TSV does not support bytes nested inside JSON column {col!r}"
                 )
@@ -439,10 +440,9 @@ class CsvDataset:
                 self._ds = _open({**dict.fromkeys(raw_user, pa.string()), **sys_t})
             self._annos = leaf_annos(user_schema)
             self._req = {
-                k
-                for k, a in self._annos.items()
-                if not unwrap_optional(a)[1]
-                and not user_schema.enclosing_type_tag(k.replace(".", "__"))
+                node.dotted
+                for node in user_schema.graph.all_leaves
+                if not unwrap_optional(node.typ)[1] and node.enclosing_guard is None
             }
             sys_f = [pa.field(n, pa.int64()) for n in raw_names if n in sys_t]
             meta = parquet_metadata(user_schema, CSV_FORMAT_VERSION) if is_dc else {}
