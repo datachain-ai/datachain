@@ -635,7 +635,13 @@ def test_to_storage_rejects_duplicate_destination_paths_before_writing(
 
 @pytest.mark.parametrize(
     ("source", "path"),
-    [("gs://bucket", "p.txt"), ("file:///src", "bucket/p.txt")],
+    [
+        ("gs://bucket", "p.txt"),
+        ("file:///src", "bucket/p.txt"),
+        ("https://bucket", "//p.txt"),
+        ("file:///src", "//bucket/p.txt"),
+        ("https://bu\tck\ret/sub\nmore", "p.txt"),
+    ],
 )
 def test_to_storage_fullpath_rejects_cross_source_collision(
     test_session, tmp_path, mocker, source, path
@@ -655,10 +661,19 @@ def test_to_storage_fullpath_rejects_cross_source_collision(
     assert not out.exists()
 
 
-def test_to_storage_fullpath_keeps_distinct_buckets(test_session, tmp_path):
+@pytest.mark.parametrize(
+    ("sources", "buckets"),
+    [
+        (("s3://bucket-a", "s3://bucket-b"), ("bucket-a", "bucket-b")),
+        (("s3://bucket/sub\nmore", "https://bucket\nmore"), ("bucket", "bucketmore")),
+    ],
+)
+def test_to_storage_fullpath_keeps_distinct_buckets(
+    test_session, tmp_path, sources, buckets
+):
     files = [
-        File(source=f"s3://{bucket}", path="p.txt", etag=bucket, size=1)
-        for bucket in ("bucket-a", "bucket-b")
+        File(source=source, path="p.txt", etag=bucket, size=1)
+        for source, bucket in zip(sources, buckets, strict=True)
     ]
     for file, data in zip(files, [b"a", b"b"], strict=True):
         test_session.catalog.cache.store_data(file, data)
@@ -666,8 +681,8 @@ def test_to_storage_fullpath_keeps_distinct_buckets(test_session, tmp_path):
     out = tmp_path / "out"
     chain = dc.read_values(file=files, session=test_session).settings(cache=True)
     chain.to_storage(out, placement="fullpath")
-    assert (out / "bucket-a" / "p.txt").read_bytes() == b"a"
-    assert (out / "bucket-b" / "p.txt").read_bytes() == b"b"
+    assert (out / buckets[0] / "p.txt").read_bytes() == b"a"
+    assert (out / buckets[1] / "p.txt").read_bytes() == b"b"
 
 
 def test_to_storage_filepath_rejects_cross_bucket_collision(test_session, tmp_path):

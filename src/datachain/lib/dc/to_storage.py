@@ -455,10 +455,6 @@ def _check_to_storage_collisions(
     ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
     etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
 
-    where = [pth.isnot(None), pth != ""]
-    if is_local:
-        where.append(~pth.contains("//"))
-
     diff_obj = (
         (sqlalchemy.func.min(src) != sqlalchemy.func.max(src))
         | (sqlalchemy.func.min(ver) != sqlalchemy.func.max(ver))
@@ -467,15 +463,22 @@ def _check_to_storage_collisions(
     if placement == "fullpath":
         # Match File._get_destination_suffix: keep only the authority for
         # cloud sources and no prefix for local files.
-        authority = string.regexp_replace(src, r"^[^:]+://([^/?#]*).*", r"\1")
+        # urlparse removes ASCII tabs and newlines before splitting the URI.
+        uri = string.regexp_replace(src, r"[\t\r\n]", "")
+        authority = string.regexp_replace(uri, r"^[^:]+://([^/?#]*).*", r"\1")
         prefix = sqlalchemy.case(
-            (src.ilike("file://%") | (authority == ""), ""),
+            (uri.ilike("file://%") | (authority == ""), ""),
             else_=authority + "/",
         )
-        dest = prefix + string.regexp_replace(pth, r"^/+", "")
+        path = string.regexp_replace(pth, r"^/+", "")
+        dest = prefix + path
         diff_obj |= sqlalchemy.func.min(pth) != sqlalchemy.func.max(pth)
     else:
-        dest = pth
+        path = dest = pth
+
+    where = [pth.isnot(None), pth != ""]
+    if is_local:
+        where.append(~path.contains("//"))
 
     collision_stmt = (
         sqlalchemy.select(dest).where(*where).group_by(dest).having(diff_obj).limit(1)
