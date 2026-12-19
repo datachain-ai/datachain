@@ -93,6 +93,7 @@ from datachain.project import Project
 from datachain.query.merge_validate import MergeValidation
 from datachain.query.pushdown import _SYS, _names_sys, narrow_step
 from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
+from datachain.query.select_scope import SelectScope
 from datachain.query.session import Session
 from datachain.query.udf import UdfInfo
 from datachain.sql.functions.random import rand
@@ -242,46 +243,53 @@ class QueryState:
     query during ``DatasetQuery.apply_steps``.
 
     A subsequent clause inspects these flags to decide whether the prior
-    output must be wrapped in a subquery (a *state boundary*) before the
+    output must be wrapped in a CTE (a *state boundary*) before the
     new clause is applied — otherwise constructs like ``WHERE`` after
     ``GROUP BY`` or ``ORDER BY`` after ``LIMIT`` would affect the
     underlying rows instead of the materialized state output.
     """
 
-    def __init__(self, warehouse: "AbstractWarehouse") -> None:
+    def __init__(self, warehouse: "AbstractWarehouse", columns: Iterable[str]) -> None:
         self.warehouse = warehouse
-        self.reset()
+        self.reset(columns)
 
-    def reset(self) -> None:
+    def reset(self, columns: Iterable[str] | None = None) -> None:
         self.grouped = False
         self.limited = False
         self.offset_applied = False
         self.distinct = False
+        self.scope = SelectScope(columns)
 
     @property
     def has_finalizing_clause(self) -> bool:
         """True if a prior clause finalized the current row set."""
         return self.grouped or self.limited or self.offset_applied or self.distinct
 
+    @property
+    def has_derived_output(self) -> bool:
+        """True if the SELECT computes columns or finalizes its output."""
+        return self.scope.computed or self.has_finalizing_clause
+
     def emit_boundary(self, query_generator: "QueryGenerator") -> "QueryGenerator":
-        """Materialize the in-flight query as a subquery and reset flags.
+        """Wrap the in-flight query in a CTE and reset flags.
 
         After this call, the returned generator represents a fresh state:
         any prior ``LIMIT``/``OFFSET``/``GROUP BY``/``DISTINCT`` is folded
-        into the inner subquery, so the caller can apply its clause to the
+        into the CTE, so the caller can apply its clause to the
         outer level without affecting underlying rows.
         """
         query: GenerativeSelect = query_generator.select()
         # Some warehouses need dialect-specific LIMIT/OFFSET normalization
         # before the query is wrapped.
         query = self.warehouse.normalize_limit_offset(query)
-        sub = query.subquery()
+        # SQLite before 3.46 runs out of parser stack at about 15 nested SELECTs.
+        sub = query.cte()
         new_query = sqlalchemy.select(*sub.c).select_from(sub)
 
         def q(*columns):
             return new_query.with_only_columns(*columns)
 
-        self.reset()
+        self.reset(c.name for c in sub.c)
         return QueryGenerator(func=q, columns=tuple(new_query.selected_columns))
 
 
@@ -308,8 +316,8 @@ class Step(ABC):
 
         ``state`` carries the in-flight query-state flags. SQL clauses
         that finalize output (``filter`` after ``GROUP BY``/``LIMIT``, etc.)
-        inspect and update it via ``state.emit_boundary`` to materialize
-        a subquery boundary when needed. Steps that don't care may
+        inspect and update it via ``state.emit_boundary`` to add
+        a CTE boundary when needed. Steps that don't care may
         ignore it.
         """
 
@@ -2225,8 +2233,8 @@ class SQLClause(Step, ABC):
         return False
 
     def update_query_state(self, state: "QueryState") -> None:
-        # SELECT / MUTATE / SELECT_EXCEPT / COUNT etc. all wrap the prior
-        # result in a fresh subquery, so any prior state flags no longer apply.
+        # SELECT / SELECT_EXCEPT / COUNT etc. all wrap the prior result in a
+        # fresh subquery, so any prior state flags no longer apply.
         state.reset()
 
 
@@ -2318,8 +2326,29 @@ class SQLMutate(SQLClause):
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
+    def apply(
+        self,
+        query_generator: QueryGenerator,
+        temp_tables: list[str],
+        state: "QueryState",
+        **kwargs,
+    ) -> StepResult:
+        result = super().apply(query_generator, temp_tables, state, **kwargs)
+        if not state.scope.closed:
+            return result
+        # Saving and reading add sys__id or WHERE to the last SELECT.
+        return attrs.evolve(
+            result, query_generator=state.emit_boundary(result.query_generator)
+        )
+
+    def requires_boundary(self, state: "QueryState") -> bool:
+        return state.has_finalizing_clause or not state.scope.accepts(self.args)
+
+    def update_query_state(self, state: "QueryState") -> None:
+        state.scope.add_mutate(self.args, self.new_schema.db_signals())
+
     def apply_sql_clause(self, query: Select) -> Select:
-        original_subquery = query.subquery()
+        columns = query.selected_columns
         to_mutate = {c.name for c in self.args}
 
         # Drop the original versions to avoid name collisions, exclude renamed
@@ -2327,7 +2356,7 @@ class SQLMutate(SQLClause):
         new_schema_columns = set(self.new_schema.db_signals())
         base_cols = [
             c
-            for c in original_subquery.c
+            for c in columns
             if c.name not in to_mutate
             and (c.name in new_schema_columns or c.name.startswith("sys__"))
         ]
@@ -2338,7 +2367,7 @@ class SQLMutate(SQLClause):
             if (
                 isinstance(element, C)
                 and element.table is None
-                and (col := original_subquery.c.get(element.name)) is not None
+                and (col := columns.get(element.name)) is not None
             ):
                 return (
                     sqlalchemy.type_coerce(col, element.type)
@@ -2348,17 +2377,8 @@ class SQLMutate(SQLClause):
                 )
             return None
 
-        mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
-
-        # Create intermediate subquery to properly handle window functions
-        intermediate_query = sqlalchemy.select(*base_cols, *mutated_cols).select_from(
-            original_subquery
-        )
-        intermediate_subquery = intermediate_query.subquery()
-
-        return sqlalchemy.select(*intermediate_subquery.c).select_from(
-            intermediate_subquery
-        )
+        cols = [*base_cols, *(replacement_traverse(a, {}, bind) for a in self.args)]
+        return query.with_only_columns(*cols, maintain_column_froms=True)
 
 
 @frozen
@@ -2381,13 +2401,15 @@ class SQLFilter(SQLClause):
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT would filter
-        # the underlying rows, not the materialized state output.
-        return state.has_finalizing_clause
+        # the underlying rows, not the materialized state output. After MUTATE it
+        # would read the values from before it.
+        return state.has_derived_output
 
     def update_query_state(self, state: "QueryState") -> None:
         # filter does not finalize the output; state flags carry over unless a
         # boundary was emitted first, in which case QueryState is already reset.
-        pass
+        # A WHERE would read a later mutate()'s column of the same name.
+        state.scope.close()
 
 
 @frozen
@@ -2411,13 +2433,15 @@ class SQLOrderBy(SQLClause):
         return query.order_by(*_bind_shared_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
-        # Re-ordering after LIMIT/OFFSET would change which rows are kept.
-        return state.limited or state.offset_applied
+        # Re-ordering after LIMIT/OFFSET would change which rows are kept. After
+        # MUTATE it would read the values from before it.
+        return state.scope.computed or state.limited or state.offset_applied
 
     def update_query_state(self, state: "QueryState") -> None:
         # order_by does not finalize the output; state flags carry over unless
-        # a boundary was emitted first.
-        pass
+        # a boundary was emitted first. ORDER BY would read a later mutate()'s
+        # column of the same name.
+        state.scope.close()
 
 
 @frozen
@@ -2499,8 +2523,8 @@ class SQLDistinct(SQLClause):
     def requires_boundary(self, state: "QueryState") -> bool:
         # DISTINCT after GROUP BY / LIMIT / OFFSET should de-duplicate the
         # materialized rows, not the underlying ones. Re-distinct also needs
-        # a boundary.
-        return state.grouped or state.limited or state.offset_applied or state.distinct
+        # a boundary. After MUTATE it would read the values from before it.
+        return state.has_derived_output
 
     def update_query_state(self, state: "QueryState") -> None:
         state.distinct = True
@@ -3355,7 +3379,9 @@ class DatasetQuery:
         _hash = hasher.hexdigest()
         # Stage flags reset at the start of every apply_steps run; they only
         # describe the in-flight query under construction here.
-        state = QueryState(self.catalog.warehouse)
+        state = QueryState(
+            self.catalog.warehouse, (c.name for c in result.query_generator.columns)
+        )
         for i, step in enumerate(query.steps):
             is_external_reader = step is external_reader
             step_checkpoints = self.checkpoints_enabled and not is_external_reader
