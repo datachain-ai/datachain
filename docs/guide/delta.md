@@ -49,16 +49,25 @@ chain = (
 ## Example: Processing New Files Only
 
 ```python
-import datachain as dc
 import time
+from pydantic import BaseModel
+import datachain as dc
 
 
-def process_file(file):
-    """Process a file and return results."""
+class ProcessedFile(BaseModel):
+    content: str
+    processed_at: str
+
+
+def process_file(file: dc.File) -> ProcessedFile:
+    """Process a file and return typed results."""
     content = file.read_text()
     # Simulate processing time
     time.sleep(0.1)
-    return {"content": content, "processed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    return ProcessedFile(
+        content=content,
+        processed_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+    )
 
 
 # Process only new or modified files
@@ -126,6 +135,15 @@ summary = (
 ### Advanced Override: `delta_unsafe=True`
 
 Pass `delta_unsafe=True` only when you intentionally need a restricted method *inside* the delta stage (for example, joining new rows against a static lookup table that never changes) and accept that earlier rows will not be recomputed if that table changes. When combining multiple delta sources, set `delta_unsafe=True` on each one and use the same result key.
+
+## Schema Evolution and `SchemaDriftError`
+
+When a delta update merges new or modified rows with unchanged rows from the previous version, DataChain applies forward-only schema widening:
+
+- **Compatible additions widen automatically**: adding new `Optional` (`T | None`) columns or model fields — or widening an existing `T` column to `T | None` — succeeds automatically and fills existing unchanged rows with `None`.
+- **Incompatible changes raise `dc.SchemaDriftError`**: removing existing columns, adding new non-optional columns, or changing a column's type raises `SchemaDriftError` with details on the missing, added, or mismatched columns.
+
+If you intentionally make a breaking schema change (such as dropping a column or changing a field's type), run a full non-delta build (`delta=False`) or save the updated pipeline under a new dataset name.
 
 ## Delta with File-Backed Datasets
 

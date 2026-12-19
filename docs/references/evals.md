@@ -15,7 +15,6 @@ record per-row token counts, model, and cost (see
 
 ```python
 import datachain as dc
-from datachain import evals
 
 scored = (
     dc.read_values(
@@ -24,7 +23,7 @@ scored = (
     )
     .settings(llm="openai/gpt-4o-mini")
     .map(
-        grade=evals.judge(
+        grade=dc.evals.judge(
             "answer",
             "Is the answer correct?",
             context="question",
@@ -44,36 +43,36 @@ consistency `pass^k` estimators across multiple trials per task. Use
 `evals.compare()` to compare arms with bootstrap confidence intervals and
 significance tests (reporting `n_error`, `n_unscored`, `n_unpaired`, and
 `n_matched`), `evals.diff()` to inspect key-by-key regressions (`pairing`,
-`change`, `delta`), and `evals.validate()` to measure precision, recall, F1,
+`change`, `delta`, and per-side `baseline_status`/`candidate_status` and reasons;
+no `n_error` column), and `evals.validate()` to measure precision, recall, F1,
 and Cohen's kappa against ground-truth labels (reporting `n_abstain`,
-`n_error`, `n_missing_pred`, and `n_missing_gold`; pass `errors="as_failure"` to
+`n_error` on gold-labeled rows, `n_missing_pred`, and `n_missing_gold`; pass `errors="as_failure"` to
 `compare()`, `diff()`, or `validate()` to score error rows as `0.0`).
 
 ```python
 import datachain as dc
-from datachain import C, evals, func
 
 scored = dc.read_values(
     arm=["v1", "v1", "v2", "v2"],
     task=["t1", "t2", "t1", "t2"],
     grade=[
-        evals.Score(value=1.0),
-        evals.Score(value=0.0),
-        evals.Score(value=1.0),
-        evals.Score(value=1.0),
+        dc.evals.Score(value=1.0),
+        dc.evals.Score(value=0.0),
+        dc.evals.Score(value=1.0),
+        dc.evals.Score(value=1.0),
     ],
     human_label=[True, False, True, True],
 )
 
-summary = evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
+summary = dc.evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
 regs = (
-    evals.diff(
+    dc.evals.diff(
         scored, by="arm", baseline="v1", candidate="v2", metric="grade", on="task"
     )
-    .filter(C("change") == "regressed")
+    .filter(dc.C("change") == "regressed")
     .order_by("delta")
 )
-report = evals.validate(scored, pred="grade", gold="human_label")
+report = dc.evals.validate(scored, pred="grade", gold="human_label")
 
 # Multi-trial pass@k / pass^k aggregation inside group_by()
 trials = dc.read_values(
@@ -82,8 +81,10 @@ trials = dc.read_values(
     passed=[1, 0, 1, 1],
 )
 by_task = trials.group_by(
-    pass_at_2=evals.pass_at_k(func.count(), func.sum("passed"), 2),
-    pass_hat_2=evals.pass_hat_k(func.count(), func.sum("passed"), 2),
+    n=dc.func.count(),
+    c=dc.func.count(where=dc.C("passed") == 1),
+    pass_at_2=dc.evals.pass_at_k("n", "c", 2),
+    pass_hat_2=dc.evals.pass_hat_k("n", "c", 2),
     partition_by=("arm", "task"),
 )
 ```

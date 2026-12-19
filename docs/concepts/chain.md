@@ -83,4 +83,4 @@ Terminal operations trigger execution:
 
 - **Save**: `save("name")` creates a versioned dataset in the Dataset DB; `save("name", to=...)` writes a versioned dataset directly to your own Parquet, Lance, or CSV/TSV files. `persist()` caches intermediate results within a script.
 - **Export**: `to_pandas()`, `to_parquet()`, `to_lance()`, `to_csv()`, `to_json()`, `to_pytorch()`, `to_storage()`, `to_database()`
-- **Inspect**: `show()`, `collect()`, `count()`, `sum()`, `avg()`, `min()`, `max()`
+- **Inspect**: `show()`, `to_iter()`, `to_list()`, `to_values()`, `count()`, `sum()`, `avg()`, `min()`, `max()`

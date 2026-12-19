@@ -14,7 +14,6 @@ keeping parent columns) or keep them as one `list[Model]` column with `.map()`.
 
 ```python
 import datachain as dc
-from datachain import llm
 from pydantic import BaseModel
 
 
@@ -26,9 +25,9 @@ class Scene(BaseModel):
 (
     dc.read_storage("s3://frames", type="image")
     .settings(llm="anthropic/claude-haiku-4-5")
-    .map(topic=llm.classify("file", into=["accident", "normal"]))  # -> str
-    .map(risk=llm.score("file", "accident risk 0..1"))  # -> float
-    .map(scene=llm.complete("file", schema=Scene))  # -> Scene
+    .map(topic=dc.llm.classify("file", into=["accident", "normal"]))  # -> str | None
+    .map(risk=dc.llm.score("file", "accident risk 0..1"))  # -> float | None
+    .map(scene=dc.llm.complete("file", schema=Scene))  # -> Scene | None
     .save("frames")
 )
 ```
@@ -51,7 +50,11 @@ matching `read_storage(type=...)` is usually all you need:
 
 ```python
 # ImageFile is encoded as an image automatically; no type= needed:
-dc.read_storage("s3://bucket/imgs/", type="image").map(cap=llm.complete("file"))
+(
+    dc.read_storage("s3://bucket/imgs/", type="image")
+    .settings(llm="anthropic/claude-haiku-4-5")
+    .map(cap=dc.llm.complete("file"))
+)
 ```
 
 `type=` is an override for when the type is ambiguous (raw `bytes` or an untyped
@@ -59,8 +62,8 @@ dc.read_storage("s3://bucket/imgs/", type="image").map(cap=llm.complete("file"))
 `read_storage`'s `type` (`text`, `image`), plus `document` for PDF input:
 
 ```python
-.map(cap=llm.complete("frames", type="image"))     # raw bytes / untyped File -> image
-.map(ext=llm.complete("file",  type="document"))    # File / bytes -> PDF (document-capable model)
+.map(cap=dc.llm.complete("frames", type="image"))   # raw bytes / untyped File -> image
+.map(ext=dc.llm.complete("file", type="document"))  # File / bytes -> PDF (document-capable model)
 ```
 
 Rules to keep in mind:
@@ -81,7 +84,7 @@ Rules to keep in mind:
 document raises. Embed a text column or a caption you generated, then vector-search:
 
 ```python
-.map(vec=llm.embed("caption"))  # -> list[float]
+.map(vec=dc.llm.embed("caption"))  # -> list[float] | None
 ```
 
 ### Video
@@ -91,7 +94,7 @@ A `VideoFragment` is sampled at `frames` evenly spaced timestamps across
 (default `768`), and sent as timestamp-labeled JPEGs:
 
 ```python
-.map(verdict=llm.classify("clip", into=["ok", "unsafe"], frames=16))
+.map(verdict=dc.llm.classify("clip", into=["ok", "unsafe"], frames=16))
 ```
 
 ### Multiple columns
@@ -101,7 +104,7 @@ text note), pass a list of column names—or a `{label: column}` dict to give ea
 input a short label:
 
 ```python
-.map(verdict=llm.classify(
+.map(verdict=dc.llm.classify(
     {"top": "videos.top", "wrist": "videos.wrist", "notes": "notes"},
     into=["ok", "unsafe"],
     frames=16,
@@ -126,18 +129,18 @@ output-affecting params in the dict form or in per-call keyword arguments.
 
 ## Token usage
 
-Add `usage=llm.usage()` in the same `.map()` to capture token counts, model, and
+Add `usage=dc.llm.usage()` in the same `.map()` to capture token counts, model, and
 cost alongside any `dc.llm.*` or `dc.evals.judge()` call—without changing the
 value column's type or leaving keyword `.map()` syntax:
 
 ```python
-from datachain import evals, llm
+import datachain as dc
 
 chain = chain.map(
-    scene=llm.complete("file", schema=Scene),
-    grade=evals.judge("scene", "Is the scene valid?"),
-    cost=llm.usage(),  # sum of all LLM calls in this .map()
-    grade_usage=llm.usage("grade"),  # or a single call's Usage (keeps .model)
+    scene=dc.llm.complete("file", schema=Scene),
+    grade=dc.evals.judge("scene", "Is the scene valid?"),
+    cost=dc.llm.usage(),  # sum of all LLM calls in this .map()
+    grade_usage=dc.llm.usage("grade"),  # or a single call's Usage (keeps .model)
 )
 ```
 
@@ -159,26 +162,19 @@ Notes:
   the rest, so summing it counts each call once (a naive `sum` is correct).
 - `cost_usd` is `None` when no call ran on the row, pricing is unavailable, or a
   call failed without returning usage. `chain.sum("cost.cost_usd")` ignores `None`
-  rows; check `chain.filter(dc.C("cost.cost_usd") == None).count()` if you need a
+  rows; check `chain.filter(dc.C("cost.cost_usd").is_(None)).count()` if you need a
   strict total.
-- `include_usage=True` on `llm.*` is deprecated; use `llm.usage()` instead. For
+- `include_usage=True` on `llm.*` is deprecated; use `dc.llm.usage()` instead. For
   1:N list schemas with usage, materialize the list and usage first with `.map()`,
-  sum `usage` at call grain, then fan out items with `.gen()`:
+  sum `usage` at call grain, then fan out items natively with `.unnest()`:
 
 ```python
-from collections.abc import Iterator
-
-
-def explode(items: list[Chunk] | None) -> Iterator[Chunk]:
-    yield from items or ()
-
-
 mapped = chain.map(
-    items=llm.complete("file", schema=list[Chunk], prompt="split"),
-    usage=llm.usage(),
+    items=dc.llm.complete("file", schema=list[Chunk], prompt="split"),
+    usage=dc.llm.usage(),
 ).save("chunks_raw")
 total_in = mapped.sum("usage.input_tokens")
-chunks = mapped.gen(chunk=explode)
+chunks = mapped.unnest("items", output="chunk")
 ```
 
 - Transient provider errors are retried by LiteLLM (with backoff); structured
@@ -213,8 +209,8 @@ There is intentionally no `llm.if` / fused filter. Materialize a column with an
 hard boolean so re-thresholding stays free:
 
 ```python
-.map(spoiler_score=llm.score("file", "likelihood this is a spoiler, 0..1"))
-.filter("spoiler_score > 0.7")
+.map(spoiler_score=dc.llm.score("file", "likelihood this is a spoiler, 0..1"))
+.filter(dc.C("spoiler_score") > 0.7)
 ```
 
 ## Functions

@@ -72,8 +72,8 @@ The Dataset DB is the queryable system of record for every dataset and its versi
 import datachain as dc
 
 # Browse all datasets
-for info in dc.datasets().collect("dataset"):
-    print(f"{info.name} v{info.version}")
+for name, version in dc.datasets().to_iter("name", "version"):
+    print(f"{name} v{version}")
 
 # Inspect a specific dataset
 ds = dc.read_dataset("image_embeddings")

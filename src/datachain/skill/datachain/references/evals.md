@@ -7,8 +7,8 @@
 | `dc.checks.Check` | `status: Literal["pass", "fail", "error"] = "pass"`, `rules`, `details`, `error`. **Partial read failure:** `status="fail"` can also set `error` — use `dc.C("chk.error").isnot(None)` to find all incomplete checks. |
 | `dc.evals.Score` | `value: float \| None`, `status: Literal["ok", "abstain", "error"]`, `reason`. Never collapse `"abstain"` or `"error"` to `0.0`. |
 | `dc.llm.Usage` | Companion column via `cost=dc.llm.usage()` (or `dc.llm.usage("sig")`) in `.map()` / `.fill_map()` only (not `.flat_map()` / `.gen()`, replaces deprecated `include_usage=True`). Capture retry spend in a separate column (e.g., `retry_cost=dc.llm.usage()`). `cost_usd is None` with tokens means **unknown spend** — `sum("cost.cost_usd")` skips `None`, so report it as known cost and check `(dc.C("cost.input_tokens") > 0) & dc.C("cost.cost_usd").is_(None)`. |
-| `dc.evals.compare` / `diff` | Keyword-only `by=`, `metric=`, `on=`. **Screen before LLMs, no survivorship bias:** run zero-token `dc.checks.*` before LLM calls, but never filter arms by check outcomes before `compare`/`diff` — keep the full evaluation cohort, compare checks as their own metric, and report judge coverage separately. `errors="as_failure"` scores errors as `0.0` while still counting `n_error`. |
-| `dc.evals.validate` | Keyword-only `pred=`, `gold=`, optional `by=`, `errors=`, `threshold=`, `positive=True`. Outputs include `n_missing_pred` and `n_missing_gold`. `positive=False` flips both sides (align `pred` and `gold` polarity first). |
+| `dc.evals.compare` / `diff` | Keyword-only `by=`, `metric=`, `on=`. **Screen before LLMs, no survivorship bias:** run zero-token `dc.checks.*` before LLM calls, but never filter arms by check outcomes before `compare`/`diff` — keep the full evaluation cohort, compare checks as their own metric, and report judge coverage separately. `errors="as_failure"` scores errors as `0.0`: `compare()` still reports them in `n_error`, while `diff()` exposes per-side `baseline_status`/`candidate_status` and `baseline_reason`/`candidate_reason` (no `n_error` column). |
+| `dc.evals.validate` | Keyword-only `pred=`, `gold=`, optional `by=`, `errors=`, `threshold=`, `positive=True`. Outputs include `n_error` (prediction errors on gold-labeled rows), `n_abstain`, `n_missing_pred`, and `n_missing_gold`. `positive=False` flips both sides (align `pred` and `gold` polarity first). |
 | `dc.evals.pair_by` | `dc.evals.pair_by(chain, by, *, score, value, k=1, min_margin=0.0, tie_break=(), names=("high", "low"), index=None)`. Requires numeric score (e.g. `score="grade.value"`, not raw `Score`/`Check`); drops tied scores even when `min_margin=0`. |
 | `dc.evals.pass_at_k` / `pass_hat_k` | Unbiased `pass@k` / `pass^k` estimators in `group_by` or `mutate` over `(n, c, k)`; return `None` when counts are invalid or `n < k`. |
 
@@ -79,10 +79,11 @@ judged = (
     )
     .save("agent_judged")
 )
-((first_usd, retry_usd),) = judged.group_by(
-    first=dc.func.sum("cost.cost_usd"), retry=dc.func.sum("retry_cost.cost_usd")
-).to_list("first", "retry")
-known_usd = (first_usd or 0.0) + (retry_usd or 0.0)
+((known_usd,),) = judged.group_by(
+    first=dc.func.sum("cost.cost_usd"),
+    retry=dc.func.sum("retry_cost.cost_usd"),
+    known_usd=dc.func.ifnone("first", 0.0) + dc.func.ifnone("retry", 0.0),
+).to_list("known_usd")
 
 # n_unscored / n_unpaired expose rows skipped by the screening fill_map above
 grade_summary = dc.evals.compare(
@@ -105,10 +106,14 @@ import datachain as dc
 pairs = dc.evals.pair_by(
     judged, "task_id", score="grade.value", value="transcript", min_margin=0.2
 )
-# `trials` has one row per attempt with an integer 0/1 `solved` column:
+# Single-pass pass@k / pass^k + rate using conditional count, safe_divide, and having=:
 task_pass = trials.group_by(
-    pass_at_5=dc.evals.pass_at_k(dc.func.count(), dc.func.sum("solved"), 5),
-    pass_hat_4=dc.evals.pass_hat_k(dc.func.count(), dc.func.sum("solved"), 4),
+    n=dc.func.count(),
+    c=dc.func.count(where=dc.C("solved") == 1),
+    pass_rate=dc.func.safe_divide("c", "n"),
+    pass_at_5=dc.evals.pass_at_k("n", "c", 5),
+    pass_hat_4=dc.evals.pass_hat_k("n", "c", 4),
     partition_by=("arm", "task_id"),
+    having=dc.C("n") >= 5,
 )
 ```
