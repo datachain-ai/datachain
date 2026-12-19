@@ -27,6 +27,7 @@ from datachain.lib.tree_file import TreeFile
 from datachain.progress import tqdm
 from datachain.query.schema import DEFAULT_DELIMITER, C
 from datachain.sql.functions import path as pathfunc
+from datachain.sql.functions import string
 
 if TYPE_CHECKING:
     from datachain.lib.dc.datachain import DataChain
@@ -464,27 +465,21 @@ def _check_to_storage_collisions(
         | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
     )
     if placement == "fullpath":
-        dest_src = sqlalchemy.case((src.like("file://%"), ""), else_=src)
-        collision_stmt = (
-            sqlalchemy.select(sqlalchemy.func.min(src), pth)
-            .where(*where)
-            .group_by(dest_src, pth)
-            .having(diff_obj)
-            .limit(1)
+        # Match File._get_destination_suffix: keep only the authority for
+        # cloud sources and no prefix for local files.
+        authority = string.regexp_replace(src, r"^[^:]+://([^/?#]*).*", r"\1")
+        prefix = sqlalchemy.case(
+            (src.ilike("file://%") | (authority == ""), ""),
+            else_=authority + "/",
         )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
-            dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
-                placement
-            )
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
-            )
+        dest = prefix + string.regexp_replace(pth, r"^/+", "")
+        diff_obj |= sqlalchemy.func.min(pth) != sqlalchemy.func.max(pth)
     else:
-        collision_stmt = (
-            sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
-        )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
-            dest = str(row[0]).lstrip("/")
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
-            )
+        dest = pth
+
+    collision_stmt = (
+        sqlalchemy.select(dest).where(*where).group_by(dest).having(diff_obj).limit(1)
+    )
+    if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+        suffix = str(row[0]).lstrip("/")
+        raise ValueError(f"Multiple files map to the same destination path: '{suffix}'")
