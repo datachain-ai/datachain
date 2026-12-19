@@ -741,10 +741,10 @@ def test_single_pass_qc_regressions_guards_and_errors(
             .save("qc_nn_mutate")
         )
 
-    # 2. Duplicate case-insensitive column in save() raises DataChainError,
+    # 2. Duplicate case-insensitive column raises DataChainError,
     # NOT NativeScanDeclined!
     pq_dir, csv_dir, _ = _make_sample_files(tmp_path)
-    with pytest.raises(DataChainError, match="Duplicate column name") as exc_info:
+    with pytest.raises(DataChainError, match="same export column") as exc_info:
         (
             dc.read_parquet(
                 pq_dir.as_uri(),

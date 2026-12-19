@@ -770,17 +770,11 @@ def test_native_export_qa_chunk_size_null_models_guards_and_collisions(
             chain5.settings(native_scan="require").to_jsonl("/dev/null")
         chain5.settings(native_scan="auto").to_jsonl("/dev/null")
 
-    # 5. Case-insensitive column collision declines cleanly across Parquet/CSV/JSONL
-    coll = dc.read_values(a=[1], session=test_session).mutate(A=dc.C("a") + 1)
-    for ext, method in [
-        ("parquet", "to_parquet"),
-        ("csv", "to_csv"),
-        ("jsonl", "to_jsonl"),
-    ]:
-        with pytest.raises(NativeScanDeclined, match="case-insensitive"):
-            getattr(coll.settings(native_scan="require"), method)(
-                tmp_path / f"coll.{ext}"
-            )
+    # 5. Case-insensitive column collision is rejected upfront by mutate()
+    from datachain.error import DataChainColumnError
+
+    with pytest.raises(DataChainColumnError, match="same export column"):
+        dc.read_values(a=[1], session=test_session).mutate(A=dc.C("a") + 1)
 
 
 class _NestedMeta(BaseModel):

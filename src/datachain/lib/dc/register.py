@@ -29,6 +29,7 @@ from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainParamsError
 from datachain.query import Session
 from datachain.query.dataset import DatasetQuery
+from datachain.query.schema_sql import schema_columns
 
 from .storage import Listing, list_storage
 from .utils import DatasetPrepareError, OutputType, is_studio
@@ -74,9 +75,7 @@ def create_external_version(
 
     job = session.get_or_create_job()
     job_id = job.id if job else None
-    cols: Any = schema.db_signals(as_columns=True) or SignalSchema(
-        {"sys": SysRand}
-    ).db_signals(as_columns=True)
+    cols: Any = schema_columns(schema) or schema_columns(SignalSchema({"sys": SysRand}))
     dataset = session.catalog.create_dataset(
         name, project, columns=cols, feature_schema=schema.serialize(),
         job_id=job_id, query_script=query_script or (job.query if job else ""),

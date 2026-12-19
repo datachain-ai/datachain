@@ -786,9 +786,11 @@ def test_arrow_ingest_audit_regressions(test_session, monkeypatch):
             [datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)]
         ]
 
-    # 6. User column named sys__id falls back cleanly without crashing
-    c_sys = dc.read_values(sys__id=[1, 2], session=test_session).order_by("sys__id")
-    assert c_sys.to_values("sys__id") == [1, 2]
+    # 6. Reserved built-in sys__id signal name is rejected upfront
+    from datachain.error import DataChainColumnError
+
+    with pytest.raises(DataChainColumnError, match="built-in DataChain column"):
+        dc.read_values(sys__id=[1, 2], session=test_session)
 
 
 def test_read_values_non_nullable_nulls_match_python_fallback(

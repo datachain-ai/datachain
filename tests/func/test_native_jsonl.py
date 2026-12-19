@@ -258,23 +258,25 @@ def test_native_jsonl_qc_regressions_auto_vs_off(tmp_path, test_session):
             ).to_list("jsonl.id")
         )
 
-    # 5. Dotted column= declines cleanly without crashing in both auto and off
+    # 5. Dotted column= is rejected identically in both auto and off modes
+    from datachain.error import DataChainColumnError
+
     class _IdOnly(dc.DataModel):
         id: int
 
     ok = tmp_path / "dotted.jsonl"
     ok.write_text('{"id": 7}\n')
-    _assert_auto_matches_off(
-        lambda s, m: dc.read_json(
-            ok.as_uri(),
-            format="jsonl",
-            spec=_IdOnly,
-            schema_from=None,
-            column="foo.bar",
-            session=s,
-            settings={"native_scan": m},
-        ).count()
-    )
+    for mode in ("auto", "off"):
+        with pytest.raises(DataChainColumnError, match="dotted signal names"):
+            dc.read_json(
+                ok.as_uri(),
+                format="jsonl",
+                spec=_IdOnly,
+                schema_from=None,
+                column="foo.bar",
+                session=test_session,
+                settings={"native_scan": mode},
+            ).count()
 
 
 def test_native_jsonl_extra_allow_str_max_length_zero_and_bom(tmp_path, test_session):

@@ -24,7 +24,6 @@ from datachain.dataset import DatasetDependencyType
 from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib import arrow
 from datachain.lib.arrow import PARTIAL_READ_PREFETCH_MAX_SIZE, SMALL_ROW_GROUP_BYTES
-from datachain.lib.data_model import compute_model_fingerprint
 from datachain.lib.file import File, FileError, ImageFile
 from datachain.lib.listing import LISTING_TTL, is_listing_dataset, parse_listing_uri
 from datachain.lib.model_store import ModelStore
@@ -34,6 +33,7 @@ from datachain.query.dataset import QueryStep, get_download_callback
 from tests.utils import (
     ANY_VALUE,
     TARRED_TREE,
+    compute_model_fingerprint,
     df_equal,
     make_tar,
     skip_if_not_sqlite,

@@ -15,6 +15,7 @@ from datachain import Session
 from datachain.cache import get_temp_cache
 from datachain.catalog import Catalog, get_catalog
 from datachain.lib.dc.datasets import read_dataset
+from datachain.lib.file import clone_without_file_signals
 from datachain.lib.settings import Settings
 from datachain.lib.text import convert_text
 from datachain.progress import CombinedDownloadCallback
@@ -133,7 +134,7 @@ class PytorchDataset(IterableDataset):
             ).settings(cache=self.cache, prefetch=self.prefetch)
 
             # remove file signals from dataset
-            schema = ds.signals_schema.clone_without_file_signals()
+            schema = clone_without_file_signals(ds.signals_schema)
             ds = ds.select(*schema.values.keys())
 
             if self.num_samples > 0:

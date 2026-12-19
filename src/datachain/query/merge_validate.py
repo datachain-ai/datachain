@@ -6,6 +6,7 @@ from attrs import frozen
 from sqlalchemy.sql.elements import ColumnClause, ColumnElement
 from sqlalchemy.sql.selectable import TableClause
 
+from datachain.error import DatasetMergeError
 from datachain.func.conditional import _NanToNull
 from datachain.sql.types import Float as DCFloat
 from datachain.utils import safe_closing
@@ -50,8 +51,6 @@ class MergeValidation:
                         and isinstance(el.table, TableClause)
                         and el.table.name != expected
                     ):
-                        from datachain.lib.dc.merge import DatasetMergeError
-
                         raise DatasetMergeError(
                             self.on,
                             self.right_on,
@@ -70,8 +69,6 @@ class MergeValidation:
         bound_keys = [join.bind_and_validate_expression(k, q1, q2) for k in keys]
         scalar_keys = flatten_keys(bound_keys)
         if not scalar_keys:
-            from datachain.lib.dc.merge import DatasetMergeError
-
             raise DatasetMergeError(
                 self.on, self.right_on, "Merge keys must not be empty"
             )
@@ -97,8 +94,6 @@ class MergeValidation:
         )
         with safe_closing(join.catalog.warehouse.execute(dup_query)) as rows:
             if (dup_row := next(iter(rows), None)) is not None:
-                from datachain.lib.dc.merge import DatasetMergeError
-
                 dup_key = dup_row[0] if len(dup_row) == 1 else tuple(dup_row)
                 raise DatasetMergeError(
                     self.on,

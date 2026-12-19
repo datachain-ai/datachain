@@ -23,13 +23,16 @@ from datachain import func
 from datachain.checks.types import Check
 from datachain.evals.types import Score
 from datachain.lib.data_model import unwrap_optional
+from datachain.lib.schema.graph import resolve_node
 from datachain.lib.signal_schema import SignalSchema
+from datachain.query.schema_sql import schema_columns
 from datachain.sql.types import DateTime, Float64, SQLType, String
 
 if TYPE_CHECKING:
     from sqlalchemy.sql.elements import ColumnElement
 
     from datachain.lib.dc import DataChain
+    from datachain.lib.schema.graph import SchemaNode
 
 ErrorPolicy = Literal["exclude", "as_failure"]
 
@@ -92,9 +95,7 @@ def records_like(
 
 
 def _col_map(schema: SignalSchema) -> dict[str, Any]:
-    return {
-        c.name: c for c in schema.db_signals(as_columns=True) if not isinstance(c, str)
-    }
+    return {c.name: c for c in schema_columns(schema)}
 
 
 def project_typed(
@@ -120,7 +121,7 @@ def snapshot_cols(
     """Prune unused root columns; persist if multi-pass & (steps or delta)."""
     schema = chain.signals_schema
     had_steps = bool(chain._query.steps)
-    roots = list(dict.fromkeys(schema.to_db_col(c).split("__", 1)[0] for c in cols))
+    roots = list(dict.fromkeys(resolve_node(schema.graph, c).path[0] for c in cols))
     non_sys = [k for k in schema.values if k != "sys"]
     if len(roots) < len(non_sys):
         chain = chain.select(*roots)
@@ -190,23 +191,23 @@ def _unwrap_scalar_prim(py_type: Any) -> tuple[type, bool] | None:
     return None
 
 
-def _lookup_col_type(schema: SignalSchema, col: str) -> tuple[Any, str]:
+def _lookup_col_node(schema: SignalSchema, col: str) -> SchemaNode:
     if not isinstance(col, str) or not col.strip():
         raise ValueError(f"column name must be a non-empty string, got {col!r}")
     if col == "sys" or col.startswith(("sys.", "sys__")):
         raise TypeError(f"system column {col!r} is not supported; pass a data column")
     try:
-        py_t = schema.get_column_type(col, with_subtree=True)
+        node = resolve_node(schema.graph, col)
     except Exception as exc:
         raise ValueError(f"column {col!r} not found in schema") from exc
-    db_col = schema.to_db_col(col)
-    if db_col == "sys" or db_col.startswith("sys__"):
+    if node.path[0] == "sys":
         raise TypeError(f"system column {col!r} is not supported; pass a data column")
-    return py_t, db_col
+    return node
 
 
 def resolve_scalar_col(schema: SignalSchema, col: str, *, param: str) -> ScalarCol:
-    py_t, db_col = _lookup_col_type(schema, col)
+    node = _lookup_col_node(schema, col)
+    py_t, db_col = node.typ, node.db_name
     unwrapped = _unwrap_scalar_prim(py_t)
     if unwrapped is None:
         inner, _ = unwrap_optional(py_t)
@@ -220,7 +221,7 @@ def resolve_scalar_col(schema: SignalSchema, col: str, *, param: str) -> ScalarC
             f"(str, int, bool, float, or datetime), got {py_t!r}{hint}"
         )
     prim, is_opt = unwrapped
-    is_null = is_opt or schema.is_nullable_column(db_col, py_t)
+    is_null = is_opt or node.is_nullable()
     cols = _col_map(schema)
     expr = sa.column(db_col, type_=cols[db_col].type)
     out_t = (prim | None) if is_null else prim
@@ -323,7 +324,8 @@ def metric_sql_spec(
 ) -> MetricSpec:
     """Build portable SQL expressions extracting ``(value, status, reason)``."""
     schema = chain.signals_schema
-    py_t, db_col = _lookup_col_type(schema, col)
+    node = _lookup_col_node(schema, col)
+    py_t, db_col = node.typ, node.db_name
     inner, _ = unwrap_optional(py_t)
     cols = _col_map(schema)
     err_val = sa.literal(0.0) if errors == "as_failure" else _NULL_F64

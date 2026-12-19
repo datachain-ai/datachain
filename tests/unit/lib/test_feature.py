@@ -9,6 +9,7 @@ from datachain.lib.convert.unflatten import unflatten_to_json
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
+from datachain.query.schema_sql import schema_udf_spec
 from datachain.sql.types import Int64, String
 
 
@@ -256,7 +257,7 @@ def test_dict_to_feature():
     cls = dict_to_data_model("val", data_dict)
     assert ModelStore.is_pydantic(cls)
 
-    spec = SignalSchema({"val": cls}).to_udf_spec()
+    spec = schema_udf_spec(SignalSchema({"val": cls}))
     assert list(spec.keys()) == [
         "val__file__parent",
         "val__file__name",

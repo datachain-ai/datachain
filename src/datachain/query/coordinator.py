@@ -39,6 +39,7 @@ from datachain.lib.model_store import ModelStore
 from datachain.lib.udf import _get_cache
 from datachain.query.batch import DEFAULT_BATCH_SIZE, Batch, BatchingStrategy
 from datachain.query.dataset import process_udf_outputs, run_local_udf
+from datachain.query.schema_sql import schema_udf_spec
 from datachain.utils import (
     _byte_bounded_batches,
     filtered_cloudpickle_dumps,
@@ -433,10 +434,10 @@ def _build_worker_row_codecs(
     codecs: dict[tuple[Any, ...], RowCodec] = {}
     specs: list[Iterable[Any]] = [
         udf.output.values(),
-        udf.inner.output.to_udf_spec().values(),
+        schema_udf_spec(udf.inner.output).values(),
     ]
     if (promoted := getattr(udf, "promoted_output", None)) is not None:
-        specs.append(promoted.to_udf_spec().values())
+        specs.append(schema_udf_spec(promoted).values())
     for cols in specs:
         col_list = list(cols)
         key = tuple(_sql_type_key(c) for c in col_list)

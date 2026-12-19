@@ -333,6 +333,11 @@ class SQLSample(Step):
             self.strata_cols
         )
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        if self.prob_col is None:
+            return cols
+        return {**cols, self.prob_col: sql_types.Float()}
+
     def with_chunk(self, index: int, total: int) -> "SQLSample":
         return attrs.evolve(self, chunk=(index, total))
 
@@ -558,6 +563,11 @@ class SQLSplit(Step):
         return (
             sql_types.String() if isinstance(self.labels[0], str) else sql_types.Int64()
         )
+
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        if self.split_col is None:
+            return cols
+        return {**cols, self.split_col: self._label_col_type()}
 
     def _split_bounds(self) -> tuple[float, float]:
         assert self.split_index is not None

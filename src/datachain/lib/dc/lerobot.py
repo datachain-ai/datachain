@@ -16,9 +16,7 @@ from datachain.fs.utils import path_to_fsspec_uri
 from datachain.lib.data_model import dict_to_data_model
 from datachain.lib.file import File, VideoFragment
 from datachain.lib.signal_schema import SignalSchema
-from datachain.lib.utils import assert_unique_export_columns
 from datachain.query import Session
-from datachain.query.schema import DEFAULT_DELIMITER
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -502,10 +500,7 @@ def read_lerobot(
         output[col] = _make_models_optional(meta_out[norm_name], wrap_top=True)
         meta_cols[col] = orig_name
 
-    sig = SignalSchema(output)
-    assert_unique_export_columns(
-        [c.split(DEFAULT_DELIMITER) for c in sig.db_signals()], DEFAULT_DELIMITER
-    )
+    SignalSchema(output).graph.validate_collisions()
 
     campaigns = {uri: c.spec for uri, c in loaded_campaigns.items()}
     shard_campaigns: dict[tuple[str, str], str] = {}

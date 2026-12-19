@@ -6,7 +6,8 @@ import secrets
 import string
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from copy import copy
 from functools import wraps
 from types import GeneratorType
@@ -57,14 +58,13 @@ from datachain.error import (
     QueryScriptAbortError,
     QueryScriptCancelError,
     TableMissingError,
+    UnionSchemaMismatchError,
 )
 from datachain.func import base
 from datachain.hash_utils import hash_column_elements
 from datachain.job import Job
 from datachain.lib.data_model import (
     NULLABLE_SCALARS,
-    TYPE_TAG_FIELD,
-    arm_selector,
     is_sequence_annotation,
     unwrap_optional,
 )
@@ -74,15 +74,11 @@ from datachain.lib.listing import (
     is_listing_dataset,
 )
 from datachain.lib.listing_filter import resolve_query_listings
-from datachain.lib.model_store import ModelStore
-from datachain.lib.signal_schema import (
-    KeyPresence,
-    SignalSchema,
-    SignalSchemaError,
-    merge_root_mapping,
-)
+from datachain.lib.schema.graph import Presence, ascii_lower
+from datachain.lib.schema.transform import merge_root_mapping
+from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import _get_cache, _Progress
-from datachain.lib.utils import DataChainParamsError, unique_name
+from datachain.lib.utils import unique_name
 from datachain.progress import (
     CombinedDownloadCallback,
     TqdmCombinedDownloadCallback,
@@ -91,7 +87,8 @@ from datachain.progress import (
 from datachain.project import Project
 from datachain.query.merge_validate import MergeValidation
 from datachain.query.pushdown import _SYS, _names_sys, narrow_step
-from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr
+from datachain.query.schema import DEFAULT_DELIMITER, C, ColumnExpr, bind_to_subquery
+from datachain.query.schema_sql import added_field_expr, presence_predicate
 from datachain.query.session import Session
 from datachain.sql.functions.random import rand
 from datachain.sql.types import JSON, Array, SQLType, String
@@ -318,6 +315,18 @@ class Step(ABC):
         """Optional polymorphic fast-path for warehouse-native step execution."""
         return None
 
+    @staticmethod
+    def _to_sql_type(t: Any) -> SQLType | None:
+        if isinstance(t, SQLType):
+            return t
+        if isinstance(t, type) and issubclass(t, SQLType):
+            return t()
+        return None
+
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        """Infer physical ``SQLType``s produced by this step without executing."""
+        return cols
+
     @abstractmethod
     def apply(
         self,
@@ -407,53 +416,15 @@ class DeltaSpec:
         return hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
 
 
-def _added_file_column_expr(
-    field: str, presence: KeyPresence, columns: Any = None
-) -> ColumnElement:
-    sql_type = File._datachain_column_types[field]()
-    value: Any = sa.literal(File._ADDED_COLUMNS[field])
-    if presence is not None:
-        value = sa.case((_key_present(columns, presence), value), else_=sa.null())
-        sql_type = SQLType.as_nullable(sql_type)
-    return sa.type_coerce(value, sql_type)
-
-
-def _check_added_file_column_collisions(signals: SignalSchema) -> None:
-    added = signals.added_file_columns()
-    if not added:
-        return
-    leaf_paths_by_db: dict[str, list[list[str]]] = {}
-    for path, _, has_subtree, _ in signals.get_flat_tree(include_sentinels=True):
-        if not has_subtree:
-            leaf_paths_by_db.setdefault(
-                DEFAULT_DELIMITER.join(path).casefold(), []
-            ).append(path)
-    for info in added:
-        db_name = DEFAULT_DELIMITER.join(info.path)
-        for other in leaf_paths_by_db.get(db_name.casefold(), ()):
-            if other != info.path:
-                raise SignalSchemaError(
-                    f"Physical column name collision on '{db_name}': added File field "
-                    f"'{'.'.join(info.path)}' collides with existing signal "
-                    f"'{'.'.join(other)}'"
-                )
-
-
 def _added_file_columns(table: "Table", signals: SignalSchema) -> list:
-    """Defaults for new File fields, preserving optional/union presence."""
-    _check_added_file_column_collisions(signals)
-    cols = []
-    for info in signals.added_file_columns():
-        name = DEFAULT_DELIMITER.join(info.path)
-        if name in table.c:
-            continue
-        parent = DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
-        if not any(column.name.startswith(parent) for column in table.c):
-            continue
-        cols.append(
-            _added_file_column_expr(info.field, info.presence, table.c).label(name)
-        )
-    return cols
+    """Defaults for new DataModel added fields, preserving optional/union presence."""
+    return [
+        added_field_expr(
+            node.added_file_owner, node.raw_name, node.presence, table.c
+        ).label(node.db_name)
+        for node in signals.graph.missing_file_fields(table.c.keys())
+        if node.added_file_owner is not None
+    ]
 
 
 @frozen
@@ -463,6 +434,9 @@ class QueryStep:
     catalog: "Catalog"
     dataset: "DatasetRecord"
     dataset_version: str
+    _schema_cache: list[SignalSchema] = attrs.field(
+        init=False, factory=list, repr=False, eq=False, hash=False
+    )
 
     @property
     def version_obj(self) -> "DatasetVersion":
@@ -478,15 +452,21 @@ class QueryStep:
             self.dataset_version,
         )
 
+    def signal_schema(self) -> SignalSchema:
+        if not self._schema_cache:
+            if schema := self.version_obj.feature_schema:
+                res = SignalSchema.deserialize(schema)
+            elif is_listing_dataset(self.dataset.name):
+                res = SignalSchema({"file": File})
+            else:
+                res = SignalSchema({})
+            self._schema_cache.append(res)
+        return self._schema_cache[0]
+
     def _added_file_columns(self, table: "Table") -> list:
         """Defaults of the ``File`` columns the stored table lacks, for the
         signals of this version's schema: NULL under a NULL ``Optional[File]``."""
-        schema = self.dataset.get_version(self.dataset_version).feature_schema
-        if not schema and is_listing_dataset(self.dataset.name):
-            schema = SignalSchema({"file": File}).serialize()
-        return _added_file_columns(
-            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
-        )
+        return _added_file_columns(table, self.signal_schema())
 
     def _step_result(
         self, table: "Table", alias_name: str | None = None
@@ -588,16 +568,6 @@ class QueryStep:
         return hashlib.sha256(anchor.encode()).hexdigest()
 
 
-def _key_present(columns: Any, presence: KeyPresence) -> ColumnElement:
-    """Whether a key node holds a value, by ``SignalSchema.key_presence``."""
-    if presence is None:
-        return sa.true()
-    tag, arm = presence
-    col = C(tag) if columns is None else columns[tag]
-    is_set = sa.and_(col.is_not(None), col != "")
-    return is_set if arm is None else sa.and_(is_set, col == arm)
-
-
 @frozen
 class Subtract(Step):
     """Rows of the query whose keys ``on`` are not in ``dq``."""
@@ -606,7 +576,7 @@ class Subtract(Step):
     catalog: "Catalog"
     on: Sequence[str | tuple[str, str]]
     # Key nodes compared by whether they hold a value on each side.
-    presence: Sequence[tuple[KeyPresence, KeyPresence]] = ()
+    presence: Sequence[tuple[Presence, Presence]] = ()
 
     def clone(self) -> "Self":
         return attrs.evolve(self)
@@ -626,9 +596,14 @@ class Subtract(Step):
     ) -> "StepResult":
         source_query = query_generator.select()
         target_full = _apply_child_query(self.dq, temp_tables)
-        # Exclude sys columns from target - only key columns are used for matching
+        right_keys = {right for _, right in self._normalize_on()}
+        # Exclude unused sys columns from target; only key columns are matched.
         target_query = target_full.with_only_columns(
-            *(c for c in target_full.selected_columns if not c.name.startswith("sys__"))
+            *(
+                c
+                for c in target_full.selected_columns
+                if not c.name.startswith("sys__") or c.name in right_keys
+            )
         )
 
         diff_q = cast("SelectBase", self.query(source_query, target_query)).subquery()
@@ -658,23 +633,25 @@ class Subtract(Step):
             return self.catalog.warehouse.subtract_query(source_query, target_query, on)
         # Compare presence as extra key columns, dropped again from the result.
         used = {
-            c.name.casefold()
+            ascii_lower(c.name)
             for query in (source_query, target_query)
             for c in query.selected_columns
         }
         names = []
         for i in range(len(self.presence)):
             name = f"__dc_present_{i}"
-            while name.casefold() in used:
+            while ascii_lower(name) in used:
                 name = "_" + name
             names.append(name)
-            used.add(name.casefold())
+            used.add(ascii_lower(name))
 
         def with_presence(query: Select, side: int) -> Select:
             columns = query.selected_columns
             return query.add_columns(
                 *(
-                    sa.case((_key_present(columns, pair[side]), 1), else_=0).label(name)
+                    sa.case(
+                        (presence_predicate(pair[side], columns), 1), else_=0
+                    ).label(name)
                     for name, pair in zip(names, self.presence, strict=True)
                 ),
             )
@@ -1871,6 +1848,19 @@ class UDFStep(Step, ABC):
             )
         )
 
+    def _infer_udf_sql_types(
+        self, cols: dict[str, SQLType], *, reset: bool
+    ) -> dict[str, SQLType]:
+        out: dict[str, SQLType] = {} if reset else dict(cols)
+        for k, v in self.udf.output.items():
+            if k.startswith("sys__"):
+                continue
+            if (st := self._to_sql_type(v)) is not None:
+                out[k] = st
+            else:
+                out.pop(k, None)
+        return out
+
 
 @frozen
 class UDFSignal(UDFStep):
@@ -1889,6 +1879,9 @@ class UDFSignal(UDFStep):
     @property
     def _step_type(self) -> CheckpointStepType:
         return CheckpointStepType.UDF_MAP
+
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        return self._infer_udf_sql_types(cols, reset=False)
 
     def create_output_table(self, name: str) -> "Table":
         columns: list[sqlalchemy.Column[Any]] = [
@@ -1920,22 +1913,16 @@ class UDFSignal(UDFStep):
         ):
             targets = set(self.input_schema.values) & set(self.udf.inner.output.values)
             if targets:
-                allowed_orig = set(
-                    cast(
-                        "list[str]",
-                        SignalSchema(
-                            {k: self.input_schema.values[k] for k in targets}
-                        ).db_signals(),
-                    )
-                )
-                allowed_new = set(
-                    cast(
-                        "list[str]",
-                        SignalSchema(
-                            {k: self.udf.inner.output.values[k] for k in targets}
-                        ).db_signals(),
-                    )
-                )
+                allowed_orig = {
+                    n.db_name
+                    for k in targets
+                    for n in self.input_schema.graph.roots[k].iter_leaves()
+                }
+                allowed_new = {
+                    n.db_name
+                    for k in targets
+                    for n in self.udf.inner.output.graph.roots[k].iter_leaves()
+                }
                 allowed_overlap = allowed_orig & allowed_new
 
         overlap = (original_names & new_names) - allowed_overlap
@@ -1943,18 +1930,6 @@ class UDFSignal(UDFStep):
             raise ValueError(
                 "Column already exists or added in the previous steps: "
                 + ", ".join(sorted(overlap))
-            )
-
-        def _root(name: str) -> str:
-            return name.split(DEFAULT_DELIMITER, 1)[0]
-
-        existing_roots = {_root(name) for name in original_names}
-        new_roots = {_root(name) for name in new_names - allowed_new}
-        root_conflicts = existing_roots & new_roots
-        if root_conflicts:
-            raise ValueError(
-                "Signals already exist in the previous steps: "
-                + ", ".join(sorted(root_conflicts))
             )
 
         if self.mask_col is not None:
@@ -2022,13 +1997,13 @@ class UDFSignal(UDFStep):
     ) -> dict[str, str]:
         if self.input_schema is None or self.udf.inner.output is None:
             return {}
-        tags: dict[str, str] = {}
-        for root, typ in self.input_schema.values.items():
-            if ModelStore.is_pydantic(typ) and root in self.udf.inner.output.values:
-                tag_col = f"{root}{DEFAULT_DELIMITER}{TYPE_TAG_FIELD}"
-                if tag_col in signal_name_cols and tag_col not in original_names:
-                    tags[tag_col] = arm_selector(typ)
-        return tags
+        return {
+            tcol: tag
+            for _, tcol, tag in self.input_schema.graph.promoted_model_tags(
+                self.udf.inner.output.graph.roots
+            )
+            if tcol in signal_name_cols and tcol not in original_names
+        }
 
     @staticmethod
     def _normalize_masked_collection(col: Any, default_expr: Any) -> Any:
@@ -2057,13 +2032,11 @@ class UDFSignal(UDFStep):
         result_cols: list[Any] = []
 
         output = self.udf.inner.output
-        leaf_types = {
-            DEFAULT_DELIMITER.join(path): typ
-            for path, typ, has_subtree, _ in (
-                output.get_flat_tree() if output is not None else ()
-            )
-            if not has_subtree
-        }
+        leaf_types = (
+            {n.db_name: n.typ for n in output.graph.all_leaves}
+            if output is not None
+            else {}
+        )
 
         for c in original_cols:
             if c.name == self.mask_col:
@@ -2190,6 +2163,9 @@ class RowGenerator(UDFStep):
             sys_observable=sys_observable,
         )
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        return self._infer_udf_sql_types(cols, reset=True)
+
     def create_output_table(self, name: str) -> "Table":
         columns: list[Column] = [
             Column(name, typ) for name, typ in self.udf.output.items()
@@ -2313,10 +2289,17 @@ class SQLSelect(SQLClause):
         cols = _expr_columns(self.args)
         return cols - _SYS if cols is not None and self.implicit_sys else cols
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        return (
+            _project_sql_cols(self.parse_cols(self.args), cols) if self.args else cols
+        )
+
     def apply_sql_clause(self, query) -> Select:
         subquery = query.subquery()
         args = [
-            subquery.c[str(c)] if isinstance(c, (str, C)) else c
+            subquery.c[str(c)]
+            if isinstance(c, (str, C))
+            else bind_to_subquery(c, subquery, preserve_type=True)
             for c in self.parse_cols(self.args)
         ]
         if not args:
@@ -2338,6 +2321,14 @@ class SQLSelectExcept(SQLClause):
             return None
         return set()
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        excluded = {
+            col.name if isinstance(col, C) else col
+            for col in self.parse_cols(self.args)
+            if isinstance(col, (str, C))
+        }
+        return {k: v for k, v in cols.items() if k not in excluded}
+
     def apply_sql_clause(self, query: Select) -> Select:
         subquery = query.subquery()
         args = [c for c in subquery.c if c.name not in set(self.parse_cols(self.args))]
@@ -2355,37 +2346,37 @@ class SQLMutate(SQLClause):
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        schema_cols = set(self.new_schema.db_signals())
+        out = {k: v for k, v in cols.items() if k in schema_cols}
+        for arg in self.args:
+            if (st := _step_label_sql_type(arg, cols)) is not None:
+                out[arg.name] = st
+            else:
+                out.pop(arg.name, None)
+        return out
+
     def apply_sql_clause(self, query: Select) -> Select:
         original_subquery = query.subquery()
         to_mutate = {c.name for c in self.args}
 
         # Drop the original versions to avoid name collisions, exclude renamed
         # columns. Always keep system columns (sys__*) if they exist in original query
-        new_schema_columns = set(self.new_schema.db_signals())
+        by_db = self.new_schema.graph.by_db
         base_cols = [
             c
             for c in original_subquery.c
             if c.name not in to_mutate
-            and (c.name in new_schema_columns or c.name.startswith("sys__"))
+            and (
+                ((n := by_db.get(c.name)) is not None and n.is_leaf)
+                or c.name.startswith("sys__")
+            )
         ]
 
-        def bind(element, **_kwargs):
-            if isinstance(element, SelectBase):
-                return element
-            if (
-                isinstance(element, C)
-                and element.table is None
-                and (col := original_subquery.c.get(element.name)) is not None
-            ):
-                return (
-                    sqlalchemy.type_coerce(col, element.type)
-                    if not isinstance(element.type, sa.types.NullType)
-                    and element.type is not col.type
-                    else col
-                )
-            return None
-
-        mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
+        mutated_cols = [
+            bind_to_subquery(arg, original_subquery, preserve_type=True)
+            for arg in self.args
+        ]
 
         # Create intermediate subquery to properly handle window functions
         intermediate_query = sqlalchemy.select(*base_cols, *mutated_cols).select_from(
@@ -2572,6 +2563,9 @@ class SQLUnion(Step):
             b"".join(bytes.fromhex(q.hash()) for q in self.queries)
         ).hexdigest()
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        return self.query1.infer_sql_types()
+
     def collect_delta_sources(
         self,
     ) -> list["DatasetQuery"]:
@@ -2748,6 +2742,19 @@ class SQLJoin(Step):
         predicates = ensure_sequence(self.predicates)
         on = [p for p in predicates if isinstance(p, (str, ColumnElement))]
         return _names_sys(_expr_columns(on))
+
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        if self.right_renames is None:
+            return {}
+        joined = self.query1.infer_sql_types()
+        right_cols = self.query2.infer_sql_types()
+        renames = dict(self.right_renames)
+        for k, v in right_cols.items():
+            if (target := renames.get(k)) is not None:
+                joined[target] = v
+        for tc, _ in (*self.left_tags, *self.right_tags):
+            joined[tc] = SQLType.as_nullable(String())
+        return joined
 
     def get_query(
         self,
@@ -2979,6 +2986,9 @@ class SQLGroupBy(SQLClause):
     def used_columns(self) -> set[str] | None:
         return _expr_columns((*self.cols, *self.group_by))
 
+    def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+        return _project_sql_cols((*self.group_by, *self.cols), cols)
+
     def apply_sql_clause(self, query) -> Select:
         if not self.cols:
             raise ValueError("No columns to select")
@@ -2986,11 +2996,17 @@ class SQLGroupBy(SQLClause):
         subquery = query.subquery()
 
         group_by = [
-            c.get_column() if isinstance(c, Function) else c for c in self.group_by
+            subquery.c[c]
+            if isinstance(c, str)
+            else bind_to_subquery(
+                c.get_column() if isinstance(c, Function) else c, subquery
+            )
+            for c in self.group_by
         ]
 
-        cols_dict: dict[str, Any] = {}
-        for c in (*group_by, *self.cols):
+        # DuckDB needs a key to be the same object in SELECT and GROUP BY.
+        cols_dict: dict[str, Any] = {c.name: c for c in group_by}
+        for c in self.cols:
             if isinstance(c, Function):
                 key = c.name
                 value = c.get_column()
@@ -2999,8 +3015,8 @@ class SQLGroupBy(SQLClause):
                 value = subquery.c[key]
             else:
                 key = c.name
-                value = c  # type: ignore[assignment]
-            cols_dict[key] = value
+                value = bind_to_subquery(c, subquery)
+            cols_dict.setdefault(key, value)
 
         unique_cols = cols_dict.values()
 
@@ -3011,27 +3027,6 @@ class SQLGroupBy(SQLClause):
         # prior finalized output is already folded into that inner selectable.
         state.reset()
         state.grouped = True
-
-
-class UnionSchemaMismatchError(DataChainParamsError, ValueError):
-    """Union input columns mismatch."""
-
-    @classmethod
-    def from_column_sets(
-        cls,
-        missing_left: set[str],
-        missing_right: set[str],
-    ) -> "UnionSchemaMismatchError":
-        def _describe(cols: set[str], side: str) -> str:
-            return f"{', '.join(sorted(cols))} only present in {side}"
-
-        parts = []
-        if missing_left:
-            parts.append(_describe(missing_left, "left"))
-        if missing_right:
-            parts.append(_describe(missing_right, "right"))
-
-        return cls(f"Cannot perform union. {'. '.join(parts)}")
 
 
 def _order_columns(
@@ -3104,6 +3099,28 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
                 # Window partition_by / order_by specs wrap the column name in .element.
                 names.add(name)
     return names
+
+
+def _step_label_sql_type(expr: Any, cols: Mapping[str, SQLType]) -> SQLType | None:
+    if (st := Step._to_sql_type(getattr(expr, "type", None))) is not None:
+        return st
+    if isinstance(elem := getattr(expr, "element", None), C) and elem.name in cols:
+        return cols[elem.name]
+    return None
+
+
+def _project_sql_cols(exprs: Any, cols: Mapping[str, SQLType]) -> dict[str, SQLType]:
+    out: dict[str, SQLType] = {}
+    for col in exprs:
+        if isinstance(col, (str, C)):
+            name = col.name if isinstance(col, C) else col
+            if name in cols:
+                out[name] = cols[name]
+        elif isinstance(col_name := getattr(col, "name", None), str):
+            inner = col.get_column() if hasattr(col, "get_column") else col
+            if (st := _step_label_sql_type(inner, cols)) is not None:
+                out[col_name] = st
+    return out
 
 
 class DatasetQuery:
@@ -3686,6 +3703,22 @@ class DatasetQuery:
         rewritten.steps = steps
         return cast("Self", rewritten)
 
+    def infer_sql_types(
+        self, allowed_cols: AbstractSet[str] | None = None
+    ) -> dict[str, SQLType]:
+        """Collect known physical ``SQLType``s produced without executing."""
+        cols: dict[str, SQLType] = {}
+        if (start := self.starting_step) is not None:
+            version = start.dataset.get_version(start.dataset_version)
+            for k, v in (version.schema or {}).items():
+                if (st := Step._to_sql_type(v)) is not None:
+                    cols[k] = st
+        for step in self.steps:
+            cols = step._infer_sql_types(cols)
+        if allowed_cols is not None:
+            return {k: v for k, v in cols.items() if k in allowed_cols}
+        return cols
+
     @detach
     def select(self, *args, implicit_sys: bool = False, **kwargs) -> "Self":
         """
@@ -3932,29 +3965,19 @@ class DatasetQuery:
         return query
 
     def _synthesized_added_file_columns(self) -> set[str]:
-        """DB column names synthesized from ``File._ADDED_COLUMNS`` for a legacy
+        """DB column names synthesized from ``DataModel._ADDED_COLUMNS`` for a legacy
         stored table that physically lacked them."""
         cols: set[str] = set()
         if (step := self.starting_step) is not None and not step.is_external:
-            version = step.dataset.get_version(step.dataset_version)
-            schema_dict = version.feature_schema
-            if not schema_dict and is_listing_dataset(step.dataset.name):
-                schema_dict = SignalSchema({"file": File}).serialize()
-            if schema_dict:
-                signals = SignalSchema.deserialize(schema_dict)
-                if added := signals.added_file_columns():
-                    dr = step.catalog.warehouse.dataset_rows(
-                        step.dataset, step.dataset_version
-                    )
-                    for info in added:
-                        name = DEFAULT_DELIMITER.join(info.path)
-                        parent = (
-                            DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
-                        )
-                        if name not in dr.table.c and any(
-                            c.name.startswith(parent) for c in dr.table.c
-                        ):
-                            cols.add(name)
+            signals = step.signal_schema()
+            if signals.graph.added_file_nodes:
+                dr = step.catalog.warehouse.dataset_rows(
+                    step.dataset, step.dataset_version
+                )
+                cols.update(
+                    node.db_name
+                    for node in signals.graph.missing_file_fields(dr.table.c.keys())
+                )
         for s in self.steps:
             for sub in s.sub_queries:
                 cols |= sub._synthesized_added_file_columns()
@@ -4134,7 +4157,7 @@ class DatasetQuery:
         self,
         dq: "DatasetQuery",
         on: Sequence[tuple[str, str]],
-        presence: Sequence[tuple[KeyPresence, KeyPresence]] = (),
+        presence: Sequence[tuple[Presence, Presence]] = (),
     ) -> "Self":
         self._check_same_database(dq)
         query = self.clone()

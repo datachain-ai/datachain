@@ -6,12 +6,13 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 from attrs import evolve, field, frozen
+from pydantic import BaseModel
 
 from datachain.data_storage.codec import (
     encode_scalar_arrow_column,
     encode_utc_timestamp_column,
 )
-from datachain.error import RowEncodeError
+from datachain.error import RowEncodeError, UdfError
 from datachain.lib.convert.flatten import classify_field, flatten_value, union_layout
 from datachain.lib.convert.values_to_tuples import (
     infer_and_validate_values,
@@ -20,13 +21,16 @@ from datachain.lib.convert.values_to_tuples import (
 from datachain.lib.data_model import dict_to_data_model, unwrap_optional
 from datachain.lib.dc.records import _validate_schema, maybe_create_arrow_dataset
 from datachain.lib.dc.utils import OutputType, Sys
+from datachain.lib.model_store import ModelStore
+from datachain.lib.schema.codec import resolve_compat_annotation
+from datachain.lib.schema.graph import validate_signal_names
 from datachain.lib.settings import Settings
-from datachain.lib.signal_schema import SignalSchema, _resolve_compat_annotation
-from datachain.lib.udf import UdfError, output_value_error
-from datachain.lib.utils import assert_unique_export_columns
+from datachain.lib.signal_schema import SignalSchema
+from datachain.lib.udf import output_value_error
+from datachain.lib.utils import DataChainParamsError
 from datachain.query import Session
 from datachain.query.dataset import DatasetQuery, Step, step_result
-from datachain.query.schema import DEFAULT_DELIMITER
+from datachain.query.schema_sql import schema_columns
 from datachain.telemetry import telemetry
 
 if TYPE_CHECKING:
@@ -50,6 +54,13 @@ class _ValuesStep(Step):
 
     def with_chunk(self, index: int, total: int) -> "_ValuesStep":
         return evolve(self, chunk=(index, total))
+
+    def _infer_sql_types(self, cols: dict[str, Any]) -> dict[str, Any]:
+        return {
+            c.name: st
+            for c in self.columns
+            if (st := self._to_sql_type(c.type)) is not None
+        }
 
     def apply(
         self,
@@ -279,6 +290,10 @@ def read_values(
     """
     from .datachain import DataChain
 
+    validate_signal_names([column] if column else fr_map, allow_sys=False)
+    if isinstance(output, dict) and not column:
+        validate_signal_names(output, allow_sys=False)
+
     resolved_output, length = infer_and_validate_values(output, **fr_map)
     fr_map = {
         k: v if isinstance(v, (tuple, range)) else list(v) for k, v in fr_map.items()
@@ -308,7 +323,7 @@ def read_values(
         return chain
 
     _, flat_schema, tuples = values_to_tuples(resolved_output, **fr_map)
-    flat_schema = {k: _resolve_compat_annotation(v) for k, v in flat_schema.items()}
+    flat_schema = {k: resolve_compat_annotation(v) for k, v in flat_schema.items()}
     needs_flatten = bool(column) or any(
         union_layout(t) is not None or classify_field(t).is_model
         for t in flat_schema.values()
@@ -318,7 +333,7 @@ def read_values(
     def _iter_rows() -> Iterable[tuple]:
         raw = tuples if multi else ((v,) for v in tuples)
         if needs_flatten:
-            return (_flat_row(r, flat_schema) for r in raw)
+            return (_flat_row(r, flat_schema, declared=bool(output)) for r in raw)
         return raw
 
     _validate_schema(flat_schema)
@@ -328,13 +343,10 @@ def read_values(
 
     session = Session.get(session, in_memory=in_memory)
     signal_schema = SignalSchema(schema)
-    assert_unique_export_columns(
-        [c.split(DEFAULT_DELIMITER) for c in signal_schema.db_signals()],
-        DEFAULT_DELIMITER,
-    )
+    signal_schema.validate(allow_sys=False, with_sys=True)
     columns = tuple(
         sa.Column(c.name, c.type)  # type: ignore[union-attr]
-        for c in signal_schema.db_signals(as_columns=True)
+        for c in schema_columns(signal_schema)
     )
     step = _ValuesStep(session.catalog, _iter_rows, signal_schema, columns)
     query = DatasetQuery(steps=[step], session=session, in_memory=in_memory)
@@ -343,9 +355,23 @@ def read_values(
     return DataChain(query, _settings, SignalSchema({"sys": Sys}) | signal_schema)
 
 
-def _flat_row(values: tuple, output: dict[str, "DataType"]) -> tuple:
-    return tuple(
-        v
-        for value, typ in zip(values, output.values(), strict=True)
-        for v in flatten_value(value, typ)
-    )
+def _flat_row(values: tuple, output: dict[str, "DataType"], *, declared: bool) -> tuple:
+    row: list = []
+    for value, (name, typ) in zip(values, output.items(), strict=True):
+        model = classify_field(typ).inner
+        if (
+            type(value) is not model
+            and isinstance(value, BaseModel)
+            and ModelStore.is_pydantic(model)
+        ):
+            cls = resolve_compat_annotation(type(value))
+            # A subclass is cut to a declared type, not to one inferred from a value.
+            if cls.model_fields.keys() != model.model_fields.keys() and not (
+                declared and isinstance(value, model)
+            ):
+                raise DataChainParamsError(
+                    f"Expected model value of type {model.__name__} for signal "
+                    f"{name!r}, got {type(value).__name__}"
+                )
+        row.extend(flatten_value(value, typ))
+    return tuple(row)

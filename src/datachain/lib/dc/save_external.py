@@ -12,11 +12,13 @@ from datachain import json
 from datachain.dataset import DATASET_PREVIEW_ROWS, DatasetDependency
 from datachain.error import DatasetNotFoundError
 from datachain.lib.file import File
+from datachain.lib.schema.graph import resolve_node
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainParamsError
 from datachain.project import Project
 from datachain.query import Session
 from datachain.query.dataset import DatasetQuery, ResultIter
+from datachain.query.schema_sql import schema_columns
 from datachain.sql.types import SQLType
 from datachain.utils import _validate_positive_int, batched, safe_closing
 
@@ -51,7 +53,7 @@ class _SaveRows:
         rand_col = pos.get("sys__rand")
         arrow_schema = parquet_schema(schema)
         size_cols = [
-            pos[schema.to_db_col(col)]
+            pos[resolve_node(schema.graph, col).db_name]
             for col in file_size_columns(schema, arrow_schema)
         ]
         for batch in _column_chunks(iter(rows), chunk_size):
@@ -182,10 +184,14 @@ def _parse_parquet_layout_options(
 
         from datachain.lib.arrow import _is_hive_scalar_type
         from datachain.lib.arrow_format import parquet_schema
-        from datachain.lib.data_model import TYPE_TAG_FIELD
 
         pq_schema = parquet_schema(user_schema)
-        names = {n for n in pq_schema.names if n.rsplit(".", 1)[-1] != TYPE_TAG_FIELD}
+        user_names = set(
+            user_schema.user_signals(
+                include_hidden=True, include_sys=True, include_sentinels=False
+            )
+        )
+        names = set(pq_schema.names) & user_names
         for col in part_cols:
             if col not in names:
                 raise DataChainParamsError(
@@ -713,7 +719,7 @@ def _save_to_file(
     if version is not None:
         chain._query._check_explicit_version(name, version, project)
 
-    all_cols: list[Any] = chain.signals_schema.db_signals(as_columns=True)
+    all_cols: list[Any] = schema_columns(chain.signals_schema)
     if all(c.name == "sys__id" for c in all_cols):
         raise RuntimeError("No columns to save in the query.")
     user_schema = chain.signals_schema.clone_without_sys_signals()
@@ -814,7 +820,7 @@ def _save_to_file(
                 files,
                 stats.count,
             )
-            final_cols: list[Any] = final_u.db_signals(as_columns=True)
+            final_cols: list[Any] = schema_columns(final_u)
             schema = {
                 c.name: c.type.to_dict()
                 for c in final_cols
