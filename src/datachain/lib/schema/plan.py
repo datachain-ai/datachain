@@ -1,7 +1,6 @@
 """Operation-specific schema planners (`group_by`, `merge`)."""
 
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
 from sqlalchemy import func as sa_func
@@ -14,11 +13,36 @@ from datachain.lib.utils import DataChainColumnError
 from datachain.query.schema import Column, ColumnExpr
 
 from .expr import bind_expr
-from .graph import merge_root_mapping, tag_col
+from .graph import (
+    ascii_lower,
+    merge_root_mapping,
+    tag_col,
+    validate_signal_names,
+)
 from .resolver import resolve_node
 
 if TYPE_CHECKING:
     from datachain.lib.signal_schema import SignalSchema
+
+
+def _next_group_label(
+    label: str | None,
+    used_ci: set[str],
+    seen_expr_labels: set[str],
+    counter: list[int],
+) -> str:
+    if not label:
+        while (cand := f"gr_{counter[0]}") in used_ci:
+            counter[0] += 1
+        label = cand
+        counter[0] += 1
+    if label in seen_expr_labels:
+        raise DataChainColumnError(
+            label, f"duplicate partition_by column name '{label}'"
+        )
+    seen_expr_labels.add(label)
+    used_ci.add(ascii_lower(label))
+    return label
 
 
 def plan_group_by(
@@ -38,11 +62,21 @@ def plan_group_by(
             seen_partition.add(column.name)
             partition_cols.append(column)
 
-    partition_counter = 0
-    for name in (*schema.values, *aggs):
-        if name.startswith("gr_"):
-            with suppress(ValueError):
-                partition_counter = max(partition_counter, int(name[3:]) + 1)
+    used_ci: set[str] = {
+        ascii_lower(name)
+        for name in (
+            *schema.values,
+            *(n.db_name for n in graph.all_leaves),
+            *aggs,
+            *(
+                col.col_label
+                for col in partition_by
+                if isinstance(col, Function) and col.col_label
+            ),
+        )
+    }
+    partition_counter = [0]
+    seen_expr_labels: set[str] = set()
 
     for col in partition_by:
         if isinstance(col, (str, Column)):
@@ -52,16 +86,16 @@ def plan_group_by(
                 _add_partition(leaf.column())
             schema_partition_by.append(node.dotted)
         elif isinstance(col, Function):
-            label = col.col_label
-            if not label:
-                label = f"gr_{partition_counter}"
-                partition_counter += 1
+            label = _next_group_label(
+                col.col_label, used_ci, seen_expr_labels, partition_counter
+            )
             column = col.get_column(schema, label=label)
             _add_partition(column)
             signal_cols.append(column)
         elif isinstance(col, ColumnExpr):
-            col_label = f"gr_{partition_counter}"
-            partition_counter += 1
+            col_label = _next_group_label(
+                None, used_ci, seen_expr_labels, partition_counter
+            )
             enriched = bind_expr(col, graph).sa_expr
             labeled = cast("Column", enriched.label(col_label))
             _add_partition(labeled)
@@ -78,7 +112,11 @@ def plan_group_by(
     if not aggs:
         raise ValueError("At least one column should be provided for group_by")
 
-    if overlap := {c.name for c in signal_cols} & set(aggs):
+    partial = schema.to_partial(*schema_partition_by)
+    if dup := seen_expr_labels & set(partial.values):
+        name = next(iter(dup))
+        raise DataChainColumnError(name, f"duplicate partition_by column name '{name}'")
+    if overlap := (seen_expr_labels | set(partial.values)) & set(aggs):
         name = next(iter(overlap))
         raise DataChainColumnError(
             name,
@@ -93,12 +131,13 @@ def plan_group_by(
             )
         signal_cols.append(fn.get_column(schema, label=col_name))
 
-    partial = schema.to_partial(*schema_partition_by)
+    validate_signal_names([c.name for c in signal_cols], allow_sys=False)
     vals = {
         c.name: as_optional(sql_to_python(c), getattr(c.type, "dc_nullable", False))
         for c in signal_cols
     }
     result = type(schema)(partial.values | vals)
+    result.graph.validate_collisions(with_sys=True)
 
     # Carry outer Optional[Model] tags not in GROUP BY via MAX(...) so partial
     # parent models remain readable and savable without splitting NULL groups.
@@ -128,18 +167,35 @@ def plan_merge(
     left_tags = tuple((tc, sel) for _, tc, sel in left_entries)
     right_tags = tuple((tc, sel) for _, tc, sel in right_entries)
 
+    left_ci = {
+        ascii_lower(col)
+        for col in (
+            *(n.db_name for n in left.graph.all_leaves),
+            *(tc for _, tc, _ in left_entries),
+        )
+    }
+    right_tails: dict[str, list[str]] = {}
+    for node in right.graph.all_leaves:
+        right_tails.setdefault(node.path[0], []).append(
+            node.db_name.removeprefix(node.path[0])
+        )
+    for root, _, _ in right_entries:
+        right_tails.setdefault(root, []).append(tag_col(""))
     roots = merge_root_mapping(
         (k.partition(".")[0] for k in left.values),
         (k.partition(".")[0] for k in right.values),
         rname,
+        left_cols_ci=left_ci,
+        right_tails=right_tails,
     )
+    validate_signal_names(roots.values(), allow_sys=False)
 
     def merged_name(name: str) -> str:
         root, sep, tail = name.partition(".")
         return roots[root] + sep + tail
 
     merged = {
-        k: widen_nullable(t) if left_nullable else t for k, t in left.values.items()
+        k: (widen_nullable(t) if left_nullable else t) for k, t in left.values.items()
     }
     merged.update(
         (merged_name(k), widen_nullable(t) if right_nullable else t)
@@ -152,4 +208,6 @@ def plan_merge(
     }
     for root, tc, _ in right_entries:
         renames[tc] = tag_col(roots[root])
-    return type(left)(merged), renames, left_tags, right_tags
+    result = type(left)(merged)
+    result.graph.validate_collisions(with_sys=True)
+    return result, renames, left_tags, right_tags

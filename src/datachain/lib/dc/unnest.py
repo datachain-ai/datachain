@@ -9,7 +9,7 @@ from datachain.lib.data_model import (
     is_sequence_annotation,
     unwrap_optional,
 )
-from datachain.lib.schema.graph import SchemaNode
+from datachain.lib.schema.graph import SchemaNode, validate_signal_names
 from datachain.lib.schema.resolver import resolve_node
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
@@ -109,6 +109,7 @@ def _validate_unnest_target_name(name: str, kind: str) -> None:
         or DEFAULT_DELIMITER in name
     ):
         raise DataChainParamsError(f"Invalid {kind} column name for unnest(): {name!r}")
+    validate_signal_names((name,), allow_sys=False)
 
 
 def _extract_unnest_element_type(col: str, col_type: "DataType") -> Any:
@@ -159,36 +160,6 @@ def _validate_unnest_name_conflicts(
             raise DataChainColumnError(index, f"Index column '{index}' already exists")
 
 
-def _validate_unnest_physical_conflicts(
-    signals_schema: SignalSchema,
-    db_col: str,
-    output_name: str,
-    index: str | None,
-    drop_source: bool,
-    output_specs: list[UnnestColumnSpec],
-) -> None:
-    """Reject physical DB column collisions for unnest output and index columns."""
-    dropped_phys = {db_col.casefold()} if drop_source else set()
-    existing_phys = {
-        c.casefold(): c
-        for c in signals_schema.db_signals()
-        if c.casefold() not in dropped_phys
-    }
-    for spec in output_specs:
-        if spec.name.casefold() in existing_phys:
-            raise DataChainColumnError(
-                output_name,
-                f"Output column '{spec.name}' conflicts with existing column "
-                f"'{existing_phys[spec.name.casefold()]}'",
-            )
-    if index is not None and index.casefold() in existing_phys:
-        raise DataChainColumnError(
-            index,
-            f"Index column '{index}' conflicts with existing column "
-            f"'{existing_phys[index.casefold()]}'",
-        )
-
-
 def unnest_chain(
     chain: "_ChainT",
     col: str,
@@ -230,14 +201,6 @@ def unnest_chain(
     _validate_unnest_name_conflicts(col, output_name, index, base_values, drop_source)
 
     output_specs = _build_unnest_output_specs(output_name, elem_schema)
-    _validate_unnest_physical_conflicts(
-        chain.signals_schema,
-        db_col,
-        output_name,
-        index,
-        drop_source,
-        output_specs,
-    )
 
     if drop_source:
         new_values: dict[str, DataType] = {
@@ -259,6 +222,8 @@ def unnest_chain(
         index_col_spec = (index, index_sql_type)
         new_values[index] = index_py_type
 
+    out_schema = SignalSchema(new_values)
+    out_schema.graph.validate_collisions(with_sys=True)
     return chain._evolve(
         query=chain._query.unnest(
             source_col=db_col,
@@ -267,6 +232,6 @@ def unnest_chain(
             index_col=index_col_spec,
             keep_empty=keep_empty,
         ),
-        signal_schema=SignalSchema(new_values),
+        signal_schema=out_schema,
         _sys=False,
     )
