@@ -773,7 +773,7 @@ class DataChain:
         ) = None,
         max_gap: float | timedelta | None = None,
         index: str | None = None,
-        **aggregates: Func,
+        **aggregates: Func | ColumnExpr,
     ) -> "Self":
         """Collapse contiguous matching rows into one summary row per run.
 
@@ -815,7 +815,11 @@ class DataChain:
                 default.
             **aggregates: Named aggregate ``Func`` expressions (such as
                 ``func.max("speed")`` or ``func.avg("score")``) evaluated on
-                the matching rows in each run.
+                the matching rows in each run, or post-aggregate derived
+                expressions referencing ``partition_by`` keys, built-in run
+                columns (``start``, ``end``, ``duration``, ``count``, or
+                ``index``), and sibling output columns defined in the same
+                ``group_runs()`` call.
 
         Returns:
             DataChain: A new DataChain with columns
@@ -2153,18 +2157,25 @@ class DataChain:
         )
 
     @delta_disabled  # type: ignore[arg-type]
-    def group_by(  # noqa: C901, PLR0912, PLR0915
+    def group_by(  # noqa: C901, PLR0912
         self,
         *args: Any,
         partition_by: (
             str | Func | ColumnExpr | Sequence[str | Func | ColumnExpr] | None
         ) = None,
-        **kwargs: Func,
+        having: ColumnExpr | Func | Sequence[ColumnExpr | Func] | None = None,
+        **kwargs: Func | ColumnExpr,
     ) -> "Self":
         """Group rows by specified set of signals and return new signals
         with aggregated values.
 
-        The supported functions:
+        Keyword arguments may be aggregate expressions or post-aggregate
+        derived expressions referencing `partition_by` keys and sibling output
+        columns defined in the same `group_by()` call. Optional `having=`
+        filters the grouped rows after aggregation and derived columns are
+        computed.
+
+        The supported aggregate functions:
            count(), count_distinct(), sum(), avg(), min(), max(),
            arg_max(), arg_min(), stddev(), any_value(), collect(), concat(),
            xor_agg()
@@ -2174,6 +2185,18 @@ class DataChain:
             chain = chain.group_by(
                 cnt=func.count(),
                 partition_by=("file_source", "file_ext"),
+            )
+            ```
+
+            Derived columns referencing sibling aggregates and `having=`:
+            ```py
+            chain = chain.group_by(
+                n=func.count(),
+                low=func.min("score"),
+                high=func.max("score"),
+                spread=C("high") - C("low"),
+                partition_by="task",
+                having=(C("n") >= 5) & (C("spread") > 0.1),
             )
             ```
 
@@ -2202,7 +2225,12 @@ class DataChain:
         else:
             partition_by = list(partition_by)
 
-        validate_window_placement("group_by", *partition_by, *kwargs.values())
+        from .group_by import execute_group_by, normalize_having
+
+        having_preds = normalize_having(having)
+        validate_window_placement(
+            "group_by", *partition_by, *having_preds, *kwargs.values()
+        )
 
         partition_by_columns: list[Column] = []
         seen_partition_cols: set[str] = set()
@@ -2214,9 +2242,6 @@ class DataChain:
                 partition_by_columns.append(column)
 
         signal_columns: list[Column] = []
-        schema_fields: dict[str, DataType] = {}
-        keep_columns: list[str] = []
-        partial_fields: list[str] = []  # Track specific fields for partial creation
         schema_partition_by: list[str] = []
         # Start counter past any existing gr_N columns and kwargs to avoid collisions
         partition_counter = 0
@@ -2251,45 +2276,7 @@ class DataChain:
                     sentinel = self.signals_schema.enclosing_type_tag(leaf.name)
                     if sentinel:
                         add_partition_col(Column(sentinel))
-
-                # For nested field references (e.g., "nested.level1.name"),
-                # we need to distinguish between:
-                # 1. References to fields within a complex signal (create partials)
-                # 2. Deep nested references that should be flattened
-                if "." in col:
-                    # Split the column reference to analyze it
-                    parts = col.split(".")
-                    parent_signal = parts[0]
-                    parent_type = self.signals_schema.values.get(parent_signal)
-
-                    if ModelStore.is_partial(parent_type):
-                        if parent_signal not in keep_columns:
-                            keep_columns.append(parent_signal)
-                        partial_fields.append(col)
-                        schema_partition_by.append(col)
-                    else:
-                        # BaseModel or other - add flattened columns directly
-                        for column in cast("list[Column]", columns):
-                            col_type = self.signals_schema.get_column_type(column.name)
-                            schema_fields[column.name] = col_type
-                        schema_partition_by.append(col)
-                else:
-                    # simple signal - but we need to check if it's a complex signal
-                    # complex signal - only include the columns used for partitioning
-                    col_type = self.signals_schema.get_column_type(
-                        col, with_subtree=True
-                    )
-                    if isinstance(col_type, type) and issubclass(col_type, BaseModel):
-                        # Complex signal - add only the partitioning columns
-                        for column in cast("list[Column]", columns):
-                            col_type = self.signals_schema.get_column_type(column.name)
-                            schema_fields[column.name] = col_type
-                        schema_partition_by.append(col)
-                    # Simple signal - keep the entire signal
-                    else:
-                        if col not in keep_columns:
-                            keep_columns.append(col)
-                        schema_partition_by.append(col)
+                schema_partition_by.append(col)
             elif isinstance(col, Function):
                 label = col.col_label
                 if not label:
@@ -2298,16 +2285,13 @@ class DataChain:
                 column = col.get_column(self.signals_schema, label=label)
                 add_partition_col(column)
                 signal_columns.append(column)
-                schema_fields[column.name] = column.type.python_type
             elif isinstance(col, ColumnExpr):
                 col_label = f"gr_{partition_counter}"
                 partition_counter += 1
                 enriched = self.signals_schema.enrich_expr_types(col)
                 labeled = cast("Column", enriched.label(col_label))
-                inferred = sql_to_python(enriched)
                 add_partition_col(labeled)
                 signal_columns.append(labeled)
-                schema_fields[col_label] = inferred
             else:
                 raise DataChainColumnError(
                     col,
@@ -2320,32 +2304,13 @@ class DataChain:
         if not kwargs:
             raise ValueError("At least one column should be provided for group_by")
 
-        partition_output_names = {c.name for c in signal_columns}
-        overlap = partition_output_names & set(kwargs.keys())
-        if overlap:
-            name = next(iter(overlap))
-            raise DataChainColumnError(
-                name,
-                f"partition_by name '{name}' conflicts with aggregation column name",
-            )
-
-        for col_name, func in kwargs.items():
-            if not isinstance(func, Func):
-                raise DataChainColumnError(
-                    col_name,
-                    f"Column {col_name} has type {type(func)} but expected Func object",
-                )
-            column = func.get_column(self.signals_schema, label=col_name)
-            signal_columns.append(column)
-            schema_fields[col_name] = func.get_result_type(self.signals_schema)
-
-        signal_schema = self.signals_schema.group_by(
-            schema_partition_by, signal_columns
-        )
-
-        return self._evolve(
-            query=self._query.group_by(signal_columns, partition_by_columns),
-            signal_schema=signal_schema,
+        return execute_group_by(
+            self,
+            partition_by_columns=partition_by_columns,
+            partition_signal_columns=signal_columns,
+            schema_partition_by=schema_partition_by,
+            kwargs=kwargs,
+            having_preds=having_preds,
         )
 
     def mutate(self, *args, **kwargs) -> "Self":

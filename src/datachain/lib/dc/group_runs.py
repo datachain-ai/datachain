@@ -1,7 +1,7 @@
 import copy
 import inspect
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -12,21 +12,26 @@ from sqlalchemy.sql.elements import (
     BindParameter,
     ColumnClause,
     ColumnElement,
-    FunctionFilter,
     Label,
-    Over,
     UnaryExpression,
-    WithinGroup,
 )
-from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.sqltypes import NullType
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
+from sqlalchemy.sql.visitors import iterate
 
+from datachain.func.aggregate import _is_sql_aggregate
 from datachain.func.base import Function
-from datachain.func.func import Func
+from datachain.func.func import Func, expand_func_binds
+from datachain.func.window import _is_sql_window, contains_window
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import unwrap_optional
+from datachain.lib.dc.group_by import (
+    _check_agg_refs,
+    _inspect_expr,
+    apply_derived_layers,
+    build_derived_deps,
+    topo_layers,
+)
 from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.utils import DataChainColumnError, DataChainParamsError
@@ -41,31 +46,6 @@ if TYPE_CHECKING:
     _ChainT = TypeVar("_ChainT", bound=DataChain)
 
 
-_GROUP_RUNS_AGG_NAMES = frozenset(
-    {
-        "count",
-        "sum",
-        "avg",
-        "min",
-        "max",
-        "any_value",
-        "collect",
-        "concat",
-        "xor_agg",
-        "group_concat",
-        "aggregate_strings",
-        "json_group_array",
-        "count_distinct",
-        "stddev",
-        "stddev_samp",
-        "stddev_pop",
-        "arg_max",
-        "arg_min",
-    }
-)
-_GROUP_RUNS_WINDOW_NAMES = frozenset(
-    {"row_number", "rank", "dense_rank", "first", "lag", "lead"}
-)
 _GROUP_RUNS_ORDER_MODS = (
     sa_ops.asc_op,
     sa_ops.desc_op,
@@ -116,16 +96,11 @@ def _validate_scalar_column_element(node: ColumnElement, param_name: str) -> Non
             raise DataChainParamsError(
                 "group_runs() 'conditions' cannot contain ORDER BY expressions"
             )
-        fn = (
-            (getattr(el, "name", None) or "").lower()
-            if isinstance(el, FunctionElement)
-            else ""
-        )
-        if isinstance(el, Over) or fn in _GROUP_RUNS_WINDOW_NAMES:
+        if _is_sql_window(el):
             raise DataChainParamsError(
                 f"group_runs() '{param_name}' cannot contain window functions"
             )
-        if isinstance(el, (WithinGroup, FunctionFilter)) or fn in _GROUP_RUNS_AGG_NAMES:
+        if _is_sql_aggregate(el):
             raise DataChainParamsError(
                 f"group_runs() '{param_name}' cannot contain aggregate functions"
             )
@@ -134,11 +109,11 @@ def _validate_scalar_column_element(node: ColumnElement, param_name: str) -> Non
 def _validate_scalar_node(node: Any, param_name: str) -> None:
     """Reject window and aggregate expressions inside scalar group_runs() inputs."""
     if isinstance(node, Func):
-        if node.is_window or node.window is not None:
+        if node.is_window or node.window is not None or node.has_window():
             raise DataChainParamsError(
                 f"group_runs() '{param_name}' cannot contain window functions"
             )
-        if node.name == "concat" or node.name.lower() in _GROUP_RUNS_AGG_NAMES:
+        if node.is_agg:
             raise DataChainParamsError(
                 f"group_runs() '{param_name}' cannot contain aggregate functions"
             )
@@ -161,16 +136,11 @@ def _validate_aggregate_column_element(
                 _validate_aggregate_node(el.value, agg_name, in_agg=in_agg) or has_agg
             )
             continue
-        fn = (
-            (getattr(el, "name", None) or "").lower()
-            if isinstance(el, FunctionElement)
-            else ""
-        )
-        if isinstance(el, Over) or fn in _GROUP_RUNS_WINDOW_NAMES:
+        if _is_sql_window(el):
             raise DataChainParamsError(
                 f"group_runs() aggregate '{agg_name}' cannot contain window functions"
             )
-        if isinstance(el, (WithinGroup, FunctionFilter)) or fn in _GROUP_RUNS_AGG_NAMES:
+        if _is_sql_aggregate(el):
             if in_agg:
                 raise DataChainParamsError(
                     f"group_runs() aggregate '{agg_name}' cannot nest "
@@ -188,11 +158,11 @@ def _validate_aggregate_column_element(
 def _validate_aggregate_node(node: Any, agg_name: str, *, in_agg: bool = False) -> bool:
     """Validate that an aggregate Func uses aggregates without window functions."""
     if isinstance(node, Func):
-        if node.is_window or node.window is not None:
+        if node.is_window or node.window is not None or node.has_window():
             raise DataChainParamsError(
                 f"group_runs() aggregate '{agg_name}' cannot contain window functions"
             )
-        is_agg = node.name == "concat" or node.name.lower() in _GROUP_RUNS_AGG_NAMES
+        is_agg = node.is_agg
         if is_agg and in_agg:
             raise DataChainParamsError(
                 f"group_runs() aggregate '{agg_name}' cannot nest aggregate functions"
@@ -218,39 +188,6 @@ def _validate_aggregate_node(node: Any, agg_name: str, *, in_agg: bool = False) 
             has_agg = _validate_aggregate_node(item, agg_name, in_agg=in_agg) or has_agg
         return has_agg
     return False
-
-
-def _resolve_func_binds(
-    expr: ColumnElement, signals_schema: SignalSchema
-) -> ColumnElement:
-    """Replace Function-valued bind parameters with compiled expressions."""
-
-    def _apply_replacements(
-        target: ColumnElement,
-        stop_on: list[BindParameter],
-        replacements: dict[int, ColumnElement],
-    ) -> ColumnElement:
-        return replacement_traverse(
-            target,
-            {"stop_on": stop_on},
-            lambda element, **_kw: replacements.get(id(element)),
-        )
-
-    while True:
-        plain_binds: list[BindParameter] = []
-        replacements: dict[int, ColumnElement] = {}
-        for el in iterate(expr):
-            if isinstance(el, BindParameter):
-                if isinstance(el.value, Function):
-                    col = el.value.get_column(signals_schema)
-                    replacements[id(el)] = (
-                        col.element if isinstance(col, Label) else col
-                    )
-                else:
-                    plain_binds.append(el)
-        if not replacements:
-            return expr
-        expr = _apply_replacements(expr, plain_binds, replacements)
 
 
 def _check_resolved_columns(
@@ -316,7 +253,7 @@ def _resolve_scalar_expr(
         _validate_scalar_node(col, param_name)
         resolved = col.element if isinstance(col, Label) else col
         enriched = signals_schema.enrich_expr_types(
-            _resolve_func_binds(resolved, signals_schema)
+            expand_func_binds(resolved, signals_schema)
         )
         _check_resolved_columns(enriched, signals_schema, param_name)
         return enriched
@@ -327,7 +264,7 @@ def _resolve_scalar_expr(
         _validate_scalar_node(col, param_name)
         resolved = col.element if isinstance(col, Label) else col
         enriched = signals_schema.enrich_expr_types(
-            _resolve_func_binds(resolved, signals_schema)
+            expand_func_binds(resolved, signals_schema)
         )
         _check_resolved_columns(enriched, signals_schema, param_name)
         if (
@@ -344,7 +281,7 @@ def _resolve_scalar_expr(
     if isinstance(item, ColumnElement):
         _validate_scalar_node(item, param_name)
         enriched = signals_schema.enrich_expr_types(
-            _resolve_func_binds(item, signals_schema)
+            expand_func_binds(item, signals_schema)
         )
         _validate_scalar_node(enriched, param_name)
         _check_resolved_columns(enriched, signals_schema, param_name)
@@ -535,10 +472,61 @@ def _parse_max_gap(
     return float(val) if is_datetime else val
 
 
+def _partition_aggregates(
+    signals_schema: SignalSchema,
+    aggregates: Mapping[str, Any],
+    taken_names: set[str],
+) -> tuple[
+    dict[str, Func],
+    dict[str, Func | ColumnExpr],
+    dict[str, tuple[set[str], set[str]]],
+]:
+    agg_kwargs: dict[str, Func] = {}
+    derived_kwargs: dict[str, Func | ColumnExpr] = {}
+    inspected: dict[str, tuple[set[str], set[str]]] = {}
+    all_names = set(aggregates)
+
+    for col_name, expr in aggregates.items():
+        _validate_top_level_name(col_name, "aggregate")
+        if col_name in taken_names:
+            raise DataChainColumnError(
+                col_name,
+                f"Aggregate column '{col_name}' conflicts with existing "
+                "group_runs() output column",
+            )
+        if not isinstance(expr, (Func, ColumnExpr)):
+            raise DataChainColumnError(
+                col_name,
+                f"Column {col_name} has type {type(expr)} but expected "
+                "Func object or ColumnExpr",
+            )
+        if contains_window(expr):
+            raise DataChainParamsError(
+                f"group_runs() aggregate '{col_name}' cannot contain window functions"
+            )
+        has_agg, outside, refs = _inspect_expr(expr)
+        inspected[col_name] = (outside, refs)
+        if has_agg:
+            if not isinstance(expr, Func):
+                raise DataChainParamsError(
+                    f"Aggregate expression for '{col_name}' must be a Func expression, "
+                    f"got {type(expr).__name__}"
+                )
+            _check_agg_refs(signals_schema, col_name, outside, refs, all_names)
+            if not _validate_aggregate_node(expr, col_name, in_agg=False):
+                raise DataChainParamsError(
+                    f"group_runs() aggregate '{col_name}' must be an aggregate function"
+                )
+            agg_kwargs[col_name] = expr
+        else:
+            derived_kwargs[col_name] = expr
+
+    return agg_kwargs, derived_kwargs, inspected
+
+
 def _resolve_aggregates(
     signals_schema: SignalSchema,
-    aggregates: dict[str, Func],
-    taken_names: set[str],
+    aggregates: Mapping[str, Func],
 ) -> tuple[list[Label], list[str], dict[str, "DataType"]]:
     typed_cols = {
         c.name
@@ -551,36 +539,14 @@ def _resolve_aggregates(
     agg_schema_types: dict[str, DataType] = {}
 
     for col_name, agg_func in aggregates.items():
-        _validate_top_level_name(col_name, "aggregate")
-        if col_name in taken_names:
-            raise DataChainColumnError(
-                col_name,
-                f"Aggregate column '{col_name}' conflicts with existing "
-                "group_runs() output column",
-            )
-        if not isinstance(agg_func, Func):
-            raise DataChainColumnError(
-                col_name,
-                f"Column {col_name} has type {type(agg_func)} but expected Func object",
-            )
-        if not _validate_aggregate_node(agg_func, col_name, in_agg=False):
-            raise DataChainParamsError(
-                f"group_runs() aggregate '{col_name}' must be an aggregate function"
-            )
-
         col = agg_func.get_column(signals_schema, label=col_name)
         col_sql_type = col.type
         raw_elem = col.element if isinstance(col, Label) else col
         resolved_elem = signals_schema.enrich_expr_types(
-            _resolve_func_binds(raw_elem, signals_schema)
+            expand_func_binds(raw_elem, signals_schema)
         )
         for el in iterate(resolved_elem):
-            fn = (
-                (getattr(el, "name", None) or "").lower()
-                if isinstance(el, FunctionElement)
-                else ""
-            )
-            if isinstance(el, Over) or fn in _GROUP_RUNS_WINDOW_NAMES:
+            if _is_sql_window(el):
                 raise DataChainParamsError(
                     f"group_runs() aggregate '{col_name}' cannot contain "
                     "window functions"
@@ -616,7 +582,7 @@ def group_runs_chain(
     ) = None,
     max_gap: float | timedelta | None = None,
     index: str | None = None,
-    **aggregates: Func,
+    **aggregates: Func | ColumnExpr,
 ) -> "_ChainT":
     """Validate inputs and build the run-grouping step for ``DataChain.group_runs``."""
     if not conditions:
@@ -658,8 +624,11 @@ def group_runs_chain(
 
     order_exprs = _resolve_order_by(chain.signals_schema, order_by, time_spec.db_col)
     taken_names = partition_top_names | fixed_names | ({index} if index else set())
-    agg_labels, agg_input_cols, agg_schema_types = _resolve_aggregates(
+    agg_kwargs, derived_kwargs, inspected = _partition_aggregates(
         chain.signals_schema, aggregates, taken_names
+    )
+    agg_labels, agg_input_cols, agg_schema_types = _resolve_aggregates(
+        chain.signals_schema, agg_kwargs
     )
 
     base_schema = (
@@ -681,10 +650,18 @@ def group_runs_chain(
         run_fields["end"] = time_spec.py_type
         run_fields["duration"] = time_spec.duration_py_type
     run_fields["count"] = int
+    fixed_run_keys = list(run_fields)
     run_fields.update(agg_schema_types)
     signal_schema = SignalSchema(base_schema.values | run_fields)
 
-    return chain._evolve(
+    layers: list[list[str]] = []
+    if derived_kwargs:
+        deps = build_derived_deps(
+            chain.signals_schema, signal_schema, derived_kwargs, inspected
+        )
+        layers = topo_layers(deps, list(derived_kwargs), caller="group_runs()")
+
+    result = chain._evolve(
         query=chain._query.group_runs(
             where=where_expr,
             partition_cols=partition_db_cols,
@@ -700,4 +677,14 @@ def group_runs_chain(
         ),
         signal_schema=signal_schema,
         _sys="sys" in signal_schema.values,
+    )
+    if not derived_kwargs:
+        return result
+
+    return apply_derived_layers(
+        result,
+        method="group_runs()",
+        layers=layers,
+        derived_kwargs=derived_kwargs,
+        desired_cols=[*base_schema.values, *fixed_run_keys, *aggregates],
     )
