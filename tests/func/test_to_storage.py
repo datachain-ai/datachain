@@ -633,6 +633,58 @@ def test_to_storage_rejects_duplicate_destination_paths_before_writing(
     }
 
 
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        ("gs://bucket", "p.txt"),
+        ("file:///src", "bucket/p.txt"),
+        ("https://bucket", "//p.txt"),
+        ("file:///src", "//bucket/p.txt"),
+        ("https://buck\tet\r/sub\nmore", "p.txt"),
+    ],
+)
+def test_to_storage_fullpath_rejects_cross_source_collision(
+    test_session, tmp_path, mocker, source, path
+):
+    export = mocker.patch("datachain.lib.file_export.FileExporter.run")
+    chain = dc.read_values(
+        file=[
+            File(source="s3://bucket", path="p.txt"),
+            File(source=source, path=path),
+        ],
+        session=test_session,
+    )
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"same destination path.*bucket/p\.txt"):
+        chain.to_storage(out, placement="fullpath")
+    export.assert_not_called()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("sources", "buckets"),
+    [
+        (("s3://bucket-a", "s3://bucket-b"), ("bucket-a", "bucket-b")),
+        (("s3://bucket/sub\nmore", "https://bucket\nmore"), ("bucket", "bucketmore")),
+    ],
+)
+def test_to_storage_fullpath_keeps_distinct_buckets(
+    test_session, tmp_path, sources, buckets
+):
+    files = [
+        File(source=source, path="p.txt", etag=bucket, size=1)
+        for source, bucket in zip(sources, buckets, strict=True)
+    ]
+    for file, data in zip(files, [b"a", b"b"], strict=True):
+        test_session.catalog.cache.store_data(file, data)
+
+    out = tmp_path / "out"
+    chain = dc.read_values(file=files, session=test_session).settings(cache=True)
+    chain.to_storage(out, placement="fullpath")
+    assert (out / buckets[0] / "p.txt").read_bytes() == b"a"
+    assert (out / buckets[1] / "p.txt").read_bytes() == b"b"
+
+
 def test_to_storage_filepath_rejects_cross_bucket_collision(test_session, tmp_path):
     chain = dc.read_values(
         file=[
