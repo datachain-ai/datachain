@@ -1773,8 +1773,6 @@ def test_interrupt_after_lance_commit_preserves_committed_fragments(
 
 
 def test_read_lance_numeric_widening_and_deferred_conflict(tmp_dir, test_session):
-    from lance.file import LanceFileWriter
-
     t1 = pa.table(
         {
             "id": pa.array([1], type=pa.int32()),

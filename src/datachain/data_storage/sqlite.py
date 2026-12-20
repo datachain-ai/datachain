@@ -996,7 +996,22 @@ class SQLiteWarehouse(AbstractWarehouse):
         quote = self.db.dialect.identifier_preparer.quote
         with self.db.transaction():
             if rows:  # an empty block is a ledger-only flush
-                self.db.executemany(_insert_sql(quote, table.name, columns), rows)
+                try:
+                    self.db.executemany(_insert_sql(quote, table.name, columns), rows)
+                except OverflowError as err:
+                    min_i64, max_i64 = -(1 << 63), (1 << 63) - 1
+                    for row in rows:
+                        for col, val in zip(columns, row, strict=False):
+                            if (
+                                isinstance(val, int)
+                                and not isinstance(val, bool)
+                                and (val < min_i64 or val > max_i64)
+                            ):
+                                raise OverflowError(
+                                    f"Column {col!r} value {val} exceeds SQLite "
+                                    "signed 64-bit integer range [-2^63, 2^63 - 1]"
+                                ) from err
+                    raise
             if ledger:
                 assert parts is not None
                 sql = _insert_sql(quote, parts.name, LEDGER_COLUMNS)

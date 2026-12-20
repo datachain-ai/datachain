@@ -540,3 +540,112 @@ def test_read_datachain_parquet_deferred_schema_conflict(tmp_path, test_session)
         chain.to_values("bad")
     with pytest.raises(DatasetPrepareError, match="Unable to merge"):
         chain.to_list()
+
+
+def test_mixed_ordinary_and_later_datachain_metadata_preserves_ordinary_mode(
+    tmp_path, test_session
+):
+    # Case 1: ordinary files with a conflicting column followed by a DataChain file
+    # must NOT switch to DataChain mode or silently drop the conflicting column.
+    d1 = tmp_path / "conflict"
+    d1.mkdir()
+    pq.write_table(pa.table({"id": [1], "bad": [10]}), d1 / "1.parquet")
+    pq.write_table(pa.table({"id": [2], "bad": ["oops"]}), d1 / "2.parquet")
+    dc.read_values(id=[3], session=test_session).to_parquet(d1 / "3.parquet")
+
+    chain = dc.read_parquet(d1.as_uri(), source=False, session=test_session)
+    assert set(chain.schema) == {"id", "bad"}
+    assert sorted(chain.select("id").to_values("id")) == [1, 2, 3]
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_list()
+
+    # Case 2: ordinary file with extra compatible column + widened id followed by
+    # a DataChain file must keep the extra column.
+    d2 = tmp_path / "compat"
+    d2.mkdir()
+    pq.write_table(
+        pa.table({"id": pa.array([1], pa.int32()), "extra": [99]}), d2 / "1.parquet"
+    )
+    dc.read_values(id=[2], session=test_session).to_parquet(d2 / "2.parquet")
+
+    chain2 = dc.read_parquet(d2.as_uri(), source=False, session=test_session)
+    assert set(chain2.schema) == {"id", "extra"}
+    assert sorted(chain2.to_list("id", "extra")) == [(1, 99), (2, None)]
+
+
+def test_read_datachain_parquet_select_compatible_nested_sibling(
+    tmp_path, test_session
+):
+    class First(dc.DataModel):
+        x: int
+        y: int
+
+    class Second(dc.DataModel):
+        x: int
+        y: str
+
+    dc.read_values(p=[First(x=1, y=10)], session=test_session).to_parquet(
+        tmp_path / "1.parquet"
+    )
+    dc.read_values(p=[Second(x=2, y="oops")], session=test_session).to_parquet(
+        tmp_path / "2.parquet"
+    )
+
+    chain = dc.read_parquet(tmp_path.as_uri(), source=False, session=test_session)
+    assert sorted(chain.to_values("p.x")) == [1, 2]
+    assert chain.count() == 2
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_values("p.y")
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_values("p")
+
+
+def test_read_datachain_parquet_json_logical_type_conflicts(tmp_path, test_session):
+    # dict vs int must be recorded as a deferred conflict, not silently
+    # normalized to JSON.
+    d1 = tmp_path / "dict_vs_int"
+    d1.mkdir()
+    dc.read_values(id=[1], v=[{"a": 3}], session=test_session).to_parquet(
+        d1 / "1.parquet"
+    )
+    dc.read_values(id=[2], v=[3], session=test_session).to_parquet(d1 / "2.parquet")
+
+    chain = dc.read_parquet(d1.as_uri(), source=False, session=test_session)
+    assert sorted(chain.select("id").to_values("id")) == [1, 2]
+    assert chain.count() == 2
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_values("v")
+
+    # dict vs str must also be recorded as a deferred conflict.
+    d2 = tmp_path / "dict_vs_str"
+    d2.mkdir()
+    dc.read_values(id=[1], v=[{"a": 3}], session=test_session).to_parquet(
+        d2 / "1.parquet"
+    )
+    dc.read_values(id=[2], v=["hello"], session=test_session).to_parquet(
+        d2 / "2.parquet"
+    )
+
+    chain2 = dc.read_parquet(d2.as_uri(), source=False, session=test_session)
+    assert sorted(chain2.select("id").to_values("id")) == [1, 2]
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain2.to_values("v")
+
+    # Legitimate alternate JSON vs Arrow list encoding of the same list
+    # annotation still unifies cleanly.
+    d3 = tmp_path / "list_alt"
+    d3.mkdir()
+    dc.read_values(id=[1], v=[[1, 2]], session=test_session).to_parquet(
+        d3 / "1.parquet"
+    )
+    dc.read_values(id=[2], v=[[3, 4]], session=test_session).to_parquet(
+        d3 / "2.parquet"
+    )
+    t1 = pq.read_table(d3 / "1.parquet")
+    idx = t1.schema.get_field_index("v")
+    json_col = pa.array(["[1, 2]"], type=pa.json_())
+    t1_json = t1.set_column(idx, pa.field("v", pa.json_()), json_col)
+    pq.write_table(t1_json, d3 / "1.parquet")
+
+    chain3 = dc.read_parquet(d3.as_uri(), source=False, session=test_session)
+    assert sorted(chain3.to_list("id", "v")) == [(1, [1, 2]), (2, [3, 4])]
