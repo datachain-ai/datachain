@@ -98,7 +98,7 @@ def _make_campaign(root, *, with_video=False):
 def test_to_pytorch_lerobot_signature_annotation_and_stats_file(tmp_dir, test_session):
     from datachain.lib.lerobot_dataset import LeRobotDataset
 
-    assert not hasattr(dc.DataChain, "to_lerobot")
+    assert hasattr(dc.DataChain, "to_lerobot")
     assert hasattr(dc.DataChain, "to_pytorch_lerobot")
 
     sig = inspect.signature(dc.DataChain.to_pytorch_lerobot)
@@ -201,7 +201,7 @@ def test_to_pytorch_lerobot_missing_videos(tmp_dir, test_session, caplog):
 
 @pytest.mark.parametrize("shape", [(), (2,), (2, 3)])
 def test_merge_stats_unequal_counts_and_empty_group(shape):
-    from datachain.lib.lerobot_dataset import _merge_stats
+    from datachain.lib.lerobot_common import _merge_stats
 
     values = np.arange(7 * int(np.prod(shape))).reshape(7, *shape) + 1.0e8
     total = {}
@@ -257,7 +257,7 @@ def test_saved_filtered_legacy_stats(tmp_dir, test_session, caplog):
 @pytest.mark.parametrize("field", ["mean", "std", "min", "max"])
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 def test_merge_stats_rejects_nonfinite(field, bad):
-    from datachain.lib.lerobot_dataset import _merge_stats
+    from datachain.lib.lerobot_common import _merge_stats
 
     entry = {key: [1] for key in ("mean", "std", "min", "max", "count")}
     entry[field] = [bad]

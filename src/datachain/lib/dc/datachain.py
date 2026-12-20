@@ -8,6 +8,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Generator as IteratorGenerator
 from datetime import timedelta
+from pathlib import Path
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -2678,6 +2679,57 @@ class DataChain:
                 objs = read(row)
                 signals_schema.set_file_streams(objs, catalog, cache)
                 yield tuple(objs)
+
+    def to_lerobot(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        missing: Literal["raise", "skip"] = "raise",
+        overwrite: bool = False,
+        chunks_size: int = 1000,
+        video_mode: Literal["auto", "copy", "reencode"] = "auto",
+        quarantine_chain: "DataChain | None" = None,
+        quarantine_path: str | os.PathLike[str] | None = None,
+        quarantine_reason_col: str | None = None,
+        source_revision: str | None = None,
+    ) -> Path:
+        """Write complete episode rows as a LeRobot v3 dataset with recomputed stats.
+
+        Each episode gets its own frame and camera files. The export recomputes
+        statistics for numeric frame features and records source URIs and episode
+        counts in the manifest.
+
+        Parameters:
+            path: Local output directory.
+            missing: Raise on incomplete episodes by default. Use `"skip"` to
+                omit them and record their UIDs in the manifest.
+            overwrite: Allow replacement of a nonempty output directory and an
+                existing external quarantine file.
+            chunks_size: Maximum number of episodes per chunk directory.
+            video_mode: Full MP4s are byte-copied in every mode. For partial
+                clips, `"auto"` and `"reencode"` both use lossy FFmpeg encoding.
+                `"copy"` keeps keyframe pre-roll and records the timestamp offset.
+            quarantine_chain: Rows to write to the quarantine JSONL file.
+            quarantine_path: Quarantine file path. Defaults to `quarantine.jsonl`
+                inside the dataset when a quarantine chain is supplied.
+            quarantine_reason_col: Column containing the quarantine reason.
+                Defaults to `reason` or, if absent, `issues` when available.
+            source_revision: Optional source revision recorded in the manifest.
+        """
+        from datachain.lib.lerobot_export import export_lerobot
+
+        return export_lerobot(
+            self,
+            path,
+            missing=missing,
+            overwrite=overwrite,
+            chunks_size=chunks_size,
+            video_mode=video_mode,
+            quarantine_chain=quarantine_chain,
+            quarantine_path=quarantine_path,
+            quarantine_reason_col=quarantine_reason_col,
+            source_revision=source_revision,
+        )
 
     def to_pytorch_lerobot(
         self,

@@ -1,0 +1,321 @@
+"""Timestamp alignment for multi-rate sensor streams."""
+
+import json
+from dataclasses import dataclass
+from math import floor, isfinite
+from numbers import Integral, Real
+from typing import Any, Literal
+
+import numpy as np
+from numpy.typing import ArrayLike
+
+from datachain.lib.time_window import NON_NEGATIVE_CLOCKS, TimeWindow
+
+
+@dataclass(frozen=True)
+class AsofDriftSummary:
+    """Coverage and signed and absolute timestamp residuals in clock units."""
+
+    count: int
+    valid_count: int
+    missing_count: int
+    missing_fraction: float
+    max_abs_dt: float | None
+    p95_abs_dt: float | None
+    median_abs_dt: float | None
+    mean_dt: float | None
+
+
+@dataclass(frozen=True)
+class AsofAlignment:
+    """Source indices, timestamps and values aligned to the target clock."""
+
+    target_ts: np.ndarray
+    indices: np.ndarray
+    matched_ts: np.ndarray
+    dt: np.ndarray
+    valid_mask: np.ndarray
+    values: np.ndarray | None
+
+    def summary(self) -> AsofDriftSummary:
+        """Summarize coverage and residuals."""
+        return asof_drift_summary(self)
+
+    def gap_windows(
+        self,
+        *,
+        min_gap_duration: float = 0.0,
+        min_gap_samples: int = 1,
+        clock: str = "episode",
+        stream: str = "asof",
+        reason: str = "asof_alignment_gap",
+        severity: str = "warn",
+        source_uid: str = "",
+        source_uri: str = "",
+    ) -> list[TimeWindow]:
+        """Return contiguous missing intervals on the target clock."""
+        return asof_gap_windows(
+            self.target_ts,
+            self.valid_mask,
+            min_gap_duration=min_gap_duration,
+            min_gap_samples=min_gap_samples,
+            clock=clock,
+            stream=stream,
+            reason=reason,
+            severity=severity,
+            source_uid=source_uid,
+            source_uri=source_uri,
+        )
+
+
+def _timestamps(values: ArrayLike) -> np.ndarray:
+    ts = np.asarray(values)
+    if ts.ndim != 1 or ts.dtype.kind not in "iuf":
+        raise ValueError("Expected one-dimensional real timestamps")
+    if not np.isfinite(ts).all() or np.any(ts[1:] < ts[:-1]):
+        raise ValueError("Timestamps must be finite and non-decreasing")
+    return ts
+
+
+def _nonnegative(value: object) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, Real)
+        and isfinite(value)
+        and float(value) >= 0
+    )
+
+
+def _fill(values: np.ndarray, fill: Any) -> tuple[np.dtype, Any]:
+    dtype = values.dtype
+    if dtype.kind in "biuf" and np.asarray(fill).dtype.kind in "SU":
+        raise ValueError(f"Incompatible fill_value {fill!r} for {dtype}")
+    if dtype.kind in "biu":
+        if isinstance(fill, (np.integer, np.floating)):
+            fill = fill.item()
+        bounds = (
+            (0, 1) if dtype.kind == "b" else (np.iinfo(dtype).min, np.iinfo(dtype).max)
+        )
+        integral_fill = (
+            isinstance(fill, Real) and isfinite(fill) and fill == floor(fill)
+        )
+        if integral_fill and bounds[0] <= int(fill) <= bounds[1]:
+            return dtype, fill
+    if dtype.kind in "SU" and np.asarray(fill).dtype.kind != dtype.kind:
+        return np.dtype(object), fill
+    if dtype.kind in "Mm" and isinstance(fill, Real) and np.isnan(fill):
+        return dtype, "NaT"
+    try:
+        promoted = (
+            np.dtype(np.float64)
+            if dtype.kind in "biu" and isinstance(fill, (float, np.floating))
+            else np.result_type(dtype, np.min_scalar_type(fill))
+        )
+    except TypeError as exc:
+        raise ValueError(f"Incompatible fill_value {fill!r} for {dtype}") from exc
+    if promoted.kind == "f" and dtype.kind in "iu":
+        if isinstance(fill, Integral):
+            return np.dtype(object), fill
+        if _large_integers(values):
+            raise ValueError(
+                "Use an explicit integer fill_value within the source dtype range"
+            )
+    return promoted, fill
+
+
+def _large_integers(values: np.ndarray) -> bool:
+    return (
+        values.dtype.kind in "iu"
+        and values.size > 0
+        and (int(values.min()) < -(2**53) or int(values.max()) > 2**53)
+    )
+
+
+def asof_align(
+    target_ts: ArrayLike,
+    source_ts: ArrayLike,
+    source_values: ArrayLike | None = None,
+    *,
+    direction: Literal["backward", "forward", "nearest"] = "backward",
+    tolerance: float | None = None,
+    fill_value: Any = np.nan,
+) -> AsofAlignment:
+    """Align source samples to sorted target timestamps in the same clock domain.
+
+    Backward alignment selects the last source sample at or before each target.
+    Forward alignment selects the first at or after it. Nearest alignment favors
+    the backward candidate on ties, including exact matches at duplicate times.
+
+    Floating-point tolerances are compared to the computed residual, subject to
+    floating-point rounding. A match beyond tolerance has index -1 and a NaN
+    residual. Matched timestamps and residuals are returned as float64.
+    When source values are supplied, their leading axis indexes source samples
+    and unmatched rows receive fill_value.
+    """
+    target, source = _timestamps(target_ts), _timestamps(source_ts)
+    if direction not in ("backward", "forward", "nearest"):
+        raise ValueError(f"Unknown direction {direction!r}")
+    if tolerance is not None and not _nonnegative(tolerance):
+        raise ValueError("tolerance must be finite and non-negative")
+    target_ts_array = target.copy()
+    if target.dtype.kind in "iu" and source.dtype.kind in "iu":
+        low = min((int(ts[0]) for ts in (target, source) if ts.size), default=0)
+        high = max((int(ts[-1]) for ts in (target, source) if ts.size), default=0)
+        # Use Python integers when a timestamp or difference could overflow int64.
+        limit = np.iinfo(np.int64).max
+        dtype = np.dtype(np.int64 if max(high, high - low) <= limit else object)
+        target, source = (
+            target.astype(dtype, copy=False),
+            source.astype(dtype, copy=False),
+        )
+        if tolerance is not None:
+            tolerance = int(tolerance)  # Distances are integral clock ticks.
+    else:
+        if _large_integers(target) or _large_integers(source):
+            raise ValueError("Mixed integer/float timestamps exceed float64 precision")
+        dtype = np.result_type(source.dtype, target.dtype, np.float64)
+        target, source = target.astype(dtype), source.astype(dtype)
+    indices = np.full(target.size, -1, dtype=np.int64)
+    matched = np.full(target.shape, np.nan)
+    if source.size:
+        if direction != "forward":
+            indices = source.searchsorted(target, side="right") - 1
+        if direction != "backward":
+            forward = source.searchsorted(target)
+            if direction == "forward":
+                indices = forward
+            else:
+                closer = (
+                    source[forward.clip(max=source.size - 1)] - target
+                    < target - source[indices]
+                )
+                indices = np.where(
+                    (indices < 0) | ((forward < source.size) & closer), forward, indices
+                )
+    valid = (indices >= 0) & (indices < source.size)
+    residual = target[valid] - source[indices[valid]]
+    if tolerance is not None:
+        within = np.abs(residual) <= tolerance
+        residual = residual[within]
+        valid[valid] = within
+    matched[valid] = source[indices[valid]]
+    dt = np.full(target.shape, np.nan)
+    dt[valid] = residual
+    indices[~valid] = -1
+
+    aligned = None
+    if source_values is not None:
+        values = np.asarray(source_values)
+        if not values.ndim or len(values) != len(source):
+            raise ValueError("source_values must have one entry per source timestamp")
+        dtype, fill_value = _fill(values, fill_value)
+        aligned = np.full((len(target), *values.shape[1:]), fill_value, dtype=dtype)
+        aligned[valid] = values[indices[valid]]
+    return AsofAlignment(target_ts_array, indices, matched, dt, valid, aligned)
+
+
+def asof_drift_summary(alignment: AsofAlignment) -> AsofDriftSummary:
+    """Compute residual statistics over matched samples."""
+    dt = alignment.dt[alignment.valid_mask]
+    count = len(alignment.dt)
+    missing = count - len(dt)
+    absolute = np.abs(dt)
+    return AsofDriftSummary(
+        count,
+        len(dt),
+        missing,
+        missing / count if count else 0.0,
+        float(absolute.max()) if dt.size else None,
+        float(np.percentile(absolute, 95)) if dt.size else None,
+        float(np.median(absolute)) if dt.size else None,
+        float(dt.mean()) if dt.size else None,
+    )
+
+
+def asof_gap_windows(
+    target_ts: ArrayLike,
+    valid_mask: ArrayLike,
+    *,
+    min_gap_duration: float = 0.0,
+    min_gap_samples: int = 1,
+    clock: str = "episode",
+    stream: str = "asof",
+    reason: str = "asof_alignment_gap",
+    severity: str = "warn",
+    source_uid: str = "",
+    source_uri: str = "",
+) -> list[TimeWindow]:
+    """Return half-open missing intervals with durations in seconds.
+
+    A trailing gap extends by the median target spacing. On integer log_ns
+    clocks, a half-tick median rounds up to the next nanosecond. A single
+    target has zero spacing.
+
+    Parameters:
+        target_ts: Sorted target timestamps in the given clock's units.
+        valid_mask: One boolean per target. False marks a missing sample.
+        min_gap_duration: Minimum interval duration in seconds, inclusive.
+        min_gap_samples: Minimum number of consecutive missing samples, inclusive.
+        clock: TimeWindow clock. With `"log_ns"`, timestamps are nanoseconds
+            and integer inputs retain exact nanosecond bounds. Other clocks
+            use seconds.
+        stream: Stream name attached to each window.
+        reason: Reason recorded for each gap.
+        severity: Severity assigned to each gap.
+        source_uid: Source identifier stored in each window's `uid`.
+        source_uri: Source URI stored in each window's `source`.
+    """
+    ts = _timestamps(target_ts)
+    if clock in NON_NEGATIVE_CLOCKS and ts.size and ts[0] < 0:
+        raise ValueError(f"Timestamps must be non-negative for clock={clock!r}")
+    valid = np.asarray(valid_mask)
+    if valid.shape != ts.shape or (valid.size and valid.dtype.kind != "b"):
+        raise ValueError("valid_mask must contain one boolean per target timestamp")
+    if (
+        not _nonnegative(min_gap_duration)
+        or not isinstance(min_gap_samples, (int, np.integer))
+        or isinstance(min_gap_samples, bool)
+        or min_gap_samples < 1
+    ):
+        raise ValueError("Invalid gap duration or sample threshold")
+    edges = np.flatnonzero(np.diff(np.r_[True, valid.astype(bool), True]))
+    scale = 10**9 if clock == "log_ns" else 1
+    exact_ns = clock == "log_ns" and ts.dtype.kind in "iu"
+    tail_step = 0
+    if ts.size > 1 and not valid[-1]:
+        if ts.dtype.kind in "iu":
+            steps = np.sort(np.diff(ts.astype(object)))
+            pair_sum = steps[len(steps) // 2] + steps[(len(steps) - 1) // 2]
+            tail_step = (pair_sum + 1) // 2 if exact_ns else pair_sum / 2
+        else:
+            tail_step = float(np.median(np.diff(ts)))
+    windows = []
+    for start, stop in edges.reshape(-1, 2):
+        begin = ts[start].item()
+        finish = ts[stop].item() if stop < ts.size else ts[-1].item() + tail_step
+        duration = (finish - begin) / scale
+        count = int(stop - start)
+        if count >= min_gap_samples and duration >= min_gap_duration:
+            windows.append(
+                TimeWindow(
+                    uid=source_uid,
+                    source=source_uri,
+                    start_s=begin / scale,
+                    end_s=finish / scale,
+                    start_ns=begin if exact_ns else None,
+                    end_ns=finish if exact_ns else None,
+                    clock=clock,
+                    streams=[stream],
+                    severity=severity,
+                    reason=reason,
+                    measurements_json=json.dumps(
+                        {
+                            "missing_samples": count,
+                            "start_index": int(start),
+                            "end_index": int(stop - 1),
+                            "duration_s": duration,
+                        }
+                    ),
+                )
+            )
+    return windows

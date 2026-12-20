@@ -1,0 +1,565 @@
+"""Write LeRobot v3 datasets from episode chains."""
+
+import json
+import logging
+import os
+import shutil
+import subprocess
+from collections import Counter
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Literal
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from datachain.lib.data_model import unwrap_optional
+from datachain.lib.lerobot_common import (
+    _IDS,
+    Features,
+    _accumulate_numeric_stats,
+    _columns,
+    _default_meta,
+    _Episode,
+    _numeric_keys,
+    _read_episodes,
+    _task_ids,
+    _task_vocabulary,
+)
+
+if TYPE_CHECKING:
+    from datachain.lib.dc.datachain import DataChain
+    from datachain.lib.file import VideoFragment
+    from datachain.lib.lerobot_common import Stats
+
+logger = logging.getLogger("datachain")
+
+_DATA = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+_VIDEO = "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+
+
+def _parquet(path: Path, table: pa.Table) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+
+
+def _video(
+    path: Path,
+    src: str,
+    frag: "VideoFragment",
+    duration: float,
+    mode: Literal["auto", "copy", "reencode"],
+) -> tuple[float, dict]:
+    import av
+
+    from datachain.lib.video import (
+        _ffmpeg_fragment_cmd,
+        _ffmpeg_fragment_timeout,
+        _stream_start_time,
+        _video_fps,
+    )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    start = frag.start
+    offset = 0.0
+    with av.open(src) as video:
+        stream = video.streams.video[0]
+        origin = _stream_start_time(stream)
+        full_mp4 = (
+            start == 0
+            and "mp4" in video.format.name.split(",")
+            and frag.video.get_file_ext().lower() == "mp4"
+            and stream.duration is not None
+            and duration + 1e-6 >= float(stream.duration * stream.time_base)
+        )
+        if full_mp4:
+            shutil.copyfile(src, path)
+        elif mode == "copy" and start:
+            video.seek(
+                (stream.start_time or 0) + int(start / stream.time_base), stream=stream
+            )
+            first = next(video.decode(stream), None)
+            key_time = (
+                float(first.pts * stream.time_base) - origin
+                if first is not None and first.key_frame and first.pts is not None
+                else None
+            )
+            if key_time is None or start - key_time < -1e-6:
+                raise ValueError(
+                    f"No preceding keyframe for {frag.video.path} at {start}"
+                )
+            offset = max(0.0, start - key_time)
+        seek = start - offset + origin - (video.start_time or 0) / av.time_base
+        if mode == "copy" and start > 0:
+            # Keep ffmpeg on the selected keyframe when seek rounded down.
+            seek = max(0.0, seek + 0.5 * float(stream.time_base))
+        even_size = not (stream.width % 2 or stream.height % 2)
+
+    if not full_mp4:
+        args = [
+            *_ffmpeg_fragment_cmd(frag.video),
+            "-y",
+            "-ss",
+            str(seek),
+            "-i",
+            src,
+            "-t",
+            str(duration + offset),
+            "-map",
+            "0:v:0",
+        ]
+        codecs = (
+            [["-map", "0:a?", "-c", "copy"]]
+            if mode == "copy"
+            else [
+                ["-c:v", codec, "-pix_fmt", "yuv420p" if even_size else "yuv444p"]
+                for codec in ("libx264", "mpeg4")
+            ]
+        )
+        errors = []
+        for codec in codecs:
+            proc = subprocess.run(  # noqa: S603
+                [*args, *codec, str(path)],
+                capture_output=True,
+                check=False,
+                timeout=_ffmpeg_fragment_timeout(
+                    start - offset, start + duration, None
+                ),
+            )
+            if proc.returncode == 0:
+                break
+            errors.append(f"{' '.join(codec)}: {proc.stderr.decode(errors='replace')}")
+        else:
+            raise RuntimeError(
+                f"Failed to trim {frag.video.path}: " + "\n".join(errors)
+            )
+    with av.open(str(path)) as written:
+        stream = written.streams.video[0]
+        return offset, {
+            "video.codec": stream.codec_context.name,
+            "video.pix_fmt": stream.codec_context.pix_fmt,
+            "video.width": stream.width,
+            "video.height": stream.height,
+            "video.channels": len(stream.format.components),
+            "video.fps": _video_fps(stream),
+            "has_audio": bool(written.streams.audio),
+        }
+
+
+def _frame_table(
+    ep: _Episode,
+    index: int,
+    offset: int,
+    fps: float,
+    features: Features,
+    indices: dict[str, int],
+    local: dict[int, int],
+) -> pa.Table:
+    table = ep.frames.to_arrow()
+    frame = np.arange(len(table), dtype=np.int64)
+    ids = (
+        _columns(table.select(["task_index"]), features)["task_index"]
+        if "task_index" in table.column_names
+        else None
+    )
+    updates = {
+        "index": frame + offset,
+        "episode_index": np.full(len(table), index, dtype=np.int64),
+        "frame_index": frame,
+        "task_index": _task_ids(ep, ids, len(table), indices, local),
+    }
+    if "timestamp" not in table.column_names:
+        updates["timestamp"] = _default_meta("timestamp", frame, features, fps)
+    for key, values in updates.items():
+        pos = table.schema.get_field_index(key)
+        if pos >= 0:
+            table = table.set_column(pos, key, pa.array(values))
+        else:
+            table = table.append_column(key, pa.array(values))
+    return table.replace_schema_metadata(None)
+
+
+def _output_features(table: pa.Table, source: Features) -> Features:
+    features = {k: f for k, f in source.items() if f["dtype"] == "video"}
+    for field in table.schema:
+        key = field.name
+        feature = source.get(key, {})
+        if feature and key not in _IDS | {"frame_index", "timestamp"}:
+            features[key] = feature
+            continue
+        values = _columns(table.select([key]), {})[key]
+        dtype = (
+            "string"
+            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type)
+            else values.dtype.name
+        )
+        features[key] = {
+            **feature,
+            "dtype": dtype,
+            "shape": list(values.shape[1:]) or [1],
+        }
+    return features
+
+
+def _write_videos(
+    root: Path,
+    episodes: list[_Episode],
+    rows: list[dict],
+    fps: float,
+    mode: Literal["auto", "copy", "reencode"],
+) -> dict[str, dict]:
+    if not episodes[0].cameras:
+        return {}
+    from datachain.lib.video import _local_video_input
+
+    remaining = Counter(
+        frag.video.get_hash() for ep in episodes for frag in ep.cameras.values()
+    )
+    inputs: dict[str, tuple[ExitStack, str]] = {}
+    video_info: dict[str, dict] = {}
+    with ExitStack() as files:
+        for ep, row in zip(episodes, rows, strict=True):
+            chunk, file = row["data/chunk_index"], row["data/file_index"]
+            for key, frag in ep.cameras.items():
+                duration = frag.end - frag.start
+                frames_in_window = duration * fps
+                if duration <= 0 or not (
+                    row["length"] - 1 - 1e-3 <= frames_in_window <= row["length"] + 1.0
+                ):
+                    raise ValueError(
+                        f"Invalid video duration {duration} for {ep.uid}, "
+                        f"{row['length']} frames at {fps} fps"
+                    )
+                # FFmpeg trims at an exclusive end, even for last-frame timestamps.
+                duration = row["length"] / fps
+                file_id = frag.video.get_hash()
+                if file_id not in inputs:
+                    lifetime = files.enter_context(ExitStack())
+                    inputs[file_id] = (
+                        lifetime,
+                        lifetime.enter_context(_local_video_input(frag.video)),
+                    )
+                lifetime, src = inputs[file_id]
+                clip_offset, properties = _video(
+                    root
+                    / _VIDEO.format(video_key=key, chunk_index=chunk, file_index=file),
+                    src,
+                    frag,
+                    duration,
+                    mode,
+                )
+                remaining[file_id] -= 1
+                if not remaining[file_id]:
+                    lifetime.close()
+                    del inputs[file_id]
+                previous = video_info.setdefault(key, properties)
+                video_info[key] = {
+                    k: v for k, v in previous.items() if properties[k] == v
+                }
+                prefix = f"videos/{key}/"
+                row.update(
+                    {
+                        prefix + "chunk_index": chunk,
+                        prefix + "file_index": file,
+                        prefix + "from_timestamp": clip_offset,
+                        prefix + "to_timestamp": clip_offset + duration,
+                    }
+                )
+    return video_info
+
+
+def _write_dataset(
+    chain: "DataChain",
+    root: Path,
+    missing: Literal["raise", "skip"],
+    video_mode: Literal["auto", "copy", "reencode"],
+    chunks_size: int,
+) -> dict:
+    selection = _read_episodes(chain, missing)
+    episodes, sources = selection.episodes, selection.sources
+    episodes.sort(key=lambda ep: (ep.uri, ep.index, ep.uid))
+    for key in episodes[0].cameras:
+        if Path(key).name != key or key in (".", "..", ""):
+            raise ValueError(f"Invalid video key {key!r}")
+    fps = selection.fps
+    source_features = json.loads(sources[episodes[0].uri].features_json)
+    features: Features = {}
+    tasks, indices, local = _task_vocabulary(episodes, sources, retained_only=True)
+    stats: Stats = {}
+    rows = []
+    offset = 0
+
+    for index, ep in enumerate(episodes):
+        chunk, file = divmod(index, chunks_size)
+        coords = {"chunk_index": chunk, "file_index": file}
+        table = _frame_table(
+            ep, index, offset, fps, source_features, indices, local[ep.uri]
+        )
+        current_features = _output_features(table, source_features)
+        if features and features != current_features:
+            raise ValueError(f"Incompatible frame features in episode {ep.uid}")
+        features = current_features
+        numeric = sorted(_numeric_keys(features))
+        _accumulate_numeric_stats(stats, _columns(table.select(numeric), features))
+        _parquet(root / _DATA.format(**coords), table)
+        row = {
+            "episode_index": index,
+            "length": len(table),
+            "tasks": [tasks[int(i)] for i in np.unique(table["task_index"])],
+            "data/chunk_index": chunk,
+            "data/file_index": file,
+            "dataset_from_index": offset,
+            "dataset_to_index": offset + len(table),
+        }
+        rows.append(row)
+        offset += len(table)
+
+    video_info = _write_videos(root, episodes, rows, fps, video_mode)
+    for key, common in video_info.items():
+        source_info = features[key].get("info", {})
+        if "video.is_depth_map" in source_info:
+            common["video.is_depth_map"] = source_info["video.is_depth_map"]
+        features[key] = {**features[key], "info": common}
+    if video_info:
+        logger.warning(
+            "Video pixel features are excluded from recomputed meta/stats.json: %s",
+            ", ".join(sorted(video_info)),
+        )
+    meta = root / "meta"
+    _parquet(meta / "episodes/chunk-000/file-000.parquet", pa.Table.from_pylist(rows))
+    _parquet(
+        meta / "tasks.parquet",
+        pa.table(
+            {
+                "task_index": pa.array(list(tasks), type=pa.int64()),
+                "task": pa.array(list(tasks.values()), type=pa.string()),
+            }
+        ),
+    )
+    robot_types = {s.robot_type for s in sources.values()}
+    info = {
+        "codebase_version": "v3.0",
+        "robot_type": robot_types.pop() if len(robot_types) == 1 else None,
+        "total_episodes": len(rows),
+        "total_frames": offset,
+        "total_tasks": len(tasks),
+        "chunks_size": chunks_size,
+        "fps": fps,
+        "splits": {"train": f"0:{len(rows)}"},
+        "data_path": _DATA,
+        "video_path": _VIDEO if video_info else None,
+        "data_files_size_in_mb": sum(
+            p.stat().st_size for p in (root / "data").rglob("*.parquet")
+        )
+        / 1e6,
+        "video_files_size_in_mb": sum(
+            p.stat().st_size for p in (root / "videos").rglob("*.mp4")
+        )
+        / 1e6,
+        "features": features,
+    }
+    (meta / "info.json").write_text(json.dumps(info, sort_keys=True, allow_nan=False))
+    stats_json = {
+        key: {name: x.tolist() for name, x in entry.items()}
+        for key, entry in stats.items()
+    }
+    (meta / "stats.json").write_text(
+        json.dumps(stats_json, sort_keys=True, allow_nan=False)
+    )
+    return {
+        "format": "lerobot_v3.0",
+        "source_uris": sorted(selection.source_uris),
+        "kept_count": len(rows),
+        "skipped_count": len(selection.skipped_uids),
+        "skipped_uids": sorted(selection.skipped_uids),
+        "episodes": [
+            {
+                "episode_index": i,
+                "source_uid": ep.uid,
+                "source_uri": ep.uri,
+                "source_episode_index": ep.index,
+            }
+            for i, ep in enumerate(episodes)
+        ],
+    }
+
+
+def _quarantine_value(value):
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _quarantine_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_quarantine_value(v) for v in value]
+    return value
+
+
+def _quarantine(path: Path, chain: "DataChain | None", reason_col: str | None) -> int:
+    records = []
+    if chain is not None:
+        cols = {key: key for key in ("uid", "episode_index") if key in chain.schema}
+        if "source" in chain.schema and "uri" in getattr(
+            unwrap_optional(chain.schema["source"])[0], "model_fields", {}
+        ):
+            cols["source_uri"] = "source.uri"
+        if reason_col is None:
+            reason_col = next(
+                (k for k in ("reason", "issues") if k in chain.schema), None
+            )
+        if reason_col is not None:
+            from datachain.lib.signal_schema import SignalResolvingError
+
+            try:
+                chain.signals_schema.get_column_type(reason_col, with_subtree=True)
+            except SignalResolvingError as exc:
+                raise ValueError(
+                    f"Unknown quarantine_reason_col {reason_col!r}"
+                ) from exc
+            cols["reason"] = reason_col
+        if not cols:
+            raise ValueError("quarantine_chain has no episode or reason columns")
+        for row in chain.to_iter(*cols.values()):
+            records.append(_quarantine_value(dict(zip(cols, row, strict=True))))
+    records.sort(
+        key=lambda r: (
+            str(r.get("uid", "")),
+            str(r.get("episode_index", "")),
+            json.dumps(r, sort_keys=True, default=str),
+        )
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as stream:
+        for record in records:
+            stream.write(
+                json.dumps(record, sort_keys=True, default=str, allow_nan=False) + "\n"
+            )
+    return len(records)
+
+
+def _quarantine_target(
+    out: Path,
+    root: Path,
+    quarantine_path: str | os.PathLike[str] | None,
+    overwrite: bool,
+    cleanup: ExitStack,
+) -> tuple[Path, Path | None, str]:
+    dest = (
+        Path(quarantine_path)
+        if quarantine_path is not None
+        else out / "quarantine.jsonl"
+    )
+    if dest.is_dir():
+        raise ValueError(f"quarantine_path is a directory: {dest}")
+    if dest.is_symlink():
+        raise ValueError("quarantine_path must not be a symlink")
+    resolved, dataset = dest.resolve(), out.resolve()
+    if resolved.is_relative_to(dataset):
+        rel = resolved.relative_to(dataset)
+        if not rel.parts or rel.parts[0] in (
+            "_manifest.json",
+            "meta",
+            "videos",
+            "data",
+        ):
+            raise ValueError("quarantine_path overlaps the dataset")
+        return root / rel, None, str(rel)
+    if dest.absolute().is_relative_to(out):
+        raise ValueError("quarantine_path traverses a symlink outside the dataset")
+    if resolved.exists() and not overwrite:
+        raise FileExistsError(resolved)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    stage = cleanup.enter_context(TemporaryDirectory(dir=resolved.parent))
+    return Path(stage) / "quarantine.jsonl", resolved, str(resolved)
+
+
+def _install_dataset(
+    root: Path,
+    out: Path,
+    backup: Path,
+    overwrite: bool,
+    staged: tuple[Path, Path] | None,
+) -> None:
+    current_dir = out.exists() and os.path.samefile(out, Path.cwd())
+    try:
+        if out.exists():
+            out.rename(backup)
+            if (
+                backup.is_symlink()
+                or not backup.is_dir()
+                or (not overwrite and any(backup.iterdir()))
+            ):
+                raise FileExistsError(out)
+        root.rename(out)
+        if staged is not None:
+            dest, external = staged
+            if overwrite:
+                dest.replace(external)
+            else:
+                # Publish the staged file only if the name is still available.
+                external.hardlink_to(dest)
+    except BaseException as exc:
+        if not root.exists() and out.exists():
+            out.rename(root)
+        if backup.exists():
+            backup.rename(out)
+        elif (
+            isinstance(exc, OSError)
+            and not overwrite
+            and out.is_dir()
+            and any(out.iterdir())
+        ):
+            raise FileExistsError(out) from exc
+        raise
+    if current_dir:
+        os.chdir(out)
+
+
+def export_lerobot(
+    chain: "DataChain",
+    path: str | os.PathLike[str],
+    *,
+    missing: Literal["raise", "skip"] = "raise",
+    overwrite: bool = False,
+    chunks_size: int = 1000,
+    video_mode: Literal["auto", "copy", "reencode"] = "auto",
+    quarantine_chain: "DataChain | None" = None,
+    quarantine_path: str | os.PathLike[str] | None = None,
+    quarantine_reason_col: str | None = None,
+    source_revision: str | None = None,
+) -> Path:
+    """Write a local LeRobot v3 dataset and return its directory."""
+    if video_mode not in ("auto", "copy", "reencode"):
+        raise ValueError(f"Invalid video_mode {video_mode!r}")
+    if type(chunks_size) is not int or chunks_size < 1:
+        raise ValueError("chunks_size must be a positive integer")
+    if quarantine_reason_col is not None and quarantine_chain is None:
+        raise ValueError("quarantine_reason_col requires quarantine_chain")
+    out = Path(path).absolute()
+    if out.is_symlink() or (
+        out.exists() and (not out.is_dir() or (not overwrite and any(out.iterdir())))
+    ):
+        raise FileExistsError(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent) as tmp, ExitStack() as cleanup:
+        root = Path(tmp) / "dataset"
+        name = None
+        count = 0
+        staged = None
+        if quarantine_chain is not None or quarantine_path is not None:
+            dest, external, name = _quarantine_target(
+                out, root, quarantine_path, overwrite, cleanup
+            )
+            if external is not None:
+                staged = dest, external
+            count = _quarantine(dest, quarantine_chain, quarantine_reason_col)
+        manifest = _write_dataset(chain, root, missing, video_mode, chunks_size)
+        manifest.update(
+            source_revision=source_revision,
+            quarantined_count=count,
+            quarantine_file=name,
+        )
+        (root / "_manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+        _install_dataset(root, out, Path(tmp) / "previous", overwrite, staged)
+    return out

@@ -546,7 +546,7 @@ def test_snapshot_conflicts_and_mixed_singleton_shapes(tmp_path, test_session):
 
 
 def test_columns_extension_array_casting_and_metadata():
-    from datachain.lib.lerobot_dataset import _columns
+    from datachain.lib.lerobot_common import _columns
 
     class _Array2DType(pa.ExtensionType):
         def __init__(self):
@@ -821,7 +821,7 @@ def test_episode_lru_eviction_metadata_compat_and_missing_task(tmp_path, test_se
 def test_episode_and_camera_metadata_validation(tmp_path, test_session):
     from types import SimpleNamespace
 
-    from datachain.lib.lerobot_dataset import _resolve_video_fields
+    from datachain.lib.lerobot_common import _resolve_video_fields
 
     # Camera schema validation on missing videos, column alias, or field mapping.
     root = _campaign(tmp_path / "cam", cameras=[TOP])

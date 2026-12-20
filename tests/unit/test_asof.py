@@ -1,0 +1,226 @@
+import numpy as np
+import pytest
+
+import datachain as dc
+
+
+def test_multirate_causal_alignment_and_drift():
+    camera = np.arange(300) / 30
+    joints = np.arange(2000) / 200 * 1.0001
+    values = np.arange(len(joints) * 7, dtype=np.float32).reshape(-1, 7)
+    result = dc.asof_align(camera, joints, values)
+    expected = np.array([np.flatnonzero(joints <= t)[-1] for t in camera])
+    np.testing.assert_array_equal(result.indices, expected)
+    np.testing.assert_array_equal(result.values, values[expected])
+    assert result.values.dtype == values.dtype
+    residual = camera - joints[expected]
+    assert (result.dt >= 0).all()
+    np.testing.assert_array_equal(result.dt, residual)
+    summary = result.summary()
+    assert summary.count == summary.valid_count == len(camera)
+    assert summary.missing_fraction == summary.missing_count == 0
+    assert summary.max_abs_dt == residual.max()
+    assert summary.p95_abs_dt == np.percentile(residual, 95)
+    assert summary.median_abs_dt == np.median(residual)
+    assert summary.mean_dt == residual.mean()
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"),
+    [
+        ("backward", [-1, 1, 1, 2, 2]),
+        ("forward", [0, 0, 2, 2, -1]),
+        ("nearest", [0, 1, 1, 2, 2]),
+    ],
+)
+def test_duplicates_and_ties(direction, expected):
+    result = dc.asof_align([-1, 0, 1, 2, 3], [0, 0, 2], direction=direction)
+    np.testing.assert_array_equal(result.indices, expected)
+    assert result.values is None
+    if direction == "forward":
+        assert (result.dt[result.valid_mask] <= 0).all()
+
+
+@pytest.mark.parametrize(("fill", "dtype"), [(np.nan, np.float64), (-1, np.int64)])
+def test_gap_windows_and_fill(fill, dtype):
+    times = np.arange(9)
+    result = dc.asof_align(
+        times, [1, 7], np.ones((2, 3), dtype=np.int64), tolerance=1, fill_value=fill
+    )
+    np.testing.assert_array_equal(result.indices, [-1, 0, 0, -1, -1, -1, -1, 1, 1])
+    missing = result.indices == -1
+    np.testing.assert_array_equal(result.valid_mask, ~missing)
+    assert (
+        np.isnan(result.dt[missing]).all()
+        and np.isnan(result.matched_ts[missing]).all()
+    )
+    np.testing.assert_equal(result.values[missing], fill)
+    assert result.values.dtype == dtype
+    assert result.summary().missing_fraction == 5 / 9
+    [gap] = result.gap_windows(
+        min_gap_duration=3, min_gap_samples=4, source_uid="u", source_uri="uri"
+    )
+    assert (gap.uid, gap.source, gap.start_s, gap.end_s) == ("u", "uri", 3, 7)
+    assert gap.measurements == {
+        "missing_samples": 4,
+        "start_index": 3,
+        "end_index": 6,
+        "duration_s": 4,
+    }
+    assert not result.gap_windows(min_gap_duration=5)
+    assert not result.gap_windows(min_gap_samples=5)
+
+
+@pytest.mark.parametrize("target", [[], [1, 2]])
+def test_empty(target):
+    result = dc.asof_align(target, [], np.empty((0, 3), dtype=bool))
+    assert result.values.shape == (len(target), 3)
+    assert result.values.dtype == np.float64
+    assert not result.valid_mask.any()
+    assert result.summary() == dc.AsofDriftSummary(
+        len(target), 0, len(target), float(bool(target)), None, None, None, None
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [np.nan],
+        [np.inf],
+        [0, -1],
+        [[1]],
+        [False],
+        ["1"],
+        [np.datetime64("today")],
+        [np.timedelta64(1, "s")],
+    ],
+)
+@pytest.mark.parametrize("key", ["target_ts", "source_ts"])
+def test_invalid_timestamps(bad, key):
+    args = {"target_ts": [1], "source_ts": [1], key: bad}
+    with pytest.raises(ValueError):
+        dc.asof_align(**args)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"direction": "last"},
+        {"source_values": 0},
+        {"source_values": []},
+        *[{"tolerance": t} for t in (-1, np.nan, np.inf, True)],
+    ],
+)
+def test_invalid_options(kwargs):
+    with pytest.raises(ValueError):
+        dc.asof_align([1], [1], **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("values", "fill", "dtype"),
+    [
+        (np.array([True]), False, bool),
+        (np.array([True]), np.nan, np.float64),
+        (np.array([1], dtype=np.float32), np.nan, np.float32),
+        (np.array([1], dtype=np.uint8), 0.0, np.uint8),
+    ],
+)
+def test_fill_dtype(values, fill, dtype):
+    result = dc.asof_align([0, 1], [1], values, fill_value=fill)
+    assert result.values.dtype == dtype
+    np.testing.assert_equal(result.values[0], fill)
+    assert result.values[1] == values[0]
+    assert dc.asof_align([1], [1], values, fill_value=fill).values.dtype == dtype
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"),
+    [("backward", [-1, 0]), ("forward", [0, -1]), ("nearest", [0, 0])],
+)
+def test_epoch_nanosecond_precision(direction, expected):
+    base = 1_700_000_000_000_000_000
+    source = np.array([base + 100], dtype=np.uint64)
+    target = [base + 1, base + 199]
+    result = dc.asof_align(target, source, direction=direction, tolerance=99)
+    np.testing.assert_array_equal(result.indices, expected)
+    np.testing.assert_array_equal(
+        result.dt[result.valid_mask], np.array([-99, 99])[result.valid_mask]
+    )
+    assert not dc.asof_align(
+        target, source, direction=direction, tolerance=98
+    ).valid_mask.any()
+    with pytest.raises(ValueError, match="non-decreasing"):
+        dc.asof_align(target[::-1], source)
+    with pytest.raises(ValueError, match="precision"):
+        dc.asof_align(target, [float(base)])
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_large_value_fill(dtype):
+    values = np.array([2**62 + 1], dtype=dtype)
+    with pytest.raises(ValueError, match="integer fill_value"):
+        dc.asof_align([0], [0], values)
+    aligned = dc.asof_align([-1, 0], [0], values, fill_value=0).values
+    assert aligned.dtype == dtype
+    assert aligned.tolist() == [0, 2**62 + 1]
+
+
+@pytest.mark.parametrize("dtype", ["datetime64[ns]", "timedelta64[s]"])
+def test_nat_fill(dtype):
+    values = np.array([1], dtype=dtype)
+    result = dc.asof_align([0, 1], [1], values)
+    assert result.values.dtype == values.dtype
+    assert np.isnat(result.values[0])
+    assert result.values[1] == values[0]
+
+
+def test_structured_fill():
+    with pytest.raises(ValueError, match="Incompatible fill"):
+        dc.asof_align([0], [1], np.array([(1,)], dtype=[("a", int)]))
+
+
+def test_exact_nanosecond_gap_windows():
+    base = 1_700_000_000_000_000_001
+    times = np.arange(base, base + 40, 10)
+    result = dc.asof_align(times, times[[0, 2]], tolerance=0)
+    gaps = result.gap_windows(clock="log_ns", min_gap_duration=1e-8)
+    assert [(g.start_ns, g.end_ns) for g in gaps] == [
+        (base + 10, base + 20),
+        (base + 30, base + 40),
+    ]
+    for gap in gaps:
+        assert gap.start_s == gap.start_ns / 1e9
+        assert gap.end_s == gap.end_ns / 1e9
+    with pytest.raises(ValueError, match="non-negative"):
+        dc.asof_gap_windows([-1], [True])
+
+
+def test_signed_unsigned_extreme_nearest_and_tolerance():
+    target = np.array([0, 2**64 - 1], dtype=np.uint64)
+    source = np.array([-(2**63), 2**63 - 1], dtype=np.int64)
+    result = dc.asof_align(target, source, direction="nearest", tolerance=2**63 - 1)
+    assert result.indices.tolist() == [1, -1]
+    assert result.dt[0] == float(-(2**63 - 1))
+
+
+def test_unsigned_values_with_negative_integer_fill():
+    values = np.array([2**64 - 1], dtype=np.uint64)
+    result = dc.asof_align([0, 1], [1], values, fill_value=-1)
+    assert result.values.tolist() == [-1, 2**64 - 1]
+    assert result.values.dtype == object
+
+
+@pytest.mark.parametrize("dtype", [np.bool_, np.int64, np.uint8, np.float32])
+@pytest.mark.parametrize("fill", ["bad", b"bad"])
+def test_numeric_values_reject_text_fill(dtype, fill):
+    with pytest.raises(ValueError, match="Incompatible fill_value"):
+        dc.asof_align([0], [0], np.array([1], dtype=dtype), fill_value=fill)
+
+
+def test_nearest_uint64_above_int64_range():
+    base = 2**63 + 1
+    target = np.array([base + 2, base + 3], dtype=np.uint64)
+    source = np.array([base, base + 4], dtype=np.uint64)
+    aligned = dc.asof_align(target, source, direction="nearest")
+    np.testing.assert_array_equal(aligned.indices, [0, 1])
+    np.testing.assert_array_equal(aligned.dt, [2, -1])
