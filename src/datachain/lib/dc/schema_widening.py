@@ -1,13 +1,10 @@
 import keyword
-from collections.abc import Mapping
-from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar, get_args, get_origin
 
 from pydantic import BaseModel
 
 from datachain.error import UnionSchemaMismatchError
-from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import (
     DataModel,
     inherits_added_field,
@@ -29,17 +26,7 @@ from datachain.lib.schema.serialization import (
 from datachain.lib.schema.transform import same_type as _same_type
 from datachain.lib.signal_schema import SignalSchema, SignalSchemaError
 from datachain.lib.utils import DataChainColumnError
-from datachain.query.dataset import (
-    RowGenerator,
-    SQLGroupBy,
-    SQLJoin,
-    SQLMutate,
-    SQLSelect,
-    SQLSelectExcept,
-    SQLUnion,
-    UDFSignal,
-)
-from datachain.query.schema import C, Column
+from datachain.query.schema import Column
 from datachain.query.schema_sql import (
     added_field_expr,
     coerce_type,
@@ -60,120 +47,6 @@ T = TypeVar("T", bound="DataChain")
 @dataclass
 class _Side:
     add: dict[str, Any] = field(default_factory=dict)
-
-
-def _to_sql_type(t: Any) -> SQLType | None:
-    if isinstance(t, SQLType):
-        return t
-    if isinstance(t, type) and issubclass(t, SQLType):
-        return t()
-    return None
-
-
-def _step_label_sql_type(expr: Any, cols: Mapping[str, SQLType]) -> SQLType | None:
-    if (st := _to_sql_type(getattr(expr, "type", None))) is not None:
-        return st
-    if isinstance(elem := getattr(expr, "element", None), C) and elem.name in cols:
-        return cols[elem.name]
-    return None
-
-
-def _project_sql_cols(exprs: Any, cols: Mapping[str, SQLType]) -> dict[str, SQLType]:
-    out: dict[str, SQLType] = {}
-    for col in exprs:
-        if isinstance(col, (str, C)):
-            name = col.name if isinstance(col, C) else col
-            if name in cols:
-                out[name] = cols[name]
-        elif isinstance(col_name := getattr(col, "name", None), str):
-            inner = col.get_column() if hasattr(col, "get_column") else col
-            if (st := _step_label_sql_type(inner, cols)) is not None:
-                out[col_name] = st
-    return out
-
-
-def _apply_mutate_sql_types(
-    step: SQLMutate, cols: Mapping[str, SQLType]
-) -> dict[str, SQLType]:
-    schema_cols = set(step.new_schema.db_signals())
-    out = {k: v for k, v in cols.items() if k in schema_cols}
-    for arg in step.args:
-        if (st := _step_label_sql_type(arg, out)) is not None:
-            out[arg.name] = st
-        else:
-            out.pop(arg.name, None)
-    return out
-
-
-def _apply_udf_sql_types(
-    output: Mapping[str, Any], cols: Mapping[str, SQLType], *, reset: bool
-) -> dict[str, SQLType]:
-    out: dict[str, SQLType] = {} if reset else dict(cols)
-    for k, v in output.items():
-        if k.startswith("sys__"):
-            continue
-        if (st := _to_sql_type(v)) is not None:
-            out[k] = st
-        else:
-            out.pop(k, None)
-    return out
-
-
-def _apply_join_sql_types(step: SQLJoin) -> dict[str, SQLType]:
-    if step.right_renames is None:
-        return {}
-    joined = _query_sql_types(step.query1)
-    right_cols = _query_sql_types(step.query2)
-    renames = dict(step.right_renames)
-    for k, v in right_cols.items():
-        if (target := renames.get(k)) is not None:
-            joined[target] = v
-    for tc, _ in (*step.left_tags, *step.right_tags):
-        joined[tc] = SQLType.as_nullable(python_to_sql(str))
-    return joined
-
-
-def _apply_step_sql_types(step: Any, cols: dict[str, SQLType]) -> dict[str, SQLType]:
-    if isinstance(step, SQLUnion):
-        cols = _query_sql_types(step.query1)
-    elif isinstance(step, SQLSelect):
-        if step.args:
-            cols = _project_sql_cols(step.parse_cols(step.args), cols)
-    elif isinstance(step, SQLSelectExcept):
-        excluded = {
-            col.name if isinstance(col, C) else col
-            for col in step.parse_cols(step.args)
-            if isinstance(col, (str, C))
-        }
-        cols = {k: v for k, v in cols.items() if k not in excluded}
-    elif isinstance(step, SQLMutate):
-        cols = _apply_mutate_sql_types(step, cols)
-    elif isinstance(step, RowGenerator):
-        cols = _apply_udf_sql_types(step.udf.output, cols, reset=True)
-    elif isinstance(step, UDFSignal):
-        cols = _apply_udf_sql_types(step.udf.output, cols, reset=False)
-    elif isinstance(step, SQLGroupBy):
-        cols = _project_sql_cols((*step.group_by, *step.cols), cols)
-    elif isinstance(step, SQLJoin):
-        cols = _apply_join_sql_types(step)
-    return cols
-
-
-def _query_sql_types(
-    query: Any, allowed_cols: AbstractSet[str] | None = None
-) -> dict[str, SQLType]:
-    """Collect known physical SQL column types along a query without executing it."""
-    cols: dict[str, SQLType] = {}
-    if (step := query.starting_step) is not None:
-        version = step.dataset.get_version(step.dataset_version)
-        for k, v in (version.schema or {}).items():
-            if (st := _to_sql_type(v)) is not None:
-                cols[k] = st
-    for step in query.steps:
-        cols = _apply_step_sql_types(step, cols)
-    if allowed_cols is not None:
-        return {k: v for k, v in cols.items() if k in allowed_cols}
-    return cols
 
 
 def _common_model_base(
@@ -755,8 +628,8 @@ class _UnionSchemaWidener:
             {n.db_name for n in r_schema.graph.all_leaves},
         )
         self._sql_types = (
-            _query_sql_types(left._query, self._db_cols[0]),
-            _query_sql_types(right._query, self._db_cols[1]),
+            left._query.infer_sql_types(self._db_cols[0]),
+            right._query.infer_sql_types(self._db_cols[1]),
         )
         l_map = l_schema.values
         r_map = r_schema.values

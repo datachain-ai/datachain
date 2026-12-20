@@ -7,7 +7,8 @@ import string
 import subprocess
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from copy import copy
 from functools import wraps
 from types import GeneratorType
@@ -28,10 +29,8 @@ from sqlalchemy.sql.functions import count as sa_count
 from sqlalchemy.sql.selectable import (
     GenerativeSelect,
     Select,
-    SelectBase,
     TableClause,
 )
-from sqlalchemy.sql.visitors import replacement_traverse
 
 # Resolve parent packages before their children to keep import-lock ordering consistent.
 from datachain import json
@@ -88,6 +87,11 @@ from datachain.progress import (
 )
 from datachain.project import Project
 from datachain.query.merge_validate import MergeValidation
+from datachain.query.projection import (
+    bind_shared_names,
+    bind_subquery_cols,
+    compile_stage_projections,
+)
 from datachain.query.pushdown import _SYS, _names_sys, narrow_step
 from datachain.query.schema import (
     DEFAULT_DELIMITER,
@@ -115,6 +119,7 @@ if TYPE_CHECKING:
     from typing import Concatenate, Self
 
     from sqlalchemy.sql.schema import Table
+    from sqlalchemy.sql.selectable import SelectBase
     from typing_extensions import ParamSpec
 
     from datachain.catalog import Catalog
@@ -205,33 +210,6 @@ def step_result(
     return StepResult(
         query_generator=QueryGenerator(func=func, columns=tuple(columns)),
         dependencies=tuple(dependencies),
-    )
-
-
-def _bind_shared_names(cols: Iterable[Any], query: Select) -> tuple[Any, ...]:
-    """Bind bare names that several of the query's sources have, like both
-    sides of a join, to the columns the query selects under those names."""
-    seen: set[str] = set()
-    shared: set[str] = set()
-    for source in query.columns_clause_froms:
-        shared |= seen & set(source.c.keys())
-        seen |= set(source.c.keys())
-    names = {
-        name: c.element if isinstance(c, Label) else c
-        for name, c in query.selected_columns.items()
-        if name in shared
-    }
-    if not names:
-        return tuple(cols)
-
-    def bind(element):
-        if isinstance(element, C) and element.table is None:
-            return names.get(element.name)
-        return None
-
-    return tuple(
-        names.get(C(c).name, c) if isinstance(c, str) else map_sa_expr(c, bind)
-        for c in cols
     )
 
 
@@ -2241,7 +2219,9 @@ class SQLSelect(SQLClause):
     def apply_sql_clause(self, query) -> Select:
         subquery = query.subquery()
         args = [
-            subquery.c[str(c)] if isinstance(c, (str, C)) else c
+            subquery.c[str(c)]
+            if isinstance(c, (str, C))
+            else bind_subquery_cols(c, subquery)
             for c in self.parse_cols(self.args)
         ]
         if not args:
@@ -2297,23 +2277,7 @@ class SQLMutate(SQLClause):
             )
         ]
 
-        def bind(element, **_kwargs):
-            if isinstance(element, SelectBase):
-                return element
-            if (
-                isinstance(element, C)
-                and element.table is None
-                and (col := original_subquery.c.get(element.name)) is not None
-            ):
-                return (
-                    sqlalchemy.type_coerce(col, element.type)
-                    if not isinstance(element.type, sa.types.NullType)
-                    and element.type is not col.type
-                    else col
-                )
-            return None
-
-        mutated_cols = [replacement_traverse(arg, {}, bind) for arg in self.args]
+        mutated_cols = [bind_subquery_cols(arg, original_subquery) for arg in self.args]
 
         # Create intermediate subquery to properly handle window functions
         intermediate_query = sqlalchemy.select(*base_cols, *mutated_cols).select_from(
@@ -2342,7 +2306,7 @@ class SQLFilter(SQLClause):
 
     def apply_sql_clause(self, query: Select) -> Select:
         expressions = self.parse_cols(self.expressions)
-        return query.filter(*_bind_shared_names(expressions, query))
+        return query.filter(*bind_shared_names(expressions, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # WHERE applied after GROUP BY / LIMIT / OFFSET / DISTINCT would filter
@@ -2373,7 +2337,7 @@ class SQLOrderBy(SQLClause):
         args = self.parse_cols(self.args)
         if self.replace:
             query = query.order_by(None)
-        return query.order_by(*_bind_shared_names(args, query))
+        return query.order_by(*bind_shared_names(args, query))
 
     def requires_boundary(self, state: "QueryState") -> bool:
         # Re-ordering after LIMIT/OFFSET would change which rows are kept.
@@ -2455,7 +2419,7 @@ class SQLDistinct(SQLClause):
         return _expr_columns(self.args) if self.args else None
 
     def apply_sql_clause(self, query):
-        args = _bind_shared_names(self.args, query)
+        args = bind_shared_names(self.args, query)
         if self.dialect == "sqlite":
             return query.group_by(*args)
 
@@ -2969,6 +2933,106 @@ def _expr_columns(exprs: Iterable[Any]) -> set[str] | None:
                 # Window partition_by / order_by specs wrap the column name in .element.
                 names.add(name)
     return names
+
+
+def _to_sql_type(t: Any) -> SQLType | None:
+    if isinstance(t, SQLType):
+        return t
+    if isinstance(t, type) and issubclass(t, SQLType):
+        return t()
+    return None
+
+
+def _step_label_sql_type(expr: Any, cols: Mapping[str, SQLType]) -> SQLType | None:
+    if (st := _to_sql_type(getattr(expr, "type", None))) is not None:
+        return st
+    if isinstance(elem := getattr(expr, "element", None), C) and elem.name in cols:
+        return cols[elem.name]
+    return None
+
+
+def _project_sql_cols(exprs: Any, cols: Mapping[str, SQLType]) -> dict[str, SQLType]:
+    out: dict[str, SQLType] = {}
+    for col in exprs:
+        if isinstance(col, (str, C)):
+            name = col.name if isinstance(col, C) else col
+            if name in cols:
+                out[name] = cols[name]
+        elif isinstance(col_name := getattr(col, "name", None), str):
+            inner = col.get_column() if hasattr(col, "get_column") else col
+            if (st := _step_label_sql_type(inner, cols)) is not None:
+                out[col_name] = st
+    return out
+
+
+def _apply_mutate_sql_types(
+    step: SQLMutate, cols: Mapping[str, SQLType]
+) -> dict[str, SQLType]:
+    if (dropped := getattr(step, "dropped_cols", None)) is not None:
+        out = {k: v for k, v in cols.items() if k not in dropped}
+    else:
+        schema_cols = set(step.new_schema.db_signals())
+        out = {k: v for k, v in cols.items() if k in schema_cols}
+    for arg in step.args:
+        if (st := _step_label_sql_type(arg, cols)) is not None:
+            out[arg.name] = st
+        else:
+            out.pop(arg.name, None)
+    return out
+
+
+def _apply_udf_sql_types(
+    output: Mapping[str, Any], cols: Mapping[str, SQLType], *, reset: bool
+) -> dict[str, SQLType]:
+    out: dict[str, SQLType] = {} if reset else dict(cols)
+    for k, v in output.items():
+        if k.startswith("sys__"):
+            continue
+        if (st := _to_sql_type(v)) is not None:
+            out[k] = st
+        else:
+            out.pop(k, None)
+    return out
+
+
+def _apply_join_sql_types(step: SQLJoin) -> dict[str, SQLType]:
+    if step.right_renames is None:
+        return {}
+    joined = step.query1.infer_sql_types()
+    right_cols = step.query2.infer_sql_types()
+    renames = dict(step.right_renames)
+    for k, v in right_cols.items():
+        if (target := renames.get(k)) is not None:
+            joined[target] = v
+    for tc, _ in (*step.left_tags, *step.right_tags):
+        joined[tc] = SQLType.as_nullable(String())
+    return joined
+
+
+def _apply_step_sql_types(step: Any, cols: dict[str, SQLType]) -> dict[str, SQLType]:
+    if isinstance(step, SQLUnion):
+        cols = step.query1.infer_sql_types()
+    elif isinstance(step, SQLSelect):
+        if step.args:
+            cols = _project_sql_cols(step.parse_cols(step.args), cols)
+    elif isinstance(step, SQLSelectExcept):
+        excluded = {
+            col.name if isinstance(col, C) else col
+            for col in step.parse_cols(step.args)
+            if isinstance(col, (str, C))
+        }
+        cols = {k: v for k, v in cols.items() if k not in excluded}
+    elif isinstance(step, SQLMutate):
+        cols = _apply_mutate_sql_types(step, cols)
+    elif isinstance(step, RowGenerator):
+        cols = _apply_udf_sql_types(step.udf.output, cols, reset=True)
+    elif isinstance(step, UDFSignal):
+        cols = _apply_udf_sql_types(step.udf.output, cols, reset=False)
+    elif isinstance(step, SQLGroupBy):
+        cols = _project_sql_cols((*step.group_by, *step.cols), cols)
+    elif isinstance(step, SQLJoin):
+        cols = _apply_join_sql_types(step)
+    return cols
 
 
 class DatasetQuery:
@@ -3511,6 +3575,45 @@ class DatasetQuery:
         steps.extend(step.replace_sources(replacements) for step in self.steps)
         rewritten.steps = steps
         return cast("Self", rewritten)
+
+    def project_stages(
+        self,
+        stages: Sequence[Mapping[str, Any]],
+        output_cols: Sequence[str],
+        *,
+        stage0_outputs: Mapping[str, Any] | None = None,
+        reserved_names: AbstractSet[str] = frozenset(),
+    ) -> "Self":
+        """Apply ordered projection stages with automatic liveness pruning and
+        output-alias shadowing isolation."""
+        compiled, needs_barrier = compile_stage_projections(
+            stages,
+            output_cols,
+            stage0_outputs=stage0_outputs,
+            reserved_names=reserved_names,
+        )
+        query: Self = self
+        for stage_cols in compiled:
+            query = query.select(*stage_cols)
+        if needs_barrier:
+            query = query.select()
+        return query
+
+    def infer_sql_types(
+        self, allowed_cols: AbstractSet[str] | None = None
+    ) -> dict[str, SQLType]:
+        """Collect known physical ``SQLType``s produced without executing."""
+        cols: dict[str, SQLType] = {}
+        if (start := self.starting_step) is not None:
+            version = start.dataset.get_version(start.dataset_version)
+            for k, v in (version.schema or {}).items():
+                if (st := _to_sql_type(v)) is not None:
+                    cols[k] = st
+        for step in self.steps:
+            cols = _apply_step_sql_types(step, cols)
+        if allowed_cols is not None:
+            return {k: v for k, v in cols.items() if k in allowed_cols}
+        return cols
 
     @detach
     def select(self, *args, implicit_sys: bool = False, **kwargs) -> "Self":

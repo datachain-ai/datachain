@@ -132,11 +132,14 @@ def test_schema_sql_bridge_depends_only_downward() -> None:
         "datachain.delta",
         "datachain.data_storage",
     )
-    path = SRC_ROOT / "query" / "schema_sql.py"
-    violations = [
-        imp for imp in sorted(_runtime_imports(path)) if _matches_prefix(imp, forbidden)
-    ]
-    assert not violations, f"query/schema_sql.py upward imports: {violations}"
+    for bridge_rel in ("query/schema_sql.py", "query/projection.py"):
+        path = SRC_ROOT / bridge_rel
+        violations = [
+            imp
+            for imp in sorted(_runtime_imports(path))
+            if _matches_prefix(imp, forbidden)
+        ]
+        assert not violations, f"{bridge_rel} upward imports: {violations}"
 
 
 def test_signal_schema_no_top_level_file_import_or_added_columns_leak() -> None:
@@ -176,9 +179,14 @@ def test_signal_schema_no_top_level_file_import_or_added_columns_leak() -> None:
     widening = SRC_ROOT / "lib" / "dc" / "schema_widening.py"
     widening_imps = _runtime_imports(widening)
     assert not any(
-        _matches_prefix(imp, ("sqlalchemy", "datachain.lib.file"))
+        _matches_prefix(
+            imp, ("sqlalchemy", "datachain.lib.file", "datachain.query.dataset")
+        )
         for imp in widening_imps
-    ), f"schema_widening.py must not import sqlalchemy or lib.file: {widening_imps}"
+    ), (
+        f"schema_widening.py must not import sqlalchemy/lib.file/query.dataset: "
+        f"{widening_imps}"
+    )
     assert "dialect.name" not in widening.read_text(encoding="utf-8"), (
         "schema_widening.py must delegate dialect null lowering to query/schema_sql.py"
     )
