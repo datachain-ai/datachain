@@ -14,6 +14,7 @@ import sqlalchemy as sa
 
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.data_model import (
+    arm_selector,
     as_optional,
     resolve_added_columns_origin,
 )
@@ -23,6 +24,7 @@ from datachain.lib.schema.graph import (
     SchemaGraph,
     SchemaNode,
     SignalSchemaError,
+    tag_col,
 )
 from datachain.lib.schema.transform import KeyOverlayPlan
 from datachain.lib.signal_schema import SignalSchema
@@ -185,6 +187,32 @@ def promoted_tag_expr(ptag: PromotedTag, cols: Any) -> sa.ColumnElement:
     return _tag_case_expr(
         ptag.arm_tag, presence_predicate((ptag.source_col, ptag.match_arm), cols)
     )
+
+
+def lifted_tag_expr(node: SchemaNode) -> sa.ColumnElement | None:
+    """Tag for a required model read out of an optional or union parent, else None."""
+    if node.kind != "model" or node.model_cls is None or not node.guards:
+        return None
+    return _tag_case_expr(arm_selector(node.model_cls), node_presence_expr(node))
+
+
+def guarded_write_expr(node: SchemaNode, value: Any) -> Any:
+    """Gate a nested/union leaf write on ``node``'s active presence predicate."""
+    if node.guards:
+        fallback = None if node.is_nullable() else node_column(node)
+        value = sa.case((node_presence_expr(node), value), else_=fallback)
+    return sa.type_coerce(value, node_sql_type(node)) if node.is_nullable() else value
+
+
+def copy_node_columns(src_node: SchemaNode, dest_name: str) -> dict[str, Any]:
+    """Map ``src_node``'s leaves onto ``dest_name``."""
+    cols: dict[str, Any] = {
+        dest_name + leaf.db_name.removeprefix(src_node.db_name): node_column(leaf)
+        for leaf in src_node.iter_leaves()
+    }
+    if (tag := lifted_tag_expr(src_node)) is not None:
+        cols = {tag_col(dest_name): tag, **cols}
+    return cols
 
 
 def coerce_type(expr: Any, sql_type: Any) -> sa.ColumnElement:

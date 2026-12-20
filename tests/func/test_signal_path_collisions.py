@@ -440,7 +440,7 @@ def test_top_level_signal_rejects_dots_and_reserved_type_tag(
             lambda s: dc.read_values(id=[1], o=[Inner(x=7)], session=s).group_by(
                 o__x=func.count(), partition_by="o"
             ),
-            ("o.x", "o__x"),
+            ("o__x",),
         ),
     ],
     ids=[

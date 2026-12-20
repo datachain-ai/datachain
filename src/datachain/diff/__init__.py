@@ -200,7 +200,7 @@ def _plan_diff_keys(
                 # The key of a deleted row can be None.
                 schema, tag = make_model_optional(schema, name)
                 left = left._evolve(
-                    query=left._query.mutate(tag, new_schema=schema),
+                    query=left._query.mutate(tag),
                     signal_schema=schema,
                 )
 
