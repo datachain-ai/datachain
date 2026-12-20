@@ -9,12 +9,11 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import func as f
 from sqlalchemy.sql.elements import ColumnClause, ColumnElement
 from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.selectable import SelectBase
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain.hash_utils import hash_column_elements
 from datachain.lib.schema.graph import PromotedTag
 from datachain.query.dataset import Step, _expr_columns, step_result
+from datachain.query.schema import bind_to_subquery, iter_expr_nodes
 from datachain.query.schema_sql import promoted_tag_expr
 from datachain.sql import types as sql_types
 from datachain.sql.types import Boolean, Int64, SQLType
@@ -31,23 +30,6 @@ def _unique_label(prefix: str, existing_names: set[str]) -> str:
         candidate = f"{prefix}_{idx}"
     existing_names.add(candidate)
     return candidate
-
-
-def _bind_to_subquery(expr: ColumnElement, sub: sa.Subquery) -> ColumnElement:
-    """Bind unbound ColumnClause references inside ``expr`` to ``sub.c``."""
-
-    def bind(element, **_kwargs):
-        if isinstance(element, SelectBase):
-            return element
-        if (
-            isinstance(element, ColumnClause)
-            and element.table is None
-            and element.name in sub.c
-        ):
-            return sub.c[element.name]
-        return None
-
-    return replacement_traverse(expr, {}, bind)
 
 
 class _IsFinite(FunctionElement):
@@ -211,7 +193,7 @@ class SQLPairBy(Step):
         expr_cols = [
             el.name
             for expr in (self.score_expr, *(e for e, _, _ in self.tie_break))
-            for el in iterate(expr)
+            for el in iter_expr_nodes(expr)
             if isinstance(el, ColumnClause) and el.table is None and el.name
         ]
         tag_src = [self.value_tag_expr.source_col] if self.value_tag_expr else []
@@ -234,7 +216,7 @@ class SQLPairBy(Step):
             )
 
         s_label = _unique_label("__dc_pair_s", used)
-        bound_score = _bind_to_subquery(self.score_expr, src)
+        bound_score = bind_to_subquery(self.score_expr, src)
         is_int = _is_integer_score_type(bound_score.type)
         if not is_int and not (
             isinstance(bound_score.type, sql_types.Float)
@@ -258,7 +240,7 @@ class SQLPairBy(Step):
                 tb_name = raw_tb.name
             else:
                 tb_name = _unique_label(f"__dc_pair_tb_{idx}", used)
-                proj_cols.append(_bind_to_subquery(raw_tb, src).label(tb_name))
+                proj_cols.append(bind_to_subquery(raw_tb, src).label(tb_name))
             tb_specs.append((tb_name, is_desc, nulls_first))
 
         proj = sa.select(*proj_cols).select_from(src).subquery()

@@ -1,8 +1,19 @@
-from typing import Any, TypeAlias
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import Any, TypeAlias, TypeVar
 
 import sqlalchemy as sa
 from sqlalchemy import Float, Integer, cast
 from sqlalchemy.sql import func as sa_func
+from sqlalchemy.sql import operators as sa_ops
+from sqlalchemy.sql.elements import (
+    ClauseElement,
+    ColumnClause,
+    UnaryExpression,
+)
+from sqlalchemy.sql.selectable import Exists, SelectBase
+from sqlalchemy.sql.visitors import replacement_traverse
+
+_T = TypeVar("_T")
 
 DEFAULT_DELIMITER = "__"
 
@@ -88,4 +99,139 @@ def column_with_table(col: Column, table: Any) -> Column:
         return col
     return bind_column(
         col.name, col.type, table=table, signal_name=col.__dict__.get("_signal_name")
+    )
+
+
+def iter_expr_nodes(
+    expr: Any,
+    *,
+    stop_at: Callable[[Any], bool] | None = None,
+    children: Callable[[Any], Iterable[Any]] | None = None,
+) -> Iterator[Any]:
+    """Yield each distinct node in an expression DAG once in pre-order.
+
+    ``stop_at(node)`` skips ``node`` and its descendants. ``children(node)``
+    overrides default ``ClauseElement.get_children()`` traversal when walking
+    higher-level expression wrappers.
+    """
+    if expr is None:
+        return
+    seen: set[int] = set()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if (stop_at is not None and stop_at(node)) or (nid := id(node)) in seen:
+            continue
+        seen.add(nid)
+        yield node
+        if children is not None:
+            kids = tuple(children(node))
+        else:
+            get_children = getattr(node, "get_children", None)
+            kids = () if get_children is None else tuple(get_children())
+        stack.extend(reversed(kids))
+
+
+ORDER_MODIFIERS = (
+    sa_ops.asc_op,
+    sa_ops.desc_op,
+    sa_ops.nulls_first_op,
+    sa_ops.nulls_last_op,
+)
+
+
+def unwrap_order_modifiers(col: Any) -> tuple[Any, list[Any]]:
+    modifiers: list[Any] = []
+    node = col
+    while isinstance(node, UnaryExpression) and node.modifier in ORDER_MODIFIERS:
+        modifiers.append(node.modifier)
+        node = node.element
+    return node, modifiers
+
+
+def extract_order_flags(modifiers: Sequence[Any]) -> tuple[Any | None, Any | None]:
+    """Return ``(direction_op, nulls_op)`` extracted from order-modifier ops."""
+    direction = next(
+        (m for m in modifiers if m in (sa_ops.asc_op, sa_ops.desc_op)), None
+    )
+    nulls = next(
+        (m for m in modifiers if m in (sa_ops.nulls_first_op, sa_ops.nulls_last_op)),
+        None,
+    )
+    return direction, nulls
+
+
+def rebuild_children(node: ClauseElement, replace_child: Callable[[Any], Any]) -> Any:
+    def _replace(element: Any, **_: Any) -> Any:
+        return None if element is node else replace_child(element)
+
+    return replacement_traverse(node, {}, _replace)
+
+
+def walk_sa_dag(
+    root: Any,
+    *,
+    leaf: Callable[[Any], _T | None],
+    combine: Callable[[Any, Callable[[Any], _T]], _T],
+    cache: dict[int, _T] | None = None,
+) -> _T:
+    """Iterative post-order DAG walk over SQLAlchemy expressions with memoization."""
+    memo: dict[int, _T] = {} if cache is None else cache
+
+    def _run(start: Any) -> _T:
+        stack: list[tuple[Any, bool]] = [(start, False)]
+        while stack:
+            node, expanded = stack.pop()
+            nid = id(node)
+            if nid in memo:
+                continue
+            if not expanded:
+                if (res := leaf(node)) is not None:
+                    memo[nid] = res
+                else:
+                    stack.append((node, True))
+                    stack.extend((child, False) for child in node.get_children())
+            else:
+                memo[nid] = combine(
+                    node,
+                    lambda sub: memo[id(sub)] if id(sub) in memo else _run(sub),
+                )
+        return memo[id(start)]
+
+    return _run(root)
+
+
+def map_sa_expr(
+    expr: Any,
+    transform: Callable[[Any], Any | None],
+) -> Any:
+    """Clone ``expr`` iteratively with memoization, applying ``transform`` top-down."""
+    return walk_sa_dag(
+        expr,
+        leaf=lambda node: (
+            rep
+            if (rep := transform(node)) is not None
+            else (
+                node
+                if isinstance(node, (SelectBase, Exists))
+                or not isinstance(node, ClauseElement)
+                else None
+            )
+        ),
+        combine=rebuild_children,
+    )
+
+
+def bind_to_subquery(expr: Any, sub: Any) -> Any:
+    """Bind non-literal ``ColumnClause`` references in ``expr`` to ``sub.c``."""
+    return map_sa_expr(
+        expr,
+        lambda el: (
+            sub.c[el.name]
+            if isinstance(el, ColumnClause)
+            and not el.is_literal
+            and el.table is not sub
+            and el.name in sub.c
+            else None
+        ),
     )

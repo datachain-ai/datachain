@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from sqlalchemy import func as sa_func
 from sqlalchemy import literal as sa_literal
@@ -9,20 +9,9 @@ from datachain.lib.utils import DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import numeric
 
+from .binder import ExprBinder, promote_to_float
 from .conditional import _arg_is_non_null
-from .func import (
-    Func,
-    _is_null_literal,
-    _promote_to_float,
-    _resolve_expr_operand,
-    infer_col_type,
-)
-
-if TYPE_CHECKING:
-    from sqlalchemy import TableClause
-
-    from datachain import DataType
-    from datachain.lib.signal_schema import SignalSchema
+from .func import Func, _is_null_literal
 
 NumArgT = str | Column | ColumnExpr | Func | int | float
 
@@ -299,12 +288,9 @@ class _SafeDivideFunc(Func):
             result_type=float,
         )
 
-    def _validate_sql_func_columns(
-        self,
-        signals_schema: "SignalSchema | None",
-    ) -> None:
-        super()._validate_sql_func_columns(signals_schema)
-        if signals_schema is None:
+    def _validate_sql_func_columns(self, binder: ExprBinder) -> None:
+        super()._validate_sql_func_columns(binder)
+        if binder.schema is None:
             return
         cols: Any = self.cols
         for role, arg in zip(("num", "denom", "default"), cols, strict=False):
@@ -312,7 +298,7 @@ class _SafeDivideFunc(Func):
                 isinstance(arg, (int, float)) and not isinstance(arg, bool)
             ):
                 continue
-            col_type = infer_col_type(signals_schema, arg)
+            col_type = binder.type_of(arg)
             inner, _ = unwrap_optional(col_type)
             if inner not in (int, float):
                 type_name = getattr(inner, "__name__", str(inner))
@@ -321,34 +307,21 @@ class _SafeDivideFunc(Func):
                     f"got {type_name}"
                 )
 
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
-        if not self._has_default:
-            return True
-        return not _arg_is_non_null(self.cols[2], signals_schema)
+    def _can_be_null(self, binder: ExprBinder) -> bool:
+        return not self._has_default or not _arg_is_non_null(self.cols[2], binder)
 
     def _resolve_col(
         self,
         col: Any,
         sql_type: Any,
-        signals_schema: "SignalSchema | None",
-        table: "TableClause | None",
+        binder: ExprBinder,
         *,
         string_as_literal: bool = False,
     ) -> Any:
         if isinstance(col, (int, float)) and not isinstance(col, bool):
             return sa_literal(col)
-        if isinstance(col, (Func, ColumnElement)):
-            return _resolve_expr_operand(col, signals_schema, table)
         return super()._resolve_col(
-            col,
-            sql_type,
-            signals_schema,
-            table,
-            string_as_literal=string_as_literal,
+            col, sql_type, binder, string_as_literal=string_as_literal
         )
 
     def _build_func_col(
@@ -356,13 +329,16 @@ class _SafeDivideFunc(Func):
         cols: list[Any],
         args: list[Any],
         kwargs: dict[str, Any],
-        col_type: "DataType",
         sql_type: Any,
+        binder: ExprBinder,
     ) -> Any:
         quotient: Any = sa_func.divide(cols[0], sa_func.nullif(cols[1], 0))
         if not self._has_default:
             return quotient
-        return sa_func.coalesce(quotient, _promote_to_float(cols[2]))
+        is_null = isinstance(self.cols[2], (str, ColumnElement, Func)) and (
+            binder.without_assumed().can_be_null(self.cols[2])
+        )
+        return sa_func.coalesce(quotient, promote_to_float(cols[2], nullable=is_null))
 
 
 def safe_divide(

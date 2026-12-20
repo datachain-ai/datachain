@@ -12,105 +12,38 @@ from sqlalchemy import distinct as sa_distinct
 from sqlalchemy import func as sa_func
 from sqlalchemy import literal as sa_literal
 from sqlalchemy import null as sa_null
-from sqlalchemy.sql.elements import (
-    BindParameter,
-    ClauseElement,
-    ColumnClause,
-    ColumnElement,
-    FunctionFilter,
-    Label,
-    Null,
-    Over,
-    UnaryExpression,
-    WithinGroup,
-)
-from sqlalchemy.sql.functions import FunctionElement
+from sqlalchemy.sql.elements import BindParameter, ColumnElement, Label
 from sqlalchemy.sql.sqltypes import NullType as sa_NullType
-from sqlalchemy.sql.visitors import iterate
 
-from datachain.lib.convert.sql_to_python import sql_to_python
 from datachain.lib.data_model import (
-    NULLABLE_SCALARS,
     is_mapping_annotation,
+    is_nullable_scalar,
     is_sequence_annotation,
     unwrap_optional,
 )
 from datachain.lib.model_store import ModelStore
-from datachain.lib.schema.graph import lookup_node, multiarm_root_error
-from datachain.lib.utils import DataChainParamsError
+from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import aggregate
 from datachain.sql.types import DateTime as DCDateTime
 from datachain.sql.types import Float as DCFloat
 from datachain.sql.types import String as DCString
 
+from .binder import ExprBinder
 from .func import (
-    _SUBQUERY_TYPES,
     ColT,
     Func,
-    _enrich_and_bind,
     _is_null_literal,
-    _source_is_nullable,
     _TagAwareFunc,
-    expand_func_binds,
-    infer_col_type,
 )
-from .window import _ORDER_MODIFIERS, contains_window
+from .window import contains_unwindowed_aggregate, contains_window, has_order_modifier
 
 if TYPE_CHECKING:
-    from sqlalchemy.sql.selectable import TableClause
-
     from datachain import DataType
-    from datachain.lib.signal_schema import SignalSchema
 
 
 AggColT = str | Column | ColumnExpr | Func
 WhereT = ColumnExpr | Func
-
-
-_SQL_AGG_NAMES = frozenset(
-    str.split(
-        "count sum avg min max any_value collect xor_agg group_concat "
-        "aggregate_strings json_group_array json_agg json_object_agg "
-        "count_distinct stddev stddev_samp stddev_pop var_samp var_pop "
-        "variance arg_max arg_min argmax argmin array_agg string_agg "
-        "bool_and bool_or every bit_and bit_or bit_xor median mode "
-        "percentile_cont percentile_disc total avgif countif sumif "
-        "grouparray uniq uniqexact"
-    )
-)
-
-
-def _any_in_expr(
-    obj: Any,
-    predicate: Callable[[Any], bool],
-    *,
-    skip_windowed: bool = False,
-) -> bool:
-    if isinstance(obj, _SUBQUERY_TYPES) or (
-        skip_windowed
-        and (
-            isinstance(obj, Over) or (isinstance(obj, Func) and obj.window is not None)
-        )
-    ):
-        return False
-    if predicate(obj):
-        return True
-    if isinstance(obj, Func):
-        children: Any = (*obj.cols, *obj.args, *obj.kwargs.values())
-    elif isinstance(obj, BindParameter):
-        children = (obj.value,)
-    elif isinstance(obj, dict):
-        children = obj.values()
-    elif isinstance(obj, (tuple, list)):
-        children = obj
-    elif isinstance(obj, ClauseElement):
-        children = obj.get_children()
-    else:
-        return False
-    return any(
-        _any_in_expr(c, predicate, skip_windowed=skip_windowed) for c in children
-    )
 
 
 class _ConditionalAggFunc(Func):
@@ -142,7 +75,7 @@ class _ConditionalAggFunc(Func):
                     f"{name}() 'where' must be a column expression or Func, "
                     f"got {type(where).__name__}"
                 )
-            if _has_order_modifier(where):
+            if has_order_modifier(where):
                 raise DataChainParamsError(
                     f"{name}() 'where' cannot use ordering modifiers "
                     "(.asc()/.desc()/nulls_first()/nulls_last())"
@@ -151,7 +84,7 @@ class _ConditionalAggFunc(Func):
                 raise DataChainParamsError(
                     f"{name}() 'where' cannot contain window functions"
                 )
-            if _contains_unwindowed_aggregate(where):
+            if contains_unwindowed_aggregate(where):
                 raise DataChainParamsError(
                     f"{name}() 'where' cannot contain aggregate functions"
                 )
@@ -174,19 +107,16 @@ class _ConditionalAggFunc(Func):
     def where(self) -> WhereT | None:
         return self.kwargs.get("where")
 
-    def _validate_sql_func_columns(
-        self,
-        signals_schema: "SignalSchema | None",
-    ) -> None:
-        super()._validate_sql_func_columns(signals_schema)
+    def _validate_sql_func_columns(self, binder: ExprBinder) -> None:
+        super()._validate_sql_func_columns(binder)
         if (
-            signals_schema is None
+            binder.schema is None
             or self.where is None
             or self._allow_non_scalar_with_where
             or not self.cols
         ):
             return
-        col_type = infer_col_type(signals_schema, self.cols[0])
+        col_type = binder.type_of(self.cols[0])
         if _is_non_scalar_type(col_type):
             type_name = getattr(col_type, "__name__", str(col_type))
             raise DataChainParamsError(
@@ -194,81 +124,45 @@ class _ConditionalAggFunc(Func):
                 f"expression, got {type_name}"
             )
 
-    def _resolve_where(
-        self,
-        signals_schema: "SignalSchema | None",
-        table: "TableClause | None",
-    ) -> ColumnElement[Any]:
+    def _can_be_null(self, binder: ExprBinder) -> bool:
+        if self._nullable is True:
+            if binder.schema is None:
+                return True
+            return is_nullable_scalar(unwrap_optional(binder.func_type(self))[0])
+        return super()._can_be_null(binder)
+
+    def _resolve_where(self, binder: ExprBinder) -> ColumnElement[Any]:
         where = self.where
         assert where is not None
-        if isinstance(where, Func):
-            if signals_schema is not None:
-                res_type = where.get_result_type(signals_schema)
-                if unwrap_optional(res_type)[0] is not bool:
-                    raise DataChainParamsError(
-                        f"{self.name}() 'where' must evaluate to bool, "
-                        f"got {getattr(res_type, '__name__', str(res_type))}"
-                    )
-            cond: ColumnElement[Any] = where.get_column(signals_schema, table=table)
-        else:
-            cond = where
-
-        cond = expand_func_binds(cond, signals_schema, table=table)
+        if binder.schema is None:
+            return binder.func_col(where) if isinstance(where, Func) else where
+        try:
+            bound = binder.as_strict().bind(where)
+        except DataChainColumnError as exc:
+            if "has no single column" in str(exc) and "Union" not in str(exc):
+                raise DataChainParamsError(
+                    f"Function {self.name} doesn't support complex object "
+                    f"columns like '{exc.col_name}'. Use a leaf field (e.g., "
+                    f"'{exc.col_name}.path') or use UDFs to operate on complex objects."
+                ) from exc
+            raise
+        cond: ColumnElement[Any] = bound.sa_expr
         while isinstance(cond, Label):
             cond = cond.element
-        cond = _enrich_and_bind(cond, signals_schema, table, normalize_sa_cols=True)
-        if signals_schema is None:
-            return cond
-
-        stack: list[ClauseElement] = [cond]
-        while stack:
-            node = stack.pop()
-            if isinstance(node, _SUBQUERY_TYPES):
-                continue
-            if isinstance(node, ColumnClause) and not node.is_literal:
-                if node.table is not None and node.table is not table:
-                    continue
-                col_node = lookup_node(
-                    signals_schema.graph, node.name, allow_dunder=True
-                )
-                if col_node is None or col_node.is_type_tag:
-                    continue
-                if (err := multiarm_root_error(col_node.dotted, col_node)) is not None:
-                    raise err
-                if ModelStore.is_pydantic(unwrap_optional(col_node.typ)[0]):
-                    raise DataChainParamsError(
-                        f"Function {self.name} doesn't support complex object "
-                        f"columns like '{col_node.dotted}'. Use a leaf field (e.g., "
-                        f"'{col_node.dotted}.path') or use UDFs to operate on complex "
-                        "objects."
-                    )
-                continue
-            stack.extend(c for c in node.get_children() if isinstance(c, ClauseElement))
-
-        if not isinstance(where, Func):
-            got: Any = (
-                None
-                if _is_null_literal(cond)
-                else bool
-                if isinstance(cond.type, sa_NullType)
-                else sql_to_python(cond)
+        if _is_null_literal(cond) or (
+            bound.py_type is not Any and unwrap_optional(bound.py_type)[0] is not bool
+        ):
+            got = None if _is_null_literal(cond) else bound.py_type
+            raise DataChainParamsError(
+                f"{self.name}() 'where' must evaluate to bool, "
+                f"got {getattr(got, '__name__', str(got))}"
             )
-            if got is not bool:
-                raise DataChainParamsError(
-                    f"{self.name}() 'where' must evaluate to bool, "
-                    f"got {getattr(got, '__name__', str(got))}"
-                )
         return cond
 
-    def _resolve_kwargs(
-        self,
-        sql_type: Any,
-        signals_schema: "SignalSchema | None",
-        table: "TableClause | None",
-    ) -> dict[str, Any]:
+    def _resolve_kwargs(self, sql_type: Any, binder: ExprBinder) -> dict[str, Any]:
         if self.where is None:
-            return super()._resolve_kwargs(sql_type, signals_schema, table)
-        return {"where": self._resolve_where(signals_schema, table)}
+            return super()._resolve_kwargs(sql_type, binder)
+        return {"where": self._resolve_where(binder)}
 
     def _apply_where(
         self,
@@ -284,11 +178,11 @@ class _ConditionalAggFunc(Func):
         cols: list[Any],
         args: list[Any],
         kwargs: dict[str, Any],
-        col_type: "DataType",
         sql_type: Any,
+        binder: ExprBinder,
     ) -> Any:
         if "where" not in kwargs:
-            return super()._build_func_col(cols, args, kwargs, col_type, sql_type)
+            return super()._build_func_col(cols, args, kwargs, sql_type, binder)
         return self.inner(self._apply_where(cols[0] if cols else None, kwargs["where"]))
 
 
@@ -312,15 +206,14 @@ class _CountFunc(_TagAwareFunc, _ConditionalAggFunc):
         self,
         tag: Column,
         label: str | None,
-        signals_schema: "SignalSchema",
-        table: Any = None,
+        binder: ExprBinder,
     ) -> Column:
         arg: ColumnElement[Any] = (
-            self._apply_where(tag, self._resolve_where(signals_schema, table))
+            self._apply_where(tag, self._resolve_where(binder))
             if self.where is not None
             else tag
         )
-        return self._finalize_column(sa_func.count(arg), Integer, label, signals_schema)
+        return self._finalize_column(sa_func.count(arg), Integer, label, binder)
 
 
 def count(col: AggColT | None = None, *, where: WhereT | None = None) -> Func:
@@ -366,6 +259,7 @@ def count(col: AggColT | None = None, *, where: WhereT | None = None) -> Func:
         where=where,
         result_type=int,
         supports_window=True,
+        nullable=False,
     )
 
 
@@ -532,8 +426,8 @@ class _AnyValueFunc(_ConditionalAggFunc):
         cols: list[Any],
         args: list[Any],
         kwargs: dict[str, Any],
-        col_type: "DataType",
         sql_type: Any,
+        binder: ExprBinder,
     ) -> Any:
         if "where" not in kwargs:
             return self.inner(*cols)
@@ -620,7 +514,12 @@ def collect(col: AggColT) -> Func:
           expression type.
     """
     return Func(
-        "collect", inner=aggregate.collect, cols=[col], is_array=True, is_agg=True
+        "collect",
+        inner=aggregate.collect,
+        cols=[col],
+        is_array=True,
+        is_agg=True,
+        nullable=False,
     )
 
 
@@ -693,25 +592,6 @@ def xor_agg(col: str | Column | ColT) -> Func:
     )
 
 
-class _AggFunc(Func):
-    """Aggregate ``Func`` with first-column typing and explicit nullability."""
-
-    _nullable = True
-    is_agg = True
-
-    def _result_type_from_db_cols(
-        self, signals_schema: "SignalSchema"
-    ) -> "DataType | None":
-        return infer_col_type(signals_schema, self.cols[0]) if self.cols else None
-
-
-def _has_order_modifier(expr: Any) -> bool:
-    return _any_in_expr(
-        expr,
-        lambda n: isinstance(n, UnaryExpression) and n.modifier in _ORDER_MODIFIERS,
-    )
-
-
 def _is_non_scalar_type(typ: Any) -> bool:
     inner, _ = unwrap_optional(typ)
     if get_origin(inner) is Annotated:
@@ -735,6 +615,14 @@ class _ArgExtremumFunc(_ConditionalAggFunc):
 
     _nullable = True
     _allow_non_scalar_with_where = True
+    is_agg = True
+
+    def _can_be_null(self, binder: ExprBinder) -> bool:
+        # Array/JSON results coalesce to [] / {} on empty/all-null groups in both
+        # SQLite and ClickHouse, so only nullable-scalar results can be NULL.
+        if binder.schema is None:
+            return True
+        return is_nullable_scalar(unwrap_optional(binder.func_type(self))[0])
 
     def __init__(
         self,
@@ -745,7 +633,7 @@ class _ArgExtremumFunc(_ConditionalAggFunc):
         where: WhereT | None = None,
     ) -> None:
         for role, col in zip(("order", "tie_break"), cols[1:], strict=False):
-            if _has_order_modifier(col):
+            if has_order_modifier(col):
                 raise DataChainParamsError(
                     f"{name}() '{role}' cannot use ordering modifiers "
                     "(.asc()/.desc()/nulls_first()/nulls_last())"
@@ -758,20 +646,15 @@ class _ArgExtremumFunc(_ConditionalAggFunc):
             supports_window=False,
         )
 
-    def _result_type_from_db_cols(
-        self, signals_schema: "SignalSchema"
-    ) -> "DataType | None":
-        return infer_col_type(signals_schema, self.cols[0]) if self.cols else None
+    def _result_type_from_db_cols(self, binder: ExprBinder) -> "DataType | None":
+        return self._child_binder(binder).type_of(self.cols[0]) if self.cols else None
 
-    def _validate_sql_func_columns(
-        self,
-        signals_schema: "SignalSchema | None",
-    ) -> None:
-        super()._validate_sql_func_columns(signals_schema)
-        if not signals_schema:
+    def _validate_sql_func_columns(self, binder: ExprBinder) -> None:
+        super()._validate_sql_func_columns(binder)
+        if binder.schema is None:
             return
         for role, arg in zip(("order", "tie_break"), self.cols[1:], strict=False):
-            col_type = infer_col_type(signals_schema, arg)
+            col_type = binder.type_of(arg)
             if _is_non_scalar_type(col_type):
                 type_name = getattr(col_type, "__name__", str(col_type))
                 raise DataChainParamsError(
@@ -784,8 +667,8 @@ class _ArgExtremumFunc(_ConditionalAggFunc):
         cols: list[Any],
         args: list[Any],
         kwargs: dict[str, Any],
-        col_type: "DataType",
         sql_type: Any,
+        binder: ExprBinder,
     ) -> Any:
         if "where" not in kwargs:
             return self.inner(*cols)
@@ -1014,7 +897,7 @@ def first(col: AggColT) -> Func:
           in the specified order.
         - The result column will have the same type as the input expression.
     """
-    return Func("first", inner=sa_func.first_value, cols=[col], is_window=True)
+    return Func("first", inner=aggregate.first_value, cols=[col], is_window=True)
 
 
 _MAX_INT64 = (1 << 63) - 1
@@ -1079,33 +962,6 @@ def _is_compatible_literal(value: Any, expected_type: Any) -> bool:
     )
 
 
-def _expr_contains_null(expr: ColumnElement[Any]) -> bool:
-    return any(
-        isinstance(el, Null) or (isinstance(el, BindParameter) and el.value is None)
-        for el in iterate(expr)
-    )
-
-
-def _is_sql_aggregate(obj: Any) -> bool:
-    if isinstance(obj, (FunctionFilter, WithinGroup)):
-        return True
-    if not isinstance(obj, FunctionElement):
-        return False
-    name = (getattr(obj, "name", None) or "").lower()
-    if name in ("min", "max"):
-        # Multi-argument min(a, b) / max(a, b) is scalar in SQLite.
-        return len(obj.clauses) <= 1
-    return name in _SQL_AGG_NAMES
-
-
-def _contains_unwindowed_aggregate(obj: Any) -> bool:
-    return _any_in_expr(
-        obj,
-        lambda n: _is_sql_aggregate(n) or (isinstance(n, Func) and n.is_agg),
-        skip_windowed=True,
-    )
-
-
 class _LagLeadFunc(Func):
     """Window ``lag``/``lead`` function with nullability and default validation.
 
@@ -1134,8 +990,8 @@ class _LagLeadFunc(Func):
                 f"{name}() offset must be a non-negative integer within 64-bit range, "
                 f"got {offset!r}"
             )
-        if _contains_unwindowed_aggregate(col) or (
-            default is not None and _contains_unwindowed_aggregate(default)
+        if contains_unwindowed_aggregate(col) or (
+            default is not None and contains_unwindowed_aggregate(default)
         ):
             raise DataChainParamsError(
                 f"{name}() cannot contain unwindowed aggregate functions; "
@@ -1158,13 +1014,9 @@ class _LagLeadFunc(Func):
     def _default(self) -> Any:
         return self.args[1] if len(self.args) > 1 else None
 
-    def _validate_default(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType",
-    ) -> None:
+    def _validate_nullable(self, binder: ExprBinder, col_type: "DataType") -> None:
         default = self._default
-        if default is None:
+        if binder.schema is None or default is None:
             return
         inner, _ = unwrap_optional(col_type)
         if isinstance(default, (ColumnElement, Func)):
@@ -1174,7 +1026,7 @@ class _LagLeadFunc(Func):
                 and isinstance(default.type, sa_NullType)
             ):
                 return
-            default_type = infer_col_type(signals_schema, default)
+            default_type = binder.type_of(default)
             default_inner, _ = unwrap_optional(default_type)
             compatible = default_inner == inner or (
                 inner is float and default_inner is int
@@ -1191,40 +1043,25 @@ class _LagLeadFunc(Func):
                 f"with column type {col_name}"
             )
 
-    def is_nullable_result(
-        self,
-        signals_schema: "SignalSchema | None",
-        col_type: "DataType | None" = None,
-    ) -> bool:
-        if signals_schema is None:
+    def _can_be_null(self, binder: ExprBinder) -> bool:
+        if binder.schema is None:
             return False
-        if col_type is None:
-            col_type = self.get_result_type(signals_schema)
-        self._validate_default(signals_schema, col_type)
-        default = self._default
-        inner, _ = unwrap_optional(col_type)
-        if inner not in NULLABLE_SCALARS:
-            return False
-        if self._offset == 0:
-            return super().is_nullable_result(signals_schema, col_type)
-        if (
-            default is None
-            or (isinstance(default, ColumnElement) and _expr_contains_null(default))
-            or (
+        if self._offset != 0:
+            default = self._default
+            if default is None or (
                 isinstance(default, (ColumnElement, Func))
-                and _source_is_nullable(default, signals_schema)
-            )
-        ):
-            return True
-        return super().is_nullable_result(signals_schema, col_type)
+                and self._child_binder(binder).can_be_null(default)
+            ):
+                return True
+        return super()._can_be_null(binder)
 
     def _build_func_col(
         self,
         cols: list[Any],
         args: list[Any],
         kwargs: dict[str, Any],
-        col_type: "DataType",
         sql_type: Any,
+        binder: ExprBinder,
     ) -> Any:
         sql_args: list[Any] = [args[0]]
         if len(args) > 1 and self._offset != 0:
@@ -1262,8 +1099,8 @@ def lag(col: AggColT, offset: int = 1, default: Any = None) -> Func:
 
     Notes:
         - Any `rows` or `range_` frame on the window is ignored for `lag`.
-        - Collection (`list`) columns are not wrapped in `Optional`; boundary
-          rows yield `None` locally and `[]` in Studio/distributed execution.
+        - Boundary rows yield `None` when `default` is `None` (collection
+          columns yield `None` locally and `[]` in Studio/ClickHouse).
     """
     return _LagLeadFunc(
         "lag", inner=aggregate.lag, col=col, offset=offset, default=default
@@ -1299,8 +1136,8 @@ def lead(col: AggColT, offset: int = 1, default: Any = None) -> Func:
 
     Notes:
         - Any `rows` or `range_` frame on the window is ignored for `lead`.
-        - Collection (`list`) columns are not wrapped in `Optional`; boundary
-          rows yield `None` locally and `[]` in Studio/distributed execution.
+        - Boundary rows yield `None` when `default` is `None` (collection
+          columns yield `None` locally and `[]` in Studio/ClickHouse).
     """
     return _LagLeadFunc(
         "lead", inner=aggregate.lead, col=col, offset=offset, default=default

@@ -20,10 +20,8 @@ from datachain.sql.types import Boolean, Float
 from datachain.sql.utils import compiler_not_implemented
 
 if TYPE_CHECKING:
-    from datachain import DataType
     from datachain.func.aggregate import AggColT
     from datachain.func.func import ColT
-    from datachain.lib.signal_schema import SignalSchema
 
 _CH_NULL_F64 = "CAST(NULL AS Nullable(Float64))"
 
@@ -253,17 +251,6 @@ def register_sqlite_functions(conn: Any, create_fn: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-class _PassKFunc(Func):
-    """``pass_at_k`` / ``pass_hat_k`` always emit nullable float columns."""
-
-    def is_nullable_result(
-        self,
-        signals_schema: SignalSchema | None,
-        col_type: DataType | None = None,
-    ) -> bool:
-        return True
-
-
 def _unwrap_label(expr: Any) -> Any:
     while isinstance(expr, Label):
         expr = expr.element
@@ -327,7 +314,9 @@ def _pass_k(
             k_arg,
         )
 
-    return _PassKFunc(name, inner=_inner, cols=cols, args=[k], result_type=float)
+    return Func(
+        name, inner=_inner, cols=cols, args=[k], result_type=float, nullable=True
+    )
 
 
 def pass_at_k(

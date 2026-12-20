@@ -582,7 +582,7 @@ def test_aggregate_where_all_ten_aggregates_and_empty_groups(test_session):
     cnt_cols = ("cnt", "cnt_opt", "cnt_tags", "cnt_meta", "cd_tag")
     assert all(schema[k] is int for k in cnt_cols)
     assert schema["av_tags"] == list[int] and schema["best_tags"] == list[int]
-    assert schema["av_meta"] is dict and schema["best_meta"] is dict
+    assert schema["av_meta"] == dict[str, int] and schema["best_meta"] == dict[str, int]
     opt_cols = {
         "total": int,
         "mean": float,

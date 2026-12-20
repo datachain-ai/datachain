@@ -14,10 +14,14 @@ from sqlalchemy.sql.elements import (
     UnaryExpression,
 )
 from sqlalchemy.sql.functions import FunctionElement
-from sqlalchemy.sql.selectable import Select, SelectBase
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
+from sqlalchemy.sql.selectable import Select
 
 from datachain.hash_utils import hash_column_elements
+from datachain.query.schema import (
+    bind_to_subquery,
+    iter_expr_nodes,
+    unwrap_order_modifiers,
+)
 from datachain.sql.types import Float, Int64, SQLType
 from datachain.sql.utils import compiler_not_implemented
 
@@ -53,39 +57,10 @@ def _compile_datetime_diff_seconds_clickhouse(element, compiler, **kwargs):
     return f"(dateDiff('microsecond', {start_sql}, {end_sql}) / 1000000.0)"
 
 
-def _bind_to_subquery(expr: ColumnElement, sub: sa.Subquery) -> ColumnElement:
-    """Bind ColumnClause references inside ``expr`` to ``sub.c``."""
-
-    def bind(element, **_kwargs):
-        if isinstance(element, SelectBase):
-            return element
-        if (
-            isinstance(element, ColumnClause)
-            and not element.is_literal
-            and element.table is not sub
-            and element.name in sub.c
-        ):
-            return sub.c[element.name]
-        return None
-
-    return replacement_traverse(expr, {}, bind)
-
-
 def _group_runs_order_col(expr: ColumnElement) -> ColumnElement:
     """Apply explicit ``NULLS LAST`` unless the caller specified NULL placement."""
-    cur: Any = expr
-    has_nulls = False
-    while isinstance(cur, UnaryExpression) and cur.modifier in (
-        sa_ops.asc_op,
-        sa_ops.desc_op,
-        sa_ops.nulls_first_op,
-        sa_ops.nulls_last_op,
-    ):
-        if cur.modifier in (sa_ops.nulls_first_op, sa_ops.nulls_last_op):
-            has_nulls = True
-            break
-        cur = cur.element
-    if has_nulls:
+    _, mods = unwrap_order_modifiers(expr)
+    if any(m in (sa_ops.nulls_first_op, sa_ops.nulls_last_op) for m in mods):
         return expr
     if isinstance(expr, UnaryExpression) and expr.modifier in (
         sa_ops.asc_op,
@@ -107,7 +82,7 @@ def _referenced_subquery_cols(
     names: list[str] = []
     seen: set[str] = set()
     for expr in exprs:
-        for el in iterate(expr):
+        for el in iter_expr_nodes(expr):
             if (
                 isinstance(el, ColumnClause)
                 and not el.is_literal
@@ -172,7 +147,7 @@ class SQLGroupRuns(Step):
             if name not in step1_col_names:
                 step1_col_names.append(name)
 
-        bound_where = _bind_to_subquery(self.where, src)
+        bound_where = bind_to_subquery(self.where, src)
         cond_expr = sa.case((bound_where, sa.literal(1)), else_=sa.literal(0)).label(
             "__dc_run_cond"
         )
@@ -187,7 +162,7 @@ class SQLGroupRuns(Step):
     def _build_step2(self, step1: sa.Subquery) -> sa.Subquery:
         partition_step1 = [step1.c[name] for name in self.partition_cols]
         order_step1 = [
-            _group_runs_order_col(_bind_to_subquery(expr, step1))
+            _group_runs_order_col(bind_to_subquery(expr, step1))
             for expr in self.order_by
         ]
 
@@ -246,7 +221,7 @@ class SQLGroupRuns(Step):
             )
             partition_lag = [lag_sub.c[name] for name in self.partition_cols]
             order_lag = [
-                _group_runs_order_col(_bind_to_subquery(expr, lag_sub))
+                _group_runs_order_col(bind_to_subquery(expr, lag_sub))
                 for expr in self.order_by
             ]
             grp_expr = (
@@ -277,7 +252,7 @@ class SQLGroupRuns(Step):
     def _build_step3(self, step2: sa.Subquery) -> sa.Subquery:
         partition_step2 = [step2.c[name] for name in self.partition_cols]
         agg_cols_step3 = [
-            _bind_to_subquery(agg_expr, step2) for agg_expr in self.aggregates
+            bind_to_subquery(agg_expr, step2) for agg_expr in self.aggregates
         ]
 
         step3_selects: list[ColumnElement] = [*partition_step2]

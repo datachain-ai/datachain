@@ -489,9 +489,7 @@ def test_pair_by_score_expressions_and_int_scores(test_session):
         func.case((C("ir") > 2, 1.0), else_=C("a")),
         func.case((C("ir") > 2, 1.0), else_=C("a")) + 1,
     ):
-        with pytest.raises(
-            DataChainParamsError, match="Statement values must be of the same type"
-        ):
+        with pytest.raises(DataChainParamsError, match="same type"):
             _p(bad_func_case)
 
     # Nullable func.cast score end-to-end.
@@ -761,16 +759,8 @@ def test_pair_by_validation_errors(test_session):
 
 @pytest.mark.parametrize("param", ["score", "tie_break"])
 def test_pair_by_rejects_aggregates_and_windows(test_session, param):
-    class _CustomAggFunc(Func):
-        is_agg = True
-
     ch = _read(test_session, g=["g1", "g1"], r=[1.0, 0.0], ir=[1, 2], u=["u1", "u2"])
     w = func.window(partition_by="g", order_by="u")
-    agg_with_flag = Func("custom_agg", inner=lambda c: c, cols=["r"], is_agg=True)
-    agg_win_flag = Func("custom_win_agg", inner=lambda c: c, cols=["r"])
-    agg_win_flag.supports_window = True
-    win_callable = Func("custom_win", inner=lambda c: c, cols=["r"])
-    win_callable.has_window = lambda: True  # type: ignore[attr-defined]
     bad = [
         func.sum("r"),
         func.count(),
@@ -786,12 +776,16 @@ def test_pair_by_rejects_aggregates_and_windows(test_session, param):
         func.collect("r"),
         func.concat("u"),
         func.xor_agg("ir"),
+        func.arg_min("r", "u"),
+        func.arg_max("r", "u"),
         func.row_number(),
         func.row_number().over(w),
         func.rank(),
         func.rank().over(w),
         func.dense_rank().over(w),
         func.first("r").over(w),
+        func.lag("r").over(w),
+        func.lead("r").over(w),
         1 + func.sum("r"),
         func.cast(func.row_number().over(w), float),
         func.case((func.row_number().over(w) == 1, 1.0), else_=0.0),
@@ -799,10 +793,8 @@ def test_pair_by_rejects_aggregates_and_windows(test_session, param):
         sa.func.sum(C("r")),
         sa.func.row_number(),
         sa.func.row_number().over(partition_by=C("g"), order_by=C("u")),
-        _CustomAggFunc("custom_sub_agg", inner=lambda c: c, cols=["r"]),
-        agg_with_flag,
-        agg_win_flag,
-        win_callable,
+        Func("custom_agg", inner=lambda c: c, cols=["r"], is_agg=True),
+        Func("custom_win", inner=lambda c: c, cols=["r"], is_window=True),
     ]
     if param == "tie_break":
         bad.append(sa.desc(sa.func.sum(C("r"))))

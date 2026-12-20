@@ -230,6 +230,34 @@ def _is_docstring_constant(tree: ast.AST, target: ast.Constant) -> bool:
     return False
 
 
+def test_func_and_sa_compat_boundaries() -> None:
+    sa_compat = SRC_ROOT / "sql" / "sa_compat.py"
+    frame_tokens = ("FrameClause", "lower_type", "upper_type")
+    frame_leaks = [
+        str(p.relative_to(SRC_ROOT))
+        for p in sorted(SRC_ROOT.rglob("*.py"))
+        if p != sa_compat
+        and any(tok in p.read_text(encoding="utf-8") for tok in frame_tokens)
+    ]
+    assert not frame_leaks, (
+        f"SQLAlchemy 2.0/2.1 frame internals outside sql/sa_compat.py: {frame_leaks}"
+    )
+
+    compiles_in_func = [
+        str(p.relative_to(SRC_ROOT))
+        for p in sorted((SRC_ROOT / "func").glob("*.py"))
+        if "@compiles" in p.read_text(encoding="utf-8")
+    ]
+    assert not compiles_in_func, (
+        f"Dialect @compiles hooks belong in datachain.sql, not func: {compiles_in_func}"
+    )
+
+    group_by = SRC_ROOT / "lib" / "dc" / "group_by.py"
+    assert not any(
+        _matches_prefix(imp, ("sqlalchemy",)) for imp in _runtime_imports(group_by)
+    ), "lib/dc/group_by.py must use func.window.inspect_expr instead of SQLAlchemy"
+
+
 def test_schema_package_has_no_import_cycles() -> None:
     all_files = sorted(SRC_ROOT.rglob("*.py"))
     mods = {_module_name(p): p for p in all_files}
@@ -284,6 +312,8 @@ def test_schema_package_has_no_import_cycles() -> None:
         "datachain.lib.schema",
         "datachain.lib.signal_schema",
         "datachain.error",
+        "datachain.func",
+        "datachain.sql.sa_compat",
         "datachain.query.merge_validate",
         "datachain.data_storage.codec",
     )

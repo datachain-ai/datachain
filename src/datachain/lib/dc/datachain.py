@@ -23,9 +23,8 @@ from typing import (
 
 import sqlalchemy
 from pydantic import BaseModel
-from sqlalchemy.sql.elements import BindParameter, UnaryExpression
+from sqlalchemy.sql.elements import UnaryExpression
 from sqlalchemy.sql.sqltypes import NullType
-from sqlalchemy.sql.visitors import iterate, replacement_traverse
 
 from datachain import json, semver
 from datachain.checkpoint_event import CheckpointEventType, CheckpointStepType
@@ -50,12 +49,9 @@ from datachain.error import (
 )
 from datachain.func import literal
 from datachain.func.base import Function
+from datachain.func.binder import bind_expr
 from datachain.func.func import Func
-from datachain.func.window import (
-    _ORDER_MODIFIERS,
-    contains_window,
-    validate_window_placement,
-)
+from datachain.func.window import contains_window, validate_window_placement
 from datachain.job import Job
 from datachain.lib.convert.python_to_sql import python_to_sql
 from datachain.lib.convert.sql_to_python import sql_to_python
@@ -64,7 +60,6 @@ from datachain.lib.data_model import (
     DataType,
     DataValue,
     StandardType,
-    as_optional,
     dict_to_data_model,
     unwrap_optional,
 )
@@ -117,10 +112,14 @@ from datachain.query.dataset import (
     RegenerateSystemColumns,
 )
 from datachain.query.merge_validate import MergeValidation
-from datachain.query.schema import DEFAULT_DELIMITER, Column, ColumnExpr, ColumnMeta
-from datachain.query.schema_expr import BoundExpr, bind_expr
+from datachain.query.schema import (
+    DEFAULT_DELIMITER,
+    ORDER_MODIFIERS,
+    Column,
+    ColumnExpr,
+    ColumnMeta,
+)
 from datachain.query.schema_sql import node_column, schema_columns
-from datachain.sql.types import SQLType
 from datachain.utils import (
     checkpoints_enabled,
     env2bool,
@@ -153,12 +152,15 @@ def _mutate_schema(schema: SignalSchema, args_map: dict[str, Any]) -> SignalSche
     primitives = (bool, str, int, float)
     for name, value in args_map.items():
         current_type = None
+        assumed: frozenset[Any] = frozenset()
         is_nested = name not in schema.values and DEFAULT_DELIMITER in name
         if is_nested:
             try:
-                current_type = resolve_node(
-                    schema.graph, name, allow_dunder=True, allow_subtree=False
-                ).typ
+                target_node = resolve_node(
+                    schema.graph, name, allow_dunder=True, allow_subtree=True
+                )
+                current_type = target_node.typ
+                assumed = frozenset(target_node.guards)
             except SignalResolvingError as err:
                 raise ValueError(
                     f"Creating new nested columns directly is not allowed: {name}"
@@ -171,25 +173,21 @@ def _mutate_schema(schema: SignalSchema, args_map: dict[str, Any]) -> SignalSche
             new_values[name] = schema.values[src]
         elif isinstance(value, Column):
             new_values[name] = resolve_node(schema.graph, value, allow_subtree=True).typ
-        elif isinstance(value, Func):
-            result_type = value.get_result_type(schema)
-            new_values[name] = as_optional(
-                result_type, value.is_nullable_result(schema, result_type)
-            )
         elif isinstance(value, primitives):
             val = literal(value)
             val.type = python_to_sql(type(value))()
             new_values[name] = sql_to_python(val)
-        elif isinstance(value, ColumnExpr):
-            bound = bind_expr(value, schema.graph)
-            new_values[name] = as_optional(bound.py_type, bound.nullable)
+        elif isinstance(value, (Func, ColumnExpr)):
+            new_values[name] = bind_expr(schema, value, assumed_present=assumed).py_type
         else:
             new_values[name] = value
         if is_nested:
+            cur_inner, cur_opt = unwrap_optional(current_type)
             widened = schema.graph.multiarm_root_for(
                 lookup_node(schema.graph, name, allow_dunder=True)
             ) is not None and (unwrap_optional(new_values[name])[0] == current_type)
-            if current_type != new_values[name] and not widened:
+            fits_optional = cur_opt and new_values[name] == cur_inner
+            if current_type != new_values[name] and not widened and not fits_optional:
                 raise ValueError(
                     f"Altering nested column type is not allowed: {name}, "
                     f"current type: {current_type}, new type: {new_values[name]}"
@@ -209,7 +207,7 @@ DEFAULT_PARQUET_CHUNK_SIZE = 100_000
 
 
 def _apply_order_modifier(expr: Any, *, nullable: bool, descending: bool) -> Any:
-    if isinstance(expr, UnaryExpression) and expr.modifier in _ORDER_MODIFIERS:
+    if isinstance(expr, UnaryExpression) and expr.modifier in ORDER_MODIFIERS:
         return expr
     if nullable:
         return sqlalchemy.nulls_last(
@@ -245,16 +243,6 @@ if TYPE_CHECKING:
 
 
 T = TypeVar("T", bound="DataChain")
-
-
-def _is_coercible_sql_type(sql_type: Any) -> bool:
-    if inspect.isclass(sql_type):
-        return issubclass(sql_type, SQLType)
-    if not isinstance(sql_type, SQLType):
-        return False
-
-    item_type = getattr(sql_type, "item_type", None)
-    return item_type is None or _is_coercible_sql_type(item_type)
 
 
 class DataChainSchema(dict[str, DataType]):
@@ -1971,12 +1959,9 @@ class DataChain:
                     processed_partition_columns.extend(
                         node_column(n) for n in node.iter_leaves()
                     )
-                elif isinstance(col, Function):
-                    column = col.get_column(self.signals_schema)
-                    processed_partition_columns.append(column)
                 else:
                     processed_partition_columns.append(
-                        bind_expr(col, self.signals_schema.graph).sa_expr
+                        bind_expr(self.signals_schema, col).sa_expr
                     )
 
             processed_partition_by = processed_partition_columns
@@ -2079,29 +2064,6 @@ class DataChain:
             )
         return leaves[0]
 
-    def _bind_chain_expr(self, expr: ColumnExpr) -> BoundExpr:
-        plain_bind_params: list[BindParameter] = []
-        func_bind_replacements: dict[int, ColumnExpr] = {}
-
-        for element in iterate(expr):
-            if not isinstance(element, BindParameter):
-                continue
-            if isinstance(element.value, Function):
-                func_bind_replacements[id(element)] = element.value.get_column(
-                    self.signals_schema
-                )
-            else:
-                plain_bind_params.append(element)
-
-        if func_bind_replacements:
-            expr = replacement_traverse(
-                expr,
-                {"stop_on": plain_bind_params},
-                lambda element, **_kwargs: func_bind_replacements.get(id(element)),
-            )
-
-        return bind_expr(expr, self.signals_schema.graph)
-
     def order_by(self, *args, descending: bool = False) -> "Self":
         """Orders by specified set of columns.
 
@@ -2125,17 +2087,8 @@ class DataChain:
         resolved: list[Any] = []
         graph = self.signals_schema.graph
         for arg in args:
-            if isinstance(arg, Function):
-                col = arg.get_column(self.signals_schema)
-                resolved.append(
-                    _apply_order_modifier(
-                        col,
-                        nullable=bool(getattr(col.type, "dc_nullable", False)),
-                        descending=descending,
-                    )
-                )
-            elif isinstance(arg, ColumnExpr):
-                bound = self._bind_chain_expr(arg)
+            if isinstance(arg, (Function, ColumnExpr)):
+                bound = bind_expr(self.signals_schema, arg)
                 resolved.append(
                     _apply_order_modifier(
                         bound.sa_expr,
@@ -2319,13 +2272,14 @@ class DataChain:
         having_preds = normalize_having(having)
         validate_window_placement("group_by", *parts, *having_preds, *kwargs.values())
 
-        partition_by_columns, signal_columns, schema_partition_by = (
+        partition_by_columns, signal_columns, schema_partition_by, signal_types = (
             plan_group_by_partitions(self.signals_schema, parts, kwargs)
         )
         return execute_group_by(
             self,
             partition_by_columns=partition_by_columns,
             partition_signal_columns=signal_columns,
+            partition_signal_types=signal_types,
             schema_partition_by=schema_partition_by,
             kwargs=kwargs,
             having_preds=having_preds,
@@ -2486,7 +2440,6 @@ class DataChain:
 
         try:
             kwargs = self._resolve_arm_columns(kwargs)
-            bound_exprs = {}
 
             for col_name, expr in kwargs.items():
                 if not isinstance(expr, (*primitives, Column, Func)):
@@ -2496,7 +2449,7 @@ class DataChain:
                             f"{method} value has type {type(expr)} but expected "
                             "bool, str, int, float, Column, Func, or ColumnExpr",
                         )
-                    bound = bind_expr(expr, self.signals_schema.graph)
+                    bound = bind_expr(self.signals_schema, expr, coerce=True)
                     if isinstance(bound.sa_expr.type, NullType):
                         raise DataChainColumnError(
                             col_name,
@@ -2504,7 +2457,6 @@ class DataChain:
                             f"expression {bound.sa_expr}",
                         )
                     kwargs[col_name] = bound.sa_expr
-                    bound_exprs[col_name] = bound
 
             mutated = {}
             schema = self.signals_schema
@@ -2531,21 +2483,6 @@ class DataChain:
                     val.type = python_to_sql(type(value))()
                     mutated[name] = val  # type: ignore[assignment]
                 else:
-                    sql_type: Any = value.type
-                    if not isinstance(sql_type, SQLType):
-                        try:
-                            sql_type = python_to_sql(sql_to_python(value))
-                        except TypeError:
-                            sql_type = None
-
-                    # python_to_sql has no mapping for some expression types
-                    # (e.g. enums resolve to a plain python type, dates raise);
-                    # such expressions keep their raw type uncoerced
-                    if _is_coercible_sql_type(sql_type):
-                        # nullable physical type so ClickHouse keeps the NULL
-                        if bound_exprs[name].nullable:
-                            sql_type = SQLType.as_nullable(sql_type)
-                        value = sqlalchemy.type_coerce(value, sql_type)
                     mutated[name] = value  # type: ignore[assignment]
 
             new_schema = _mutate_schema(schema, kwargs)
@@ -3961,10 +3898,8 @@ class DataChain:
         resolved: list[Any] = []
         graph = self.signals_schema.graph
         for arg in args:
-            if isinstance(arg, Function):
-                resolved.append(arg.get_column(self.signals_schema))
-            elif isinstance(arg, ColumnExpr):
-                resolved.append(self._bind_chain_expr(arg).sa_expr)
+            if isinstance(arg, (Function, ColumnExpr)):
+                resolved.append(bind_expr(self.signals_schema, arg).sa_expr)
             elif isinstance(arg, str):
                 resolved.extend(
                     node_column(leaf) for leaf in resolve_node(graph, arg).iter_leaves()
