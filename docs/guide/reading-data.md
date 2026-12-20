@@ -281,15 +281,12 @@ inventory = (
 )
 ```
 
-**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic, and `decoder_factories` decodes them into ROS 2 or Protobuf objects (with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, packages `mcap-ros2-support` and `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with SQL again:
+**Questions about message content run your Python code on the messages.** With `duration=`, `read_mcap` gives a row per time window, an [`McapSlice`](../references/data-types/mcapfile.md). `messages()` reads only the chunks of that window and topic and decodes ROS 2 CDR messages: standard sensor types (`JointState`, `Imu`, `Image`, `DiagnosticArray`) with no extra packages, other ROS 2 types when `mcap-ros2-support` is installed. Pass `decoder_factories` for other encodings (e.g. `DecoderFactory` from `mcap_protobuf.decoder`, package `mcap-protobuf-support`). The windows are processed in parallel, and the results become columns you can filter with SQL again:
 
 ```python
-from mcap_ros2.decoder import DecoderFactory
-
-
 def max_joint_speed(mcap: dc.McapSlice) -> float:
-    messages = mcap.messages(decoder_factories=[DecoderFactory()])
-    return max((abs(v) for m in messages for v in m.decoded.velocity), default=0.0)
+    states = (m.to_joint_state() for m in mcap.messages("/joint_states"))
+    return max((abs(v) for s in states for v in s.velocity), default=0.0)
 ```
 
 ```python
@@ -299,6 +296,19 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 ```
 
 Times are nanoseconds.
+
+Messages and typed sensor readings save like any other signal: a generator can emit `dc.McapMessage` rows (keeping `decoded_json`, `header_stamp_ns` and `frame_id`) or `dc.RosJointState`, `dc.RosImu`, `dc.RosImage` and `dc.RosDiagnosticArray` from `msg.to_joint_state()`, `to_imu()`, `to_image()` and `to_diagnostics()`. `RosImage.to_rgb()` returns a NumPy RGB array for `rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8` and `8UC1` images (`8UC3` is rejected, since its channel order is unspecified):
+
+```python
+def camera_frames(mcap: dc.McapFile):
+    for msg in mcap.messages("/camera/image_raw"):
+        yield msg.to_image()
+
+
+frames = dc.read_mcap("s3://bucket/logs/").gen(
+    frame=camera_frames, output={"frame": dc.RosImage}
+)
+```
 
 By default (`missing="raise"`), `read_mcap()` raises `FileError` on recordings without a complete summary (e.g. crashed before finalizing or written without statistics). Pass `allow_full_scan=True` to `dc.read_mcap()` — and to `mcap.messages(allow_full_scan=True)` or `mcap.metadata(allow_full_scan=True)` — to scan those files from the start (slower, since the whole file is read), `missing="skip"` to drop them with a warning, or `missing="keep"` (when `duration` is not set) to keep them in the chain with `summary=None`.
 

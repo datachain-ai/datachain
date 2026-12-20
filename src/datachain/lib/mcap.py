@@ -1,15 +1,38 @@
 import contextlib
 import io
+import json
 import math
 import numbers
 import struct
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, overload
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, ClassVar, Literal, TypeVar, overload
 
 from pydantic import Field, PrivateAttr
 
 from datachain.lib.data_model import DataModel
 from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, File, FileError
+from datachain.lib.mcap_ros2 import (
+    Ros2CdrDecoderFactory,
+    RosDiagnosticArray,
+    RosImage,
+    RosImu,
+    RosJointState,
+    _bundled_ros_type,
+    _typed_ros_type,
+    extract_ros2_header,
+    serialize_decoded_json,
+)
+
+__all__ = [
+    "McapFile",
+    "McapMessage",
+    "McapMetadata",
+    "McapSlice",
+    "McapSummary",
+    "McapTopic",
+]
+
+_M = TypeVar("_M", bound=DataModel)
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _MAX_RECORD_SIZE = 4 * 2**30  # 4 GiB
@@ -62,9 +85,27 @@ class McapMetadata(DataModel):
 class McapMessage(DataModel):
     """An MCAP message; times are in nanoseconds.
 
-    `decoded` holds the decoded message when `messages()` got `decoder_factories`;
-    it isn't saved with the dataset.
+    `messages()` decodes ROS 2 CDR messages by default (or uses its
+    `decoder_factories`). A decoded message keeps the saveable
+    `decoded_json`, `header_stamp_ns` and `frame_id`; these stay empty
+    (`""`, `0`, `""`) for messages that weren't decoded.
+
+    Attributes:
+        topic: Channel topic.
+        log_time: Time the message was logged.
+        publish_time: Time the message was published.
+        data: Raw message bytes.
+        message_encoding: Channel message encoding (e.g. `"cdr"`, `"json"`).
+        schema_name: Schema name (e.g. `"sensor_msgs/msg/Imu"`), or `""`.
+        schema_encoding: Schema encoding (e.g. `"ros2msg"`), or `""`.
+        decoded_json: Decoded message as compact JSON, without byte buffers
+            such as `Image.data`.
+        header_stamp_ns: ROS 2 header stamp of the decoded message.
+        frame_id: ROS 2 header frame of the decoded message.
     """
+
+    _version: ClassVar[int] = 2
+    _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     topic: str
     log_time: int
@@ -73,11 +114,169 @@ class McapMessage(DataModel):
     message_encoding: str
     schema_name: str
     schema_encoding: str
+    decoded_json: str = ""
+    header_stamp_ns: int = 0
+    frame_id: str = ""
     _decoded: Any = PrivateAttr(default=None)
+    _decoded_is_bundled_ros2: bool = PrivateAttr(default=False)
+    _decoded_json_cache: tuple[str, Any] | None = PrivateAttr(default=None)
 
     @property
     def decoded(self) -> Any:
-        return self._decoded
+        """The decoded message, or `None` if it wasn't decoded.
+
+        This is the decoder's full output when the message was decoded in
+        this process by `messages()` or `decode_ros2()`. Otherwise, e.g. after
+        reading a saved dataset, it is parsed from `decoded_json`, without
+        byte buffers. `to_*()` conversions don't change it.
+        """
+        if self._decoded is not None:
+            return self._decoded
+        if not self.decoded_json:
+            return None
+        cache = self._decoded_json_cache
+        if cache is None or cache[0] != self.decoded_json:
+            cache = (self.decoded_json, json.loads(self.decoded_json))
+            self._decoded_json_cache = cache
+        return cache[1]
+
+    def _set_wire_decoded(self, decoded: Any, bundled_ros2: bool) -> None:
+        self._decoded = decoded
+        self._decoded_is_bundled_ros2 = bundled_ros2
+
+    def _bundled_ros2_decode(
+        self, decoder: Callable[[bytes], Any], what: str, cache: bool
+    ) -> Any:
+        """Decode `data` with a bundled decoder, reusing a cached full decode."""
+        if self._decoded is not None and self._decoded_is_bundled_ros2:
+            return self._decoded
+        try:
+            decoded = decoder(self.data)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"cannot decode {self.topic!r} message as {what}: {exc}"
+            ) from exc
+        if cache and self._decoded is None:
+            self._set_wire_decoded(decoded, bundled_ros2=True)
+        return decoded
+
+    def _fill_decoded_fields(self, decoded: Any) -> None:
+        if not self.decoded_json:
+            self.decoded_json = serialize_decoded_json(decoded)
+        if not self.header_stamp_ns or not self.frame_id:
+            stamp_ns, frame_id = extract_ros2_header(decoded)
+            if not self.header_stamp_ns:
+                self.header_stamp_ns = stamp_ns
+            if not self.frame_id:
+                self.frame_id = frame_id
+
+    def decode_ros2(self) -> Any:
+        """Return the message decoded as ROS 2 CDR, decoding `data` if needed.
+
+        For a ROS 2 CDR message of a bundled sensor type, returns the full
+        decode, including byte buffers (e.g. `Image.data`) and non-finite
+        floats, and caches it as `decoded`. If `decoded` already holds a
+        custom decoder's output, it is left unchanged, so each call decodes
+        `data` again. Other messages return `decoded`: a custom decoder's
+        output, or else the object parsed from `decoded_json`.
+
+        Fills `decoded_json`, `header_stamp_ns` and `frame_id` where they are
+        unset, so the message saves with them. An object parsed from
+        `decoded_json` is returned directly, without filling the header fields.
+
+        Raises `ValueError` if the message has no `decoded` and isn't a ROS 2
+        CDR message of a bundled sensor type, or if `data` is malformed.
+        """
+        ros_type = _bundled_ros_type(
+            self.message_encoding, self.schema_encoding, self.schema_name
+        )
+        if ros_type is not None:
+            decoded = self._bundled_ros2_decode(
+                ros_type.decode, "ROS 2 CDR", cache=True
+            )
+        elif (decoded := self._decoded) is None:
+            if (decoded := self.decoded) is not None:
+                return decoded
+            raise ValueError(
+                f"cannot decode {self.topic!r} message: no ROS 2 CDR decoder for "
+                f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
+                f"({self.schema_encoding!r})"
+            )
+        self._fill_decoded_fields(decoded)
+        return decoded
+
+    def _decode_as(self, model: type[_M]) -> _M:
+        ros_type, convert = _typed_ros_type(model)
+        bundled = _bundled_ros_type(
+            self.message_encoding, self.schema_encoding, self.schema_name
+        )
+        if bundled is None or bundled.name != ros_type.name:
+            raise ValueError(
+                f"expected a CDR {ros_type.name} message on {self.topic!r}, got "
+                f"encoding {self.message_encoding!r}, schema {self.schema_name!r} "
+                f"({self.schema_encoding!r})"
+            )
+        decoded = self._bundled_ros2_decode(ros_type.decode, ros_type.name, cache=False)
+        try:
+            return convert(decoded)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"cannot decode {self.topic!r} message as {ros_type.name}: {exc}"
+            ) from exc
+
+    def to_joint_state(self) -> RosJointState:
+        """Convert a `sensor_msgs/msg/JointState` CDR message.
+
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        return self._decode_as(RosJointState)
+
+    def to_imu(self) -> RosImu:
+        """Convert a `sensor_msgs/msg/Imu` CDR message.
+
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        return self._decode_as(RosImu)
+
+    def to_image(self) -> RosImage:
+        """Convert a `sensor_msgs/msg/Image` CDR message, with its pixel data.
+
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        return self._decode_as(RosImage)
+
+    def to_diagnostics(self) -> RosDiagnosticArray:
+        """Convert a `diagnostic_msgs/msg/DiagnosticArray` CDR message.
+
+        Leaves the message's saved fields unchanged. Raises `ValueError`
+        for other schemas or encodings, or malformed data.
+        """
+        return self._decode_as(RosDiagnosticArray)
+
+
+class _McapMessageV1(DataModel):
+    """Legacy `McapMessage@v1` without the decoded fields."""
+
+    _version: ClassVar[int] = 1
+    _modelstore_base_name: ClassVar[str] = "McapMessage"
+    _compat_target: ClassVar[type[DataModel]] = McapMessage
+
+    topic: str
+    log_time: int
+    publish_time: int
+    data: bytes
+    message_encoding: str
+    schema_name: str
+    schema_encoding: str
+
+    def _to_compat(self) -> McapMessage:
+        return McapMessage(**self.model_dump())
+
+
+McapMessage._compat_versions = (_McapMessageV1,)
 
 
 def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
@@ -116,7 +315,7 @@ def _duration_ns(duration: Any) -> int:
     return step
 
 
-def _schema_fields(schema) -> dict[str, str]:
+def _schema_fields(schema) -> dict[str, Any]:
     if schema is None:
         return {"schema_name": "", "schema_encoding": ""}
     return {"schema_name": schema.name, "schema_encoding": schema.encoding}
@@ -455,6 +654,37 @@ def _read_indexed_metadata(
     return records, complete
 
 
+class _AutoRos2Decoder:
+    """Best-effort `Ros2CdrDecoderFactory` decoding, cached per channel.
+
+    `decode()` returns `(decoded, bundled)`, where `bundled` tells whether a
+    bundled sensor decoder produced the full `decoded` dict.
+    """
+
+    def __init__(self) -> None:
+        self._factory = Ros2CdrDecoderFactory()
+        self._decoders: dict[int, tuple[Callable[[bytes], Any] | None, bool]] = {}
+
+    def _decoder(self, schema, channel) -> tuple[Callable[[bytes], Any] | None, bool]:
+        try:
+            return self._factory._resolve(channel.message_encoding, schema)
+        except Exception:  # noqa: BLE001  # optional mcap_ros2 schema errors
+            return None, False
+
+    def decode(self, schema, channel, data: bytes) -> tuple[Any, bool]:
+        if channel.message_encoding != "cdr" or schema is None:
+            return None, False
+        if channel.id not in self._decoders:
+            self._decoders[channel.id] = self._decoder(schema, channel)
+        decoder, bundled = self._decoders[channel.id]
+        if decoder is None:
+            return None, False
+        try:
+            return decoder(data), bundled
+        except Exception:  # noqa: BLE001  # malformed payloads stay undecoded
+            return None, False
+
+
 def _decoder_for(
     decoder_factories: Sequence[Any], decoders: dict[int, Any], schema, channel
 ) -> Any:
@@ -695,7 +925,7 @@ class McapFile(File):
         topics: str | Sequence[str] | None = None,
         start: int | None = None,
         end: int | None = None,
-        decoder_factories: Sequence[Any] = (),
+        decoder_factories: Sequence[Any] | None = None,
         *,
         allow_full_scan: bool = False,
     ) -> Iterator[McapMessage]:
@@ -703,11 +933,21 @@ class McapFile(File):
 
         `topics=None` includes all topics; an empty sequence yields no messages.
         Only the chunks that may hold matching messages are read. With
-        `decoder_factories` (e.g. `mcap_protobuf.decoder.DecoderFactory()`), each
-        message also carries its `decoded` object. With `allow_full_scan=True`,
-        files without a complete summary fall back to reading the whole file
-        from the start.
+        `allow_full_scan=True`, files without a complete summary fall back to
+        reading the whole file from the start.
+
+        `decoder_factories` sets how messages get `decoded`:
+
+        - `None` (default): ROS 2 CDR messages are decoded with
+          `Ros2CdrDecoderFactory`, best effort; other messages, and messages it
+          can't decode, have `decoded=None`.
+        - Factories (e.g. `mcap_protobuf.decoder.DecoderFactory()`): every
+          message is decoded by the first factory that handles it, raising
+          `DecoderNotFoundError` if none does.
+        - An empty sequence: no decoding.
         """
+        auto_decode = decoder_factories is None
+        factories: Sequence[Any] = decoder_factories or ()
         window = start is not None or end is not None
         names = _topic_list(topics)
         block_size = PARTIAL_READ_BLOCK_SIZE if window else None
@@ -732,7 +972,7 @@ class McapFile(File):
                             stack.close()
                             f = stack.enter_context(self.open(block_size=block_size))
             else:
-                reader = _reader(f, decoder_factories)
+                reader = _reader(f, factories)
                 if f.seekable():
                     s = reader.get_summary()
                     if (
@@ -752,28 +992,33 @@ class McapFile(File):
                     names,
                     start,
                     end,
-                    decoder_factories,
+                    factories,
                     can_rewind=seek_ok and self._is_local_or_cached(),
                     source=self.source,
                     path=self.path,
                 )
             else:
                 if reader is None:
-                    reader = _reader(f, decoder_factories)
+                    reader = _reader(f, factories)
                 args = {"topics": names, "starting_at": start, "ending_before": end}
                 rows = (
                     reader.iter_decoded_messages(**args)
-                    if decoder_factories
+                    if factories
                     else ((*row, None) for row in reader.iter_messages(**args))
                 )
 
-            yield from self._yield_messages(rows)
+            auto = _AutoRos2Decoder() if auto_decode else None
+            yield from self._yield_messages(rows, auto)
 
     @staticmethod
     def _yield_messages(
         rows: Iterable[tuple[Any, Any, Any, Any]],
+        auto: "_AutoRos2Decoder | None",
     ) -> Iterator[McapMessage]:
         for schema, channel, msg, decoded in rows:
+            bundled = False
+            if auto is not None:
+                decoded, bundled = auto.decode(schema, channel, msg.data)
             message = McapMessage(
                 topic=channel.topic,
                 log_time=msg.log_time,
@@ -782,7 +1027,9 @@ class McapFile(File):
                 message_encoding=channel.message_encoding,
                 **_schema_fields(schema),
             )
-            message._decoded = decoded
+            message._set_wire_decoded(decoded, bundled_ros2=bundled)
+            if decoded is not None:
+                message._fill_decoded_fields(decoded)
             yield message
 
 
@@ -804,14 +1051,15 @@ class McapSlice(DataModel):
     def messages(
         self,
         topics: str | Sequence[str] | None = None,
-        decoder_factories: Sequence[Any] = (),
+        decoder_factories: Sequence[Any] | None = None,
         *,
         allow_full_scan: bool = False,
     ) -> Iterator[McapMessage]:
         """Yield the window's messages, of `topics` or else of `self.topics`.
 
-        With `allow_full_scan=True`, files without a complete summary fall
-        back to reading the whole file from the start.
+        `decoder_factories` works as in `McapFile.messages()`: by default ROS 2
+        CDR messages are decoded. With `allow_full_scan=True`, files without a
+        complete summary fall back to reading the whole file from the start.
         """
         if topics is None:
             topics = self.topics or None
