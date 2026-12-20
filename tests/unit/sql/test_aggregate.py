@@ -15,6 +15,7 @@ from datachain.sql import select
 from datachain.sql.duckdb import duckdb_dialect
 from datachain.sql.duckdb import setup as duckdb_setup
 from datachain.sql.functions import aggregate as sql_agg
+from datachain.sql.sa_compat import frame_can_be_empty
 from datachain.sql.types import JSON, Array, Binary
 from tests.utils import clickhouse_dialect
 
@@ -178,10 +179,10 @@ def test_clickhouse_over_array_empty_frame_dict_default_and_sa20_tuple_frames():
     )
     assert "lagInFrame(meta, 1, '{\"x\":0}')" in dct_sql
     # SQLAlchemy 2.0 tuple-based frame representation compatibility.
-    assert sql_agg._frame_can_be_empty((None, -1)) is True
-    assert sql_agg._frame_can_be_empty((1, None)) is True
-    assert sql_agg._frame_can_be_empty((-2, 0)) is False
-    assert sql_agg._frame_can_be_empty(None) is False
+    assert frame_can_be_empty((None, -1)) is True
+    assert frame_can_be_empty((1, None)) is True
+    assert frame_can_be_empty((-2, 0)) is False
+    assert frame_can_be_empty(None) is False
 
 
 def test_clickhouse_lag_lead_offset0_and_collection_defaults():

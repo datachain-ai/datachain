@@ -18,6 +18,7 @@ import datachain as dc
 from datachain import C, func
 from datachain.lib import arrow, listing, signal_schema, udf
 from datachain.lib.dc import database
+from datachain.lib.signal_schema import SignalResolvingError
 from datachain.query import dataset as ds
 from datachain.query import pushdown as pd
 from datachain.query.schema_sql import schema_udf_spec
@@ -291,17 +292,9 @@ def test_pushdown_conformance_sys_id(source_kind, tmp_dir, catalog):
 
 def test_pushdown_conformance_mixed_case_query_column(source_kind, tmp_dir, catalog):
     run = lambda c: _rows(c.filter(C("MIXVAL") == 20), "id", "mixval")  # noqa: E731
-    if catalog.warehouse.db.dialect.name in ("sqlite", "duckdb"):
-        _assert_matches(source_kind, tmp_dir, catalog, run)
-    else:
-        pat = (
-            r"(?is)(unknown|missing|no such|does not exist).*MIXVAL"
-            r"|MIXVAL.*(unknown|not found|does not exist)"
-        )
-        with pytest.raises(Exception, match=pat) as err:
-            _cold(source_kind, tmp_dir, catalog, run)
-        with pytest.raises(type(err.value), match=pat):
-            _cold(source_kind, tmp_dir, catalog, run, ref=True)
+    for ref in (False, True):
+        with pytest.raises(SignalResolvingError, match="did you mean 'mixval'"):
+            _cold(source_kind, tmp_dir, catalog, run, ref=ref)
 
 
 def test_filter_volatile_and_char(tmp_dir, test_session, monkeypatch):

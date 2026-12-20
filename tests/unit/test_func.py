@@ -19,6 +19,7 @@ from datachain.func import (
     or_,
 )
 from datachain.func.array import contains
+from datachain.func.binder import ExprBinder
 from datachain.func.random import rand
 from datachain.func.string import length as strlen
 from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
@@ -38,7 +39,7 @@ def chain():
 def test_db_cols():
     rnd = rand()
     assert rnd.cols == []
-    assert rnd.get_result_type(SignalSchema({})) is int
+    assert ExprBinder(SignalSchema({})).func_type(rnd) is int
 
 
 def test_label():
@@ -60,8 +61,8 @@ def test_col_name():
 
 def test_result_type():
     rnd = rand()
-    assert rnd.get_result_type() is int
-    assert rnd.get_result_type(SignalSchema({})) is int
+    assert ExprBinder(None).func_type(rnd) is int
+    assert ExprBinder(SignalSchema({})).func_type(rnd) is int
 
 
 @pytest.mark.parametrize(
@@ -70,7 +71,7 @@ def test_result_type():
 )
 def test_cast_result_type(target_type):
     result = func.cast("num", target_type)
-    assert result.get_result_type(SignalSchema({"num": str})) == target_type
+    assert ExprBinder(SignalSchema({"num": str})).func_type(result) == target_type
 
 
 def test_cast_invalid_target_type():
@@ -140,12 +141,12 @@ def test_get_result_type_raises_without_schema_for_column_func():
             r"A dataset context is required to infer result type"
         ),
     ):
-        func.sum("num").get_result_type()
+        ExprBinder(None).func_type(func.sum("num"))
 
 
 def test_get_result_type_raises_with_empty_schema_for_column_func():
     with pytest.raises(SignalResolvingError, match=r"'num'.*is not found"):
-        func.sum("num").get_result_type(SignalSchema({}))
+        ExprBinder(SignalSchema({})).func_type(func.sum("num"))
 
 
 def test_get_column_disallow_complex_object_in_sql_funcs():
@@ -1132,7 +1133,7 @@ def test_get_result_type_with_expression_operand():
     schema = SignalSchema({"a": int})
     expr_func = func.sum(Column("a") + 1)
 
-    assert expr_func.get_result_type(schema) is int
+    assert ExprBinder(schema).func_type(expr_func) is int
 
 
 def test_get_result_type_with_mixed_type_expression_operand():
@@ -1142,7 +1143,7 @@ def test_get_result_type_with_mixed_type_expression_operand():
     schema = SignalSchema({"a": int, "b": float})
     expr_func = func.sum(Column("a") + Column("b"))
 
-    assert expr_func.get_result_type(schema) is float
+    assert ExprBinder(schema).func_type(expr_func) is float
 
 
 def test_get_result_type_with_labeled_expression_operand():
@@ -1152,7 +1153,7 @@ def test_get_result_type_with_labeled_expression_operand():
     schema = SignalSchema({"a": int})
     expr_func = func.sum((Column("a") + 1).label("x"))
 
-    assert expr_func.get_result_type(schema) is int
+    assert ExprBinder(schema).func_type(expr_func) is int
 
 
 def test_get_result_type_with_labeled_multi_column_expression_operand():
@@ -1162,14 +1163,14 @@ def test_get_result_type_with_labeled_multi_column_expression_operand():
     schema = SignalSchema({"a": int, "b": float})
     expr_func = func.sum((Column("a") + Column("b")).label("x"))
 
-    assert expr_func.get_result_type(schema) is float
+    assert ExprBinder(schema).func_type(expr_func) is float
 
 
 def test_get_result_type_with_same_type_func_operands():
     schema = SignalSchema({"a": int, "b": int})
     expr = func.min("a") + func.min("b")
 
-    assert expr.get_result_type(schema) is int
+    assert ExprBinder(schema).func_type(expr) is int
 
 
 def test_get_result_type_raises_for_mixed_type_func_operands():
@@ -1183,17 +1184,17 @@ def test_get_result_type_raises_for_mixed_type_func_operands():
             r"Columns must have the same type to infer result type"
         ),
     ):
-        expr.get_result_type(schema)
+        ExprBinder(schema).func_type(expr)
 
 
 def test_get_result_type_from_literal_array_args_without_schema():
-    assert func.array.get_element([1, 2, 3], 0).get_result_type() is int
-    assert func.array.slice([1, 2, 3], 1).get_result_type() == list[int]
+    assert ExprBinder(None).func_type(func.array.get_element([1, 2, 3], 0)) is int
+    assert ExprBinder(None).func_type(func.array.slice([1, 2, 3], 1)) == list[int]
 
 
 def test_get_result_type_from_empty_literal_array_args_uses_defaults():
-    assert func.array.get_element([], 0).get_result_type() is str
-    assert func.array.slice([], 0).get_result_type() == list[str]
+    assert ExprBinder(None).func_type(func.array.get_element([], 0)) is str
+    assert ExprBinder(None).func_type(func.array.slice([], 0)) == list[str]
 
 
 def test_get_result_type_raises_for_unsupported_operand_value():
@@ -1207,7 +1208,7 @@ def test_get_result_type_raises_for_unsupported_operand_value():
         DataChainColumnError,
         match=r"Unsupported value type to infer column type",
     ):
-        expr.get_result_type(schema)
+        ExprBinder(schema).func_type(expr)
 
 
 def test_func_positional_init_compatibility():
@@ -1467,8 +1468,8 @@ def test_aggregate_where_nullability_and_table_binding():
         f.arg_max("s", "f", where=flag),
         f.arg_min("s", "f", where=flag),
     )
-    assert all(not fn.is_nullable_result(schema) for fn in non_null)
-    assert all(fn.is_nullable_result(schema) for fn in nullable)
+    assert all(not ExprBinder(schema).func_is_nullable(fn) for fn in non_null)
+    assert all(ExprBinder(schema).func_is_nullable(fn) for fn in nullable)
 
     for col in ("arr", "d"):
         for d in (ddb, ch):
@@ -1500,8 +1501,6 @@ def test_aggregate_where_compilation_and_hashing():
     import sqlalchemy as sa
     from sqlalchemy.dialects import postgresql
 
-    from datachain.func.base import Function
-    from datachain.func.func import expand_func_binds
     from datachain.lib.dc.group_runs import _validate_aggregate_node
     from datachain.query.dataset import SQLGroupBy
     from datachain.sql.duckdb import duckdb_dialect
@@ -1599,17 +1598,8 @@ def test_aggregate_where_compilation_and_hashing():
     w = f.window(partition_by="a", order_by=c("b").desc())
     assert "where" in distinct[1].kwargs and distinct[0].kwargs == {}
     assert not distinct[1].has_window() and distinct[1].over(w).has_window()
-    assert _validate_aggregate_node(distinct[1], "n", in_agg=False) is True
-    assert _validate_aggregate_node(distinct[6], "n", in_agg=False) is True
-
-    class _SelfRefFunc(Function):
-        def get_column(self, signals_schema=None, label=None, table=None):
-            return sa.bindparam("loop", value=self)
-
-    assert (
-        expand_func_binds(c("a") == sa.bindparam("p", value=_SelfRefFunc()), None)
-        is not None
-    )
+    assert _validate_aggregate_node(distinct[1], "n") is True
+    assert _validate_aggregate_node(distinct[6], "n") is True
 
 
 def test_coalesce_unit_types_nullability_and_compilation():
@@ -1652,21 +1642,21 @@ def test_coalesce_unit_types_nullability_and_compilation():
     with pytest.raises(DataChainParamsError, match="compatible types"):
         func.coalesce(True, 1)
     with pytest.raises(DataChainParamsError, match="compatible types"):
-        func.coalesce("opt_i", "opt_s").get_result_type(schema)
+        ExprBinder(schema).func_type(func.coalesce("opt_i", "opt_s"))
     with pytest.raises(DataChainParamsError, match="non-None"):
-        func.coalesce(None, sa.null()).get_result_type(schema)
+        ExprBinder(schema).func_type(func.coalesce(None, sa.null()))
     for bad_ns in (
         func.coalesce("arr", None),
         func.coalesce("d", None),
     ):
         with pytest.raises(DataChainParamsError, match="scalar"):
-            bad_ns.get_result_type(schema)
+            ExprBinder(schema).func_type(bad_ns)
     with pytest.raises(DataChainParamsError, match="scalar"):
         func.coalesce(func.collect("i"), None)
 
     # Type & nullability inference (including signals_schema=None safety)
-    assert func.coalesce("opt_i", 0).is_nullable_result(None) is False
-    assert func.coalesce("opt_i", "opt_i2").is_nullable_result(None) is True
+    assert ExprBinder(None).func_is_nullable(func.coalesce("opt_i", 0)) is False
+    assert ExprBinder(None).func_is_nullable(func.coalesce("opt_i", "opt_i2")) is True
 
     for expr, expected_t, expected_null in (
         (func.coalesce("opt_i", "opt_i2"), int, True),
@@ -1677,8 +1667,8 @@ def test_coalesce_unit_types_nullability_and_compilation():
         (func.coalesce("opt_s", func.literal("n/a")), str, False),
         (func.coalesce("opt_i", None), int, True),
     ):
-        assert expr.get_result_type(schema) is expected_t
-        assert expr.is_nullable_result(schema) is expected_null
+        assert ExprBinder(schema).func_type(expr) is expected_t
+        assert ExprBinder(schema).func_is_nullable(expr) is expected_null
 
     # Exact positional order, table binding, and ClickHouse float promotion
     ordered = func.coalesce("opt_i", 0, "opt_i2").get_column(
@@ -1687,14 +1677,17 @@ def test_coalesce_unit_types_nullability_and_compilation():
     for dialect in (ddb, ch):
         assert _compile_sql(ordered, dialect) == "coalesce(t.opt_i, 0, t.opt_i2)"
 
+    from datachain.sql.types import Float, SQLType
+
     for expr, expected_sql in (
-        (func.coalesce("opt_i", 0.5), "coalesce(opt_i * 1.0, 0.5)"),
-        (func.coalesce("opt_i", "opt_f"), "coalesce(opt_i * 1.0, opt_f)"),
+        (func.coalesce("opt_i", 0.5), "coalesce(CAST(opt_i AS {nfloat}), 0.5)"),
+        (func.coalesce("opt_i", "opt_f"), "coalesce(CAST(opt_i AS {nfloat}), opt_f)"),
         (func.coalesce("opt_f", func.literal(0)), "coalesce(opt_f, 0.0)"),
     ):
         col = expr.get_column(schema, label="out")
-        assert _compile_sql(col, ch) == expected_sql
-        assert _compile_sql(col, ddb) == expected_sql
+        for dialect in (ch, ddb):
+            nf = SQLType.as_nullable(Float()).compile(dialect=dialect)
+            assert _compile_sql(col, dialect) == expected_sql.format(nfloat=nf)
 
     # datetime (raw + func.literal) and bytes (raw + func.literal) dialect safety
     dt = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -1731,14 +1724,14 @@ def test_coalesce_unit_types_nullability_and_compilation():
     with pytest.raises(
         DataChainParamsError, match="ifnone\\(\\) arguments must have compatible"
     ):
-        func.ifnone("opt_i", "bad").get_result_type(schema)
+        ExprBinder(schema).func_type(func.ifnone("opt_i", "bad"))
 
     s_lit = func.ifnone("opt_s", "unknown")
-    assert s_lit.get_result_type(schema) is str
-    assert s_lit.is_nullable_result(schema) is False
+    assert ExprBinder(schema).func_type(s_lit) is str
+    assert ExprBinder(schema).func_is_nullable(s_lit) is False
     s_col = func.ifnone("opt_s", dc.C("s"))
-    assert s_col.get_result_type(schema) is str
-    assert s_col.is_nullable_result(schema) is False
+    assert ExprBinder(schema).func_type(s_col) is str
+    assert ExprBinder(schema).func_is_nullable(s_col) is False
     for dialect in (ddb, ch):
         assert (
             _compile_sql(s_lit.get_column(schema, label="out", table=tbl), dialect)
@@ -1793,8 +1786,8 @@ def test_safe_divide_unit_validation_nullability_and_compilation():
         (func.safe_divide("a", "b", default="opt_f"), True),
         (func.safe_divide("opt_a", "b", default="f"), False),
     ):
-        assert expr.get_result_type(schema) is float
-        assert expr.is_nullable_result(schema) is expected_null
+        assert ExprBinder(schema).func_type(expr) is float
+        assert ExprBinder(schema).func_is_nullable(expr) is expected_null
 
     # Portable SQL compilation on SQLite & ClickHouse
     cases = [
@@ -1810,13 +1803,16 @@ def test_safe_divide_unit_validation_nullability_and_compilation():
         ),
         (
             func.safe_divide("a", "b", default="a"),
-            "coalesce(divide(t.a, nullif(t.b, 0)), t.a * 1.0)",
+            "coalesce(divide(t.a, nullif(t.b, 0)), CAST(t.a AS {float_t}))",
         ),
     ]
+    from datachain.sql.types import Float
+
     for expr, expected_sql in cases:
         col = expr.get_column(schema, label="r", table=tbl)
         for dialect in (sq, ch):
-            assert _compile_sql(col, dialect) == expected_sql
+            float_t = Float().compile(dialect=dialect)
+            assert _compile_sql(col, dialect) == expected_sql.format(float_t=float_t)
 
 
 def test_case_unit_column_expr_and_func_branches():
@@ -1848,7 +1844,7 @@ def test_case_unit_column_expr_and_func_branches():
         (func.case((dc.C("flag"), dc.C("b") - dc.C("a"))), int, True),
         (func.case((dc.C("flag"), dc.C("f") - dc.C("a")), else_=0), float, False),
         (func.case((dc.C("flag"), None), else_=1), int, True),
-        (func.case((dc.C("flag"), opt_func), else_=1), int, False),
+        (func.case((dc.C("flag"), opt_func), else_=1), int, True),
         (
             func.case(
                 (dc.C("flag"), dc.C("opt_a")), (dc.C("a") > 0, dc.C("a")), else_=0
@@ -1867,36 +1863,39 @@ def test_case_unit_column_expr_and_func_branches():
             True,
         ),
     ):
-        assert expr.get_result_type(schema) is expected_t
-        assert expr.is_nullable_result(schema) is expected_null
+        assert ExprBinder(schema).func_type(expr) is expected_t
+        assert ExprBinder(schema).func_is_nullable(expr) is expected_null
 
     # ClickHouse float promotion + table binding
     c3 = func.case(
         (dc.C("flag"), dc.C("b") - dc.C("a")),
         else_=func.coalesce("opt_a", 0) + 1,
     ).get_column(schema, label="out", table=tbl)
-    from datachain.sql.types import Int64, SQLType
+    from datachain.sql.types import Int64
 
     for dialect in (ddb, ch):
-        int_t = SQLType.as_nullable(Int64()).compile(dialect=dialect)
+        int_t = Int64().compile(dialect=dialect)
         assert _compile_sql(c3, dialect) == (
             f"CASE WHEN t.flag THEN CAST(t.b - t.a AS {int_t}) "
             f"ELSE CAST(coalesce(t.opt_a, 0) + 1 AS {int_t}) END"
         )
 
+    from datachain.sql.types import Float
+
     for expr, expected_sql in (
         (
             func.case((dc.C("flag"), dc.C("a")), else_=0.5),
-            "CASE WHEN flag THEN a * 1.0 ELSE 0.5 END",
+            "CASE WHEN flag THEN CAST(a AS {float_t}) ELSE 0.5 END",
         ),
         (
             func.case((dc.C("flag"), dc.C("f")), else_=dc.C("a")),
-            "CASE WHEN flag THEN f ELSE a * 1.0 END",
+            "CASE WHEN flag THEN f ELSE CAST(a AS {float_t}) END",
         ),
     ):
         col = expr.get_column(schema, label="out")
-        assert _compile_sql(col, ch) == expected_sql
-        assert _compile_sql(col, ddb) == expected_sql
+        for dialect in (ch, ddb):
+            ft = Float().compile(dialect=dialect)
+            assert _compile_sql(col, dialect) == expected_sql.format(float_t=ft)
 
     c3_len = func.case(
         (dc.C("flag"), dc.C("b") - dc.C("a")),
@@ -1913,7 +1912,7 @@ def test_case_unit_column_expr_and_func_branches():
         func.case((dc.C("flag"), dc.C("a")), else_=dc.C("s")),
     ):
         with pytest.raises(DataChainParamsError, match="same type"):
-            bad_else.get_result_type(schema)
+            ExprBinder(schema).func_type(bad_else)
 
     for bad_ns in (
         func.case((dc.C("flag"), dc.C("arr"))),
@@ -1921,4 +1920,4 @@ def test_case_unit_column_expr_and_func_branches():
         func.case((dc.C("flag"), dc.C("d"))),
     ):
         with pytest.raises(DataChainParamsError, match="non-scalar"):
-            bad_ns.get_result_type(schema)
+            ExprBinder(schema).func_type(bad_ns)

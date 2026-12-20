@@ -111,6 +111,18 @@ IMPORT_RULES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         ),
     ),
     (
+        "L2 expression binding",
+        ("func/binder.py", "func/window.py"),
+        (
+            "datachain.query.dataset",
+            "datachain.lib.file",
+            "datachain.lib.dc",
+            "datachain.diff",
+            "datachain.delta",
+            "datachain.data_storage",
+        ),
+    ),
+    (
         "File modules downward",
         ("lib/file.py", "lib/file_export.py"),
         ("datachain.lib.dc.to_storage",),
@@ -119,6 +131,11 @@ IMPORT_RULES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         "schema_widening L4",
         ("lib/dc/schema_widening.py",),
         ("sqlalchemy", "datachain.lib.file"),
+    ),
+    (
+        "group_by L4",
+        ("lib/dc/group_by.py",),
+        ("sqlalchemy",),
     ),
 ]
 
@@ -216,6 +233,29 @@ def test_source_token_and_tag_boundaries() -> None:
     ).read_text(encoding="utf-8")
 
 
+def test_func_and_sa_compat_boundaries() -> None:
+    sa_compat = SRC_ROOT / "sql" / "sa_compat.py"
+    frame_tokens = ("FrameClause", "lower_type", "upper_type")
+    frame_leaks = [
+        str(p.relative_to(SRC_ROOT))
+        for p in sorted(SRC_ROOT.rglob("*.py"))
+        if p != sa_compat
+        and any(tok in p.read_text(encoding="utf-8") for tok in frame_tokens)
+    ]
+    assert not frame_leaks, (
+        f"SQLAlchemy 2.0/2.1 frame internals outside sql/sa_compat.py: {frame_leaks}"
+    )
+
+    compiles_in_func = [
+        str(p.relative_to(SRC_ROOT))
+        for p in sorted((SRC_ROOT / "func").glob("*.py"))
+        if "@compiles" in p.read_text(encoding="utf-8")
+    ]
+    assert not compiles_in_func, (
+        f"Dialect @compiles hooks belong in datachain.sql, not func: {compiles_in_func}"
+    )
+
+
 def test_schema_package_has_no_import_cycles() -> None:
     mods = {_module_name(p): p for p in sorted(SRC_ROOT.rglob("*.py"))}
     graph: dict[str, set[str]] = {}
@@ -268,6 +308,8 @@ def test_schema_package_has_no_import_cycles() -> None:
         "datachain.lib.schema",
         "datachain.lib.signal_schema",
         "datachain.error",
+        "datachain.func",
+        "datachain.sql.sa_compat",
         "datachain.query.merge_validate",
         "datachain.data_storage.codec",
     )
