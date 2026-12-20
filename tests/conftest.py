@@ -57,6 +57,7 @@ from .utils import (
     instantiate_tree,
     make_tar,
     reset_session_job_state,
+    run_differential_warehouse,
     studio_login,
 )
 
@@ -248,11 +249,7 @@ def check_temp_tables_cleaned_up(original_warehouse):
     so we only check for temp tables here.
     """
     with original_warehouse.clone() as warehouse:
-        temp_tables = [
-            t
-            for t in sqlalchemy.inspect(warehouse.db.engine).get_table_names()
-            if t.startswith(warehouse.TMP_TABLE_NAME_PREFIX)
-        ]
+        temp_tables = warehouse.get_temp_table_names()
         assert temp_tables == [], f"Temporary tables not cleaned up: {temp_tables}"
 
 
@@ -262,23 +259,67 @@ def cleanup_udf_tables(warehouse):
     UDF tables are shared across jobs and persist after chain finishes,
     so we need to clean them up after each test to prevent interference.
     """
-    for table_name in warehouse.db.list_tables(
+    for table_name in warehouse.list_tables(
         pattern=f"{warehouse.UDF_TABLE_NAME_PREFIX}%"
     ):
-        table = warehouse.db.get_table(table_name)
-        warehouse.db.drop_table(table, if_exists=True)
+        warehouse.drop_table(table_name, if_exists=True)
+
+
+def _has_server_db_engine(warehouse) -> bool:
+    engine = getattr(getattr(warehouse, "db", None), "engine", None)
+    url = getattr(engine, "url", None)
+    return bool(getattr(url, "database", None))
+
+
+def _cleanup_local_warehouse(warehouse, exclude_tables: list[str]) -> None:
+    try:
+        check_temp_tables_cleaned_up(warehouse)
+    finally:
+        exclude = set(exclude_tables)
+        with warehouse.clone() as wh:
+            cleanup_udf_tables(wh)
+            for table_name in wh.list_tables():
+                if table_name not in exclude:
+                    wh.drop_table(table_name, if_exists=True)
+        warehouse.close_on_exit()
+
+
+@pytest.fixture
+def assert_warehouses_equal():
+    def _compare(
+        run_fn,
+        *,
+        warehouses=None,
+        ordered: bool = True,
+        float_tol: float = 1e-9,
+    ):
+        if warehouses is None:
+            warehouses = {"sqlite": lambda: SQLiteWarehouse(db_file=":memory:")}
+            if os.environ.get("DATACHAIN_WAREHOUSE") and not os.environ.get(
+                "DATACHAIN_METASTORE"
+            ):
+                warehouses["configured"] = get_warehouse
+        return run_differential_warehouse(
+            run_fn, warehouses, ordered=ordered, float_tol=float_tol
+        )
+
+    return _compare
 
 
 @pytest.fixture
 def warehouse(metastore):
     if os.environ.get("DATACHAIN_WAREHOUSE"):
         _warehouse = get_warehouse()
-        try:
-            check_temp_tables_cleaned_up(_warehouse)
-        finally:
-            cleanup_udf_tables(_warehouse)
-            drop_all_tables(_warehouse.db)
-        yield _warehouse
+        if _has_server_db_engine(_warehouse):
+            try:
+                check_temp_tables_cleaned_up(_warehouse)
+            finally:
+                cleanup_udf_tables(_warehouse)
+                drop_all_tables(_warehouse.db)
+            yield _warehouse
+        else:
+            yield _warehouse
+            _cleanup_local_warehouse(_warehouse, metastore.default_table_names)
     else:
         _warehouse = SQLiteWarehouse(db_file=":memory:")
         yield _warehouse
@@ -387,12 +428,16 @@ def metastore_tmpfile(monkeypatch, tmp_path):
 def warehouse_tmpfile(tmp_path, metastore_tmpfile):
     if os.environ.get("DATACHAIN_WAREHOUSE"):
         _warehouse = get_warehouse()
-        try:
-            check_temp_tables_cleaned_up(_warehouse)
-        finally:
-            cleanup_udf_tables(_warehouse)
-            drop_all_tables(_warehouse.db)
-        yield _warehouse
+        if _has_server_db_engine(_warehouse):
+            try:
+                check_temp_tables_cleaned_up(_warehouse)
+            finally:
+                cleanup_udf_tables(_warehouse)
+                drop_all_tables(_warehouse.db)
+            yield _warehouse
+        else:
+            yield _warehouse
+            _cleanup_local_warehouse(_warehouse, metastore_tmpfile.default_table_names)
     else:
         _warehouse = SQLiteWarehouse(db_file=str(tmp_path / "test.db"))
         yield _warehouse

@@ -87,7 +87,7 @@ class MergeValidation:
             .having(sa.func.count() > 1)
             .limit(1)
         )
-        with safe_closing(join.catalog.warehouse.db.execute(dup_query)) as rows:
+        with safe_closing(join.catalog.warehouse.execute(dup_query)) as rows:
             if (dup_row := next(iter(rows), None)) is not None:
                 from datachain.lib.dc.merge import DatasetMergeError
 
