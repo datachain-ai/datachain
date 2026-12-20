@@ -1,187 +1,146 @@
-# ![DataChain](https://raw.githubusercontent.com/datachain-ai/datachain/main/docs/assets/datachain.svg) Data preparation and exploration for Physical AI
+# ![DataChain](https://raw.githubusercontent.com/datachain-ai/datachain/main/docs/assets/datachain.svg) Know which robot episodes belong in your next training run.
 
 [![PyPI](https://img.shields.io/pypi/v/datachain.svg)](https://pypi.org/project/datachain/)
 [![Python Version](https://img.shields.io/pypi/pyversions/datachain)](https://pypi.org/project/datachain/)
 [![Tests](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml/badge.svg)](https://github.com/datachain-ai/datachain/actions/workflows/tests.yml)
 
-DataChain is a Python library for processing large file collections in S3, GCS, Azure and local storage.
-Run your readers and models over images, video, audio and sensor recordings, then save the results as typed, versioned datasets — either in your own open Parquet, Lance, or CSV files (`save(..., to=...)`) or in DataChain's Dataset DB (`save(...)`) for fast repeated queries and team collaboration.
+DataChain reads LeRobot (v2.0, v2.1, v3), MCAP / ROS 2, HDF5 and RLDS recordings in place on S3, GCS, Azure or local storage.
+`dc.checks.robotics` runs deterministic, PTS-accurate QA on LeRobot episodes, returning `TimeWindow` evidence for Rerun and Foxglove; clean episodes become versioned splits loaded into PyTorch with normalization stats recomputed for what you kept.
 
-Query saved metadata to find relevant files, episodes and clips. Build new training selections from existing
-labels, embeddings and features without repeating the original processing. Register existing Parquet, Lance, or CSV lakes with zero copy via `register_dataset()`. Your coding agent can inspect
-the saved results and producing code, then continue the work in a new session.
+Working with RL rollouts or agent trajectories? See [rldbg](https://github.com/datachain-ai/rldbg).
 
-- **Training and evaluation:** combine metadata and model outputs, select useful examples, and export datasets to training tools.
-- **Physical AI and robotics:** select recordings by sensor topics, extract video frames, and curate data for robot learning.
-- **Data exploration:** investigate model failures, find rare conditions and gaps in data coverage, and answer new questions from saved results.
-- **Large inventories:** discover millions of objects using storage metadata, before reading their contents.
+## Quickstart — audit and split robot episodes
 
-DataChain handles parallel workers, download overlap and checkpoints; your Python defines the processing.
-`File` gives readers streaming access or a reusable local cache; delta updates process changed files and reuse saved results.
-LeRobot episodes, MCAP time windows and WebDataset samples use the same Python API.
-
-[Quickstart](#quickstart) · [Python API](#the-python-pipeline) · [Examples](#python-and-more-examples)
-
-## Performance
-
-### Object storage
-
-DataChain was **~10× faster than rclone and s5cmd** when listing and saving **10M S3 object versions**.
-Below: **257K objects per store**.
-
-| Tool | S3 | GCS | Azure |
-|---|---:|---:|---:|
-| **DataChain** | **15 s** | **7 s** | **26 s** |
-| rclone | 23 s (1.5×) | 20 s (2.9×) | 95 s (3.7×) |
-| obstore | 20 s (1.3×) | 15 s (2.1×) | 66 s (2.5×) |
-| AWS CLI / gcloud / azcopy | 66 s (4.4×) | 175 s (25×) | 94 s (3.6×) |
-
-Times include saving. [Full comparison, including faster single-cloud tools](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md#comparison-with-dedicated-listing-tools).
-
-### Training-data workflows
-
-DataChain created and read these training selections **2.1–8.1× faster**:
-
-| Workload | Compared with | Speedup |
-|---|---|---:|
-| LeRobot: 300 DROID episodes (S3) | LeRobot streaming (HF Hub) | **8.1×** |
-| MCAP: 207 grasp clips | `mcap filter` | **2.1×** |
-
-Development runs; DROID compares S3 with HF Hub. [Details](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md#training-subsets-across-file-formats).
-
-### Coding agents
-
-DataChain + skill delivered verified results **up to 2.7× faster** than no skill.
-
-| Agent / LLM | Task | Speedup |
-|---|---|---:|
-| Claude Code / Opus 5.5 | Held-out media tasks | **2.69×** |
-| Codex / GPT-6.1 Sol | Bucket inventory | **1.67×** |
-| Codex / GPT-6.1 Sol | Video updates | **2.05×** |
-
-Codex: two runs per development task; no overall gain in held-out tests. [Details](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md#codex-on-development-tasks).
-
-## Quickstart
-
-In an empty project directory, install DataChain:
-
-```bash
-pip install 'datachain[video]'
-```
-
-For a coding agent, also install the skill and start a new agent session in that directory:
-
-```bash
-datachain skill install --target agents --local
-# Targets: agents (.agents/skills), claude, codex, cursor, copilot, pi
-```
-
-Ask your agent:
-
-```text
-Prepare a training selection from the robot demonstrations at
-s3://robolake/droid/droid_100/
-Score wrist-camera motion over the first second: mean absolute pixel change.
-Keep scores of at least 10. Save the scores, camera references and training manifest.
-Save and run build_episodes.py.
-```
-
-### The Python pipeline
-
-Here is the same task in Python. Save it as `build_episodes.py` and run `python build_episodes.py`:
+Install with `pip install 'datachain[video,torch]'`.
 
 ```python
 import datachain as dc
+from datachain.toolkit import train_test_split
 
-
-def motion(camera: dc.VideoFragment) -> float:
-    start = round(camera.start * 15)
-    end = round(camera.end * 15) - 1
-    first = camera.video.get_frame(start).get_np().astype("float32")
-    later = camera.video.get_frame(min(start + 15, end)).get_np()
-    return float(abs(later - first).mean())
-
-
-episodes = dc.read_lerobot("s3://robolake/droid/droid_100/", anon=True)
-scored = (
+# LeRobot v2.0, v2.1 or v3; missing="keep" sends missing files to QA instead of raising
+episodes = dc.read_lerobot("s3://robolake/droid/droid_100/", anon=True, missing="keep")
+qa = (
     episodes.settings(parallel=4, prefetch=0)
-    .map(motion=motion, params=["videos.observation_images_wrist_image_left"])
-    .save("robot_episodes")  # in Dataset DB for fast follow-up queries
+    .map(qa=dc.checks.robotics(uid_col="uid", source_col="source"))
+    .save("episode_qa")
 )
-training = scored.filter(dc.C("motion") >= 10).save(
-    "training_episodes", to="training_manifest"
-)  # open Parquet file per version: training_manifest/1.0.0.parquet
+
+flagged = qa.filter(dc.C("qa.status") == "fail").to_values("qa")
+windows = [w for check in flagged for w in check.windows]
+dc.contact_sheet_html(windows, output_path="review.html")
+
+clean = qa.filter(dc.C("qa.status") == "pass")
+# episode-level split; for multi-campaign roots, by="source.uri" holds out campaigns
+train, val = train_test_split(clean, [0.8, 0.2], seed=42)
+train = train.save("train_episodes", to="manifests/train").order_by("uid")
+dataset = train.settings(cache=True).to_pytorch_lerobot(compute_stats=True)
 ```
 
-This [DROID](https://droid-dataset.github.io/) sample records at 15 fps. Each episode keeps the
-camera files and time windows as references; no video repacking, model download or GPU is needed.
-`robot_episodes` stays in the local Dataset DB so follow-up queries run in SQL without re-reading
-files, while `training_episodes` writes a versioned Parquet file (`training_manifest/1.0.0.parquet`)
-you own directly — readable by DataChain, DuckDB, Polars, or PyTorch with full provenance attached.
-A reference run produced:
+`review.html` is a self-contained review table of intervals, streams, reasons and measurements; pass
+`keyframes=` for embedded thumbnails, or call `dc.to_rerun(windows, "review.rrd")` (needs `rerun-sdk`) to scrub them in Rerun.
 
-```text
-robot_episodes@1.0.0      100 rows
-training_episodes@1.0.0   63 rows   -> training_manifest/1.0.0.parquet
-```
+- **Evidence, not scores:** each episode gets a `RoboticsCheck` — frozen, black or blurred cameras, idle head/tail,
+  gripper no-ops, timestamp drift, joint spikes and action-chunk boundaries — with a `TimeWindow` per finding.
+- **Nothing passes silently:** a check that cannot run (missing camera, column or stream) is listed in `abstained`
+  (`status="error"`, or `"fail"` if another rule fired), so it never lands in `clean`. Audit those gaps with
+  `qa.filter(dc.func.array.length("qa.abstained") > 0)`.
+- **Saved, versioned selections:** `episode_qa` stays queryable in the local Dataset DB; `train_episodes` is a named,
+  versioned Parquet manifest under `manifests/train/`.
+- **Stats for what you kept:** `compute_stats=True` computes `dataset.meta.stats` from the retained frames (numeric
+  features; image/video pixels excluded). Without it, the exporter merges usable per-episode summaries (or a verified
+  full-campaign summary) and returns `{}` rather than silently reusing a stale pre-filter `meta/stats.json`.
 
-For MCAP sensor logs, create time windows with the same API:
+## ROS 2 / MCAP — zero-ROS decoding and Foxglove handoff
 
 ```python
-windows = dc.read_mcap("recordings/*.mcap", topics="/joint_states", duration=10)
-windows.save("joint_state_windows")
+slices = dc.read_mcap("recordings/*.mcap", topics="/joint_states", duration=10)
+for part in slices.to_values("mcap"):
+    states = [msg.to_joint_state() for msg in part.messages()]
+    if any(abs(v) > 3.0 for s in states for v in s.velocity):
+        window = dc.TimeWindow.from_mcap_slice(part, reason="velocity_spike")
+        url = f"https://files.example.com/{part.mcap.name}"
+        print(window.foxglove_url(file_url=url))
 ```
 
-The [standalone MCAP example](https://www.datachain.ai/docs/guide/file-pipelines/#catalog-mcap-recordings) includes local recordings to try.
+The bundled ROS 2 CDR decoder needs no ROS install: `to_joint_state()`, `to_imu()`, `to_image()`, `to_diagnostics()`.
+`foxglove_url()` needs an `http(s)://` URL, so pass `file_url=` for local paths or `s3://` sources.
+For boot-relative logs (not Unix epoch), pass `clock="episode"` to `from_mcap_slice()` so Foxglove opens the file without a misleading wall-clock seek.
 
-### Continue in a new session
+## Revise without redoing
 
-Keep the project directory: it contains `.datachain/`, the Python script and the manifest.
-Start a new agent session in the same project and ask:
+```python
+dc.read_lerobot("s3://my-bucket/droid/", update=True).save("droid_episodes")
 
-```text
-Which episodes did we exclude? How many would pass at threshold 5? Use the saved scores.
+(
+    dc.read_dataset("droid_episodes", delta=True, delta_on="uid")
+    .settings(parallel=4, prefetch=0)
+    .map(qa=dc.checks.robotics(uid_col="uid", source_col="source"))
+    .save("droid_qa")
+)
+
+# new policy: also accept episodes whose only finding is idle_tail
+idle_tail_only = dc.func.and_(
+    dc.func.array.length("qa.rules") == 1,
+    dc.func.array.contains("qa.rules", "idle_tail"),
+    dc.func.array.length("qa.abstained") == 0,
+)
+dc.read_dataset("droid_qa").filter(
+    dc.func.or_(dc.C("qa.status") == "pass", idle_tail_only)
+).save("droid_relaxed")
 ```
 
-Inspect the saved scores, camera windows and producing code:
+`update=True` re-lists the bucket so new uploads are seen. The first run is the baseline; after that,
+`read_dataset(..., delta=True, delta_on="uid")` checks only new or changed episodes.
+Changing the selection policy — tolerating a rule, excluding a camera or a campaign — is a SQL query over saved `droid_qa`,
+with no video re-decoding. A looser detection threshold is different: only threshold crossings are saved, so re-run the checks.
+The saved results, schema and producing code stay inspectable from a new shell or agent session:
 
 ```bash
-datachain dataset describe training_episodes --json
-datachain show training_episodes --limit 3
+datachain dataset describe droid_qa --json
+datachain show droid_relaxed --limit 3
 ```
 
-See the [walkthrough](https://www.datachain.ai/docs/guide/file-pipelines/) for versioned reads, robot demonstrations and an image-to-PyTorch example.
+## Formats
 
-**Agents reading this:** start with the [skill](https://github.com/datachain-ai/datachain/blob/main/src/datachain/skill/datachain/SKILL.md).
-[llms.txt](https://github.com/datachain-ai/datachain/blob/main/llms.txt) links to the API and documentation.
+| Format | Read with | Notes |
+|---|---|---|
+| **LeRobot (v2.0, v2.1, v3)** | `dc.read_lerobot` | One row per episode; `to_pytorch_lerobot()` for training |
+| **ROS 2 / MCAP** | `dc.read_mcap` | Footer-indexed; typed `RosJointState` / `RosImu` / `RosImage` / `RosDiagnosticArray` |
+| **HDF5** | `dc.read_hdf5` | `profile="aloha"`, `"robomimic"`, `"isaac_lab"` or generic; fork-safe lazy reads (`datachain[hdf5]`) |
+| **RLDS / TFRecord** | `dc.read_rlds` | No TensorFlow needed: DROID, OXE, Bridge, TFDS shards |
+| **Multimodal & tables** | `dc.read_storage`, `dc.read_parquet`, ... | Video, image, audio, WebDataset, Zarr, Parquet, Lance, CSV |
 
-## Python and more examples
+## Why DataChain: built for revision #2
 
-- [Robot learning: curate LeRobot episodes](https://www.datachain.ai/docs/guide/file-pipelines/#robot-demonstrations): process camera clips and reuse saved selections.
-- [WebDataset: revise a saved selection](https://www.datachain.ai/docs/guide/file-pipelines/#webdataset-samples): filter samples inside TAR shards without repacking them.
-- [Video datasets: extract frames and timestamps](https://www.datachain.ai/docs/references/data-types/videofile/): read video with `datachain[video]`.
-- [Training: load a saved selection into PyTorch](https://www.datachain.ai/docs/guide/file-pipelines/#feed-pytorch): use a pinned version in a new process.
-- [Public image pipeline](https://www.datachain.ai/docs/guide/file-pipelines/#public-images): typed `.map()`, selection and manifest.
-- [Multi-cloud inventory](https://www.datachain.ai/docs/guide/file-pipelines/#inventory-across-clouds): aggregate S3, GCS and Azure listings.
-- [Updates and resume](https://www.datachain.ai/docs/guide/file-pipelines/#update-and-resume): refresh saved results and continue interrupted work.
+- **Selective reads:** LeRobot metadata, finalized MCAP footers and HDF5 metadata are indexed first; RLDS scans each TFRecord payload once to index episode offsets. Frames, video and step columns decode only when needed — no repacking terabytes of video.
+- **Crash-safe resume:** checkpoints let an interrupted run continue instead of starting over.
+- **Incremental revisions:** `delta_on="uid"` processes only new or changed episodes; reselection is SQL over saved results, not re-decoding video.
+- **Accurate normalization:** training stats describe the episodes you kept, never a stale pre-filter `meta/stats.json`.
+- **Open outputs:** `save(..., to=...)` writes Parquet, Lance or CSV you own; `save(...)` keeps a local SQLite Dataset DB; `register_dataset()` adopts existing lakes with zero copy.
 
-## Where it runs
+[Benchmarks and limits](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md), including where we're slower.
 
-DataChain separates the **dataset registry** (names, versions, schemas, lineage) from **where rows live**:
+## Ecosystem and coding agents
 
-- **Your own files (`save(..., to=...)` / `register_dataset()`):** store dataset versions as open Parquet, Lance, or CSV/TSV files in your bucket or project with zero vendor lock-in.
-- **Dataset DB (`save(...)`):** store rows in `.datachain/db` (SQLite locally, ClickHouse in Studio) for faster repeated SQL queries, zero storage-path setup, and centralized team collaboration.
+```bash
+datachain skill install --target agents --local   # also: claude, codex, cursor, copilot, pi
+```
 
-Locally, the registry and DB-backed datasets live in `.datachain/db` and downloaded files use `.datachain/cache`.
-Keep that project state for later sessions. Local use needs no DataChain account or server.
+In a pre-registered held-out evaluation, Claude Code with the DataChain skill reached verified results
+[2.7× faster than without a skill](https://github.com/datachain-ai/datachain/blob/main/docs/benchmarks.md#coding-agents-on-heavy-media-tasks); Codex showed no overall gain.
+Agents start with [SKILL.md](https://github.com/datachain-ai/datachain/blob/main/src/datachain/skill/datachain/SKILL.md)
+and [llms.txt](https://github.com/datachain-ai/datachain/blob/main/llms.txt); more skills live in [datachain-ai/skills](https://github.com/datachain-ai/skills).
 
-Optional [DataChain Studio](https://datachain.ai) adds shared datasets, versions and jobs, with AI-generated descriptions.
-People and agents can reuse the same catalog through the UI and [MCP](https://www.datachain.ai/docs/studio/user-guide/agents/mcp/).
-Jobs run with or without a cluster; clusters process large workloads across dozens or hundreds of machines.
+**Works with:** Foxglove · Rerun · LeRobot / PyTorch · DuckDB · Polars
 
-Cloud reads incur normal provider request and transfer charges. The library is
-[Apache-2.0](https://github.com/datachain-ai/datachain/blob/main/LICENSE). [Storage configuration](https://www.datachain.ai/docs/guide/remotes) · [Dataset DB](https://www.datachain.ai/docs/concepts/dataset-db)
+**[DataChain Studio](https://datachain.ai)** is optional: a shared, bring-your-own-cloud catalog on a ClickHouse Dataset DB, with jobs and [MCP](https://www.datachain.ai/docs/studio/user-guide/agents/mcp/) access.
+Local use needs no account or server.
 
-[Documentation](https://www.datachain.ai/docs) · [Examples](https://github.com/datachain-ai/datachain/blob/main/examples) ·
+---
+
+*From the creators of [DVC](https://dvc.org). DVC versions files; DataChain versions the decisions about them: which episodes, which rule, which code.*
+
+[Apache-2.0](https://github.com/datachain-ai/datachain/blob/main/LICENSE) ·
+[Documentation](https://www.datachain.ai/docs) · [Examples](https://github.com/datachain-ai/datachain/tree/main/examples) ·
 [Contributing](https://www.datachain.ai/docs/contributing) · [Issues](https://github.com/datachain-ai/datachain/issues) ·
 [Discord](https://discord.com/invite/datachain)
