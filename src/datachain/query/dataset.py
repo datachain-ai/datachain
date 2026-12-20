@@ -2342,17 +2342,19 @@ class SQLSelectExcept(SQLClause):
 @frozen
 class SQLMutate(SQLClause):
     args: tuple[Label, ...]
-    new_schema: SignalSchema
+    dropped_cols: frozenset[str] = attrs.field(factory=frozenset)
 
     def hash_inputs(self) -> str:
-        return hash_column_elements(self.args)
+        h = hash_column_elements(self.args)
+        if not self.dropped_cols:
+            return h
+        return f"{h}|drop:{','.join(sorted(self.dropped_cols))}"
 
     def used_columns(self) -> set[str] | None:
         return _expr_columns(self.args)
 
     def _infer_sql_types(self, cols: dict[str, SQLType]) -> dict[str, SQLType]:
-        schema_cols = set(self.new_schema.db_signals())
-        out = {k: v for k, v in cols.items() if k in schema_cols}
+        out = {k: v for k, v in cols.items() if k not in self.dropped_cols}
         for arg in self.args:
             if (st := _step_label_sql_type(arg, cols)) is not None:
                 out[arg.name] = st
@@ -2364,17 +2366,13 @@ class SQLMutate(SQLClause):
         original_subquery = query.subquery()
         to_mutate = {c.name for c in self.args}
 
-        # Drop the original versions to avoid name collisions, exclude renamed
-        # columns. Always keep system columns (sys__*) if they exist in original query
-        by_db = self.new_schema.graph.by_db
+        # Drop mutated targets and renamed/replaced columns. Always keep
+        # system columns (sys__*) if they exist in original query.
         base_cols = [
             c
             for c in original_subquery.c
             if c.name not in to_mutate
-            and (
-                ((n := by_db.get(c.name)) is not None and n.is_leaf)
-                or c.name.startswith("sys__")
-            )
+            and (c.name not in self.dropped_cols or c.name.startswith("sys__"))
         ]
 
         mutated_cols = [
@@ -3704,7 +3702,12 @@ class DatasetQuery:
         return query
 
     @detach
-    def mutate(self, *args, new_schema, **kwargs) -> "Self":
+    def mutate(
+        self,
+        *args,
+        _dropped_cols: Iterable[str] = (),
+        **kwargs,
+    ) -> "Self":
         """
         Add new columns to this query.
 
@@ -3716,7 +3719,7 @@ class DatasetQuery:
         """
         query_args = [v.label(k) for k, v in dict(args, **kwargs).items()]
         query = self.clone()
-        query.steps.append(SQLMutate((*query_args,), new_schema))
+        query.steps.append(SQLMutate((*query_args,), frozenset(_dropped_cols)))
         return query
 
     @detach
