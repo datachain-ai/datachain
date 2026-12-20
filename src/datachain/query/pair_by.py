@@ -81,21 +81,11 @@ class _PairPick(FunctionElement):
 def _compile_pair_pick(element, compiler, **kwargs):
     kw = {**kwargs, "within_columns_clause": False}
     val, cond = (compiler.process(c, **kw) for c in element.clauses.clauses)
-    return f"any_value(CASE WHEN {cond} THEN {val} END)"
-
-
-@compiles(_PairPick, "clickhouse")
-def _compile_pair_pick_clickhouse(element, compiler, **kwargs):
-    kw = {**kwargs, "within_columns_clause": False}
-    val, cond = (compiler.process(c, **kw) for c in element.clauses.clauses)
-    return f"anyIf({val}, {cond})"
-
-
-@compiles(_PairPick, "sqlite")
-def _compile_pair_pick_sqlite(element, compiler, **kwargs):
-    kw = {**kwargs, "within_columns_clause": False}
-    val, cond = (compiler.process(c, **kw) for c in element.clauses.clauses)
-    return f"max(CASE WHEN {cond} THEN {val} END)"
+    dialect = compiler.dialect.name
+    if dialect == "clickhouse":
+        return f"anyIf({val}, {cond})"
+    agg = "max" if dialect == "sqlite" else "any_value"
+    return f"{agg}(CASE WHEN {cond} THEN {val} END)"
 
 
 def _is_integer_score_type(sql_type: Any) -> bool:

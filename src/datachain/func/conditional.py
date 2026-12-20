@@ -855,29 +855,19 @@ class _NanToNull(FunctionElement):
 
 
 @compiles(_NanToNull)
-def _compile_nan_to_null_default(element, compiler, **kwargs):
+def _compile_nan_to_null(element, compiler, **kwargs):
+    (col,) = element.clauses
     dialect_name = getattr(compiler.dialect, "name", "unknown")
-    if dialect_name == "default":
-        (col,) = element.clauses
-        return f"nan_to_null({compiler.process(col, **kwargs)})"
+    if dialect_name == "sqlite":
+        return compiler.process(col, **kwargs)
+    if dialect_name in ("clickhouse", "default"):
+        return compiler.process(
+            sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124
+            **kwargs,
+        )
     raise NotImplementedError(
         f"Compiler not implemented for {element.name} with dialect {dialect_name!r}"
     )
-
-
-@compiles(_NanToNull, "clickhouse")
-def _compile_nan_to_null_ieee(element, compiler, **kwargs):
-    (col,) = element.clauses
-    return compiler.process(
-        sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124
-        **kwargs,
-    )
-
-
-@compiles(_NanToNull, "sqlite")
-def _compile_nan_to_null_sqlite(element, compiler, **kwargs):
-    (col,) = element.clauses
-    return compiler.process(col, **kwargs)
 
 
 def _coalesce_literal(

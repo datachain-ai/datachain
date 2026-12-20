@@ -149,22 +149,26 @@ def create_records_dataset(
         return tuple(record.get(name) for name in names)
 
     codec = warehouse.row_codec(columns)
-    staging_table = warehouse.create_dataset_rows_table(staging_name, columns=columns)
+    staging_table = None
     try:
-        try:
-            warehouse.insert_stored_rows(
-                staging_table, names, map(codec.encode, map(_row, flat_records))
-            )
-            warehouse.rename_table(staging_table, table_name)
-        except RowEncodeError as e:
-            raise output_value_error(e, names, signal_schema) from e.__cause__
-    except BaseException:
+        staging_table = warehouse.create_dataset_rows_table(
+            staging_name, columns=columns
+        )
+        warehouse.insert_stored_rows(
+            staging_table, names, map(codec.encode, map(_row, flat_records))
+        )
+        warehouse.rename_table(staging_table, table_name)
+        # Finalize warehouse-derived metadata before marking the version COMPLETE.
+        catalog.complete_dataset_version(dsr, dataset_version)
+    except BaseException as exc:
         with contextlib.suppress(Exception):
-            warehouse.drop_table(staging_table, if_exists=True)
+            catalog.release_reservation(dsr, dataset_version, version.job_id)
+        if staging_table is not None:
+            with contextlib.suppress(Exception):
+                warehouse.drop_table(staging_table, if_exists=True)
+        if isinstance(exc, RowEncodeError):
+            raise output_value_error(exc, names, signal_schema) from exc.__cause__
         raise
-
-    # Finalize warehouse-derived metadata before marking the version COMPLETE.
-    catalog.complete_dataset_version(dsr, dataset_version)
 
     return read_dataset(name=dsr.full_name, session=session, settings=settings)
 

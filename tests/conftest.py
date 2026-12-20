@@ -10,7 +10,7 @@ import subprocess  # nosec B404
 import tarfile
 import threading
 import uuid
-from collections.abc import Generator, Iterable
+from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path, PosixPath
 from time import sleep
@@ -60,7 +60,6 @@ from .utils import (
     instantiate_tree,
     make_tar,
     reset_session_job_state,
-    run_differential_warehouse,
     studio_login,
 )
 
@@ -272,137 +271,19 @@ def cleanup_udf_tables(warehouse):
         warehouse.drop_table(table_name, if_exists=True)
 
 
-def _has_server_db_engine(warehouse) -> bool:
-    engine = getattr(getattr(warehouse, "db", None), "engine", None)
-    url = getattr(engine, "url", None)
-    if not getattr(url, "database", None):
-        return False
-    return url.get_backend_name() not in ("sqlite", "duckdb")
-
-
-def _local_warehouse_storage_path(warehouse) -> str | None:
-    db = getattr(warehouse, "db", None)
-    for candidate in (
-        getattr(db, "db_file", None),
-        getattr(warehouse, "db_file", None),
-        getattr(getattr(getattr(db, "engine", None), "url", None), "database", None),
-    ):
-        if candidate:
-            return str(candidate)
-    return None
-
-
-def _assert_safe_local_warehouse(warehouse, base_temp: Path) -> None:
-    storage = _local_warehouse_storage_path(warehouse)
-    if storage is None:
-        raise RuntimeError(
-            f"Refusing to wipe warehouse {type(warehouse).__name__!r}: "
-            "unable to verify storage is inside pytest temp directory"
-        )
-    if storage == ":memory:" or (
-        storage.startswith("file:")
-        and ("mode=memory" in storage or storage.startswith("file::memory:"))
-    ):
-        return
-    if not Path(storage).resolve().is_relative_to(base_temp.resolve()):
-        raise RuntimeError(
-            f"Refusing to wipe local warehouse {storage!r}: "
-            f"storage must be inside pytest temp directory {base_temp}"
-        )
-
-
-def _wipe_local_warehouse_tables(warehouse, exclude_tables: Iterable[str]) -> None:
-    exclude = set(exclude_tables)
-    with warehouse.clone() as wh:
-        cleanup_udf_tables(wh)
-        for table_name in wh.list_tables():
-            if table_name not in exclude:
-                wh.drop_table(table_name, if_exists=True)
-
-
-def _cleanup_local_warehouse(
-    warehouse, exclude_tables: Iterable[str], base_temp: Path
-) -> None:
-    _assert_safe_local_warehouse(warehouse, base_temp)
-    try:
-        check_temp_tables_cleaned_up(warehouse)
-    finally:
-        _wipe_local_warehouse_tables(warehouse, exclude_tables)
-
-
 @pytest.fixture
-def assert_warehouses_equal(tmp_path, tmp_path_factory):
-    call_idx = 0
-
-    def _compare(
-        run_fn,
-        *,
-        warehouses=None,
-        ordered: bool = True,
-        float_tol: float = 1e-9,
-    ):
-        nonlocal call_idx
-        call_dir = tmp_path / f"diff_{call_idx}"
-        call_idx += 1
-        call_dir.mkdir(parents=True, exist_ok=True)
-
-        if warehouses is None:
-            if not (
-                _is_non_sqlite_warehouse_env() and not _is_non_sqlite_metastore_env()
-            ):
-                pytest.skip("No second local warehouse backend configured")
-
-            sqlite_db_file = str(call_dir / "sqlite_warehouse.db")
-            base_temp = tmp_path_factory.getbasetemp()
-
-            def _make_configured():
-                wh = get_warehouse()
-                try:
-                    if _has_server_db_engine(wh):
-                        cleanup_udf_tables(wh)
-                        drop_all_tables(wh.db)
-                    else:
-                        _assert_safe_local_warehouse(wh, base_temp)
-                        _wipe_local_warehouse_tables(wh, ())
-                except BaseException:
-                    wh.close_on_exit()
-                    raise
-                return wh
-
-            warehouses = {
-                "sqlite": lambda: SQLiteWarehouse(db_file=sqlite_db_file),
-                "configured": _make_configured,
-            }
-
-        return run_differential_warehouse(
-            run_fn,
-            warehouses,
-            tmp_path=call_dir,
-            ordered=ordered,
-            float_tol=float_tol,
-        )
-
-    return _compare
-
-
-@pytest.fixture
-def warehouse(metastore, tmp_path_factory):
-    if os.environ.get("DATACHAIN_WAREHOUSE"):
+def warehouse(metastore):
+    if _is_non_sqlite_warehouse_env():
         _warehouse = get_warehouse()
         try:
-            if _has_server_db_engine(_warehouse):
-                try:
-                    check_temp_tables_cleaned_up(_warehouse)
-                finally:
-                    cleanup_udf_tables(_warehouse)
-                    drop_all_tables(_warehouse.db)
-                yield _warehouse
-            else:
-                exclude = getattr(metastore, "default_table_names", ())
-                base_temp = tmp_path_factory.getbasetemp()
-                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
-                yield _warehouse
-                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
+            try:
+                check_temp_tables_cleaned_up(_warehouse)
+            finally:
+                # Run drop_all_tables() first so its DB-name safety guard runs
+                # before any table drops on a server backend.
+                drop_all_tables(_warehouse.db)
+                cleanup_udf_tables(_warehouse)
+            yield _warehouse
         finally:
             _warehouse.close_on_exit()
     else:
@@ -513,23 +394,16 @@ def metastore_tmpfile(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def warehouse_tmpfile(tmp_path, tmp_path_factory, metastore_tmpfile):
-    if os.environ.get("DATACHAIN_WAREHOUSE"):
+def warehouse_tmpfile(tmp_path, metastore_tmpfile):
+    if _is_non_sqlite_warehouse_env():
         _warehouse = get_warehouse()
         try:
-            if _has_server_db_engine(_warehouse):
-                try:
-                    check_temp_tables_cleaned_up(_warehouse)
-                finally:
-                    cleanup_udf_tables(_warehouse)
-                    drop_all_tables(_warehouse.db)
-                yield _warehouse
-            else:
-                exclude = getattr(metastore_tmpfile, "default_table_names", ())
-                base_temp = tmp_path_factory.getbasetemp()
-                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
-                yield _warehouse
-                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
+            try:
+                check_temp_tables_cleaned_up(_warehouse)
+            finally:
+                drop_all_tables(_warehouse.db)
+                cleanup_udf_tables(_warehouse)
+            yield _warehouse
         finally:
             _warehouse.close_on_exit()
     else:
