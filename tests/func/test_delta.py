@@ -16,7 +16,7 @@ from datachain.lib.dc.storage import DEFAULT_DELTA_ON, _delta_keys
 from datachain.lib.file import File, FileRow, ImageFile
 from datachain.lib.utils import DataChainParamsError
 from datachain.toolkit import train_test_split
-from tests.utils import reset_session_job_state, skip_if_not_sqlite
+from tests.utils import reset_session_job_state, skip_if_not_local_warehouse
 
 
 class DeltaKey(DataModel):
@@ -2833,7 +2833,7 @@ def test_delta_missing_default_key_names_delta_on_in_error(test_session):
         )
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_delta_no_change_recomputes_when_external_output_deleted(
     tmp_dir, test_session, monkeypatch
 ):

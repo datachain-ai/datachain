@@ -10,7 +10,7 @@ import subprocess  # nosec B404
 import tarfile
 import threading
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from datetime import datetime
 from pathlib import Path, PosixPath
 from time import sleep
@@ -54,6 +54,9 @@ from datachain.utils import (
 
 from .utils import (
     DEFAULT_TREE,
+    _is_non_sqlite_env,
+    _is_non_sqlite_metastore_env,
+    _is_non_sqlite_warehouse_env,
     instantiate_tree,
     make_tar,
     reset_session_job_state,
@@ -185,7 +188,7 @@ def _create_job(metastore: AbstractMetastore) -> str:
 
 @pytest.fixture
 def sqlite_db():
-    if os.environ.get("DATACHAIN_METASTORE") or os.environ.get("DATACHAIN_WAREHOUSE"):
+    if _is_non_sqlite_env():
         pytest.skip("This test only runs on SQLite")
     with SQLiteDatabaseEngine.from_db_file(":memory:") as db:
         yield db
@@ -219,27 +222,31 @@ def cleanup_sqlite_db(
 
 @pytest.fixture
 def metastore(monkeypatch):
-    if os.environ.get("DATACHAIN_METASTORE"):
+    if _is_non_sqlite_metastore_env():
         _metastore = get_metastore()
+        try:
+            job_id = _create_job(_metastore)
+            monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
 
-        job_id = _create_job(_metastore)
-        monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
+            yield _metastore
 
-        yield _metastore
-
-        Session.cleanup_for_tests()
-        drop_all_tables(_metastore.db)
+            Session.cleanup_for_tests()
+            drop_all_tables(_metastore.db)
+        finally:
+            # Close the connection so that other implementations don't hit
+            # "too many clients" errors even if cleanup raises.
+            _metastore.close_on_exit()
     else:
         _metastore = SQLiteMetastore(db_file=":memory:")
-        yield _metastore
+        try:
+            yield _metastore
 
-        Session.cleanup_for_tests()
-        cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
-
-    # Close the connection so that the SQLite file is no longer open, to avoid
-    # pytest throwing: OSError: [Errno 24] Too many open files
-    # Or, for other implementations, prevent "too many clients" errors.
-    _metastore.close_on_exit()
+            Session.cleanup_for_tests()
+            cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
+        finally:
+            # Close the connection so that the SQLite file is no longer open, to avoid
+            # pytest throwing: OSError: [Errno 24] Too many open files
+            _metastore.close_on_exit()
 
 
 def check_temp_tables_cleaned_up(original_warehouse):
@@ -268,24 +275,65 @@ def cleanup_udf_tables(warehouse):
 def _has_server_db_engine(warehouse) -> bool:
     engine = getattr(getattr(warehouse, "db", None), "engine", None)
     url = getattr(engine, "url", None)
-    return bool(getattr(url, "database", None))
+    if not getattr(url, "database", None):
+        return False
+    return url.get_backend_name() not in ("sqlite", "duckdb")
 
 
-def _cleanup_local_warehouse(warehouse, exclude_tables: list[str]) -> None:
+def _local_warehouse_storage_path(warehouse) -> str | None:
+    db = getattr(warehouse, "db", None)
+    for candidate in (
+        getattr(db, "db_file", None),
+        getattr(warehouse, "db_file", None),
+        getattr(getattr(getattr(db, "engine", None), "url", None), "database", None),
+    ):
+        if candidate:
+            return str(candidate)
+    return None
+
+
+def _assert_safe_local_warehouse(warehouse, base_temp: Path) -> None:
+    storage = _local_warehouse_storage_path(warehouse)
+    if storage is None:
+        raise RuntimeError(
+            f"Refusing to wipe warehouse {type(warehouse).__name__!r}: "
+            "unable to verify storage is inside pytest temp directory"
+        )
+    if storage == ":memory:" or (
+        storage.startswith("file:")
+        and ("mode=memory" in storage or storage.startswith("file::memory:"))
+    ):
+        return
+    if not Path(storage).resolve().is_relative_to(base_temp.resolve()):
+        raise RuntimeError(
+            f"Refusing to wipe local warehouse {storage!r}: "
+            f"storage must be inside pytest temp directory {base_temp}"
+        )
+
+
+def _wipe_local_warehouse_tables(warehouse, exclude_tables: Iterable[str]) -> None:
+    exclude = set(exclude_tables)
+    with warehouse.clone() as wh:
+        cleanup_udf_tables(wh)
+        for table_name in wh.list_tables():
+            if table_name not in exclude:
+                wh.drop_table(table_name, if_exists=True)
+
+
+def _cleanup_local_warehouse(
+    warehouse, exclude_tables: Iterable[str], base_temp: Path
+) -> None:
+    _assert_safe_local_warehouse(warehouse, base_temp)
     try:
         check_temp_tables_cleaned_up(warehouse)
     finally:
-        exclude = set(exclude_tables)
-        with warehouse.clone() as wh:
-            cleanup_udf_tables(wh)
-            for table_name in wh.list_tables():
-                if table_name not in exclude:
-                    wh.drop_table(table_name, if_exists=True)
-        warehouse.close_on_exit()
+        _wipe_local_warehouse_tables(warehouse, exclude_tables)
 
 
 @pytest.fixture
-def assert_warehouses_equal():
+def assert_warehouses_equal(tmp_path, tmp_path_factory):
+    call_idx = 0
+
     def _compare(
         run_fn,
         *,
@@ -293,44 +341,82 @@ def assert_warehouses_equal():
         ordered: bool = True,
         float_tol: float = 1e-9,
     ):
+        nonlocal call_idx
+        call_dir = tmp_path / f"diff_{call_idx}"
+        call_idx += 1
+        call_dir.mkdir(parents=True, exist_ok=True)
+
         if warehouses is None:
-            warehouses = {"sqlite": lambda: SQLiteWarehouse(db_file=":memory:")}
-            if os.environ.get("DATACHAIN_WAREHOUSE") and not os.environ.get(
-                "DATACHAIN_METASTORE"
+            if not (
+                _is_non_sqlite_warehouse_env() and not _is_non_sqlite_metastore_env()
             ):
-                warehouses["configured"] = get_warehouse
+                pytest.skip("No second local warehouse backend configured")
+
+            sqlite_db_file = str(call_dir / "sqlite_warehouse.db")
+            base_temp = tmp_path_factory.getbasetemp()
+
+            def _make_configured():
+                wh = get_warehouse()
+                try:
+                    if _has_server_db_engine(wh):
+                        cleanup_udf_tables(wh)
+                        drop_all_tables(wh.db)
+                    else:
+                        _assert_safe_local_warehouse(wh, base_temp)
+                        _wipe_local_warehouse_tables(wh, ())
+                except BaseException:
+                    wh.close_on_exit()
+                    raise
+                return wh
+
+            warehouses = {
+                "sqlite": lambda: SQLiteWarehouse(db_file=sqlite_db_file),
+                "configured": _make_configured,
+            }
+
         return run_differential_warehouse(
-            run_fn, warehouses, ordered=ordered, float_tol=float_tol
+            run_fn,
+            warehouses,
+            tmp_path=call_dir,
+            ordered=ordered,
+            float_tol=float_tol,
         )
 
     return _compare
 
 
 @pytest.fixture
-def warehouse(metastore):
+def warehouse(metastore, tmp_path_factory):
     if os.environ.get("DATACHAIN_WAREHOUSE"):
         _warehouse = get_warehouse()
-        if _has_server_db_engine(_warehouse):
+        try:
+            if _has_server_db_engine(_warehouse):
+                try:
+                    check_temp_tables_cleaned_up(_warehouse)
+                finally:
+                    cleanup_udf_tables(_warehouse)
+                    drop_all_tables(_warehouse.db)
+                yield _warehouse
+            else:
+                exclude = getattr(metastore, "default_table_names", ())
+                base_temp = tmp_path_factory.getbasetemp()
+                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
+                yield _warehouse
+                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
+        finally:
+            _warehouse.close_on_exit()
+    else:
+        _warehouse = SQLiteWarehouse(db_file=":memory:")
+        try:
+            yield _warehouse
             try:
                 check_temp_tables_cleaned_up(_warehouse)
             finally:
-                cleanup_udf_tables(_warehouse)
-                drop_all_tables(_warehouse.db)
-            yield _warehouse
-        else:
-            yield _warehouse
-            _cleanup_local_warehouse(_warehouse, metastore.default_table_names)
-    else:
-        _warehouse = SQLiteWarehouse(db_file=":memory:")
-        yield _warehouse
-        try:
-            check_temp_tables_cleaned_up(_warehouse)
+                cleanup_sqlite_db(_warehouse.db.clone(), metastore.default_table_names)
         finally:
-            cleanup_sqlite_db(_warehouse.db.clone(), metastore.default_table_names)
-
             # Close the connection so that the SQLite file is no longer open, to avoid
             # pytest throwing: OSError: [Errno 24] Too many open files
-            _warehouse.db.close()
+            _warehouse.close_on_exit()
 
 
 @pytest.fixture
@@ -401,56 +487,65 @@ def test_session(catalog):
 
 @pytest.fixture
 def metastore_tmpfile(monkeypatch, tmp_path):
-    if os.environ.get("DATACHAIN_METASTORE"):
+    if _is_non_sqlite_metastore_env():
         _metastore = get_metastore()
+        try:
+            job_id = _create_job(_metastore)
+            monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
 
-        job_id = _create_job(_metastore)
-        monkeypatch.setenv("DATACHAIN_JOB_ID", job_id)
+            yield _metastore
 
-        yield _metastore
-
-        Session.cleanup_for_tests()
-        drop_all_tables(_metastore.db)
+            Session.cleanup_for_tests()
+            drop_all_tables(_metastore.db)
+        finally:
+            _metastore.close_on_exit()
     else:
         _metastore = SQLiteMetastore(db_file=str(tmp_path / "test.db"))
-        yield _metastore
+        try:
+            yield _metastore
 
-        Session.cleanup_for_tests()
-        cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
-
-    # Close the connection so that the SQLite file is no longer open, to avoid
-    # pytest throwing: OSError: [Errno 24] Too many open files
-    # Or, for other implementations, prevent "too many clients" errors.
-    _metastore.close_on_exit()
+            Session.cleanup_for_tests()
+            cleanup_sqlite_db(_metastore.db.clone(), _metastore.default_table_names)
+        finally:
+            # Close the connection so that the SQLite file is no longer open, to avoid
+            # pytest throwing: OSError: [Errno 24] Too many open files
+            _metastore.close_on_exit()
 
 
 @pytest.fixture
-def warehouse_tmpfile(tmp_path, metastore_tmpfile):
+def warehouse_tmpfile(tmp_path, tmp_path_factory, metastore_tmpfile):
     if os.environ.get("DATACHAIN_WAREHOUSE"):
         _warehouse = get_warehouse()
-        if _has_server_db_engine(_warehouse):
+        try:
+            if _has_server_db_engine(_warehouse):
+                try:
+                    check_temp_tables_cleaned_up(_warehouse)
+                finally:
+                    cleanup_udf_tables(_warehouse)
+                    drop_all_tables(_warehouse.db)
+                yield _warehouse
+            else:
+                exclude = getattr(metastore_tmpfile, "default_table_names", ())
+                base_temp = tmp_path_factory.getbasetemp()
+                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
+                yield _warehouse
+                _cleanup_local_warehouse(_warehouse, exclude, base_temp)
+        finally:
+            _warehouse.close_on_exit()
+    else:
+        _warehouse = SQLiteWarehouse(db_file=str(tmp_path / "test.db"))
+        try:
+            yield _warehouse
             try:
                 check_temp_tables_cleaned_up(_warehouse)
             finally:
-                cleanup_udf_tables(_warehouse)
-                drop_all_tables(_warehouse.db)
-            yield _warehouse
-        else:
-            yield _warehouse
-            _cleanup_local_warehouse(_warehouse, metastore_tmpfile.default_table_names)
-    else:
-        _warehouse = SQLiteWarehouse(db_file=str(tmp_path / "test.db"))
-        yield _warehouse
-        try:
-            check_temp_tables_cleaned_up(_warehouse)
+                cleanup_sqlite_db(
+                    _warehouse.db.clone(), metastore_tmpfile.default_table_names
+                )
         finally:
-            cleanup_sqlite_db(
-                _warehouse.db.clone(), metastore_tmpfile.default_table_names
-            )
-
             # Close the connection so that the SQLite file is no longer open, to avoid
             # pytest throwing: OSError: [Errno 24] Too many open files
-            _warehouse.db.close()
+            _warehouse.close_on_exit()
 
 
 @pytest.fixture

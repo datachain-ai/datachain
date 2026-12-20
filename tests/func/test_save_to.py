@@ -20,12 +20,12 @@ from datachain.lib.file import File
 from datachain.lib.utils import DataChainParamsError
 from datachain.query.dataset import DatasetQuery
 from datachain.query.session import Session
-from tests.utils import skip_if_not_sqlite
+from tests.utils import skip_if_not_local_warehouse, skip_if_not_sqlite
 
 rv, rd = dc.read_values, dc.read_dataset
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("fmt", ["parquet", "lance", "csv"])
 def test_save_to_compositions_ordering_lineage_and_delta(
     tmp_dir, test_session, monkeypatch, fmt
@@ -107,7 +107,7 @@ def test_save_to_compositions_ordering_lineage_and_delta(
         make_delta().save(f"dout_{fmt}", delimiter=";")
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize(
     "first,second,fmt",
     [
@@ -145,7 +145,7 @@ def test_save_to_directory_writes_one_file_per_version(
         )
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize(
     "first,second,fmt",
     [
@@ -172,7 +172,7 @@ def test_save_to_lance_commits_one_table_version_per_save(
         )
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize(
     "to,taken,hint",
     [
@@ -254,7 +254,7 @@ def _create_orphan_lance_head(lance, s, monkeypatch, tbl, prior_complete: bool):
     return head
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("after_verify,heads", [(False, 2), (True, 1), (True, 3)])
 def test_save_to_lance_replaced_table_raises_and_keeps_its_head(
     tmp_dir, test_session, monkeypatch, after_verify, heads
@@ -279,7 +279,7 @@ def test_save_to_lance_replaced_table_raises_and_keeps_its_head(
     )
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("directory", [False, True], ids=["file", "directory"])
 def test_save_to_lance_reports_and_preserves_non_lance_target(
     tmp_dir, test_session, directory
@@ -298,7 +298,7 @@ def test_save_to_lance_reports_and_preserves_non_lance_target(
     )
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_lance_after_dataset_deletion(tmp_dir, test_session):
     path = tmp_dir / "cats.lance"
     rv(x=[1], session=test_session).save("cats", to=path)
@@ -309,7 +309,7 @@ def test_save_to_lance_after_dataset_deletion(tmp_dir, test_session):
     assert saved.to_values("x") == [2]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_lance_uses_latest_table_commit_across_dataset_versions(
     tmp_dir, test_session, monkeypatch, mocker
 ):
@@ -332,7 +332,7 @@ def test_save_to_lance_uses_latest_table_commit_across_dataset_versions(
     assert write.call_args.kwargs["expected_head"]["version"] == 2
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("status", [DatasetStatus.PENDING, DatasetStatus.STALE])
 def test_incomplete_dataset_versions_do_not_own_lance_tables(
     tmp_dir, test_session, status
@@ -348,7 +348,7 @@ def test_incomplete_dataset_versions_do_not_own_lance_tables(
     assert pytest.importorskip("lance").dataset(str(path)).version == 1
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("fmt", ["parquet", "lance"])
 def test_save_to_failure_lifecycle(tmp_dir, test_session, monkeypatch, fmt):
     cat = test_session.catalog
@@ -412,7 +412,7 @@ def test_save_to_failure_lifecycle(tmp_dir, test_session, monkeypatch, fmt):
         assert v_post.status == DatasetStatus.FAILED and msg in v_post.error_message
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_versioned_file_detects_replacement(tmp_dir, test_session, monkeypatch):
     p_race = tmp_dir / "race" / "1.0.0.parquet"
     orig_link = os.link
@@ -425,7 +425,7 @@ def test_save_to_versioned_file_detects_replacement(tmp_dir, test_session, monke
         rd("race", session=test_session).to_list()
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_incomplete_file_can_be_retried(tmp_dir, test_session, monkeypatch):
     def cross_device(src, dst):
         raise OSError(errno.EXDEV, "xdev")
@@ -445,7 +445,7 @@ def test_save_to_incomplete_file_can_be_retried(tmp_dir, test_session, monkeypat
     assert chain.save("full", to=p_full).version == "1.0.0"
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_description_failure_warns_after_complete(
     tmp_dir, test_session, monkeypatch, caplog
 ):
@@ -737,7 +737,7 @@ def test_save_to_s3_rejects_intervening_overwrite_before_pin(
     assert ver.status == DatasetStatus.FAILED
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("after_verify", [False, True])
 def test_save_to_lance_rejects_intervening_append_commit(
     tmp_dir, test_session, monkeypatch, after_verify
@@ -767,7 +767,7 @@ def test_save_to_lance_rejects_intervening_append_commit(
     assert sorted(head.to_table().column("x").to_pylist()) == [1, 2]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_register_lance_table_does_not_grant_overwrite_ownership(tmp_dir, test_session):
     import pyarrow as pa
 
@@ -830,7 +830,7 @@ def test_relative_storage_paths_resolve_against_db_root_from_other_git_repo(
         assert saved.to_values("x") == [5]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_lance_ownership_survives_rename_and_move(tmp_dir, test_session):
     lance = pytest.importorskip("lance")
     s, cat = test_session, test_session.catalog
@@ -856,7 +856,7 @@ def test_save_to_lance_ownership_survives_rename_and_move(tmp_dir, test_session)
     assert lance.dataset(str(tbl)).version == 3
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("prior_complete", [False, True], ids=["first", "nth"])
 def test_save_to_lance_recovers_after_failed_finalization(
     tmp_dir, test_session, monkeypatch, prior_complete
@@ -877,7 +877,7 @@ def test_save_to_lance_recovers_after_failed_finalization(
     assert lance.dataset(str(tbl)).version == orphan_ver + 2
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("prior_complete", [False, True], ids=["first", "nth"])
 def test_save_to_lance_rejects_external_append_after_failed_commit(
     tmp_dir, test_session, monkeypatch, prior_complete
@@ -903,7 +903,7 @@ def test_save_to_lance_rejects_external_append_after_failed_commit(
     assert sorted(after.to_table().column("x").to_pylist()) == [2, 99]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("prior_complete", [False, True], ids=["first", "nth"])
 def test_save_to_lance_recovers_after_cleanup_dataset_versions_wipes_failed(
     tmp_dir, test_session, monkeypatch, prior_complete
@@ -946,7 +946,7 @@ def test_save_to_lance_recovers_after_cleanup_dataset_versions_wipes_failed(
         assert lance.dataset(str(tbl)).version == orphan_ver
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_lance_rename_cannot_be_overwritten_by_reused_name(
     tmp_dir, test_session
 ):
@@ -961,7 +961,7 @@ def test_save_to_lance_rename_cannot_be_overwritten_by_reused_name(
     assert rd("felines", session=s).order_by("x").to_values("x") == [1, 2]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_udf_failure_does_not_leave_created_version(tmp_dir, test_session):
     def boom(x: int) -> int:
         raise RuntimeError("udf exploded")
@@ -976,7 +976,7 @@ def test_save_to_udf_failure_does_not_leave_created_version(tmp_dir, test_sessio
         )
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_delta_save_switching_destination_writes_new_target(tmp_dir, test_session):
     src = tmp_dir / "src"
     src.mkdir()
@@ -998,7 +998,7 @@ def test_delta_save_switching_destination_writes_new_target(tmp_dir, test_sessio
     assert v2.to_values("file.path") == ["a.txt"]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("prior_complete", [False, True], ids=["first", "nth"])
 def test_save_to_lance_rejects_copied_schema_after_orphan_commit(
     tmp_dir, test_session, monkeypatch, prior_complete
@@ -1032,7 +1032,7 @@ def test_save_to_lance_rejects_copied_schema_after_orphan_commit(
     assert after.to_table().column("x").to_pylist() == [51]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize("initial_saves", [1, 2], ids=["single_v1", "multi_v2"])
 def test_save_to_lance_delete_and_recreate_advances_head(
     tmp_dir, test_session, initial_saves
@@ -1107,7 +1107,7 @@ def test_symlinked_project_root_normalizes_lance_and_register_paths(
         )
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_delta_no_change_respects_changed_external_destination(
     tmp_dir, test_session, monkeypatch
 ):
@@ -1141,7 +1141,7 @@ def test_delta_no_change_respects_changed_external_destination(
     assert sorted(l3.to_list("k", "y")) == [(1, 20), (2, 40)]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_fails_fast_before_running_udf_when_target_exists(
     tmp_dir, test_session
 ):
@@ -1212,7 +1212,7 @@ def test_save_to_fails_fast_before_running_udf_when_target_exists(
     assert calls == []
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_sharded_parquet_max_rows_and_max_shard_bytes(tmp_dir, test_session):
     runs = tmp_dir / "sharded_runs"
     # Only the last row has None in note; dataset-wide schema must mark note Optional.
@@ -1270,7 +1270,7 @@ def test_save_to_sharded_parquet_max_rows_and_max_shard_bytes(tmp_dir, test_sess
     assert rd("empty_sharded", session=test_session).to_list("k", "v") == []
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_hive_partitioned_parquet(tmp_dir, test_session):
     runs = tmp_dir / "hive_runs"
     ds = rv(
@@ -1359,7 +1359,7 @@ def test_save_to_hive_partitioned_parquet(tmp_dir, test_session):
     assert rd("hive_empty", session=test_session).to_list("dt", "val") == []
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_multi_file_validation_and_fail_fast(tmp_dir, test_session):
     base = rv(k=[1, 2], tags=[[1], [2]], session=test_session)
 
@@ -1405,7 +1405,7 @@ def test_save_to_multi_file_validation_and_fail_fast(tmp_dir, test_session):
     assert calls == []
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_save_to_multi_file_delta_and_checkpoints(tmp_dir, test_session, monkeypatch):
     monkeypatch.setenv("DATACHAIN_IGNORE_CHECKPOINTS", "0")
     test_session.get_or_create_job()
@@ -1455,7 +1455,7 @@ def test_save_to_multi_file_delta_and_checkpoints(tmp_dir, test_session, monkeyp
     assert len(ver2.storage["files"]) == 3
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize(
     "layout_kw",
     [{"max_rows_per_file": 2}, {"partition_cols": ["grp"]}],

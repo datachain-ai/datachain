@@ -786,19 +786,19 @@ class UDFStep(Step, ABC):
 
     def get_input_query(
         self,
-        input_table_name: str,
+        input_table: "Table",
         original_query: Select,
         *,
         apply_mask: bool = False,
     ) -> Select:
         """Get a select query for UDF input."""
         # Table was created from original_query by create_pre_udf_table,
-        # so they should have the same columns. However, get_table() reflects
-        # the table with database-specific types (e.g ClickHouse types) instead of
+        # so they should have the same columns. However, reflected tables
+        # carry database-specific types (e.g. ClickHouse types) instead of
         # SQLTypes.
         # To preserve SQLTypes for proper type conversion while keeping columns bound
         # to the table (to avoid ambiguous column names), we use type_coerce.
-        table = self.warehouse.get_table(input_table_name)
+        table = input_table
 
         # Create a mapping of column names to SQLTypes from original query
         orig_col_types = {col.name: col.type for col in original_query.selected_columns}
@@ -853,7 +853,7 @@ class UDFStep(Step, ABC):
     def _count_input_rows(self, input_table: "Table", query: Select) -> int:
         if self.mask_col is not None:
             return self.warehouse.query_count(
-                self.get_input_query(input_table.name, query, apply_mask=True)
+                self.get_input_query(input_table, query, apply_mask=True)
             )
         return self.warehouse.table_rows_count(input_table)
 
@@ -1301,7 +1301,7 @@ class UDFStep(Step, ABC):
         input_table = self.get_or_create_input_table(query, hash_input, job)
         if not job:
             temp_tables.append(input_table.name)
-        query = self.get_input_query(input_table.name, query)
+        query = self.get_input_query(input_table, query)
 
         if _continue:
             assert ch_partial
@@ -1448,7 +1448,7 @@ class UDFStep(Step, ABC):
                 )
 
         # Create result query from output table
-        input_query = self.get_input_query(input_table.name, query)
+        input_query = self.get_input_query(input_table, query)
         q, cols = self.create_result_query(output_table, input_query)
         return step_result(q, cols)
 
@@ -1593,7 +1593,7 @@ class UDFStep(Step, ABC):
         if self.partition_by is not None:
             input_query = query
         else:
-            input_query = self.get_input_query(input_table.name, query, apply_mask=True)
+            input_query = self.get_input_query(input_table, query, apply_mask=True)
 
         self.populate_udf_output_table(partial_output_table, input_query, parts=parts)
 
@@ -1740,7 +1740,7 @@ class UDFStep(Step, ABC):
         else:
             processed = sa.select(partial_table.c.sys__id)
 
-        input_query = self.get_input_query(input_table.name, query, apply_mask=True)
+        input_query = self.get_input_query(input_table, query, apply_mask=True)
 
         # For aggregators with partition_by, use `query` which already has
         # partition columns joined (from _prepare_partition_query).
@@ -2489,7 +2489,7 @@ class SQLDistinct(SQLClause):
         args = _bind_shared_names(self.args, query)
         if self.dialect == "sqlite":
             return query.group_by(*args)
-        if self.dialect in ("clickhouse", "duckdb", "postgresql"):
+        if self.dialect == "clickhouse":
             return query.distinct(*args)
         raise NotImplementedError(
             f"distinct() is not implemented for dialect {self.dialect!r}"

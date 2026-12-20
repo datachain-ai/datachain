@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, cast
@@ -130,13 +131,12 @@ def create_records_dataset(
 
     warehouse = catalog.warehouse
 
-    # Create a temp staging table, populate it, then rename to the final dataset table.
+    # Create a reservation-bound staging table, populate it, then rename to final.
     assert len(dsr.versions) == 1
-    dataset_version = dsr.versions[0].version
+    version = dsr.versions[0]
+    dataset_version = version.version
     table_name = warehouse.dataset_table_name(dsr, dataset_version)
-    staging_table = warehouse.create_dataset_rows_table(
-        warehouse.temp_table_name(), columns=columns
-    )
+    staging_name = f"{table_name}__{version.uuid[:8]}"
 
     names = [c.name for c in columns]
     known = set(names) | {c.name for c in warehouse.dataset_row_cls.sys_columns()}
@@ -149,18 +149,19 @@ def create_records_dataset(
         return tuple(record.get(name) for name in names)
 
     codec = warehouse.row_codec(columns)
-    renamed = False
+    staging_table = warehouse.create_dataset_rows_table(staging_name, columns=columns)
     try:
-        warehouse.insert_stored_rows(
-            staging_table, names, map(codec.encode, map(_row, flat_records))
-        )
-        warehouse.rename_table(staging_table, table_name)
-        renamed = True
-    except RowEncodeError as e:
-        raise output_value_error(e, names, signal_schema) from e.__cause__
-    finally:
-        if not renamed:
+        try:
+            warehouse.insert_stored_rows(
+                staging_table, names, map(codec.encode, map(_row, flat_records))
+            )
+            warehouse.rename_table(staging_table, table_name)
+        except RowEncodeError as e:
+            raise output_value_error(e, names, signal_schema) from e.__cause__
+    except BaseException:
+        with contextlib.suppress(Exception):
             warehouse.drop_table(staging_table, if_exists=True)
+        raise
 
     # Finalize warehouse-derived metadata before marking the version COMPLETE.
     catalog.complete_dataset_version(dsr, dataset_version)

@@ -6,9 +6,10 @@ import posixpath
 import subprocess
 import sys
 import tarfile
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack, contextmanager
 from datetime import date
+from pathlib import Path
 from string import printable
 from tarfile import DIRTYPE, TarInfo
 from time import sleep, time
@@ -153,17 +154,28 @@ def create_tar_dataset(session, uri: str, ds_name: str) -> dc.DataChain:
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 
 
-def _is_non_sqlite_env() -> bool:
+def _is_non_sqlite_metastore_env() -> bool:
     metastore = os.environ.get("DATACHAIN_METASTORE")
+    return bool(metastore and not metastore.endswith(".SQLiteMetastore"))
+
+
+def _is_non_sqlite_warehouse_env() -> bool:
     warehouse = os.environ.get("DATACHAIN_WAREHOUSE")
-    if metastore is not None and not metastore.endswith(".SQLiteMetastore"):
-        return True
-    return warehouse is not None and not warehouse.endswith(".SQLiteWarehouse")
+    return bool(warehouse and not warehouse.endswith(".SQLiteWarehouse"))
+
+
+def _is_non_sqlite_env() -> bool:
+    return _is_non_sqlite_metastore_env() or _is_non_sqlite_warehouse_env()
 
 
 skip_if_not_sqlite = pytest.mark.skipif(
     _is_non_sqlite_env(),
     reason="This test is not supported on other data storages",
+)
+
+skip_if_not_local_warehouse = pytest.mark.skipif(
+    _is_non_sqlite_metastore_env(),
+    reason="This test requires a local metastore/warehouse",
 )
 
 
@@ -484,20 +496,70 @@ def unnarrowed():
         yield
 
 
-def _values_equal(a: Any, b: Any, *, float_tol: float = 1e-9) -> bool:
+def _unordered_list_equal(
+    a: list[Any], b: list[Any], *, float_tol: float = 1e-9
+) -> bool:
+    if len(a) != len(b):
+        return False
+    buckets: dict[Any, list[int]] = {}
+    for idx, item in enumerate(b):
+        try:
+            buckets.setdefault(item, []).append(idx)
+        except TypeError:
+            pass
+    used = [False] * len(b)
+    remaining_a: list[Any] = []
+    for item in a:
+        try:
+            bucket = buckets.get(item)
+        except TypeError:
+            bucket = None
+        if bucket:
+            matched = False
+            for pos, idx in enumerate(bucket):
+                if _values_equal(item, b[idx], ordered=True, float_tol=float_tol):
+                    used[idx] = True
+                    bucket.pop(pos)
+                    matched = True
+                    break
+            if matched:
+                continue
+        remaining_a.append(item)
+    remaining_b = [b[i] for i, is_used in enumerate(used) if not is_used]
+    if len(remaining_a) != len(remaining_b):
+        return False
+    used_rem = [False] * len(remaining_b)
+    for item in remaining_a:
+        for idx, candidate in enumerate(remaining_b):
+            if not used_rem[idx] and _values_equal(
+                item, candidate, ordered=True, float_tol=float_tol
+            ):
+                used_rem[idx] = True
+                break
+        else:
+            return False
+    return True
+
+
+def _values_equal(
+    a: Any, b: Any, *, ordered: bool = True, float_tol: float = 1e-9
+) -> bool:
     if isinstance(a, float) and isinstance(b, float):
-        if math.isnan(a) and math.isnan(b):
-            return True
-        return math.isclose(a, b, rel_tol=float_tol, abs_tol=float_tol)
+        return (math.isnan(a) and math.isnan(b)) or math.isclose(
+            a, b, rel_tol=float_tol, abs_tol=float_tol
+        )
     if type(a) is not type(b):
         return False
-    if isinstance(a, (list, tuple)):
-        return len(a) == len(b) and all(
-            _values_equal(x, y, float_tol=float_tol) for x, y in zip(a, b, strict=True)
-        )
-    if isinstance(a, dict):
+    if isinstance(a, Mapping):
         return a.keys() == b.keys() and all(
-            _values_equal(a[k], b[k], float_tol=float_tol) for k in a
+            _values_equal(a[k], b[k], ordered=ordered, float_tol=float_tol) for k in a
+        )
+    if isinstance(a, (list, tuple)):
+        if isinstance(a, list) and not ordered:
+            return _unordered_list_equal(a, b, float_tol=float_tol)
+        return len(a) == len(b) and all(
+            _values_equal(x, y, ordered=True, float_tol=float_tol)
+            for x, y in zip(a, b, strict=True)
         )
     return a == b
 
@@ -506,37 +568,84 @@ def run_differential_warehouse(
     run_fn: Callable[[Any], Any],
     warehouse_factories: dict[str, Callable[[], Any]],
     *,
+    tmp_path: Path | None = None,
     ordered: bool = True,
     float_tol: float = 1e-9,
 ) -> dict[str, Any]:
     """Run ``run_fn(session)`` on each warehouse and assert equal results."""
+    import atexit
     import re
+    import tempfile
 
     from datachain.data_storage.sqlite import SQLiteMetastore
     from datachain.query.session import Session
 
+    if len(warehouse_factories) < 2:
+        raise ValueError(
+            "run_differential_warehouse requires at least 2 warehouse backends"
+        )
+
+    prev_job = Session._CURRENT_JOB
+    prev_status = Session._JOB_STATUS
+    prev_owns = Session._OWNS_JOB
+    prev_hooks = Session._JOB_HOOKS_REGISTERED
+    prev_session = Session._JOB_SESSION
+    prev_env = os.environ.get("DATACHAIN_JOB_ID")
+
     results: dict[str, Any] = {}
-    for name, make_warehouse in warehouse_factories.items():
-        session_name = f"diff{re.sub(r'[^0-9a-zA-Z]', '', name)}"
-        with (
-            SQLiteMetastore(db_file=":memory:") as metastore,
-            make_warehouse() as wh,
-            Catalog(metastore=metastore, warehouse=wh) as cat,
-            Session(session_name, catalog=cat) as session,
-        ):
-            results[name] = run_fn(session)
+    try:
+        with ExitStack() as stack:
+            base_dir = (
+                Path(tmp_path)
+                if tmp_path is not None
+                else Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            )
+            for idx, (name, make_warehouse) in enumerate(warehouse_factories.items()):
+                safe_name = re.sub(r"[^0-9a-zA-Z]", "", name) or f"wh{idx}"
+                run_dir = base_dir / f"{idx}_{safe_name}"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                session_name = f"diff{safe_name}"
+
+                reset_session_job_state()
+                metastore = SQLiteMetastore(db_file=str(run_dir / "metastore.db"))
+                wh = None
+                try:
+                    wh = make_warehouse()
+                    with (
+                        metastore,
+                        wh,
+                        Catalog(metastore=metastore, warehouse=wh) as cat,
+                        Session(session_name, catalog=cat) as session,
+                    ):
+                        results[name] = run_fn(session)
+                finally:
+                    try:
+                        Session.cleanup_for_tests()
+                    finally:
+                        reset_session_job_state()
+                        if wh is not None:
+                            wh.close_on_exit()
+                        metastore.close_on_exit()
+    finally:
+        reset_session_job_state()
+        Session._CURRENT_JOB = prev_job
+        Session._JOB_STATUS = prev_status
+        Session._OWNS_JOB = prev_owns
+        Session._JOB_HOOKS_REGISTERED = prev_hooks
+        Session._JOB_SESSION = prev_session
+        if prev_hooks:
+            atexit.register(Session._finalize_job_at_exit)
+        if prev_env is not None:
+            os.environ["DATACHAIN_JOB_ID"] = prev_env
 
     names = list(results)
-    if len(names) >= 2:
-        ref_name = names[0]
-        ref = results[ref_name]
-        for other_name in names[1:]:
-            other = results[other_name]
-            lhs = ref if ordered else sorted(ref, key=repr)
-            rhs = other if ordered else sorted(other, key=repr)
-            assert _values_equal(lhs, rhs, float_tol=float_tol), (
-                f"Warehouse output mismatch between {ref_name!r} and {other_name!r}:\n"
-                f"  {ref_name}: {lhs!r}\n"
-                f"  {other_name}: {rhs!r}"
-            )
+    ref_name = names[0]
+    ref = results[ref_name]
+    for other_name in names[1:]:
+        other = results[other_name]
+        assert _values_equal(ref, other, ordered=ordered, float_tol=float_tol), (
+            f"Warehouse output mismatch between {ref_name!r} and {other_name!r}:\n"
+            f"  {ref_name}: {ref!r}\n"
+            f"  {other_name}: {other!r}"
+        )
     return results
