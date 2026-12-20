@@ -10,7 +10,7 @@ from datachain import DataModel, func
 from datachain.lib.dc import DatasetMergeError
 from datachain.query.dataset import SQLJoin, _has_nondeterministic_query
 from datachain.sql.types import String
-from tests.utils import skip_if_not_local_warehouse, skip_if_not_sqlite
+from tests.utils import skip_if_not_sqlite
 
 
 @pytest.mark.parametrize("join_kind", ["inner", "left", "full"])
@@ -573,7 +573,7 @@ def test_merge_validate_nondeterministic_inputs_use_single_snapshot(
     assert failing._query.temp_table_names == []
 
 
-@skip_if_not_local_warehouse
+@skip_if_not_sqlite
 def test_merge_validate_constant_keys(test_session):
     one_l = dc.read_values(id=[1], session=test_session)
     one_r = dc.read_values(id=[2], session=test_session)
@@ -582,7 +582,7 @@ def test_merge_validate_constant_keys(test_session):
     ).to_list() == [(1, 2)]
 
 
-@skip_if_not_local_warehouse
+@skip_if_not_sqlite
 def test_merge_validate_unvalidated_null_right_on(test_session):
     l_single = dc.read_values(k=[None, None, "a"], lv=[1, 2, 3], session=test_session)
     r_single = dc.read_values(

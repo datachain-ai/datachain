@@ -145,8 +145,8 @@ class AbstractWarehouse(ABC, Serializable):
     def dialect(self) -> "Dialect":
         return self.db.dialect
 
-    def execute(self, query, **kwargs) -> Iterator[tuple[Any, ...]]:
-        return self.db.execute(query, **kwargs)
+    def execute(self, query) -> Iterator[tuple[Any, ...]]:
+        return self.db.execute(query)
 
     def has_table(self, name: str) -> bool:
         return self.db.has_table(name)
@@ -159,8 +159,6 @@ class AbstractWarehouse(ABC, Serializable):
             cached = self.db.metadata.tables.get(table)
             table = cached if cached is not None else sa.Table(table, sa.MetaData())
         self.db.drop_table(table, if_exists=if_exists)
-        if table.key in self.db.metadata.tables:
-            self.db.metadata.remove(self.db.metadata.tables[table.key])
 
     #
     # Query Tables
@@ -363,11 +361,12 @@ class AbstractWarehouse(ABC, Serializable):
     ) -> None:
         """Drops a dataset rows table for the given dataset name."""
         table_name = self.dataset_table_name(dataset, version)
-        names = [table_name]
         if dataset.has_version(version):
-            names.append(f"{table_name}__{dataset.get_version(version).uuid[:8]}")
-        for name in names:
-            self.drop_table(name, if_exists=if_exists)
+            # Drop the reservation-bound staging table before the final table so
+            # a concurrent rename cannot orphan the final table.
+            staging_name = f"{table_name}__{dataset.get_version(version).uuid[:8]}"
+            self.drop_table(staging_name, if_exists=True)
+        self.drop_table(table_name, if_exists=if_exists)
 
     def dataset_rows_select(
         self,
