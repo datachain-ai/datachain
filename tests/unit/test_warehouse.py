@@ -727,29 +727,28 @@ def test_dialect_dispatch_is_explicit():
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", sa.exc.SADeprecationWarning)
-        assert "DISTINCT ON" in str(
-            SQLDistinct((sa.column("a"),), dialect="postgresql")
-            .apply_sql_clause(base_q)
-            .compile(dialect=pg_dialect)
-        )
         assert "DISTINCT" in str(
             SQLDistinct((sa.column("a"),), dialect="clickhouse")
             .apply_sql_clause(base_q)
             .compile(dialect=ch_dialect)
         )
-    with pytest.raises(NotImplementedError):
-        SQLDistinct((sa.column("a"),), dialect="unknown").apply_sql_clause(base_q)
+    for unsupported in ("postgresql", "duckdb", "unknown"):
+        with pytest.raises(NotImplementedError):
+            SQLDistinct((sa.column("a"),), dialect=unsupported).apply_sql_clause(base_q)
 
     # _NanToNull
     nan_expr = _NanToNull(sa.column("v"))
+    assert str(nan_expr) == "nan_to_null(v)"
     assert str(nan_expr.compile(dialect=sq_dialect)) == "v"
     assert "v != v" in str(nan_expr.compile(dialect=ch_dialect))
-    assert "v != v" in str(nan_expr.compile(dialect=pg_dialect))
+    with pytest.raises(NotImplementedError):
+        nan_expr.compile(dialect=pg_dialect)
     with pytest.raises(NotImplementedError):
         nan_expr.compile(dialect=unknown_dialect)
 
     # _PatternMatch
     pm_expr = _PatternMatch(sa.column("p"), "^a.*$", "^a.*\\Z")
+    assert "pattern_match(p," in str(pm_expr)
     assert "REGEXP" in str(pm_expr.compile(dialect=sq_dialect))
     assert "REGEXP" in str(pm_expr.compile(dialect=ch_dialect))
     with pytest.raises(NotImplementedError):
@@ -781,13 +780,16 @@ def test_read_records_cleans_up_staging_table_on_error(test_session):
     import datachain as dc
     from datachain.lib.utils import DataChainParamsError
 
+    wh = test_session.catalog.warehouse
+    before = set(wh.list_tables())
     with pytest.raises(DataChainParamsError, match="Unexpected keys"):
         dc.read_records(
             [{"x": 1, "extra": 2}],
             schema={"x": int},
             session=test_session,
         )
-    assert test_session.catalog.warehouse.get_temp_table_names() == []
+    assert set(wh.list_tables()) == before
+    assert wh.get_temp_table_names() == []
 
     chain = dc.read_records(
         [{"x": 1}, {"x": 2}],
@@ -795,38 +797,79 @@ def test_read_records_cleans_up_staging_table_on_error(test_session):
         session=test_session,
     )
     assert chain.order_by("x").to_list("x") == [(1,), (2,)]
-    assert test_session.catalog.warehouse.get_temp_table_names() == []
+    assert wh.get_temp_table_names() == []
 
 
-def test_run_differential_warehouse(assert_warehouses_equal):
+def test_run_differential_warehouse(tmp_path):
     import datachain as dc
     from datachain.data_storage.sqlite import SQLiteWarehouse
-    from tests.utils import run_differential_warehouse
+    from tests.utils import _values_equal, run_differential_warehouse
 
     def pipeline(session):
         return (
-            dc.read_values(id=[2, 1], score=[1.5, float("nan")], session=session)
+            dc.read_values(id=[2, 1], score=[1.5, 2.25], session=session)
             .order_by("id")
             .to_list("id", "score")
         )
 
-    results = run_differential_warehouse(
-        pipeline,
-        {
-            "a": lambda: SQLiteWarehouse(db_file=":memory:"),
-            "b": lambda: SQLiteWarehouse(db_file=":memory:"),
-        },
-    )
+    factories = {
+        "a": lambda: SQLiteWarehouse(db_file=str(tmp_path / "wh_a.db")),
+        "b": lambda: SQLiteWarehouse(db_file=str(tmp_path / "wh_b.db")),
+    }
+    results = run_differential_warehouse(pipeline, factories, tmp_path=tmp_path / "r1")
     assert set(results) == {"a", "b"}
+    assert results["a"] == [(1, 2.25), (2, 1.5)]
 
-    assert_warehouses_equal(pipeline)
+    # Requires at least 2 backends
+    with pytest.raises(ValueError, match="at least 2"):
+        run_differential_warehouse(pipeline, {"only": factories["a"]})
+
+    # Unordered comparison handles dicts without sorting keys and preserves multiplicity
+    assert _values_equal(
+        {"rows": [(1, float("nan")), (2, 1.5)], "count": 2},
+        {"count": 2, "rows": [(2, 1.5), (1, float("nan"))]},
+        ordered=False,
+    )
+    assert not _values_equal({"a": 1}, {"a": 2}, ordered=False)
+    assert not _values_equal([(1,), (1,), (2,)], [(1,), (2,), (2,)], ordered=False)
 
     counter = iter([1, 2])
     with pytest.raises(AssertionError, match="Warehouse output mismatch"):
         run_differential_warehouse(
             lambda _session: [next(counter)],
             {
-                "a": lambda: SQLiteWarehouse(db_file=":memory:"),
-                "b": lambda: SQLiteWarehouse(db_file=":memory:"),
+                "a": lambda: SQLiteWarehouse(db_file=str(tmp_path / "m_a.db")),
+                "b": lambda: SQLiteWarehouse(db_file=str(tmp_path / "m_b.db")),
             },
+            tmp_path=tmp_path / "r2",
         )
+
+
+def test_assert_warehouses_equal(assert_warehouses_equal):
+    import datachain as dc
+
+    def pipeline(session):
+        return (
+            dc.read_values(id=[2, 1], score=[1.5, 2.25], session=session)
+            .order_by("id")
+            .to_list("id", "score")
+        )
+
+    assert_warehouses_equal(pipeline)
+
+
+def test_safe_local_warehouse_cleanup_refuses_external_path(tmp_path):
+    from tests.conftest import _assert_safe_local_warehouse
+
+    outside = tmp_path.parent / "external_prod.db"
+    wh = SimpleNamespace(db=SimpleNamespace(db_file=str(outside)))
+    with pytest.raises(RuntimeError, match="Refusing to wipe local warehouse"):
+        _assert_safe_local_warehouse(wh, tmp_path)
+
+    inside = tmp_path / "ok.db"
+    _assert_safe_local_warehouse(
+        SimpleNamespace(db=SimpleNamespace(db_file=str(inside))), tmp_path
+    )
+    _assert_safe_local_warehouse(
+        SimpleNamespace(db=SimpleNamespace(db_file=":memory:")), tmp_path
+    )

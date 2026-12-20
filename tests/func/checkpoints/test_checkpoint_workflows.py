@@ -13,7 +13,7 @@ from datachain.error import (
 )
 from datachain.lib.dc.datachain import DataChain
 from datachain.lib.file import File
-from tests.utils import reset_session_job_state, skip_if_not_sqlite
+from tests.utils import reset_session_job_state, skip_if_not_local_warehouse
 
 
 def _count_rows(metastore, table) -> int:
@@ -1144,7 +1144,7 @@ def test_persist_materializations_do_not_share_udf_results(test_session):
         assert sorted(processed) == [1, 2]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 @pytest.mark.parametrize(
     "target_kind,primary,alternate",
     [
@@ -1212,7 +1212,7 @@ def test_external_save_checkpoint_reuse_on_job_retry(
             save_to(dest)
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_external_save_checkpoint_not_hijacked_by_register_dataset(
     tmp_dir, test_session, monkeypatch
 ):

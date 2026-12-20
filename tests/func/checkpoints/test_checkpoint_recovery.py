@@ -7,7 +7,7 @@ import datachain as dc
 from datachain import func
 from datachain.lib.file import File
 from datachain.query.session import Session
-from tests.utils import reset_session_job_state, skip_if_not_sqlite
+from tests.utils import reset_session_job_state, skip_if_not_local_warehouse
 
 
 @pytest.fixture(autouse=True)
@@ -910,7 +910,7 @@ def test_aggregator_without_partition_by_runs_from_scratch(test_session):
     assert result == [(21,)]
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_continue_udf_preserves_sys_ids(test_session_tmpfile):
     """sys__id must be preserved when copying partial output table on continuation.
 

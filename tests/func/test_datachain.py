@@ -36,7 +36,7 @@ from tests.utils import (
     TARRED_TREE,
     df_equal,
     make_tar,
-    skip_if_not_sqlite,
+    skip_if_not_local_warehouse,
     sorted_dicts,
     text_embedding,
 )
@@ -774,7 +774,7 @@ def test_show(capsys, test_session):
         assert f"{i} {first_name[i]}" in normalized_output
 
 
-@skip_if_not_sqlite
+@skip_if_not_local_warehouse
 def test_show_preserves_none(capsys, test_session):
     chain = dc.read_values(
         score=[1, None],

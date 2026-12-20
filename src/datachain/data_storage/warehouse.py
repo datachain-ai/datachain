@@ -159,8 +159,8 @@ class AbstractWarehouse(ABC, Serializable):
             cached = self.db.metadata.tables.get(table)
             table = cached if cached is not None else sa.Table(table, sa.MetaData())
         self.db.drop_table(table, if_exists=if_exists)
-        if table.name in self.db.metadata.tables:
-            self.db.metadata.remove(self.db.metadata.tables[table.name])
+        if table.key in self.db.metadata.tables:
+            self.db.metadata.remove(self.db.metadata.tables[table.key])
 
     #
     # Query Tables

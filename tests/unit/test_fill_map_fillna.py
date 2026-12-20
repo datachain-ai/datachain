@@ -1246,17 +1246,17 @@ def test_fillna_chained_float_evaluates_sqlite_expression_once_per_row(test_sess
     assert calls == 3
 
 
-def test_fillna_float_compiles_nan_check_on_postgresql():
+def test_fillna_float_compiles_nan_check_on_clickhouse():
     from sqlalchemy.dialects import postgresql
 
     from datachain.func.conditional import _coalesce_literal
+    from tests.utils import clickhouse_dialect
 
-    compiled_pg = str(
-        _coalesce_literal("v", 0.0, float)
-        .get_column()
-        .compile(dialect=postgresql.dialect())
-    )
-    assert "v != v" in compiled_pg
+    col = _coalesce_literal("v", 0.0, float).get_column()
+    compiled_ch = str(col.compile(dialect=clickhouse_dialect()))
+    assert "v != v" in compiled_ch
+    with pytest.raises(NotImplementedError):
+        col.compile(dialect=postgresql.dialect())
 
 
 def test_fill_map_protects_delta_on_source_before_result_key(test_session):

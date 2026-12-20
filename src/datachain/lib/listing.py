@@ -36,7 +36,6 @@ from datachain.lib.file import File, FileRow
 from datachain.query.schema import Column
 from datachain.sql.functions import path as pathfunc
 from datachain.sql.types import Boolean
-from datachain.sql.utils import compiler_not_implemented
 from datachain.utils import TIME_ZERO, parent_path, safe_closing, uses_glob
 
 if TYPE_CHECKING:
@@ -576,7 +575,18 @@ class _PatternMatch(FunctionElement):
     inherit_cache = True
 
 
-compiler_not_implemented(_PatternMatch)
+@compiles(_PatternMatch)
+def _compile_pattern_match_default(element, compiler, **kwargs):
+    dialect_name = getattr(compiler.dialect, "name", "unknown")
+    if dialect_name == "default":
+        path, regex, _ = element.clauses.clauses
+        return (
+            f"pattern_match({compiler.process(path, **kwargs)}, "
+            f"{compiler.process(regex, **kwargs)})"
+        )
+    raise NotImplementedError(
+        f"Compiler not implemented for {element.name} with dialect {dialect_name!r}"
+    )
 
 
 @compiles(_PatternMatch, "clickhouse")
