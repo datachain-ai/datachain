@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         read_pandas,
         read_parquet,
         read_records,
+        read_rlds,
         read_storage,
         read_values,
         read_webdataset,
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
+    from datachain.lib.rlds import RldsEpisode
     from datachain.lib.tree_file import TreeFile
     from datachain.lib.udf import Aggregator, BatchMapper, Generator, Mapper
     from datachain.lib.utils import AbstractUDF
@@ -119,6 +121,7 @@ _LAZY = {
     "McapFile": "datachain.lib.mcap:McapFile",
     "McapSlice": "datachain.lib.mcap:McapSlice",
     "ModelStore": "datachain.lib.model_store:ModelStore",
+    "RldsEpisode": "datachain.lib.rlds:RldsEpisode",
     "SchemaDriftError": "datachain.error:SchemaDriftError",
     "Session": "datachain.query.session:Session",
     "Sys": "datachain.lib.dc:Sys",
@@ -160,6 +163,7 @@ _LAZY = {
     "read_pandas": "datachain.lib.dc:read_pandas",
     "read_parquet": "datachain.lib.dc:read_parquet",
     "read_records": "datachain.lib.dc:read_records",
+    "read_rlds": "datachain.lib.dc:read_rlds",
     "read_storage": "datachain.lib.dc:read_storage",
     "read_values": "datachain.lib.dc:read_values",
     "read_webdataset": "datachain.lib.dc:read_webdataset",
@@ -202,6 +206,7 @@ __all__ = [
     "McapFile",
     "McapSlice",
     "ModelStore",
+    "RldsEpisode",
     "SchemaDriftError",
     "Session",
     "Sys",
@@ -243,6 +248,7 @@ __all__ = [
     "read_pandas",
     "read_parquet",
     "read_records",
+    "read_rlds",
     "read_storage",
     "read_values",
     "read_webdataset",

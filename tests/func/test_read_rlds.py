@@ -1,0 +1,476 @@
+import gzip
+import sys
+
+import pytest
+
+import datachain as dc
+from datachain import C, FileError, RldsEpisode
+from tests.rlds_utils import (
+    encode_bytes_feature,
+    encode_example,
+    encode_float_feature,
+    encode_int64_feature,
+    encode_sequence_example,
+    write_tfrecords,
+)
+
+
+def _make_example_episode(
+    num_steps: int,
+    *,
+    instruction: str,
+    terminal: bool = True,
+    episode_id: int = 0,
+    action_dim: int = 3,
+) -> bytes:
+    is_first = [1 if i == 0 else 0 for i in range(num_steps)]
+    is_last = [1 if i == num_steps - 1 else 0 for i in range(num_steps)]
+    is_terminal = [
+        1 if (terminal and i == num_steps - 1) else 0 for i in range(num_steps)
+    ]
+    rewards = [
+        1.0 if (terminal and i == num_steps - 1) else 0.0 for i in range(num_steps)
+    ]
+    discounts = [
+        0.0 if (terminal and i == num_steps - 1) else 1.0 for i in range(num_steps)
+    ]
+    actions = [float(i * 10 + d) for i in range(num_steps) for d in range(action_dim)]
+    states = [float(i) + 0.5 for i in range(num_steps) for _ in range(2)]
+    images = [f"jpeg-{episode_id}-{i}".encode() for i in range(num_steps)]
+    langs = [instruction.encode("utf-8") for _ in range(num_steps)]
+
+    return encode_example(
+        {
+            "episode_metadata/episode_id": encode_int64_feature([episode_id]),
+            "episode_metadata/file_path": encode_bytes_feature(
+                [f"/droid/ep_{episode_id}.h5".encode()]
+            ),
+            "steps/is_first": encode_int64_feature(is_first),
+            "steps/is_last": encode_int64_feature(is_last),
+            "steps/is_terminal": encode_int64_feature(is_terminal),
+            "steps/reward": encode_float_feature(rewards),
+            "steps/discount": encode_float_feature(discounts),
+            "steps/action": encode_float_feature(actions),
+            "steps/observation/state": encode_float_feature(states),
+            "steps/observation/image": encode_bytes_feature(images),
+            "steps/language_instruction": encode_bytes_feature(langs),
+        }
+    )
+
+
+def _make_sequence_example_episode(
+    num_steps: int,
+    *,
+    instruction: str,
+    terminal: bool = True,
+    episode_id: int = 0,
+) -> bytes:
+    return encode_sequence_example(
+        context={
+            "episode_metadata/episode_id": encode_int64_feature([episode_id]),
+            "episode_metadata/language_instruction": encode_bytes_feature(
+                [instruction.encode("utf-8")]
+            ),
+        },
+        feature_lists={
+            "is_first": [
+                encode_int64_feature([1 if i == 0 else 0]) for i in range(num_steps)
+            ],
+            "is_last": [
+                encode_int64_feature([1 if i == num_steps - 1 else 0])
+                for i in range(num_steps)
+            ],
+            "is_terminal": [
+                encode_int64_feature([1 if (terminal and i == num_steps - 1) else 0])
+                for i in range(num_steps)
+            ],
+            "reward": [
+                encode_float_feature(
+                    [1.0 if (terminal and i == num_steps - 1) else 0.0]
+                )
+                for i in range(num_steps)
+            ],
+            "discount": [
+                encode_float_feature(
+                    [0.0 if (terminal and i == num_steps - 1) else 1.0]
+                )
+                for i in range(num_steps)
+            ],
+            "action": [
+                encode_float_feature([float(i), float(i) + 0.1, float(i) + 0.2])
+                for i in range(num_steps)
+            ],
+            "observation/image": [
+                encode_bytes_feature([f"seq-img-{episode_id}-{i}".encode()])
+                for i in range(num_steps)
+            ],
+        },
+    )
+
+
+def test_read_rlds_example_shards_and_lazy_read_steps(tmp_path, test_session):
+    shard_dir = tmp_path / "droid_100"
+    shard_dir.mkdir()
+    (shard_dir / "dataset_info.json").write_text('{"name": "droid_100"}')
+    (shard_dir / "features.json").write_text("{}")
+    (shard_dir / "droid_100-train.tfrecord.idx").write_text("0 100\n")
+    (shard_dir / "droid_100-train.tfrecord-00000-of-00002.idx").write_text("0 100\n")
+
+    ep0 = _make_example_episode(
+        3, instruction="pick up red block", terminal=True, episode_id=0
+    )
+    ep1 = _make_example_episode(
+        5, instruction="open drawer", terminal=False, episode_id=1
+    )
+    ep2 = _make_example_episode(
+        2, instruction="close gripper", terminal=True, episode_id=2
+    )
+    (shard_dir / "droid_100-train.tfrecord-00000-of-00002").write_bytes(
+        write_tfrecords([ep0, ep1])
+    )
+    (shard_dir / "droid_100-train.tfrecord-00001-of-00002").write_bytes(
+        write_tfrecords([ep2])
+    )
+
+    chain = dc.read_rlds(shard_dir, session=test_session).order_by("episode.uid")
+    episodes = list(chain.to_values("episode"))
+    assert len(episodes) == 3
+    assert all(isinstance(ep, RldsEpisode) for ep in episodes)
+    assert "tensorflow" not in sys.modules
+
+    assert [ep.num_steps for ep in episodes] == [3, 5, 2]
+    assert [ep.language_instruction for ep in episodes] == [
+        "pick up red block",
+        "open drawer",
+        "close gripper",
+    ]
+    assert [ep.has_terminal for ep in episodes] == [True, False, True]
+    assert episodes[0].record_offset == 0
+    assert episodes[1].record_offset == 12 + len(ep0) + 4
+    assert episodes[1].record_length == len(ep1)
+    assert episodes[0].metadata()["episode_metadata/episode_id"] == 0
+
+    all_steps = episodes[1].read_steps()
+    assert len(all_steps) == 5
+    assert all_steps[0]["is_first"] is True
+    assert all_steps[0]["is_last"] is False
+    assert all_steps[0]["is_action_valid"] is True
+    assert all_steps[0]["is_reward_valid"] is True
+    assert all_steps[4]["is_last"] is True
+    assert all_steps[4]["is_action_valid"] is False
+    assert all_steps[4]["is_reward_valid"] is False
+    assert all_steps[2]["action"] == pytest.approx([20.0, 21.0, 22.0])
+    assert all_steps[2]["observation/image"] == b"jpeg-1-2"
+
+    bare = episodes[1].read_steps(columns="action")
+    assert len(bare) == 5
+    assert set(bare[0].keys()) == {"action"}
+
+    assert episodes[1].read_steps(columns=[]) == [{} for _ in range(5)]
+
+    subset = episodes[1].read_steps(
+        columns=["action", "steps/reward", "is_action_valid"]
+    )
+    assert len(subset) == 5
+    assert set(subset[0].keys()) == {"action", "reward", "is_action_valid"}
+    assert subset[0]["is_action_valid"] is True
+    assert subset[4]["is_action_valid"] is False
+
+    with pytest.raises(KeyError, match="Unknown RLDS step column"):
+        episodes[0].read_steps(columns=["nonexistent_feature"])
+
+
+def test_read_rlds_sequence_example(tmp_path, test_session):
+    ep0 = _make_sequence_example_episode(
+        4, instruction="wipe table", terminal=True, episode_id=10
+    )
+    shard = tmp_path / "oxe_seq.tfrecord"
+    shard.write_bytes(write_tfrecords([ep0]))
+
+    episodes = list(dc.read_rlds(shard, session=test_session).to_values("episode"))
+    assert len(episodes) == 1
+    ep = episodes[0]
+    assert ep.num_steps == 4
+    assert ep.language_instruction == "wipe table"
+    assert ep.has_terminal is True
+    assert ep.metadata()["episode_metadata/episode_id"] == 10
+
+    steps = ep.read_steps()
+    assert len(steps) == 4
+    assert steps[0]["is_first"] is True
+    assert steps[0]["is_action_valid"] is True
+    assert steps[3]["is_last"] is True
+    assert steps[3]["is_terminal"] is True
+    assert steps[3]["is_action_valid"] is False
+    assert steps[3]["is_reward_valid"] is False
+    assert steps[2]["action"] == pytest.approx([2.0, 2.1, 2.2])
+    assert steps[2]["observation/image"] == b"seq-img-10-2"
+
+    subset = ep.read_steps(columns=["action", "observation/image"])
+    assert set(subset[0].keys()) == {"action", "observation/image"}
+    assert subset[1]["observation/image"] == b"seq-img-10-1"
+
+
+def test_read_rlds_gzip_auto_and_explicit(tmp_path, test_session):
+    ep0 = _make_example_episode(2, instruction="gz ep 0", episode_id=0)
+    ep1 = _make_example_episode(3, instruction="gz ep 1", episode_id=1)
+    gz_bytes = gzip.compress(write_tfrecords([ep0, ep1]))
+
+    auto_path = tmp_path / "episodes.tfrecord.gz"
+    auto_path.write_bytes(gz_bytes)
+    eps_auto = list(
+        dc.read_rlds(auto_path, session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert [e.num_steps for e in eps_auto] == [2, 3]
+    assert eps_auto[1].compression == "gzip"
+    steps = eps_auto[1].read_steps(columns=["action", "is_last"])
+    assert len(steps) == 3
+    assert steps[2]["is_last"] is True
+
+    explicit_path = tmp_path / "episodes_compressed.tfrecord"
+    explicit_path.write_bytes(gz_bytes)
+    eps_exp = list(
+        dc.read_rlds(explicit_path, compression="gzip", session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert [e.num_steps for e in eps_exp] == [2, 3]
+    assert eps_exp[1].read_steps(columns=["reward"])[2]["reward"] == pytest.approx(1.0)
+
+
+def test_read_rlds_empty_and_zero_byte_gzip(tmp_path, test_session):
+    zero_gz = tmp_path / "empty_corrupt.tfrecord.gz"
+    zero_gz.write_bytes(b"")
+    with pytest.raises(FileError, match="Not a gzipped file"):
+        dc.read_rlds(zero_gz, missing="raise", session=test_session).to_values(
+            "episode"
+        )
+
+    valid_empty_gz = tmp_path / "empty_valid.tfrecord.gz"
+    valid_empty_gz.write_bytes(gzip.compress(b""))
+    assert (
+        list(dc.read_rlds(valid_empty_gz, session=test_session).to_values("episode"))
+        == []
+    )
+
+
+def test_read_rlds_missing_policies_on_corrupt_and_truncated(tmp_path, test_session):
+    ep0 = _make_example_episode(2, instruction="ok 0", episode_id=0)
+    ep1 = _make_example_episode(3, instruction="bad 1", episode_id=1)
+    ep2 = _make_example_episode(4, instruction="ok 2", episode_id=2)
+
+    raw = bytearray(write_tfrecords([ep0, ep1, ep2]))
+    mid_payload_pos = (12 + len(ep0) + 4) + 12
+    raw[mid_payload_pos] ^= 0xFF
+    corrupt_shard = tmp_path / "corrupt_mid.tfrecord"
+    corrupt_shard.write_bytes(bytes(raw))
+
+    with pytest.raises(FileError, match="payload CRC32C mismatch"):
+        dc.read_rlds(corrupt_shard, missing="raise", session=test_session).to_values(
+            "episode"
+        )
+
+    skipped = list(
+        dc.read_rlds(corrupt_shard, missing="skip", session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert [e.num_steps for e in skipped] == [2, 4]
+    assert [e.language_instruction for e in skipped] == ["ok 0", "ok 2"]
+    assert len(skipped[1].read_steps()) == 4
+
+    kept = list(
+        dc.read_rlds(corrupt_shard, missing="keep", session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert len(kept) == 3
+    assert kept[0].issues == []
+    assert len(kept[1].issues) == 1
+    assert "payload CRC32C mismatch" in kept[1].issues[0]
+    with pytest.raises(FileError, match="payload CRC32C mismatch"):
+        kept[1].read_steps()
+    with pytest.raises(FileError, match="payload CRC32C mismatch"):
+        kept[1].read_steps(columns=["action"])
+    assert kept[2].issues == []
+    assert kept[2].num_steps == 4
+
+    trunc_shard = tmp_path / "truncated.tfrecord"
+    trunc_shard.write_bytes(write_tfrecords([ep0]) + b"\x05\x00\x00")
+    with pytest.raises(FileError, match="Truncated TFRecord header"):
+        dc.read_rlds(trunc_shard, missing="raise", session=test_session).to_values(
+            "episode"
+        )
+
+    trunc_skip = list(
+        dc.read_rlds(trunc_shard, missing="skip", session=test_session).to_values(
+            "episode"
+        )
+    )
+    assert [e.num_steps for e in trunc_skip] == [2]
+
+    trunc_keep = list(
+        dc.read_rlds(trunc_shard, missing="keep", session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert len(trunc_keep) == 2
+    assert trunc_keep[0].num_steps == 2
+    assert "Truncated TFRecord header" in trunc_keep[1].issues[0]
+
+
+def test_read_rlds_filter_save_and_cold_reload(tmp_path, test_session):
+    ep0 = _make_example_episode(2, instruction="short ep", terminal=False, episode_id=0)
+    ep1 = _make_example_episode(
+        6, instruction="long terminal ep", terminal=True, episode_id=1
+    )
+    ep2 = _make_example_episode(
+        8, instruction="long nonterminal ep", terminal=False, episode_id=2
+    )
+    shard = tmp_path / "bridge-train.tfrecord-00000-of-00001"
+    shard.write_bytes(write_tfrecords([ep0, ep1, ep2]))
+
+    (
+        dc.read_rlds(shard, session=test_session)
+        .filter((C("episode.num_steps") >= 5) & (C("episode.has_terminal") == True))  # noqa: E712
+        .save("rlds_long_terminal")
+    )
+
+    reloaded = dc.read_dataset("rlds_long_terminal", session=test_session)
+    episodes = list(reloaded.to_values("episode"))
+    assert len(episodes) == 1
+    ep = episodes[0]
+    assert isinstance(ep, RldsEpisode)
+    assert ep.num_steps == 6
+    assert ep.language_instruction == "long terminal ep"
+    assert ep.has_terminal is True
+    assert ep.metadata()["episode_metadata/episode_id"] == 1
+
+    steps = ep.read_steps(columns=["action", "reward", "is_action_valid"])
+    assert len(steps) == 6
+    assert steps[0]["is_action_valid"] is True
+    assert steps[5]["is_action_valid"] is False
+    assert steps[5]["reward"] == pytest.approx(1.0)
+
+
+def test_read_rlds_validation_errors(tmp_path, test_session):
+    with pytest.raises(ValueError, match="compression must be"):
+        dc.read_rlds(tmp_path, compression="zstd", session=test_session)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="missing must be"):
+        dc.read_rlds(tmp_path, missing="ignore", session=test_session)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="Invalid column name"):
+        dc.read_rlds(tmp_path, column="sys", session=test_session)
+
+    with pytest.raises(ValueError, match="versions='all'"):
+        dc.read_rlds(tmp_path, versions="all", session=test_session)
+
+    with pytest.raises(ValueError, match="At least one RLDS"):
+        dc.read_rlds([], session=test_session)
+
+
+def test_read_rlds_delta_incremental(tmp_path, test_session):
+    shard_dir = tmp_path / "rlds_delta"
+    shard_dir.mkdir()
+    ep0 = _make_example_episode(2, instruction="first", episode_id=0)
+    (shard_dir / "train.tfrecord-00000-of-00002").write_bytes(write_tfrecords([ep0]))
+
+    dc.read_rlds(shard_dir, delta=True, update=True, session=test_session).save(
+        "rlds_delta_ds"
+    )
+    eps_v1 = list(
+        dc.read_dataset("rlds_delta_ds", session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert [e.language_instruction for e in eps_v1] == ["first"]
+
+    ep1 = _make_example_episode(3, instruction="second", episode_id=1)
+    (shard_dir / "train.tfrecord-00001-of-00002").write_bytes(write_tfrecords([ep1]))
+
+    dc.read_rlds(shard_dir, delta=True, update=True, session=test_session).save(
+        "rlds_delta_ds"
+    )
+    eps_v2 = list(
+        dc.read_dataset("rlds_delta_ds", session=test_session)
+        .order_by("episode.uid")
+        .to_values("episode")
+    )
+    assert [e.language_instruction for e in eps_v2] == ["first", "second"]
+
+
+def test_read_rlds_explicit_file_uri_and_glob(tmp_path, test_session):
+    ep = _make_example_episode(3, instruction="custom ext", episode_id=5)
+    custom = tmp_path / "episodes.rlds"
+    custom.write_bytes(write_tfrecords([ep]))
+
+    assert (
+        len(list(dc.read_rlds(custom, session=test_session).to_values("episode"))) == 1
+    )
+    assert (
+        len(
+            list(
+                dc.read_rlds(custom.as_uri(), session=test_session).to_values("episode")
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            list(
+                dc.read_rlds(str(tmp_path / "*.rlds"), session=test_session).to_values(
+                    "episode"
+                )
+            )
+        )
+        == 1
+    )
+
+
+def test_read_rlds_ragged_row_lengths_and_mismatch(tmp_path, test_session):
+    ragged_shard = tmp_path / "ragged.tfrecord"
+    ragged_shard.write_bytes(
+        write_tfrecords(
+            [
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1, 0, 0]),
+                        "steps/is_last": encode_int64_feature([0, 0, 1]),
+                        "steps/ragged": encode_int64_feature([10, 20, 30, 40, 50]),
+                    }
+                )
+            ]
+        )
+    )
+    ragged_ep = dc.read_rlds(ragged_shard, session=test_session).to_values("episode")[0]
+    assert len(ragged_ep.issues) == 1
+    assert "not divisible by num_steps=3" in ragged_ep.issues[0]
+    assert [s["ragged"] for s in ragged_ep.read_steps(columns=["ragged"])] == [
+        None,
+        None,
+        None,
+    ]
+
+    r_shard = tmp_path / "ragged_valid.tfrecord"
+    r_shard.write_bytes(
+        write_tfrecords(
+            [
+                encode_example(
+                    {
+                        "steps/is_first": encode_int64_feature([1, 0]),
+                        "steps/is_terminal": encode_int64_feature([0, 0]),
+                        "steps/tok": encode_int64_feature([1, 2, 3, 4]),
+                        "steps/tok/ragged_row_lengths_0": encode_int64_feature([1, 3]),
+                    }
+                )
+            ]
+        )
+    )
+    r_ep = dc.read_rlds(r_shard, session=test_session).to_values("episode")[0]
+    assert r_ep.issues == []
+    r_steps = r_ep.read_steps(columns=["tok", "is_action_valid"])
+    assert [s["tok"] for s in r_steps] == [[1], [2, 3, 4]]
+    assert [s["is_action_valid"] for s in r_steps] == [True, False]
