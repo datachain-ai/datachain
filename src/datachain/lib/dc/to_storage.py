@@ -1,16 +1,11 @@
-import inspect
 import os
 import posixpath
 import stat
 from collections import Counter
 from contextlib import closing
-from typing import TYPE_CHECKING, Any, Literal
-
-import sqlalchemy
-from fsspec.utils import stringify_path
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from datachain import json
-from datachain.lib.data_model import union_arms
 from datachain.lib.file import File, FileError, VFileRegistry
 from datachain.lib.file_export import (
     EXPORT_FILES_MAX_THREADS,
@@ -20,25 +15,62 @@ from datachain.lib.file_export import (
     _realpath_local,
     _record_relpath_key,
     _relpath_key,
+    _resolve_local_output,
     validate_relpaths,
 )
 from datachain.lib.file_export import ExportPlacement as FileExportPlacement
-from datachain.lib.schema.graph import resolve_node
-from datachain.lib.signal_schema import SignalResolvingError, SignalSchema
+from datachain.lib.schema.graph import SchemaGraph, SchemaNode, resolve_node
 from datachain.lib.tree_file import TreeFile
+from datachain.lib.utils import DataChainParamsError
 from datachain.progress import tqdm
-from datachain.sql.functions import path as pathfunc
-from datachain.sql.functions import string as stringfunc
-from datachain.utils import safe_closing
+from datachain.query.file_export import (
+    active_arms_predicate,
+    preflight_file_export_sql,
+)
+from datachain.query.schema import Column
 
 if TYPE_CHECKING:
     from datachain.lib.dc.datachain import DataChain
 
 
+def _file_arms(node: SchemaNode) -> list[SchemaNode]:
+    candidates = node.data_children if node.is_multiarm_union else (node,)
+    return [
+        c
+        for c in candidates
+        if c.model_cls is not None and issubclass(c.model_cls, File)
+    ]
+
+
+def _resolve_file_export_arms(
+    graph: SchemaGraph, signal: str, placement: FileExportPlacement | None = None
+) -> tuple[SchemaNode, list[SchemaNode], bool]:
+    node = resolve_node(graph, signal)
+    if arms := _file_arms(node):
+        has_tree = any(
+            arm.model_cls is not None and issubclass(arm.model_cls, TreeFile)
+            for arm in arms
+        )
+        if placement == "relpath" and not has_tree:
+            raise ValueError("placement='relpath' requires TreeFile")
+        return node, arms, has_tree
+
+    def _suggest(cur: SchemaNode) -> list[str]:
+        return (
+            [cur.dotted]
+            if _file_arms(cur)
+            else [p for c in cur.data_children for p in _suggest(c)]
+        )
+
+    suggestions = _suggest(node)
+    hint = f"; did you mean {', '.join(suggestions)}?" if suggestions else ""
+    raise DataChainParamsError(f"Signal '{signal}' is not a file{hint}")
+
+
 def to_storage(
     chain: "DataChain",
     output: str | os.PathLike[str],
-    signal: str = "file",
+    signal: str | Column = "file",
     placement: FileExportPlacement | None = None,
     link_type: Literal["copy", "symlink"] = "copy",
     num_threads: int | None = EXPORT_FILES_MAX_THREADS,
@@ -46,10 +78,25 @@ def to_storage(
     client_config: dict | None = None,
 ) -> None:
     """Export files from `chain` to local or cloud storage."""
-    persisted = chain.persist()
-    count = persisted.count()
+    sig_name = chain._signal_names((signal,), "to_storage()")[0]
+    sig_node, file_arms, _ = _resolve_file_export_arms(
+        chain.signals_schema.graph, sig_name, placement
+    )
 
-    _preflight_to_storage(persisted, signal, output, placement)
+    select_root = chain.signals_schema.graph.multiarm_root_for(sig_node) or sig_node
+    export_chain = (
+        chain._evolve(query=chain._query.filter(pred))
+        if (pred := active_arms_predicate(sig_node, file_arms)) is not None
+        else chain
+    )
+    if set(export_chain.signals_schema.values) - {select_root.dotted, "sys"}:
+        export_chain = export_chain.select(select_root.dotted)
+    persisted = export_chain.persist()
+    count = persisted.count()
+    if count == 0:
+        return
+
+    _preflight_to_storage(persisted, sig_node.dotted, output, placement)
 
     if anon is not None:
         client_config = (client_config or {}) | {"anon": anon}
@@ -70,18 +117,11 @@ def to_storage(
         max_threads=num_threads or 1,
         client_config=client_config,
     )
-    with closing(persisted.to_iter(signal)) as rows_iter:
+    with closing(persisted.to_iter(sig_node.dotted)) as rows_iter:
         file_exporter.run(
-            (rows[0] for rows in rows_iter),
+            (cast("File", rows[0]) for rows in rows_iter),
             progress_bar,
         )
-
-
-def _resolve_file_db_col(schema: SignalSchema, signal: str, field: str) -> str | None:
-    try:
-        return resolve_node(schema.graph, f"{signal}.{field}").db_name
-    except SignalResolvingError:
-        return None
 
 
 def _preflight_to_storage(
@@ -90,13 +130,9 @@ def _preflight_to_storage(
     output: str | os.PathLike[str],
     placement: FileExportPlacement | None,
 ) -> None:
-    schema = chain.signals_schema
-    arms, _ = union_arms(resolve_node(schema.graph, signal).typ)
-    may_contain_tree_file = any(
-        inspect.isclass(arm) and issubclass(arm, TreeFile) for arm in arms
+    _, file_arms, may_contain_tree_file = _resolve_file_export_arms(
+        chain.signals_schema.graph, signal, placement
     )
-    if placement == "relpath" and not may_contain_tree_file:
-        raise ValueError("placement='relpath' requires TreeFile")
 
     if may_contain_tree_file or placement == "etag":
         _preflight_rows(chain, signal, output, placement)
@@ -105,128 +141,19 @@ def _preflight_to_storage(
     effective_placement: FileExportPlacement = (
         placement if placement is not None else "fullpath"
     )
-
-    source_col = _resolve_file_db_col(schema, signal, "source")
-    path_col = _resolve_file_db_col(schema, signal, "path")
-    deleted_col = _resolve_file_db_col(schema, signal, "is_deleted")
-    has_inherited_deleted = bool(
-        deleted_col
-        and any(
-            node.raw_name == "is_deleted" and node.db_name == deleted_col
-            for node in schema.graph.added_file_nodes
-        )
+    _, output_abs, _, case_insensitive = _resolve_local_output(
+        output, is_case_insensitive_dir=_is_case_insensitive_dir
     )
-    check_filename_collision = effective_placement == "filename"
-    check_collision = effective_placement in ("filepath", "fullpath")
-    if check_filename_collision or has_inherited_deleted or check_collision:
-        db = chain._query.catalog.warehouse.db
-        subq = chain._query.apply_steps().select().subquery()
-
-        if check_filename_collision:
-            filename_path_col = (
-                path_col or resolve_node(schema.graph, f"{signal}.path").db_name
-            )
-            _check_filename_collisions(db, subq, subq.c[filename_path_col], output)
-
-        if has_inherited_deleted and deleted_col and deleted_col in subq.c:
-            src_expr = (
-                subq.c[source_col]
-                if source_col and source_col in subq.c
-                else sqlalchemy.literal("")
-            )
-            pth_expr = (
-                subq.c[path_col]
-                if path_col and path_col in subq.c
-                else sqlalchemy.literal("")
-            )
-            stmt = (
-                sqlalchemy.select(src_expr, pth_expr)
-                .where(subq.c[deleted_col] == sqlalchemy.true())
-                .limit(1)
-            )
-            with safe_closing(db.execute(stmt)) as rows:
-                if (deleted_row := next(iter(rows), None)) is not None:
-                    raise FileError(
-                        "object was deleted",
-                        deleted_row[0] or "",
-                        deleted_row[1] or "",
-                    )
-
-        if check_collision:
-            _check_to_storage_collisions(
-                db,
-                subq,
-                schema,
-                signal,
-                output,
-                effective_placement,
-                source_col,
-                path_col,
-            )
-
-
-def _resolve_local_output(
-    output: str | os.PathLike[str],
-) -> tuple[str, bool, str | None, bool]:
-    from datachain.client.fsspec import Client
-    from datachain.client.local import FileClient
-
-    output_str = stringify_path(output)
-    if Client.get_implementation(output_str) is not FileClient:
-        return output_str, False, None, False
-    output_abs = os.path.abspath(FileClient.FS_CLASS._strip_protocol(output_str))
-    return (
-        output_str,
-        True,
-        output_abs,
-        _is_case_insensitive_dir(_realpath_local(output_abs)),
+    deleted_row = preflight_file_export_sql(
+        chain._query,
+        file_arms,
+        effective_placement,
+        is_local=output_abs is not None,
+        case_insensitive=case_insensitive,
+        relpath_key=lambda name: _relpath_key(name, case_insensitive=case_insensitive),
     )
-
-
-def _check_filename_collisions(
-    db: Any, subq: Any, pth: Any, output: str | os.PathLike[str]
-) -> None:
-    _, is_local, _, case_insensitive = _resolve_local_output(output)
-    name_expr = pathfunc.name(pth)
-    group_expr = sqlalchemy.func.lower(name_expr) if case_insensitive else name_expr
-    dup_stmt = (
-        sqlalchemy.select(sqlalchemy.literal(1))
-        .select_from(subq)
-        .where(pth.isnot(None))
-        .group_by(group_expr)
-        .having(sqlalchemy.func.count() > 1)
-        .limit(1)
-    )
-    with safe_closing(db.execute(dup_stmt)) as rows:
-        if next(iter(rows), None) is not None:
-            raise ValueError("Files with the same name found")
-
-    if not is_local:
-        return
-
-    # SQL LOWER() is ASCII-only and does not normalize Unicode (NFC/NFD);
-    # only check Python canonical keys when non-ASCII basenames exist.
-    non_ascii_stmt = (
-        sqlalchemy.select(sqlalchemy.literal(1))
-        .select_from(subq)
-        .where(
-            pth.isnot(None),
-            stringfunc.regexp_replace(name_expr, "[ -~]+", "") != "",
-        )
-        .limit(1)
-    )
-    with safe_closing(db.execute(non_ascii_stmt)) as rows:
-        if next(iter(rows), None) is None:
-            return
-
-    names_stmt = sqlalchemy.select(name_expr).select_from(subq).where(pth.isnot(None))
-    seen: set[str] = set()
-    with safe_closing(db.execute(names_stmt)) as rows:
-        for (name,) in rows:
-            key = _relpath_key(str(name), case_insensitive=case_insensitive)
-            if key in seen:
-                raise ValueError("Files with the same name found")
-            seen.add(key)
+    if deleted_row is not None:
+        raise FileError("object was deleted", deleted_row[0], deleted_row[1])
 
 
 def _local_key(path: str, *, case_insensitive: bool) -> str:
@@ -351,35 +278,51 @@ def _preflight_write_keys(
     return dst_key, tuple(dst_keys), tuple(src_keys)
 
 
+def _md5_compatible(a: str, b: str) -> bool:
+    return not a or not b or a == b
+
+
+class _DestRecord(NamedTuple):
+    suffix: str
+    placement: FileExportPlacement
+    mode_digest: tuple[int | None, str | None]
+    etag: str
+    md5: str
+    is_local_src: bool
+
+
 def _check_preflight_dest_collision(
     dest_key: str,
-    suffix: str,
-    row_placement: FileExportPlacement,
-    mode_digest: tuple[int | None, str | None],
-    is_local_src: bool,
-    dest_records: dict[
-        str, tuple[str, FileExportPlacement, tuple[int | None, str | None], bool]
-    ],
+    rec: _DestRecord,
+    dest_records: dict[str, _DestRecord],
 ) -> bool:
     """Record destination key; return True if this is the first row at *dest_key*."""
-    if dest_key not in dest_records:
-        dest_records[dest_key] = (suffix, row_placement, mode_digest, is_local_src)
+    if (prev := dest_records.get(dest_key)) is None:
+        dest_records[dest_key] = rec
         return True
-    prev_suffix, prev_placement, prev_md, prev_is_local = dest_records[dest_key]
-    if row_placement == "etag" and prev_placement == "etag" and prev_suffix == suffix:
-        if mode_digest == prev_md and (
-            mode_digest[1] is not None or not (is_local_src or prev_is_local)
+    if (
+        rec.placement == "etag"
+        and prev.placement == "etag"
+        and prev.suffix == rec.suffix
+        and rec.etag == prev.etag
+        and _md5_compatible(rec.md5, prev.md5)
+    ):
+        if rec.mode_digest == prev.mode_digest and (
+            rec.mode_digest[1] is not None
+            or not (rec.is_local_src or prev.is_local_src)
         ):
+            if not prev.md5 and rec.md5:
+                dest_records[dest_key] = prev._replace(md5=rec.md5)
             return False
         raise ValueError(
-            f"Multiple files map to the same destination path: '{prev_suffix}'"
+            f"Multiple files map to the same destination path: '{prev.suffix}'"
         )
-    if row_placement == "filename":
+    if rec.placement == "filename":
         raise ValueError("Files with the same name found")
-    if row_placement == "relpath" or prev_placement == "relpath":
-        raise ValueError(f"relpath collision: {prev_suffix!r} vs {suffix!r}")
+    if rec.placement == "relpath" or prev.placement == "relpath":
+        raise ValueError(f"relpath collision: {prev.suffix!r} vs {rec.suffix!r}")
     raise ValueError(
-        f"Multiple files map to the same destination path: '{prev_suffix}'"
+        f"Multiple files map to the same destination path: '{prev.suffix}'"
     )
 
 
@@ -391,13 +334,14 @@ def _preflight_rows(
 ) -> None:
     from datachain.client.local import FileClient
 
-    output_str, is_local, output_abs, case_insensitive = _resolve_local_output(output)
+    output_str, output_abs, _, case_insensitive = _resolve_local_output(
+        output, is_case_insensitive_dir=_is_case_insensitive_dir
+    )
+    is_local = output_abs is not None
 
-    seen_exact: dict[tuple[Any, ...], frozenset[str]] = {}
+    seen_exact: dict[tuple[Any, ...], tuple[str, frozenset[str]]] = {}
     relpath_suffixes: list[str] = []
-    dest_records: dict[
-        str, tuple[str, FileExportPlacement, tuple[int | None, str | None], bool]
-    ] = {}
+    dest_records: dict[str, _DestRecord] = {}
     local_seen: dict[str, str] = {}
     local_dirs: set[str] = set()
     source_counts: Counter[str] = Counter()
@@ -425,18 +369,24 @@ def _preflight_rows(
             mode_digest = (
                 (file.mode, file.digest) if isinstance(file, TreeFile) else (None, None)
             )
+            inherited_md5 = file.md5 if file._has_inherited_md5() else ""
             identity = (
                 file.source,
                 file.path,
                 file.version,
                 file.etag,
-                file.md5 if file._has_inherited_md5() else "",
                 location_key,
                 mode_digest,
             )
             exact_key = (row_placement, suffix, identity)
-            if (prev_src_keys := seen_exact.get(exact_key)) is not None:
-                source_counts.update(prev_src_keys)
+            if (
+                prev_entry := seen_exact.get(exact_key)
+            ) is not None and _md5_compatible(prev_entry[0], inherited_md5):
+                seen_exact[exact_key] = (
+                    prev_entry[0] or inherited_md5,
+                    prev_entry[1],
+                )
+                source_counts.update(prev_entry[1])
                 continue
 
             dst_key, dst_keys, src_keys = _preflight_write_keys(
@@ -447,16 +397,20 @@ def _preflight_rows(
                 case_insensitive=case_insensitive,
             )
             unique_src_keys = frozenset(src_keys)
-            seen_exact[exact_key] = unique_src_keys
+            seen_exact[exact_key] = (inherited_md5, unique_src_keys)
             if row_placement == "relpath":
                 relpath_suffixes.append(suffix)
             is_local_src = not file.source or file.source.lower().startswith("file://")
             is_new_dest = _check_preflight_dest_collision(
                 dst_key,
-                suffix,
-                row_placement,
-                mode_digest,
-                is_local_src,
+                _DestRecord(
+                    suffix,
+                    row_placement,
+                    mode_digest,
+                    file.etag,
+                    inherited_md5,
+                    is_local_src,
+                ),
                 dest_records,
             )
             if is_local and is_new_dest:
@@ -465,7 +419,9 @@ def _preflight_rows(
             writes.append((dst_keys, unique_src_keys, bool(file.location), suffix))
 
     if relpath_suffixes:
-        validate_relpaths(relpath_suffixes, output=output)
+        validate_relpaths(
+            relpath_suffixes, output=output, case_insensitive=case_insensitive
+        )
 
     for dst_keys, own_src_keys, is_virtual, suffix in writes:
         for dk in dst_keys:
@@ -476,65 +432,3 @@ def _preflight_rows(
                 raise ValueError(
                     f"in-place export would overwrite unread source: {suffix!r}"
                 )
-
-
-def _check_to_storage_collisions(
-    db: Any,
-    subq: Any,
-    schema: SignalSchema,
-    signal: str,
-    output: str | os.PathLike[str],
-    placement: FileExportPlacement,
-    source_col: str | None,
-    path_col: str | None,
-) -> None:
-    version_col = _resolve_file_db_col(schema, signal, "version")
-    etag_col = _resolve_file_db_col(schema, signal, "etag")
-    cols = (source_col, path_col, version_col, etag_col)
-    if not all(cols) or not set(cols) <= set(subq.c.keys()):
-        return
-
-    from datachain.client.fsspec import Client
-    from datachain.client.local import FileClient
-
-    assert source_col and path_col and version_col and etag_col
-    is_local = Client.get_implementation(output) is FileClient
-    src = sqlalchemy.func.coalesce(subq.c[source_col], "")
-    pth = subq.c[path_col]
-    ver = sqlalchemy.func.coalesce(subq.c[version_col], "")
-    etg = sqlalchemy.func.coalesce(subq.c[etag_col], "")
-
-    where = [pth.isnot(None), pth != ""]
-    if is_local:
-        where.append(~pth.contains("//"))
-
-    diff_obj = (
-        (sqlalchemy.func.min(src) != sqlalchemy.func.max(src))
-        | (sqlalchemy.func.min(ver) != sqlalchemy.func.max(ver))
-        | (sqlalchemy.func.min(etg) != sqlalchemy.func.max(etg))
-    )
-    if placement == "fullpath":
-        dest_src = sqlalchemy.case((src.like("file://%"), ""), else_=src)
-        collision_stmt = (
-            sqlalchemy.select(sqlalchemy.func.min(src), pth)
-            .where(*where)
-            .group_by(dest_src, pth)
-            .having(diff_obj)
-            .limit(1)
-        )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
-            dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
-                placement
-            )
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
-            )
-    else:
-        collision_stmt = (
-            sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
-        )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
-            dest = str(row[0]).lstrip("/")
-            raise ValueError(
-                f"Multiple files map to the same destination path: '{dest}'"
-            )

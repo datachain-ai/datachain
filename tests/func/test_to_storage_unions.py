@@ -364,13 +364,13 @@ def test_to_storage_union_rejects_cross_arm_destination_collision(
         (
             "etag",
             {"source": "s3://b1", "path": "dir/f.txt/", "etag": "abc"},
-            {"source": "s3://b1", "path": "other.txt", "etag": "abc"},
+            {"source": "s3://b1", "path": "README", "etag": "abc.txt"},
             "abc.txt",
         ),
         (
             "etag",
-            {"source": "s3://b1", "path": "a/.", "etag": "abc"},
-            {"source": "s3://b1", "path": "README", "etag": "abc"},
+            {"source": "s3://b1", "path": "a/.", "etag": "abc", "md5": "m1"},
+            {"source": "s3://b1", "path": "README", "etag": "abc", "md5": "m2"},
             "abc",
         ),
         (
