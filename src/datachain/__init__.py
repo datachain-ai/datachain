@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from datachain.lib.model_store import ModelStore
     from datachain.lib.namespaces import delete_namespace
     from datachain.lib.projects import create as create_project
+    from datachain.lib.time_window import TimeWindow, contact_sheet_html, to_rerun
     from datachain.lib.tree_file import TreeFile
     from datachain.lib.udf import Aggregator, BatchMapper, Generator, Mapper
     from datachain.lib.utils import AbstractUDF
@@ -124,6 +125,7 @@ _LAZY = {
     "Sys": "datachain.lib.dc:Sys",
     "TarVFile": "datachain.lib.file:TarVFile",
     "TextFile": "datachain.lib.file:TextFile",
+    "TimeWindow": "datachain.lib.time_window:TimeWindow",
     "TreeFile": "datachain.lib.tree_file:TreeFile",
     "UnionSchemaMismatchError": "datachain.query.dataset:UnionSchemaMismatchError",
     "Video": "datachain.lib.file:Video",
@@ -133,6 +135,7 @@ _LAZY = {
     "ZipVFile": "datachain.lib.file:ZipVFile",
     "bucket_status": "datachain.client:bucket_status",
     "checks": "datachain.checks",
+    "contact_sheet_html": "datachain.lib.time_window:contact_sheet_html",
     "create_project": "datachain.lib.projects:create",
     "datasets": "datachain.lib.dc:datasets",
     "delete_dataset": "datachain.lib.dc:delete_dataset",
@@ -166,6 +169,7 @@ _LAZY = {
     "read_zarr": "datachain.lib.dc:read_zarr",
     "register_dataset": "datachain.lib.dc:register_dataset",
     "skip_execution": "datachain.lib.dc:skip_execution",
+    "to_rerun": "datachain.lib.time_window:to_rerun",
 }
 
 __all__ = [
@@ -207,6 +211,7 @@ __all__ = [
     "Sys",
     "TarVFile",
     "TextFile",
+    "TimeWindow",
     "TreeFile",
     "UnionSchemaMismatchError",
     "Video",
@@ -216,6 +221,7 @@ __all__ = [
     "ZipVFile",
     "bucket_status",
     "checks",
+    "contact_sheet_html",
     "create_project",
     "datasets",
     "delete_dataset",
@@ -249,6 +255,7 @@ __all__ = [
     "read_zarr",
     "register_dataset",
     "skip_execution",
+    "to_rerun",
 ]
 
 
