@@ -1,10 +1,10 @@
-"""Map-style PyTorch training view of LeRobot v3 episode rows."""
+"""Map-style PyTorch training view of LeRobot episode rows."""
 
 import io
 import json
 import logging
 from bisect import bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import accumulate
@@ -15,7 +15,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from datachain.lib.lerobot import _as_int, _load_tasks
+from datachain.lib.lerobot import _as_int, _json_objects, _load_tasks
 
 try:
     import torch
@@ -26,7 +26,7 @@ except ImportError as exc:
     ) from exc
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
     from datachain.lib.dc.datachain import DataChain
     from datachain.lib.file import File, VideoFragment
@@ -36,8 +36,18 @@ Features = dict[str, dict[str, Any]]
 Stats = dict[str, dict[str, np.ndarray]]
 _IDS = frozenset({"index", "episode_index", "task_index"})
 _OPTIONAL_META_COLS = frozenset({"timestamp", "frame_index", "task_index"})
+_STAT_FIELDS = ("mean", "std", "min", "max")
+_MERGE_FIELDS = frozenset({"count", *_STAT_FIELDS})
+_STATS_ADVICE = (
+    "Use compute_stats=True for numeric frame features only "
+    "(excluding image/video pixels)."
+)
 _EPISODE_CACHE_SIZE = 8
 logger = logging.getLogger("datachain")
+
+
+def _warn_stats(msg: str, *args: Any) -> None:
+    logger.warning("%s %s", msg % args, _STATS_ADVICE)
 
 
 @dataclass
@@ -222,12 +232,22 @@ def _check_source_snapshot(
     prev = sources.setdefault(source.uri, source)
     if prev is source:
         return
-    for attr in ("tasks_file", "stats_file"):
+    if (
+        prev.total_episodes is not None
+        and source.total_episodes is not None
+        and prev.total_episodes != source.total_episodes
+    ):
+        raise ValueError(
+            f"Conflicting snapshots of {source.uri!r}: different total_episodes"
+        )
+    for attr in ("tasks_file", "stats_file", "episodes_stats_file", "modality_file"):
         old, new = getattr(prev, attr), getattr(source, attr)
         if (old and old.get_hash()) != (new and new.get_hash()):
             raise ValueError(
                 f"Conflicting snapshots of {source.uri!r}: different {attr}"
             )
+    if prev.total_episodes is None and source.total_episodes is not None:
+        sources[source.uri] = source
 
 
 def _extract_cameras(
@@ -420,32 +440,188 @@ def _read_episodes(
     return episodes, sources, first.fps, first_features
 
 
-def _campaign_stats(sources: "Sequence[LeRobotSource]", features: Features) -> Stats:
-    allowed = features.keys() - _IDS
-    summaries: list[dict[str, dict[str, Any]]] = []
-    for s in sources:
-        raw = json.loads(s.stats_file.read()) if s.stats_file else {}
-        if not isinstance(raw, dict):
-            raise TypeError(f"Invalid meta/stats.json for {s.uri!r}")
-        summary: dict[str, dict[str, Any]] = {}
-        for k, v in raw.items():
-            if k in allowed:
-                if not isinstance(v, dict):
-                    raise TypeError(f"Invalid stats entry {k!r} in {s.uri!r}")
-                summary[k] = v
-        summaries.append(summary)
-    if not all(summaries) or any(s != summaries[0] for s in summaries[1:]):
-        if len(sources) > 1 or any(summaries):
-            logger.warning(
-                "Campaign meta/stats.json differ or are missing across %d campaigns; "
-                "meta.stats left empty",
-                len(sources),
+def _summary(raw: Any, allowed: set[str], path: str) -> dict[str, dict]:
+    if not isinstance(raw, dict):
+        raise TypeError(f"Invalid {path}: expected a stats object")
+    result = {}
+    for key in allowed.intersection(raw):
+        entry = raw[key]
+        if not isinstance(entry, dict):
+            raise TypeError(f"Invalid stats entry {key!r} in {path}")
+        result[key] = entry
+    return result
+
+
+def _merge_stats(total: Stats, group: dict[str, dict], repeat: int = 1) -> set[str]:
+    extras: set[str] = set()
+    for key, entry in group.items():
+        extras.update(entry.keys() - _MERGE_FIELDS)
+        if not _MERGE_FIELDS.issubset(entry):
+            raise ValueError(f"Incomplete stats for {key!r}")
+        count = np.asarray(entry["count"])
+        if count.shape not in ((), (1,)) or count.dtype.kind not in "iu":
+            raise ValueError(f"Invalid stats count for {key!r}")
+        n = int(count.item()) * repeat
+        if n < 0:
+            raise ValueError(f"Negative stats count for {key!r}")
+        if n == 0:
+            continue
+        arrays = [np.asarray(entry[f]) for f in _STAT_FIELDS]
+        if any(a.dtype.kind not in "biuf" for a in arrays):
+            raise ValueError(f"Expected numeric stats for {key!r}")
+        mean, std = (a.astype(np.float64, copy=False) for a in arrays[:2])
+        lo, hi = arrays[2:]
+        if not mean.shape == std.shape == lo.shape == hi.shape:
+            raise ValueError(f"Incompatible stats shapes for {key!r}")
+        if not all(np.isfinite(a).all() for a in arrays):
+            raise ValueError(f"Non-finite stats for {key!r}")
+        if (std < 0).any() or (lo > hi).any():
+            raise ValueError(f"Invalid stats for {key!r}")
+        if key in total:
+            old = total[key]
+            if old["mean"].shape != mean.shape:
+                raise ValueError(f"Incompatible stats shapes for {key!r}")
+            m = int(old["count"].item())
+            old_weight, weight = m / (m + n), n / (m + n)
+            delta = mean - old["mean"]
+            variance = (
+                old_weight * old["std"] ** 2
+                + weight * std**2
+                + old_weight * weight * delta**2
             )
+            std = np.sqrt(np.maximum(variance, 0))
+            mean = old["mean"] + weight * delta
+            lo, hi = np.minimum(old["min"], lo), np.maximum(old["max"], hi)
+            n += m
+        if n > np.iinfo(np.int64).max:
+            raise ValueError(f"Stats count exceeds int64 for {key!r}")
+        total[key] = {
+            "count": np.array([n], dtype=np.int64),
+            "mean": mean,
+            "std": std,
+            "min": lo,
+            "max": hi,
+        }
+    return extras
+
+
+def _episode_stats(
+    file: "File", retained: Counter[int], allowed: set[str]
+) -> Stats | None:
+    total: Stats = {}
+    keys = None
+    seen: set[int] = set()
+    extras: set[str] = set()
+    with file.open() as stream:
+        for row in _json_objects(stream, file.path):
+            idx = row.get("episode_index")
+            if type(idx) is not int or idx < 0:
+                raise ValueError(f"Invalid episode_index in {file.path}")
+            if idx not in retained:
+                continue
+            if idx in seen:
+                raise ValueError(f"Duplicate episode_index in {file.path}")
+            seen.add(idx)
+            group = _summary(row.get("stats"), allowed, file.path)
+            if keys is not None and group.keys() != keys:
+                raise ValueError(f"Inconsistent episode stats features in {file.path}")
+            keys = group.keys()
+            extras |= _merge_stats(total, group, repeat=retained[idx])
+    if missing := retained.keys() - seen:
+        logger.warning(
+            "%s is missing stats for %d retained episode(s)", file.path, len(missing)
+        )
+        return None
+    if extras:
+        logger.warning(
+            "Dropped non-mergeable stats fields in %s: %s", file.path, sorted(extras)
+        )
+    if not total:
+        _warn_stats("No matching feature stats in %s.", file.path)
+    return total
+
+
+def _source_stats(
+    source: "LeRobotSource", counts: Counter[int], allowed: set[str]
+) -> dict[str, dict]:
+    if source.episodes_stats_file is not None:
+        try:
+            stats = _episode_stats(source.episodes_stats_file, counts, allowed)
+        except (TypeError, ValueError, OverflowError) as exc:
+            _warn_stats("Invalid episode stats in %s: %s.", source.uri, exc)
+        else:
+            if stats is not None:
+                return stats
+    if len(counts) != source.total_episodes or any(n != 1 for n in counts.values()):
+        _warn_stats(
+            "Cannot verify full campaign coverage for %s. Skipping potentially stale "
+            "meta/stats.json.",
+            source.uri,
+        )
         return {}
-    return {
-        key: {stat: np.asarray(val) for stat, val in entry.items()}
-        for key, entry in summaries[0].items()
+    if source.stats_file is None:
+        _warn_stats("Missing campaign stats for %s.", source.uri)
+        return {}
+    summary = _summary(
+        json.loads(source.stats_file.read()), allowed, source.stats_file.path
+    )
+    if not summary:
+        _warn_stats("No matching feature stats in %s.", source.stats_file.path)
+    return summary
+
+
+def _campaign_stats(
+    sources: dict[str, "LeRobotSource"], episodes: list[_Episode], features: Features
+) -> Stats:
+    allowed = features.keys() - _IDS
+    retained: dict[str, Counter[int]] = defaultdict(Counter)
+    for ep in episodes:
+        retained[ep.uri][ep.index] += 1
+
+    summaries: list[dict[str, dict]] = []
+    for uri, source in sources.items():
+        counts = retained[uri]
+        summary = _source_stats(source, counts, allowed)
+        if not summary:
+            return {}
+        summaries.append(summary)
+
+    first = summaries[0]
+    if len(summaries) == 1 or (
+        all(
+            all(not _MERGE_FIELDS.issubset(entry) for entry in summary.values())
+            for summary in summaries
+        )
+        and all(summary == first for summary in summaries[1:])
+    ):
+        return {
+            key: {k: np.asarray(v) for k, v in entry.items()}
+            for key, entry in first.items()
+        }
+
+    common = {
+        key
+        for key in set.intersection(*map(set, summaries))
+        if all(_MERGE_FIELDS.issubset(summary[key]) for summary in summaries)
     }
+    if dropped := set.union(*map(set, summaries)) - common:
+        _warn_stats(
+            "Dropped missing or incomplete campaign stats for %s.", sorted(dropped)
+        )
+    total: Stats = {}
+    extras: set[str] = set()
+    try:
+        for summary in summaries:
+            group = {k: summary[k] for k in common}
+            extras |= _merge_stats(total, group)
+    except (TypeError, ValueError, OverflowError) as exc:
+        _warn_stats("Cannot merge campaign stats: %s.", exc)
+        return {}
+    if extras:
+        logger.warning(
+            "Dropped non-mergeable campaign stats fields: %s", sorted(extras)
+        )
+    return total
 
 
 def _window_offsets(
@@ -496,7 +672,7 @@ def _bound_eps(bound: float, min_eps: float) -> float:
 
 
 class LeRobotDataset(Dataset):
-    """Map-style PyTorch `Dataset` over LeRobot v3 episodes.
+    """Map-style PyTorch `Dataset` over LeRobot episodes.
 
     Created by `DataChain.to_pytorch_lerobot()`.
     """
@@ -508,6 +684,7 @@ class LeRobotDataset(Dataset):
         tolerance_s: float = 1e-4,
         transform: "Callable | None" = None,
         missing: Literal["raise", "skip"] = "raise",
+        compute_stats: bool = False,
     ) -> None:
         if missing not in ("raise", "skip"):
             raise ValueError(f"Invalid missing policy: {missing!r}")
@@ -521,7 +698,9 @@ class LeRobotDataset(Dataset):
             raise ValueError(f"Reserved frame feature names: {sorted(conflicts)}")
 
         local = {
-            uri: _load_tasks(s.tasks_file.read()) if s.tasks_file else {}
+            uri: _load_tasks(s.tasks_file.read(), s.tasks_file.path)
+            if s.tasks_file
+            else {}
             for uri, s in sources.items()
         }
         names = {name for ts in local.values() for name in ts.values()}
@@ -546,13 +725,53 @@ class LeRobotDataset(Dataset):
         self._file_catalog.client_config = {}
         self._file_catalog.lance_storage_options = {}
 
-        self.meta = LeRobotMetadata(
-            features, fps, tasks, _campaign_stats(list(sources.values()), features)
-        )
+        self.meta = LeRobotMetadata(features, fps, tasks)
         self._wanted_cols = sorted(self.meta.stored_keys | _OPTIONAL_META_COLS)
         self._required_cols = self.meta.stored_keys - _OPTIONAL_META_COLS
-        self._shard_cols: dict[str, list[str]] = {}
+        self._shard_cols: dict[str, set[str]] = {}
         self._cache: dict[int, dict[str, np.ndarray]] = {}
+
+        self.meta.stats = (
+            self._compute_stats()
+            if compute_stats
+            else _campaign_stats(sources, self.episodes, features)
+        )
+
+    def _default_meta(self, key: str, n: int) -> np.ndarray:
+        dtype = _numeric_dtype(self.meta.features.get(key, {}).get("dtype"))
+        frame = np.arange(n, dtype=np.int64)
+        if key == "frame_index":
+            return frame.astype(dtype or np.int64, copy=False)
+        return (frame / self.meta.fps).astype(dtype or np.float64, copy=False)
+
+    def _compute_stats(self) -> Stats:
+        numeric = {
+            k
+            for k, f in self.meta.features.items()
+            if k not in _IDS and _numeric_dtype(f["dtype"]) is not None
+        }
+        total: Stats = {}
+        if not numeric:
+            return total
+        columns = sorted(numeric)
+        for ep in self.episodes:
+            table = self._read_episode_table(ep.frames, columns)
+            values = _columns(table, self.meta.features)
+            for key in (numeric & {"frame_index", "timestamp"}) - values.keys():
+                values[key] = self._default_meta(key, len(table))
+            group = {}
+            for key, arr in values.items():
+                if key in _OPTIONAL_META_COLS:
+                    arr = arr.reshape(-1, 1)
+                group[key] = {
+                    "count": len(arr),
+                    "mean": arr.mean(axis=0, dtype=np.float64),
+                    "std": arr.std(axis=0, dtype=np.float64),
+                    "min": arr.min(axis=0),
+                    "max": arr.max(axis=0),
+                }
+            _merge_stats(total, group)
+        return total
 
     def __getstate__(self) -> dict[str, Any]:
         return {**vars(self), "_cache": {}, "_shard_cols": {}}
@@ -565,10 +784,14 @@ class LeRobotDataset(Dataset):
             file._set_stream(self._file_catalog, file._caching_enabled)
         return file
 
-    def _read_episode_table(self, frames: "LeRobotFrames") -> pa.Table:
+    def _read_episode_table(
+        self, frames: "LeRobotFrames", columns: list[str] | None = None
+    ) -> pa.Table:
         self._stream_file(frames.file)
         file_hash = frames.file.get_hash()
-        cols = self._shard_cols.get(file_hash, self._wanted_cols)
+        wanted = self._wanted_cols if columns is None else columns
+        names = self._shard_cols.get(file_hash)
+        cols = wanted if names is None else [k for k in wanted if k in names]
         try:
             return frames.to_arrow(columns=cols)
         except KeyError:
@@ -578,8 +801,8 @@ class LeRobotDataset(Dataset):
                 raise ValueError(
                     f"Missing frame features {sorted(missing)} in {frames.file.path}"
                 ) from None
-            cols = [c for c in self._wanted_cols if c in names]
-            self._shard_cols[file_hash] = cols
+            self._shard_cols[file_hash] = names
+            cols = [k for k in wanted if k in names]
             return frames.to_arrow(columns=cols)
 
     def _load_episode(self, number: int) -> dict[str, np.ndarray]:
@@ -593,11 +816,8 @@ class LeRobotDataset(Dataset):
         cols = _columns(table, self.meta.features)
         n = len(table)
         frame = np.arange(n, dtype=np.int64)
-        fi_dtype = (
-            _numeric_dtype(self.meta.features.get("frame_index", {}).get("dtype"))
-            or np.int64
-        )
-        cols.setdefault("frame_index", frame.astype(fi_dtype, copy=False))
+        if "frame_index" not in cols:
+            cols["frame_index"] = self._default_meta("frame_index", n)
         if "timestamp" in cols:
             times = cols["timestamp"].astype(float)
             expected = float(times[0]) + frame / self.meta.fps
@@ -608,11 +828,7 @@ class LeRobotDataset(Dataset):
             ):
                 raise ValueError(f"Frame timestamp exceeds tolerance_s in {ep.uid}")
         else:
-            ts_dtype = (
-                _numeric_dtype(self.meta.features.get("timestamp", {}).get("dtype"))
-                or np.float64
-            )
-            cols["timestamp"] = (frame / self.meta.fps).astype(ts_dtype, copy=False)
+            cols["timestamp"] = self._default_meta("timestamp", n)
         cols["index"] = frame + (self.ends[number] - n)
         cols["episode_index"] = np.full(n, ep.index, dtype=np.int64)
         local = self.local[ep.uri]

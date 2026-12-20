@@ -10,7 +10,17 @@ from PIL import Image
 
 import datachain as dc
 from datachain.client.fsspec import Client
-from tests.func.test_read_lerobot import FPS, TOP, _write_video
+from tests.func.test_read_lerobot import (
+    FPS,
+    TOP,
+    V2_DATA,
+    _action_stats,
+    _numpy_stats,
+    _patch_json,
+    _patch_jsonl,
+    _v2_campaign,
+    _write_video,
+)
 
 torch = pytest.importorskip("torch")
 
@@ -414,10 +424,7 @@ def test_validation_errors_and_skipped_episodes(tmp_path, test_session, caplog):
             dc.C("episode_index") < 0
         ).to_pytorch_lerobot()
     other = _campaign(tmp_path / "other")
-    info_path = other / "meta/info.json"
-    info = json.loads(info_path.read_text())
-    info["fps"] = 30
-    info_path.write_text(json.dumps(info))
+    _patch_json(other / "meta/info.json", lambda info: info.update(fps=30))
     with pytest.raises(ValueError, match="Incompatible fps"):
         dc.read_lerobot([good, other], session=test_session).to_pytorch_lerobot()
 
@@ -833,10 +840,7 @@ def test_episode_and_camera_metadata_validation(tmp_path, test_session):
 
     # Non-positive fps is rejected before building the dataset.
     bad_fps = _campaign(tmp_path / "bad_fps")
-    info_path = bad_fps / "meta/info.json"
-    info = json.loads(info_path.read_text())
-    info["fps"] = 0
-    info_path.write_text(json.dumps(info))
+    _patch_json(bad_fps / "meta/info.json", lambda info: info.update(fps=0))
     with pytest.raises(ValueError, match="positive finite fps"):
         dc.read_lerobot(bad_fps, session=test_session).to_pytorch_lerobot()
 
@@ -939,7 +943,8 @@ def test_missing_policy_unified_across_frames_and_videos(
     assert "'missing_frames': 2" in warnings_emitted[0]
 
     assert ds.meta.tasks == {0: "pick", 1: "place"}
-    np.testing.assert_array_equal(ds.meta.stats["action"]["mean"], [1, 2])
+    assert ds.meta.stats == {}
+    assert "compute_stats=True" in caplog.text
     assert [ep.index for ep in ds.episodes] == [2]
     assert len(ds) == 2
     assert ds[0][TOP].shape == (3, 16, 16)
@@ -1102,3 +1107,249 @@ def test_float32_video_fragment_bounds(tmp_path, test_session):
         ds_leak = ep0_chain.to_pytorch_lerobot(tolerance_s=tol)
         with pytest.raises(ValueError, match=r"outside fragment|tolerance_s"):
             _ = ds_leak[1]
+
+
+def _check_stats(summary, indices):
+    expected = _action_stats(indices)
+    assert summary.keys() == expected.keys()
+    for key, values in expected.items():
+        np.testing.assert_allclose(summary[key], values)
+    assert summary["count"].dtype == np.int64
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_v21_filtered_stats_without_frame_reads(tmp_path, test_session, mocker, multi):
+    roots = [_v2_campaign(tmp_path / "a")]
+    expected = [5, 6, 7]
+    if multi:
+        roots.append(_v2_campaign(tmp_path / "b", base=100))
+        expected += [105, 106, 107]
+    opened = mocker.spy(Client, "open_object")
+    ds = (
+        dc.read_lerobot(roots, session=test_session)
+        .filter(dc.C("length") == 3)
+        .to_pytorch_lerobot()
+    )
+    _check_stats(ds.meta.stats["action"], expected)
+    assert all("data" not in c.args[1].path.split("/") for c in opened.call_args_list)
+    assert ds[0]["task"] == "fold"
+
+
+def test_v3_campaign_and_filtered_stats(tmp_path, test_session, caplog):
+    roots = []
+    for base in (0, 100):
+        x = np.arange(6) + base
+        roots.append(
+            _campaign(
+                tmp_path / str(base),
+                base=base,
+                stats={"action": _action_stats(x)},
+            )
+        )
+    chain = dc.read_lerobot(roots, session=test_session)
+    _check_stats(
+        chain.to_pytorch_lerobot().meta.stats["action"], [*range(6), *range(100, 106)]
+    )
+    subset = chain.filter(dc.C("episode_index") == 1)
+    assert subset.to_pytorch_lerobot().meta.stats == {}
+    assert "compute_stats=True" in caplog.text
+    stats = subset.to_pytorch_lerobot(compute_stats=True).meta.stats
+    assert set(stats) == {"action", "reward", "observation.state"}
+    _check_stats(stats["action"], [2, 3, 102, 103])
+
+
+def test_mixed_version_filtered_training(tmp_path, test_session):
+    v2 = _v2_campaign(tmp_path / "a")
+    v3 = _campaign(tmp_path / "b", base=20)
+    chain = (
+        dc.read_lerobot([v2, v3], session=test_session)
+        .filter(dc.C("episode_index") == 1)
+        .order_by("uid")
+    )
+    assert chain.to_list("result", "dataset_from_index") == [("ok", None), (None, 2)]
+    ds = chain.to_pytorch_lerobot(compute_stats=True)
+    assert [sample["action"][0].item() for sample in ds] == [5, 6, 7, 22, 23]
+    _check_stats(ds.meta.stats["action"], [5, 6, 7, 22, 23])
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        [],
+        {"stats": {}},
+        {"episode_index": 0, "stats": []},
+        {"episode_index": 0, "stats": {"action": {}}},
+    ],
+)
+def test_malformed_episode_stats(tmp_path, test_session, row, caplog):
+    root = _v2_campaign(tmp_path / "a")
+    (root / "meta/episodes_stats.jsonl").write_text(json.dumps(row))
+    assert (
+        dc.read_lerobot(root, session=test_session).to_pytorch_lerobot().meta.stats
+        == {}
+    )
+    assert "Invalid episode stats" in caplog.text
+
+
+def test_missing_episode_stats_never_use_filtered_campaign_stats(
+    tmp_path, test_session, caplog
+):
+    root = _v2_campaign(tmp_path / "campaign")
+    path = root / "meta/episodes_stats.jsonl"
+    first = path.read_text().splitlines()[0]
+    path.write_text(first)
+    (root / "meta/stats.json").write_text(json.dumps({"action": {"mean": [0, 0]}}))
+    ds = (
+        dc.read_lerobot(root, session=test_session)
+        .filter(dc.C("episode_index") == 1)
+        .to_pytorch_lerobot()
+    )
+    assert ds.meta.stats == {}
+    assert "episodes_stats.jsonl is missing stats for 1 retained episode" in caplog.text
+    assert "compute_stats=True" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "episodes_stats", [None, "\n{invalid"], ids=["absent", "malformed"]
+)
+def test_v20_campaign_stats(tmp_path, test_session, caplog, episodes_stats):
+    root = _v2_campaign(tmp_path / "campaign", version="v2.0")
+    if episodes_stats is not None:
+        (root / "meta/episodes_stats.jsonl").write_text(episodes_stats)
+    chain = dc.read_lerobot(root, session=test_session)
+    _check_stats(chain.to_pytorch_lerobot().meta.stats["action"], [0, 1, 5, 6, 7])
+    if episodes_stats is not None:
+        assert "episodes_stats.jsonl at line 2" in caplog.text
+    assert (
+        chain.filter(dc.C("episode_index") == 1).to_pytorch_lerobot().meta.stats == {}
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "attr"),
+    [
+        ("episodes_stats.jsonl", "episodes_stats_file"),
+        ("modality.json", "modality_file"),
+    ],
+)
+def test_conflicting_v21_metadata_snapshots(tmp_path, test_session, filename, attr):
+    root = _v2_campaign(tmp_path / "campaign")
+    first = dc.read_lerobot(root, session=test_session)
+    path = root / "meta" / filename
+    path.write_text(path.read_text() + "\n")
+    second = dc.read_lerobot(root, session=test_session, update=True)
+    with pytest.raises(ValueError, match=f"different {attr}"):
+        first.union(second).to_pytorch_lerobot()
+
+
+def test_mixed_campaign_metadata_stats(tmp_path, test_session, mocker):
+    x = np.arange(6) + 20
+    roots = [
+        _v2_campaign(tmp_path / "v2"),
+        _campaign(
+            tmp_path / "v3",
+            base=20,
+            stats={"action": _action_stats(x)},
+        ),
+    ]
+    opened = mocker.spy(Client, "open_object")
+    ds = dc.read_lerobot(roots, session=test_session).to_pytorch_lerobot()
+    _check_stats(ds.meta.stats["action"], [0, 1, 5, 6, 7, *x])
+    assert all("data" not in c.args[1].path.split("/") for c in opened.call_args_list)
+
+
+def test_identical_mergeable_campaign_stats(tmp_path, test_session, caplog):
+    x = np.arange(6)
+    stats = {
+        "action": {
+            **_action_stats(x),
+            "q01": [0, -5],
+            "q99": [5, 0],
+        },
+        "reward": {"mean": [2.5]},
+    }
+    roots = [_campaign(tmp_path / name, stats=stats) for name in ("a", "b")]
+    ds = dc.read_lerobot(roots, session=test_session).to_pytorch_lerobot()
+    assert set(ds.meta.stats) == {"action"}
+    _check_stats(ds.meta.stats["action"], [*x, *x])
+    assert "q01" in caplog.text and "q99" in caplog.text
+
+
+def test_filtered_episode_stats_common_features(tmp_path, test_session, caplog):
+    roots = [_v2_campaign(tmp_path / name) for name in ("a", "b")]
+    pixels = np.arange(9).reshape(3, 3, 1, 1)
+
+    def patch_stats(rows, i):
+        rows[0]["stats"] = "unused"
+        rows[1]["stats"]["camera"] = _numpy_stats(pixels + i)
+        if i:
+            del rows[1]["stats"]["action"]
+
+    for i, root in enumerate(roots):
+        _patch_json(
+            root / "meta/info.json",
+            lambda info: info["features"].update(
+                camera={"dtype": "image", "shape": [16, 16, 3]}
+            ),
+        )
+        _patch_jsonl(
+            root / "meta/episodes_stats.jsonl", lambda rows, i=i: patch_stats(rows, i)
+        )
+    ds = (
+        dc.read_lerobot(roots, session=test_session)
+        .filter(dc.C("episode_index") == 1)
+        .to_pytorch_lerobot()
+    )
+    assert set(ds.meta.stats) == {"camera"}
+    for key, values in _numpy_stats(np.concatenate((pixels, pixels + 1))).items():
+        np.testing.assert_allclose(ds.meta.stats["camera"][key], values)
+    assert "Dropped" in caplog.text and "action" in caplog.text
+
+
+def test_no_matching_episode_stats(tmp_path, test_session, caplog):
+    root = _v2_campaign(tmp_path / "v2")
+    path = root / "meta/episodes_stats.jsonl"
+    path.write_text(path.read_text().replace('"action"', '"unavailable"'))
+    assert (
+        dc.read_lerobot(root, session=test_session).to_pytorch_lerobot().meta.stats
+        == {}
+    )
+    assert "No matching feature stats" in caplog.text
+
+
+def test_optional_meta_stats_with_missing_shard_columns(tmp_path, test_session):
+    root = _v2_campaign(tmp_path / "v2")
+    _patch_json(
+        root / "meta/info.json",
+        lambda info: info["features"].update(
+            frame_index={"dtype": "int64", "shape": [1]},
+            timestamp={"dtype": "float32", "shape": [1]},
+        ),
+    )
+    first = root / V2_DATA.format(episode_chunk=0, episode_index=0)
+    table = pq.read_table(first).drop(["frame_index", "timestamp"])
+    pq.write_table(
+        table.append_column("frame_index", pa.array([7, 8])).append_column(
+            "timestamp", pa.array([1.0, 1.1])
+        ),
+        first,
+    )
+    second = root / V2_DATA.format(episode_chunk=1, episode_index=1)
+    pq.write_table(pq.read_table(second).drop(["frame_index", "timestamp"]), second)
+
+    ds = dc.read_lerobot(root, session=test_session).to_pytorch_lerobot(
+        compute_stats=True
+    )
+    for summary in ds.meta.stats.values():
+        np.testing.assert_array_equal(summary["count"], [5])
+    expected = {
+        "frame_index": np.array([7, 8, 0, 1, 2]),
+        "timestamp": np.array([1.0, 1.1, 0, 1 / FPS, 2 / FPS], dtype=np.float32),
+    }
+    for key, values in expected.items():
+        summary = ds.meta.stats[key]
+        assert all(value.shape == (1,) for value in summary.values())
+        for field, result in _numpy_stats(
+            values.astype(np.float64).reshape(-1, 1)
+        ).items():
+            np.testing.assert_allclose(summary[field], result, rtol=1e-14)

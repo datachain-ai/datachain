@@ -200,10 +200,10 @@ def test_read_lerobot_skips_episodes_with_missing_videos(
     assert sorted(kept.to_values("episode_index")) == [0, 1, 2]
 
 
-def test_read_lerobot_rejects_non_v3(tmp_dir, test_session):
-    _write_info(tmp_dir / "old", version="v2.1")
+def test_read_lerobot_rejects_unsupported_version(tmp_dir, test_session):
+    _write_info(tmp_dir / "old", version="v1.0")
 
-    with pytest.raises(ValueError, match=r"LeRobot v2\.1, only v3 is supported"):
+    with pytest.raises(ValueError, match=r"Unsupported LeRobot v1\.0"):
         dc.read_lerobot((tmp_dir / "old").as_uri(), session=test_session)
 
 
@@ -301,10 +301,9 @@ def test_read_lerobot_twice_keeps_the_same_schema(lerobot_dataset, test_session)
 
 def test_read_lerobot_names_videos_by_cameras(lerobot_dataset, test_session):
     both = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session)
-    info_path = lerobot_dataset / "meta" / "info.json"
-    info = json.loads(info_path.read_text())
-    del info["features"][WRIST]
-    info_path.write_text(json.dumps(info))
+    _patch_json(
+        lerobot_dataset / "meta/info.json", lambda info: info["features"].pop(WRIST)
+    )
 
     top = dc.read_lerobot(lerobot_dataset.as_uri(), session=test_session, update=True)
 
@@ -456,10 +455,7 @@ def test_read_lerobot_reserved_names_maps_structs_and_missing_video_path(
     ]
 
     pq.write_table(t0, s0)
-    info_p = lerobot_dataset / "meta/info.json"
-    info = json.loads(info_p.read_text())
-    del info["video_path"]
-    info_p.write_text(json.dumps(info))
+    _patch_json(lerobot_dataset / "meta/info.json", lambda info: info.pop("video_path"))
     with pytest.raises(ValueError, match="missing video_path"):
         read().to_list()
 
@@ -646,3 +642,227 @@ def test_read_lerobot_pins_listing_before_discovery(
     assert len(seen) == before_exec + 1
     assert all(s == pinned for s in seen)
     assert set_step.call_count == 1
+
+
+V2_DATA = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
+V2_VIDEO = (
+    "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
+)
+
+
+def _numpy_stats(values):
+    return {
+        "min": values.min(axis=0).tolist(),
+        "max": values.max(axis=0).tolist(),
+        "mean": values.mean(axis=0).tolist(),
+        "std": values.std(axis=0).tolist(),
+        "count": [len(values)],
+    }
+
+
+def _action_stats(x):
+    return _numpy_stats(np.column_stack((x, -np.asarray(x))))
+
+
+def _patch_json(path, fn):
+    data = json.loads(path.read_text())
+    fn(data)
+    path.write_text(json.dumps(data))
+
+
+def _patch_jsonl(path, fn):
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    fn(rows)
+    _write_jsonl(path, rows)
+
+
+def _write_jsonl(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _v2_campaign(root, *, version="v2.1", base=0, video=False):
+    meta = root / "meta"
+    meta.mkdir(parents=True)
+    features = {
+        "action": {"dtype": "float32", "shape": [2], "names": ["x", "y"]},
+        "reward": {"dtype": "int64", "shape": [1]},
+        "observation.state": {"dtype": "float32", "shape": [1]},
+    }
+    if video:
+        features[TOP] = {"dtype": "video", "shape": [16, 16, 3]}
+    info = {
+        "codebase_version": version,
+        "chunks_size": 1,
+        "features": features,
+        "fps": FPS,
+        "data_path": V2_DATA,
+        "video_path": V2_VIDEO,
+    }
+    (meta / "info.json").write_text(json.dumps(info))
+    (meta / "modality.json").write_text("{}")
+    _write_jsonl(meta / "tasks.jsonl", [{"task_index": 1, "task": "fold"}])
+    episodes, stats, actions = [], [], []
+    for ep, n in enumerate((2, 3)):
+        episodes.append({"episode_index": ep, "tasks": ["fold"], "length": n})
+        if ep:
+            episodes[-1]["result"] = "ok"
+        coords = {"episode_index": ep, "episode_chunk": ep}
+        path = root / V2_DATA.format(**coords)
+        path.parent.mkdir(parents=True)
+        x = np.arange(n) + 5 * ep + base
+        action = np.column_stack((x, -x))
+        actions.append(x)
+        stats.append({"episode_index": ep, "stats": {"action": _action_stats(x)}})
+        pq.write_table(
+            pa.table(
+                {
+                    "index": np.arange(n) + sum(e["length"] for e in episodes[:-1]),
+                    "frame_index": np.arange(n),
+                    "timestamp": np.arange(n) / FPS,
+                    "episode_index": [ep] * n,
+                    "task_index": [1] * n,
+                    "action": action.tolist(),
+                    "reward": x,
+                    "observation.state": x,
+                }
+            ),
+            path,
+        )
+        if video:
+            _write_video(root / V2_VIDEO.format(**coords, video_key=TOP), n)
+    _write_jsonl(meta / "episodes.jsonl", episodes)
+    if version == "v2.0":
+        (meta / "stats.json").write_text(
+            json.dumps({"action": _action_stats(np.concatenate(actions))})
+        )
+    else:
+        _write_jsonl(meta / "episodes_stats.jsonl", stats)
+    return root
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+def test_v2_episode_assets(tmp_path, test_session, version):
+    root = _v2_campaign(tmp_path / "campaign", version=version, video=True)
+    chain = dc.read_lerobot(root, session=test_session)
+    assert set(chain.schema) == {
+        "uid",
+        "source",
+        "task",
+        "frames",
+        "videos",
+        "issues",
+        "episode_index",
+        "tasks",
+        "length",
+        "result",
+    }
+    [(uid, source, task, frames, video, result, issues)] = chain.filter(
+        dc.C("length") > 2
+    ).to_list(
+        "uid",
+        "source",
+        "task",
+        "frames",
+        "videos.observation_images_top",
+        "result",
+        "issues",
+    )
+    assert (uid, task, result, issues) == (f"{root.as_uri()}:1", "fold", "ok", [])
+    assert source.total_episodes == 2
+    assert source.modality_file.path == "meta/modality.json"
+    if version == "v2.0":
+        assert source.stats_file.path == "meta/stats.json"
+        assert source.episodes_stats_file is None
+    else:
+        assert source.episodes_stats_file.path == "meta/episodes_stats.jsonl"
+    assert (frames.start, frames.end, frames.episode_index) == (0, 3, 1)
+    assert frames.dataset_from_index is frames.dataset_to_index is None
+    table = frames.to_arrow()
+    assert table["reward"].to_pylist() == [5, 6, 7]
+    assert table["index"].to_pylist() == [2, 3, 4]
+    assert table["frame_index"].to_pylist() == [0, 1, 2]
+    assert table["timestamp"].to_pylist() == [0, 1 / FPS, 2 / FPS]
+    assert (video.start, video.end) == (0, 3 / FPS)
+    assert _frame_values(video) == [0, 20, 40]
+
+
+@pytest.mark.parametrize("asset", ["data", "video", "length"])
+def test_v2_missing_policies(tmp_path, test_session, asset):
+    root = _v2_campaign(tmp_path / "campaign", video=True)
+    coords = {"episode_index": 1, "episode_chunk": 1}
+    if asset == "length":
+        _patch_jsonl(
+            root / "meta/episodes.jsonl", lambda rows: rows[1].update(length=0)
+        )
+    else:
+        template = V2_DATA if asset == "data" else V2_VIDEO
+        (root / template.format(**coords, video_key=TOP)).unlink()
+    issue = "missing_video" if asset == "video" else "missing_data"
+    with pytest.raises(
+        ValueError if asset == "length" else FileNotFoundError, match=issue
+    ):
+        dc.read_lerobot(root, session=test_session).count()
+    kept = dc.read_lerobot(root, session=test_session, missing="keep")
+    [(frames, video, issues)] = kept.filter(dc.C("episode_index") == 1).to_list(
+        "frames", "videos.observation_images_top", "issues"
+    )
+    assert (video if asset == "video" else frames) is None
+    assert any(i.startswith(issue) for i in issues)
+    assert dc.read_lerobot(root, session=test_session, missing="skip").to_values(
+        "episode_index"
+    ) == [0]
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_v2_requires_episode_metadata(tmp_path, test_session, empty):
+    root = _v2_campaign(tmp_path / "campaign")
+    path = root / "meta/episodes.jsonl"
+    if empty:
+        path.write_text("\n")
+    else:
+        path.unlink()
+    with pytest.raises(ValueError, match=r"meta/episodes\.jsonl"):
+        dc.read_lerobot(root, session=test_session)
+
+
+@pytest.mark.parametrize("length", [1, 2])
+def test_v2_stale_length(tmp_path, test_session, length):
+    root = _v2_campaign(tmp_path / "campaign")
+    _patch_jsonl(
+        root / "meta/episodes.jsonl", lambda rows: rows[1].update(length=length)
+    )
+    [frames] = (
+        dc.read_lerobot(root, session=test_session)
+        .filter(dc.C("episode_index") == 1)
+        .to_values("frames")
+    )
+    with pytest.raises(ValueError, match=f"Expected {length} frames, file has 3 rows"):
+        frames.to_arrow()
+
+
+@pytest.mark.parametrize("values", [[1, "x"], [1, 2**64]])
+def test_v2_invalid_episode_metadata_names_file(tmp_path, test_session, values):
+    root = _v2_campaign(tmp_path / "campaign")
+    _write_jsonl(
+        root / "meta/episodes.jsonl",
+        [{"episode_index": i, "extra": value} for i, value in enumerate(values)],
+    )
+    with pytest.raises(ValueError, match=r"in meta/episodes\.jsonl"):
+        dc.read_lerobot(root, session=test_session)
+
+
+def test_v2_duplicate_episode(tmp_path, test_session):
+    root = _v2_campaign(tmp_path / "campaign")
+    path = root / "meta/episodes.jsonl"
+    path.write_text(path.read_text() * 2)
+    with pytest.raises(ValueError, match="Duplicate episode_index"):
+        dc.read_lerobot(root, session=test_session).count()
+
+
+def test_v2_reads_pinned_episode_metadata_at_execution(tmp_path, test_session):
+    root = _v2_campaign(tmp_path / "campaign")
+    chain = dc.read_lerobot(root, session=test_session)
+    path = root / "meta/episodes.jsonl"
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(FileNotFoundError, match="changed in storage"):
+        chain.to_values("episode_index")

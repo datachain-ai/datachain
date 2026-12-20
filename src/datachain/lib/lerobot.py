@@ -1,8 +1,10 @@
 import copy
 import hashlib
 import io
+import json
 import logging
 import math
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -49,6 +51,10 @@ _FRAME_CTRL_COLS = (
 _TASK_CTRL_COLS = ("tasks", "task", "task_index")
 
 
+def _path_coords(c: int, fi: int) -> dict[str, int]:
+    return {"chunk_index": c, "file_index": fi, "episode_chunk": c, "episode_index": fi}
+
+
 def _as_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
@@ -68,9 +74,44 @@ def _as_nonneg_float(val: Any) -> float | None:
     return None
 
 
-def _load_tasks(raw: bytes) -> dict[int, str]:
+def _json_objects(lines: Iterable[bytes], path: str) -> Iterator[dict[str, Any]]:
+    for line_number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"Invalid JSON in {path} at line {line_number}") from exc
+        if not isinstance(row, dict):
+            raise TypeError(f"Expected an object in {path} at line {line_number}")
+        yield row
+
+
+def read_episode_jsonl(file: File) -> pa.Table:
+    """Read v2 episode metadata, including fields introduced after the first row."""
+    file._raise_if_deleted()
+    with open_uncached(file) as stream:
+        rows = list(_json_objects(stream, file.path))
+    if not rows:
+        raise ValueError(f"Empty {file.path}")
+    for row in rows:
+        if type(row.get("episode_index")) is not int or row["episode_index"] < 0:
+            raise ValueError(f"Invalid episode_index in {file.path}")
+    names = dict.fromkeys(k for row in rows for k in row)
+    try:
+        return pa.table({k: [row.get(k) for row in rows] for k in names})
+    except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as exc:
+        raise ValueError(f"Invalid episode metadata in {file.path}: {exc}") from exc
+
+
+def _load_tasks(raw: bytes, path: str) -> dict[int, str]:
     tasks: dict[int, str] = {}
-    for r in pq.read_table(pa.BufferReader(raw)).to_pylist():
+    rows = (
+        _json_objects(io.BytesIO(raw), path)
+        if path.endswith(".jsonl")
+        else pq.read_table(pa.BufferReader(raw)).to_pylist()
+    )
+    for r in rows:
         t = r.get("task")
         if t is None:
             t = r.get("__index_level_0__")
@@ -284,7 +325,10 @@ def _rows_to_arrays(
 
 
 class LeRobotSource(DataModel):
-    """Shared LeRobot v3 campaign metadata from `meta/info.json`."""
+    """Shared LeRobot campaign metadata from `meta/info.json`."""
+
+    _version: ClassVar[int] = 2
+    _compat_versions: ClassVar[tuple[type[DataModel], ...]] = ()
 
     uri: str
     name: str
@@ -295,6 +339,31 @@ class LeRobotSource(DataModel):
     tasks_file: File | None = None
     stats_file: File | None = None
     video_fields_json: str = "{}"
+    modality_file: File | None = None
+    episodes_stats_file: File | None = None
+    total_episodes: int | None = None
+
+
+class _LeRobotSourceV1(DataModel):
+    _version: ClassVar[int] = 1
+    _modelstore_base_name: ClassVar[str] = "LeRobotSource"
+    _compat_target: ClassVar[type[DataModel]] = LeRobotSource
+
+    uri: str
+    name: str
+    robot_type: str | None
+    fps: float
+    codebase_version: str
+    features_json: str
+    tasks_file: File | None = None
+    stats_file: File | None = None
+    video_fields_json: str = "{}"
+
+    def _to_compat(self) -> LeRobotSource:
+        return LeRobotSource.model_validate(self, from_attributes=True)
+
+
+LeRobotSource._compat_versions = (_LeRobotSourceV1,)
 
 
 class LeRobotFrames(DataModel):
@@ -382,6 +451,25 @@ class LeRobotFrames(DataModel):
                         f"Expected {expected} frames in [{lo}, {hi}), "
                         f"file has {pf.metadata.num_rows} rows in {self.file.path}"
                     )
+                sizes = [
+                    pf.metadata.row_group(i).num_rows for i in range(pf.num_row_groups)
+                ]
+                starts = list(accumulate(sizes, initial=0))
+                if (
+                    lo == 0
+                    and self.dataset_from_index is None
+                    and self.dataset_to_index is None
+                    and self.episode_index is not None
+                    and hi < pf.metadata.num_rows
+                ):
+                    group = bisect_right(starts, hi) - 1
+                    trailing = pf.read_row_group(group, columns=["episode_index"])
+                    next_id = trailing["episode_index"][hi - starts[group]].as_py()
+                    if next_id == self.episode_index:
+                        raise ValueError(
+                            f"Expected {expected} frames, file has "
+                            f"{pf.metadata.num_rows} rows in {self.file.path}"
+                        )
             elif not ids:
                 raise ValueError(
                     f"No frame identifiers to verify the range in {self.file.path}"
@@ -391,10 +479,6 @@ class LeRobotFrames(DataModel):
 
             read_cols = None if cols is None else list(dict.fromkeys([*cols, *ids]))
             if use_local:
-                sizes = [
-                    pf.metadata.row_group(i).num_rows for i in range(pf.num_row_groups)
-                ]
-                starts = list(accumulate(sizes, initial=0))
                 groups = [
                     i
                     for i, size in enumerate(sizes)
@@ -539,7 +623,7 @@ _NONE_VIDEO = (None,) * _VIDEO_LEAF_COUNT
 
 def read_shard_schemas(
     shards: list[File],
-) -> tuple[pa.Schema, dict[tuple[Any, ...], bytes], dict[tuple[str, str], int]]:
+) -> tuple[pa.Schema, dict[tuple[Any, ...], bytes], dict[tuple[str, str], int], int]:
     """Read Parquet footers of episode shards in parallel without scanning rows."""
 
     def _read(file: File) -> tuple[pa.Schema, bytes | None, int]:
@@ -569,7 +653,7 @@ def read_shard_schemas(
     for f, (_, _, n) in zip(shards, res, strict=True):
         row_offsets[(f.source, f.path)] = offset
         offset += n
-    return unified, shard_meta, row_offsets
+    return unified, shard_meta, row_offsets, offset
 
 
 class _ShardMetaHandler(arrow._PartialReadHandler):
@@ -594,10 +678,12 @@ class CampaignSpec:
     tasks: dict[int, str]
     video_keys: tuple[str, ...]
     files: dict[str, File]
+    is_v2: bool = False
+    chunks_size: int = 1000
 
 
 class LeRobotGenerator(Generator):
-    """Lazy generator reading LeRobot v3 `meta/episodes/` shards."""
+    """Lazy generator reading LeRobot episode metadata."""
 
     filter: Any = None
     filter_columns: tuple[str, ...] = ()
@@ -770,6 +856,8 @@ class LeRobotGenerator(Generator):
         ctrl: list[str] = []
         if "episode_index" in phys_names:
             ctrl.append("episode_index")
+        if check_videos and camp.is_v2 and "length" in phys_names:
+            ctrl.append("length")
         if check_frames:
             ctrl.extend(c for c in _FRAME_CTRL_COLS if c in phys_names)
         if need_task:
@@ -799,7 +887,12 @@ class LeRobotGenerator(Generator):
             camp.video_keys
         )
 
-        with safe_closing(self._open_shard(file)) as ds:
+        dataset = (
+            pa_ds.dataset(read_episode_jsonl(file))
+            if camp.is_v2
+            else self._open_shard(file)
+        )
+        with safe_closing(dataset) as ds:
             physical = ds.schema
             cols = self._shard_columns(
                 camp,
@@ -813,11 +906,14 @@ class LeRobotGenerator(Generator):
                 "batch_readahead": 1,
                 "columns": cols,
             }
-            if self.filter is not None and self._holds_schema(physical):
+            push_filter = self.filter is not None and self._holds_schema(physical)
+            if push_filter and not camp.is_v2:
                 batches: Any = arrow.filter_batches(
                     ds, self.filter, self.filter_columns, **kw
                 )
             else:
+                if push_filter:
+                    kw["filter"] = self.filter
                 batches = arrow.read_batches(ds, None, **kw)
 
             seen_episodes = self._seen_episodes.setdefault(camp_uri, set())
@@ -899,8 +995,23 @@ class LeRobotGenerator(Generator):
             return batch.column(name).to_pylist() if name in bnames else [None] * n
 
         ep_vals = _col("episode_index")
-        frame_cols = tuple(_col(c) for c in _FRAME_CTRL_COLS) if check_frames else ()
         task_cols = tuple(_col(c) for c in _TASK_CTRL_COLS) if need_task else ()
+        if camp.is_v2:
+            lengths = _col("length")
+            chunks = [idx // camp.chunks_size for idx in ep_vals]
+            zeros = [0] * n
+            frame_cols: tuple[list[Any], ...] = (
+                (lengths, chunks, ep_vals, zeros, lengths) if check_frames else ()
+            )
+            cams = []
+            if check_videos:
+                ends = [
+                    v / camp.source.fps if _as_int(v) is not None and v > 0 else None
+                    for v in lengths
+                ]
+                cams = [(k, chunks, ep_vals, zeros, ends) for k in camp.video_keys]
+            return ep_vals, frame_cols, task_cols, cams
+        frame_cols = tuple(_col(c) for c in _FRAME_CTRL_COLS) if check_frames else ()
         cam_cols: list[tuple[str, list[Any], list[Any], list[Any], list[Any]]] = (
             [
                 (
@@ -1147,7 +1258,7 @@ class LeRobotGenerator(Generator):
         elif c is None or fi is None or c < 0 or fi < 0:
             err = "missing_data: missing shard coordinates"
         else:
-            dpath = camp.data_path.format(chunk_index=c, file_index=fi)
+            dpath = camp.data_path.format(**_path_coords(c, fi))
             flat_file = self._flat_data_file(camp, dpath)
             from_idx = _as_int(raw_from)
             to_idx = _as_int(raw_to)
@@ -1172,7 +1283,12 @@ class LeRobotGenerator(Generator):
             else:
                 if not keep_tuple:
                     return _NONE_FRAMES
-                return (_FRAMES_TAG, *flat_file, None, None, from_idx, to_idx, ep_idx)
+                bounds = (
+                    (from_idx, to_idx, None, None)
+                    if camp.is_v2
+                    else (None, None, from_idx, to_idx)
+                )
+                return (_FRAMES_TAG, *flat_file, *bounds, ep_idx)
         assert err is not None
         record_missing(err, exc_cls=exc_cls)
         return _NONE_FRAMES
@@ -1200,7 +1316,7 @@ class LeRobotGenerator(Generator):
                 f"missing_video ({key}): missing shard coordinates", exc_cls=ValueError
             )
             return _NONE_VIDEO
-        vpath = camp.video_path.format(video_key=key, chunk_index=c, file_index=fi)
+        vpath = camp.video_path.format(video_key=key, **_path_coords(c, fi))
         flat_vid = self._flat_video_file(camp, vpath)
         if flat_vid is None:
             record_missing(f"missing_video ({key}): {vpath}")

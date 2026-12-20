@@ -9,8 +9,12 @@ import pyarrow.parquet as pq
 import pytest
 
 import datachain as dc
+from tests.func.test_read_lerobot import _patch_json
 
 torch = pytest.importorskip("torch")
+
+
+_STAT_FNS = {"mean": np.mean, "std": np.std, "min": np.min, "max": np.max}
 
 
 def _make_campaign(root, *, with_video=False):
@@ -104,6 +108,7 @@ def test_to_pytorch_lerobot_signature_annotation_and_stats_file(tmp_dir, test_se
         "tolerance_s",
         "transform",
         "missing",
+        "compute_stats",
     ]
     assert sig.parameters["missing"].default == "raise"
     hints = get_type_hints(
@@ -192,3 +197,115 @@ def test_to_pytorch_lerobot_missing_videos(tmp_dir, test_session, caplog):
     assert [ep.index for ep in ds.episodes] == [1]
     assert "Skipped 1 incomplete episodes" in caplog.text
     assert "'missing_video': 1" in caplog.text
+
+
+@pytest.mark.parametrize("shape", [(), (2,), (2, 3)])
+def test_merge_stats_unequal_counts_and_empty_group(shape):
+    from datachain.lib.lerobot_dataset import _merge_stats
+
+    values = np.arange(7 * int(np.prod(shape))).reshape(7, *shape) + 1.0e8
+    total = {}
+    for group in (values[:2], values[2:], values[:0]):
+        stats = {
+            "count": len(group),
+            **{
+                key: fn(group, axis=0) if len(group) else np.zeros(shape)
+                for key, fn in _STAT_FNS.items()
+            },
+        }
+        _merge_stats(total, {"value": stats})
+    for key, fn in _STAT_FNS.items():
+        np.testing.assert_allclose(total["value"][key], fn(values, axis=0))
+    np.testing.assert_array_equal(total["value"]["count"], [len(values)])
+
+
+def test_saved_filtered_legacy_stats(tmp_dir, test_session, caplog):
+    from datachain.lib.model_store import ModelStore
+    from tests.unit.test_read_lerobot import _legacy_source_model
+
+    chain = dc.read_lerobot(_make_campaign(tmp_dir / "legacy"), session=test_session)
+    legacy = _legacy_source_model()
+    columns = ("uid", "task", "episode_index", "frames", "source")
+    values = dict(zip(columns, zip(*chain.to_list(*columns), strict=True), strict=True))
+    values["source"] = [
+        legacy.model_validate(source, from_attributes=True)
+        for source in values["source"]
+    ]
+    dc.read_values(**values, session=test_session).save("legacy_episodes")
+    ModelStore.store.clear()
+    saved = dc.read_dataset("legacy_episodes", session=test_session)
+    subset = saved.filter(dc.C("episode_index") == 1)
+    [source] = subset.to_values("source")
+    assert source.total_episodes is None
+    for selection in (saved, subset):
+        caplog.clear()
+        assert selection.to_pytorch_lerobot().meta.stats == {}
+        assert (
+            "compute_stats=True" in caplog.text and "image/video pixels" in caplog.text
+        )
+    stats = subset.to_pytorch_lerobot(compute_stats=True).meta.stats["action"]
+    for key, expected in {
+        "mean": [2, 3],
+        "std": [1, 1],
+        "min": [1, 2],
+        "max": [3, 4],
+        "count": [2],
+    }.items():
+        np.testing.assert_array_equal(stats[key], expected)
+
+
+@pytest.mark.parametrize("field", ["mean", "std", "min", "max"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_merge_stats_rejects_nonfinite(field, bad):
+    from datachain.lib.lerobot_dataset import _merge_stats
+
+    entry = {key: [1] for key in ("mean", "std", "min", "max", "count")}
+    entry[field] = [bad]
+    with pytest.raises(ValueError, match="Non-finite"):
+        _merge_stats({}, {"action": entry})
+
+
+@pytest.mark.parametrize(
+    ("chunks_size", "declared", "expected"),
+    [(None, None, 2), (1000.0, 1, None), (None, 3, None), (1000.0, 2.0, None)],
+)
+def test_v3_optional_info(tmp_dir, test_session, chunks_size, declared, expected):
+    root = _make_campaign(tmp_dir / "v3")
+    _patch_json(
+        root / "meta/info.json",
+        lambda info: info.update(
+            chunks_size=chunks_size,
+            data_path="data/file-{file_index:03d}.parquet",
+            total_episodes=declared,
+        ),
+    )
+    for file in (root / "data/chunk-000").iterdir():
+        file.rename(root / "data" / file.name)
+    chain = dc.read_lerobot(root, session=test_session)
+    assert [s.total_episodes for s in chain.to_values("source")] == [expected, expected]
+    ds = chain.to_pytorch_lerobot()
+    assert len(ds) == 4
+    assert bool(ds.meta.stats) == (expected is not None)
+
+
+def test_conflicting_total_episodes(tmp_dir, test_session):
+    root = _make_campaign(tmp_dir / "v3")
+    first = dc.read_lerobot(root, session=test_session).save("two_episodes")
+    shard = root / "meta/episodes/chunk-000/file-000.parquet"
+    pq.write_table(pq.read_table(shard).slice(0, 1), shard)
+    second = dc.read_lerobot(root, session=test_session, update=True)
+    with pytest.raises(ValueError, match="different total_episodes"):
+        first.union(second).to_pytorch_lerobot()
+
+
+def test_matching_snapshots_with_unknown_total(tmp_dir, test_session):
+    root = _make_campaign(tmp_dir / "v3")
+    first = dc.read_lerobot(root, session=test_session)
+    _patch_json(root / "meta/info.json", lambda info: info.update(total_episodes=1))
+    second = dc.read_lerobot(root, session=test_session, update=True)
+    for left, right in ((first, second), (second, first)):
+        chain = left.filter(dc.C("episode_index") == 0).union(
+            right.filter(dc.C("episode_index") == 1)
+        )
+        stats = chain.to_pytorch_lerobot().meta.stats
+        np.testing.assert_array_equal(stats["action"]["mean"], [1.5, 2.5])

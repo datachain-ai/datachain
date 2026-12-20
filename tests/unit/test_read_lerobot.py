@@ -84,3 +84,96 @@ def test_read_lerobot_defaults_to_missing_raise(tmp_dir, test_session):
     kept = dc.read_lerobot(camp, session=test_session, missing="keep")
     assert kept.count() == 1
     assert dc.read_lerobot(camp, session=test_session, missing="skip").count() == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("chunks_size", False),
+        ("chunks_size", 0),
+        ("chunks_size", -1),
+        ("chunks_size", 1.5),
+        ("data_path", "{chunk_index}/{file_index}"),
+        ("data_path", "{episode_chunk}/{episode_index:0100d}"),
+        ("video_path", "{episode_chunk}/{episode_index}/{video_key.attr}"),
+        ("video_path", "{episode_chunk}/{episode_index}/{video_key:03d}"),
+        ("codebase_version", "v2.2"),
+    ],
+)
+def test_v2_rejects_invalid_info(field, value):
+    from datachain.lib.dc.lerobot import _validate_info
+
+    with pytest.raises(ValueError):
+        _validate_info(
+            "campaign", {"fps": 10, "codebase_version": "v2.1.3", field: value}
+        )
+
+
+def test_v21_cameraless_empty_video_path():
+    from datachain.lib.dc.lerobot import _validate_info
+
+    info = {
+        "fps": 10,
+        "codebase_version": "v2.1",
+        "features": {"action": {"dtype": "float32", "shape": [2]}},
+        "data_path": "data/{episode_chunk}/{episode_index}.parquet",
+        "video_path": "",
+    }
+    assert _validate_info("campaign", info) == "v2.1"
+
+
+def test_v2_deleted_episode_metadata():
+    from datachain.lib.file import File, FileError
+    from datachain.lib.lerobot import read_episode_jsonl
+
+    file = File(path="meta/episodes.jsonl", is_deleted=True)
+    with pytest.raises(FileError, match="object was deleted"):
+        read_episode_jsonl(file)
+
+
+def _legacy_source_model():
+    from pydantic import create_model
+
+    from datachain.lib.data_model import DataModel
+    from datachain.lib.lerobot import _LeRobotSourceV1
+
+    return create_model(
+        "LeRobotSource",
+        __base__=DataModel,
+        __module__="datachain.lib.lerobot",
+        **{k: (f.annotation, f) for k, f in _LeRobotSourceV1.model_fields.items()},
+    )
+
+
+def test_saved_v1_source_loads_with_optional_metadata(tmp_dir, test_session):
+    from datachain.lib.model_store import ModelStore
+
+    legacy = _legacy_source_model()
+    root = _make_minimal_lerobot_campaign(tmp_dir / "campaign")
+    [source] = dc.read_lerobot(root, session=test_session).to_values("source")
+    dc.read_values(
+        source=[legacy.model_validate(source, from_attributes=True)],
+        output={"source": legacy},
+        session=test_session,
+    ).save("legacy_source")
+    ModelStore.store.clear()
+    [source] = dc.read_dataset("legacy_source", session=test_session).to_values(
+        "source"
+    )
+    assert type(source) is dc.LeRobotSource
+    assert (
+        source.modality_file
+        is source.episodes_stats_file
+        is source.total_episodes
+        is None
+    )
+    assert json.loads(source.stats_file.read()) == {"action": {"mean": [0]}}
+
+
+def test_tasks_jsonl_line_numbers():
+    from datachain.lib.lerobot import _load_tasks
+
+    raw = b'\n{"task_index": 3, "task": "fold"}\n  \n'
+    assert _load_tasks(raw, "meta/tasks.jsonl") == {3: "fold"}
+    with pytest.raises(ValueError, match=r"meta/tasks\.jsonl at line 4"):
+        _load_tasks(raw + b"bad", "meta/tasks.jsonl")
