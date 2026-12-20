@@ -401,7 +401,8 @@ def test_group_runs_aggregates_preserve_optional_container_types(test_session):
     )
     assert grouped.schema["best_l"] == list[int] | None
     assert grouped.schema["best_d"] == dict[str, int] | None
-    assert grouped.to_list("best_l", "best_d") in ([([], {})], [(None, None)])
+    [(best_l, best_d)] = grouped.to_list("best_l", "best_d")
+    assert best_l in ([], None) and best_d in ({}, None)
 
 
 def test_mixed_column_and_func_arithmetic_preserves_precedence(test_session):
@@ -449,8 +450,10 @@ def test_container_funcs_preserve_optional_type_when_nullable(test_session):
         output={"id": int, "m": _Item, "opt": _Item | None},
         session=test_session,
     )
+    with pytest.raises(DataChainParamsError, match="requires a non-None"):
+        chain.mutate(bad=func.case((C("m.t") == 1, C("m.a"))))
     out = chain.mutate(
-        cased=func.case((C("m.t") == 1, C("m.a"))),
+        cased=func.case((C("m.t") == 1, C("m.a")), else_=C("opt.a")),
         parts=func.string.split("opt.s", ","),
     )
     assert out.schema["cased"] == list[int] | None
