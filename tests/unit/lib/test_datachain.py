@@ -2923,11 +2923,14 @@ def test_read_parquet_deferred_schema_conflict(tmp_dir, test_session):
     # Failed executions must not corrupt the original chain.
     assert sorted(chain.to_values("id")) == [1, 2]
 
-    # Non-projectable list output= and column= raise on execution.
-    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+    # Non-projectable list output= and column= raise on execution; list output=
+    # must not recommend select()/select_except().
+    with pytest.raises(DatasetPrepareError, match="Unable to merge") as exc_info:
         dc.read_parquet(
             tmp_dir.as_uri(), output=["a", "b", "c"], session=test_session
         ).select("a").to_list()
+    assert "select()" not in str(exc_info.value)
+    assert "Normalize the input files" in str(exc_info.value)
     with pytest.raises(DatasetPrepareError, match="Unable to merge"):
         dc.read_parquet(tmp_dir.as_uri(), column="rec", session=test_session).to_list()
 
@@ -9090,30 +9093,34 @@ def test_read_parquet_decimal_overflow_and_homogeneous_decimal_deferred(
 def test_read_parquet_mutate_overwrite_merge_and_union_eliminate_conflicts(
     tmp_dir, test_session
 ):
-    pq.write_table(pa.table({"id": [1], "bad": [10]}), tmp_dir / "1.parquet")
-    pq.write_table(pa.table({"id": [2], "bad": ["oops"]}), tmp_dir / "2.parquet")
+    pq.write_table(
+        pa.table({"id": [1], "other": [100], "bad": [10]}), tmp_dir / "1.parquet"
+    )
+    pq.write_table(
+        pa.table({"id": [2], "other": [200], "bad": ["oops"]}), tmp_dir / "2.parquet"
+    )
 
     chain = dc.read_parquet(tmp_dir.as_uri(), source=False, session=test_session)
 
     # Overwriting a conflicting column with a constant or another column succeeds.
     assert chain.mutate(bad=0).to_values("bad") == [0, 0]
     assert sorted(chain.mutate(bad=C("id") + 1).to_values("bad")) == [2, 3]
+    # Unused mutation expressions still retain their input dependencies in SQL.
+    assert sorted(chain.mutate(d=C("other") + 1).select("id").to_values("id")) == [
+        1,
+        2,
+    ]
     # Referencing the original conflicting column still raises.
     with pytest.raises(DatasetPrepareError, match="Unable to merge"):
         chain.mutate(bad=C("bad") + 1).to_values("bad")
 
-    # Projection after merge or union eliminates the unused conflict.
+    # Projection after merge or union eliminates the unused conflict, including
+    # mixed file-backed + database-backed unions.
     right = dc.read_values(id=[1, 2], tag=["a", "b"], session=test_session)
     assert sorted(chain.merge(right, on="id").to_list("id", "tag")) == [
         (1, "a"),
         (2, "b"),
     ]
     assert sorted(chain.union(chain).to_values("id")) == [1, 1, 2, 2]
-
-    # Non-projectable list output= must not recommend select()/select_except().
-    with pytest.raises(DatasetPrepareError) as exc_info:
-        dc.read_parquet(
-            tmp_dir.as_uri(), output=["id", "bad"], session=test_session
-        ).select("id").to_list()
-    assert "select()" not in str(exc_info.value)
-    assert "Normalize the input files" in str(exc_info.value)
+    db_side = dc.read_values(id=[3], other=[300], bad=[30], session=test_session)
+    assert sorted(chain.union(db_side).to_values("id")) == [1, 2, 3]

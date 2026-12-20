@@ -1525,21 +1525,18 @@ def test_reconcile_schemas_lossless_widening_and_order_independence():
             [pa.field("v", t2, metadata={"k": "2"})],
             metadata={"m2": "2", "shared": "b"},
         )
-        fwd, conflicts_fwd = _reconcile_schemas([s1, s2])
-        rev, conflicts_rev = _reconcile_schemas([s2, s1])
-        assert conflicts_fwd == ()
-        assert conflicts_rev == ()
         # Follow Arrow's first-schema and first-field metadata semantics.
-        expected_fwd = pa.schema(
-            [pa.field("v", expected, metadata={"k": "1"})],
-            metadata={"m": "1", "shared": "a"},
-        )
-        expected_rev = pa.schema(
-            [pa.field("v", expected, metadata={"k": "2"})],
-            metadata={"m2": "2", "shared": "b"},
-        )
-        assert fwd.equals(expected_fwd, check_metadata=True)
-        assert rev.equals(expected_rev, check_metadata=True)
+        for pair, field_meta, schema_meta in (
+            ([s1, s2], {"k": "1"}, {"m": "1", "shared": "a"}),
+            ([s2, s1], {"k": "2"}, {"m2": "2", "shared": "b"}),
+        ):
+            reconciled_pair, pair_conflicts = _reconcile_schemas(pair)
+            assert pair_conflicts == ()
+            expected_schema = pa.schema(
+                [pa.field("v", expected, metadata=field_meta)],
+                metadata=schema_meta,
+            )
+            assert reconciled_pair.equals(expected_schema, check_metadata=True)
 
     # Later DataChain or Hugging Face schema metadata must never leak into an
     # ordinary first schema.

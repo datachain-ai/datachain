@@ -12,7 +12,13 @@ from datachain.hash_utils import hash_column_elements
 from datachain.query import sql_filter as sf
 
 if TYPE_CHECKING:
-    from datachain.query.dataset import Step
+    from datachain.query.dataset import (
+        DatasetQuery,
+        SQLJoin,
+        SQLMutate,
+        SQLUnion,
+        Step,
+    )
 
 T = TypeVar("T")
 _SYS = frozenset({"sys__id", "sys__rand"})
@@ -101,6 +107,25 @@ def validate_terms(
     )
 
 
+def _apply_mutate_needed(
+    step: "SQLMutate",
+    needed: set[str],
+    *,
+    stable_row_ids: bool,
+) -> set[str] | None:
+    import datachain.query.dataset as ds
+
+    # SQLMutate drops overwritten base columns and emits every expression in step.args,
+    # so retain dependencies for all emitted expressions while dropping pure overwrites.
+    overwritten_lower = {lbl.name.lower() for lbl in step.args}
+    expr_cols = ds._expr_columns(tuple(lbl.element for lbl in step.args))
+    if expr_cols is None or (
+        not stable_row_ids and any(c.lower() == "sys__rand" for c in expr_cols)
+    ):
+        return None
+    return {c for c in needed if c.lower() not in overwritten_lower} | expr_cols
+
+
 def _used_columns(
     steps: Sequence["Step"],
     step_cols: Sequence[set[str] | None],
@@ -133,18 +158,10 @@ def _used_columns(
     needed: set[str] = set()
     for step, cols in reversed(prefix):
         if isinstance(step, ds.SQLMutate):
-            needed_lower = {c.lower() for c in needed}
-            overwritten = [lbl for lbl in step.args if lbl.name.lower() in needed_lower]
-            if overwritten:
-                overwritten_lower = {lbl.name.lower() for lbl in overwritten}
-                needed = {c for c in needed if c.lower() not in overwritten_lower}
-                expr_cols = ds._expr_columns(tuple(lbl.element for lbl in overwritten))
-                if expr_cols is None or (
-                    not stable_row_ids
-                    and any(c.lower() == "sys__rand" for c in expr_cols)
-                ):
-                    return None
-                needed |= expr_cols
+            updated = _apply_mutate_needed(step, needed, stable_row_ids=stable_row_ids)
+            if updated is None:
+                return None
+            needed = updated
         else:
             assert cols is not None
             needed |= cols
@@ -238,12 +255,25 @@ def build_request(
     return ReadRequest(columns, terms, limit, table)
 
 
-def _narrow_child_query(dq: Any, needed: Collection[str]) -> Any:
+def _downstream_used_columns(later_steps: Sequence["Step"]) -> set[str] | None:
+    step_cols = [s.used_columns() for s in later_steps]
+    return _used_columns(later_steps, step_cols, stable_row_ids=True)
+
+
+def _has_narrowable_source(dq: "DatasetQuery") -> bool:
     import datachain.query.dataset as ds
 
-    if not needed or not any(
+    return any(
         isinstance(s, (ds.RowGenerator, ds.SQLUnion, ds.SQLJoin)) for s in dq.steps
-    ):
+    )
+
+
+def _project_child_query(
+    dq: "DatasetQuery", needed: Collection[str], *, require_source: bool = True
+) -> "DatasetQuery":
+    import datachain.query.dataset as ds
+
+    if not needed or (require_source and not _has_narrowable_source(dq)):
         return dq
     child = dq.clone(new_table=False)
     child.steps.append(
@@ -252,39 +282,33 @@ def _narrow_child_query(dq: Any, needed: Collection[str]) -> Any:
     return child
 
 
-def _narrow_union(step: Any, later_steps: Sequence["Step"]) -> Any:
-    step_cols = [s.used_columns() for s in later_steps]
-    used = _used_columns(later_steps, step_cols, stable_row_ids=True)
+def _narrow_union(step: "SQLUnion", later_steps: Sequence["Step"]) -> "SQLUnion":
+    if not (_has_narrowable_source(step.query1) or _has_narrowable_source(step.query2)):
+        return step
+    used = _downstream_used_columns(later_steps)
     if used is None:
         return step
     needed = {c for c in used if not c.lower().startswith("sys__")}
     if not needed:
         return step
-    q1 = _narrow_child_query(step.query1, needed)
-    q2 = _narrow_child_query(step.query2, needed)
-    if q1 is step.query1 and q2 is step.query2:
-        return step
+    # Project both arms identically so mixed-source unions keep matching schemas.
+    q1 = _project_child_query(step.query1, needed, require_source=False)
+    q2 = _project_child_query(step.query2, needed, require_source=False)
     return attrs.evolve(step, query1=q1, query2=q2)
 
 
 def _join_predicate_columns(
     predicates: Sequence[Any], left_table: str, right_table: str
 ) -> tuple[set[str], set[str]] | None:
-    import datachain.query.dataset as ds
-
     left_cols: set[str] = set()
     right_cols: set[str] = set()
     for pred in predicates:
         if isinstance(pred, str):
             left_cols.add(pred)
             right_cols.add(pred)
-        elif isinstance(pred, tuple) and len(pred) == 2:
-            lcols = ds._expr_columns((pred[0],))
-            rcols = ds._expr_columns((pred[1],))
-            if lcols is None or rcols is None:
-                return None
-            left_cols |= lcols
-            right_cols |= rcols
+        elif isinstance(pred, sa_el.ColumnClause):
+            left_cols.add(pred.name)
+            right_cols.add(pred.name)
         elif isinstance(pred, sa_el.ColumnElement):
             for node in iterate(pred):
                 if not isinstance(node, sa_el.ColumnClause):
@@ -304,13 +328,12 @@ def _join_predicate_columns(
     return left_cols, right_cols
 
 
-def _narrow_join(step: Any, later_steps: Sequence["Step"]) -> Any:
+def _narrow_join(step: "SQLJoin", later_steps: Sequence["Step"]) -> "SQLJoin":
     import datachain.query.dataset as ds
 
     if step.right_renames is None or step.reads_sub_query_sys:
         return step
-    step_cols = [s.used_columns() for s in later_steps]
-    used = _used_columns(later_steps, step_cols, stable_row_ids=True)
+    used = _downstream_used_columns(later_steps)
     if used is None:
         return step
     predicates = (
@@ -335,8 +358,8 @@ def _narrow_join(step: Any, later_steps: Sequence["Step"]) -> Any:
 
     left_needed = {c for c in left_needed if not c.lower().startswith("sys__")}
     right_needed = {c for c in right_needed if not c.lower().startswith("sys__")}
-    q1 = _narrow_child_query(step.query1, left_needed)
-    q2 = _narrow_child_query(step.query2, right_needed)
+    q1 = _project_child_query(step.query1, left_needed)
+    q2 = _project_child_query(step.query2, right_needed)
     if q1 is step.query1 and q2 is step.query2:
         return step
     return attrs.evolve(step, query1=q1, query2=q2)

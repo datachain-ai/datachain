@@ -493,7 +493,7 @@ def test_read_parquet_projects_columns_across_steps(
         ),
     ],
 )
-def test_read_parquet_fallback_reads_all_columns(
+def test_read_parquet_projection_across_operations(
     rows_parquet, test_session, arrow_reads, run, expected, columns
 ):
     chain = dc.read_parquet(rows_parquet, session=test_session)

@@ -985,6 +985,17 @@ class SQLiteWarehouse(AbstractWarehouse):
         query = dr.select(dr.c("source", column="file")).distinct()
         return [StorageURI(row[0]) for row in self.db.execute(query)]
 
+    @staticmethod
+    def _find_int64_overflow(
+        columns: Sequence[str], rows: Sequence[tuple]
+    ) -> tuple[str, int] | None:
+        min_i64, max_i64 = -(1 << 63), (1 << 63) - 1
+        for row in rows:
+            for col, val in zip(columns, row, strict=False):
+                if isinstance(val, int) and (val < min_i64 or val > max_i64):
+                    return col, val
+        return None
+
     def insert_block(
         self,
         table: Table,
@@ -999,18 +1010,14 @@ class SQLiteWarehouse(AbstractWarehouse):
                 try:
                     self.db.executemany(_insert_sql(quote, table.name, columns), rows)
                 except OverflowError as err:
-                    min_i64, max_i64 = -(1 << 63), (1 << 63) - 1
-                    for row in rows:
-                        for col, val in zip(columns, row, strict=False):
-                            if (
-                                isinstance(val, int)
-                                and not isinstance(val, bool)
-                                and (val < min_i64 or val > max_i64)
-                            ):
-                                raise OverflowError(
-                                    f"Column {col!r} value {val} exceeds SQLite "
-                                    "signed 64-bit integer range [-2^63, 2^63 - 1]"
-                                ) from err
+                    if (offender := self._find_int64_overflow(columns, rows)) is not (
+                        None
+                    ):
+                        col, val = offender
+                        raise OverflowError(
+                            f"Column {col!r} value {val} exceeds SQLite "
+                            "signed 64-bit integer range [-2^63, 2^63 - 1]"
+                        ) from err
                     raise
             if ledger:
                 assert parts is not None

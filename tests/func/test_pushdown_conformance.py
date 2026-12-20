@@ -885,10 +885,7 @@ def test_database_between_in_pushes_range(tmp_dir, test_session):
     )
 
 
-def test_parquet_deferred_schema_conflict_pushdown(tmp_dir, catalog, monkeypatch):
-    from datachain.lib import arrow as arrow_mod
-    from datachain.lib.dc.utils import DatasetPrepareError
-
+def _write_deferred_conflict_shards(tmp_dir):
     pq.write_table(
         pa.table(
             {
@@ -910,41 +907,46 @@ def test_parquet_deferred_schema_conflict_pushdown(tmp_dir, catalog, monkeypatch
         tmp_dir / "2.parquet",
     )
 
-    scans: list[dict] = []
-    orig_read = arrow_mod.read_batches
-    orig_filter = arrow_mod.filter_batches
-
-    def _spy_read(ds, nrows=None, **kw):
-        scans.append(
-            {
-                "method": "read_batches",
-                "columns": list(kw.get("columns", ds.schema.names)),
-                "filter": None,
-                "schema": ds.schema,
-            }
-        )
-        return orig_read(ds, nrows, **kw)
-
-    def _spy_filter(ds, expr, keys, nested=None, **kw):
-        scans.append(
-            {
-                "method": "filter_batches",
-                "columns": list(kw.get("columns", ds.schema.names)),
-                "filter": expr,
-                "schema": ds.schema,
-            }
-        )
-        return orig_filter(ds, expr, keys, nested, **kw)
-
-    monkeypatch.setattr(arrow_mod, "read_batches", _spy_read)
-    monkeypatch.setattr(arrow_mod, "filter_batches", _spy_filter)
-
     def _read(session, **kwargs):
         return dc.read_parquet(
             tmp_dir.as_uri(),
             session=session,
             settings={"ephemeral": True, **kwargs},
         )
+
+    return _read
+
+
+def test_parquet_deferred_schema_conflict_pushdown(tmp_dir, catalog, monkeypatch):
+    from datachain.lib import arrow as arrow_mod
+    from datachain.lib.dc.utils import DatasetPrepareError
+
+    _read = _write_deferred_conflict_shards(tmp_dir)
+
+    scans: list[dict] = []
+    orig_read = arrow_mod.read_batches
+    orig_filter = arrow_mod.filter_batches
+
+    def _record(method, ds, expr, kw):
+        scans.append(
+            {
+                "method": method,
+                "columns": list(kw.get("columns", ds.schema.names)),
+                "filter": expr,
+                "schema": ds.schema,
+            }
+        )
+
+    def _spy_read(ds, nrows=None, **kw):
+        _record("read_batches", ds, None, kw)
+        return orig_read(ds, nrows, **kw)
+
+    def _spy_filter(ds, expr, keys, nested=None, **kw):
+        _record("filter_batches", ds, expr, kw)
+        return orig_filter(ds, expr, keys, nested, **kw)
+
+    monkeypatch.setattr(arrow_mod, "read_batches", _spy_read)
+    monkeypatch.setattr(arrow_mod, "filter_batches", _spy_filter)
 
     # Projected read omits "bad" from the physical Arrow scan.
     scans.clear()
@@ -1016,31 +1018,7 @@ def test_parquet_deferred_schema_conflict_parallel_and_serialization(
     from datachain.query.pushdown import ReadRequest
     from datachain.utils import filtered_cloudpickle_dumps
 
-    pq.write_table(
-        pa.table(
-            {
-                "id": pa.array([1, 2], type=pa.int32()),
-                "bad": pa.array([10, 20], type=pa.int64()),
-            }
-        ),
-        tmp_dir / "1.parquet",
-    )
-    pq.write_table(
-        pa.table(
-            {
-                "id": pa.array([2**40, 2**40 + 1], type=pa.int64()),
-                "bad": pa.array(["x", "y"], type=pa.string()),
-            }
-        ),
-        tmp_dir / "2.parquet",
-    )
-
-    def _read(session, **kwargs):
-        return dc.read_parquet(
-            tmp_dir.as_uri(),
-            session=session,
-            settings={"ephemeral": True, **kwargs},
-        )
+    _read = _write_deferred_conflict_shards(tmp_dir)
 
     # Worker serialization preserves schema_conflicts, _row_count_only, and hash().
     with Session("sc6", catalog=catalog) as s:
@@ -1112,3 +1090,38 @@ def test_csv_narrowed_checkpoints_respect_parse_options(tmp_dir, catalog):
             assert generators[0].hash(include_body=False) != generators[1].hash(
                 include_body=False
             )
+
+    # Same original and effective schemas with different parse options must
+    # still produce distinct checkpoint hashes and distinct parsed values.
+    same_schema_csv = tmp_dir / "quoted.csv"
+    same_schema_csv.write_text('id,name\n1,"alice"\n')
+    with Session("csvcpSameSchema", catalog=catalog) as s:
+        files = dc.read_storage(same_schema_csv.as_uri(), session=s)
+        fmt_quoted = pa_ds.CsvFileFormat(
+            parse_options=pa_csv.ParseOptions(quote_char='"')
+        )
+        fmt_unquoted = pa_ds.CsvFileFormat(
+            parse_options=pa_csv.ParseOptions(quote_char=False)
+        )
+        c_quoted = files.parse_tabular(format=fmt_quoted)
+        c_unquoted = files.parse_tabular(format=fmt_unquoted)
+        g_quoted = c_quoted._query.steps[-1].udf.inner.narrow(
+            ReadRequest(columns=frozenset({"name"}))
+        )
+        g_unquoted = c_unquoted._query.steps[-1].udf.inner.narrow(
+            ReadRequest(columns=frozenset({"name"}))
+        )
+        assert g_quoted is not None and g_unquoted is not None
+        assert (
+            g_quoted.source._orig_schema_fingerprint
+            == g_unquoted.source._orig_schema_fingerprint
+        )
+        assert g_quoted.source.input_schema == g_unquoted.source.input_schema
+        assert g_quoted.source.hash(include_body=True) != g_unquoted.source.hash(
+            include_body=True
+        )
+        assert g_quoted.source.hash(include_body=False) != g_unquoted.source.hash(
+            include_body=False
+        )
+        assert c_quoted.to_values("name") == ["alice"]
+        assert c_unquoted.to_values("name") == ['"alice"']

@@ -600,52 +600,42 @@ def test_read_datachain_parquet_select_compatible_nested_sibling(
         chain.to_values("p")
 
 
-def test_read_datachain_parquet_json_logical_type_conflicts(tmp_path, test_session):
-    # dict vs int must be recorded as a deferred conflict, not silently
+@pytest.mark.parametrize("other_val", [3, "hello"], ids=["int", "str"])
+def test_read_datachain_parquet_json_logical_type_conflicts(
+    tmp_path, test_session, other_val
+):
+    # dict vs int/str must be recorded as a deferred conflict, not silently
     # normalized to JSON.
-    d1 = tmp_path / "dict_vs_int"
-    d1.mkdir()
     dc.read_values(id=[1], v=[{"a": 3}], session=test_session).to_parquet(
-        d1 / "1.parquet"
+        tmp_path / "1.parquet"
     )
-    dc.read_values(id=[2], v=[3], session=test_session).to_parquet(d1 / "2.parquet")
+    dc.read_values(id=[2], v=[other_val], session=test_session).to_parquet(
+        tmp_path / "2.parquet"
+    )
 
-    chain = dc.read_parquet(d1.as_uri(), source=False, session=test_session)
+    chain = dc.read_parquet(tmp_path.as_uri(), source=False, session=test_session)
     assert sorted(chain.select("id").to_values("id")) == [1, 2]
     assert chain.count() == 2
     with pytest.raises(DatasetPrepareError, match="Unable to merge"):
         chain.to_values("v")
 
-    # dict vs str must also be recorded as a deferred conflict.
-    d2 = tmp_path / "dict_vs_str"
-    d2.mkdir()
-    dc.read_values(id=[1], v=[{"a": 3}], session=test_session).to_parquet(
-        d2 / "1.parquet"
-    )
-    dc.read_values(id=[2], v=["hello"], session=test_session).to_parquet(
-        d2 / "2.parquet"
-    )
 
-    chain2 = dc.read_parquet(d2.as_uri(), source=False, session=test_session)
-    assert sorted(chain2.select("id").to_values("id")) == [1, 2]
-    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
-        chain2.to_values("v")
-
+def test_read_datachain_parquet_json_and_list_alternate_encoding(
+    tmp_path, test_session
+):
     # Legitimate alternate JSON vs Arrow list encoding of the same list
     # annotation still unifies cleanly.
-    d3 = tmp_path / "list_alt"
-    d3.mkdir()
     dc.read_values(id=[1], v=[[1, 2]], session=test_session).to_parquet(
-        d3 / "1.parquet"
+        tmp_path / "1.parquet"
     )
     dc.read_values(id=[2], v=[[3, 4]], session=test_session).to_parquet(
-        d3 / "2.parquet"
+        tmp_path / "2.parquet"
     )
-    t1 = pq.read_table(d3 / "1.parquet")
+    t1 = pq.read_table(tmp_path / "1.parquet")
     idx = t1.schema.get_field_index("v")
     json_col = pa.array(["[1, 2]"], type=pa.json_())
     t1_json = t1.set_column(idx, pa.field("v", pa.json_()), json_col)
-    pq.write_table(t1_json, d3 / "1.parquet")
+    pq.write_table(t1_json, tmp_path / "1.parquet")
 
-    chain3 = dc.read_parquet(d3.as_uri(), source=False, session=test_session)
-    assert sorted(chain3.to_list("id", "v")) == [(1, [1, 2]), (2, [3, 4])]
+    chain = dc.read_parquet(tmp_path.as_uri(), source=False, session=test_session)
+    assert sorted(chain.to_list("id", "v")) == [(1, [1, 2]), (2, [3, 4])]
