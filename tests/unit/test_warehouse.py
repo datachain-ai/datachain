@@ -643,4 +643,190 @@ def test_append_arrow_raises_when_writer_runs_out_of_ids(warehouse_tmpfile):
             with pytest.raises(RuntimeError, match="ran out of ids"):
                 writer.append_arrow(pa.record_batch([[1]], names=["x"]))
     finally:
-        warehouse.db.drop_table(table)
+        warehouse.drop_table(table)
+
+
+def test_no_direct_warehouse_db_access_outside_data_storage():
+    import ast
+    from pathlib import Path
+
+    pkg_root = Path(__file__).resolve().parents[2] / "src" / "datachain"
+    checked_dirs = ("query", "catalog", "lib", "evals", "func")
+    violations: list[str] = []
+
+    for subdir in checked_dirs:
+        for path in sorted((pkg_root / subdir).rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr == "db"
+                    and (
+                        (
+                            isinstance(node.value, ast.Attribute)
+                            and node.value.attr == "warehouse"
+                        )
+                        or (
+                            isinstance(node.value, ast.Name)
+                            and node.value.id == "warehouse"
+                        )
+                    )
+                ):
+                    rel = path.relative_to(pkg_root)
+                    violations.append(f"{rel}:{node.lineno}")
+
+    assert violations == [], f"Direct warehouse.db access found: {violations}"
+
+
+def test_warehouse_delegation_methods(warehouse):
+    assert warehouse.dialect is warehouse.db.dialect
+
+    name = warehouse.temp_table_name()
+    table = warehouse.create_dataset_rows_table(name, [sa.Column("x", Int)])
+    assert warehouse.has_table(name)
+    assert name in warehouse.list_tables(pattern=f"{warehouse.TMP_TABLE_NAME_PREFIX}%")
+    assert name in warehouse.get_temp_table_names()
+
+    warehouse.insert_stored_rows(table, ["x"], [(10,), (20,)])
+    rows = list(warehouse.execute(sa.select(table.c.x).order_by(table.c.x)))
+    assert rows == [(10,), (20,)]
+
+    warehouse.drop_table(name, if_exists=True)
+    assert not warehouse.has_table(name)
+    assert name not in warehouse.get_temp_table_names()
+
+    # Dropping a non-existent table with if_exists=True is a no-op.
+    warehouse.drop_table(name, if_exists=True)
+
+
+def test_dialect_dispatch_is_explicit():
+    import warnings
+
+    from sqlalchemy.dialects import postgresql, sqlite
+    from sqlalchemy.engine.default import DefaultDialect
+
+    from datachain.func.conditional import _NanToNull
+    from datachain.lib.dc.schema_widening import _UnionSchemaWidener
+    from datachain.lib.listing import _PatternMatch
+    from datachain.query.dataset import SQLDistinct
+    from datachain.query.pair_by import _PairPick
+    from tests.utils import clickhouse_dialect
+
+    unknown_dialect = type("_UnknownDialect", (DefaultDialect,), {"name": "unknown"})()
+    duckdb_dialect = type("_DuckDBDialect", (DefaultDialect,), {"name": "duckdb"})()
+    ch_dialect = clickhouse_dialect()
+    sq_dialect = sqlite.dialect()
+    pg_dialect = postgresql.dialect()
+
+    # SQLDistinct
+    base_q = sa.select(sa.column("a"), sa.column("b")).select_from(sa.table("t"))
+    assert "GROUP BY" in str(
+        SQLDistinct((sa.column("a"),), dialect="sqlite")
+        .apply_sql_clause(base_q)
+        .compile(dialect=sq_dialect)
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sa.exc.SADeprecationWarning)
+        assert "DISTINCT ON" in str(
+            SQLDistinct((sa.column("a"),), dialect="postgresql")
+            .apply_sql_clause(base_q)
+            .compile(dialect=pg_dialect)
+        )
+        assert "DISTINCT" in str(
+            SQLDistinct((sa.column("a"),), dialect="clickhouse")
+            .apply_sql_clause(base_q)
+            .compile(dialect=ch_dialect)
+        )
+    with pytest.raises(NotImplementedError):
+        SQLDistinct((sa.column("a"),), dialect="unknown").apply_sql_clause(base_q)
+
+    # _NanToNull
+    nan_expr = _NanToNull(sa.column("v"))
+    assert str(nan_expr.compile(dialect=sq_dialect)) == "v"
+    assert "v != v" in str(nan_expr.compile(dialect=ch_dialect))
+    assert "v != v" in str(nan_expr.compile(dialect=pg_dialect))
+    with pytest.raises(NotImplementedError):
+        nan_expr.compile(dialect=unknown_dialect)
+
+    # _PatternMatch
+    pm_expr = _PatternMatch(sa.column("p"), "^a.*$", "^a.*\\Z")
+    assert "REGEXP" in str(pm_expr.compile(dialect=sq_dialect))
+    assert "REGEXP" in str(pm_expr.compile(dialect=ch_dialect))
+    with pytest.raises(NotImplementedError):
+        pm_expr.compile(dialect=unknown_dialect)
+
+    # _PairPick
+    pp_expr = _PairPick(sa.column("v"), sa.column("c") == 1)
+    assert str(pp_expr.compile(dialect=sq_dialect)).startswith("max(")
+    assert str(pp_expr.compile(dialect=ch_dialect)).startswith("anyIf(")
+    assert str(pp_expr.compile(dialect=duckdb_dialect)).startswith("any_value(")
+
+    # _UnionSchemaWidener._typed_null_expr: only ClickHouse uses literal default
+    non_null_col = sa.Column("x", Int())
+    assert isinstance(
+        _UnionSchemaWidener(ch_dialect)._typed_null_expr(non_null_col),
+        sa.sql.elements.BindParameter,
+    )
+    assert isinstance(
+        _UnionSchemaWidener(sq_dialect)._typed_null_expr(non_null_col),
+        sa.sql.elements.Cast,
+    )
+    assert isinstance(
+        _UnionSchemaWidener(duckdb_dialect)._typed_null_expr(non_null_col),
+        sa.sql.elements.Cast,
+    )
+
+
+def test_read_records_cleans_up_staging_table_on_error(test_session):
+    import datachain as dc
+    from datachain.lib.utils import DataChainParamsError
+
+    with pytest.raises(DataChainParamsError, match="Unexpected keys"):
+        dc.read_records(
+            [{"x": 1, "extra": 2}],
+            schema={"x": int},
+            session=test_session,
+        )
+    assert test_session.catalog.warehouse.get_temp_table_names() == []
+
+    chain = dc.read_records(
+        [{"x": 1}, {"x": 2}],
+        schema={"x": int},
+        session=test_session,
+    )
+    assert chain.order_by("x").to_list("x") == [(1,), (2,)]
+    assert test_session.catalog.warehouse.get_temp_table_names() == []
+
+
+def test_run_differential_warehouse(assert_warehouses_equal):
+    import datachain as dc
+    from datachain.data_storage.sqlite import SQLiteWarehouse
+    from tests.utils import run_differential_warehouse
+
+    def pipeline(session):
+        return (
+            dc.read_values(id=[2, 1], score=[1.5, float("nan")], session=session)
+            .order_by("id")
+            .to_list("id", "score")
+        )
+
+    results = run_differential_warehouse(
+        pipeline,
+        {
+            "a": lambda: SQLiteWarehouse(db_file=":memory:"),
+            "b": lambda: SQLiteWarehouse(db_file=":memory:"),
+        },
+    )
+    assert set(results) == {"a", "b"}
+
+    assert_warehouses_equal(pipeline)
+
+    counter = iter([1, 2])
+    with pytest.raises(AssertionError, match="Warehouse output mismatch"):
+        run_differential_warehouse(
+            lambda _session: [next(counter)],
+            {
+                "a": lambda: SQLiteWarehouse(db_file=":memory:"),
+                "b": lambda: SQLiteWarehouse(db_file=":memory:"),
+            },
+        )

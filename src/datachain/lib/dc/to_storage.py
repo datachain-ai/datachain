@@ -119,12 +119,14 @@ def _preflight_to_storage(
     check_filename_collision = effective_placement == "filename"
     check_collision = effective_placement in ("filepath", "fullpath")
     if check_filename_collision or has_inherited_deleted or check_collision:
-        db = chain._query.catalog.warehouse.db
+        warehouse = chain._query.catalog.warehouse
         subq = chain._query.apply_steps().select().subquery()
 
         if check_filename_collision:
             filename_path_col = path_col or schema.to_db_col(f"{signal}.path")
-            _check_filename_collisions(db, subq, subq.c[filename_path_col], output)
+            _check_filename_collisions(
+                warehouse, subq, subq.c[filename_path_col], output
+            )
 
         if has_inherited_deleted and deleted_col and deleted_col in subq.c:
             src_expr = (
@@ -142,7 +144,7 @@ def _preflight_to_storage(
                 .where(subq.c[deleted_col] == sqlalchemy.true())
                 .limit(1)
             )
-            with safe_closing(db.execute(stmt)) as rows:
+            with safe_closing(warehouse.execute(stmt)) as rows:
                 if (deleted_row := next(iter(rows), None)) is not None:
                     raise FileError(
                         "object was deleted",
@@ -152,7 +154,7 @@ def _preflight_to_storage(
 
         if check_collision:
             _check_to_storage_collisions(
-                db,
+                warehouse,
                 subq,
                 schema,
                 signal,
@@ -182,7 +184,7 @@ def _resolve_local_output(
 
 
 def _check_filename_collisions(
-    db: Any, subq: Any, pth: Any, output: str | os.PathLike[str]
+    warehouse: Any, subq: Any, pth: Any, output: str | os.PathLike[str]
 ) -> None:
     _, is_local, _, case_insensitive = _resolve_local_output(output)
     name_expr = pathfunc.name(pth)
@@ -195,7 +197,7 @@ def _check_filename_collisions(
         .having(sqlalchemy.func.count() > 1)
         .limit(1)
     )
-    with safe_closing(db.execute(dup_stmt)) as rows:
+    with safe_closing(warehouse.execute(dup_stmt)) as rows:
         if next(iter(rows), None) is not None:
             raise ValueError("Files with the same name found")
 
@@ -213,13 +215,13 @@ def _check_filename_collisions(
         )
         .limit(1)
     )
-    with safe_closing(db.execute(non_ascii_stmt)) as rows:
+    with safe_closing(warehouse.execute(non_ascii_stmt)) as rows:
         if next(iter(rows), None) is None:
             return
 
     names_stmt = sqlalchemy.select(name_expr).select_from(subq).where(pth.isnot(None))
     seen: set[str] = set()
-    with safe_closing(db.execute(names_stmt)) as rows:
+    with safe_closing(warehouse.execute(names_stmt)) as rows:
         for (name,) in rows:
             key = _relpath_key(str(name), case_insensitive=case_insensitive)
             if key in seen:
@@ -488,7 +490,7 @@ def _preflight_rows(
 
 
 def _check_to_storage_collisions(
-    db: Any,
+    warehouse: Any,
     subq: Any,
     schema: SignalSchema,
     signal: str,
@@ -531,7 +533,7 @@ def _check_to_storage_collisions(
             .having(diff_obj)
             .limit(1)
         )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+        if (row := next(iter(warehouse.execute(collision_stmt)), None)) is not None:
             dest = File(source=row[0] or "", path=row[1])._get_destination_suffix(
                 placement
             )
@@ -542,7 +544,7 @@ def _check_to_storage_collisions(
         collision_stmt = (
             sqlalchemy.select(pth).where(*where).group_by(pth).having(diff_obj).limit(1)
         )
-        if (row := next(iter(db.execute(collision_stmt)), None)) is not None:
+        if (row := next(iter(warehouse.execute(collision_stmt)), None)) is not None:
             dest = str(row[0]).lstrip("/")
             raise ValueError(
                 f"Multiple files map to the same destination path: '{dest}'"

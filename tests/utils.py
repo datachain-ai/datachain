@@ -152,9 +152,17 @@ def create_tar_dataset(session, uri: str, ds_name: str) -> dc.DataChain:
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 
+
+def _is_non_sqlite_env() -> bool:
+    metastore = os.environ.get("DATACHAIN_METASTORE")
+    warehouse = os.environ.get("DATACHAIN_WAREHOUSE")
+    if metastore is not None and not metastore.endswith(".SQLiteMetastore"):
+        return True
+    return warehouse is not None and not warehouse.endswith(".SQLiteWarehouse")
+
+
 skip_if_not_sqlite = pytest.mark.skipif(
-    os.environ.get("DATACHAIN_METASTORE") is not None
-    or os.environ.get("DATACHAIN_WAREHOUSE") is not None,
+    _is_non_sqlite_env(),
     reason="This test is not supported on other data storages",
 )
 
@@ -474,3 +482,61 @@ def unnarrowed():
     with pytest.MonkeyPatch.context() as m:
         m.setattr(pushdown, "build_request", lambda *_, **__: None)
         yield
+
+
+def _values_equal(a: Any, b: Any, *, float_tol: float = 1e-9) -> bool:
+    if isinstance(a, float) and isinstance(b, float):
+        if math.isnan(a) and math.isnan(b):
+            return True
+        return math.isclose(a, b, rel_tol=float_tol, abs_tol=float_tol)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(
+            _values_equal(x, y, float_tol=float_tol) for x, y in zip(a, b, strict=True)
+        )
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(
+            _values_equal(a[k], b[k], float_tol=float_tol) for k in a
+        )
+    return a == b
+
+
+def run_differential_warehouse(
+    run_fn: Callable[[Any], Any],
+    warehouse_factories: dict[str, Callable[[], Any]],
+    *,
+    ordered: bool = True,
+    float_tol: float = 1e-9,
+) -> dict[str, Any]:
+    """Run ``run_fn(session)`` on each warehouse and assert equal results."""
+    import re
+
+    from datachain.data_storage.sqlite import SQLiteMetastore
+    from datachain.query.session import Session
+
+    results: dict[str, Any] = {}
+    for name, make_warehouse in warehouse_factories.items():
+        session_name = f"diff{re.sub(r'[^0-9a-zA-Z]', '', name)}"
+        with (
+            SQLiteMetastore(db_file=":memory:") as metastore,
+            make_warehouse() as wh,
+            Catalog(metastore=metastore, warehouse=wh) as cat,
+            Session(session_name, catalog=cat) as session,
+        ):
+            results[name] = run_fn(session)
+
+    names = list(results)
+    if len(names) >= 2:
+        ref_name = names[0]
+        ref = results[ref_name]
+        for other_name in names[1:]:
+            other = results[other_name]
+            lhs = ref if ordered else sorted(ref, key=repr)
+            rhs = other if ordered else sorted(other, key=repr)
+            assert _values_equal(lhs, rhs, float_tol=float_tol), (
+                f"Warehouse output mismatch between {ref_name!r} and {other_name!r}:\n"
+                f"  {ref_name}: {lhs!r}\n"
+                f"  {other_name}: {rhs!r}"
+            )
+    return results

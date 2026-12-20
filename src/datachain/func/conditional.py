@@ -24,6 +24,7 @@ from datachain.lib.utils import DataChainColumnError, DataChainParamsError
 from datachain.query.schema import Column, ColumnExpr
 from datachain.sql.functions import conditional
 from datachain.sql.types import Binary, Float, Int64, SQLType
+from datachain.sql.utils import compiler_not_implemented
 
 from .aggregate import (
     _datetime_literal_expr,
@@ -854,8 +855,12 @@ class _NanToNull(FunctionElement):
     inherit_cache = True
 
 
-@compiles(_NanToNull)
-def _compile_nan_to_null(element, compiler, **kwargs):
+compiler_not_implemented(_NanToNull)
+
+
+@compiles(_NanToNull, "clickhouse")
+@compiles(_NanToNull, "postgresql")
+def _compile_nan_to_null_ieee(element, compiler, **kwargs):
     (col,) = element.clauses
     return compiler.process(
         sql_case((col != col, sql_null()), else_=col),  # noqa: PLR0124
