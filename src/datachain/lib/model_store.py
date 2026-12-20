@@ -32,6 +32,7 @@ BUILTIN_MODELS = {
     "OBBox": "datachain.model.bbox",
     "Pose": "datachain.model.pose",
     "Pose3D": "datachain.model.pose",
+    "RoboticsCheck": "datachain.checks.robotics_checks",
     "Score": "datachain.evals.types",
     "Segment": "datachain.model.segment",
     "Sys": "datachain.lib.dc.utils",
