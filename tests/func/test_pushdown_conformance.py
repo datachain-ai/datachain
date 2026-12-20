@@ -883,3 +883,92 @@ def test_database_between_in_pushes_range(tmp_dir, test_session):
         k in where
         for k in ("id BETWEEN", "NOT BETWEEN", "NOT IN", "id IN (", "IS NOT NULL")
     )
+
+
+def test_parquet_deferred_schema_conflict_pushdown(
+    tmp_dir, catalog, test_session_tmpfile, arrow_reads
+):
+    from datachain.lib.dc.utils import DatasetPrepareError
+
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2], type=pa.int32()),
+                "score": pa.array([0.25, 0.75], type=pa.float32()),
+                "bad": pa.array([10, 20], type=pa.int64()),
+            }
+        ),
+        tmp_dir / "1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([2**40, 2**40 + 1], type=pa.int64()),
+                "score": pa.array([1.1250000001, 2.5], type=pa.float64()),
+                "bad": pa.array(["x", "y"], type=pa.string()),
+            }
+        ),
+        tmp_dir / "2.parquet",
+    )
+
+    def _read(session, **kwargs):
+        return dc.read_parquet(
+            tmp_dir.as_uri(),
+            session=session,
+            settings={"ephemeral": True, **kwargs},
+        )
+
+    # Projected read omits "bad" from the physical Arrow scan.
+    arrow_reads.clear()
+    with Session("sc1", catalog=catalog) as s:
+        ids = _read(s).select("id").order_by("id").to_values("id")
+    assert ids == [1, 2, 2**40, 2**40 + 1]
+    assert arrow_reads and all("bad" not in cols for cols in arrow_reads)
+
+    # Promoted integer filter with a literal exceeding int32 range.
+    arrow_reads.clear()
+    with Session("sc2", catalog=catalog) as s:
+        high = (
+            _read(s)
+            .filter(C("id") >= 2**40)
+            .select("id")
+            .order_by("id")
+            .to_values("id")
+        )
+    assert high == [2**40, 2**40 + 1]
+    assert arrow_reads and all("bad" not in cols for cols in arrow_reads)
+
+    # SQL-only float predicate on widened float32/float64 column.
+    arrow_reads.clear()
+    with Session("sc3", catalog=catalog) as s:
+        vals = (
+            _read(s)
+            .filter(C("score") > 0.5)
+            .select("id", "score")
+            .order_by("id")
+            .to_list("id", "score")
+        )
+    assert vals == [(2, 0.75), (2**40, 1.1250000001), (2**40 + 1, 2.5)]
+    assert arrow_reads and all("bad" not in cols for cols in arrow_reads)
+
+    # Source-only read and count never send "bad" to the scanner.
+    arrow_reads.clear()
+    with Session("sc4", catalog=catalog) as s:
+        c = _read(s)
+        assert c.count() == 4
+        assert len(c.select("source").to_list()) == 4
+    assert arrow_reads and all("bad" not in cols for cols in arrow_reads)
+
+    # Validation still raises when narrowing is disabled.
+    with Session("sc5", catalog=catalog) as s, unnarrowed():
+        with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+            _read(s).select("id").to_list()
+
+    # Parallel execution preserves generator serialization and deferred validation.
+    ids_par = (
+        _read(test_session_tmpfile, parallel=2)
+        .select("id")
+        .order_by("id")
+        .to_values("id")
+    )
+    assert ids_par == [1, 2, 2**40, 2**40 + 1]

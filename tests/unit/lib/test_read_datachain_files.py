@@ -523,3 +523,20 @@ def test_save_to_file_reads_with_output_dict_and_list(tmp_dir, test_session, fmt
             DatasetPrepareError, match="output has 3 fields but 2 columns"
         ):
             read(str(path), output=bad, session=test_session)
+
+
+def test_read_datachain_parquet_deferred_schema_conflict(tmp_path, test_session):
+    dc.read_values(id=[1], bad=[10], session=test_session).to_parquet(
+        tmp_path / "1.parquet"
+    )
+    dc.read_values(id=[2], bad=["abc"], session=test_session).to_parquet(
+        tmp_path / "2.parquet"
+    )
+
+    chain = dc.read_parquet(tmp_path.as_uri(), session=test_session)
+    assert sorted(chain.select("id").to_values("id")) == [1, 2]
+    assert chain.count() == 2
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_values("bad")
+    with pytest.raises(DatasetPrepareError, match="Unable to merge"):
+        chain.to_list()

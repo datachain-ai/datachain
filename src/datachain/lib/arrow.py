@@ -14,6 +14,7 @@ import zipfile
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from typing import (
     TYPE_CHECKING,
@@ -575,6 +576,15 @@ def filter_batches(
             )
 
 
+@dataclass(frozen=True)
+class SchemaConflict:
+    """An unresolved physical column type conflict across input files."""
+
+    column: str
+    types: tuple[str, ...]
+    reason: str
+
+
 class ArrowGenerator(Generator):
     DEFAULT_BATCH_SIZE = DEFAULT_BATCH_SIZE
     # The Arrow predicate (a superset of the SQL filter), its columns, and the
@@ -585,6 +595,9 @@ class ArrowGenerator(Generator):
     filter_hash: str = ""
     # The same predicate over struct children, for files written with structs.
     nested_filter: pc.Expression | None = None
+    schema_conflicts: tuple[SchemaConflict, ...] = ()
+    dataset_name: str | None = None
+    _row_count_only: bool = False
     _file_entries: dict[tuple[str, str], int] | None = None
     _multi_file: bool = False
     _table_spec: dict[str, Any] | None = None
@@ -605,6 +618,8 @@ class ArrowGenerator(Generator):
         projectable: bool = False,
         filterable: bool = False,
         file_schema: pa.Schema | None = None,
+        schema_conflicts: tuple[SchemaConflict, ...] = (),
+        dataset_name: str | None = None,
         **kwargs,
     ):
         """
@@ -646,6 +661,8 @@ class ArrowGenerator(Generator):
         self.projectable = projectable
         self.filterable = projectable or (filterable and not self.datachain_read)
         self.file_schema = file_schema
+        self.schema_conflicts = schema_conflicts
+        self.dataset_name = dataset_name
         self.parse_options = kwargs.pop("parse_options", None)
         self.kwargs = kwargs
         # By id(file); the file is held so the id stays its own until process().
@@ -706,7 +723,7 @@ class ArrowGenerator(Generator):
         # The read schema, field-to-column mapping, row limit and pushed filter
         # decide what is read, so reads that differ in them must not reuse each
         # other's results.
-        schema = self.input_schema.to_string() if self.input_schema else ""
+        schema = self.input_schema.to_string() if self.input_schema is not None else ""
         fields = list(self.output_schema.model_fields)
         if self.columns is not None:
             paths = list(self.columns)
@@ -716,14 +733,73 @@ class ArrowGenerator(Generator):
             paths = fields
         mapping = list(zip(fields, paths, strict=False))
         read = (
-            schema + json.dumps([mapping, self.columns, self.nrows]) + self.filter_hash
+            schema
+            + json.dumps([mapping, self.columns, self.nrows, self._row_count_only])
+            + self.filter_hash
         )
         return hashlib.sha256((super().hash(include_body) + read).encode()).hexdigest()
+
+    def _conflict_columns(self) -> set[str]:
+        return {c.column for c in self.schema_conflicts}
+
+    def _required_physical_columns(self) -> set[str]:
+        if self._row_count_only:
+            return set()
+        schema = (
+            self.input_schema if self.input_schema is not None else self.file_schema
+        )
+        if schema is None:
+            return set(self.columns or ()) | set(self.filter_columns)
+        reads = self._field_reads(schema)
+        required = {col for _, cols in reads.values() for col in cols}
+        required.update(self.filter_columns)
+        return required
+
+    def validate_read(self) -> None:
+        if not self.schema_conflicts:
+            return
+        required = self._required_physical_columns()
+        applicable = [c for c in self.schema_conflicts if c.column in required]
+        if not applicable:
+            return
+        schema = (
+            self.input_schema if self.input_schema is not None else self.file_schema
+        )
+        signal_by_col: dict[str, str] = {}
+        if schema is not None:
+            for signal, (_, cols) in self._field_reads(schema).items():
+                for col in cols:
+                    signal_by_col.setdefault(col, signal)
+        if len(applicable) == 1:
+            conflict = applicable[0]
+            sig = signal_by_col.get(conflict.column)
+            sig_note = f" (signal {sig!r})" if sig and sig != conflict.column else ""
+            msg = (
+                f"Unable to merge field {conflict.column!r}{sig_note} across files. "
+                f"Incompatible types: {' vs '.join(conflict.types)}. "
+                "Exclude this field with select() or select_except(), "
+                "or normalize the input files."
+            )
+        else:
+            parts = []
+            for c in applicable:
+                sig = signal_by_col.get(c.column)
+                note = f" (signal {sig!r})" if sig and sig != c.column else ""
+                parts.append(f"{c.column!r}{note} ({' vs '.join(c.types)})")
+            details = "; ".join(parts)
+            msg = (
+                f"Unable to merge fields across files: {details}. "
+                "Exclude conflicting fields with select() or select_except(), "
+                "or normalize the input files."
+            )
+        raise DatasetPrepareError(self.dataset_name, msg)
 
     def narrow(self, request: ReadRequest) -> Narrowed["ArrowGenerator"] | None:
         """Return a narrowed copy of this read and the filter terms it pushed,
         or None if it reads the same."""
-        schema = self.input_schema or self.file_schema
+        schema = (
+            self.input_schema if self.input_schema is not None else self.file_schema
+        )
         if (
             not self.filterable
             or self.delta_key
@@ -742,13 +818,29 @@ class ArrowGenerator(Generator):
         }
         data = {k: v for k, v in kept.items() if k in self.output_schema.model_fields}
         reads = self._field_reads(schema)
+        conflict_cols = self._conflict_columns()
+        row_count_only = False
         if not data:
-            pick = min(reads, key=lambda k: _read_width(schema, reads[k][1]))
+            safe_reads = {
+                k: v
+                for k, v in reads.items()
+                if not conflict_cols or conflict_cols.isdisjoint(v[1])
+            }
             others = {k: v for k, v in self.output.values.items() if k not in reads}
-            if _read_width(schema, reads[pick][1])[0] < 2 or not others:
-                kept[pick] = data[pick] = self.output.values[pick]
+            if safe_reads:
+                pick = min(
+                    safe_reads, key=lambda k: _read_width(schema, safe_reads[k][1])
+                )
+                if _read_width(schema, safe_reads[pick][1])[0] < 2 or not others:
+                    kept[pick] = data[pick] = self.output.values[pick]
+                elif not kept:
+                    kept = others
             elif not kept:
-                kept = others
+                if others:
+                    kept = others
+                else:
+                    kept = {unique_name("_row", self.output.values): int}
+                    row_count_only = True
         fmt = self.kwargs.get("format")
         pushed = None
         if request.terms and (is_parquet(fmt) or fmt == "lance"):
@@ -757,6 +849,12 @@ class ArrowGenerator(Generator):
                 if self.datachain_read
                 else filter_fields(schema, data, {k: v[0] for k, v in reads.items()})
             )
+            if conflict_cols:
+                fields = {
+                    db_name: col_info
+                    for db_name, col_info in fields.items()
+                    if col_info[0] not in conflict_cols
+                }
             pushed = to_arrow_filter(request.terms, fields, table=request.table)
         limit = request.limit if self.is_external else None
         eff_limit = (
@@ -765,7 +863,8 @@ class ArrowGenerator(Generator):
             else (min(self.nrows, limit) if limit is not None else None)
         )
         if (
-            len(kept) == len(self.output.values)
+            not row_count_only
+            and len(kept) == len(self.output.values)
             and pushed is None
             and eff_limit is None
         ):
@@ -776,6 +875,7 @@ class ArrowGenerator(Generator):
         projected._parts_lock = threading.Lock()
         projected._lance_tables = {}
         projected._lance_unique_sys_ids = {}
+        projected._row_count_only = row_count_only
         projected.columns = [reads[k][0] for k in data]
         projected.output_schema = dict_to_data_model(
             self.output_schema.__name__,
@@ -783,7 +883,7 @@ class ArrowGenerator(Generator):
             original_names=list(data),
             optional=False,
         )
-        projected.source = self.source and len(kept) > len(data)
+        projected.source = self.source and not row_count_only and len(kept) > len(data)
         projected.output = SignalSchema(kept)
         pushed_terms: tuple[Any, ...] = ()
         if pushed is not None:
@@ -795,6 +895,22 @@ class ArrowGenerator(Generator):
             projected.nested_filter = to_arrow_filter(
                 pushed_terms, fields, nested=True, table=request.table
             )[0]  # type: ignore[index]
+        if (
+            not self.datachain_read
+            and not self.is_external
+            and self.input_schema is not None
+        ):
+            needed_cols = list(
+                dict.fromkeys([*projected.columns, *projected.filter_columns])
+            )
+            projected.input_schema = pa.schema(
+                [
+                    self.input_schema.field(c)
+                    for c in needed_cols
+                    if self.input_schema.get_field_index(c) >= 0
+                ],
+                metadata=self.input_schema.metadata,
+            )
         if eff_limit is not None:
             projected.nrows = eff_limit
             projected._global_limit = eff_limit
@@ -809,9 +925,9 @@ class ArrowGenerator(Generator):
         fields = self.output_schema.model_fields
         if not self.datachain_read:
             # Other files' output fields take the columns read, in order.
-            names = self.columns or schema.names
+            names = self.columns if self.columns is not None else schema.names
             return {k: (c, [c]) for k, c in zip(fields, names, strict=False)}
-        paths = self.columns or list(fields)
+        paths = self.columns if self.columns is not None else list(fields)
         return {
             name: (
                 path,
@@ -1011,6 +1127,12 @@ class ArrowGenerator(Generator):
                 ),
                 "batch_readahead": 1,
             }
+            if self._row_count_only:
+                kw["columns"] = []
+                yield from self._column_batches(
+                    self._ext_batches(file, ds, kw), file, source_kwargs
+                )
+                return
             if self.datachain_read or (isinstance(ds, CsvDataset) and ds.is_typed):
                 if (leaves := self._leaves(ds)) is not None:
                     wanted = {leaf.column for leaf in leaves}
@@ -1275,7 +1397,9 @@ class ArrowGenerator(Generator):
         pyarrow gives it (no Hugging Face metadata, validators, Literal,
         Annotated, or type coercion)."""
         fields = list(self.output_schema.model_fields.values())
-        names = (self.columns or schema.names)[: len(fields)]
+        names = (self.columns if self.columns is not None else schema.names)[
+            : len(fields)
+        ]
         if (schema.metadata and b"huggingface" in schema.metadata) or len(names) != len(
             fields
         ):
@@ -1303,7 +1427,9 @@ class ArrowGenerator(Generator):
         if not self.output_from_types:
             return None
         fields = list(self.output_schema.model_fields.values())
-        names = (self.columns or schema.names)[: len(fields)]
+        names = (self.columns if self.columns is not None else schema.names)[
+            : len(fields)
+        ]
         for name, field in zip(names, fields, strict=True):
             i = schema.get_field_index(name)
             if i < 0 or not _is_plain_type(
@@ -1335,7 +1461,10 @@ class ArrowGenerator(Generator):
             for idx, col_name in required_cols:
                 if batch.column(idx).null_count > 0:
                     raise ValueError(f"'{file.path}' holds None in {col_name}")
-            columns = [_microseconds(c) for c in batch.columns]
+            if self._row_count_only:
+                columns = [pa.repeat(pa.scalar(1, pa.int64()), n)]
+            else:
+                columns = [_microseconds(c) for c in batch.columns]
             if ext_sys is not None:
                 columns = [*ext_sys, *columns]
             if source_kwargs is not None:
@@ -1371,7 +1500,11 @@ class ArrowGenerator(Generator):
             for info in fields.values()
         ):
             return None
-        paths = list(fields) if is_typed_csv else (self.columns or list(fields))
+        paths = (
+            list(fields)
+            if is_typed_csv
+            else (self.columns if self.columns is not None else list(fields))
+        )
         leaves: list[Leaf] = []
         for info, path in zip(fields.values(), paths, strict=True):
             add_leaves(leaves, info.annotation, path, None)
@@ -1401,7 +1534,7 @@ class ArrowGenerator(Generator):
         column position, as rows are read from the DB, with its index. A column
         the file lacks leaves its field out, so the field takes its default."""
         model, schema = self.output_schema, ds.schema
-        paths = self.columns or list(model.model_fields)
+        paths = self.columns if self.columns is not None else list(model.model_fields)
         signal_schema = get_datachain_schema(schema)
         names = [
             ".".join(column)
@@ -1478,7 +1611,7 @@ class ArrowGenerator(Generator):
         hf_schema: tuple["Features", dict[str, "DataType"]] | None,
         arrow_schema: pa.Schema | None = None,
     ):
-        names = self.columns or list(record)
+        names = self.columns if self.columns is not None else list(record)
         fields = self.output_schema.model_fields
         values = {}
         for (field, field_info), name in zip(fields.items(), names, strict=False):
@@ -1874,6 +2007,10 @@ def tabular_generator(
 ) -> tuple[ArrowGenerator, dict[str, Any]]:
     kwargs.setdefault("format", "lance")
     schema, read, written_by_datachain, file_schema = None, None, None, None
+    conflicts: tuple[SchemaConflict, ...] = ()
+    dataset_name = (
+        name if name is not None else (chain.name if chain is not None else None)
+    )
     col_names = output if isinstance(output, Sequence) else None
     infer = bool(col_names) or not output
     from_types = infer
@@ -1884,7 +2021,7 @@ def tabular_generator(
             ordered, null_free = file_schemas(chain, **kwargs)  # type: ignore[arg-type]
         if infer:
             assert ordered is not None
-            schema, output, read = infer_output(
+            schema, output, read, conflicts = infer_output(
                 ordered, null_free, col_names, source and not column
             )
         if isinstance(output, dict):
@@ -1904,10 +2041,7 @@ def tabular_generator(
             )
             written_by_datachain = schema is not None
     except (ValueError, pa.ArrowTypeError) as e:
-        raise DatasetPrepareError(
-            name if name is not None else chain.name,  # type: ignore[union-attr]
-            e,
-        ) from e
+        raise DatasetPrepareError(dataset_name, e) from e
 
     out: dict[str, Any] = (
         {column: model}
@@ -1931,6 +2065,8 @@ def tabular_generator(
             and not col_names
             and not column,
             file_schema=file_schema,
+            schema_conflicts=conflicts,
+            dataset_name=dataset_name,
             **kwargs,
         ),
         out,
@@ -2673,15 +2809,139 @@ def _is_list(col_type: pa.DataType) -> bool:
     )
 
 
+def _is_safe_promotion(source: pa.DataType, target: pa.DataType) -> bool:  # noqa: PLR0911
+    """Return whether promoting ``source`` to ``target`` is lossless."""
+    if source == target or pa.types.is_null(source):
+        return True
+    if pa.types.is_floating(source) and pa.types.is_floating(target):
+        return target.bit_width >= source.bit_width
+    if pa.types.is_signed_integer(source) and pa.types.is_signed_integer(target):
+        return target.bit_width >= source.bit_width
+    if pa.types.is_unsigned_integer(source) and pa.types.is_unsigned_integer(target):
+        return target.bit_width >= source.bit_width
+    if pa.types.is_unsigned_integer(source) and pa.types.is_signed_integer(target):
+        return target.bit_width > source.bit_width
+    if pa.types.is_integer(source) and pa.types.is_floating(target):
+        if pa.types.is_float64(target):
+            return source.bit_width <= 32
+        if pa.types.is_float32(target):
+            return source.bit_width <= 16
+        return False
+    if (
+        (pa.types.is_list(source) and pa.types.is_list(target))
+        or (pa.types.is_large_list(source) and pa.types.is_large_list(target))
+        or (
+            pa.types.is_fixed_size_list(source)
+            and pa.types.is_fixed_size_list(target)
+            and source.list_size == target.list_size
+        )
+    ):
+        return _is_safe_promotion(source.value_type, target.value_type)
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        target_fields = {f.name: f.type for f in target}
+        return all(
+            f.name in target_fields
+            and _is_safe_promotion(f.type, target_fields[f.name])
+            for f in source
+        )
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        return _is_safe_promotion(
+            source.key_type, target.key_type
+        ) and _is_safe_promotion(source.item_type, target.item_type)
+    return False
+
+
+def _provisional_field(fields: Sequence[pa.Field], *, nullable: bool) -> pa.Field:
+    """Choose a representable provisional field for an incompatible column."""
+    is_nullable = nullable or any(f.nullable for f in fields)
+    for field in fields:
+        try:
+            arrow_type_mapper(field.type, field.name)
+        except TypeError:
+            continue
+        return field.with_nullable(is_nullable)
+    return pa.field(
+        fields[0].name,
+        pa.string(),
+        nullable=True,
+        metadata=fields[0].metadata,
+    )
+
+
+def _reconcile_schemas(
+    schemas: Sequence[pa.Schema],
+) -> tuple[pa.Schema, tuple[SchemaConflict, ...]]:
+    """Unify schemas across files, widening compatible numeric types and
+    recording genuinely incompatible columns as deferred conflicts."""
+    try:
+        return pa.unify_schemas(schemas), ()
+    except pa.ArrowTypeError:
+        pass
+
+    fields_by_name: dict[str, list[pa.Field]] = {}
+    merged_metadata: dict[bytes, bytes] = {}
+    for schema in schemas:
+        if schema.metadata:
+            for k, v in schema.metadata.items():
+                merged_metadata.setdefault(k, v)
+        seen_in_schema: set[str] = set()
+        for field in schema:
+            if field.name in seen_in_schema:
+                raise pa.ArrowInvalid(
+                    f"Can't unify schema with duplicate field names: {field.name!r}"
+                )
+            seen_in_schema.add(field.name)
+            fields_by_name.setdefault(field.name, []).append(field)
+
+    num_schemas = len(schemas)
+    resolved: list[pa.Field] = []
+    conflicts: list[SchemaConflict] = []
+
+    for name, fields in fields_by_name.items():
+        absent_in_some = len(fields) < num_schemas
+        single_schemas = [pa.schema([f]) for f in fields]
+        try:
+            unified = pa.unify_schemas(single_schemas).field(0)
+            if absent_in_some:
+                unified = unified.with_nullable(True)
+            resolved.append(unified)
+            continue
+        except pa.ArrowTypeError as err:
+            reason = str(err)
+
+        try:
+            promoted = pa.unify_schemas(
+                single_schemas, promote_options="permissive"
+            ).field(0)
+        except pa.ArrowTypeError:
+            promoted = None
+
+        if promoted is not None and all(
+            _is_safe_promotion(f.type, promoted.type) for f in fields
+        ):
+            if absent_in_some:
+                promoted = promoted.with_nullable(True)
+            resolved.append(promoted)
+            continue
+
+        distinct_types = tuple(dict.fromkeys(str(f.type) for f in fields))
+        conflicts.append(
+            SchemaConflict(column=name, types=distinct_types, reason=reason)
+        )
+        resolved.append(_provisional_field(fields, nullable=absent_in_some))
+
+    return pa.schema(resolved, metadata=merged_metadata or None), tuple(conflicts)
+
+
 def infer_output(
     schemas: list[pa.Schema],
     null_free: set[str],
     col_names: Sequence[str] | None,
     replace_source: bool,
-) -> tuple[pa.Schema, dict[str, type], list[str] | None]:
-    """Return the schema to read the files with, the output types, and, for files
-    written by DataChain, the signal each output field reads (None when the fields
-    take the columns read, in order).
+) -> tuple[pa.Schema, dict[str, type], list[str] | None, tuple[SchemaConflict, ...]]:
+    """Return the schema to read the files with, the output types, for files
+    written by DataChain the signal each output field reads (None when the fields
+    take the columns read, in order), and any deferred physical schema conflicts.
 
     With `col_names`, files written by DataChain can't be mixed with other files.
     A signal keeps its declared type only where it, or its column, is in
@@ -2692,15 +2952,15 @@ def infer_output(
         raise ValueError(_MIXED_FILES)
     signal_schema = get_datachain_schema(schemas[0])
     if not signal_schema:
-        schema = pa.unify_schemas(schemas)
-        return schema, schema_to_output(schema, col_names)[0], None
+        schema, conflicts = _reconcile_schemas(schemas)
+        return schema, schema_to_output(schema, col_names)[0], None, conflicts
     values = optional_unless_null_free(signal_schema.values, null_free)
     signals = _top_level_signals(SignalSchema(values), replace_source)
     # Rows read get fresh ids, and keep a stored sys.rand.
     sys_signal: dict[str, Any] = (
         {"sys": SysRand} if any(_SYS_RAND in s.names for s in schemas) else {}
     )
-    schema = _unify_datachain_schemas(schemas)
+    schema, conflicts = _unify_datachain_schemas(schemas)
     if col_names:
         _check_fields_fit(len(col_names), len(signals))
         names = list(normalize_col_names(col_names))
@@ -2709,8 +2969,8 @@ def infer_output(
         if sys_signal and "sys" not in out:
             out = {**sys_signal, **out}
             read = ["sys", *read]
-        return schema, out, read
-    return schema, {**sys_signal, **signals}, None
+        return schema, out, read, conflicts
+    return schema, {**sys_signal, **signals}, None, conflicts
 
 
 def read_columns(
@@ -2879,12 +3139,14 @@ def _union_arms(layout: "UnionLayout | None") -> str | None:
     return None if layout is None else ", ".join(map(arm_selector, layout.arms))
 
 
-def _unify_datachain_schemas(schemas: list[pa.Schema]) -> pa.Schema:
+def _unify_datachain_schemas(
+    schemas: list[pa.Schema],
+) -> tuple[pa.Schema, tuple[SchemaConflict, ...]]:
     """Unify the schemas of files written by DataChain. A column that one file
     stores as JSON text unifies as JSON, as each file is read with its own types."""
     schemas = [decode_struct_schema(s, dc_read=True) for s in schemas]
     json_cols = {f.name for s in schemas for f in s if isinstance(f.type, pa.JsonType)}
-    return pa.unify_schemas(
+    return _reconcile_schemas(
         [
             pa.schema(
                 [f.with_type(pa.json_()) if f.name in json_cols else f for f in s],

@@ -1486,3 +1486,88 @@ def test_non_seekable_parquet_over_budget_and_unknown_length_spools_to_tempfile(
         .filter(dc.C("a") >= 0)
         .to_values("a")
     ) == [1, 2, 3]
+
+
+def test_reconcile_schemas_lossless_widening_and_order_independence():
+    from datachain.lib.arrow import _reconcile_schemas
+
+    cases = [
+        (pa.float32(), pa.float64(), pa.float64()),
+        (pa.int32(), pa.int64(), pa.int64()),
+        (pa.uint8(), pa.uint32(), pa.uint32()),
+        (pa.uint16(), pa.int32(), pa.int32()),
+        (pa.int32(), pa.float64(), pa.float64()),
+        (pa.null(), pa.float64(), pa.float64()),
+        (pa.list_(pa.float32()), pa.list_(pa.float64()), pa.list_(pa.float64())),
+        (
+            pa.list_(pa.float32(), 2),
+            pa.list_(pa.float64(), 2),
+            pa.list_(pa.float64(), 2),
+        ),
+        (
+            pa.struct([("x", pa.float32()), ("n", pa.int32())]),
+            pa.struct([("x", pa.float64()), ("n", pa.int64())]),
+            pa.struct([("x", pa.float64()), ("n", pa.int64())]),
+        ),
+        (
+            pa.map_(pa.string(), pa.int32()),
+            pa.map_(pa.string(), pa.int64()),
+            pa.map_(pa.string(), pa.int64()),
+        ),
+    ]
+    for t1, t2, expected in cases:
+        s1 = pa.schema([pa.field("v", t1, metadata={"k": "1"})], metadata={"m": "1"})
+        s2 = pa.schema([pa.field("v", t2)], metadata={"m2": "2"})
+        fwd, conflicts_fwd = _reconcile_schemas([s1, s2])
+        rev, conflicts_rev = _reconcile_schemas([s2, s1])
+        assert conflicts_fwd == ()
+        assert conflicts_rev == ()
+        assert fwd.field("v").type == expected
+        assert rev.field("v").type == expected
+        assert fwd.metadata is not None and fwd.metadata[b"m"] == b"1"
+
+
+def test_reconcile_schemas_defers_unsafe_and_incompatible_conflicts():
+    from datachain.lib.arrow import _reconcile_schemas, schema_to_output
+
+    incompatible_pairs = [
+        (pa.int64(), pa.string()),
+        (pa.string(), pa.binary()),
+        (pa.int64(), pa.uint64()),
+        (pa.int64(), pa.float64()),
+        (pa.int64(), pa.struct([("x", pa.int64())])),
+        (pa.struct([("x", pa.int32())]), pa.struct([("x", pa.string())])),
+        (pa.list_(pa.int64()), pa.list_(pa.string())),
+        (pa.duration("ns"), pa.duration("us")),
+    ]
+    for t1, t2 in incompatible_pairs:
+        s1 = pa.schema([pa.field("ok", pa.int32()), pa.field("bad", t1)])
+        s2 = pa.schema([pa.field("ok", pa.int64()), pa.field("bad", t2)])
+        schema, conflicts = _reconcile_schemas([s1, s2])
+        assert schema.field("ok").type == pa.int64()
+        assert len(conflicts) == 1
+        assert conflicts[0].column == "bad"
+        assert conflicts[0].types == (str(t1), str(t2))
+        # Provisional schema must remain representable by schema_to_output.
+        out, _ = schema_to_output(schema)
+        assert "ok" in out and "bad" in out
+
+
+def test_reconcile_schemas_missing_field_nullability_and_duplicate_error():
+    from datachain.lib.arrow import _reconcile_schemas
+
+    s1 = pa.schema(
+        [
+            pa.field("only_first", pa.int32(), nullable=False),
+            pa.field("widen", pa.float32(), nullable=False),
+        ]
+    )
+    s2 = pa.schema([pa.field("widen", pa.float64(), nullable=False)])
+    schema, conflicts = _reconcile_schemas([s1, s2])
+    assert conflicts == ()
+    assert schema.field("only_first").nullable is True
+    assert schema.field("widen").type == pa.float64()
+
+    dup = pa.schema([pa.field("a", pa.int64()), pa.field("a", pa.int64())])
+    with pytest.raises(pa.ArrowInvalid, match="duplicate"):
+        _reconcile_schemas([dup, pa.schema([pa.field("a", pa.string())])])

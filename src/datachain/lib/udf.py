@@ -436,6 +436,9 @@ class UDFBase(AbstractUDF):
         the copy's checkpoint identity."""
         return None
 
+    def validate_read(self) -> None:
+        """Validate the effective read before execution."""
+
     def _set_read_identity(self, filter_hash: str) -> None:
         self._read_identity = filter_hash
 
