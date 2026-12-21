@@ -1,3 +1,4 @@
+import contextlib
 import glob
 import itertools
 import logging
@@ -636,6 +637,40 @@ class AbstractWarehouse(ABC, Serializable):
             self.db.metadata,
             *[sa.Column(c.name, c.type) for c in old_table.columns],
         )
+
+    def stage_dataset_from_query(
+        self,
+        query: sa.Select,
+        columns: Sequence["sa.Column"],
+        *,
+        preserve_sys_ids: bool = False,
+    ) -> Any:
+        """Materialize ``query`` into a backend-owned staged artifact prior to
+        dataset version publication."""
+        temp_table = self.create_dataset_rows_table(
+            self.temp_table_name(), columns=columns
+        )
+        try:
+            self.insert_into(temp_table, query, preserve_sys_ids=preserve_sys_ids)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self.drop_table(temp_table, if_exists=True)
+            raise
+        return temp_table
+
+    def publish_staged_dataset(
+        self,
+        staged: Any,
+        dataset: DatasetRecord,
+        version: str,
+    ) -> None:
+        """Atomically publish a staged artifact to the final dataset version."""
+        self.rename_table(staged, self.dataset_table_name(dataset, version))
+
+    def cleanup_staged_dataset(self, staged: Any) -> None:
+        """Best-effort cleanup of an unpublished staged artifact."""
+        if staged is not None:
+            self.drop_table(staged, if_exists=True)
 
     @abstractmethod
     def export_dataset_table(
